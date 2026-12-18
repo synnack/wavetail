@@ -1,0 +1,15 @@
+---
+- name: Install FreeRADIUS EAP engine packages
+  ansible.builtin.apt:
+    name:
+      - freeradius
+      - freeradius-utils
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Leave FreeRADIUS stopped until controller config is applied
+  ansible.builtin.systemd_service:
+    name: freeradius
+    enabled: false
+    state: stopped
