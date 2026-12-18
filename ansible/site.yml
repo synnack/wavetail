@@ -1,0 +1,6 @@
+---
+- name: Controller base
+  hosts: controllers
+  gather_facts: true
+  roles:
+    - base
