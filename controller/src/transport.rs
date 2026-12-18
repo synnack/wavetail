@@ -1,0 +1,199 @@
+use crate::peer::{PeerMessage, PeerSync};
+use crate::StateStore;
+use std::fs::File;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::interval;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .ok_or_else(|| format!("{}: no private key", path.display()))
+}
+
+fn load_roots(path: &Path) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    for cert in load_certs(path)? {
+        roots.add(cert).map_err(|e| format!("root cert: {e}"))?;
+    }
+    Ok(roots)
+}
+
+pub fn server_config(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+) -> Result<Arc<ServerConfig>, String> {
+    let certs = load_certs(cert)?;
+    let key = load_key(key)?;
+    let roots = Arc::new(load_roots(ca)?);
+    let verifier = WebPkiClientVerifier::builder(roots)
+        .build()
+        .map_err(|e| format!("client verifier: {e}"))?;
+    let cfg = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("server cert: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+pub fn client_config(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+) -> Result<Arc<ClientConfig>, String> {
+    let certs = load_certs(cert)?;
+    let key = load_key(key)?;
+    let roots = load_roots(ca)?;
+    let cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| format!("client cert: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
+    let body = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if body.len() > MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+    }
+    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    w.write_all(&body).await?;
+    w.flush().await
+}
+
+async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<PeerMessage>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    let msg = serde_json::from_slice(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(msg))
+}
+
+/// Accept mTLS peer connections and apply incoming updates.
+pub async fn run_peer_server(
+    addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    store: Arc<StateStore>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let store = store.clone();
+        tokio::spawn(async move {
+            let Ok(tls) = acceptor.accept(tcp).await else { return };
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let mut poll = interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    frame = read_frame(&mut reader) => {
+                        match frame {
+                            Ok(Some(msg)) => {
+                                let replies = PeerSync::handle(&store, msg, crate::now_ms());
+                                for reply in replies {
+                                    if write_frame(&mut writer, &reply).await.is_err() { return; }
+                                }
+                            }
+                            Ok(None) => return,
+                            Err(_) => return,
+                        }
+                    }
+                    _ = poll.tick() => {
+                        for update in store.drain_pending(256) {
+                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { return; }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Connect to the peer, send snapshot/live updates, and receive replies.
+pub async fn run_peer_client(
+    peer_addr: SocketAddr,
+    peer_name: &str,
+    connector: TlsConnector,
+    store: Arc<StateStore>,
+) -> std::io::Result<()> {
+    let server_name = ServerName::try_from(peer_name.to_string())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    loop {
+        let tcp = match TcpStream::connect(peer_addr).await {
+            Ok(t) => t,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let tls = match connector.connect(server_name.clone(), tcp).await {
+            Ok(t) => t,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        for msg in PeerSync::on_connect(&store, crate::now_ms()) {
+            if write_frame(&mut writer, &msg).await.is_err() {
+                break;
+            }
+        }
+        let mut poll = interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                frame = read_frame(&mut reader) => {
+                    match frame {
+                        Ok(Some(msg)) => {
+                            let replies = PeerSync::handle(&store, msg, crate::now_ms());
+                            for reply in replies {
+                                if write_frame(&mut writer, &reply).await.is_err() { break; }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                _ = poll.tick() => {
+                    for update in store.drain_pending(256) {
+                        if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { break; }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
