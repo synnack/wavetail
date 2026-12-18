@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -6,23 +7,39 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wifictl_core::transport;
 use wifictl_core::StateStore;
 
-fn env(name: &str) -> Result<String, Box<dyn Error>> {
-    std::env::var(name).map_err(|_| format!("missing env {name}").into())
+#[derive(Debug, Deserialize)]
+struct Config {
+    controller_id: String,
+    listen: String,
+    peer: String,
+    peer_name: String,
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+}
+
+fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(toml::from_str(&text)?)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let controller_id = env("WIFICTL_CONTROLLER_ID")?;
-    let listen: SocketAddr = env("WIFICTL_LISTEN")?.parse()?;
-    let peer: SocketAddr = env("WIFICTL_PEER")?.parse()?;
-    let peer_name = env("WIFICTL_PEER_NAME")?;
-    let cert = PathBuf::from(env("WIFICTL_CERT")?);
-    let key = PathBuf::from(env("WIFICTL_KEY")?);
-    let ca = PathBuf::from(env("WIFICTL_CA")?);
+    let mut args = std::env::args().skip(1);
+    let config_path = match args.next() {
+        Some(flag) if flag == "--config" => args
+            .next()
+            .ok_or("--config requires a path")?,
+        Some(path) => path,
+        None => "/etc/wifictl/controller.toml".to_string(),
+    };
+    let cfg = load_config(&config_path)?;
 
-    let store = Arc::new(StateStore::new(controller_id));
-    let server_cfg = transport::server_config(&cert, &key, &ca)?;
-    let client_cfg = transport::client_config(&cert, &key, &ca)?;
+    let listen: SocketAddr = cfg.listen.parse()?;
+    let peer: SocketAddr = cfg.peer.parse()?;
+    let store = Arc::new(StateStore::new(cfg.controller_id));
+    let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
+    let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);
     let connector = TlsConnector::from(client_cfg);
 
@@ -33,6 +50,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    transport::run_peer_client(peer, &peer_name, connector, store).await?;
+    transport::run_peer_client(peer, &cfg.peer_name, connector, store).await?;
     Ok(())
 }
