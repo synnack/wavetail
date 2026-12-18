@@ -380,14 +380,16 @@ that is acceptable for the single-controller mode.
   from analytics. Also rely on IPsec IKE DPD or WireGuard keepalive for tunnel
   failure; do not assume BFD alone detects every failure mode.
 - **Keys/config/state:** live current user/session/key state lives in a local
-  **KeyDB active-active multi-master** pair (one per controller), with
-  persistence on disk; ClickHouse holds telemetry/logs/history and can query
-  KeyDB via a `COMPLEX_KEY_DIRECT` Redis dictionary if the build supports direct
-  Redis reads. There is **no synchronous DB replication and no primary/standby
-  quorum**. KeyDB active-active is async LWW (no CRDT): both controllers accept
-  writes, conflicts resolve by timestamp, so monitor NTP and expect possible
-  silent loss of concurrent writes; per-session keys, TTLs, and AP-local
-  PMKSA/FT cache + reauth fallback are mandatory. No SQLite/PostgreSQL.
+  **Redis-compatible active-active** store (KeyDB is the current candidate, but
+  it is effectively stalled: last release 6.3.4/2023, last commit 2024, no
+  Debian 13 package, inherited Lua CVE fix unmerged — evaluate Valkey/maintained
+  alternative before committing). ClickHouse holds telemetry/logs/history and
+  can query the live store via a `COMPLEX_KEY_DIRECT` Redis dictionary if the
+  build supports direct Redis reads. There is **no synchronous DB replication
+  and no primary/standby quorum**. Active-active is async LWW (no CRDT): both
+  controllers accept writes, conflicts resolve by timestamp, so monitor NTP and
+  expect possible silent loss of concurrent writes; per-session keys, TTLs, and
+  AP-local PMKSA/FT cache + reauth fallback are mandatory. No SQLite/PostgreSQL.
 - **ClickHouse is not replicated** (no Keeper). Each controller has local
   ClickHouse; on failover, telemetry/accounting has a gap, which is acceptable.
   Current user/session tables are rebuildable; keys are in KeyDB (persistent on
@@ -1033,9 +1035,10 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
 - **Airtime telemetry:** track per-client and per-AP/channel airtime, retries,
   rates, RSSI/SNR, channel busy; **no DPI/application visibility** (don't spend
   CPU on it).
-- **Storage/data model:** **KeyDB** holds the live current user table/current
-  state and keys (fast point updates/TTL, active-active LWW, persistence on
-  disk). **ClickHouse** holds user/session telemetry, logs, AP telemetry,
+- **Storage/data model:** a **Redis-compatible live store** (KeyDB candidate,
+  stalled — evaluate Valkey) holds the live current user table/current state and
+  keys (fast point updates/TTL, active-active LWW or local+anti-entropy,
+  persistence on disk). **ClickHouse** holds user/session telemetry, logs, AP telemetry,
   quality data, and history (TTL/rollups on disk). CLI/Grafana query ClickHouse
   for history/analytics; current user lookups query KeyDB directly or via a
   `COMPLEX_KEY_DIRECT` ClickHouse Redis dictionary **only after verifying the

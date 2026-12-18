@@ -63,10 +63,11 @@ Deliverable: a filled capability matrix and a decision on which APs are
 - OpenSSL-issued certificates distributed over a secure channel (no step-ca,
   no ACME), mTLS, OIDC/RBAC (external OIDC or lightweight internal OIDC),
   audit logging.
-- KeyDB active-active (live user/session/current keys; persistence), ClickHouse
-  single node (telemetry/logs/accounting/history), Vector, FreeRADIUS/RadSec.
-  Verify ClickHouse `COMPLEX_KEY_DIRECT` Redis dictionary support; otherwise
-  query KeyDB directly or use `COMPLEX_KEY_HASHED` + short LIFETIME. No
+- Redis-compatible live store (KeyDB is stalled; evaluate Valkey or maintained
+  active-active alternative) for user/session/current keys; ClickHouse single
+  node (telemetry/logs/accounting/history), Vector, FreeRADIUS/RadSec. Verify
+  ClickHouse `COMPLEX_KEY_DIRECT` Redis dictionary support; otherwise query the
+  live store directly or use `COMPLEX_KEY_HASHED` + short LIFETIME. No
   SQLite/PostgreSQL replication.
 - No etcd, Keeper, Patroni, witness, or ClickHouse cluster.
 - Off-host backups and restore tests; verify the resource envelope under load.

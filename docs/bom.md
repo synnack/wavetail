@@ -102,9 +102,10 @@ Sizing rules:
 - OpenWrt ImageBuilder and SDK for AP images; minimal AP agent/collector chosen
   for size (OpenWrt-native or small Rust binary; no language requirement).
 - Ansible (controller install), systemd, nftables, chrony, OpenSSL.
-- KeyDB active-active for live state/keys (local per controller, persistence,
-  async LWW); ClickHouse for telemetry/logs/history; verify Redis
-  `COMPLEX_KEY_DIRECT` dictionary support.
+- Redis-compatible live store for state/keys (KeyDB is stalled; evaluate
+  Valkey/maintained alternative; local per controller, persistence, async LWW);
+  ClickHouse for telemetry/logs/history; verify Redis `COMPLEX_KEY_DIRECT`
+  dictionary support.
 - ClickHouse single node + Vector **on controllers only** (OTLP/log/accounting
   ingest); Grafana optional. Scale/retention: 400 dual-radio APs, 100 clients/
   radio, raw 11k 15 min prod/7 days dev, quality rollups 30 days.
