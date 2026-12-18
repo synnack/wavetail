@@ -30,11 +30,11 @@ Sizing rules:
   headroom, but keep ClickHouse TTL/rollups strict.
 - High-cardinality per-client metrics and 11k beacon reports dominate storage.
   Sample/roll up; do not store every raw sample forever.
-- Current keys/config are small and local: keep them in local KeyDB
-  active-active per controller (persistence on disk; async LWW, monitor NTP).
-  No SQLite/PostgreSQL replication and no need to back up PMKSA (clients
-  re-auth). AP-local PMKSA/FT cache + reauth fallback covers failover.
-  Telemetry/accounting can be lossy.
+- Current keys/config are small and local: keep them in the Rust controller's
+  in-memory DashMap, publishing mutations to the neighbor over mTLS (no
+  Raft/KeyDB/SQLite/PostgreSQL; monitor NTP; optional snapshot/export). No need
+  to back up PMKSA (clients re-auth). AP-local PMKSA/FT cache + reauth fallback
+  covers restart/failover. Telemetry/accounting can be lossy.
 
 ## Network
 
@@ -102,10 +102,8 @@ Sizing rules:
 - OpenWrt ImageBuilder and SDK for AP images; minimal AP agent/collector chosen
   for size (OpenWrt-native or small Rust binary; no language requirement).
 - Ansible (controller install), systemd, nftables, chrony, OpenSSL.
-- Redis-compatible live store for state/keys (KeyDB is stalled; evaluate
-  Valkey/maintained alternative; local per controller, persistence, async LWW);
-  ClickHouse for telemetry/logs/history; verify Redis `COMPLEX_KEY_DIRECT`
-  dictionary support.
+- Rust controller in-memory DashMap for live state/keys with mTLS peer-publish;
+  ClickHouse for telemetry/logs/history. No KeyDB/Redis/Valkey/NATS KV needed.
 - ClickHouse single node + Vector **on controllers only** (OTLP/log/accounting
   ingest); Grafana optional. Scale/retention: 400 dual-radio APs, 100 clients/
   radio, raw 11k 15 min prod/7 days dev, quality rollups 30 days.
@@ -119,7 +117,7 @@ Sizing rules:
 
 ## People/skills needed
 
-- Linux/systemd/Ansible and lightweight KeyDB/ClickHouse operations.
+- Linux/systemd/Ansible and lightweight ClickHouse/Rust controller operations.
 - OpenWrt image building, hostapd/mac80211/ath10k/mt76 troubleshooting.
 - 802.11 RF/site survey, roaming, 11k/v/r, regulatory/DFS.
 - RADIUS/EAP/RadSec and identity integration.

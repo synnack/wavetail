@@ -55,13 +55,15 @@ Status: draft for review. No production code or playbook exists yet.
 - **Regulatory:** configurable, default ETSI/NL.
 - **Accounting:** zero billing; only client/AP/IP presence.
 - **Recovery:** serial/TFTP; no spare APs.
-- **Local state:** live current user/session/IP/key/config state lives in a local
-  **KeyDB active-active multi-master** per controller (async LWW, persistence on
-  disk); **no SQLite, no PostgreSQL, no witness**. ClickHouse holds
-  telemetry/logs/history and queries KeyDB via a Redis dictionary where
-  supported. A second controller forwards active/active and has its own
-  KeyDB/keys; KeyDB LWW replicates/merges state, with NTP monitoring and
-  AP-local PMKSA/FT caches + reauth fallback for missing/conflicting keys.
+- **Local state:** live current user/session/IP/key/config state lives in a
+  **local in-memory DashMap** in the Rust controller; every update is also
+  published to the neighbor controller over mTLS (versioned/idempotent, bounded
+  retry backlog, LWW/anti-entropy on reconnect). **No Raft, no KeyDB, no
+  SQLite/PostgreSQL, no witness.** ClickHouse holds telemetry/logs/history and
+  temporal joins. DashMap is memory-only: a controller restart loses local
+  state unless it gets it from the peer/AP cache; AP-local PMKSA/FT caches +
+  reauth cover missing/conflicting keys. Optional periodic snapshot/export if
+  restart continuity matters.
 
 ## 2. Resource envelope
 
@@ -72,7 +74,7 @@ Target steady-state, no VPP:
 | Component | Target |
 |---|---|
 | Debian + systemd + SSH + chrony + nftables | 250-400 MiB |
-| KeyDB active-active (live state/keys) | ~50-150 MiB |
+| DashMap live state/keys (in-process) | ~20-100 MiB |
 | FreeRADIUS + RadSec + PMK/FT cache | 80-150 MiB |
 | ClickHouse (single node, tuned) | 800-1200 MiB |
 | Vector (OTLP/log/accounting ingest) | 120-200 MiB |
@@ -90,8 +92,7 @@ disable local Grafana or reduce ClickHouse memory if needed. Test under load.
 | Item | Budget |
 |---|---|
 | OS, packages, binaries | 3-5 GiB |
-| ClickHouse data (telemetry/logs/accounting/history) | 20-24 GiB |
-| KeyDB persistence (AOF/RDB) | 0.5-1 GiB |
+| ClickHouse data (telemetry/logs/accounting/history) | 20-25 GiB |
 | Vector disk buffer | 0.5-1 GiB |
 | journald/logs | 0.5-1 GiB |
 | Free space | 5 GiB |
@@ -315,7 +316,7 @@ Low-end AP-specific risks to validate early:
                      | 4 GiB RAM / 40 GiB   |
                      |                      |
                      | wifictl glue/UI      |
-                     | KeyDB (live state/   |
+                     | DashMap (live state/ |
                      |  keys) + ClickHouse  |
                      | FreeRADIUS/RadSec    |
                      | Vector (controller)  |
@@ -356,9 +357,10 @@ Consequences of arbitrary IP underlay:
   1492-byte path (see 5.8).
 
 Everything is local. No etcd, Keeper, Patroni, PostgreSQL, SQLite, or witness.
-Live state/keys live in local KeyDB; telemetry/logs/history/accounting live in
-local ClickHouse. A controller failure loses service until the VM is restored;
-that is acceptable for the single-controller mode.
+Live state/keys live in the controller's in-memory DashMap; telemetry/logs/
+history/accounting live in local ClickHouse. A controller failure loses live
+state until the VM is restored (peer/AP cache can supply state); that is
+acceptable for the single-controller mode.
 
 ### 4.2 Optional second controller (no witness, active/active forwarding)
 
@@ -380,25 +382,25 @@ that is acceptable for the single-controller mode.
   from analytics. Also rely on IPsec IKE DPD or WireGuard keepalive for tunnel
   failure; do not assume BFD alone detects every failure mode.
 - **Keys/config/state:** live current user/session/key state lives in a local
-  **Redis-compatible active-active** store (KeyDB is the current candidate, but
-  it is effectively stalled: last release 6.3.4/2023, last commit 2024, no
-  Debian 13 package, inherited Lua CVE fix unmerged — evaluate Valkey/maintained
-  alternative before committing). ClickHouse holds telemetry/logs/history and
-  can query the live store via a `COMPLEX_KEY_DIRECT` Redis dictionary if the
-  build supports direct Redis reads. There is **no synchronous DB replication
-  and no primary/standby quorum**. Active-active is async LWW (no CRDT): both
-  controllers accept writes, conflicts resolve by timestamp, so monitor NTP and
-  expect possible silent loss of concurrent writes; per-session keys, TTLs, and
-  AP-local PMKSA/FT cache + reauth fallback are mandatory. No SQLite/PostgreSQL.
+  in-process **DashMap** in the Rust controller. Each mutation is versioned
+  (timestamp + controller ID/sequence) and published to the neighbor controller
+  over mTLS; the peer applies idempotently (LWW per field/session), with a
+  bounded retry backlog while disconnected and anti-entropy reconciliation on
+  reconnect. No Raft/consensus, no KeyDB/Valkey, no SQLite/PostgreSQL, no
+  witness. DashMap is memory-only: a restart loses local state unless supplied
+  by the peer/AP cache; optional periodic snapshot/export can cover restart
+  continuity. Per-session keys/TTLs and AP-local PMKSA/FT cache + reauth fallback
+  are mandatory.
 - **ClickHouse is not replicated** (no Keeper). Each controller has local
   ClickHouse; on failover, telemetry/accounting has a gap, which is acceptable.
-  Current user/session tables are rebuildable; keys are in KeyDB (persistent on
-  disk and replicated to the other controller). If the survivor lacks a recent
-  key, AP-local cache/reauth covers it.
+  Current user/session tables are rebuildable; keys live in DashMap and are
+  replicated by the peer-publish stream (in-flight/undelivered updates may be
+  lost on a crash). If the survivor lacks a recent key, AP-local cache/reauth
+  covers it.
 - Both controllers may run FreeRADIUS for availability, using the controller
-  KeyDB/key cache. No shared DB primary is required. No fencing: when
-  controllers reconnect after NTP sync, KeyDB LWW/latest state wins; AP-local
-  keys + reauth fallback cover missing keys.
+  DashMap/key cache. No shared DB primary is required. No fencing: when
+  controllers reconnect after NTP sync, latest state wins; AP-local keys +
+  reauth fallback cover missing keys.
 
 ### 4.4 Local state, NTP order, and anti-entropy merge
 
@@ -445,7 +447,7 @@ that is acceptable for the single-controller mode.
 |---|---|---|
 | AP OS / radios | OpenWrt, hostapd, wpa_supplicant, iw, ubus/uci/netifd | Minimal AP agent/collector; desired-state templates |
 | 802.11k/v/r + RNR | hostapd/ubus (rnr/rrm_nr_set), FreeRADIUS; `usteer`/`nrsyncd` only where L2 allows | Controller-computed direct-neighbor graph/RNR/11k reports, conservative BTM settings, channel plan |
-| RADIUS/EAP/RadSec | FreeRADIUS (proxy/`rlm_rest`/`rlm_detail`, RadSec) | Controller RADIUS proxy/key cache in KeyDB; no SQLite/PostgreSQL |
+| RADIUS/EAP/RadSec | FreeRADIUS (proxy/`rlm_rest`/`rlm_detail`, RadSec) | Controller RADIUS proxy/key cache in DashMap; no SQLite/PostgreSQL |
 | Keys / config state | ClickHouse `ReplacingMergeTree` (local per controller) | State/key tables, anti-entropy merge; no DB replication |
 | Accounting/telemetry/logs | Vector **on controllers only** (OTLP/file -> ClickHouse) | VRL parsing for FreeRADIUS detail/AP metrics; no Vector/Beats on APs |
 | Analytics / user state | ClickHouse single node (user/session history; latest via ReplacingMergeTree); optional Redis for live current state | TTLs, rollups, queries; Redis TTL/no-quorum HA if used |
@@ -1035,26 +1037,23 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
 - **Airtime telemetry:** track per-client and per-AP/channel airtime, retries,
   rates, RSSI/SNR, channel busy; **no DPI/application visibility** (don't spend
   CPU on it).
-- **Storage/data model:** a **Redis-compatible live store** (KeyDB candidate,
-  stalled — evaluate Valkey) holds the live current user table/current state and
-  keys (fast point updates/TTL, active-active LWW or local+anti-entropy,
-  persistence on disk). **ClickHouse** holds user/session telemetry, logs, AP telemetry,
-  quality data, and history (TTL/rollups on disk). CLI/Grafana query ClickHouse
-  for history/analytics; current user lookups query KeyDB directly or via a
-  `COMPLEX_KEY_DIRECT` ClickHouse Redis dictionary **only after verifying the
-  ClickHouse build supports direct Redis reads** (otherwise use
-  `COMPLEX_KEY_HASHED` + short `LIFETIME` or direct KeyDB lookup). Do not put
-  the whole ClickHouse data directory (20-25 GiB logs/telemetry/quality) on
-  tmpfs in a 4 GiB VM. **No SQLite/PostgreSQL:** keys/config/current state in
-  KeyDB (plain, no encryption at rest); telemetry/logs/history in ClickHouse.
-  KeyDB active-active is async LWW: monitor NTP, use per-session key TTLs, and
-  keep AP cache + reauth as fallback. The other controller has its own
-  KeyDB/keys.
+- **Storage/data model:** the Rust controller holds live current user state and
+  keys in an in-memory **DashMap** (fast point updates/TTL, per-field/versioned
+  LWW), publishing mutations to the neighbor controller over mTLS with bounded
+  retry/backlog and reconnect anti-entropy. **ClickHouse** holds user/session
+  telemetry, logs, AP telemetry, quality data, and history (TTL/rollups on
+  disk). CLI/Grafana query ClickHouse for history/analytics and the controller
+  API/DashMap for live lookups. Do not put the whole ClickHouse data directory
+  (20-25 GiB logs/telemetry/quality) on tmpfs in a 4 GiB VM. **No
+  SQLite/PostgreSQL/KeyDB/NATS KV:** keys/config/current state in DashMap
+  (memory-only; optional snapshot/export); telemetry/logs/history in ClickHouse.
+  Peer publish is async: monitor NTP, use per-session key TTLs, and keep AP
+  cache + reauth as fallback. The other controller has its own DashMap/keys.
   - **Concurrent same-key writes:** LWW replaces the whole key/value; if the
     value is a user JSON blob built by read-modify-write, one controller's
     update (e.g. IPv4 vs IPv6/association/timing) is silently lost. Do not model
     the user as one mutable JSON key. Use per-field keys (or hash fields with
-    per-field versions) so only the same field conflicts, or keep KeyDB as a
+    per-field versions) so only the same field conflicts, or keep DashMap as a
     current-state cache materialized from append-only ClickHouse events.
     PMK/PMKSA is **latest-wins per `(client, PMKID/session)` with TTL**.
     Association/AP/current-IP fields can be latest-wins per field.
@@ -1150,10 +1149,9 @@ Captured decisions:
 - Accounting is presence-only, zero billing.
 - Underlay: any IPv4/IPv6, controllers reachable on either, outer MTU >=1492.
 - Recovery: serial/TFTP, no spares.
-- No SQLite/PostgreSQL/DB replication; live state/keys in local KeyDB
-  active-active; telemetry/logs/history in ClickHouse; no encryption at rest.
-  Verify ClickHouse Redis dictionary `COMPLEX_KEY_DIRECT` support before relying
-  on it.
+- No Raft/KeyDB/SQLite/PostgreSQL; live state/keys in local DashMap with
+  peer-publish over mTLS; telemetry/logs/history in ClickHouse; no encryption at
+  rest.
 
 Remaining to validate/decide:
 

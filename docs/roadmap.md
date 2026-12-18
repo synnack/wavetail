@@ -63,12 +63,10 @@ Deliverable: a filled capability matrix and a decision on which APs are
 - OpenSSL-issued certificates distributed over a secure channel (no step-ca,
   no ACME), mTLS, OIDC/RBAC (external OIDC or lightweight internal OIDC),
   audit logging.
-- Redis-compatible live store (KeyDB is stalled; evaluate Valkey or maintained
-  active-active alternative) for user/session/current keys; ClickHouse single
-  node (telemetry/logs/accounting/history), Vector, FreeRADIUS/RadSec. Verify
-  ClickHouse `COMPLEX_KEY_DIRECT` Redis dictionary support; otherwise query the
-  live store directly or use `COMPLEX_KEY_HASHED` + short LIFETIME. No
-  SQLite/PostgreSQL replication.
+- Rust controller in-memory DashMap for user/session/current keys with
+  peer-publish over mTLS (no Raft/KeyDB); ClickHouse single node
+  (telemetry/logs/accounting/history), Vector, FreeRADIUS/RadSec. No
+  SQLite/PostgreSQL/KeyDB replication.
 - No etcd, Keeper, Patroni, witness, or ClickHouse cluster.
 - Off-host backups and restore tests; verify the resource envelope under load.
 
@@ -84,11 +82,12 @@ accounting are bounded by TTL/disk limits.
 - BFD between APs and both controllers; AP moves the failed path to the
   survivor. Test BFD + IKE DPD/WireGuard keepalive, controller VM kill, VPP
   process kill, and underlay failure.
-- No PostgreSQL/SQLite/DB replication: each controller runs local KeyDB
-  active-active multi-master for live state/keys (async LWW; monitor NTP, test
-  split-brain, AP-local PMKSA/FT cache + reauth fallback). No witness/quorum.
-  ClickHouse local, not replicated; telemetry/accounting gap on failover is
-  accepted.
+- No Raft/PostgreSQL/SQLite/KeyDB: each controller runs local in-memory
+  DashMap for live state/keys and publishes mutations to the neighbor over mTLS
+  (versioned/idempotent, bounded retry backlog, reconnect anti-entropy; monitor
+  NTP, test split-brain, AP-local PMKSA/FT cache + reauth fallback). No
+  witness/quorum. ClickHouse local, not replicated; telemetry/accounting gap on
+  failover is accepted.
 - Test network partition/rejoin: no shared DB primary/fencing; **first join**
   only after `chronyc tracking` reports synchronized on both controllers
   (external NTP first, peer second); after joining, ongoing merges are not
@@ -130,14 +129,14 @@ and recovers from a deliberately bad config.
 
 - Curated telemetry -> OTLP -> Vector -> ClickHouse with TTL/rollups/backpressure.
 - FreeRADIUS/RadSec proxy, upstream integration, PMK/FT coordination in local
-  KeyDB so current keys survive controller restart; AP-local cache + reauth
-  fallback for failover.
+  DashMap with peer-publish; AP-local cache + reauth fallback for restart/failover
+  (optional snapshot/export for restart continuity).
 - FreeRADIUS detail/spool -> Vector -> ClickHouse for accounting (best effort;
   dedupe where practical). No custom Rust ingest pipeline.
 - Client session timeline: auth (RADIUS/hostapd), association/connection,
   disconnect reason/roam, IPv4 DHCP/lease, IPv6 DHCPv6/SLAAC/ND, with timings;
   user/current state in ClickHouse (optional Redis for live lookups), event
-  history in ClickHouse via Vector; live state/keys in KeyDB.
+  history in ClickHouse via Vector; live state/keys in DashMap.
 - RADIUS CoA/Disconnect (RFC 5176); DHCP snooping on controllers for tunneled
   VLANs; airtime telemetry (no DPI/application visibility).
 - Target: 40k clients rejoin within ~1 second; load-test FreeRADIUS/Vector/
