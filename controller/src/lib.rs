@@ -1,0 +1,229 @@
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub timestamp_ms: u64,
+    pub controller_id: String,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StateKey {
+    UserField { client: String, field: String },
+    Pmk { client: String, pmkid: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateUpdate {
+    pub key: StateKey,
+    pub value: serde_json::Value,
+    pub version: Version,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredValue {
+    value: serde_json::Value,
+    version: Version,
+    expires_at_ms: Option<u64>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// In-memory live state. Updates are LWW per key (timestamp, controller id,
+/// sequence) and queued for the peer publisher. No consensus / no persistence.
+pub struct StateStore {
+    controller_id: String,
+    map: DashMap<StateKey, StoredValue>,
+    seq: AtomicU64,
+    pending: Mutex<VecDeque<StateUpdate>>,
+}
+
+impl StateStore {
+    pub fn new(controller_id: impl Into<String>) -> Self {
+        Self {
+            controller_id: controller_id.into(),
+            map: DashMap::new(),
+            seq: AtomicU64::new(0),
+            pending: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn controller_id(&self) -> &str {
+        &self.controller_id
+    }
+
+    /// Apply a local mutation, queue it for the peer, and return the update.
+    pub fn set_local(
+        &self,
+        key: StateKey,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> StateUpdate {
+        let update = StateUpdate {
+            key,
+            value,
+            version: Version {
+                timestamp_ms: now_ms(),
+                controller_id: self.controller_id.clone(),
+                seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+            },
+            expires_at_ms,
+        };
+        self.apply_update(&update, true);
+        update
+    }
+
+    /// Apply an update received from the peer. Does not re-queue it.
+    pub fn apply_remote(&self, update: StateUpdate) -> bool {
+        self.apply_update(&update, false)
+    }
+
+    fn apply_update(&self, update: &StateUpdate, queue: bool) -> bool {
+        let should_apply = match self.map.get(&update.key) {
+            Some(existing) => update.version > existing.version,
+            None => true,
+        };
+        if should_apply {
+            self.map.insert(
+                update.key.clone(),
+                StoredValue {
+                    value: update.value.clone(),
+                    version: update.version.clone(),
+                    expires_at_ms: update.expires_at_ms,
+                },
+            );
+            if queue {
+                self.pending.lock().unwrap().push_back(update.clone());
+            }
+        }
+        should_apply
+    }
+
+    pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {
+        let entry = self.map.get(key)?;
+        if let Some(exp) = entry.expires_at_ms {
+            if exp <= at_ms {
+                return None;
+            }
+        }
+        Some(entry.value.clone())
+    }
+
+    /// Return and remove expired entries. Called periodically by the controller.
+    pub fn expire(&self, at_ms: u64) -> usize {
+        let keys: Vec<StateKey> = self
+            .map
+            .iter()
+            .filter(|e| e.expires_at_ms.map(|x| x <= at_ms).unwrap_or(false))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in &keys {
+            self.map.remove(k);
+        }
+        keys.len()
+    }
+
+    /// Drain up to `limit` queued updates for transmission to the peer.
+    pub fn drain_pending(&self, limit: usize) -> Vec<StateUpdate> {
+        let mut q = self.pending.lock().unwrap();
+        let n = q.len().min(limit);
+        q.drain(..n).collect()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Snapshot for reconnect anti-entropy (all non-expired entries).
+    pub fn snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
+        self.map
+            .iter()
+            .filter(|e| e.expires_at_ms.map(|x| x > at_ms).unwrap_or(true))
+            .map(|e| StateUpdate {
+                key: e.key().clone(),
+                value: e.value.clone(),
+                version: e.version.clone(),
+                expires_at_ms: e.expires_at_ms,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn field(client: &str, field: &str) -> StateKey {
+        StateKey::UserField {
+            client: client.into(),
+            field: field.into(),
+        }
+    }
+
+    #[test]
+    fn latest_timestamp_wins() {
+        let a = StateStore::new("a");
+        let b = StateStore::new("b");
+        let k = field("aa:bb", "ap");
+        let old = StateUpdate {
+            key: k.clone(),
+            value: json!("ap1"),
+            version: Version { timestamp_ms: 10, controller_id: "a".into(), seq: 1 },
+            expires_at_ms: None,
+        };
+        let new = StateUpdate {
+            key: k.clone(),
+            value: json!("ap2"),
+            version: Version { timestamp_ms: 20, controller_id: "b".into(), seq: 1 },
+            expires_at_ms: None,
+        };
+        a.apply_remote(old);
+        a.apply_remote(new);
+        assert_eq!(a.get(&k, 0), Some(json!("ap2")));
+        let _ = b;
+    }
+
+    #[test]
+    fn pmk_is_per_session_and_latest_wins() {
+        let s = StateStore::new("a");
+        let k1 = StateKey::Pmk { client: "aa:bb".into(), pmkid: "1".into() };
+        let k2 = StateKey::Pmk { client: "aa:bb".into(), pmkid: "2".into() };
+        s.set_local(k1.clone(), json!("pmk-old"), Some(100));
+        s.set_local(k2.clone(), json!("pmk-2"), Some(100));
+        assert_eq!(s.get(&k1, 0), Some(json!("pmk-old")));
+        assert_eq!(s.get(&k2, 0), Some(json!("pmk-2")));
+        let update = StateUpdate {
+            key: k1.clone(),
+            value: json!("pmk-new"),
+            version: Version { timestamp_ms: now_ms() + 1, controller_id: "b".into(), seq: 1 },
+            expires_at_ms: Some(200),
+        };
+        assert!(s.apply_remote(update));
+        assert_eq!(s.get(&k1, 0), Some(json!("pmk-new")));
+    }
+
+    #[test]
+    fn expires_and_queues_local_updates() {
+        let s = StateStore::new("a");
+        let k = field("aa:bb", "ipv4");
+        s.set_local(k.clone(), json!("10.0.0.2"), Some(5));
+        assert_eq!(s.pending_len(), 1);
+        assert_eq!(s.get(&k, 4), Some(json!("10.0.0.2")));
+        assert_eq!(s.get(&k, 5), None);
+        assert_eq!(s.expire(5), 1);
+        assert_eq!(s.snapshot(0).len(), 0);
+    }
+}
