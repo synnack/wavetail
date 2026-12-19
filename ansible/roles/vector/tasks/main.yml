@@ -26,19 +26,27 @@
     content: |
       data_dir: /var/lib/vector
       sources:
-        otlp:
+        otlp_grpc:
           type: opentelemetry
           grpc:
             address: 0.0.0.0:4317
           http:
-            address: 0.0.0.0:4318
+            address: 0.0.0.0:4319
           decoding:
             codec: otlp
             signal_types: [logs, metrics, traces]
+        otlp_http:
+          type: http_server
+          address: 0.0.0.0:4318
+          path: /v1/metrics
+          decoding:
+            codec: json
+          framing:
+            method: bytes
       sinks:
         file:
           type: file
-          inputs: [otlp.logs, otlp.metrics, otlp.traces]
+          inputs: [otlp_grpc.logs, otlp_grpc.metrics, otlp_grpc.traces, otlp_http]
           path: /var/lib/vector/otlp.jsonl
           encoding:
             codec: json
