@@ -36,7 +36,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cfg = load_config(&config_path)?;
 
     let listen: SocketAddr = cfg.listen.parse()?;
-    let peer: SocketAddr = cfg.peer.parse()?;
     let store = Arc::new(StateStore::new(cfg.controller_id));
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
@@ -50,6 +49,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    transport::run_peer_client(peer, &cfg.peer_name, connector, store).await?;
+    transport::run_peer_client(&cfg.peer, &cfg.peer_name, connector, store).await?;
     Ok(())
 }

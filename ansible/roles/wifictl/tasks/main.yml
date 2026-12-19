@@ -1,0 +1,58 @@
+---
+- name: Create wifictl config directory
+  ansible.builtin.file:
+    path: /etc/wifictl
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install wifictl-controller binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wifictl-controller"
+    dest: /usr/local/bin/wifictl-controller
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wifictl-controller
+
+- name: Write controller config
+  ansible.builtin.template:
+    src: controller.toml.j2
+    dest: /etc/wifictl/controller.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wifictl-controller
+
+- name: Install controller systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wifictl-controller.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wifictl controller
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/local/bin/wifictl-controller --config /etc/wifictl/controller.toml
+      Restart=on-failure
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart wifictl-controller
+
+- name: Enable and start controller service
+  ansible.builtin.systemd_service:
+    name: wifictl-controller
+    daemon_reload: true
+    enabled: true
+    state: started

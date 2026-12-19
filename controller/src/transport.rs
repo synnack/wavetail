@@ -144,7 +144,7 @@ pub async fn run_peer_server(
 
 /// Connect to the peer, send snapshot/live updates, and receive replies.
 pub async fn run_peer_client(
-    peer_addr: SocketAddr,
+    peer: &str,
     peer_name: &str,
     connector: TlsConnector,
     store: Arc<StateStore>,
@@ -152,6 +152,19 @@ pub async fn run_peer_client(
     let server_name = ServerName::try_from(peer_name.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     loop {
+        let peer_addr = match tokio::net::lookup_host(peer).await {
+            Ok(mut addrs) => match addrs.next() {
+                Some(addr) => addr,
+                None => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            },
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
         let tcp = match TcpStream::connect(peer_addr).await {
             Ok(t) => t,
             Err(_) => {
