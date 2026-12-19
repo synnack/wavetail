@@ -247,6 +247,13 @@ controller per-client unicast RA spoofed from the real router on per-client
 timers, zero throttling; known unicast RA refreshes/replies pass; IP inventory
 has a clear accuracy/privacy policy.
 
+## Future - NixOS controller
+
+Debian + Ansible is the current target. Later add a NixOS controller
+module/flake (systemd services, OpenSSL cert generation, KeyDB/ClickHouse/
+Vector/FreeRADIUS/controller binaries, no containers) as a reproducible
+alternative to the Debian playbooks. Not a blocker for the current build.
+
 ## Phase 8 - Hardening and production rollout
 
 - Security review, penetration test of API/UI/RADIUS/agent enrollment.

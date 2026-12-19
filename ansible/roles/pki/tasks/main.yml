@@ -1,0 +1,68 @@
+---
+- name: Create PKI directory
+  ansible.builtin.file:
+    path: /etc/wifictl/pki
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Generate CA key
+  ansible.builtin.command:
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/ca.key
+    creates: /etc/wifictl/pki/ca.key
+  when: inventory_hostname == 'controller0'
+
+- name: Generate CA certificate
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -x509 -new -key /etc/wifictl/pki/ca.key -sha256
+      -days {{ pki_ca_days | default(7300) }}
+      -subj /CN=wifictl-ca -out /etc/wifictl/pki/ca.crt
+      -addext basicConstraints=critical,CA:TRUE
+      -addext keyUsage=critical,keyCertSign,cRLSign
+    creates: /etc/wifictl/pki/ca.crt
+  when: inventory_hostname == 'controller0'
+
+- name: Generate controller private key
+  ansible.builtin.command:
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/controller.key
+    creates: /etc/wifictl/pki/controller.key
+
+- name: Write certificate extensions
+  ansible.builtin.copy:
+    dest: /etc/wifictl/pki/controller.ext
+    mode: "0644"
+    content: |
+      basicConstraints=CA:FALSE
+      keyUsage=critical,digitalSignature,keyEncipherment
+      extendedKeyUsage=serverAuth,clientAuth
+      subjectAltName=DNS:{{ pki_dns_name | default(inventory_hostname) }},IP:{{ ansible_facts.default_ipv4.address }}
+
+- name: Generate controller CSR
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -new -key /etc/wifictl/pki/controller.key
+      -subj /CN={{ pki_dns_name | default(inventory_hostname) }}
+      -out /etc/wifictl/pki/controller.csr
+    creates: /etc/wifictl/pki/controller.csr
+
+- name: Sign controller certificate
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509 -req -in /etc/wifictl/pki/controller.csr
+      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key -CAcreateserial
+      -out /etc/wifictl/pki/controller.crt
+      -days {{ pki_cert_days | default(7300) }} -sha256
+      -extfile /etc/wifictl/pki/controller.ext
+    creates: /etc/wifictl/pki/controller.crt
+
+- name: Set PKI file permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/wifictl/pki/ca.key, mode: "0600" }
+    - { path: /etc/wifictl/pki/ca.crt, mode: "0644" }
+    - { path: /etc/wifictl/pki/controller.key, mode: "0600" }
+    - { path: /etc/wifictl/pki/controller.crt, mode: "0644" }
