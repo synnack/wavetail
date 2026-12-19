@@ -164,6 +164,10 @@ impl StateStore {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
+    pub fn mark_clean(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+    }
+
     /// Snapshot for reconnect anti-entropy (all non-expired entries).
     pub fn snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
         self.map

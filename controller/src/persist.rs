@@ -125,6 +125,7 @@ pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> 
         store.apply_remote(update);
         loaded += 1;
     }
+    store.mark_clean();
     Ok(loaded)
 }
 
