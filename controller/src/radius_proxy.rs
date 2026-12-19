@@ -219,3 +219,167 @@ pub async fn run_radsec_proxy(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::radius::{
+        derive_pmkid, set_message_authenticator, ATTR_CALLED_STATION_ID,
+        ATTR_CALLING_STATION_ID, ATTR_EAP_MESSAGE, ATTR_USER_NAME,
+    };
+    use serde_json::json;
+    use tokio::net::UdpSocket;
+
+    fn make_request(id: u8, secret: &[u8]) -> Packet {
+        let mut p = Packet {
+            code: ACCESS_REQUEST,
+            id,
+            authenticator: [0x42; 16],
+            attrs: Vec::new(),
+        };
+        p.add(ATTR_USER_NAME, b"alice".to_vec());
+        p.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
+        p.add(ATTR_CALLED_STATION_ID, b"6e:63:f8:51:d9:51:wifictl-lab".to_vec());
+        p.add(ATTR_EAP_MESSAGE, vec![2, 1, 0, 5, 1]);
+        set_message_authenticator(&mut p, None, secret);
+        p
+    }
+
+    async fn mock_upstream(
+        accept: bool,
+        upstream_secret: &'static [u8],
+        recv: Vec<u8>,
+        send: Vec<u8>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            if req.code == ACCOUNTING_REQUEST {
+                assert!(verify_request_authenticator(&req, upstream_secret));
+                let mut resp = Packet {
+                    code: ACCOUNTING_RESPONSE,
+                    id: req.id,
+                    authenticator: [0; 16],
+                    attrs: Vec::new(),
+                };
+                sign_response_authenticator(&mut resp, &req.authenticator, upstream_secret);
+                sock.send_to(&resp.encode(), src).await.unwrap();
+                return;
+            }
+            assert!(verify_message_authenticator(&req, None, upstream_secret));
+            let mut resp = Packet {
+                code: if accept { ACCESS_ACCEPT } else { ACCESS_CHALLENGE },
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            resp.add(24, b"opaque-state".to_vec());
+            resp.add(33, b"proxy-state".to_vec());
+            if accept {
+                resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
+                replace_mppe_keys(&mut resp, upstream_secret, &req.authenticator, &recv, &send);
+            } else {
+                resp.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 6, 1, 2]);
+            }
+            set_message_authenticator(&mut resp, Some(&req.authenticator), upstream_secret);
+            sign_response_authenticator(&mut resp, &req.authenticator, upstream_secret);
+            sock.send_to(&resp.encode(), src).await.unwrap();
+        });
+        (addr, handle)
+    }
+
+    fn proxy(upstream: SocketAddr, acct_upstream: SocketAddr, store: Arc<StateStore>) -> RadiusProxy {
+        RadiusProxy {
+            upstream,
+            acct_upstream,
+            ap_secret: Arc::new(b"ap-secret".to_vec()),
+            upstream_secret: Arc::new(b"upstream-secret".to_vec()),
+            store,
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    #[tokio::test]
+    async fn access_accept_reencrypts_mppe_keys_and_captures_pmk() {
+        let recv = vec![0x11; 32];
+        let send = vec![0x22; 32];
+        let (upstream, task) = mock_upstream(true, b"upstream-secret", recv.clone(), send.clone()).await;
+        let store = Arc::new(StateStore::new("test"));
+        let p = proxy(upstream, upstream, store.clone());
+        let req = make_request(7, b"ap-secret");
+        let resp_bytes = handle_packet(&p, &req.encode()).await.expect("response");
+        task.await.unwrap();
+        let resp = Packet::parse(&resp_bytes).unwrap();
+        assert_eq!(resp.code, ACCESS_ACCEPT);
+        assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
+        assert!(verify_message_authenticator(&resp, Some(&req.authenticator), b"ap-secret"));
+        assert_eq!(resp.get(24), Some(b"opaque-state".as_slice()));
+        assert_eq!(resp.get(33), Some(b"proxy-state".as_slice()));
+        let (r, s) = extract_msk(&resp, b"ap-secret", &req.authenticator).unwrap().unwrap();
+        assert_eq!(r, recv);
+        assert_eq!(s, send);
+        let mut msk = recv.clone();
+        msk.extend_from_slice(&send);
+        let pmk = recv.clone();
+        let pmkid = derive_pmkid(&pmk, &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x51], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let hex: String = pmkid.iter().map(|b| format!("{b:02x}")).collect();
+        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: hex };
+        let stored = store.get(&key, crate::now_ms()).expect("pmk stored");
+        let expected_msk: String = msk.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(stored["pmk"], json!(hex_pmk(&pmk)));
+        assert_eq!(stored["msk"], json!(expected_msk));
+    }
+
+    fn hex_pmk(pmk: &[u8]) -> String {
+        pmk.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[tokio::test]
+    async fn access_challenge_preserves_eap_state() {
+        let (upstream, task) = mock_upstream(false, b"upstream-secret", vec![], vec![]).await;
+        let store = Arc::new(StateStore::new("test"));
+        let p = proxy(upstream, upstream, store);
+        let req = make_request(8, b"ap-secret");
+        let resp_bytes = handle_packet(&p, &req.encode()).await.expect("challenge");
+        task.await.unwrap();
+        let resp = Packet::parse(&resp_bytes).unwrap();
+        assert_eq!(resp.code, ACCESS_CHALLENGE);
+        assert_eq!(resp.get(ATTR_EAP_MESSAGE), Some([1, 1, 0, 6, 1, 2].as_slice()));
+        assert_eq!(resp.get(24), Some(b"opaque-state".as_slice()));
+        assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
+    }
+
+    #[tokio::test]
+    async fn bad_request_message_authenticator_is_dropped() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        let p = proxy(addr, addr, store);
+        let mut req = make_request(9, b"ap-secret");
+        req.attrs.last_mut().unwrap().value[0] ^= 0xff;
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn accounting_request_is_forwarded_and_resigned() {
+        let (upstream, task) = mock_upstream(true, b"upstream-secret", vec![], vec![]).await;
+        let store = Arc::new(StateStore::new("test"));
+        let p = proxy(upstream, upstream, store);
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 10,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        crate::radius::sign_request_authenticator(&mut req, b"ap-secret");
+        let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
+        task.await.unwrap();
+        let resp = Packet::parse(&resp_bytes).unwrap();
+        assert_eq!(resp.code, ACCOUNTING_RESPONSE);
+        assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
+    }
+}

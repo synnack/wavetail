@@ -172,3 +172,22 @@ pub async fn persistence_loop(url: String, store: std::sync::Arc<StateStore>, in
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_chunked_http_body() {
+        let raw = b"4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw).unwrap(), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn parses_urls_and_uint64_forms() {
+        assert_eq!(parse_url("http://127.0.0.1:8123").unwrap(), ("127.0.0.1".into(), 8123));
+        assert_eq!(as_u64_flex(Some(&serde_json::json!(42))), Some(42));
+        assert_eq!(as_u64_flex(Some(&serde_json::json!("18446744073709551615"))), Some(u64::MAX));
+        assert_eq!(as_u64_flex(Some(&serde_json::Value::Null)), None);
+    }
+}

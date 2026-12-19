@@ -197,3 +197,53 @@ pub async fn run_api_server(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_json(resp: &[u8]) -> serde_json::Value {
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        serde_json::from_slice(&resp[split + 4..]).unwrap()
+    }
+
+    fn status(resp: &[u8]) -> String {
+        String::from_utf8_lossy(resp).lines().next().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn health_is_available_to_ap_cert() {
+        let store = StateStore::new("controller0");
+        let resp = route(&store, "GET", "/health", b"", false).await;
+        assert!(status(&resp).contains("200"));
+        assert_eq!(body_json(&resp)["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn state_routes_require_controller_cert() {
+        let store = StateStore::new("controller0");
+        let set_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"},"value":"ap1"}"#;
+        let denied = route(&store, "POST", "/v1/state/set", set_body, false).await;
+        assert!(status(&denied).contains("403"));
+        let ok = route(&store, "POST", "/v1/state/set", set_body, true).await;
+        assert!(status(&ok).contains("200"));
+        let get_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"}}"#;
+        let got = route(&store, "POST", "/v1/state/get", get_body, true).await;
+        assert_eq!(body_json(&got)["value"], "ap1");
+    }
+
+    #[tokio::test]
+    async fn pmk_lookup_is_available_to_ap_cert() {
+        let store = StateStore::new("controller0");
+        let update = store.set_local(
+            StateKey::Pmk { client: "aa:bb".into(), pmkid: "deadbeef".into() },
+            serde_json::json!({"pmk": "00"}),
+            None,
+        );
+        let _ = update;
+        let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
+        let resp = route(&store, "POST", "/v1/pmk/get", body, false).await;
+        assert!(status(&resp).contains("200"));
+        assert_eq!(body_json(&resp)["value"]["pmk"], "00");
+    }
+}
