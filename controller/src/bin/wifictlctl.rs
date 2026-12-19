@@ -29,11 +29,11 @@ fn usage() -> ! {
            expire\n\
            disconnect <ap-ip> <client-mac> [port] [secret]\n\
            binding-add <ap-ip> <client-mac> <client-ip>\n\
-           ap <ap-name>                    show desired state for one AP\n\
+           ap [name]                       list AP profiles (optional name filter)\n\
            bindings                        list all MAC/IP bindings\n\
            presence                        list live radius_session records\n\
-           profiles                        list AP profiles\n\
-           pmks <client>                   list PMKs for a client (prefix match)"
+           profiles                        list AP profiles (alias for ap)\n\
+           pmk [client-prefix]             list PMKs (optional client prefix)"
     );
     std::process::exit(2);
 }
@@ -157,7 +157,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Commands that filter the local snapshot need it first.
-    if matches!(cmd.as_str(), "ap" | "bindings" | "presence" | "profiles" | "pmks") {
+    if matches!(cmd.as_str(), "ap" | "bindings" | "presence" | "profiles" | "pmk") {
         let (status, body) = http_request(&cfg, "GET", "/v1/state/snapshot", None).await?;
         if !(200..300).contains(&status) {
             println!("{body}");
@@ -174,16 +174,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let field = key["field"].as_str().unwrap_or("");
             let value = &u["value"];
             let matches = match cmd.as_str() {
-                "ap" => {
-                    let ap_name = rest.first().cloned().unwrap_or_default();
-                    field == "profile" && client == &format!("ap:{ap_name}")
+                "ap" | "profiles" => {
+                    // "ap" / "profiles" list all profiles; a name arg filters
+                    // by client == "ap:<name>".
+                    if field != "profile" {
+                        false
+                    } else {
+                        match rest.first() {
+                            None => true,
+                            Some(name) => client == &format!("ap:{name}"),
+                        }
+                    }
                 }
                 "bindings" => field == "ipv4" || field == "ipv6",
                 "presence" => field == "radius_session",
-                "profiles" => field == "profile",
-                "pmks" => {
-                    let prefix = rest.first().cloned().unwrap_or_default();
-                    kind == "pmk" && client.starts_with(&prefix)
+                "pmk" => {
+                    // "pmk" lists all PMKs; a client prefix filters. Note
+                    // multiple PMKs per client are valid (one per PMKID).
+                    match rest.first() {
+                        None => kind == "pmk",
+                        Some(prefix) => kind == "pmk" && client.starts_with(prefix.as_str()),
+                    }
                 }
                 _ => false,
             };

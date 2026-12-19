@@ -19,9 +19,10 @@ docs remain the target architecture.
     (`ReplacingMergeTree`) and loaded at startup;
   - mTLS admin API on `:7444` with controller-certificate role check; AP certs
     may call `/health` and `/v1/pmk/get` only;
-  - `wifictlctl` CLI for health/snapshot/get/set/expire plus debug views:
-  `ap <name>` (desired state), `bindings`, `presence`, `profiles`,
-  `pmks <prefix>` (all filtered from the snapshot).
+  - `wifictlctl` CLI for health/snapshot/get/set/expire plus debug views with a
+  consistent pattern — `<cmd> [prefix]` lists everything on no arg and filters
+  on a prefix arg: `ap [name]` / `profiles` (alias), `bindings`, `presence`,
+  `pmk [client-prefix]` (all filtered from the snapshot).
 - RADIUS/RadSec proxy in the controller:
   - UDP `:1812` auth, UDP `:1813` accounting, and RadSec TLS `:2083` listeners;
   - forwards Access-Request/Accounting-Request to local FreeRADIUS with
