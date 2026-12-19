@@ -9,6 +9,19 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
         .strip_prefix("http://")
         .ok_or("clickhouse_url must start with http://")?;
     let hostport = rest.split('/').next().unwrap_or(rest);
+    // Handle [::1]:port bracket notation (IPv6 literals)
+    if let Some(stripped) = hostport.strip_prefix('[') {
+        if let Some(close) = stripped.find(']') {
+            let host = &stripped[..close];
+            let port_str = &stripped[close + 1..];
+            let port = port_str
+                .strip_prefix(':')
+                .unwrap_or("8123")
+                .parse()
+                .map_err(|_| "bad port")?;
+            return Ok((host.to_string(), port));
+        }
+    }
     match hostport.rsplit_once(':') {
         Some((h, p)) => Ok((h.to_string(), p.parse().map_err(|_| "bad port")?)),
         None => Ok((hostport.to_string(), 8123)),
@@ -186,6 +199,8 @@ mod tests {
     #[test]
     fn parses_urls_and_uint64_forms() {
         assert_eq!(parse_url("http://127.0.0.1:8123").unwrap(), ("127.0.0.1".into(), 8123));
+        assert_eq!(parse_url("http://[::1]:8123").unwrap(), ("::1".into(), 8123));
+        assert_eq!(parse_url("http://[::1]").unwrap(), ("::1".into(), 8123));
         assert_eq!(as_u64_flex(Some(&serde_json::json!(42))), Some(42));
         assert_eq!(as_u64_flex(Some(&serde_json::json!("18446744073709551615"))), Some(u64::MAX));
         assert_eq!(as_u64_flex(Some(&serde_json::Value::Null)), None);

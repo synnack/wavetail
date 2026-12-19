@@ -1,9 +1,11 @@
 # wifictl fleet configuration — single source of truth
 # Contains ONLY operator decisions: which APs exist, which groups they join,
 # floor/position, and the profile definitions themselves.
-# Hardware facts (model, board, arch, mem, radios, driver, band) are
-# discovered from the APs and stored separately in ap_info.
-# When migrating to NixOS, this file becomes a Nix expression.
+# Hardware facts (model, board, arch, mem, radios, driver, band) come from ap_info.
+# tunnel_mode on each profile controls how client traffic reaches the network:
+#   "local_breakout" (default) — AP bridges directly, no controller in data path
+#   "vxlan" — plain VXLAN to controller
+#   "ipsec" — IPsec transport + VXLAN to controller (for remote/untrusted underlay)
 
 [site]
 name = "synnack-lab"
@@ -15,34 +17,34 @@ country = "NL"
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
+tunnel_mode = "vxlan"
 
 [profiles.lab-psk-5g]
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
+tunnel_mode = "vxlan"
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-auth_server = "10.255.5.44"
+tunnel_mode = "ipsec"
+auth_server = "controller0.synnack.net"
 auth_port = "1812"
 auth_secret = "wifictl-ap-secret"
-acct_server = "10.255.5.44"
+acct_server = "controller0.synnack.net"
 acct_port = "1813"
 acct_secret = "wifictl-ap-secret"
-dae_client = "10.255.5.44"
+dae_client = "controller0.synnack.net"
 dae_port = "3799"
 dae_secret = "wifictl-ap-secret"
 
 # --- AP groups ---
-# Each group assigns per-band profiles (band_2g, band_5g, band_6g).
-# The band of each radio is discovered from the AP, not declared here.
-# Extra bindings are for dedicated interfaces (e.g. separate EAP BSS).
+# Per-band profile assignment. No ipsec/tunnel here — that belongs to the profile.
 
 [groups.default]
 band_2g = "lab-psk-2g"
 band_5g = "lab-psk-5g"
-ipsec = false
 
 [[groups.default.bindings]]
 iface = "eap_radio1"
@@ -50,15 +52,15 @@ profile = "lab-eap"
 
 [[ap]]
 name = "u6plus-01"
-mgmt_ip = "10.255.5.43"
+mgmt_ip = "u6plus-01.synnack.net"
 groups = ["default"]
 
 [[ap]]
 name = "cudy-00"
-mgmt_ip = "10.255.5.33"
+mgmt_ip = "cudy-00.synnack.net"
 groups = ["default"]
 
 [[ap]]
 name = "cudy-01"
-mgmt_ip = "10.255.5.35"
+mgmt_ip = "cudy-01.synnack.net"
 groups = ["default"]

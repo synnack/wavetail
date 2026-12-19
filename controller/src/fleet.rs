@@ -27,6 +27,12 @@ pub struct Site {
 pub struct ProfileConfig {
     pub ssid: String,
     pub encryption: String,
+    /// How client traffic reaches the network:
+    ///   "local_breakout" — AP bridges directly (default)
+    ///   "vxlan" — plain VXLAN to controller (no IPsec)
+    ///   "ipsec" — IPsec transport + VXLAN to controller
+    #[serde(default)]
+    pub tunnel_mode: String,
     #[serde(default)]
     pub key: String,
     #[serde(default)]
@@ -61,8 +67,6 @@ pub struct GroupConfig {
     #[serde(default)]
     pub band_6g: Option<String>,
     #[serde(default)]
-    pub ipsec: Option<bool>,
-    #[serde(default)]
     pub bindings: Vec<Binding>,
 }
 
@@ -72,8 +76,6 @@ pub struct ApConfig {
     pub mgmt_ip: String,
     #[serde(default)]
     pub groups: Vec<String>,
-    #[serde(default)]
-    pub ipsec: Option<bool>,
     #[serde(default)]
     pub floor: Option<String>,
     #[serde(default)]
@@ -94,7 +96,6 @@ pub struct ResolvedAp {
     pub name: String,
     pub mgmt_ip: String,
     pub country: String,
-    pub ipsec: bool,
     pub floor: Option<String>,
     pub position: Option<String>,
     /// iface → profile_name for each resolved BSS
@@ -111,19 +112,6 @@ pub fn resolve_ap(
     discovered_radios: &[(String, String)], // (phy, band)
 ) -> Result<ResolvedAp, String> {
     let country = fleet.site.country.clone();
-
-    // Resolve ipsec: AP override → group → default false
-    let mut ipsec = false;
-    for group_name in &ap.groups {
-        if let Some(group) = fleet.groups.get(group_name) {
-            if let Some(g) = group.ipsec {
-                ipsec = g;
-            }
-        }
-    }
-    if let Some(a) = ap.ipsec {
-        ipsec = a;
-    }
 
     // Resolve per-interface profile bindings:
     // 1. For each discovered radio, find its band → group's band_Ng profile
@@ -169,7 +157,6 @@ pub fn resolve_ap(
         name: ap.name.clone(),
         mgmt_ip: ap.mgmt_ip.clone(),
         country,
-        ipsec,
         floor: ap.floor.clone(),
         position: ap.position.clone(),
         bindings,
@@ -219,7 +206,6 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
         let ap_entry = serde_json::json!({
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
-            "ipsec": ap.ipsec.unwrap_or(false),
             "floor": ap.floor,
             "position": ap.position,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
@@ -245,6 +231,9 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             p.insert("profile_name".into(), serde_json::json!(binding.profile));
             p.insert("ssid".into(), serde_json::json!(profile_cfg.ssid));
             p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
+            p.insert("tunnel_mode".into(), serde_json::json!(
+                if profile_cfg.tunnel_mode.is_empty() { "local_breakout".to_string() } else { profile_cfg.tunnel_mode.clone() }
+            ));
             if !profile_cfg.key.is_empty() {
                 p.insert("key".into(), serde_json::json!(profile_cfg.key));
             }
@@ -302,6 +291,7 @@ key = "hunter2"
 [profiles.lab-eap]
 ssid = "eap-ssid"
 encryption = "wpa2"
+tunnel_mode = "ipsec"
 auth_server = "10.0.0.99"
 auth_port = "1812"
 auth_secret = "s3cret"
@@ -315,7 +305,6 @@ dae_secret = "s3cret"
 [groups.default]
 band_2g = "lab-psk"
 band_5g = "lab-psk"
-ipsec = false
 
 [[groups.default.bindings]]
 iface = "eap_radio1"
@@ -355,7 +344,7 @@ groups = ["default"]
             ("phy1".to_string(), "5g".to_string()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
-        assert!(!resolved.ipsec); // from group default
+
         // band_2g=lab-psk → default_phy0 gets lab-psk
         let psk = resolved.bindings.iter().find(|b| b.iface == "default_phy0").unwrap();
         assert_eq!(psk.profile, "lab-psk");
