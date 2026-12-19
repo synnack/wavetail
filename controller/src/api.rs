@@ -163,17 +163,31 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let client = format!("ap:{}", cn);
             let at = now_ms();
             let mut profile = serde_json::Value::Null;
+            let mut profiles: Vec<serde_json::Value> = Vec::new();
             let mut ap_info = serde_json::Value::Null;
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
                     if c != &client {
                         continue;
                     }
-                    if field == "profile" {
+                    if let Some(iface) = field.strip_prefix("profile:") {
+                        // Per-interface resolved profile (from fleet.toml)
+                        let mut v = update.value.clone();
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("ifaces".into(), serde_json::json!(iface));
+                        }
+                        profiles.push(v);
+                    } else if field == "profile" {
                         profile = update.value;
                     } else if field == "ap_info" {
                         ap_info = update.value;
                     }
+                }
+            }
+            // Legacy single profile = first resolved binding (compat)
+            if profile.is_null() {
+                if let Some(first) = profiles.first() {
+                    profile = first.clone();
                 }
             }
             let assigned = !profile.is_null();
@@ -183,6 +197,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ap": cn,
                     "ap_info": ap_info,
                     "profile": profile,
+                    "profiles": profiles,
                     "profile_state": if assigned { "assigned" } else { "unassigned" },
                 }),
             )

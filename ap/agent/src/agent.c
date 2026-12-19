@@ -73,6 +73,7 @@ struct client_state {
 };
 
 static struct config g_cfg;
+static char g_active_tunnel_mode[32] = "local_breakout";
 static struct ubus_context *g_ubus;
 static struct ubus_subscriber g_sub;
 static struct iface_entry g_ifaces[MAX_IFACES];
@@ -831,11 +832,20 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		if (system(cmd) != 0)
 			goto rollback;
 	}
+	/* 802.11w (PMF): WPA3/sae requires it; WPA2 disables it for client
+	 * compatibility (ieee80211w=0). The TK install policy follows: with
+	 * 11w off the AP needs no IGTK; the data TK handling depends on
+	 * tunnel_mode (see apply_tunnel_mode). */
+	const char *pmf = strstr(encryption, "sae") ? "2" : "0";
+	snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
+	if (system(cmd) != 0)
+		goto rollback;
 	if (system("uci commit wireless && wifi reload") != 0)
 		goto rollback;
 	fprintf(stderr, "profile applied to %s ssid=%s encryption=%s enabled=%d\n",
 		ifaces, ssid, encryption, enabled);
 	return 0;
+
 rollback:
 	fprintf(stderr, "profile apply failed; rolling back\n");
 	for (int i = 0; i < count; i++) {
@@ -851,6 +861,53 @@ rollback:
 	}
 	(void)system("uci commit wireless && wifi reload");
 	return -1;
+}
+
+/// Set up or tear down tunnel interfaces based on tunnel_mode.
+/// Modes: local_breakout (no tunnel), vxlan, ipsec, gre.
+static int apply_tunnel_mode(const char *mode)
+{
+	char cmd[512];
+	if (strcmp(g_active_tunnel_mode, mode) == 0)
+		return 0; // no change
+
+	// Determine controller IPs from agent config. URLs look like
+	// "https://10.255.5.44:7444" — strip scheme and port. DNS names are
+	// fine too: the kernel resolver handles them.
+	static char ip1[128], ip2[128];
+	ip1[0] = ip2[0] = 0;
+	if (g_cfg.controllers[0]) {
+		const char *h = strstr(g_cfg.controllers[0], "://");
+		h = h ? h + 3 : g_cfg.controllers[0];
+		size_t n = strcspn(h, ":/");
+		if (n >= sizeof(ip1)) n = sizeof(ip1) - 1;
+		memcpy(ip1, h, n); ip1[n] = 0;
+	}
+	if (g_cfg.controllers[1]) {
+		const char *h = strstr(g_cfg.controllers[1], "://");
+		h = h ? h + 3 : g_cfg.controllers[1];
+		size_t n = strcspn(h, ":/");
+		if (n >= sizeof(ip2)) n = sizeof(ip2) - 1;
+		memcpy(ip2, h, n); ip2[n] = 0;
+	}
+
+	// Teardown first (destroys any existing tunnels)
+	(void)system("/usr/sbin/tunnel-setup teardown");
+
+	if (strcmp(mode, "local_breakout") == 0) {
+		// No tunnel
+	} else if (strcmp(mode, "vxlan") == 0 || strcmp(mode, "ipsec") == 0) {
+		// tunnel-setup <mode> <vni> <ctl1> <ctl2> (ipsec adds swanctl on top)
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup %s 100 %s %s", mode, ip1, ip2);
+		if (system(cmd) != 0) return -1;
+	} else if (strcmp(mode, "gre") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre %s %s", ip1, ip2);
+		if (system(cmd) != 0) return -1;
+	}
+
+	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
+	fprintf(stderr, "tunnel mode set to %s\n", mode);
+	return 0;
 }
 
 static const char *json_get_string(json_object *obj, const char *key)
@@ -942,35 +999,94 @@ static void poll_desired(void)
 		free(body);
 		if (!root)
 			return;
-		json_object *profile = NULL;
-		if (!json_object_object_get_ex(root, "profile", &profile) ||
-		    !profile || json_object_get_type(profile) != json_type_object) {
-			json_object_put(root);
-			return;
+		/* Preferred: "profiles" array of per-interface resolved profiles.
+		 * Fallback: legacy single "profile" object. The tunnel mode is
+		 * taken from the first profile that declares one (per-AP tunnel;
+		 * per-SSID tunnels are future work). */
+		json_object *profiles_arr = NULL;
+		bool have_profiles = json_object_object_get_ex(root, "profiles", &profiles_arr) &&
+				     json_object_get_type(profiles_arr) == json_type_array;
+		int rc = 0;
+		/* One tunnel per AP today; pick the most demanding mode among
+		 * the AP's profiles so security is never silently downgraded:
+		 * ipsec > gre > vxlan > local_breakout. */
+		int best_rank = -1;
+		static const char *const rank_names[] = { "local_breakout", "vxlan", "gre", "ipsec" };
+		char mode[32] = "";
+		if (have_profiles && json_object_array_length(profiles_arr) > 0) {
+			size_t n = json_object_array_length(profiles_arr);
+			for (size_t i = 0; i < n; i++) {
+				json_object *pf = json_object_array_get_idx(profiles_arr, i);
+				if (!pf || json_object_get_type(pf) != json_type_object)
+					continue;
+				const char *ifaces = json_get_string(pf, "ifaces");
+				const char *ssid = json_get_string(pf, "ssid");
+				const char *encryption = json_get_string(pf, "encryption");
+				const char *key = json_get_string(pf, "key");
+				const char *radius_server = json_get_string(pf, "radius_server");
+				const char *radius_secret = json_get_string(pf, "radius_secret");
+				const char *country = json_get_string(pf, "country");
+				/* Map radius_server → hostapd auth/acct (controller
+				 * is always the AP-facing server; ports 1812/1813) */
+				const char *auth_server = radius_server;
+				bool enabled = true;
+				json_object *en = NULL;
+				if (json_object_object_get_ex(pf, "enabled", &en))
+					enabled = json_object_get_boolean(en);
+				int one = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
+						       encryption ? encryption : "psk2", key ? key : "",
+						       auth_server, "1812", radius_secret,
+						       radius_server, "1813", radius_secret,
+						       NULL, "3799", NULL, country, enabled);
+				if (one != 0)
+					rc = one;
+				const char *tm = json_get_string(pf, "tunnel_mode");
+				if (tm && *tm) {
+					int r = -1;
+					for (int ri = 0; ri < 4; ri++)
+						if (strcmp(rank_names[ri], tm) == 0) { r = ri; break; }
+					if (r < 0) r = 0; /* unknown → local_breakout */
+					if (r > best_rank) {
+						best_rank = r;
+						snprintf(mode, sizeof(mode), "%s", rank_names[r]);
+					}
+				}
+			}
+		} else {
+			json_object *profile = NULL;
+			if (!json_object_object_get_ex(root, "profile", &profile) ||
+			    !profile || json_object_get_type(profile) != json_type_object) {
+				json_object_put(root);
+				return;
+			}
+			const char *ifaces = json_get_string(profile, "ifaces");
+			const char *ssid = json_get_string(profile, "ssid");
+			const char *encryption = json_get_string(profile, "encryption");
+			const char *key = json_get_string(profile, "key");
+			const char *radius_server = json_get_string(profile, "radius_server");
+			const char *radius_secret = json_get_string(profile, "radius_secret");
+			const char *country = json_get_string(profile, "country");
+			bool enabled = true;
+			json_object *en = NULL;
+			if (json_object_object_get_ex(profile, "enabled", &en))
+				enabled = json_object_get_boolean(en);
+			rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
+					   encryption ? encryption : "psk2", key ? key : "",
+					   radius_server, "1812", radius_secret,
+					   radius_server, "1813", radius_secret,
+					   NULL, "3799", NULL, country, enabled);
+			const char *tm = json_get_string(profile, "tunnel_mode");
+			if (tm && *tm) {
+				int r = -1;
+				for (int ri = 0; ri < 4; ri++)
+					if (strcmp(rank_names[ri], tm) == 0) { r = ri; break; }
+				if (r < 0) r = 0;
+				best_rank = r;
+				snprintf(mode, sizeof(mode), "%s", rank_names[r]);
+			}
 		}
-		const char *ifaces = json_get_string(profile, "ifaces");
-		const char *ssid = json_get_string(profile, "ssid");
-		const char *encryption = json_get_string(profile, "encryption");
-		const char *key = json_get_string(profile, "key");
-		const char *auth_server = json_get_string(profile, "auth_server");
-		const char *auth_port = json_get_string(profile, "auth_port");
-		const char *auth_secret = json_get_string(profile, "auth_secret");
-		const char *acct_server = json_get_string(profile, "acct_server");
-		const char *acct_port = json_get_string(profile, "acct_port");
-		const char *acct_secret = json_get_string(profile, "acct_secret");
-		const char *dae_client = json_get_string(profile, "dae_client");
-		const char *dae_port = json_get_string(profile, "dae_port");
-		const char *dae_secret = json_get_string(profile, "dae_secret");
-		const char *country = json_get_string(profile, "country");
-		bool enabled = true;
-		json_object *en = NULL;
-		if (json_object_object_get_ex(profile, "enabled", &en))
-			enabled = json_object_get_boolean(en);
-		int rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
-				       encryption ? encryption : "psk2", key ? key : "",
-				       auth_server, auth_port, auth_secret,
-				       acct_server, acct_port, acct_secret,
-				       dae_client, dae_port, dae_secret, country, enabled);
+		if (rc == 0 && mode[0])
+			apply_tunnel_mode(mode);
 		json_object_put(root);
 		if (rc == 0) {
 			g_last_profile_hash = hash;

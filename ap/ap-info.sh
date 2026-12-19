@@ -14,7 +14,8 @@ for phy in /sys/class/ieee80211/phy*; do
     wphy=$(iw dev $iface info 2>/dev/null | grep "^\twiphy" | awk "{print \$2}")
     [ "$wphy" = "${p#phy}" ] || continue
     info_line=$(iw dev $iface info 2>/dev/null | grep -m1 "channel")
-    freq=$(echo "$info_line" | awk "{print \$2}")
+    # channel line: "channel 36 (5180 MHz), width: 80 MHz" — take the MHz value
+    freq=$(echo "$info_line" | sed -n "s/.*(\([0-9]\{4,\}\) MHz).*/\1/p")
     width=$(echo "$info_line" | sed -n "s/.*width: \\([0-9]*\\) MHz.*/\\1/p")
     [ -n "$freq" ] && band=$freq
     [ -n "$width" ] && width_mhz=$width
@@ -38,7 +39,20 @@ for phy in /sys/class/ieee80211/phy*; do
       if [ -z "$ifaces_json" ]; then ifaces_json="$iface_entry"; else ifaces_json="$ifaces_json,$iface_entry"; fi
     done
   fi
-  entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"uci_section\":\"$radio_section\",\"channel_mhz\":\"$band\",\"width_mhz\":\"$width_mhz\",\"ifaces\":[$ifaces_json]}"
+  # Derive band from frequency: 2.4GHz ~2400-2500, 5GHz ~4900-5900, 6GHz ~5955-7135
+  radioband=""
+  if [ -n "$band" ]; then
+    case "$band" in
+      24*|25*) radioband="2g" ;;
+      4*|5[0-8]*) radioband="5g" ;;
+      59*|6*|7*) radioband="6g" ;;
+    esac
+  fi
+  # Radio down (no channel)? Fall back to the uci band hint.
+  if [ -z "$radioband" ] && [ -n "$radio_section" ]; then
+    radioband=$(uci -q get wireless.$radio_section.band 2>/dev/null)
+  fi
+  entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"uci_section\":\"$radio_section\",\"band\":\"$radioband\",\"channel_mhz\":\"$band\",\"width_mhz\":\"$width_mhz\",\"ifaces\":[$ifaces_json]}"
   if [ -z "$RADIOS" ]; then RADIOS="$entry"; else RADIOS="$RADIOS,$entry"; fi
 done
 printf "{\"model\":\"%s\",\"board\":\"%s\",\"target\":\"%s\",\"arch\":\"%s\",\"mem_kb\":%s,\"radios\":[%s],\"mgmt_ip\":\"%s\",\"floor\":null,\"position\":null,\"floorplan_assigned\":false}" \

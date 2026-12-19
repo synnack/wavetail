@@ -113,7 +113,9 @@ pub fn resolve_ap(
                     _ => None,
                 };
                 if let Some(profile_name) = band_profile {
-                    let iface = format!("default_{}", phy);
+                    // phy index → OpenWrt uci wifi-iface section: phy0 → default_radio0
+                    let idx = phy.strip_prefix("phy").unwrap_or(phy);
+                    let iface = format!("default_radio{}", idx);
                     if !ap.bindings.iter().any(|b| b.iface == iface) {
                         bindings.push(Binding { iface, profile: profile_name.to_string() });
                     }
@@ -313,8 +315,8 @@ groups = ["default"]
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
 
-        // band_2g=lab-psk → default_phy0 gets lab-psk
-        let psk = resolved.bindings.iter().find(|b| b.iface == "default_phy0").unwrap();
+        // band_2g=lab-psk → default_radio0 gets lab-psk
+        let psk = resolved.bindings.iter().find(|b| b.iface == "default_radio0").unwrap();
         assert_eq!(psk.profile, "lab-psk");
         // eap_radio1 from group's explicit binding
         let eap = resolved.bindings.iter().find(|b| b.iface == "eap_radio1").unwrap();
@@ -335,7 +337,7 @@ groups = ["default"]
         assert_eq!(n, 1);
 
         let now = crate::now_ms();
-        let psk = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_phy0".into() }, now).unwrap();
+        let psk = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() }, now).unwrap();
         assert_eq!(psk["ssid"], "lab-ssid");
         let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
         assert_eq!(eap["tunnel_mode"], "ipsec");
@@ -362,7 +364,7 @@ groups = ["default"]
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
         // No profiles resolved (no discovered radios)
-        assert!(store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_phy0".into() }, now).is_none());
+        assert!(store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() }, now).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

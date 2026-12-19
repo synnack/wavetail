@@ -55,15 +55,15 @@ profile = "lab-eap"
 
 [[ap]]
 name = "u6plus-01"
-mgmt_ip = "u6plus-01.synnack.net"
+mgmt_ip = "10.255.5.43"
 groups = ["default"]
 
 [[ap]]
 name = "cudy-00"
-mgmt_ip = "cudy-00.synnack.net"
+mgmt_ip = "10.255.5.33"
 groups = ["default"]
 
 [[ap]]
 name = "cudy-01"
-mgmt_ip = "cudy-01.synnack.net"
+mgmt_ip = "10.255.5.35"
 groups = ["default"]
