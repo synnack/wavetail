@@ -35,7 +35,7 @@
     printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wifictl/telemetry.conf') }}' > /etc/wifictl/telemetry.conf
     chmod 644 /etc/wifictl/telemetry.conf
     chown root:root /etc/wifictl/telemetry.conf
-    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/agent/files/etc/wifictl/agent.conf') }}' > /etc/wifictl/agent.conf
+    printf '%s' '{{ lookup('template', 'agent.conf.j2') }}' > /etc/wifictl/agent.conf
     chmod 644 /etc/wifictl/agent.conf
     chown root:root /etc/wifictl/agent.conf
     if [ -x /etc/init.d/wifictl-telemetry ]; then

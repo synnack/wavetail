@@ -11,7 +11,7 @@ define Package/wifictl-agent
   SECTION:=net
   CATEGORY:=Network
   TITLE:=wifictl AP control agent
-  DEPENDS:=+libubus +libubox
+  DEPENDS:=+libubus +libubox +libopenssl +libjson-c
 endef
 
 define Package/wifictl-agent/description
@@ -25,7 +25,7 @@ endef
 
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-agent \
-		$(PKG_BUILD_DIR)/agent.c -lubus -lubox
+		$(PKG_BUILD_DIR)/agent.c -lubus -lubox -lssl -lcrypto -ljson-c
 endef
 
 define Package/wifictl-agent/install

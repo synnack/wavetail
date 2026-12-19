@@ -76,7 +76,12 @@ docs remain the target architecture.
   - minimal RFC 5880 async BFD responder on UDP 3784; FRR `bfdd` on both
     controllers peers with the AP (`300ms` tx/rx, multiplier 3) and reports
     `Status: up`; stopping/restarting the agent flips both sessions
-    down/up.
+    down/up;
+  - mTLS desired-state poll (`/v1/agent/desired` using AP cert) and basic WiFi
+    profile apply via UCI (`ifaces`, `ssid`, `encryption`, `key`, `enabled`)
+    with rollback on apply failure. Verified SSID change and restore on
+    `u6plus-01`. Full profile/radio model, health gates, and broader rollback
+    are still pending.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
 
@@ -101,9 +106,9 @@ docs remain the target architecture.
   session IDs, user, MACs, framed IP, octets, terminate cause, event epoch)
   with ReplacingMergeTree dedupe; real-time presence/timeline correlation with
   DHCP/EVPN bindings is still pending.
-- Desired-state/profile distribution, BTM policy, client MAC/IP EVPN
-  bindings/Type-2 routes, automated AP VXLAN provisioning, forwarding failover
-  on BFD events, IPsec/WireGuard, BUM drop/RA multicast-to-unicast, CoA/
+- Full desired-state/profile model (radios, VLAN/tunnel modes, BTM, upgrade
+  channels), client MAC/IP EVPN bindings/Type-2 routes, IPsec/WireGuard,
+  forwarding failover on BFD events, BUM drop/RA multicast-to-unicast, CoA/
   Disconnect, OIDC/admin UI, upgrade orchestration, dashboards are not
   implemented yet.
 - Lab defaults include static shared secrets in Ansible template
@@ -114,3 +119,12 @@ docs remain the target architecture.
   or derive utilization from hostapd/other counters.
 - OpenWrt SDK full `make package/...` still triggers kmod build; use
   `ap/build-package.sh` for now.
+
+## Tests
+
+- `tests/unit.sh` runs 19 Rust unit/integration tests (state/LWW, peer sync,
+  RADIUS packet/crypto, RADIUS proxy key re-encryption/accounting/challenge,
+  API routes/roles/desired-state, persistence helpers).
+- `tests/lab-e2e.sh` runs 20 checks against the deployed lab (services, EVPN
+  BGP, BFD, VXLAN ping, AP telemetry/log ingestion, peer state sync, RADIUS
+  PAP/accounting/EAP-TLS/key capture, structured accounting).

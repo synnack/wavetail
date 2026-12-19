@@ -104,7 +104,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     Ok((method, path, body))
 }
 
-async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool) -> Vec<u8> {
+async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
@@ -143,6 +143,23 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let expired = store.expire(now_ms());
             response("200 OK", &serde_json::json!({"expired": expired}))
         }
+        ("GET", "/v1/agent/desired") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let client = format!("ap:{}", cn);
+            let at = now_ms();
+            let mut profile = serde_json::Value::Null;
+            for update in store.snapshot(at) {
+                if let StateKey::UserField { client: c, field } = &update.key {
+                    if c == &client && field == "profile" {
+                        profile = update.value;
+                        break;
+                    }
+                }
+            }
+            response("200 OK", &serde_json::json!({"ap": cn, "profile": profile}))
+        }
         ("POST", "/v1/pmk/get") => {
             let req: PmkRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -172,7 +189,7 @@ async fn handle_conn(
         .and_then(|cert| cert_cn(cert.as_ref()));
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let response = match read_request(&mut tls).await {
-        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin).await,
+        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin, cn.as_deref()).await,
         Err(e) => error_response("400 Bad Request", e),
     };
     let _ = tls.write_all(&response).await;
@@ -214,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn health_is_available_to_ap_cert() {
         let store = StateStore::new("controller0");
-        let resp = route(&store, "GET", "/health", b"", false).await;
+        let resp = route(&store, "GET", "/health", b"", false, None).await;
         assert!(status(&resp).contains("200"));
         assert_eq!(body_json(&resp)["ok"], true);
     }
@@ -223,12 +240,12 @@ mod tests {
     async fn state_routes_require_controller_cert() {
         let store = StateStore::new("controller0");
         let set_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"},"value":"ap1"}"#;
-        let denied = route(&store, "POST", "/v1/state/set", set_body, false).await;
+        let denied = route(&store, "POST", "/v1/state/set", set_body, false, Some("u6plus-01")).await;
         assert!(status(&denied).contains("403"));
-        let ok = route(&store, "POST", "/v1/state/set", set_body, true).await;
+        let ok = route(&store, "POST", "/v1/state/set", set_body, true, Some("controller0")).await;
         assert!(status(&ok).contains("200"));
         let get_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"}}"#;
-        let got = route(&store, "POST", "/v1/state/get", get_body, true).await;
+        let got = route(&store, "POST", "/v1/state/get", get_body, true, Some("controller0")).await;
         assert_eq!(body_json(&got)["value"], "ap1");
     }
 
@@ -242,8 +259,29 @@ mod tests {
         );
         let _ = update;
         let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
-        let resp = route(&store, "POST", "/v1/pmk/get", body, false).await;
+        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("u6plus-01")).await;
         assert!(status(&resp).contains("200"));
         assert_eq!(body_json(&resp)["value"]["pmk"], "00");
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ap_gets_own_desired_profile_only() {
+        let store = StateStore::new("controller0");
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile".into() },
+            serde_json::json!({"ssid": "wifictl-lab", "encryption": "psk2", "key": "secret"}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("u6plus-01")).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("200 OK"));
+        assert!(text.contains("wifictl-lab"));
+        let other = route(&store, "GET", "/v1/agent/desired", b"", false, Some("other-ap")).await;
+        assert!(String::from_utf8_lossy(&other).contains("\"profile\":null"));
     }
 }

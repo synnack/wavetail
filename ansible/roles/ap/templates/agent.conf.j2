@@ -1,0 +1,15 @@
+# wifictl-agent configuration (TOML)
+controllers = [{% for ctl in groups["controllers"] | default([]) %}"https://{{ hostvars[ctl].wifictl_ip }}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
+cert = "/etc/wifictl/pki/ap.crt"
+key = "/etc/wifictl/pki/ap.key"
+ca = "/etc/wifictl/pki/ca.crt"
+poll_interval_s = 30
+apply_profile = true
+bfd_enabled = true
+beacon_policy_enabled = true
+all_clients = false
+low_snr_threshold_dbm = -70
+interval_s = 900
+report_timeout_s = 15
+strikes = 3
+blacklist_s = 86400

@@ -20,6 +20,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#include <json-c/json.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
@@ -28,6 +32,13 @@
 #define MAX_IFACES 32
 
 struct config {
+	char *controllers[2];
+	int controller_count;
+	char *cert;
+	char *key;
+	char *ca;
+	int poll_interval_s;
+	bool apply_profile;
 	bool bfd_enabled;
 	bool beacon_policy_enabled;
 	bool all_clients;
@@ -108,6 +119,8 @@ static bool parse_bool(const char *s)
 
 static int load_config(const char *path, struct config *cfg)
 {
+	cfg->poll_interval_s = 30;
+	cfg->apply_profile = true;
 	cfg->bfd_enabled = true;
 	cfg->beacon_policy_enabled = true;
 	cfg->all_clients = false;
@@ -127,9 +140,33 @@ static int load_config(const char *path, struct config *cfg)
 		if (!eq) continue;
 		*eq++ = 0;
 		char *k = trim(s), *v = trim(eq);
-		char buf[256];
+		char buf[512];
+		if (!strcmp(k, "controllers")) {
+			char *p = v;
+			while (*p && cfg->controller_count < 2) {
+				while (*p && (*p == '[' || *p == ' ' || *p == '\t' || *p == ',')) p++;
+				if (*p == ']' || !*p) break;
+				if (*p == '"') {
+					char *start = ++p;
+					while (*p && *p != '"') p++;
+					if (*p) *p++ = 0;
+					cfg->controllers[cfg->controller_count++] = strdup(start);
+				} else {
+					char *start = p;
+					while (*p && *p != ',' && *p != ']') p++;
+					if (*p) *p++ = 0;
+					cfg->controllers[cfg->controller_count++] = strdup(trim(start));
+				}
+			}
+			continue;
+		}
 		unquote(v, buf, sizeof(buf));
-		if (!strcmp(k, "bfd_enabled")) cfg->bfd_enabled = parse_bool(buf);
+		if (!strcmp(k, "cert")) cfg->cert = strdup(buf);
+		else if (!strcmp(k, "key")) cfg->key = strdup(buf);
+		else if (!strcmp(k, "ca")) cfg->ca = strdup(buf);
+		else if (!strcmp(k, "poll_interval_s")) cfg->poll_interval_s = atoi(buf);
+		else if (!strcmp(k, "apply_profile")) cfg->apply_profile = parse_bool(buf);
+		else if (!strcmp(k, "bfd_enabled")) cfg->bfd_enabled = parse_bool(buf);
 		else if (!strcmp(k, "beacon_policy_enabled")) cfg->beacon_policy_enabled = parse_bool(buf);
 		else if (!strcmp(k, "all_clients")) cfg->all_clients = parse_bool(buf);
 		else if (!strcmp(k, "low_snr_threshold_dbm")) cfg->low_snr_threshold_dbm = atoi(buf);
@@ -565,6 +602,251 @@ static void bfd_init(void)
 	uloop_fd_add(&g_bfd_ufd, ULOOP_READ);
 }
 
+
+static uint64_t g_last_profile_hash;
+static bool g_profile_checked;
+
+static uint64_t fnv1a(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+	for (; *s; s++) {
+		h ^= (unsigned char)*s;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static char *https_get(const char *url, const char *cert, const char *key, const char *ca, size_t *out_len)
+{
+	if (strncmp(url, "https://", 8) != 0)
+		return NULL;
+	const char *p = url + 8;
+	const char *slash = strchr(p, '/');
+	char hostport[256];
+	const char *path = "/v1/agent/desired";
+	if (slash) {
+		size_t n = (size_t)(slash - p);
+		if (n >= sizeof(hostport)) return NULL;
+		memcpy(hostport, p, n);
+		hostport[n] = 0;
+		path = slash;
+	} else {
+		snprintf(hostport, sizeof(hostport), "%s", p);
+	}
+	char host[256], port[16] = "443";
+	snprintf(host, sizeof(host), "%s", hostport);
+	char *colon = strchr(host, ':');
+	if (colon) {
+		snprintf(port, sizeof(port), "%s", colon + 1);
+		*colon = 0;
+	}
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	if (!ctx) return NULL;
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+	if (!ca || SSL_CTX_load_verify_locations(ctx, ca, NULL) != 1 ||
+	    !cert || SSL_CTX_use_certificate_chain_file(ctx, cert) != 1 ||
+	    !key || SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
+		fprintf(stderr, "desired tls load failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
+		SSL_CTX_free(ctx);
+		return NULL;
+	}
+	BIO *bio = BIO_new_ssl_connect(ctx);
+	if (!bio) { SSL_CTX_free(ctx); return NULL; }
+	SSL *ssl = NULL;
+	BIO_get_ssl(bio, &ssl);
+	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+	SSL_set_tlsext_host_name(ssl, host);
+	struct in_addr v4;
+	if (inet_pton(AF_INET, host, &v4) == 1) {
+		X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+		X509_VERIFY_PARAM_set1_ip_asc(param, host);
+	} else {
+		SSL_set1_host(ssl, host);
+	}
+	BIO_set_conn_hostname(bio, hostport);
+	if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+		fprintf(stderr, "desired tls connect failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
+		BIO_free_all(bio);
+		SSL_CTX_free(ctx);
+		return NULL;
+	}
+	char req[1024];
+	int rlen = snprintf(req, sizeof(req),
+		"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
+	if (BIO_write(bio, req, rlen) != rlen) {
+		fprintf(stderr, "desired tls write failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
+		BIO_free_all(bio); SSL_CTX_free(ctx); return NULL;
+	}
+	size_t cap = 4096, len = 0;
+	char *raw = malloc(cap);
+	if (!raw) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+	for (;;) {
+		if (len + 1024 + 1 > cap) {
+			size_t ncap = cap * 2;
+			char *nr = realloc(raw, ncap);
+			if (!nr) break;
+			raw = nr; cap = ncap;
+		}
+		int n = BIO_read(bio, raw + len, (int)(cap - len - 1));
+		if (n <= 0) break;
+		len += (size_t)n;
+		if (len > 256 * 1024) break;
+	}
+	BIO_free_all(bio);
+	SSL_CTX_free(ctx);
+	raw[len] = 0;
+	char *hdr_end = strstr(raw, "\r\n\r\n");
+	if (!hdr_end || strncmp(raw, "HTTP/1.1 200", 12) != 0) {
+		free(raw);
+		return NULL;
+	}
+	char *body = strdup(hdr_end + 4);
+	free(raw);
+	if (!body) return NULL;
+	*out_len = strlen(body);
+	return body;
+}
+
+static bool safe_ifaces(const char *s)
+{
+	if (!s || !*s) return false;
+	for (const char *p = s; *p; p++) {
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == ','))
+			return false;
+	}
+	return true;
+}
+
+static bool safe_value(const char *s)
+{
+	if (!s) return false;
+	for (const char *p = s; *p; p++) {
+		if (*p == '\'' || *p == '\n' || *p == '\r')
+			return false;
+	}
+	return true;
+}
+
+static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
+{
+	char cmd[512];
+	snprintf(cmd, sizeof(cmd), "uci -q get wireless.%s.%s 2>/dev/null", iface, opt);
+	FILE *f = popen(cmd, "r");
+	if (!f) return -1;
+	if (!fgets(out, (int)outlen, f)) {
+		pclose(f);
+		return -1;
+	}
+	char *nl = strchr(out, '\n');
+	if (nl) *nl = 0;
+	pclose(f);
+	return 0;
+}
+
+static int apply_profile(const char *ifaces, const char *ssid, const char *encryption,
+			 const char *key, bool enabled)
+{
+	if (!safe_ifaces(ifaces) || !safe_value(ssid) || !safe_value(encryption) || !safe_value(key))
+		return -1;
+	char copy[256];
+	snprintf(copy, sizeof(copy), "%s", ifaces);
+	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16];
+	int count = 0;
+	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
+		if (!safe_ifaces(tok)) return -1;
+		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
+		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = 0;
+		uci_get(tok, "ssid", old_ssid[count], sizeof(old_ssid[count]));
+		uci_get(tok, "encryption", old_enc[count], sizeof(old_enc[count]));
+		uci_get(tok, "key", old_key[count], sizeof(old_key[count]));
+		uci_get(tok, "disabled", old_disabled[count], sizeof(old_disabled[count]));
+		count++;
+	}
+	if (!count) return -1;
+	char cmd[1024];
+	for (int i = 0; i < count; i++) {
+		snprintf(cmd, sizeof(cmd),
+			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
+			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
+			old_iface[i], ssid, old_iface[i], encryption,
+			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
+		if (system(cmd) != 0)
+			goto rollback;
+	}
+	if (system("uci commit wireless && wifi reload") != 0)
+		goto rollback;
+	fprintf(stderr, "profile applied to %s ssid=%s encryption=%s enabled=%d\n",
+		ifaces, ssid, encryption, enabled);
+	return 0;
+rollback:
+	fprintf(stderr, "profile apply failed; rolling back\n");
+	for (int i = 0; i < count; i++) {
+		snprintf(cmd, sizeof(cmd),
+			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
+			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
+			old_iface[i], old_ssid[i], old_iface[i], old_enc[i],
+			old_iface[i], old_key[i], old_iface[i], old_disabled[i][0] ? old_disabled[i] : "1");
+		(void)system(cmd);
+	}
+	(void)system("uci commit wireless && wifi reload");
+	return -1;
+}
+
+static const char *json_get_string(json_object *obj, const char *key)
+{
+	json_object *v = NULL;
+	if (!json_object_object_get_ex(obj, key, &v))
+		return NULL;
+	return json_object_get_string(v);
+}
+
+static void poll_desired(void)
+{
+	if (!g_cfg.controller_count || !g_cfg.apply_profile)
+		return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t len = 0;
+		char *body = https_get(g_cfg.controllers[i], g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		if (!body) {
+			fprintf(stderr, "desired GET failed: %s\n", g_cfg.controllers[i]);
+			continue;
+		}
+		uint64_t hash = fnv1a(body);
+		if (g_profile_checked && hash == g_last_profile_hash) {
+			free(body);
+			return;
+		}
+		json_object *root = json_tokener_parse(body);
+		free(body);
+		if (!root)
+			return;
+		json_object *profile = NULL;
+		if (!json_object_object_get_ex(root, "profile", &profile) ||
+		    !profile || json_object_get_type(profile) != json_type_object) {
+			json_object_put(root);
+			return;
+		}
+		const char *ifaces = json_get_string(profile, "ifaces");
+		const char *ssid = json_get_string(profile, "ssid");
+		const char *encryption = json_get_string(profile, "encryption");
+		const char *key = json_get_string(profile, "key");
+		bool enabled = true;
+		json_object *en = NULL;
+		if (json_object_object_get_ex(profile, "enabled", &en))
+			enabled = json_object_get_boolean(en);
+		int rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
+				       encryption ? encryption : "psk2", key ? key : "", enabled);
+		json_object_put(root);
+		if (rc == 0) {
+			g_last_profile_hash = hash;
+			g_profile_checked = true;
+		}
+		return;
+	}
+}
+
 static void policy_tick(struct uloop_timeout *timer);
 
 static void poll_clients(void)
@@ -604,6 +886,13 @@ static void bfd_timer_cb(struct uloop_timeout *timer)
 	uloop_timeout_set(timer, 100);
 }
 
+static void desired_timer_cb(struct uloop_timeout *timer)
+{
+	poll_desired();
+	int interval = g_cfg.poll_interval_s > 0 ? g_cfg.poll_interval_s : 30;
+	uloop_timeout_set(timer, interval * 1000);
+}
+
 int main(int argc, char **argv)
 {
 	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/agent.conf";
@@ -626,6 +915,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 
 	bfd_init();
+	static struct uloop_timeout desired_timer;
+	desired_timer.cb = desired_timer_cb;
+	uloop_timeout_set(&desired_timer, 5000);
 	static struct uloop_timeout bfd_timer;
 	bfd_timer.cb = bfd_timer_cb;
 	uloop_timeout_set(&bfd_timer, 100);
