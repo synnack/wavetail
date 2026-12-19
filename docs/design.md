@@ -1,6 +1,6 @@
 # Wi-Fi controller design (draft)
 
-Status: draft for review. No production code or playbook exists yet.
+Status: lab implementation in progress; see `docs/implementation-status.md`.
 
 ## 1. Constraints and shape
 

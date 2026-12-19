@@ -1,0 +1,87 @@
+# Implementation status (lab)
+
+This file tracks what is actually built/deployed versus planned. The design
+docs remain the target architecture.
+
+## Deployed and verified
+
+### Controllers (`controller0`, `controller1`)
+
+- Debian 13, Ansible-managed, OpenSSL CA on both controllers, controller leaf
+  certs (20y, random serials), AP leaf cert `u6plus-01` (20y, random serial,
+  clientAuth), mTLS peer links on `:7443`.
+- Rust `wifictl-controller`:
+  - in-memory `DashMap` live state with versioned LWW, TTL expiry, peer
+    snapshot/update/ack sync over mTLS;
+  - first peer join gated on `chronyc tracking` `Leap status: Normal`; after
+    joining, reconnects are not gated;
+  - local state persisted to ClickHouse `wifictl.state`
+    (`ReplacingMergeTree`) and loaded at startup;
+  - mTLS admin API on `:7444` with controller-certificate role check; AP certs
+    may call `/health` and `/v1/pmk/get` only;
+  - `wifictlctl` CLI for health/snapshot/get/set/expire.
+- RADIUS/RadSec proxy in the controller:
+  - UDP `:1812` and RadSec TLS `:2083` listeners;
+  - forwards Access-Request/Accounting-Request to local FreeRADIUS with
+    per-hop shared-secret re-signing, Message-Authenticator validation/recompute,
+    User-Password decrypt/re-encrypt, EAP/State/Proxy-State opaque forwarding;
+  - decrypts MS-MPPE-Recv/Send-Key from Access-Accept, derives PMK/PMKID from
+    Calling/Called-Station-Id, stores PMK+MSK in live state (synced/persisted),
+    re-encrypts keys for the AP shared secret.
+- FreeRADIUS on `127.0.0.1:1812/1813` behind the proxy; lab test user and
+  PAP/MS-MPPE round-trip verified with `radclient`.
+- ClickHouse (`26.8 LTS`, loopback-only, memory capped) with `wifictl` database:
+  - `otlp_metrics`, `otlp_logs`, `state`;
+- Vector 0.64 with OTLP/mTLS receiver (`:4318`, client cert required),
+  transforms to ClickHouse metrics/logs, disk buffers.
+- NTP via chrony/`ntp0.nl.net`; AP NTP fixed via UCI `sysntpd`.
+
+### AP `u6plus-01` (`10.255.5.43`)
+
+- OpenWrt 25.12.6, hostname `u6plus-01`, DHCP client, no dnsmasq/odhcpd, no
+  listeners on 53/67/547.
+- Lab Wi-Fi enabled (`wifictl-lab` / `wifictl-lab-5g`, WPA2 PSK) to exercise
+  nl80211/ubus collection.
+- `wifictl-telemetry` apk (C, single process, uloop, no inbound listener):
+  - libnl station/survey metrics (updated kernel 6.12 `nl80211.h`, HE/EHT rate
+    fields, scan time, TX duration, MPDU/FCS/airtime weight/ACK signal fields);
+  - hostapd ubus `get_status`/`get_clients` metrics (BSS/airtime/RRM/WNM/DFS,
+    per-station hostapd flags/bytes/airtime/packets/signal/RRM/ext caps);
+  - hostapd ubus notification subscription for `probe`, `auth`, `assoc`,
+    `disassoc`, `deauth`, `sta-authorized`, `beacon-report`, etc.;
+  - OTLP/HTTP protobuf push over mTLS to both controllers (`/v1/metrics` and
+    `/v1/logs`), TOML config, bounded metrics retry queue (8 batches per
+    endpoint), bounded event queue (256), idempotent `event_id`;
+  - verified events/metrics in ClickHouse on both controllers.
+- `wifictl-agent` apk (C, separate from telemetry):
+  - 11k beacon-report sampling policy via hostapd ubus:
+    low-SNR threshold `-70 dBm`, interval `900s`, timeout `15s`, 3-strike
+    blacklist `86400s`, optional `all_clients` (default false);
+  - subscribes to `beacon-report` notifications; no inbound listener.
+- Reproducible standalone apk build script:
+  `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
+
+## Known gaps / next work
+
+- High-density telemetry aggregation: current collector sends raw per-station
+  samples at the configured interval (30s in lab). Need 5-minute per-client
+  rollups / 1-5 minute per-AP rollups and retention tuning before 80k clients.
+- `wpad-openssl` reports `RADIUS: TLS not supported`; AP hostapd currently has
+  no RadSec client config. Controller RadSec listener is verified with a
+  synthetic mTLS RADIUS client; AP side needs a RadSec proxy/client (or UDP
+  RADIUS to the controller proxy as an interim).
+- Hostapd `get_clients` station metrics/events not yet exercised with a real
+  associated client; beacon-report policy not yet exercised with a client.
+- AP hostapd not yet configured for WPA2/3-Enterprise against the controller
+  RADIUS proxy; FreeRADIUS upstream is a local test user, not a real IdP.
+- Desired-state/profile distribution, BTM policy, EVPN IP bindings, BFD,
+  VXLAN/EVPN dataplane (FRR/VPP), CoA/Disconnect, OIDC/admin UI, upgrade
+  orchestration, dashboards are not implemented yet.
+- Lab defaults include static shared secrets in Ansible template
+  (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
+  replace with per-AP secrets/real upstream before production.
+- mt76 on U6+ reports huge `iw survey` busy/RX/TX counters (same values from
+  `iw survey dump`); likely driver/kernel counter issue, not parser. Investigate
+  or derive utilization from hostapd/other counters.
+- OpenWrt SDK full `make package/...` still triggers kmod build; use
+  `ap/build-package.sh` for now.
