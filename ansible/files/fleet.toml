@@ -10,9 +10,6 @@
 [site]
 name = "synnack-lab"
 country = "NL"
-radius_server = "controller0.synnack.net"
-radius_ap_secret = "wifictl-ap-secret"
-radius_upstream_secret = "wifictl-upstream-secret"
 
 # --- Named profiles ---
 
@@ -32,8 +29,8 @@ tunnel_mode = "vxlan"
 ssid = "wifictl-eap"
 encryption = "wpa2"
 tunnel_mode = "ipsec"
-upstream = "upstream-radius.example.com"
-upstream_secret = "upstream-secret"
+radius_server = "radius.example.com"
+radius_secret = "radius-secret"
 
 # --- AP groups ---
 # Per-band profile assignment. No ipsec/tunnel here — that belongs to the profile.

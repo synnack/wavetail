@@ -36,9 +36,9 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub key: String,
     #[serde(default)]
-    pub upstream: String,
+    pub radius_server: String,
     #[serde(default)]
-    pub upstream_secret: String,
+    pub radius_secret: String,
 }
 
 /// AP group: per-band profile assignment + shared policy.
@@ -223,9 +223,9 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             if !profile_cfg.key.is_empty() {
                 p.insert("key".into(), serde_json::json!(profile_cfg.key));
             }
-            if !profile_cfg.upstream.is_empty() {
-                p.insert("upstream".into(), serde_json::json!(profile_cfg.upstream));
-                p.insert("upstream_secret".into(), serde_json::json!(profile_cfg.upstream_secret));
+            if !profile_cfg.radius_server.is_empty() {
+                p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
+                p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
             p.insert("enabled".into(), serde_json::json!(true));
@@ -267,8 +267,8 @@ key = "hunter2"
 ssid = "eap-ssid"
 encryption = "wpa2"
 tunnel_mode = "ipsec"
-upstream = "10.0.0.99"
-upstream_secret = "s3cret"
+radius_server = "10.0.0.99"
+radius_secret = "s3cret"
 
 [groups.default]
 band_2g = "lab-psk"
@@ -339,7 +339,7 @@ groups = ["default"]
         assert_eq!(psk["ssid"], "lab-ssid");
         let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
         assert_eq!(eap["tunnel_mode"], "ipsec");
-        assert_eq!(eap["upstream"], "10.0.0.99");
+        assert_eq!(eap["radius_server"], "10.0.0.99");
         // fleet entry stored separately from ap_info
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
