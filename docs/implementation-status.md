@@ -107,12 +107,14 @@ docs remain the target architecture.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
 
-## Inventory additions
-
-- `cudy-ax3000-outdoor` at `10.255.5.33` (Cudy AX3000 outdoor, original
-  vendor/LuCI firmware, SSH refused, HTTP/HTTPS LuCI reachable). It is in the
-  `stock_aps` inventory group, not yet in the OpenWrt `aps` automation group
-  until converted/brought under management.
+- `cudy-00` at `10.255.5.33` (Cudy AP3000 Outdoor v1) now provisioned on
+  OpenWrt 25.12.6: stock firmware 2.2.6 accepted the Cudy-signed intermediate
+  image from the Cudy Google Drive, then the device-initramfs was flashed from
+  the intermediate OpenWrt and finally the custom sysupgrade image was applied
+  via SSH (`sysupgrade -n`). It is fully managed like `u6plus-01`: cert, mTLS
+  telemetry/agent, WPA2 lab/EAP SSIDs, NTP, VXLAN + BFD to both controllers;
+  IPsec intentionally disabled (`ap_ipsec: false`). The old `stock_aps`
+  inventory entry was replaced by `cudy-00` in `aps`.
 
 ## Known gaps / next work
 
