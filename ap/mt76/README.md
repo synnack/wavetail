@@ -1,0 +1,34 @@
+# mt7915 nokey experiment (wifictl)
+
+## What this proves (2026-12-19, on real mt7981/mt7915 hardware)
+
+With `options mt7915e wifictl_nokey=Y`:
+
+1. `mt7915_set_key()` returns `-EOPNOTSUPP` for pairwise CCMP/GCMP keys, so
+   the WTBL entry stays keyless while mac80211 keeps the key for software
+   crypto (that is how the 4-way handshake still completes: M3/M4 MIC is
+   computed by mac80211, not the firmware).
+2. **The client's encrypted data frames arrive at the AP via the keyless
+   wcid** — verified by RX packet counters on phy1-ap0 incrementing with
+   ping volume while no key exists anywhere in the driver/firmware.
+3. They arrive *encrypted* and are dropped by mac80211 (undecryptable) —
+   exactly the gre-mode contract: those frames are what the controller
+   decrypts with the PTK it derives from the PMK (which it already holds
+   from the RADIUS MSK) plus the nonces it sniffs from M1/M2 on the
+   tunnel.
+
+## Experiment artifacts
+
+- `999-wifictl-nokey.patch` — the mt7915 patch (7 lines of effect)
+- Built via OpenWrt 25.12.6 SDK as `kmod-mt7915e` replacement
+- Test: cudy-00 (sta1, 5 GHz) associated to u6plus-01 (wifictl-lab-5g)
+
+## Follow-up (controller side, no AP changes)
+
+- Controller derives PTK from stored (PMK, MSK) + nonces sniffed from
+  M1/M2 on the raw-802.11 tunnel
+- XDP/bpf_crypto_decrypt on the gretap ingress (AES-NI: ~1 GB/s/core;
+  `bpf_crypto_decrypt` kfuncs present in Debian 6.12)
+- Downlink: mac80211 sw-crypto on the AP works today (mt7981's A53 has
+  ARMv8 crypto extensions); a controller-encrypts+AP-injects path is the
+  follow-up if we want the AP fully keyless

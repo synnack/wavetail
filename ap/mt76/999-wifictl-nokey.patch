@@ -1,0 +1,36 @@
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 8eca65e..2e68d1b 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -352,6 +352,15 @@ out:
+ 	return ret;
+ }
+ 
++/* wifictl experiment: skip WTBL key programming so the firmware never
++ * installs the pairwise/IGTK keys; the controller decrypts instead.
++ * The key is still reported up (mac80211 keeps it), EAPoL still works
++ * because M1-M4 are unencrypted. */
++static bool wifictl_nokey = false;
++module_param_named(wifictl_nokey, wifictl_nokey, bool, 0644);
++MODULE_PARM_DESC(wifictl_nokey,
++		 "wifictl: decline hw key install (controller-side decryption)");
++
+ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+ 			  struct ieee80211_key_conf *key)
+@@ -373,6 +382,15 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* wifictl experiment: refuse hw install of pairwise data keys so the
++	 * firmware leaves RX undecrypted; mac80211 falls back to software
++	 * crypto for the downlink. EAPoL (M1-M4) never reaches set_key. */
++	if (wifictl_nokey && sta &&
++	    (key->cipher == WLAN_CIPHER_SUITE_CCMP ||
++	     key->cipher == WLAN_CIPHER_SUITE_GCMP) &&
++	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		return -EOPNOTSUPP;
++
+ 	/* The hardware does not support per-STA RX GTK, fallback
+ 	 * to software mode for these.
+ 	 */
