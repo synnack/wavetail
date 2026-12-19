@@ -778,7 +778,14 @@ mod tests {
         let (r2, s2) = extract_msk(&resp, ap, &req_auth).unwrap().unwrap();
         assert_eq!(r2, recv);
         assert_eq!(s2, send);
-        assert!(extract_msk(&resp, upstream, &req_auth).is_err());
+        // Decrypting with the wrong secret must NOT return the original keys.
+        // The key-length prefix is not an integrity check, so a wrong-secret
+        // decrypt usually errors (garbage length byte) but can occasionally
+        // "succeed" with a valid-looking length — the keys just won't match.
+        if let Ok(Some((wrong_r, wrong_s))) = extract_msk(&resp, upstream, &req_auth) {
+            assert_ne!(wrong_r, recv);
+            assert_ne!(wrong_s, send);
+        }
     }
 
     #[tokio::test]
