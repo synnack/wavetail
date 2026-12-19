@@ -1,0 +1,2 @@
+config wifictl-agent 'main'
+	option enabled '1'

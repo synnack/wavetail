@@ -1,0 +1,18 @@
+# wifictl-agent
+
+Tiny OpenWrt AP control agent (separate apk from `wifictl-telemetry`).
+
+Current implementation: 802.11k client beacon-report sampling policy via
+hostapd ubus:
+
+- Samples low-SNR RRM-capable clients every `interval_s` (default 900s).
+- Optional `all_clients = true`; disabled by default for high density.
+- Three-strike blacklist (`strikes`, `blacklist_s`) for missing/unusable
+  beacon reports.
+- No inbound network listener; single-process `uloop` event loop.
+
+Configuration: `/etc/wifictl/agent.conf` (TOML), service
+`/etc/init.d/wifictl-agent` (UCI `wifictl-agent.main.enabled`).
+
+Still to add: desired-state/profile apply, BTM policy, EVPN IP bindings, BFD,
+and mTLS control channel.

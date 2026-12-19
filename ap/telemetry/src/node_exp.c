@@ -289,7 +289,7 @@ static void print_bitrate(struct nlattr *bitrate_attr, const char *direction, FI
 		fprintf(stream, "wlan_station_%s_bitrate_vht_mcs{device=\"%s\",station=\"%s\"} %ju\n",
 				direction, dev, sta, (uintmax_t)nla_get_u8(rinfo[NL80211_RATE_INFO_VHT_MCS]));
 	}
-	uint8_t channel_width;
+	uint16_t channel_width;
 	if (rinfo[NL80211_RATE_INFO_320_MHZ_WIDTH]) {
 		channel_width = 320;
 	} else if (rinfo[NL80211_RATE_INFO_160_MHZ_WIDTH]) {

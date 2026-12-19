@@ -22,21 +22,29 @@
   changed_when: false
 
 - name: Install AP PKI material and telemetry config
-  ansible.builtin.raw: >-
-    set -e;
-    mkdir -p /etc/wifictl/pki;
-    chmod 700 /etc/wifictl/pki;
-    printf '%s' '{{ ap_cert_b64.content | b64decode }}' > /etc/wifictl/pki/ap.crt;
-    chmod 644 /etc/wifictl/pki/ap.crt;
-    printf '%s' '{{ ap_key_b64.content | b64decode }}' > /etc/wifictl/pki/ap.key;
-    chmod 600 /etc/wifictl/pki/ap.key;
-    printf '%s' '{{ ap_ca_b64.content | b64decode }}' > /etc/wifictl/pki/ca.crt;
-    chmod 644 /etc/wifictl/pki/ca.crt;
-    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wifictl/telemetry.conf') }}' > /etc/wifictl/telemetry.conf;
-    chmod 644 /etc/wifictl/telemetry.conf;
-    chown root:root /etc/wifictl/telemetry.conf;
+  ansible.builtin.raw: |
+    set -e
+    mkdir -p /etc/wifictl/pki
+    chmod 700 /etc/wifictl/pki
+    printf '%s' '{{ ap_cert_b64.content | b64decode }}' > /etc/wifictl/pki/ap.crt
+    chmod 644 /etc/wifictl/pki/ap.crt
+    printf '%s' '{{ ap_key_b64.content | b64decode }}' > /etc/wifictl/pki/ap.key
+    chmod 600 /etc/wifictl/pki/ap.key
+    printf '%s' '{{ ap_ca_b64.content | b64decode }}' > /etc/wifictl/pki/ca.crt
+    chmod 644 /etc/wifictl/pki/ca.crt
+    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/telemetry/files/etc/wifictl/telemetry.conf') }}' > /etc/wifictl/telemetry.conf
+    chmod 644 /etc/wifictl/telemetry.conf
+    chown root:root /etc/wifictl/telemetry.conf
+    printf '%s' '{{ lookup('file', playbook_dir + '/../ap/agent/files/etc/wifictl/agent.conf') }}' > /etc/wifictl/agent.conf
+    chmod 644 /etc/wifictl/agent.conf
+    chown root:root /etc/wifictl/agent.conf
     if [ -x /etc/init.d/wifictl-telemetry ]; then
-      uci set wifictl-telemetry.main.enabled=1;
-      uci commit wifictl-telemetry;
-      /etc/init.d/wifictl-telemetry restart;
+      uci set wifictl-telemetry.main.enabled=1
+      uci commit wifictl-telemetry
+      /etc/init.d/wifictl-telemetry restart
+    fi
+    if [ -x /etc/init.d/wifictl-agent ]; then
+      uci set wifictl-agent.main.enabled=1
+      uci commit wifictl-agent
+      /etc/init.d/wifictl-agent restart
     fi

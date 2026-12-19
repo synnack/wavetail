@@ -1,0 +1,39 @@
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=wifictl-agent
+PKG_VERSION:=0.1.0
+PKG_RELEASE:=1
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/wifictl-agent
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=wifictl AP control agent
+  DEPENDS:=+libubus +libubox
+endef
+
+define Package/wifictl-agent/description
+OpenWrt AP control agent: hostapd 11k beacon-report policy and desired-state hooks.
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-agent \
+		$(PKG_BUILD_DIR)/agent.c -lubus -lubox
+endef
+
+define Package/wifictl-agent/install
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/wifictl
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifictl-agent $(1)/usr/sbin/
+	$(INSTALL_BIN) ./files/etc/init.d/wifictl-agent $(1)/etc/init.d/
+	$(INSTALL_CONF) ./files/etc/config/wifictl-agent $(1)/etc/config/
+	$(INSTALL_CONF) ./files/etc/wifictl/agent.conf $(1)/etc/wifictl/
+endef
+
+$(eval $(call BuildPackage,wifictl-agent))

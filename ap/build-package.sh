@@ -1,0 +1,31 @@
+#!/bin/sh
+# Build a standalone wifictl AP apk without the SDK kernel/kmod build.
+# Usage: ap/build-package.sh <telemetry|agent> /path/to/openwrt-sdk
+set -eu
+
+pkg="${1:?usage: $0 <telemetry|agent> /path/to/openwrt-sdk}"
+sdk="${2:?usage: $0 <telemetry|agent> /path/to/openwrt-sdk}"
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+case "$pkg" in
+  telemetry) name=wifictl-telemetry; conf=telemetry.conf; src="$root/ap/telemetry/src/node_exp.c"; libs="-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include -I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include/libnl3" ;;
+  agent) name=wifictl-agent; conf=agent.conf; src="$root/ap/agent/src/agent.c"; libs="-lubus -lubox"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
+  *) echo "unknown package: $pkg" >&2; exit 2 ;;
+esac
+
+cc="$sdk/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc"
+stage="$root/ap/out/$pkg-root"
+out="$root/ap/out/$name-0.1.0-r1.apk"
+rm -rf "$stage"
+mkdir -p "$stage/usr/sbin" "$stage/etc/init.d" "$stage/etc/config" "$stage/etc/wifictl"
+"$cc" -O2 $inc -o "$stage/usr/sbin/$name" "$src" -L"$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/lib" $libs
+cp "$root/ap/$pkg/files/etc/init.d/$name" "$stage/etc/init.d/"
+cp "$root/ap/$pkg/files/etc/config/$name" "$stage/etc/config/"
+cp "$root/ap/$pkg/files/etc/wifictl/$conf" "$stage/etc/wifictl/"
+chmod 755 "$stage/usr/sbin/$name" "$stage/etc/init.d/$name"
+chmod 644 "$stage/etc/wifictl/$conf" "$stage/etc/config/$name"
+"$sdk/staging_dir/host/bin/apk" mkpkg \
+  --info "name:$name" --info "version:0.1.0-r1" \
+  --info "description:wifictl AP $pkg" --info "arch:aarch64_cortex-a53" \
+  --info "license:GPL-3.0-only" --info "origin:$name" \
+  --files "$stage" --output "$out"
+echo "$out"
