@@ -16,6 +16,9 @@
   bridge, verifies the agent reports it to the controller and FRR originates /
   the peer controller installs the Type-2 MAC/IP route, then removes the
   temporary neighbor.
+- `tests/lab-failure.sh` — failure-injection: BFD down/up on AP agent
+  stop/start, FreeRADIUS spool catch-up after Vector restart, controller
+  restart key retention, peer state availability after restart.
 
 Run:
 
@@ -24,4 +27,5 @@ Run:
 ./tests/lab-e2e.sh
 ./tests/lab-desired-state.sh
 ./tests/lab-binding-report.sh
+./tests/lab-failure.sh
 ```

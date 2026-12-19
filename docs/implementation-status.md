@@ -185,3 +185,5 @@ docs remain the target architecture.
   PAP/accounting/EAP-TLS/key capture, structured accounting).
 - `tests/lab-desired-state.sh` verifies AP mTLS desired-state SSID
   apply/restore and live hostapd SSID update.
+- `tests/lab-failure.sh` verifies BFD failover, FreeRADIUS spool catch-up,
+  controller restart key retention, and peer state availability.

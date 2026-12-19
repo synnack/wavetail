@@ -386,3 +386,135 @@ mod tests {
         assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
     }
 }
+
+#[cfg(test)]
+mod radsec_tests {
+    use super::*;
+    use crate::radius::{
+        set_message_authenticator, sign_response_authenticator, verify_response_authenticator,
+        Packet, ACCESS_ACCEPT, ACCESS_REQUEST, ATTR_USER_NAME,
+    };
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    fn gen_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = dir.join("pki");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_crt = dir.join("ca.crt");
+        let srv_key = dir.join("srv.key");
+        let srv_csr = dir.join("srv.csr");
+        let srv_crt = dir.join("srv.crt");
+        let ext = dir.join("ext.cnf");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().to_string();
+        for cmd in [
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&ca_key)),
+            format!("openssl req -x509 -new -key {} -subj /CN=test-ca -days 30 -out {} -addext basicConstraints=critical,CA:TRUE", s(&ca_key), s(&ca_crt)),
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&srv_key)),
+            format!("openssl req -new -key {} -subj /CN=localhost -out {}", s(&srv_key), s(&srv_csr)),
+            format!("openssl x509 -req -in {} -CA {} -CAkey {} -set_serial 0x99 -days 30 -sha256 -extfile {} -out {}", s(&srv_csr), s(&ca_crt), s(&ca_key), s(&ext), s(&srv_crt)),
+        ] {
+            let mut it = cmd.split_whitespace();
+            let prog = it.next().unwrap();
+            let mut c = std::process::Command::new(prog);
+            for a in it { c.arg(a); }
+            assert!(c.status().unwrap().success(), "{cmd}");
+        }
+        (ca_crt, srv_crt, srv_key)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn radsec_roundtrip_via_handle_packet() {
+        let tmp = std::env::temp_dir().join(format!("radsec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (ca, cert, key) = gen_certs(&tmp);
+
+        // Mock upstream
+        let mock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let upstream_secret = Arc::new(b"upstream".to_vec());
+        let recv = vec![0x11u8; 32];
+        let send = vec![0x22u8; 32];
+        let us = upstream_secret.clone();
+        let r = recv.clone();
+        let snd = send.clone();
+        let mock_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = mock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut resp = Packet {
+                code: ACCESS_ACCEPT,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            resp.add(ATTR_USER_NAME, b"alice".to_vec());
+            crate::radius::replace_mppe_keys(&mut resp, &us, &req.authenticator, &r, &snd);
+            set_message_authenticator(&mut resp, Some(&req.authenticator), &us);
+            sign_response_authenticator(&mut resp, &req.authenticator, &us);
+            mock.send_to(&resp.encode(), src).await.unwrap();
+        });
+
+        let store = Arc::new(StateStore::new("radsec-test"));
+        let proxy = RadiusProxy {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            ap_secret: Arc::new(b"ap".to_vec()),
+            upstream_secret,
+            store,
+            timeout: Duration::from_secs(2),
+        };
+
+        let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let radsec_addr = listener.local_addr().unwrap();
+        let acceptor2 = acceptor.clone();
+        let proxy2 = proxy.clone();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_radsec_conn(stream, acceptor2, proxy2).await;
+        });
+
+        // Client: connect via TLS, send Access-Request, read response
+        let connector = TlsConnector::from(crate::transport::client_config(&cert, &key, &ca).unwrap());
+        let tcp = TcpStream::connect(radsec_addr).await.unwrap();
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        let mut req = Packet {
+            code: ACCESS_REQUEST,
+            id: 42,
+            authenticator: [0x42; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        crate::radius::set_message_authenticator(&mut req, None, b"ap");
+        let encoded = req.encode();
+        tls.write_all(&encoded).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut hdr = [0u8; 4];
+        tls.read_exact(&mut hdr).await.unwrap();
+        let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut pkt = vec![0u8; len];
+        pkt[..4].copy_from_slice(&hdr);
+        if len > 4 {
+            tls.read_exact(&mut pkt[4..]).await.unwrap();
+        }
+
+        let resp = Packet::parse(&pkt).unwrap();
+        assert_eq!(resp.code, ACCESS_ACCEPT);
+        let (r2, s2) = extract_msk(&resp, b"ap", &req.authenticator).unwrap().unwrap();
+        assert_eq!(r2, recv);
+        assert_eq!(s2, send);
+
+        srv.abort();
+        mock_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

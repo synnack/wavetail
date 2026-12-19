@@ -22,6 +22,9 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Once joined, reconnects are not gated on NTP status; clock divergence is
 /// monitored/alerted separately.
 pub fn ntp_synced() -> bool {
+    if let Ok(v) = std::env::var("WIFICTL_FAKE_NTP_SYNCED") {
+        return v == "1" || v == "true";
+    }
     let Ok(output) = std::process::Command::new("chronyc").arg("tracking").output() else {
         return false;
     };
@@ -143,7 +146,7 @@ pub async fn run_peer_server(
             let Ok(tls) = acceptor.accept(tcp).await else { return };
             joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);
-            let mut poll = interval(Duration::from_millis(100));
+            let mut poll = interval(Duration::from_millis(10));
             loop {
                 tokio::select! {
                     frame = read_frame(&mut reader) => {
@@ -160,6 +163,7 @@ pub async fn run_peer_server(
                     }
                     _ = poll.tick() => {
                         for update in store.drain_pending(256) {
+                            eprintln!("[srv] pushing seq={} to client", update.version.seq);
                             if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { return; }
                         }
                     }
@@ -219,7 +223,7 @@ pub async fn run_peer_client(
                 break;
             }
         }
-        let mut poll = interval(Duration::from_millis(100));
+        let mut poll = interval(Duration::from_millis(10));
         loop {
             tokio::select! {
                 frame = read_frame(&mut reader) => {
@@ -242,5 +246,132 @@ pub async fn run_peer_client(
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+    use std::env;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    pub(crate) fn test_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = dir.join("pki");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_crt = dir.join("ca.crt");
+        let srv_key = dir.join("server.key");
+        let srv_csr = dir.join("server.csr");
+        let srv_crt = dir.join("server.crt");
+        let ext = dir.join("ext.cnf");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
+        let s2v = |v: &str| v.to_string();
+        let p2s = |p: &std::path::Path| p.to_string_lossy().to_string();
+        run("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out", &[p2s(&ca_key)]);
+        run("openssl req -x509 -new -key", &[p2s(&ca_key), s2v("-subj"), s2v("/CN=test-ca"), s2v("-days"), s2v("30"), s2v("-out"), p2s(&ca_crt), s2v("-addext"), s2v("basicConstraints=critical,CA:TRUE")]);
+        run("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out", &[p2s(&srv_key)]);
+        run("openssl req -new -key", &[p2s(&srv_key), s2v("-subj"), s2v("/CN=localhost"), s2v("-out"), p2s(&srv_csr)]);
+        run("openssl x509 -req -in", &[p2s(&srv_csr), s2v("-CA"), p2s(&ca_crt), s2v("-CAkey"), p2s(&ca_key), s2v("-set_serial"), s2v("0x1234"), s2v("-days"), s2v("30"), s2v("-sha256"), s2v("-extfile"), p2s(&ext), s2v("-out"), p2s(&srv_crt)]);
+        (ca_crt, srv_crt, srv_key)
+    }
+
+    fn run(cmd: &str, args: &[String]) {
+        let mut it = cmd.split_whitespace();
+        let prog = it.next().unwrap();
+        let mut c = std::process::Command::new(prog);
+        for a in it {
+            c.arg(a);
+        }
+        for a in args {
+            c.arg(a);
+        }
+        let st = c.status().unwrap();
+        assert!(st.success(), "{cmd:?} failed");
+    }
+
+    #[tokio::test]
+    async fn peer_server_syncs_updates_between_two_stores() {
+        let tmp = tempfile_dir();
+        let (ca, cert, key) = test_certs(&tmp);
+        env::set_var("WIFICTL_FAKE_NTP_SYNCED", "1");
+        let joined = Arc::new(AtomicBool::new(false));
+        let a = Arc::new(StateStore::new("a"));
+        let b = Arc::new(StateStore::new("b"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let server_cfg = server_config(&cert, &key, &ca).unwrap();
+        let client_cfg = client_config(&cert, &key, &ca).unwrap();
+
+        let srv_store = a.clone();
+        let srv_joined = joined.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(e) = run_peer_server(addr, server_cfg.into(), srv_store, srv_joined).await {
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let cli_store = b.clone();
+        let cli_joined = joined.clone();
+        let name = "localhost".to_string();
+        let client_handle = tokio::spawn(async move {
+            run_peer_client_inner(addr, name, client_cfg.into(), cli_store, cli_joined).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let k = StateKey::UserField { client: "aa:bb".into(), field: "ap".into() };
+        a.set_local(k.clone(), serde_json::json!("ap1"), None);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(b.get(&k, crate::now_ms()), Some(serde_json::json!("ap1")));
+
+        client_handle.abort();
+        handle.abort();
+        env::remove_var("WIFICTL_FAKE_NTP_SYNCED");
+    }
+
+    async fn run_peer_client_inner(
+        addr: SocketAddr,
+        name: String,
+        connector: tokio_rustls::TlsConnector,
+        store: Arc<StateStore>,
+        joined: Arc<AtomicBool>,
+    ) {
+        let server_name = ServerName::try_from(name).unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        joined.store(true, Ordering::SeqCst);
+        let (mut reader, mut _writer) = tokio::io::split(tls);
+        for msg in PeerSync::on_connect(&store, crate::now_ms()) {
+            let _ = write_frame(&mut _writer, &msg).await;
+        }
+        loop {
+            match read_frame(&mut reader).await {
+                Ok(Some(msg)) => { PeerSync::handle(&store, msg, crate::now_ms()); }
+                _ => return,
+            }
+        }
+    }
+
+    pub(crate) fn test_root_store(ca: &std::path::Path) -> Result<tokio_rustls::rustls::RootCertStore, String> {
+        load_roots(ca)
+    }
+
+    pub(crate) fn test_load_certs(path: &std::path::Path) -> Result<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>, String> {
+        load_certs(path)
+    }
+
+    pub(crate) fn test_load_key(path: &std::path::Path) -> Result<tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>, String> {
+        load_key(path)
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("wifictl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 }

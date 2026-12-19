@@ -250,3 +250,66 @@ mod tests {
         assert_eq!(s.snapshot(0).len(), 0);
     }
 }
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_excludes_expired() {
+        let s = StateStore::new("a");
+        let k1 = StateKey::UserField { client: "x".into(), field: "alive".into() };
+        let k2 = StateKey::UserField { client: "x".into(), field: "dead".into() };
+        s.set_local(k1.clone(), json!("v"), Some(now_ms() + 60_000));
+        s.set_local(k2.clone(), json!("v"), Some(now_ms() - 1));
+        let snap = s.snapshot(now_ms());
+        let keys: Vec<_> = snap.iter().map(|u| &u.key).collect();
+        assert!(keys.contains(&&k1));
+        assert!(!keys.contains(&&k2));
+    }
+
+    #[test]
+    fn drain_pending_clears_queue() {
+        let s = StateStore::new("a");
+        let k = StateKey::UserField { client: "x".into(), field: "f".into() };
+        s.set_local(k.clone(), json!("1"), None);
+        s.set_local(k.clone(), json!("2"), None);
+        assert_eq!(s.pending_len(), 2);
+        let drained = s.drain_pending(10);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(s.pending_len(), 0);
+    }
+
+    #[test]
+    fn lww_tiebreaks_by_controller_id_then_seq() {
+        let s = StateStore::new("z"); // "z" > "a" alphabetically
+        let k = StateKey::UserField { client: "x".into(), field: "f".into() };
+        let old = StateUpdate {
+            key: k.clone(),
+            value: json!("from-a"),
+            version: Version { timestamp_ms: 100, controller_id: "a".into(), seq: 99 },
+            expires_at_ms: None,
+        };
+        let new = StateUpdate {
+            key: k.clone(),
+            value: json!("from-z"),
+            version: Version { timestamp_ms: 100, controller_id: "z".into(), seq: 1 },
+            expires_at_ms: None,
+        };
+        s.apply_remote(old);
+        s.apply_remote(new);
+        assert_eq!(s.get(&k, 0), Some(json!("from-z")));
+    }
+
+    #[test]
+    fn multiple_clients_dont_interfere() {
+        let s = StateStore::new("a");
+        let k1 = StateKey::UserField { client: "aa".into(), field: "ap".into() };
+        let k2 = StateKey::UserField { client: "bb".into(), field: "ap".into() };
+        s.set_local(k1.clone(), json!("ap-aa"), None);
+        s.set_local(k2.clone(), json!("ap-bb"), None);
+        assert_eq!(s.get(&k1, 0), Some(json!("ap-aa")));
+        assert_eq!(s.get(&k2, 0), Some(json!("ap-bb")));
+    }
+}

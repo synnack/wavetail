@@ -361,3 +361,97 @@ mod agent_tests {
         assert!(String::from_utf8_lossy(&other).contains("\"profile\":null"));
     }
 }
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    fn parse(data: &[u8]) -> Result<(String, String, Vec<u8>), String> {
+        // expose read_request logic without TLS by testing the parser inline
+        let header_end = data.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no header end")?;
+        let header = String::from_utf8_lossy(&data[..header_end]).to_string();
+        let mut lines = header.split("\r\n");
+        let first = lines.next().ok_or("empty")?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next().ok_or("no method")?.to_string();
+        let path = parts.next().ok_or("no path")?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().map_err(|_| "bad length")?;
+                }
+            }
+        }
+        let body = data[header_end + 4..].to_vec();
+        Ok((method, path, body))
+    }
+
+    #[test]
+    fn parses_get_with_no_body() {
+        let (method, path, body) = parse(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/health");
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn parses_post_with_body() {
+        let raw = b"POST /v1/state/get HTTP/1.1\r\nContent-Length: 7\r\n\r\n{\"k\":1}";
+        let (method, path, body) = parse(raw).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/state/get");
+        assert_eq!(body, b"{\"k\":1}");
+    }
+
+    #[test]
+    fn header_case_insensitive_content_length() {
+        let raw = b"POST /x HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc";
+        let (_, _, body) = parse(raw).unwrap();
+        assert_eq!(body, b"abc");
+    }
+
+    #[test]
+    fn missing_header_end_is_error() {
+        assert!(parse(b"GET /x HTTP/1.1\r\nHost: x\r\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod desired_state_tests {
+    use super::*;
+    use crate::StateKey;
+
+    #[tokio::test]
+    async fn desired_profile_includes_all_fields() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ssid": "net1", "encryption": "psk2", "key": "hunter2", "enabled": true}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let body = String::from_utf8_lossy(&resp);
+        for needle in ["net1", "psk2", "hunter2", "default_radio0", "enabled"] {
+            assert!(body.contains(needle), "missing {needle} in {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_ap_gets_null_profile() {
+        let store = StateStore::new("ctl");
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ghost"), None).await;
+        let body = String::from_utf8_lossy(&resp);
+        assert!(body.contains("\"profile\":null"), "got: {body}");
+    }
+
+    #[tokio::test]
+    async fn admin_cert_can_set_profile() {
+        let store = StateStore::new("ctl");
+        let body = br#"{"key":{"kind":"user_field","client":"ap:x","field":"profile"},"value":{"ssid":"s"}}"#;
+        let resp = route(&store, "POST", "/v1/state/set", body, true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200"));
+        let get = route(&store, "GET", "/v1/agent/desired", b"", false, Some("x"), None).await;
+        assert!(String::from_utf8_lossy(&get).contains("\"ssid\":\"s\""));
+    }
+}

@@ -191,3 +191,30 @@ mod tests {
         assert_eq!(as_u64_flex(Some(&serde_json::Value::Null)), None);
     }
 }
+
+#[cfg(test)]
+mod roundtrip_tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+
+    fn clickhouse_url() -> Option<String> {
+        std::env::var("WIFICTL_TEST_CLICKHOUSE").ok()
+    }
+
+    #[tokio::test]
+    async fn flush_and_load_round_trip() {
+        let Some(url) = clickhouse_url() else {
+            eprintln!("skipping: set WIFICTL_TEST_CLICKHOUSE to run");
+            return;
+        };
+        let store = std::sync::Arc::new(StateStore::new("test-ctl"));
+        let key = StateKey::UserField { client: "rt:aa".into(), field: "ap".into() };
+        store.set_local(key.clone(), serde_json::json!("ap-rt"), None);
+        flush_state(&url, &store).await.expect("flush");
+
+        let store2 = std::sync::Arc::new(StateStore::new("test-ctl2"));
+        let loaded = load_state(&url, &store2).await.expect("load");
+        assert!(loaded > 0);
+        assert_eq!(store2.get(&key, crate::now_ms()), Some(serde_json::json!("ap-rt")));
+    }
+}
