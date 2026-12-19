@@ -19,7 +19,9 @@ docs remain the target architecture.
     (`ReplacingMergeTree`) and loaded at startup;
   - mTLS admin API on `:7444` with controller-certificate role check; AP certs
     may call `/health` and `/v1/pmk/get` only;
-  - `wifictlctl` CLI for health/snapshot/get/set/expire.
+  - `wifictlctl` CLI for health/snapshot/get/set/expire plus debug views:
+  `ap <name>` (desired state), `bindings`, `presence`, `profiles`,
+  `pmks <prefix>` (all filtered from the snapshot).
 - RADIUS/RadSec proxy in the controller:
   - UDP `:1812` auth, UDP `:1813` accounting, and RadSec TLS `:2083` listeners;
   - forwards Access-Request/Accounting-Request to local FreeRADIUS with
@@ -49,6 +51,12 @@ docs remain the target architecture.
   service (VNI 100, static flood FDB entries to both controller VTEPs,
   `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
   including a 1472-byte payload.
+- The desired-state profile schema now includes RADIUS/DAS fields
+  (`auth_server`, `auth_port`, `auth_secret`, `acct_server`, `acct_port`,
+  `acct_secret`, `dae_client`, `dae_port`, `dae_secret`); `apply_profile`
+  sets them via UCI on the target BSS, so the controller fully configures
+  hostapd (SSID/encryption/key + RADIUS auth/acct + DAS) for enterprise
+  BSSes through the same mTLS channel. Verified live on `cudy-00`.
 - The AP VXLAN/bridge interface names and VNI are per-AP variables now
   (`ap_bridge`, `ap_vxlan_if`, `ap_vni`, `ap_binding_iface`), defaulting to
   `br100`/`vxlan100`/100 so per-site layouts can differ without forking

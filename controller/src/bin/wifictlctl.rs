@@ -28,7 +28,12 @@ fn usage() -> ! {
            set-pmk <client> <pmkid> <json-value> [ttl-ms]\n\
            expire\n\
            disconnect <ap-ip> <client-mac> [port] [secret]\n\
-           binding-add <ap-ip> <client-mac> <client-ip>"
+           binding-add <ap-ip> <client-mac> <client-ip>\n\
+           ap <ap-name>                    show desired state for one AP\n\
+           bindings                        list all MAC/IP bindings\n\
+           presence                        list live radius_session records\n\
+           profiles                        list AP profiles\n\
+           pmks <client>                   list PMKs for a client (prefix match)"
     );
     std::process::exit(2);
 }
@@ -147,6 +152,51 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("{body}");
         if !(200..300).contains(&status) {
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Commands that filter the local snapshot need it first.
+    if matches!(cmd.as_str(), "ap" | "bindings" | "presence" | "profiles" | "pmks") {
+        let (status, body) = http_request(&cfg, "GET", "/v1/state/snapshot", None).await?;
+        if !(200..300).contains(&status) {
+            println!("{body}");
+            std::process::exit(1);
+        }
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let rest: Vec<String> = args.collect();
+        let updates = v["updates"].as_array().cloned().unwrap_or_default();
+        let mut rows: Vec<String> = Vec::new();
+        for u in &updates {
+            let key = &u["key"];
+            let kind = key["kind"].as_str().unwrap_or("");
+            let client = key["client"].as_str().unwrap_or("");
+            let field = key["field"].as_str().unwrap_or("");
+            let value = &u["value"];
+            let matches = match cmd.as_str() {
+                "ap" => {
+                    let ap_name = rest.first().cloned().unwrap_or_default();
+                    field == "profile" && client == &format!("ap:{ap_name}")
+                }
+                "bindings" => field == "ipv4" || field == "ipv6",
+                "presence" => field == "radius_session",
+                "profiles" => field == "profile",
+                "pmks" => {
+                    let prefix = rest.first().cloned().unwrap_or_default();
+                    kind == "pmk" && client.starts_with(&prefix)
+                }
+                _ => false,
+            };
+            if matches {
+                rows.push(serde_json::to_string_pretty(u).unwrap_or_default());
+            }
+        }
+        if rows.is_empty() {
+            println!("(none)");
+        } else {
+            for r in rows {
+                println!("{r}");
+            }
         }
         return Ok(());
     }

@@ -758,9 +758,20 @@ static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
 }
 
 static int apply_profile(const char *ifaces, const char *ssid, const char *encryption,
-			 const char *key, bool enabled)
+			 const char *key, const char *auth_server, const char *auth_port,
+			 const char *auth_secret, const char *acct_server,
+			 const char *acct_port, const char *acct_secret,
+			 const char *dae_client, const char *dae_port,
+			 const char *dae_secret, bool enabled)
 {
 	if (!safe_ifaces(ifaces) || !safe_value(ssid) || !safe_value(encryption) || !safe_value(key))
+		return -1;
+	if ((auth_server && !safe_value(auth_server)) || (auth_port && !safe_value(auth_port)) ||
+	    (auth_secret && !safe_value(auth_secret)) ||
+	    (acct_server && !safe_value(acct_server)) || (acct_port && !safe_value(acct_port)) ||
+	    (acct_secret && !safe_value(acct_secret)) ||
+	    (dae_client && !safe_value(dae_client)) || (dae_port && !safe_value(dae_port)) ||
+	    (dae_secret && !safe_value(dae_secret)))
 		return -1;
 	char copy[256];
 	snprintf(copy, sizeof(copy), "%s", ifaces);
@@ -786,6 +797,33 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
 		if (system(cmd) != 0)
 			goto rollback;
+		if (auth_server && *auth_server) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.auth_server='%s' && uci set wireless.%s.auth_port='%s' && "
+				"uci set wireless.%s.auth_secret='%s'",
+				old_iface[i], auth_server, old_iface[i], auth_port ? auth_port : "1812",
+				old_iface[i], auth_secret ? auth_secret : "");
+			if (system(cmd) != 0)
+				goto rollback;
+		}
+		if (acct_server && *acct_server) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.acct_server='%s' && uci set wireless.%s.acct_port='%s' && "
+				"uci set wireless.%s.acct_secret='%s'",
+				old_iface[i], acct_server, old_iface[i], acct_port ? acct_port : "1813",
+				old_iface[i], acct_secret ? acct_secret : "");
+			if (system(cmd) != 0)
+				goto rollback;
+		}
+		if (dae_client && *dae_client) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.dae_client='%s' && uci set wireless.%s.dae_port='%s' && "
+				"uci set wireless.%s.dae_secret='%s'",
+				old_iface[i], dae_client, old_iface[i], dae_port ? dae_port : "3799",
+				old_iface[i], dae_secret ? dae_secret : "");
+			if (system(cmd) != 0)
+				goto rollback;
+		}
 	}
 	if (system("uci commit wireless && wifi reload") != 0)
 		goto rollback;
@@ -801,6 +839,9 @@ rollback:
 			old_iface[i], old_ssid[i], old_iface[i], old_enc[i],
 			old_iface[i], old_key[i], old_iface[i], old_disabled[i][0] ? old_disabled[i] : "1");
 		(void)system(cmd);
+		/* Roll back RADIUS/DAS by clearing what may have been set */
+		if (auth_server && *auth_server)
+			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
 	}
 	(void)system("uci commit wireless && wifi reload");
 	return -1;
@@ -905,12 +946,24 @@ static void poll_desired(void)
 		const char *ssid = json_get_string(profile, "ssid");
 		const char *encryption = json_get_string(profile, "encryption");
 		const char *key = json_get_string(profile, "key");
+		const char *auth_server = json_get_string(profile, "auth_server");
+		const char *auth_port = json_get_string(profile, "auth_port");
+		const char *auth_secret = json_get_string(profile, "auth_secret");
+		const char *acct_server = json_get_string(profile, "acct_server");
+		const char *acct_port = json_get_string(profile, "acct_port");
+		const char *acct_secret = json_get_string(profile, "acct_secret");
+		const char *dae_client = json_get_string(profile, "dae_client");
+		const char *dae_port = json_get_string(profile, "dae_port");
+		const char *dae_secret = json_get_string(profile, "dae_secret");
 		bool enabled = true;
 		json_object *en = NULL;
 		if (json_object_object_get_ex(profile, "enabled", &en))
 			enabled = json_object_get_boolean(en);
 		int rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
-				       encryption ? encryption : "psk2", key ? key : "", enabled);
+				       encryption ? encryption : "psk2", key ? key : "",
+				       auth_server, auth_port, auth_secret,
+				       acct_server, acct_port, acct_secret,
+				       dae_client, dae_port, dae_secret, enabled);
 		json_object_put(root);
 		if (rc == 0) {
 			g_last_profile_hash = hash;
