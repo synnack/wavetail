@@ -48,8 +48,14 @@ docs remain the target architecture.
   `kmod-vxlan`/`ip-full`/`ip-bridge` and a persistent `/etc/init.d/wifictl-vxlan`
   service (VNI 100, static flood FDB entries to both controller VTEPs,
   `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
-  including a 1472-byte payload. No client MAC/IP EVPN bindings or FRR Type-2
-  routes exist yet.
+  including a 1472-byte payload.
+- EVPN client binding registry API/CLI: `wifictlctl binding-add` (and
+  `POST /v1/agent/binding` for AP/admin certs) stores MAC/IP/AP state, programs
+  local FDB/neighbor entries on the controller registry port, and FRR
+  originates Type-2 MAC/IP routes to the peer controller, which installs
+  remote VTEP FDB/neighbor entries. Verified end-to-end in `tests/lab-e2e.sh`.
+  AP-agent auto-reporting and the forwarding path for client traffic via the
+  registry port still need work (the current lab registry port is local-only).
 - Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
   default false for local breakout/basic VXLAN tunneling). Enabled on
   `u6plus-01` to both controllers via strongSwan IKEv2 PSK

@@ -27,7 +27,8 @@ fn usage() -> ! {
            get-pmk <client> <pmkid>\n\
            set-pmk <client> <pmkid> <json-value> [ttl-ms]\n\
            expire\n\
-           disconnect <ap-ip> <client-mac> [port] [secret]"
+           disconnect <ap-ip> <client-mac> [port] [secret]\n\
+           binding-add <ap-ip> <client-mac> <client-ip>"
     );
     std::process::exit(2);
 }
@@ -127,6 +128,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .unwrap_or(0);
         println!("{}", serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause}));
         if resp.code != wifictl_core::radius::DISCONNECT_ACK {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if cmd == "binding-add" {
+        let ap_ip = args.next().ok_or("missing ap-ip")?;
+        let mac = args.next().ok_or("missing client-mac")?;
+        let ip = args.next().ok_or("missing client-ip")?;
+        let mut payload = serde_json::json!({"ap_ip": ap_ip, "mac": mac});
+        if ip.contains(':') {
+            payload["ipv6"] = serde_json::json!(ip);
+        } else {
+            payload["ipv4"] = serde_json::json!(ip);
+        }
+        let (status, body) = http_request(&cfg, "POST", "/v1/agent/binding", Some(payload)).await?;
+        println!("{body}");
+        if !(200..300).contains(&status) {
             std::process::exit(1);
         }
         return Ok(());

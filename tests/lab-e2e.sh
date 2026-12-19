@@ -67,6 +67,17 @@ sleep 1
 peer_val="$(run "$CTL1" "/usr/local/bin/wifictlctl get-field '$client' ap")"
 expect_contains "controller state syncs to peer" "$peer_val" '"ok"'
 
+# EVPN client binding registry -> FRR Type-2 MAC/IP route on both controllers
+bind="$(run "$CTL0" '/usr/local/bin/wifictlctl binding-add 10.255.5.43 02:aa:bb:cc:dd:02 10.255.100.202' || true)"
+expect_contains "controller binding registry accepts MAC/IP" "$bind" '"programmed":true'
+sleep 3
+evpn0="$(run "$CTL0" 'vtysh -c "show bgp l2vpn evpn" 2>/dev/null' || true)"
+expect_contains "controller0 originates EVPN Type-2 MAC/IP" "$evpn0" '[2]:[0]:[48]:[02:aa:bb:cc:dd:02]:[32]:[10.255.100.202]'
+evpn1="$(run "$CTL1" 'vtysh -c "show bgp l2vpn evpn" 2>/dev/null' || true)"
+expect_contains "controller1 receives EVPN Type-2 MAC/IP" "$evpn1" '[2]:[0]:[48]:[02:aa:bb:cc:dd:02]:[32]:[10.255.100.202]'
+fdb1="$(run "$CTL1" 'bridge fdb show dev vxlan100 2>/dev/null' || true)"
+expect_contains "controller1 installs remote VTEP FDB for client" "$fdb1" '02:aa:bb:cc:dd:02 dst 10.255.5.44'
+
 # RADIUS PAP auth through controller proxy
 pap="$(run "$CTL0" 'printf "User-Name = wifictl-test\nUser-Password = wifictl-test-pass\n" | radclient -x 10.255.5.44:1812 auth wifictl-ap-secret 2>&1' || true)"
 expect_contains "RADIUS PAP Access-Accept through proxy" "$pap" "Access-Accept"

@@ -1,4 +1,6 @@
-use crate::{now_ms, StateKey, StateStore};
+use crate::{binding, now_ms, StateKey, StateStore};
+use std::net::IpAddr;
+use std::str::FromStr;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +22,15 @@ fn cert_cn(der: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, Deserialize)]
+struct BindingRequest {
+    mac: String,
+    ipv4: Option<String>,
+    ipv6: Option<String>,
+    ap_ip: Option<String>,
+    ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,7 +115,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     Ok((method, path, body))
 }
 
-async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>) -> Vec<u8> {
+async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
@@ -160,6 +171,68 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             }
             response("200 OK", &serde_json::json!({"ap": cn, "profile": profile}))
         }
+        ("POST", "/v1/agent/binding") => {
+            if client_cn.is_none() {
+                return error_response("403 Forbidden", "client certificate CN required");
+            }
+            let req: BindingRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let ap_ip_s = if is_admin {
+                req.ap_ip.clone().unwrap_or_default()
+            } else {
+                peer_ip.map(|ip| ip.to_string()).or(req.ap_ip.clone()).unwrap_or_default()
+            };
+            let Ok(ap_ip) = IpAddr::from_str(&ap_ip_s) else {
+                return error_response("400 Bad Request", "invalid or missing ap_ip");
+            };
+            let ttl = req.ttl_ms.unwrap_or(3600_000);
+            let expires = Some(now_ms().saturating_add(ttl));
+            let mut stored_ip: Option<IpAddr> = None;
+            if let Some(v4) = req.ipv4.as_deref() {
+                let Ok(ip) = IpAddr::from_str(v4) else {
+                    return error_response("400 Bad Request", "invalid ipv4");
+                };
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "ipv4".into() },
+                    serde_json::json!(ip.to_string()),
+                    expires,
+                );
+                stored_ip = Some(ip);
+            }
+            if let Some(v6) = req.ipv6.as_deref() {
+                let Ok(ip) = IpAddr::from_str(v6) else {
+                    return error_response("400 Bad Request", "invalid ipv6");
+                };
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "ipv6".into() },
+                    serde_json::json!(ip.to_string()),
+                    expires,
+                );
+                if stored_ip.is_none() {
+                    stored_ip = Some(ip);
+                }
+            }
+            let Some(ip) = stored_ip else {
+                return error_response("400 Bad Request", "ipv4 or ipv6 required");
+            };
+            store.set_local(
+                StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
+                serde_json::json!(ap_ip.to_string()),
+                expires,
+            );
+            let mac = req.mac.clone();
+            let prog = tokio::task::spawn_blocking(move || binding::program_binding(&mac, ip, ap_ip)).await;
+            match prog {
+                Ok(Ok(programmed)) => response(
+                    "200 OK",
+                    &serde_json::json!({"ok": true, "programmed": programmed, "mac": req.mac, "ip": ip.to_string(), "ap_ip": ap_ip.to_string()}),
+                ),
+                Ok(Err(e)) => error_response("500 Internal Server Error", e),
+                Err(e) => error_response("500 Internal Server Error", e.to_string()),
+            }
+        }
         ("POST", "/v1/pmk/get") => {
             let req: PmkRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -188,8 +261,9 @@ async fn handle_conn(
         .and_then(|certs| certs.first())
         .and_then(|cert| cert_cn(cert.as_ref()));
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
+    let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let response = match read_request(&mut tls).await {
-        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin, cn.as_deref()).await,
+        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin, cn.as_deref(), peer_ip).await,
         Err(e) => error_response("400 Bad Request", e),
     };
     let _ = tls.write_all(&response).await;
@@ -231,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn health_is_available_to_ap_cert() {
         let store = StateStore::new("controller0");
-        let resp = route(&store, "GET", "/health", b"", false, None).await;
+        let resp = route(&store, "GET", "/health", b"", false, None, None).await;
         assert!(status(&resp).contains("200"));
         assert_eq!(body_json(&resp)["ok"], true);
     }
@@ -240,12 +314,12 @@ mod tests {
     async fn state_routes_require_controller_cert() {
         let store = StateStore::new("controller0");
         let set_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"},"value":"ap1"}"#;
-        let denied = route(&store, "POST", "/v1/state/set", set_body, false, Some("u6plus-01")).await;
+        let denied = route(&store, "POST", "/v1/state/set", set_body, false, Some("u6plus-01"), None).await;
         assert!(status(&denied).contains("403"));
-        let ok = route(&store, "POST", "/v1/state/set", set_body, true, Some("controller0")).await;
+        let ok = route(&store, "POST", "/v1/state/set", set_body, true, Some("controller0"), None).await;
         assert!(status(&ok).contains("200"));
         let get_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"}}"#;
-        let got = route(&store, "POST", "/v1/state/get", get_body, true, Some("controller0")).await;
+        let got = route(&store, "POST", "/v1/state/get", get_body, true, Some("controller0"), None).await;
         assert_eq!(body_json(&got)["value"], "ap1");
     }
 
@@ -259,7 +333,7 @@ mod tests {
         );
         let _ = update;
         let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
-        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("u6plus-01")).await;
+        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("u6plus-01"), None).await;
         assert!(status(&resp).contains("200"));
         assert_eq!(body_json(&resp)["value"]["pmk"], "00");
     }
@@ -277,11 +351,11 @@ mod agent_tests {
             serde_json::json!({"ssid": "wifictl-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
-        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("u6plus-01")).await;
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("u6plus-01"), None).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK"));
         assert!(text.contains("wifictl-lab"));
-        let other = route(&store, "GET", "/v1/agent/desired", b"", false, Some("other-ap")).await;
+        let other = route(&store, "GET", "/v1/agent/desired", b"", false, Some("other-ap"), None).await;
         assert!(String::from_utf8_lossy(&other).contains("\"profile\":null"));
     }
 }
