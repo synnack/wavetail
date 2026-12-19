@@ -36,23 +36,9 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub key: String,
     #[serde(default)]
-    pub auth_server: String,
+    pub upstream: String,
     #[serde(default)]
-    pub auth_port: String,
-    #[serde(default)]
-    pub auth_secret: String,
-    #[serde(default)]
-    pub acct_server: String,
-    #[serde(default)]
-    pub acct_port: String,
-    #[serde(default)]
-    pub acct_secret: String,
-    #[serde(default)]
-    pub dae_client: String,
-    #[serde(default)]
-    pub dae_port: String,
-    #[serde(default)]
-    pub dae_secret: String,
+    pub upstream_secret: String,
 }
 
 /// AP group: per-band profile assignment + shared policy.
@@ -237,15 +223,9 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             if !profile_cfg.key.is_empty() {
                 p.insert("key".into(), serde_json::json!(profile_cfg.key));
             }
-            if !profile_cfg.auth_server.is_empty() {
-                p.insert("auth_server".into(), serde_json::json!(profile_cfg.auth_server));
-                p.insert("auth_port".into(), serde_json::json!(profile_cfg.auth_port));
-                p.insert("auth_secret".into(), serde_json::json!(profile_cfg.auth_secret));
-            }
-            if !profile_cfg.acct_server.is_empty() {
-                p.insert("acct_server".into(), serde_json::json!(profile_cfg.acct_server));
-                p.insert("acct_port".into(), serde_json::json!(profile_cfg.acct_port));
-                p.insert("acct_secret".into(), serde_json::json!(profile_cfg.acct_secret));
+            if !profile_cfg.upstream.is_empty() {
+                p.insert("upstream".into(), serde_json::json!(profile_cfg.upstream));
+                p.insert("upstream_secret".into(), serde_json::json!(profile_cfg.upstream_secret));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
             p.insert("enabled".into(), serde_json::json!(true));
@@ -287,12 +267,8 @@ key = "hunter2"
 ssid = "eap-ssid"
 encryption = "wpa2"
 tunnel_mode = "ipsec"
-auth_server = "10.0.0.99"
-auth_port = "1812"
-auth_secret = "s3cret"
-acct_server = "10.0.0.99"
-acct_port = "1813"
-acct_secret = "s3cret"
+upstream = "10.0.0.99"
+upstream_secret = "s3cret"
 
 [groups.default]
 band_2g = "lab-psk"
@@ -363,7 +339,7 @@ groups = ["default"]
         assert_eq!(psk["ssid"], "lab-ssid");
         let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
         assert_eq!(eap["tunnel_mode"], "ipsec");
-        assert_eq!(eap["auth_server"], "10.0.0.99");
+        assert_eq!(eap["upstream"], "10.0.0.99");
         // fleet entry stored separately from ap_info
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");

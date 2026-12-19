@@ -9,13 +9,36 @@ for phy in /sys/class/ieee80211/phy*; do
   driver=$(readlink $phy/device/driver 2>/dev/null | xargs basename 2>/dev/null)
   devid=$(basename $(readlink -f $phy/device) 2>/dev/null)
   band=""
+  width_mhz=""
   for iface in $(iw dev 2>/dev/null | grep "Interface" | awk "{print \$2}"); do
     wphy=$(iw dev $iface info 2>/dev/null | grep "^\twiphy" | awk "{print \$2}")
     [ "$wphy" = "${p#phy}" ] || continue
-    freq=$(iw dev $iface info 2>/dev/null | grep -m1 "channel" | awk "{print \$2}")
-    [ -n "$freq" ] && band=$freq && break
+    info_line=$(iw dev $iface info 2>/dev/null | grep -m1 "channel")
+    freq=$(echo "$info_line" | awk "{print \$2}")
+    width=$(echo "$info_line" | sed -n "s/.*width: \\([0-9]*\\) MHz.*/\\1/p")
+    [ -n "$freq" ] && band=$freq
+    [ -n "$width" ] && width_mhz=$width
+    [ -n "$freq" ] && break
   done
-  entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"channel_mhz\":\"$band\"}"
+  # Find uci wifi-iface sections bound to this phy's radio (device field)
+  # The device name in uci (radio0/radio1) maps to phy0/phy1 by order, but the
+  # reliable path is: for each wifi-device section, get its `path` and match with
+  # the devid from sysfs.
+  # phy index maps to radio index on OpenWrt: phy0→radio0, phy1→radio1, etc.
+  radio_section="radio${p#phy}"
+  ifaces_json=""
+  if [ -n "$radio_section" ]; then
+    for sec in $(uci -q show wireless 2>/dev/null | grep "=wifi-iface" | cut -d= -f1 | cut -d. -f2); do
+      sec_device=$(uci -q get wireless.$sec.device 2>/dev/null)
+      [ "$sec_device" = "$radio_section" ] || continue
+      ssid=$(uci -q get wireless.$sec.ssid 2>/dev/null)
+      enc=$(uci -q get wireless.$sec.encryption 2>/dev/null)
+      disabled=$(uci -q get wireless.$sec.disabled 2>/dev/null)
+      iface_entry="{\"iface\":\"$sec\",\"ssid\":\"$ssid\",\"encryption\":\"$enc\",\"disabled\":\"$disabled\"}"
+      if [ -z "$ifaces_json" ]; then ifaces_json="$iface_entry"; else ifaces_json="$ifaces_json,$iface_entry"; fi
+    done
+  fi
+  entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"uci_section\":\"$radio_section\",\"channel_mhz\":\"$band\",\"width_mhz\":\"$width_mhz\",\"ifaces\":[$ifaces_json]}"
   if [ -z "$RADIOS" ]; then RADIOS="$entry"; else RADIOS="$RADIOS,$entry"; fi
 done
 printf "{\"model\":\"%s\",\"board\":\"%s\",\"target\":\"%s\",\"arch\":\"%s\",\"mem_kb\":%s,\"radios\":[%s],\"mgmt_ip\":\"%s\",\"floor\":null,\"position\":null,\"floorplan_assigned\":false}" \
