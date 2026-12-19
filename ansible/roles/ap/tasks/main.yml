@@ -63,3 +63,23 @@
     chmod 755 /etc/init.d/wifictl-vxlan
     /etc/init.d/wifictl-vxlan enable
     /etc/init.d/wifictl-vxlan restart
+
+- name: Configure hostapd RADIUS DAS on enterprise BSS
+  ansible.builtin.raw: |
+    if uci -q get wireless.eap_radio1 >/dev/null 2>&1; then
+      changed=0
+      set_opt() {
+        cur="$(uci -q get "wireless.eap_radio1.$1" 2>/dev/null || true)"
+        if [ "$cur" != "$2" ]; then
+          uci set "wireless.eap_radio1.$1=$2"
+          changed=1
+        fi
+      }
+      set_opt dae_client "{{ hostvars[groups['controllers'][0]].wifictl_ip }}"
+      set_opt dae_secret "wifictl-ap-secret"
+      set_opt dae_port "3799"
+      if [ "$changed" = "1" ]; then
+        uci commit wireless
+        wifi reload
+      fi
+    fi

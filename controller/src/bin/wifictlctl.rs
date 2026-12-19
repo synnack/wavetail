@@ -13,6 +13,7 @@ struct CliConfig {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
+    radius_ap_secret: Option<String>,
 }
 
 fn usage() -> ! {
@@ -25,7 +26,8 @@ fn usage() -> ! {
            set-field <client> <field> <json-value> [ttl-ms]\n\
            get-pmk <client> <pmkid>\n\
            set-pmk <client> <pmkid> <json-value> [ttl-ms]\n\
-           expire"
+           expire\n\
+           disconnect <ap-ip> <client-mac> [port] [secret]"
     );
     std::process::exit(2);
 }
@@ -86,6 +88,49 @@ async fn main() -> Result<(), Box<dyn Error>> {
         first
     };
     let cfg: CliConfig = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+
+    if cmd == "disconnect" {
+        let ap_ip = args.next().ok_or("missing ap-ip")?;
+        let mac = args.next().ok_or("missing client-mac")?;
+        let port: u16 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(3799);
+        let secret = args.next().or(cfg.radius_ap_secret.clone()).ok_or("missing shared secret")?;
+        let addr: std::net::SocketAddr = format!("{ap_ip}:{port}").parse()?;
+        let mut req = wifictl_core::radius::Packet {
+            code: wifictl_core::radius::DISCONNECT_REQUEST,
+            id: (std::process::id() & 0xff) as u8,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(wifictl_core::radius::ATTR_CALLING_STATION_ID, mac.into_bytes());
+        wifictl_core::radius::sign_request_authenticator(&mut req, secret.as_bytes());
+        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        sock.connect(addr).await?;
+        sock.send(&req.encode()).await?;
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv(&mut buf))
+            .await
+            .map_err(|_| "DAS timeout")??;
+        let resp = wifictl_core::radius::Packet::parse(&buf[..n])?;
+        if !wifictl_core::radius::verify_response_authenticator(&resp, &req.authenticator, secret.as_bytes()) {
+            return Err("bad DAS response authenticator".into());
+        }
+        let result = match resp.code {
+            wifictl_core::radius::DISCONNECT_ACK => "Disconnect-ACK",
+            wifictl_core::radius::DISCONNECT_NAK => "Disconnect-NAK",
+            wifictl_core::radius::COA_ACK => "CoA-ACK",
+            wifictl_core::radius::COA_NAK => "CoA-NAK",
+            _ => "Unknown",
+        };
+        let error_cause = resp
+            .get(101)
+            .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+            .unwrap_or(0);
+        println!("{}", serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause}));
+        if resp.code != wifictl_core::radius::DISCONNECT_ACK {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     let (method, path, body) = match cmd.as_str() {
         "health" => ("GET", "/health".to_string(), None),

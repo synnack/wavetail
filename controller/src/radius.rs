@@ -12,6 +12,12 @@ pub const ACCESS_REJECT: u8 = 3;
 pub const ACCOUNTING_REQUEST: u8 = 4;
 pub const ACCOUNTING_RESPONSE: u8 = 5;
 pub const ACCESS_CHALLENGE: u8 = 11;
+pub const DISCONNECT_REQUEST: u8 = 40;
+pub const DISCONNECT_ACK: u8 = 41;
+pub const DISCONNECT_NAK: u8 = 42;
+pub const COA_REQUEST: u8 = 43;
+pub const COA_ACK: u8 = 44;
+pub const COA_NAK: u8 = 45;
 
 pub const ATTR_USER_NAME: u8 = 1;
 pub const ATTR_CALLED_STATION_ID: u8 = 30;

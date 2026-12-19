@@ -75,6 +75,11 @@ for _ in $(seq 1 15); do
 done
 [ "$acct_ok" -eq 1 ] && pass "FreeRADIUS detail parsed by Vector into ClickHouse accounting" || fail "structured RADIUS accounting not ingested"
 
+# RADIUS Disconnect (hostapd DAS) reachable; unknown MAC returns NAK/503
+das="$(run "$CTL0" '/usr/local/bin/wifictlctl disconnect 10.255.5.43 02:00:00:00:00:99 3799 wifictl-ap-secret || true' || true)"
+expect_contains "hostapd RADIUS DAS responds" "$das" '"result":"Disconnect-NAK"'
+expect_contains "DAS error cause session-not-found" "$das" '"error_cause":503'
+
 # EAP-TLS through controller proxy + PMK capture
 cat > /tmp/e2e-eap.conf <<'EOF'
 network={

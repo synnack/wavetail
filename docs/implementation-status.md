@@ -81,7 +81,12 @@ docs remain the target architecture.
     profile apply via UCI (`ifaces`, `ssid`, `encryption`, `key`, `enabled`)
     with rollback on apply failure. Verified SSID change and restore on
     `u6plus-01`. Full profile/radio model, health gates, and broader rollback
-    are still pending.
+    are still pending;
+  - enterprise BSS configured for hostapd RADIUS DAS (`radius_das_port=3799`,
+    controller0 client/secret); `wifictlctl disconnect` sends RFC 5176
+    Disconnect-Request and verifies the hostapd response (unknown MAC returns
+    Disconnect-NAK/Error-Cause 503 in the lab). Actual connected-client
+    disconnect and CoA/VLAN/HS20 policy changes still need a real client test.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
 
@@ -108,9 +113,9 @@ docs remain the target architecture.
   DHCP/EVPN bindings is still pending.
 - Full desired-state/profile model (radios, VLAN/tunnel modes, BTM, upgrade
   channels), client MAC/IP EVPN bindings/Type-2 routes, IPsec/WireGuard,
-  forwarding failover on BFD events, BUM drop/RA multicast-to-unicast, CoA/
-  Disconnect, OIDC/admin UI, upgrade orchestration, dashboards are not
-  implemented yet.
+  forwarding failover on BFD events, BUM drop/RA multicast-to-unicast, CoA
+  policy changes (Disconnect request path exists), OIDC/admin UI, upgrade
+  orchestration, dashboards are not implemented yet.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
   replace with per-AP secrets/real upstream before production.
