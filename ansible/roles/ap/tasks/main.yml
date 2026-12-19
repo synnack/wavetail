@@ -21,6 +21,14 @@
   register: ap_ca_b64
   changed_when: false
 
+- name: Configure AP NTP
+  ansible.builtin.raw: |
+    uci -q set system.ntp.enabled=1
+    uci -q delete system.ntp.server
+    uci -q add_list system.ntp.server=ntp0.nl.net
+    uci -q commit system
+    /etc/init.d/sysntpd restart 2>/dev/null || /etc/init.d/sysntpd start 2>/dev/null || true
+
 - name: Install AP PKI material and telemetry config
   ansible.builtin.raw: |
     set -e
@@ -90,6 +98,7 @@
     for p in strongswan-default strongswan-swanctl strongswan-mod-kdf; do
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
+  when: (hostvars[inventory_hostname].ap_ipsec | default(false) | bool)
 
 - name: Install AP IPsec transport configuration when enabled for this AP
   ansible.builtin.raw: |
