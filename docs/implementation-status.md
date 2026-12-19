@@ -50,12 +50,14 @@ docs remain the target architecture.
   `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
   including a 1472-byte payload. No client MAC/IP EVPN bindings or FRR Type-2
   routes exist yet.
-- IPsec transport mode between `u6plus-01` and both controllers via strongSwan
-  IKEv2 PSK (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs
-  are `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
+- Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
+  default false for local breakout/basic VXLAN tunneling). Enabled on
+  `u6plus-01` to both controllers via strongSwan IKEv2 PSK
+  (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs are
+  `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
   (including VXLAN UDP 4789), and xfrm packet counters advance during VXLAN
-  ping. Throughput/CPU tuning and certificate-based IKE auth are still pending;
-  lab uses a shared PSK.
+  ping. Public-area/remote APs can enable it; throughput/CPU tuning and
+  certificate-based IKE auth are still pending (lab uses a shared PSK).
 
 ### AP `u6plus-01` (`10.255.5.43`)
 
@@ -117,10 +119,12 @@ docs remain the target architecture.
   session IDs, user, MACs, framed IP, octets, terminate cause, event epoch)
   with ReplacingMergeTree dedupe; real-time presence/timeline correlation with
   DHCP/EVPN bindings is still pending.
-- Full desired-state/profile model (radios, VLAN/tunnel modes, BTM, upgrade
-  channels), client MAC/IP EVPN bindings/Type-2 routes, IPsec/WireGuard,
-  forwarding failover on BFD events, BUM drop/RA multicast-to-unicast, CoA
-  policy changes (Disconnect request path exists), OIDC/admin UI, upgrade
+- Full desired-state/profile model (radios, per-WLAN local-breakout/tunnel
+  modes, BTM, upgrade channels), client MAC/IP EVPN bindings/Type-2 routes
+  (controller-side FRR origination prototype verified with static FDB/neigh on
+  a `vxclients` port, but no API/agent binding registry or safe forwarding path
+  yet), forwarding failover on BFD events, BUM drop/RA multicast-to-unicast,
+  CoA policy changes (Disconnect request path exists), OIDC/admin UI, upgrade
   orchestration, dashboards are not implemented yet.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;

@@ -1,5 +1,5 @@
 connections {
-{% for ap in groups['aps'] | default([]) %}
+{% for ap in groups['aps'] | default([]) if (hostvars[ap].ap_ipsec | default(false) | bool) %}
   ap-{{ ap }} {
     version = 2
     local_addrs = {{ ansible_facts.default_ipv4.address }}
@@ -21,7 +21,7 @@ connections {
 {% endfor %}
 }
 secrets {
-{% for ap in groups['aps'] | default([]) %}
+{% for ap in groups['aps'] | default([]) if (hostvars[ap].ap_ipsec | default(false) | bool) %}
   ike-{{ ap }} {
     id-1 = %any
     secret = "{{ ipsec_psk | default('wifictl-ipsec-psk') }}"

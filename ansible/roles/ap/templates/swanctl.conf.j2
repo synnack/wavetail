@@ -1,5 +1,5 @@
 connections {
-{% for ctl in groups['controllers'] | default([]) %}
+{% for ctl in groups['controllers'] | default([]) if (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) %}
   ctl-{{ loop.index0 }} {
     version = 2
     local_addrs = {{ hostvars[inventory_hostname].ansible_host }}
@@ -21,7 +21,7 @@ connections {
 {% endfor %}
 }
 secrets {
-{% for ctl in groups['controllers'] | default([]) %}
+{% for ctl in groups['controllers'] | default([]) if (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) %}
   ike-{{ loop.index0 }} {
     id-1 = %any
     secret = "wifictl-ipsec-psk"
