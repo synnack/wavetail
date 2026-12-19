@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wifictl_core::transport;
@@ -54,9 +55,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let api_acceptor = TlsAcceptor::from(transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
 
+    let joined = Arc::new(AtomicBool::new(false));
     let server_store = store.clone();
+    let server_joined = joined.clone();
     tokio::spawn(async move {
-        if let Err(e) = transport::run_peer_server(listen, acceptor, server_store).await {
+        if let Err(e) = transport::run_peer_server(listen, acceptor, server_store, server_joined).await {
             eprintln!("peer server error: {e}");
         }
     });
@@ -122,8 +125,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let peer = cfg.peer.clone();
         let peer_name = cfg.peer_name.clone();
         let store = store.clone();
+        let joined = joined.clone();
         async move {
-            if let Err(e) = transport::run_peer_client(&peer, &peer_name, connector, store).await {
+            if let Err(e) = transport::run_peer_client(&peer, &peer_name, connector, store, joined).await {
                 eprintln!("peer client error: {e}");
             }
         }

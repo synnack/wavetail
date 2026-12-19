@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +17,18 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// First-join gate: peer state merges only after external NTP sync.
+/// Once joined, reconnects are not gated on NTP status; clock divergence is
+/// monitored/alerted separately.
+pub fn ntp_synced() -> bool {
+    let Ok(output) = std::process::Command::new("chronyc").arg("tracking").output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .any(|line| line.contains("Leap status") && line.contains("Normal"))
+}
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -114,14 +127,21 @@ pub async fn run_peer_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
     store: Arc<StateStore>,
+    joined: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     loop {
         let (tcp, _) = listener.accept().await?;
+        if !joined.load(Ordering::SeqCst) && !ntp_synced() {
+            drop(tcp);
+            continue;
+        }
         let acceptor = acceptor.clone();
         let store = store.clone();
+        let joined = joined.clone();
         tokio::spawn(async move {
             let Ok(tls) = acceptor.accept(tcp).await else { return };
+            joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);
             let mut poll = interval(Duration::from_millis(100));
             loop {
@@ -155,10 +175,16 @@ pub async fn run_peer_client(
     peer_name: &str,
     connector: TlsConnector,
     store: Arc<StateStore>,
+    joined: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let server_name = ServerName::try_from(peer_name.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     loop {
+        if !joined.load(Ordering::SeqCst) && !ntp_synced() {
+            eprintln!("peer: waiting for chrony NTP sync before first join");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let peer_addr = match tokio::net::lookup_host(peer).await {
             Ok(mut addrs) => match addrs.next() {
                 Some(addr) => addr,
@@ -186,6 +212,7 @@ pub async fn run_peer_client(
                 continue;
             }
         };
+        joined.store(true, Ordering::SeqCst);
         let (mut reader, mut writer) = tokio::io::split(tls);
         for msg in PeerSync::on_connect(&store, crate::now_ms()) {
             if write_frame(&mut writer, &msg).await.is_err() {
