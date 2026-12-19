@@ -679,49 +679,41 @@ int show_metrics(FILE *stream) {
 }
 
 
-/* wifictl-telemetry: single-process libnl collector -> OTLP/HTTP JSON over mTLS.
+/* wifictl-telemetry: single-process libnl collector -> OTLP/HTTP protobuf over mTLS.
  * No inbound HTTP, no fork-per-connection. Initial libnl-only implementation;
  * ubus/11k/event integration is added in the collector rewrite.
  */
-
-struct strbuf {
-	char *s;
-	size_t len;
-};
-
-static void sb_append(struct strbuf *b, const char *fmt, ...)
-{
-	va_list ap;
-	char *tmp = NULL;
-	va_start(ap, fmt);
-	if (vasprintf(&tmp, fmt, ap) < 0) {
-		va_end(ap);
-		return;
-	}
-	va_end(ap);
-	size_t n = strlen(tmp);
-	char *p = realloc(b->s, b->len + n + 1);
-	if (!p) {
-		free(tmp);
-		return;
-	}
-	b->s = p;
-	memcpy(b->s + b->len, tmp, n + 1);
-	b->len += n;
-	free(tmp);
-}
-
-struct metric {
-	char *name;
-	struct strbuf points;
-	int count;
-};
 
 struct config {
 	char *endpoints[8];
 	int endpoint_count;
 	char *cert, *key, *ca;
 	int interval_ms;
+};
+
+struct attr {
+	char *k;
+	char *v;
+};
+
+struct point {
+	struct attr *attrs;
+	int nattrs;
+	double value;
+};
+
+struct metric {
+	char *name;
+	struct point *points;
+	int npoints;
+	int cap;
+};
+
+struct pbuf {
+	unsigned char *data;
+	size_t len;
+	size_t cap;
+	int oom;
 };
 
 static char *trim(char *s)
@@ -757,7 +749,7 @@ static int load_config(const char *path, struct config *cfg)
 	return 0;
 }
 
-static int parse_prom_line(char *line, const char *ts, struct metric **metrics, int *nmetrics)
+static int parse_prom_line(char *line, struct metric **metrics, int *nmetrics)
 {
 	char *brace = strchr(line, '{');
 	char *end = strrchr(line, '}');
@@ -769,47 +761,161 @@ static int parse_prom_line(char *line, const char *ts, struct metric **metrics, 
 	double value = strtod(value_s, &endp);
 	if (endp == value_s) return 0;
 
-	struct strbuf attrs = {0};
-	sb_append(&attrs, "[");
-	int first = 1;
+	struct attr attrs[16];
+	int nattrs = 0;
 	char *p = brace + 1;
 	while (p < end) {
 		char *comma = strchr(p, ',');
 		if (!comma || comma > end) comma = end;
 		char save = *comma; *comma = 0;
 		char *eq = strchr(p, '=');
-		if (eq) {
+		if (eq && nattrs < 16) {
 			*eq = 0;
 			char *k = trim(p);
 			char *v = trim(eq + 1);
 			if (v[0] == '"' && v[strlen(v) - 1] == '"') {
 				v[strlen(v) - 1] = 0; v++;
 			}
-			if (!first) sb_append(&attrs, ",");
-			first = 0;
-			sb_append(&attrs, "{\"key\":\"%s\",\"value\":{\"stringValue\":\"%s\"}}", k, v);
+			attrs[nattrs].k = strdup(k);
+			attrs[nattrs].v = strdup(v);
+			nattrs++;
 		}
 		*comma = save;
 		if (comma == end) break;
 		p = comma + 1;
 	}
-	sb_append(&attrs, "]");
 
 	struct metric *m = NULL;
 	for (int i = 0; i < *nmetrics; i++) {
 		if (!strcmp((*metrics)[i].name, name)) { m = &(*metrics)[i]; break; }
 	}
 	if (!m) {
-		if (*nmetrics >= 512) { free(attrs.s); return 0; }
+		if (*nmetrics >= 512) {
+			for (int i = 0; i < nattrs; i++) { free(attrs[i].k); free(attrs[i].v); }
+			return 0;
+		}
 		m = &(*metrics)[(*nmetrics)++];
 		memset(m, 0, sizeof(*m));
 		m->name = strdup(name);
 	}
-	if (m->count++) sb_append(&m->points, ",");
-	sb_append(&m->points, "{\"attributes\":%s,\"timeUnixNano\":\"%s\",\"asDouble\":%.17g}",
-		  attrs.s ? attrs.s : "[]", ts, value);
-	free(attrs.s);
+	if (m->npoints == m->cap) {
+		int ncap = m->cap ? m->cap * 2 : 8;
+		struct point *np = realloc(m->points, (size_t)ncap * sizeof(*np));
+		if (!np) {
+			for (int i = 0; i < nattrs; i++) { free(attrs[i].k); free(attrs[i].v); }
+			return 0;
+		}
+		m->points = np;
+		m->cap = ncap;
+	}
+	struct point *pt = &m->points[m->npoints++];
+	pt->nattrs = nattrs;
+	pt->value = value;
+	pt->attrs = nattrs ? calloc((size_t)nattrs, sizeof(*pt->attrs)) : NULL;
+	if (pt->attrs) {
+		for (int i = 0; i < nattrs; i++) pt->attrs[i] = attrs[i];
+	} else {
+		for (int i = 0; i < nattrs; i++) { free(attrs[i].k); free(attrs[i].v); }
+		pt->nattrs = 0;
+	}
 	return 1;
+}
+
+static void pb_reserve(struct pbuf *b, size_t extra)
+{
+	if (b->oom) return;
+	if (b->len + extra <= b->cap) return;
+	size_t ncap = b->cap ? b->cap * 2 : 256;
+	while (ncap < b->len + extra) ncap *= 2;
+	unsigned char *p = realloc(b->data, ncap);
+	if (!p) { b->oom = 1; return; }
+	b->data = p;
+	b->cap = ncap;
+}
+
+static void pb_put_raw(struct pbuf *b, const void *data, size_t n)
+{
+	pb_reserve(b, n);
+	if (b->oom) return;
+	memcpy(b->data + b->len, data, n);
+	b->len += n;
+}
+
+static void pb_put_varint(struct pbuf *b, uint64_t v)
+{
+	unsigned char tmp[10];
+	size_t n = 0;
+	do {
+		tmp[n] = (unsigned char)(v & 0x7f);
+		v >>= 7;
+		if (v) tmp[n] |= 0x80;
+		n++;
+	} while (v);
+	pb_put_raw(b, tmp, n);
+}
+
+static void pb_put_tag(struct pbuf *b, unsigned field, unsigned wire)
+{
+	pb_put_varint(b, ((uint64_t)field << 3) | wire);
+}
+
+static void pb_put_str(struct pbuf *b, unsigned field, const char *s)
+{
+	size_t n = strlen(s);
+	pb_put_tag(b, field, 2);
+	pb_put_varint(b, n);
+	pb_put_raw(b, s, n);
+}
+
+static void pb_put_msg(struct pbuf *b, unsigned field, const struct pbuf *child)
+{
+	if (child->oom) { b->oom = 1; return; }
+	pb_put_tag(b, field, 2);
+	pb_put_varint(b, child->len);
+	pb_put_raw(b, child->data, child->len);
+}
+
+static void pb_put_fixed64(struct pbuf *b, unsigned field, uint64_t v)
+{
+	unsigned char tmp[8];
+	for (int i = 0; i < 8; i++) tmp[i] = (unsigned char)(v >> (8 * i));
+	pb_put_tag(b, field, 1);
+	pb_put_raw(b, tmp, 8);
+}
+
+static void pb_put_double(struct pbuf *b, unsigned field, double v)
+{
+	uint64_t bits;
+	memcpy(&bits, &v, sizeof(bits));
+	pb_put_fixed64(b, field, bits);
+}
+
+static void pb_put_kv(struct pbuf *b, unsigned field, const char *k, const char *v)
+{
+	struct pbuf av = {0};
+	pb_put_str(&av, 1, v);
+	struct pbuf kv = {0};
+	pb_put_str(&kv, 1, k);
+	pb_put_msg(&kv, 2, &av);
+	pb_put_msg(b, field, &kv);
+	free(av.data);
+	free(kv.data);
+}
+
+static void free_metrics(struct metric *metrics, int nmetrics)
+{
+	for (int i = 0; i < nmetrics; i++) {
+		for (int j = 0; j < metrics[i].npoints; j++) {
+			for (int k = 0; k < metrics[i].points[j].nattrs; k++) {
+				free(metrics[i].points[j].attrs[k].k);
+				free(metrics[i].points[j].attrs[k].v);
+			}
+			free(metrics[i].points[j].attrs);
+		}
+		free(metrics[i].points);
+		free(metrics[i].name);
+	}
+	free(metrics);
 }
 
 static char *collect_otlp(size_t *out_len)
@@ -822,31 +928,59 @@ static char *collect_otlp(size_t *out_len)
 	fclose(mem);
 	if (!prom) return NULL;
 
-	struct timespec ts;
-	clock_gettime(CLOCK_REALTIME, &ts);
-	char tsbuf[64];
-	snprintf(tsbuf, sizeof(tsbuf), "%lld%09ld", (long long)ts.tv_sec, ts.tv_nsec);
-
 	struct metric *metrics = calloc(512, sizeof(*metrics));
+	if (!metrics) { free(prom); return NULL; }
 	int nmetrics = 0;
 	char *save = NULL;
 	for (char *line = strtok_r(prom, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
-		parse_prom_line(line, tsbuf, &metrics, &nmetrics);
-
-	struct strbuf out = {0};
-	sb_append(&out, "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"wifictl-telemetry\"}}]},\"scopeMetrics\":[{\"metrics\":[");
-	for (int i = 0; i < nmetrics; i++) {
-		if (i) sb_append(&out, ",");
-		sb_append(&out, "{\"name\":\"%s\",\"gauge\":{\"dataPoints\":[%s]}}",
-			  metrics[i].name, metrics[i].points.s ? metrics[i].points.s : "");
-		free(metrics[i].name);
-		free(metrics[i].points.s);
-	}
-	sb_append(&out, "]}]}]}");
-	free(metrics);
+		parse_prom_line(line, &metrics, &nmetrics);
 	free(prom);
-	*out_len = out.len;
-	return out.s;
+
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+
+	struct pbuf scope_metrics = {0};
+	for (int i = 0; i < nmetrics; i++) {
+		struct pbuf gauge = {0};
+		for (int j = 0; j < metrics[i].npoints; j++) {
+			struct point *pt = &metrics[i].points[j];
+			struct pbuf dp = {0};
+			for (int k = 0; k < pt->nattrs; k++)
+				pb_put_kv(&dp, 7, pt->attrs[k].k, pt->attrs[k].v);
+			pb_put_fixed64(&dp, 3, now_ns);
+			pb_put_double(&dp, 4, pt->value);
+			pb_put_msg(&gauge, 1, &dp);
+			free(dp.data);
+		}
+		struct pbuf metric_msg = {0};
+		pb_put_str(&metric_msg, 1, metrics[i].name);
+		pb_put_msg(&metric_msg, 5, &gauge);
+		pb_put_msg(&scope_metrics, 2, &metric_msg);
+		free(gauge.data);
+		free(metric_msg.data);
+	}
+	free_metrics(metrics, nmetrics);
+
+	char hostname[128] = "unknown";
+	gethostname(hostname, sizeof(hostname) - 1);
+	hostname[sizeof(hostname) - 1] = 0;
+
+	struct pbuf resource = {0};
+	pb_put_kv(&resource, 1, "service.name", "wifictl-telemetry");
+	pb_put_kv(&resource, 1, "host.name", hostname);
+	struct pbuf resource_metrics = {0};
+	pb_put_msg(&resource_metrics, 1, &resource);
+	pb_put_msg(&resource_metrics, 2, &scope_metrics);
+	struct pbuf request = {0};
+	pb_put_msg(&request, 1, &resource_metrics);
+
+	free(scope_metrics.data);
+	free(resource_metrics.data);
+	free(resource.data);
+	if (request.oom) { free(request.data); return NULL; }
+	*out_len = request.len;
+	return (char *)request.data;
 }
 
 static int post_https(const char *url, const struct config *cfg, const char *body, size_t body_len)
@@ -881,16 +1015,30 @@ static int post_https(const char *url, const struct config *cfg, const char *bod
 		ctx = SSL_CTX_new(TLS_client_method());
 		if (!ctx) return -1;
 		SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-		if (cfg->ca) SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL);
-		if (cfg->cert) SSL_CTX_use_certificate_chain_file(ctx, cfg->cert);
-		if (cfg->key) SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM);
+		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+		if (!cfg->ca || SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL) != 1) {
+			SSL_CTX_free(ctx); return -1;
+		}
+		if (!cfg->cert || SSL_CTX_use_certificate_chain_file(ctx, cfg->cert) != 1) {
+			SSL_CTX_free(ctx); return -1;
+		}
+		if (!cfg->key || SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM) != 1) {
+			SSL_CTX_free(ctx); return -1;
+		}
 		bio = BIO_new_ssl_connect(ctx);
 		if (!bio) { SSL_CTX_free(ctx); return -1; }
 		SSL *ssl = NULL;
 		BIO_get_ssl(bio, &ssl);
 		SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 		SSL_set_tlsext_host_name(ssl, host);
-		SSL_set1_host(ssl, host);
+		struct in_addr v4;
+		struct in6_addr v6;
+		if (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1) {
+			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+			X509_VERIFY_PARAM_set1_ip_asc(param, host);
+		} else {
+			SSL_set1_host(ssl, host);
+		}
 		BIO_set_conn_hostname(bio, hostport);
 		if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
 			BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
@@ -905,7 +1053,7 @@ static int post_https(const char *url, const struct config *cfg, const char *bod
 	}
 	char hdr[1024];
 	int hlen = snprintf(hdr, sizeof(hdr),
-		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
 		path, host, body_len);
 	if (BIO_write(bio, hdr, hlen) != hlen || BIO_write(bio, body, (int)body_len) != (int)body_len) {
 		BIO_free_all(bio); if (ctx) SSL_CTX_free(ctx); return -1;

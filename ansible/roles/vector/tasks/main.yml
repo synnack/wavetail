@@ -17,6 +17,44 @@
     group: vector
     mode: "0750"
 
+- name: Create Vector TLS directory
+  ansible.builtin.file:
+    path: /etc/vector/tls
+    state: directory
+    owner: root
+    group: vector
+    mode: "0750"
+
+- name: Copy controller certificate for Vector
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.crt
+    dest: /etc/vector/tls/controller.crt
+    remote_src: true
+    owner: root
+    group: vector
+    mode: "0644"
+  notify: Restart vector
+
+- name: Copy controller private key for Vector
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.key
+    dest: /etc/vector/tls/controller.key
+    remote_src: true
+    owner: root
+    group: vector
+    mode: "0640"
+  notify: Restart vector
+
+- name: Copy CA certificate for Vector
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/ca.crt
+    dest: /etc/vector/tls/ca.crt
+    remote_src: true
+    owner: root
+    group: vector
+    mode: "0644"
+  notify: Restart vector
+
 - name: Write Vector config
   ansible.builtin.copy:
     dest: /etc/vector/vector.yaml
@@ -26,30 +64,63 @@
     content: |
       data_dir: /var/lib/vector
       sources:
-        otlp_grpc:
+        otlp:
           type: opentelemetry
           grpc:
-            address: 0.0.0.0:4317
+            address: 127.0.0.1:4317
           http:
-            address: 0.0.0.0:4319
-          decoding:
-            codec: otlp
-            signal_types: [logs, metrics, traces]
-        otlp_http:
-          type: http_server
-          address: 0.0.0.0:4318
-          path: /v1/metrics
-          decoding:
-            codec: json
-          framing:
-            method: bytes
+            address: 0.0.0.0:4318
+            tls:
+              enabled: true
+              crt_file: /etc/vector/tls/controller.crt
+              key_file: /etc/vector/tls/controller.key
+              ca_file: /etc/vector/tls/ca.crt
+              verify_certificate: true
+      transforms:
+        metrics_to_log:
+          type: metric_to_log
+          inputs: [otlp.metrics]
+        metrics_flat:
+          type: remap
+          inputs: [metrics_to_log]
+          source: |
+            .ts = .timestamp
+            .metric = .name
+            .labels = .tags
+            .host = to_string(.tags."resource.host.name") ?? ""
+            if exists(.gauge) {
+              .value = .gauge.value
+            } else if exists(.counter) {
+              .value = .counter.value
+            } else if exists(.aggregator) {
+              .value = .aggregator.value
+            } else {
+              abort
+            }
+            del(.timestamp)
+            del(.name)
+            del(.tags)
+            del(.kind)
+            del(.gauge)
+            del(.counter)
+            del(.aggregator)
+            del(.namespace)
       sinks:
-        file:
-          type: file
-          inputs: [otlp_grpc.logs, otlp_grpc.metrics, otlp_grpc.traces, otlp_http]
-          path: /var/lib/vector/otlp.jsonl
-          encoding:
-            codec: json
+        clickhouse:
+          type: clickhouse
+          inputs: [metrics_flat]
+          endpoint: http://127.0.0.1:8123
+          database: wifictl
+          table: otlp_metrics
+          skip_unknown_fields: true
+          date_time_best_effort: true
+          batch:
+            max_bytes: 1048576
+            timeout_secs: 5
+          buffer:
+            type: disk
+            max_size: 536870912
+            when_full: block
   notify: Restart vector
 
 - name: Enable and start Vector

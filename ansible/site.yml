@@ -7,4 +7,11 @@
     - pki
     - radius
     - wifictl
+    - clickhouse
     - vector
+
+- name: AP configuration
+  hosts: aps
+  gather_facts: false
+  roles:
+    - ap

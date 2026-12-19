@@ -1,0 +1,10 @@
+---
+- name: Restart clickhouse-server
+  ansible.builtin.systemd_service:
+    name: clickhouse-server
+    daemon_reload: true
+    state: restarted
+
+- name: Apply ClickHouse schema
+  ansible.builtin.shell:
+    cmd: clickhouse-client --multiquery < /etc/clickhouse-server/wifictl-schema.sql

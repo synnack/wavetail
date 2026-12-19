@@ -128,3 +128,72 @@
     - { path: /etc/wifictl/pki/ca.crt, mode: "0644" }
     - { path: /etc/wifictl/pki/controller.key, mode: "0600" }
     - { path: /etc/wifictl/pki/controller.crt, mode: "0644" }
+
+- name: Create AP certificate directory on CA host
+  ansible.builtin.file:
+    path: /etc/wifictl/pki/aps
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate AP private keys on CA host
+  ansible.builtin.command:
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/aps/{{ item }}.key
+    creates: /etc/wifictl/pki/aps/{{ item }}.key
+  loop: "{{ groups['aps'] | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Write AP certificate extensions on CA host
+  ansible.builtin.copy:
+    dest: /etc/wifictl/pki/aps/{{ item }}.ext
+    mode: "0644"
+    content: |
+      basicConstraints=CA:FALSE
+      keyUsage=critical,digitalSignature,keyEncipherment
+      extendedKeyUsage=clientAuth
+      subjectAltName=DNS:{{ hostvars[item].pki_dns_name | default(item) }},IP:{{ hostvars[item].ansible_host }}
+  loop: "{{ groups['aps'] | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate AP certificate CSRs on CA host
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -new -key /etc/wifictl/pki/aps/{{ item }}.key
+      -subj /CN={{ hostvars[item].pki_dns_name | default(item) }}
+      -out /etc/wifictl/pki/aps/{{ item }}.csr
+    creates: /etc/wifictl/pki/aps/{{ item }}.csr
+  loop: "{{ groups['aps'] | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate random serials for AP certificates
+  ansible.builtin.command:
+    cmd: openssl rand -hex 16
+  register: pki_ap_serial
+  changed_when: false
+  check_mode: false
+  loop: "{{ groups['aps'] | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Sign AP certificates on CA host
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509 -req -in /etc/wifictl/pki/aps/{{ item.item }}.csr
+      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      -set_serial 0x{{ item.stdout }}
+      -out /etc/wifictl/pki/aps/{{ item.item }}.crt
+      -days {{ pki_ap_cert_days | default(7300) }} -sha256
+      -extfile /etc/wifictl/pki/aps/{{ item.item }}.ext
+    creates: /etc/wifictl/pki/aps/{{ item.item }}.crt
+  loop: "{{ pki_ap_serial.results | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Restrict AP key material permissions on CA host
+  ansible.builtin.file:
+    path: "/etc/wifictl/pki/aps/{{ item }}.key"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ groups['aps'] | default([]) }}"
+  when: inventory_hostname == (groups['controllers'][0])

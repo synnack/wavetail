@@ -1,0 +1,119 @@
+---
+- name: Install ClickHouse repository prerequisites
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - gnupg
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Download ClickHouse signing key
+  ansible.builtin.get_url:
+    url: https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key
+    dest: /tmp/clickhouse-keyring.asc
+    mode: "0644"
+
+- name: Install ClickHouse signing key
+  ansible.builtin.command:
+    cmd: gpg --batch --yes --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg /tmp/clickhouse-keyring.asc
+    creates: /usr/share/keyrings/clickhouse-keyring.gpg
+
+- name: Add ClickHouse APT repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg arch=amd64] https://packages.clickhouse.com/deb lts main"
+    filename: clickhouse
+    state: present
+
+- name: Install ClickHouse server and client
+  ansible.builtin.apt:
+    name:
+      - clickhouse-server
+      - clickhouse-client
+    state: present
+    update_cache: true
+
+- name: Create ClickHouse config drop-in directory
+  ansible.builtin.file:
+    path: /etc/clickhouse-server/config.d
+    state: directory
+    owner: clickhouse
+    group: clickhouse
+    mode: "0750"
+
+- name: Bind ClickHouse to loopback only
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/config.d/listen.xml
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+    content: |
+      <clickhouse>
+        <listen_host>127.0.0.1</listen_host>
+        <listen_host>::1</listen_host>
+      </clickhouse>
+  notify: Restart clickhouse-server
+
+- name: Limit ClickHouse memory usage
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/config.d/memory.xml
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+    content: |
+      <clickhouse>
+        <max_server_memory_usage>1100000000</max_server_memory_usage>
+        <max_concurrent_queries>64</max_concurrent_queries>
+        <logger>
+          <level>warning</level>
+        </logger>
+      </clickhouse>
+  notify: Restart clickhouse-server
+
+- name: Create ClickHouse systemd drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/clickhouse-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Apply systemd memory limits to ClickHouse
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/clickhouse-server.service.d/limits.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      MemoryHigh=1200M
+      MemoryMax=1500M
+  notify: Restart clickhouse-server
+
+- name: Enable and start ClickHouse
+  ansible.builtin.systemd_service:
+    name: clickhouse-server
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Install ClickHouse schema
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/wifictl-schema.sql
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+    content: |
+      CREATE DATABASE IF NOT EXISTS wifictl;
+
+      CREATE TABLE IF NOT EXISTS wifictl.otlp_metrics (
+        ts DateTime64(9) CODEC(Delta, ZSTD(1)),
+        metric LowCardinality(String) CODEC(ZSTD(1)),
+        value Float64 CODEC(ZSTD(1)),
+        host LowCardinality(String) CODEC(ZSTD(1)),
+        labels Map(String, String) CODEC(ZSTD(1))
+      ) ENGINE = MergeTree
+      PARTITION BY toDate(ts)
+      ORDER BY (metric, host, ts)
+      TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
+  notify: Apply ClickHouse schema
