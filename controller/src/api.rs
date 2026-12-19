@@ -126,6 +126,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 "ok": true,
                 "controller_id": store.controller_id(),
                 "now_ms": now_ms(),
+                "bindings_programmed": binding::programmed_count(),
             }),
         ),
         ("GET", "/v1/state/snapshot") => {
@@ -152,7 +153,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
         }
         ("POST", "/v1/state/expire") => {
             let expired = store.expire(now_ms());
-            response("200 OK", &serde_json::json!({"expired": expired}))
+            let stale = binding::expire_stale(std::time::Duration::from_secs(1800));
+            response("200 OK", &serde_json::json!({"expired": expired, "stale_bindings": stale}))
         }
         ("GET", "/v1/agent/desired") => {
             let Some(cn) = client_cn else {

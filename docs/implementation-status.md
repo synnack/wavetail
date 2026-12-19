@@ -56,9 +56,12 @@ docs remain the target architecture.
   remote VTEP FDB/neighbor entries. Verified end-to-end in `tests/lab-e2e.sh`.
   The AP agent also reports local IPv4 neighbor bindings from `br100` over
   mTLS (excluding controller gateway IPs), verified by
-  `tests/lab-binding-report.sh`; the safe forwarding path for client traffic
-  via the registry port still needs work (the current lab registry port is
-  local-only).
+  `tests/lab-binding-report.sh`. Bindings are now tracked per controller with
+  last-seen timestamps and expire (FDB/neighbor entry removed) when the owning
+  AP stops re-reporting them for 30 minutes; `/health` exposes
+  `bindings_programmed` and `/v1/state/expire` runs the sweep. The safe
+  forwarding path for client traffic via the registry port still needs work
+  (the current lab registry port is local-only).
 - Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
   default false for local breakout/basic VXLAN tunneling). Enabled on
   `u6plus-01` to both controllers via strongSwan IKEv2 PSK
