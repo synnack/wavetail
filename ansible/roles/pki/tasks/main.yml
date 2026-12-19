@@ -18,7 +18,7 @@
     - /etc/wifictl/pki/ca.crt
   when:
     - pki_regen | default(false) | bool
-    - inventory_hostname == (pki_ca_host | default('controller0'))
+    - inventory_hostname == (groups['controllers'][0])
 
 - name: Create PKI directory
   ansible.builtin.file:
@@ -32,41 +32,32 @@
   ansible.builtin.command:
     cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/ca.key
     creates: /etc/wifictl/pki/ca.key
-  when: inventory_hostname == (pki_ca_host | default('controller0'))
-
-- name: Generate random serial for CA certificate
-  ansible.builtin.command:
-    cmd: openssl rand -hex 16
-  register: pki_ca_serial
-  changed_when: false
-  check_mode: false
-  when: inventory_hostname == (pki_ca_host | default('controller0'))
+  when: inventory_hostname == (groups['controllers'][0])
 
 - name: Generate CA certificate
   ansible.builtin.command:
     cmd: >-
       openssl req -x509 -new -key /etc/wifictl/pki/ca.key -sha256
       -days {{ pki_ca_days | default(10950) }}
-      -set_serial 0x{{ pki_ca_serial.stdout }}
       -subj /CN=wifictl-ca -out /etc/wifictl/pki/ca.crt
       -addext basicConstraints=critical,CA:TRUE
       -addext keyUsage=critical,keyCertSign,cRLSign
     creates: /etc/wifictl/pki/ca.crt
-  when: inventory_hostname == (pki_ca_host | default('controller0'))
+  when: inventory_hostname == (groups['controllers'][0])
 
-- name: Read CA key from CA host
+- name: Read CA key from CA origin controller
   ansible.builtin.slurp:
     src: /etc/wifictl/pki/ca.key
-  delegate_to: "{{ pki_ca_host | default('controller0') }}"
+  delegate_to: "{{ groups['controllers'][0] }}"
   register: pki_ca_key
-  when: inventory_hostname != (pki_ca_host | default('controller0'))
+  when: inventory_hostname != (groups['controllers'][0])
 
-- name: Read CA certificate from CA host
+- name: Read CA certificate from CA origin controller
   ansible.builtin.slurp:
     src: /etc/wifictl/pki/ca.crt
-  delegate_to: "{{ pki_ca_host | default('controller0') }}"
+  delegate_to: "{{ groups['controllers'][0] }}"
   register: pki_ca_cert
-  when: inventory_hostname != (pki_ca_host | default('controller0'))
+  when: inventory_hostname != (groups['controllers'][0])
 
 - name: Install CA key on peer controller
   ansible.builtin.copy:
@@ -75,7 +66,7 @@
     owner: root
     group: root
     mode: "0600"
-  when: inventory_hostname != (pki_ca_host | default('controller0'))
+  when: inventory_hostname != (groups['controllers'][0])
 
 - name: Install CA certificate on peer controller
   ansible.builtin.copy:
@@ -84,7 +75,7 @@
     owner: root
     group: root
     mode: "0644"
-  when: inventory_hostname != (pki_ca_host | default('controller0'))
+  when: inventory_hostname != (groups['controllers'][0])
 
 - name: Generate controller private key
   ansible.builtin.command:
