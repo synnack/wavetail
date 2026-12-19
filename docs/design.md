@@ -247,10 +247,10 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 
 | **Four data plane modes per SSID** (tunnel_mode in profile): |
 | Data plane modes per SSID (tunnel_mode in profile): |
-| `local_breakout` — AP bridges directly; no tunnel; CCMP hw only; ~0 μs |
-| `vxlan` — AP decrypts with hw CCMP; plain (unencrypted) VXLAN to controller; ~7 μs/pkt; for trusted underlay where you want controller-side routing |
-| `gre` — AP forwards raw CCMP-encrypted 802.11 frames in GRE; controller derives PTK from PMK it already holds and decrypts; AP CPU ~2 μs (GRE encap only, no hw decrypt); PN/replay managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK for immediate response); PN gap on failover tolerated by clients |
-| `ipsec+vxlan` — AP decrypts with hw CCMP, VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (for remote/untrusted underlay) |
+| `local_breakout` — AP bridges directly; no tunnel; CCMP hw only; ~0 μs; AP or upstream router handles ARP/ND |
+| `vxlan` — AP decrypts with hw CCMP; plain (unencrypted) VXLAN to controller; ~7 μs/pkt; controller routes; ProxyARP/NDP on controller |
+| `ipsec+vxlan` — AP decrypts with hw CCMP; plaintext VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (remote/untrusted underlay); controller routes; ProxyARP/NDP on controller |
+| `gre` — AP forwards raw CCMP-encrypted 802.11 frames in GRE (no hw decrypt); controller derives PTK from PMK and decrypts; AP CPU ~2 μs; PN managed by controller; Block Acks / RTS/CTS / PMF stay on AP; controller routes after decrypt; ProxyARP/NDP after decrypt |
 | 1500-byte inner MTU over outer MTU >=1492; jumbo optional | U6+/6 GHz with IPsec/VXLAN: outer fragmentation/reassembly; old APs no IPsec. |
 
 Fit constraints on old APs (MMZ558/ESR1750) — likely fits, but measure:
