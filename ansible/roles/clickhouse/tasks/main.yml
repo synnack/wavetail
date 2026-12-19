@@ -116,4 +116,16 @@
       PARTITION BY toDate(ts)
       ORDER BY (metric, host, ts)
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
+
+      CREATE TABLE IF NOT EXISTS wifictl.otlp_logs (
+        ts DateTime64(9) CODEC(Delta, ZSTD(1)),
+        host LowCardinality(String) CODEC(ZSTD(1)),
+        event LowCardinality(String) CODEC(ZSTD(1)),
+        ifname LowCardinality(String) CODEC(ZSTD(1)),
+        message String CODEC(ZSTD(1)),
+        attributes Map(String, String) CODEC(ZSTD(1))
+      ) ENGINE = MergeTree
+      PARTITION BY toDate(ts)
+      ORDER BY (event, host, ts)
+      TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
   notify: Apply ClickHouse schema

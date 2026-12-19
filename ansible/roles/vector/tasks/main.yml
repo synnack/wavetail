@@ -80,6 +80,23 @@
         metrics_to_log:
           type: metric_to_log
           inputs: [otlp.metrics]
+        logs_flat:
+          type: remap
+          inputs: [otlp.logs]
+          source: |
+            .ts = .timestamp
+            .host = to_string(.resources."host.name") ?? ""
+            .event = to_string(.attributes.event) ?? ""
+            .ifname = to_string(.attributes.ifname) ?? ""
+            .message = to_string(.message) ?? ""
+            .attributes = .attributes
+            del(.timestamp)
+            del(.observed_timestamp)
+            del(.resources)
+            del(.severity_number)
+            del(.severity_text)
+            del(.source_type)
+            del(.dropped_attributes_count)
         metrics_flat:
           type: remap
           inputs: [metrics_to_log]
@@ -106,7 +123,7 @@
             del(.aggregator)
             del(.namespace)
       sinks:
-        clickhouse:
+        clickhouse_metrics:
           type: clickhouse
           inputs: [metrics_flat]
           endpoint: http://127.0.0.1:8123
@@ -120,6 +137,21 @@
           buffer:
             type: disk
             max_size: 536870912
+            when_full: block
+        clickhouse_logs:
+          type: clickhouse
+          inputs: [logs_flat]
+          endpoint: http://127.0.0.1:8123
+          database: wifictl
+          table: otlp_logs
+          skip_unknown_fields: true
+          date_time_best_effort: true
+          batch:
+            max_bytes: 1048576
+            timeout_secs: 5
+          buffer:
+            type: disk
+            max_size: 268435488
             when_full: block
   notify: Restart vector
 

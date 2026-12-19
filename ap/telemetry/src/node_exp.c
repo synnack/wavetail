@@ -38,6 +38,9 @@
 #include <stdio.h>
 #include <errno.h>
 #include <unistd.h>
+#include <libubus.h>
+#include <libubox/blobmsg.h>
+#include <libubox/uloop.h>
 
 #include "nl80211.h"
 
@@ -918,13 +921,480 @@ static void free_metrics(struct metric *metrics, int nmetrics)
 	free(metrics);
 }
 
-static char *collect_otlp(size_t *out_len)
+static uint64_t realtime_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void build_resource(struct pbuf *resource)
+{
+	char hostname[128] = "unknown";
+	gethostname(hostname, sizeof(hostname) - 1);
+	hostname[sizeof(hostname) - 1] = 0;
+	pb_put_kv(resource, 1, "service.name", "wifictl-telemetry");
+	pb_put_kv(resource, 1, "host.name", hostname);
+}
+
+#define MAX_LOG_EVENTS 256
+#define MAX_EVENT_ATTRS 32
+
+struct log_attr {
+	char *k;
+	char *v;
+};
+
+struct log_event {
+	uint64_t ts_ns;
+	char event[64];
+	char ifname[64];
+	struct log_attr attrs[MAX_EVENT_ATTRS];
+	int nattrs;
+};
+
+static struct log_event g_events[MAX_LOG_EVENTS];
+static int g_event_head;
+static int g_event_count;
+
+static struct ubus_context *g_ubus;
+static struct ubus_subscriber g_subscriber;
+static struct config g_cfg;
+
+struct iface_entry {
+	uint32_t id;
+	char name[64];
+};
+
+static struct iface_entry g_ifaces[32];
+static int g_iface_count;
+
+static void event_free(struct log_event *ev)
+{
+	for (int i = 0; i < ev->nattrs; i++) {
+		free(ev->attrs[i].k);
+		free(ev->attrs[i].v);
+	}
+	memset(ev, 0, sizeof(*ev));
+}
+
+static void event_add_attr(struct log_event *ev, const char *k, const char *v)
+{
+	if (!k || !*k || ev->nattrs >= MAX_EVENT_ATTRS)
+		return;
+	ev->attrs[ev->nattrs].k = strdup(k);
+	ev->attrs[ev->nattrs].v = strdup(v ? v : "");
+	if (ev->attrs[ev->nattrs].k && ev->attrs[ev->nattrs].v)
+		ev->nattrs++;
+	else {
+		free(ev->attrs[ev->nattrs].k);
+		free(ev->attrs[ev->nattrs].v);
+	}
+}
+
+static void queue_event(const char *ifname, const char *event, struct blob_attr *msg)
+{
+	if (g_event_count == MAX_LOG_EVENTS) {
+		event_free(&g_events[g_event_head]);
+		g_event_head = (g_event_head + 1) % MAX_LOG_EVENTS;
+		g_event_count--;
+	}
+	int idx = (g_event_head + g_event_count) % MAX_LOG_EVENTS;
+	struct log_event *ev = &g_events[idx];
+	memset(ev, 0, sizeof(*ev));
+	ev->ts_ns = realtime_ns();
+	snprintf(ev->event, sizeof(ev->event), "%s", event ? event : "unknown");
+	snprintf(ev->ifname, sizeof(ev->ifname), "%s", ifname ? ifname : "unknown");
+
+	if (msg) {
+		struct blob_attr *attr;
+		int rem;
+		blobmsg_for_each_attr(attr, msg, rem) {
+			const char *name = blobmsg_name(attr);
+			char buf[64];
+			const char *val = NULL;
+			switch (blobmsg_type(attr)) {
+			case BLOBMSG_TYPE_STRING:
+				val = blobmsg_get_string(attr);
+				break;
+			case BLOBMSG_TYPE_INT8:
+			case BLOBMSG_TYPE_INT16:
+			case BLOBMSG_TYPE_INT32:
+			case BLOBMSG_TYPE_INT64:
+				snprintf(buf, sizeof(buf), "%lld", (long long)blobmsg_cast_s64(attr));
+				val = buf;
+				break;
+			case BLOBMSG_TYPE_DOUBLE:
+				snprintf(buf, sizeof(buf), "%.17g", blobmsg_get_double(attr));
+				val = buf;
+				break;
+			default:
+				break;
+			}
+			if (val)
+				event_add_attr(ev, name, val);
+		}
+	}
+	g_event_count++;
+}
+
+static const char *find_ifname_for_obj(uint32_t obj_id)
+{
+	for (int i = 0; i < g_iface_count; i++) {
+		if (g_ifaces[i].id == obj_id)
+			return g_ifaces[i].name;
+	}
+	return NULL;
+}
+
+static const char *msg_get_string(struct blob_attr *msg, const char *key)
+{
+	if (!msg)
+		return NULL;
+	struct blob_attr *attr;
+	int rem;
+	blobmsg_for_each_attr(attr, msg, rem) {
+		if (!strcmp(blobmsg_name(attr), key) && blobmsg_type(attr) == BLOBMSG_TYPE_STRING)
+			return blobmsg_get_string(attr);
+	}
+	return NULL;
+}
+
+static int ubus_notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
+			  struct ubus_request_data *req, const char *method,
+			  struct blob_attr *msg)
+{
+	const char *ifname = find_ifname_for_obj(req ? req->object : 0);
+	if (!ifname)
+		ifname = msg_get_string(msg, "ifname");
+	if (!ifname)
+		ifname = "unknown";
+	queue_event(ifname, method, msg);
+	return 0;
+}
+
+static bool ubus_new_obj_cb(struct ubus_context *ctx, struct ubus_subscriber *sub,
+			    const char *path)
+{
+	return strncmp(path, "hostapd.", 8) == 0 && path[8] != '\0';
+}
+
+struct iface_list {
+	struct iface_entry items[32];
+	int count;
+};
+
+static void lookup_hostapd_cb(struct ubus_context *ctx, struct ubus_object_data *obj,
+			      void *priv)
+{
+	struct iface_list *list = priv;
+	if (!obj || !obj->path || strncmp(obj->path, "hostapd.", 8) != 0)
+		return;
+	const char *name = obj->path + 8;
+	if (!*name || list->count >= 32)
+		return;
+	list->items[list->count].id = obj->id;
+	snprintf(list->items[list->count].name, sizeof(list->items[list->count].name), "%s", name);
+	list->count++;
+}
+
+static void emit_ubus_metric(FILE *stream, const char *metric, const char *dev,
+			     const char *sta, double value)
+{
+	if (sta)
+		fprintf(stream, "%s{device=\"%s\",station=\"%s\"} %.17g\n",
+			metric, dev, sta, value);
+	else
+		fprintf(stream, "%s{device=\"%s\"} %.17g\n", metric, dev, value);
+}
+
+struct ubus_metric_ctx {
+	FILE *stream;
+	const char *dev;
+};
+
+static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	struct ubus_metric_ctx *mctx = req->priv;
+	if (!mctx || !msg)
+		return;
+	enum {
+		ST_STATUS, ST_BSSID, ST_SSID, ST_FREQ, ST_CHANNEL, ST_OP_CLASS,
+		ST_BEACON_INT, ST_BSS_COLOR, ST_PHY, ST_RRM, ST_WNM, ST_AIRTIME,
+		ST_DFS, __ST_MAX
+	};
+	static const struct blobmsg_policy policy[__ST_MAX] = {
+		[ST_STATUS] = { .name = "status", .type = BLOBMSG_TYPE_STRING },
+		[ST_BSSID] = { .name = "bssid", .type = BLOBMSG_TYPE_STRING },
+		[ST_SSID] = { .name = "ssid", .type = BLOBMSG_TYPE_STRING },
+		[ST_FREQ] = { .name = "freq", .type = BLOBMSG_TYPE_INT32 },
+		[ST_CHANNEL] = { .name = "channel", .type = BLOBMSG_TYPE_INT32 },
+		[ST_OP_CLASS] = { .name = "op_class", .type = BLOBMSG_TYPE_INT32 },
+		[ST_BEACON_INT] = { .name = "beacon_interval", .type = BLOBMSG_TYPE_INT32 },
+		[ST_BSS_COLOR] = { .name = "bss_color", .type = BLOBMSG_TYPE_INT32 },
+		[ST_PHY] = { .name = "phy", .type = BLOBMSG_TYPE_STRING },
+		[ST_RRM] = { .name = "rrm", .type = BLOBMSG_TYPE_TABLE },
+		[ST_WNM] = { .name = "wnm", .type = BLOBMSG_TYPE_TABLE },
+		[ST_AIRTIME] = { .name = "airtime", .type = BLOBMSG_TYPE_TABLE },
+		[ST_DFS] = { .name = "dfs", .type = BLOBMSG_TYPE_TABLE },
+	};
+	struct blob_attr *tb[__ST_MAX] = {0};
+	blobmsg_parse(policy, __ST_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+
+	if (tb[ST_STATUS]) {
+		const char *st = blobmsg_get_string(tb[ST_STATUS]);
+		emit_ubus_metric(mctx->stream, "wlan_bss_enabled", mctx->dev, NULL,
+				 !strcmp(st, "ENABLED") ? 1 : 0);
+	}
+	if (tb[ST_FREQ])
+		emit_ubus_metric(mctx->stream, "wlan_bss_freq_mhz", mctx->dev, NULL,
+				 (double)blobmsg_get_u32(tb[ST_FREQ]));
+	if (tb[ST_CHANNEL])
+		emit_ubus_metric(mctx->stream, "wlan_bss_channel", mctx->dev, NULL,
+				 (double)blobmsg_get_u32(tb[ST_CHANNEL]));
+	if (tb[ST_OP_CLASS])
+		emit_ubus_metric(mctx->stream, "wlan_bss_op_class", mctx->dev, NULL,
+				 (double)blobmsg_get_u32(tb[ST_OP_CLASS]));
+	if (tb[ST_BEACON_INT])
+		emit_ubus_metric(mctx->stream, "wlan_bss_beacon_interval", mctx->dev, NULL,
+				 (double)blobmsg_get_u32(tb[ST_BEACON_INT]));
+	if (tb[ST_BSS_COLOR])
+		emit_ubus_metric(mctx->stream, "wlan_bss_color", mctx->dev, NULL,
+				 (double)blobmsg_get_u32(tb[ST_BSS_COLOR]));
+
+	if (tb[ST_RRM]) {
+		enum { RRM_NR_TX, __RRM_MAX };
+		static const struct blobmsg_policy p[__RRM_MAX] = {
+			[RRM_NR_TX] = { .name = "neighbor_report_tx", .type = BLOBMSG_TYPE_INT64 },
+		};
+		struct blob_attr *r[__RRM_MAX] = {0};
+		blobmsg_parse(p, __RRM_MAX, r, blobmsg_data(tb[ST_RRM]), blobmsg_len(tb[ST_RRM]));
+		if (r[RRM_NR_TX])
+			emit_ubus_metric(mctx->stream, "wlan_bss_rrm_neighbor_report_tx", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(r[RRM_NR_TX]));
+	}
+	if (tb[ST_WNM]) {
+		enum { WNM_Q_RX, WNM_R_TX, WNM_R_RX, __WNM_MAX };
+		static const struct blobmsg_policy p[__WNM_MAX] = {
+			[WNM_Q_RX] = { .name = "bss_transition_query_rx", .type = BLOBMSG_TYPE_INT64 },
+			[WNM_R_TX] = { .name = "bss_transition_request_tx", .type = BLOBMSG_TYPE_INT64 },
+			[WNM_R_RX] = { .name = "bss_transition_response_rx", .type = BLOBMSG_TYPE_INT64 },
+		};
+		struct blob_attr *w[__WNM_MAX] = {0};
+		blobmsg_parse(p, __WNM_MAX, w, blobmsg_data(tb[ST_WNM]), blobmsg_len(tb[ST_WNM]));
+		if (w[WNM_Q_RX])
+			emit_ubus_metric(mctx->stream, "wlan_bss_wnm_bss_transition_query_rx", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(w[WNM_Q_RX]));
+		if (w[WNM_R_TX])
+			emit_ubus_metric(mctx->stream, "wlan_bss_wnm_bss_transition_request_tx", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(w[WNM_R_TX]));
+		if (w[WNM_R_RX])
+			emit_ubus_metric(mctx->stream, "wlan_bss_wnm_bss_transition_response_rx", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(w[WNM_R_RX]));
+	}
+	if (tb[ST_AIRTIME]) {
+		enum { AT_TIME, AT_BUSY, AT_UTIL, __AT_MAX };
+		static const struct blobmsg_policy p[__AT_MAX] = {
+			[AT_TIME] = { .name = "time", .type = BLOBMSG_TYPE_INT64 },
+			[AT_BUSY] = { .name = "time_busy", .type = BLOBMSG_TYPE_INT64 },
+			[AT_UTIL] = { .name = "utilization", .type = BLOBMSG_TYPE_INT16 },
+		};
+		struct blob_attr *a[__AT_MAX] = {0};
+		blobmsg_parse(p, __AT_MAX, a, blobmsg_data(tb[ST_AIRTIME]), blobmsg_len(tb[ST_AIRTIME]));
+		if (a[AT_TIME])
+			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_time_ms", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(a[AT_TIME]));
+		if (a[AT_BUSY])
+			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_busy_ms", mctx->dev, NULL,
+					 (double)blobmsg_get_u64(a[AT_BUSY]));
+		if (a[AT_UTIL])
+			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_utilization", mctx->dev, NULL,
+					 (double)blobmsg_get_u16(a[AT_UTIL]));
+	}
+	if (tb[ST_DFS]) {
+		enum { DFS_CAC, DFS_ACTIVE, DFS_LEFT, __DFS_MAX };
+		static const struct blobmsg_policy p[__DFS_MAX] = {
+			[DFS_CAC] = { .name = "cac_seconds", .type = BLOBMSG_TYPE_INT32 },
+			[DFS_ACTIVE] = { .name = "cac_active", .type = BLOBMSG_TYPE_INT8 },
+			[DFS_LEFT] = { .name = "cac_seconds_left", .type = BLOBMSG_TYPE_INT32 },
+		};
+		struct blob_attr *d[__DFS_MAX] = {0};
+		blobmsg_parse(p, __DFS_MAX, d, blobmsg_data(tb[ST_DFS]), blobmsg_len(tb[ST_DFS]));
+		if (d[DFS_CAC])
+			emit_ubus_metric(mctx->stream, "wlan_bss_dfs_cac_seconds", mctx->dev, NULL,
+					 (double)blobmsg_get_u32(d[DFS_CAC]));
+		if (d[DFS_ACTIVE])
+			emit_ubus_metric(mctx->stream, "wlan_bss_dfs_cac_active", mctx->dev, NULL,
+					 (double)blobmsg_get_u8(d[DFS_ACTIVE]));
+		if (d[DFS_LEFT])
+			emit_ubus_metric(mctx->stream, "wlan_bss_dfs_cac_seconds_left", mctx->dev, NULL,
+					 (double)blobmsg_get_u32(d[DFS_LEFT]));
+	}
+}
+
+static void emit_nested_pair(FILE *stream, const char *rx_metric, const char *tx_metric,
+			     const char *dev, const char *sta, struct blob_attr *table)
+{
+	if (!table)
+		return;
+	enum { PAIR_RX, PAIR_TX, __PAIR_MAX };
+	static const struct blobmsg_policy p[__PAIR_MAX] = {
+		[PAIR_RX] = { .name = "rx", .type = BLOBMSG_TYPE_INT64 },
+		[PAIR_TX] = { .name = "tx", .type = BLOBMSG_TYPE_INT64 },
+	};
+	struct blob_attr *v[__PAIR_MAX] = {0};
+	blobmsg_parse(p, __PAIR_MAX, v, blobmsg_data(table), blobmsg_len(table));
+	if (v[PAIR_RX])
+		fprintf(stream, "%s{device=\"%s\",station=\"%s\"} %llu\n", rx_metric, dev, sta,
+			(unsigned long long)blobmsg_get_u64(v[PAIR_RX]));
+	if (v[PAIR_TX])
+		fprintf(stream, "%s{device=\"%s\",station=\"%s\"} %llu\n", tx_metric, dev, sta,
+			(unsigned long long)blobmsg_get_u64(v[PAIR_TX]));
+}
+
+static void emit_nested_packets(FILE *stream, const char *dev, const char *sta,
+				struct blob_attr *table)
+{
+	if (!table)
+		return;
+	enum { PKT_RX, PKT_TX, __PKT_MAX };
+	static const struct blobmsg_policy p[__PKT_MAX] = {
+		[PKT_RX] = { .name = "rx", .type = BLOBMSG_TYPE_INT32 },
+		[PKT_TX] = { .name = "tx", .type = BLOBMSG_TYPE_INT32 },
+	};
+	struct blob_attr *v[__PKT_MAX] = {0};
+	blobmsg_parse(p, __PKT_MAX, v, blobmsg_data(table), blobmsg_len(table));
+	if (v[PKT_RX])
+		fprintf(stream, "wlan_station_hostapd_rx_packets{device=\"%s\",station=\"%s\"} %u\n",
+			dev, sta, blobmsg_get_u32(v[PKT_RX]));
+	if (v[PKT_TX])
+		fprintf(stream, "wlan_station_hostapd_tx_packets{device=\"%s\",station=\"%s\"} %u\n",
+			dev, sta, blobmsg_get_u32(v[PKT_TX]));
+}
+
+static void emit_capability_array(FILE *stream, const char *metric, const char *dev,
+				  const char *sta, struct blob_attr *array)
+{
+	if (!array || blobmsg_type(array) != BLOBMSG_TYPE_ARRAY)
+		return;
+	struct blob_attr *elem;
+	int rem, index = 0;
+	blobmsg_for_each_attr(elem, array, rem) {
+		fprintf(stream, "%s{device=\"%s\",station=\"%s\",index=\"%d\"} %lld\n",
+			metric, dev, sta, index, (long long)blobmsg_cast_s64(elem));
+		index++;
+	}
+}
+
+static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	struct ubus_metric_ctx *mctx = req->priv;
+	if (!mctx || !msg)
+		return;
+	enum { CL_FREQ, CL_CLIENTS, __CL_MAX };
+	static const struct blobmsg_policy top[__CL_MAX] = {
+		[CL_FREQ] = { .name = "freq", .type = BLOBMSG_TYPE_INT32 },
+		[CL_CLIENTS] = { .name = "clients", .type = BLOBMSG_TYPE_TABLE },
+	};
+	struct blob_attr *tb[__CL_MAX] = {0};
+	blobmsg_parse(top, __CL_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+	if (!tb[CL_CLIENTS])
+		return;
+
+	enum {
+		C_AUTH, C_ASSOC, C_AUTHORIZED, C_PREAUTH, C_WDS, C_WMM, C_HT, C_VHT,
+		C_HE, C_WPS, C_MFP, C_MBO, C_AID, C_BYTES, C_AIRTIME, C_PACKETS,
+		C_RATE, C_SIGNAL, C_RRM, C_EXTCAP, __C_MAX
+	};
+	static const struct blobmsg_policy cp[__C_MAX] = {
+		[C_AUTH] = { .name = "auth", .type = BLOBMSG_TYPE_INT8 },
+		[C_ASSOC] = { .name = "assoc", .type = BLOBMSG_TYPE_INT8 },
+		[C_AUTHORIZED] = { .name = "authorized", .type = BLOBMSG_TYPE_INT8 },
+		[C_PREAUTH] = { .name = "preauth", .type = BLOBMSG_TYPE_INT8 },
+		[C_WDS] = { .name = "wds", .type = BLOBMSG_TYPE_INT8 },
+		[C_WMM] = { .name = "wmm", .type = BLOBMSG_TYPE_INT8 },
+		[C_HT] = { .name = "ht", .type = BLOBMSG_TYPE_INT8 },
+		[C_VHT] = { .name = "vht", .type = BLOBMSG_TYPE_INT8 },
+		[C_HE] = { .name = "he", .type = BLOBMSG_TYPE_INT8 },
+		[C_WPS] = { .name = "wps", .type = BLOBMSG_TYPE_INT8 },
+		[C_MFP] = { .name = "mfp", .type = BLOBMSG_TYPE_INT8 },
+		[C_MBO] = { .name = "mbo", .type = BLOBMSG_TYPE_INT8 },
+		[C_AID] = { .name = "aid", .type = BLOBMSG_TYPE_INT32 },
+		[C_BYTES] = { .name = "bytes", .type = BLOBMSG_TYPE_TABLE },
+		[C_AIRTIME] = { .name = "airtime", .type = BLOBMSG_TYPE_TABLE },
+		[C_PACKETS] = { .name = "packets", .type = BLOBMSG_TYPE_TABLE },
+		[C_RATE] = { .name = "rate", .type = BLOBMSG_TYPE_TABLE },
+		[C_SIGNAL] = { .name = "signal", .type = BLOBMSG_TYPE_INT32 },
+		[C_RRM] = { .name = "rrm", .type = BLOBMSG_TYPE_ARRAY },
+		[C_EXTCAP] = { .name = "extended_capabilities", .type = BLOBMSG_TYPE_ARRAY },
+	};
+
+	struct blob_attr *cattr;
+	int rem;
+	blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem) {
+		if (blobmsg_type(cattr) != BLOBMSG_TYPE_TABLE)
+			continue;
+		const char *sta = blobmsg_name(cattr);
+		if (!sta || !*sta)
+			continue;
+		struct blob_attr *c[__C_MAX] = {0};
+		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
+		const char *dev = mctx->dev;
+		FILE *stream = mctx->stream;
+		emit_ubus_metric(stream, "wlan_station_hostapd_auth", dev, sta, c[C_AUTH] ? blobmsg_get_u8(c[C_AUTH]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_assoc", dev, sta, c[C_ASSOC] ? blobmsg_get_u8(c[C_ASSOC]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_authorized", dev, sta, c[C_AUTHORIZED] ? blobmsg_get_u8(c[C_AUTHORIZED]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_preauth", dev, sta, c[C_PREAUTH] ? blobmsg_get_u8(c[C_PREAUTH]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_wds", dev, sta, c[C_WDS] ? blobmsg_get_u8(c[C_WDS]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_wmm", dev, sta, c[C_WMM] ? blobmsg_get_u8(c[C_WMM]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_ht", dev, sta, c[C_HT] ? blobmsg_get_u8(c[C_HT]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_vht", dev, sta, c[C_VHT] ? blobmsg_get_u8(c[C_VHT]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_he", dev, sta, c[C_HE] ? blobmsg_get_u8(c[C_HE]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_wps", dev, sta, c[C_WPS] ? blobmsg_get_u8(c[C_WPS]) : 0);
+		emit_ubus_metric(stream, "wlan_station_hostapd_mfp", dev, sta, c[C_MFP] ? blobmsg_get_u8(c[C_MFP]) : 0);
+		if (c[C_MBO])
+			emit_ubus_metric(stream, "wlan_station_hostapd_mbo", dev, sta, blobmsg_get_u8(c[C_MBO]));
+		if (c[C_AID])
+			emit_ubus_metric(stream, "wlan_station_hostapd_aid", dev, sta, blobmsg_get_u32(c[C_AID]));
+		if (c[C_SIGNAL])
+			emit_ubus_metric(stream, "wlan_station_hostapd_signal_dbm", dev, sta,
+					 (double)(int32_t)blobmsg_get_u32(c[C_SIGNAL]));
+		emit_nested_pair(stream, "wlan_station_hostapd_rx_bytes", "wlan_station_hostapd_tx_bytes",
+				 dev, sta, c[C_BYTES]);
+		emit_nested_pair(stream, "wlan_station_hostapd_rx_airtime_ms", "wlan_station_hostapd_tx_airtime_ms",
+				 dev, sta, c[C_AIRTIME]);
+		emit_nested_packets(stream, dev, sta, c[C_PACKETS]);
+		emit_capability_array(stream, "wlan_station_hostapd_rrm_capability", dev, sta, c[C_RRM]);
+		emit_capability_array(stream, "wlan_station_hostapd_ext_capability", dev, sta, c[C_EXTCAP]);
+	}
+}
+
+static void collect_ubus_metrics(struct ubus_context *ctx, FILE *stream)
+{
+	if (!ctx)
+		return;
+	struct iface_list list = {0};
+	if (ubus_lookup(ctx, NULL, lookup_hostapd_cb, &list) < 0)
+		return;
+	g_iface_count = list.count;
+	for (int i = 0; i < list.count; i++)
+		g_ifaces[i] = list.items[i];
+
+	for (int i = 0; i < list.count; i++) {
+		struct ubus_metric_ctx mctx = { .stream = stream, .dev = list.items[i].name };
+		ubus_invoke(ctx, list.items[i].id, "get_status", NULL, status_cb, &mctx, 500);
+		ubus_invoke(ctx, list.items[i].id, "get_clients", NULL, clients_cb, &mctx, 500);
+	}
+}
+
+static char *collect_otlp(struct ubus_context *ctx, size_t *out_len)
 {
 	char *prom = NULL;
 	size_t plen = 0;
 	FILE *mem = open_memstream(&prom, &plen);
 	if (!mem) return NULL;
 	show_metrics(mem);
+	collect_ubus_metrics(ctx, mem);
 	fclose(mem);
 	if (!prom) return NULL;
 
@@ -936,9 +1406,7 @@ static char *collect_otlp(size_t *out_len)
 		parse_prom_line(line, &metrics, &nmetrics);
 	free(prom);
 
-	struct timespec ts;
-	clock_gettime(CLOCK_REALTIME, &ts);
-	uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+	uint64_t now_ns = realtime_ns();
 
 	struct pbuf scope_metrics = {0};
 	for (int i = 0; i < nmetrics; i++) {
@@ -962,13 +1430,8 @@ static char *collect_otlp(size_t *out_len)
 	}
 	free_metrics(metrics, nmetrics);
 
-	char hostname[128] = "unknown";
-	gethostname(hostname, sizeof(hostname) - 1);
-	hostname[sizeof(hostname) - 1] = 0;
-
 	struct pbuf resource = {0};
-	pb_put_kv(&resource, 1, "service.name", "wifictl-telemetry");
-	pb_put_kv(&resource, 1, "host.name", hostname);
+	build_resource(&resource);
 	struct pbuf resource_metrics = {0};
 	pb_put_msg(&resource_metrics, 1, &resource);
 	pb_put_msg(&resource_metrics, 2, &scope_metrics);
@@ -978,6 +1441,56 @@ static char *collect_otlp(size_t *out_len)
 	free(scope_metrics.data);
 	free(resource_metrics.data);
 	free(resource.data);
+	if (request.oom) { free(request.data); return NULL; }
+	*out_len = request.len;
+	return (char *)request.data;
+}
+
+static void pb_put_varint_field(struct pbuf *b, unsigned field, uint64_t v)
+{
+	pb_put_tag(b, field, 0);
+	pb_put_varint(b, v);
+}
+
+static char *collect_otlp_logs(size_t *out_len)
+{
+	if (g_event_count == 0)
+		return NULL;
+	struct pbuf scope_logs = {0};
+	for (int i = 0; i < g_event_count; i++) {
+		struct log_event *ev = &g_events[(g_event_head + i) % MAX_LOG_EVENTS];
+		struct pbuf lr = {0};
+		pb_put_fixed64(&lr, 1, ev->ts_ns);
+		pb_put_varint_field(&lr, 2, 9);
+		pb_put_str(&lr, 3, "INFO");
+		struct pbuf body = {0};
+		pb_put_str(&body, 1, ev->event);
+		pb_put_msg(&lr, 5, &body);
+		pb_put_kv(&lr, 6, "event", ev->event);
+		pb_put_kv(&lr, 6, "ifname", ev->ifname);
+		for (int j = 0; j < ev->nattrs; j++)
+			pb_put_kv(&lr, 6, ev->attrs[j].k, ev->attrs[j].v);
+		pb_put_fixed64(&lr, 11, ev->ts_ns);
+		pb_put_msg(&scope_logs, 2, &lr);
+		free(body.data);
+		free(lr.data);
+	}
+	struct pbuf resource = {0};
+	build_resource(&resource);
+	struct pbuf resource_logs = {0};
+	pb_put_msg(&resource_logs, 1, &resource);
+	pb_put_msg(&resource_logs, 2, &scope_logs);
+	struct pbuf request = {0};
+	pb_put_msg(&request, 1, &resource_logs);
+	free(scope_logs.data);
+	free(resource_logs.data);
+	free(resource.data);
+
+	for (int i = 0; i < g_event_count; i++)
+		event_free(&g_events[(g_event_head + i) % MAX_LOG_EVENTS]);
+	g_event_head = 0;
+	g_event_count = 0;
+
 	if (request.oom) { free(request.data); return NULL; }
 	*out_len = request.len;
 	return (char *)request.data;
@@ -1067,25 +1580,74 @@ static int post_https(const char *url, const struct config *cfg, const char *bod
 	return ok ? 0 : -1;
 }
 
+static void make_logs_url(const char *metrics_url, char *out, size_t outlen)
+{
+	static const char suffix[] = "/v1/metrics";
+	size_t len = strlen(metrics_url);
+	size_t slen = sizeof(suffix) - 1;
+	if (len >= slen && !strcmp(metrics_url + len - slen, suffix))
+		snprintf(out, outlen, "%.*s/v1/logs", (int)(len - slen), metrics_url);
+	else
+		snprintf(out, outlen, "%s", metrics_url);
+}
+
+static void collect_and_push(void)
+{
+	size_t len = 0;
+	char *body = collect_otlp(g_ubus, &len);
+	if (body) {
+		for (int i = 0; i < g_cfg.endpoint_count; i++) {
+			if (post_https(g_cfg.endpoints[i], &g_cfg, body, len) < 0)
+				fprintf(stderr, "OTLP metrics push failed: %s\n", g_cfg.endpoints[i]);
+		}
+		free(body);
+	}
+	size_t llen = 0;
+	char *logs = collect_otlp_logs(&llen);
+	if (logs) {
+		for (int i = 0; i < g_cfg.endpoint_count; i++) {
+			char logs_url[512];
+			make_logs_url(g_cfg.endpoints[i], logs_url, sizeof(logs_url));
+			if (post_https(logs_url, &g_cfg, logs, llen) < 0)
+				fprintf(stderr, "OTLP logs push failed: %s\n", logs_url);
+		}
+		free(logs);
+	}
+}
+
+static void collect_timer_cb(struct uloop_timeout *timer)
+{
+	collect_and_push();
+	int interval = g_cfg.interval_ms > 0 ? g_cfg.interval_ms : 30000;
+	uloop_timeout_set(timer, interval);
+}
+
 int main(int argc, char **argv)
 {
 	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/telemetry.conf";
-	struct config cfg;
-	if (load_config(config_path, &cfg) < 0) {
+	if (load_config(config_path, &g_cfg) < 0) {
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
 	}
-	for (;;) {
-		size_t len = 0;
-		char *body = collect_otlp(&len);
-		if (body) {
-			for (int i = 0; i < cfg.endpoint_count; i++) {
-				if (post_https(cfg.endpoints[i], &cfg, body, len) < 0)
-					fprintf(stderr, "OTLP push failed: %s\n", cfg.endpoints[i]);
-			}
-			free(body);
-		}
-		usleep((useconds_t)cfg.interval_ms * 1000);
+
+	uloop_init();
+	g_ubus = ubus_connect(NULL);
+	if (g_ubus) {
+		ubus_add_uloop(g_ubus);
+		memset(&g_subscriber, 0, sizeof(g_subscriber));
+		g_subscriber.cb = ubus_notify_cb;
+		g_subscriber.new_obj_cb = ubus_new_obj_cb;
+		g_subscriber.obj.name = "wifictl-telemetry";
+		if (ubus_register_subscriber(g_ubus, &g_subscriber) < 0)
+			fprintf(stderr, "failed to register ubus subscriber\n");
+	} else {
+		fprintf(stderr, "ubus unavailable; continuing with nl80211 only\n");
 	}
+
+	queue_event("system", "collector_started", NULL);
+	static struct uloop_timeout timer;
+	timer.cb = collect_timer_cb;
+	uloop_timeout_set(&timer, 1000);
+	uloop_run();
 	return 0;
 }
