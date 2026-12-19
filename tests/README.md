@@ -8,11 +8,15 @@
   (`controller0`, `controller1`, `u6plus-01`): services, EVPN BGP, BFD, VXLAN
   ping, AP telemetry ingestion to both controllers, peer state sync, RADIUS
   PAP/accounting/EAP-TLS through the controller proxy, PMK capture, and
-  FreeRADIUS detail ingest to ClickHouse.
+  structured FreeRADIUS accounting ingest to ClickHouse.
+- `tests/lab-desired-state.sh` — changes the 2.4 GHz lab SSID through the
+  controller state API, verifies the AP agent applies it over mTLS and hostapd
+  advertises it, then restores the original SSID.
 
 Run:
 
 ```sh
 ./tests/unit.sh
 ./tests/lab-e2e.sh
+./tests/lab-desired-state.sh
 ```

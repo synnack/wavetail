@@ -128,3 +128,5 @@ docs remain the target architecture.
 - `tests/lab-e2e.sh` runs 20 checks against the deployed lab (services, EVPN
   BGP, BFD, VXLAN ping, AP telemetry/log ingestion, peer state sync, RADIUS
   PAP/accounting/EAP-TLS/key capture, structured accounting).
+- `tests/lab-desired-state.sh` verifies AP mTLS desired-state SSID
+  apply/restore and live hostapd SSID update.
