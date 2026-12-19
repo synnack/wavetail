@@ -54,8 +54,11 @@ docs remain the target architecture.
   local FDB/neighbor entries on the controller registry port, and FRR
   originates Type-2 MAC/IP routes to the peer controller, which installs
   remote VTEP FDB/neighbor entries. Verified end-to-end in `tests/lab-e2e.sh`.
-  AP-agent auto-reporting and the forwarding path for client traffic via the
-  registry port still need work (the current lab registry port is local-only).
+  The AP agent also reports local IPv4 neighbor bindings from `br100` over
+  mTLS (excluding controller gateway IPs), verified by
+  `tests/lab-binding-report.sh`; the safe forwarding path for client traffic
+  via the registry port still needs work (the current lab registry port is
+  local-only).
 - Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
   default false for local breakout/basic VXLAN tunneling). Enabled on
   `u6plus-01` to both controllers via strongSwan IKEv2 PSK
@@ -103,6 +106,13 @@ docs remain the target architecture.
     disconnect and CoA/VLAN/HS20 policy changes still need a real client test.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
+
+## Inventory additions
+
+- `cudy-ax3000-outdoor` at `10.255.5.33` (Cudy AX3000 outdoor, original
+  vendor/LuCI firmware, SSH refused, HTTP/HTTPS LuCI reachable). It is in the
+  `stock_aps` inventory group, not yet in the OpenWrt `aps` automation group
+  until converted/brought under management.
 
 ## Known gaps / next work
 

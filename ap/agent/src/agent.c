@@ -38,6 +38,9 @@ struct config {
 	char *key;
 	char *ca;
 	int poll_interval_s;
+	char *binding_iface;
+	char *binding_exclude_ips;
+	bool report_bindings;
 	bool apply_profile;
 	bool bfd_enabled;
 	bool beacon_policy_enabled;
@@ -120,6 +123,9 @@ static bool parse_bool(const char *s)
 static int load_config(const char *path, struct config *cfg)
 {
 	cfg->poll_interval_s = 30;
+	cfg->binding_iface = strdup("br100");
+	cfg->binding_exclude_ips = strdup("");
+	cfg->report_bindings = true;
 	cfg->apply_profile = true;
 	cfg->bfd_enabled = true;
 	cfg->beacon_policy_enabled = true;
@@ -165,6 +171,9 @@ static int load_config(const char *path, struct config *cfg)
 		else if (!strcmp(k, "key")) cfg->key = strdup(buf);
 		else if (!strcmp(k, "ca")) cfg->ca = strdup(buf);
 		else if (!strcmp(k, "poll_interval_s")) cfg->poll_interval_s = atoi(buf);
+		else if (!strcmp(k, "binding_iface")) cfg->binding_iface = strdup(buf);
+		else if (!strcmp(k, "binding_exclude_ips")) cfg->binding_exclude_ips = strdup(buf);
+		else if (!strcmp(k, "report_bindings")) cfg->report_bindings = parse_bool(buf);
 		else if (!strcmp(k, "apply_profile")) cfg->apply_profile = parse_bool(buf);
 		else if (!strcmp(k, "bfd_enabled")) cfg->bfd_enabled = parse_bool(buf);
 		else if (!strcmp(k, "beacon_policy_enabled")) cfg->beacon_policy_enabled = parse_bool(buf);
@@ -616,20 +625,20 @@ static uint64_t fnv1a(const char *s)
 	return h;
 }
 
-static char *https_get(const char *url, const char *cert, const char *key, const char *ca, size_t *out_len)
+static char *https_request(const char *url, const char *method, const char *path,
+			   const char *req_body, size_t body_len,
+			   const char *cert, const char *key, const char *ca, size_t *out_len)
 {
 	if (strncmp(url, "https://", 8) != 0)
 		return NULL;
 	const char *p = url + 8;
 	const char *slash = strchr(p, '/');
 	char hostport[256];
-	const char *path = "/v1/agent/desired";
 	if (slash) {
 		size_t n = (size_t)(slash - p);
 		if (n >= sizeof(hostport)) return NULL;
 		memcpy(hostport, p, n);
 		hostport[n] = 0;
-		path = slash;
 	} else {
 		snprintf(hostport, sizeof(hostport), "%s", p);
 	}
@@ -673,8 +682,11 @@ static char *https_get(const char *url, const char *cert, const char *key, const
 	}
 	char req[1024];
 	int rlen = snprintf(req, sizeof(req),
-		"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
-	if (BIO_write(bio, req, rlen) != rlen) {
+		"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+		method, path, host, body_len);
+	if (rlen < 0 || rlen >= (int)sizeof(req) ||
+	    BIO_write(bio, req, rlen) != rlen ||
+	    (body_len && BIO_write(bio, req_body, (int)body_len) != (int)body_len)) {
 		fprintf(stderr, "desired tls write failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
 		BIO_free_all(bio); SSL_CTX_free(ctx); return NULL;
 	}
@@ -701,11 +713,11 @@ static char *https_get(const char *url, const char *cert, const char *key, const
 		free(raw);
 		return NULL;
 	}
-	char *body = strdup(hdr_end + 4);
+	char *resp_body = strdup(hdr_end + 4);
 	free(raw);
-	if (!body) return NULL;
-	*out_len = strlen(body);
-	return body;
+	if (!resp_body) return NULL;
+	*out_len = strlen(resp_body);
+	return resp_body;
 }
 
 static bool safe_ifaces(const char *s)
@@ -802,13 +814,74 @@ static const char *json_get_string(json_object *obj, const char *key)
 	return json_object_get_string(v);
 }
 
+
+static bool ip_excluded(const char *ip)
+{
+	if (!g_cfg.binding_exclude_ips || !*g_cfg.binding_exclude_ips)
+		return false;
+	char copy[256];
+	snprintf(copy, sizeof(copy), "%s", g_cfg.binding_exclude_ips);
+	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+		while (*tok == ' ') tok++;
+		if (!strcmp(tok, ip))
+			return true;
+	}
+	return false;
+}
+
+static bool post_binding(const char *ip, const char *mac)
+{
+	char body[256];
+	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv4\":\"%s\"}", mac, ip);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return false;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t len = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/binding",
+					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		if (resp) {
+			fprintf(stderr, "binding reported %s %s\n", mac, ip);
+			free(resp);
+			return true;
+		}
+	}
+	return false;
+}
+
+static void poll_bindings(void)
+{
+	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
+		return;
+	char cmd[256];
+	snprintf(cmd, sizeof(cmd), "ip -4 neigh show dev %s 2>/dev/null", g_cfg.binding_iface);
+	FILE *f = popen(cmd, "r");
+	if (!f)
+		return;
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		char ip[128], lladdr[32], mac[32], state[32];
+		ip[0] = lladdr[0] = mac[0] = state[0] = 0;
+		if (sscanf(line, "%127s %31s %31s %31s", ip, lladdr, mac, state) < 3)
+			continue;
+		if (strcmp(lladdr, "lladdr") || !strchr(mac, ':'))
+			continue;
+		if (state[0] && (!strcmp(state, "FAILED") || !strcmp(state, "INCOMPLETE")))
+			continue;
+		if (ip_excluded(ip))
+			continue;
+		post_binding(ip, mac);
+	}
+	pclose(f);
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		size_t len = 0;
-		char *body = https_get(g_cfg.controllers[i], g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		char *body = https_request(g_cfg.controllers[i], "GET", "/v1/agent/desired",
+					   NULL, 0, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
 		if (!body) {
 			fprintf(stderr, "desired GET failed: %s\n", g_cfg.controllers[i]);
 			continue;
@@ -889,6 +962,7 @@ static void bfd_timer_cb(struct uloop_timeout *timer)
 static void desired_timer_cb(struct uloop_timeout *timer)
 {
 	poll_desired();
+	poll_bindings();
 	int interval = g_cfg.poll_interval_s > 0 ? g_cfg.poll_interval_s : 30;
 	uloop_timeout_set(timer, interval * 1000);
 }

@@ -12,6 +12,10 @@
 - `tests/lab-desired-state.sh` — changes the 2.4 GHz lab SSID through the
   controller state API, verifies the AP agent applies it over mTLS and hostapd
   advertises it, then restores the original SSID.
+- `tests/lab-binding-report.sh` — adds a temporary IPv4 neighbor on the AP
+  bridge, verifies the agent reports it to the controller and FRR originates /
+  the peer controller installs the Type-2 MAC/IP route, then removes the
+  temporary neighbor.
 
 Run:
 
@@ -19,4 +23,5 @@ Run:
 ./tests/unit.sh
 ./tests/lab-e2e.sh
 ./tests/lab-desired-state.sh
+./tests/lab-binding-report.sh
 ```
