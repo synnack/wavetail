@@ -10,6 +10,10 @@
 [site]
 name = "synnack-lab"
 country = "NL"
+radius_server = "controller0.synnack.net"
+radius_ap_secret = "wifictl-ap-secret"
+radius_upstream_secret = "wifictl-upstream-secret"
+dae_secret = "wifictl-ap-secret"
 
 # --- Named profiles ---
 
@@ -29,15 +33,6 @@ tunnel_mode = "vxlan"
 ssid = "wifictl-eap"
 encryption = "wpa2"
 tunnel_mode = "ipsec"
-auth_server = "controller0.synnack.net"
-auth_port = "1812"
-auth_secret = "wifictl-ap-secret"
-acct_server = "controller0.synnack.net"
-acct_port = "1813"
-acct_secret = "wifictl-ap-secret"
-dae_client = "controller0.synnack.net"
-dae_port = "3799"
-dae_secret = "wifictl-ap-secret"
 
 # --- AP groups ---
 # Per-band profile assignment. No ipsec/tunnel here — that belongs to the profile.

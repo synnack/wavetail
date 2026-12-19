@@ -247,11 +247,6 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
                 p.insert("acct_port".into(), serde_json::json!(profile_cfg.acct_port));
                 p.insert("acct_secret".into(), serde_json::json!(profile_cfg.acct_secret));
             }
-            if !profile_cfg.dae_client.is_empty() {
-                p.insert("dae_client".into(), serde_json::json!(profile_cfg.dae_client));
-                p.insert("dae_port".into(), serde_json::json!(profile_cfg.dae_port));
-                p.insert("dae_secret".into(), serde_json::json!(profile_cfg.dae_secret));
-            }
             p.insert("country".into(), serde_json::json!(resolved.country));
             p.insert("enabled".into(), serde_json::json!(true));
             store.set_local(
@@ -298,9 +293,6 @@ auth_secret = "s3cret"
 acct_server = "10.0.0.99"
 acct_port = "1813"
 acct_secret = "s3cret"
-dae_client = "10.0.0.99"
-dae_port = "3799"
-dae_secret = "s3cret"
 
 [groups.default]
 band_2g = "lab-psk"
@@ -370,6 +362,7 @@ groups = ["default"]
         let psk = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_phy0".into() }, now).unwrap();
         assert_eq!(psk["ssid"], "lab-ssid");
         let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
+        assert_eq!(eap["tunnel_mode"], "ipsec");
         assert_eq!(eap["auth_server"], "10.0.0.99");
         // fleet entry stored separately from ap_info
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
