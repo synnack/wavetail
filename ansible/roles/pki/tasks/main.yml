@@ -7,7 +7,7 @@
     - /etc/wifictl/pki/controller.key
     - /etc/wifictl/pki/controller.csr
     - /etc/wifictl/pki/controller.crt
-  when: pki_regen | default(false) | bool
+  when: (pki_regen | default(false) | bool) or (pki_regen_leaf | default(false) | bool)
 
 - name: Optionally remove CA material on the CA host
   ansible.builtin.file:
@@ -34,11 +34,20 @@
     creates: /etc/wifictl/pki/ca.key
   when: inventory_hostname == (pki_ca_host | default('controller0'))
 
+- name: Generate random serial for CA certificate
+  ansible.builtin.command:
+    cmd: openssl rand -hex 16
+  register: pki_ca_serial
+  changed_when: false
+  check_mode: false
+  when: inventory_hostname == (pki_ca_host | default('controller0'))
+
 - name: Generate CA certificate
   ansible.builtin.command:
     cmd: >-
       openssl req -x509 -new -key /etc/wifictl/pki/ca.key -sha256
       -days {{ pki_ca_days | default(10950) }}
+      -set_serial 0x{{ pki_ca_serial.stdout }}
       -subj /CN=wifictl-ca -out /etc/wifictl/pki/ca.crt
       -addext basicConstraints=critical,CA:TRUE
       -addext keyUsage=critical,keyCertSign,cRLSign
@@ -100,15 +109,24 @@
       -out /etc/wifictl/pki/controller.csr
     creates: /etc/wifictl/pki/controller.csr
 
+- name: Generate random serial for controller certificate
+  ansible.builtin.command:
+    cmd: openssl rand -hex 16
+  register: pki_controller_serial
+  changed_when: false
+  check_mode: false
+
 - name: Sign controller certificate
   ansible.builtin.command:
     cmd: >-
       openssl x509 -req -in /etc/wifictl/pki/controller.csr
-      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key -CAcreateserial
+      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      -set_serial 0x{{ pki_controller_serial.stdout }}
       -out /etc/wifictl/pki/controller.crt
       -days {{ pki_cert_days | default(7300) }} -sha256
       -extfile /etc/wifictl/pki/controller.ext
     creates: /etc/wifictl/pki/controller.crt
+  notify: Restart wifictl-controller
 
 - name: Set PKI file permissions
   ansible.builtin.file:
