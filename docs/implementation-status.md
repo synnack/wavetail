@@ -85,7 +85,9 @@ docs remain the target architecture.
     `/v1/logs`), TOML config, bounded metrics retry queue (8 batches per
     endpoint), bounded event queue (256), idempotent `event_id`;
   - verified events/metrics in ClickHouse on both controllers.
-- `wifictl-agent` apk (C, separate from telemetry):
+- `wifictl-agent` apk (C, separate from telemetry), now also deployed on
+  `cudy-00` (OpenWrt 25.12.6, managed in the same `aps` inventory group,
+  IPsec disabled per-AP):
   - 11k beacon-report sampling policy via hostapd ubus:
     low-SNR threshold `-70 dBm`, interval `900s`, timeout `15s`, 3-strike
     blacklist `86400s`, optional `all_clients` (default false);
