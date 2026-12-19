@@ -244,14 +244,12 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 | Client beacon-report requests/collection, neighbor reports | hostapd `REQ_BEACON`/`BEACON-RESP-RX`, controller-pushed neighbor DB. |
 | BUM drop by default; RA-only multicast-to-unicast; zero RA throttling; DHCP still works | AP dataplane (eBPF/tc/nftables/hostapd/VPP depending model). |
 | IPv4/IPv6 binding registration into EVPN (Type-2 MAC/IP); EVPN gateway does ProxyARP/NDP | AP learns/registers bindings; old APs do not need AP-local proxy ARP/NDP. |
-| VXLAN/IPsec tunnels to both controllers, BFD; per-WLAN tunnel mode | Old MIPS: VXLAN/BFD, **no IPsec**; U6+: ~600 Mbps IPsec (150+450); triple-band: ~1 GbE practical (~940 Mbps; radio sum ~1,050); BFD. |
 
 | **Four data plane modes per SSID** (tunnel_mode in profile): |
-| `local_breakout` — AP bridges directly; no controller in data path; CCMP hw only |
-| `gre` — AP runs 4-way handshake but does NOT install TK; raw encrypted 802.11 frames in GRE to controller; controller decrypts using derived PTK; AP does GRE encap only (~2 μs/pkt on MIPS); controller manages PN/replay; PN gap on failover tolerated |
-| `vxlan` — AP decrypts with hw CCMP; plain VXLAN to controller; ~7 μs/pkt |
-| `ipsec` — AP decrypts, VXLAN inside IPsec transport; ~50-100 μs/pkt on MIPS (the expensive one; for remote/untrusted underlay) |
-| All modes except local_breakout require primary/secondary controller; primary manages TX PN and RX replay; secondary needs last PN on failover or tolerates gap |
+| Data plane modes per SSID (tunnel_mode in profile): |
+| `local_breakout` — AP bridges directly; no tunnel; CCMP hw only; ~0 μs |
+| `gre` — AP forwards raw CCMP-encrypted 802.11 frames in GRE; controller derives PTK from PMK it already holds and decrypts; AP CPU ~2 μs (GRE encap only, no hw decrypt); PN/replay managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK for immediate response); PN gap on failover tolerated by clients |
+| `ipsec+vxlan` — AP decrypts with hw CCMP, VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (for remote/untrusted underlay) |
 | 1500-byte inner MTU over outer MTU >=1492; jumbo optional | U6+/6 GHz with IPsec/VXLAN: outer fragmentation/reassembly; old APs no IPsec. |
 
 Fit constraints on old APs (MMZ558/ESR1750) — likely fits, but measure:

@@ -5,14 +5,17 @@
 # tunnel_mode on each profile controls how client data frames reach the network.
 # Four modes, from cheapest to most expensive on the AP:
 #   "local_breakout" (default) — AP bridges directly; no controller in data path
-#   "gre" — raw encrypted 802.11 frames in GRE to controller; controller decrypts
-#           (split-MAC style: AP does not install TK; controller manages PN)
-#   "vxlan" — AP decrypts with hw CCMP, encapsulates in plain VXLAN to controller
-#   "ipsec" — AP decrypts, VXLAN to controller inside IPsec transport (remote/untrusted)
-# For gre mode: the AP runs the 4-way handshake, derives PTK, sends TK+nonce
-# to the controller via mTLS; the controller manages PN and replay windows.
-# Primary/secondary controller ownership determines TX PN; PN gap on failover
-# is tolerated by clients (replay window).
+#   "gre" — AP forwards the client’s raw CCMP-encrypted 802.11 frames in GRE;
+#           controller has the TK (derived from the PMK it already holds) and
+#           decrypts; AP CPU cost is just GRE encapsulation (~2μs)
+#   "ipsec" — AP decrypts, VXLAN inside IPsec transport (remote/untrusted underlay)
+# For gre mode: the controller derives PTK independently from the PMK it
+# already holds, and manages PN/replay windows. Primary/secondary controller
+# ownership determines TX PN; PN gap on failover is tolerated by clients.
+# Block Acks / RTS/CTS stay on the AP (they need the TK for immediate response).
+# 802.11w PMF frames also need IGTK on both sides.
+#
+# Modes are per-SSID; tunnel_mode selects the data plane.
 
 [site]
 name = "synnack-lab"
