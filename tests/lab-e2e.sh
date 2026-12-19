@@ -121,9 +121,13 @@ pmk_before="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifict
 eap="$(run "$CTL0" 'eapol_test -c /tmp/e2e-eap.conf -a 10.255.5.44 -p 1812 -s wifictl-ap-secret -t 30 2>&1' || true)"
 expect_contains "EAP-TLS succeeds through controller proxy" "$eap" "SUCCESS"
 expect_contains "EAP-TLS MS-MPPE keys re-encrypted for AP" "$eap" "MPPE keys OK: 1"
-sleep 2
-pmk_after="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.state WHERE kind='\''pmk'\'' AND k1='\''02:00:00:00:00:01'\''"')"
-if [ "$pmk_after" -gt "$pmk_before" ]; then pass "EAP PMK captured/persisted"; else fail "EAP PMK not captured/persisted"; fi
+pmk_ok=0
+for _ in $(seq 1 10); do
+  sleep 1
+  pmk_after="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.state WHERE kind='\''pmk'\'' AND k1='\''02:00:00:00:00:01'\''"')"
+  if [ "${pmk_after:-0}" -gt "${pmk_before:-0}" ]; then pmk_ok=1; break; fi
+done
+[ "$pmk_ok" -eq 1 ] && pass "EAP PMK captured/persisted" || fail "EAP PMK not captured/persisted"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "ALL LAB E2E CHECKS PASSED"; else echo "$fails LAB E2E CHECK(S) FAILED"; exit 1; fi
