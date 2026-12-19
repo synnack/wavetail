@@ -88,9 +88,15 @@ docs remain the target architecture.
     `/v1/logs`), TOML config, bounded metrics retry queue (8 batches per
     endpoint), bounded event queue (256), idempotent `event_id`;
   - verified events/metrics in ClickHouse on both controllers.
-- `wifictl-agent` apk (C, separate from telemetry), now also deployed on
-  `cudy-00` (OpenWrt 25.12.6, managed in the same `aps` inventory group,
-  IPsec disabled per-AP):
+- `wifictl-agent` apk (C, separate from telemetry), now deployed on
+  `cudy-00` and `cudy-01` (both OpenWrt 25.12.6, managed in the `aps`
+  inventory group, IPsec disabled per-AP). `cudy-01` (`10.255.5.35`) was
+  converted identically to `cudy-00`: stock 2.2.6 → intermediate → device
+  initramfs → custom sysupgrade, then the standard AP role. Note: cudy-01's
+  apk needed `kmod-vxlan`/`ip-full`/`ip-bridge` pushed manually (kmods feed
+  HTTPS fetch fails from the AP network; packages were pushed over SSH) —
+  the AP role's apk install path should eventually handle kmods feed
+  unavailability explicitly:
   - 11k beacon-report sampling policy via hostapd ubus:
     low-SNR threshold `-70 dBm`, interval `900s`, timeout `15s`, 3-strike
     blacklist `86400s`, optional `all_clients` (default false);
