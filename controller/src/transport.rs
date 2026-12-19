@@ -375,3 +375,76 @@ mod tests {
         d
     }
 }
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::peer::PeerMessage;
+    use crate::{StateKey, StateUpdate, Version};
+
+    #[tokio::test]
+    async fn frame_roundtrip_small_message() {
+        let msg = PeerMessage::Hello { controller_id: "test-ctl".into() };
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let write_task = tokio::spawn(async move { write_frame(&mut client, &msg).await });
+        let read_task = tokio::spawn(async move { read_frame(&mut server).await });
+        write_task.await.unwrap().unwrap();
+        let got = read_task.await.unwrap().unwrap().unwrap();
+        match got {
+            PeerMessage::Hello { controller_id } => assert_eq!(controller_id, "test-ctl"),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_roundtrip_update_message() {
+        let update = StateUpdate {
+            key: StateKey::Pmk { client: "aa:bb".into(), pmkid: "xyz".into() },
+            value: serde_json::json!({"pmk": "abc"}),
+            version: Version { timestamp_ms: 12345, controller_id: "a".into(), seq: 7 },
+            expires_at_ms: Some(999),
+        };
+        let msg = PeerMessage::Update(update);
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let write_task = tokio::spawn(async move { write_frame(&mut client, &msg).await });
+        let read_task = tokio::spawn(async move { read_frame(&mut server).await });
+        write_task.await.unwrap().unwrap();
+        let got = read_task.await.unwrap().unwrap().unwrap();
+        match got {
+            PeerMessage::Update(u) => {
+                assert_eq!(u.version.seq, 7);
+                assert_eq!(u.expires_at_ms, Some(999));
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected() {
+        let big_body = vec![0u8; MAX_FRAME + 1];
+        let mut stream: Vec<u8> = Vec::new();
+        stream.extend_from_slice(&(big_body.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&big_body);
+        let mut cursor = std::io::Cursor::new(stream);
+        // read_frame needs AsyncRead + Unpin; Cursor over Vec<u8> implements both
+        let result = read_frame(&mut cursor).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_body_returns_error() {
+        let mut stream: Vec<u8> = Vec::new();
+        stream.extend_from_slice(&1000u32.to_be_bytes());
+        stream.extend_from_slice(b"short");
+        let mut cursor = std::io::Cursor::new(stream);
+        let result = read_frame(&mut cursor).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn eof_returns_none() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let got = read_frame(&mut cursor).await.unwrap();
+        assert!(got.is_none());
+    }
+}
