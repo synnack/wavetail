@@ -44,12 +44,12 @@ docs remain the target architecture.
   (AS 65000, iBGP over `10.255.5.44`/`10.255.5.45`), VXLAN VNI 100 on
   `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
   entries programmed on both controllers.
-- AP VXLAN data plane validated on `u6plus-01` after installing
-  `kmod-vxlan`/`ip-full`/`ip-bridge` (manual lab setup): VNI 100 with static
-  flood FDB entries to both controller VTEPs and `br100` IPs
-  `10.255.100.43/44/45`; AP pings both controllers over VXLAN, including a
-  1472-byte payload. AP VXLAN configuration is not yet persisted/automated, and
-  no client MAC/IP EVPN bindings or FRR Type-2 routes exist yet.
+- AP VXLAN data plane validated on `u6plus-01`: Ansible AP role installs
+  `kmod-vxlan`/`ip-full`/`ip-bridge` and a persistent `/etc/init.d/wifictl-vxlan`
+  service (VNI 100, static flood FDB entries to both controller VTEPs,
+  `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
+  including a 1472-byte payload. No client MAC/IP EVPN bindings or FRR Type-2
+  routes exist yet.
 
 ### AP `u6plus-01` (`10.255.5.43`)
 

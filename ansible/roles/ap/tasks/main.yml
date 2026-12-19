@@ -48,3 +48,18 @@
       uci commit wifictl-agent
       /etc/init.d/wifictl-agent restart
     fi
+
+- name: Ensure AP VXLAN userspace and kernel packages are installed
+  ansible.builtin.raw: |
+    set -e
+    for p in kmod-vxlan ip-full ip-bridge; do
+      apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
+    done
+
+- name: Install AP VXLAN service
+  ansible.builtin.raw: |
+    set -e
+    printf '%s' '{{ lookup('template', 'wifictl-vxlan.init') }}' > /etc/init.d/wifictl-vxlan
+    chmod 755 /etc/init.d/wifictl-vxlan
+    /etc/init.d/wifictl-vxlan enable
+    /etc/init.d/wifictl-vxlan restart

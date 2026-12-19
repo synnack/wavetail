@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+
+START=20
+USE_PROCD=1
+
+start_service() {
+	ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge
+	ip link set br100 up
+	ip addr replace 10.255.100.{{ hostvars[inventory_hostname].ansible_host.split(".")[3] }}/24 dev br100
+	ip link show vxlan100 >/dev/null 2>&1 || ip link add vxlan100 type vxlan id 100 local {{ hostvars[inventory_hostname].ansible_host }} dstport 4789 nolearning
+	ip link set vxlan100 master br100
+	ip link set vxlan100 up
+{% for ctl in groups["controllers"] | default([]) %}
+	bridge fdb show dev vxlan100 | grep -q "dst {{ hostvars[ctl].wifictl_ip }}" || bridge fdb append 00:00:00:00:00:00 dst {{ hostvars[ctl].wifictl_ip }} dev vxlan100
+{% endfor %}
+}
+
+stop_service() {
+	ip link del vxlan100 2>/dev/null
+	ip link del br100 2>/dev/null
+}
