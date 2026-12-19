@@ -776,6 +776,8 @@ struct config {
 	int interval_ms;
 	bool aggregate;
 	int aggregate_samples;
+	bool report_events;
+	int event_interval_ms;
 };
 
 struct attr {
@@ -843,6 +845,8 @@ static int load_config(const char *path, struct config *cfg)
 	cfg->interval_ms = 30000;
 	cfg->aggregate = false;
 	cfg->aggregate_samples = 10;
+	cfg->report_events = true;
+	cfg->event_interval_ms = 0;
 	FILE *f = fopen(path, "r");
 	if (!f) return -1;
 	char line[2048];
@@ -1707,6 +1711,24 @@ static char *agg_encode_otlp(size_t *out_len)
 	return (char *)request.data;
 }
 
+static uint64_t g_last_event_flush_ms;
+
+static uint64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static bool events_due(void)
+{
+	if (g_event_count == 0)
+		return false;
+	if (g_cfg.event_interval_ms <= 0)
+		return true;
+	return monotonic_ms() - g_last_event_flush_ms >= (uint64_t)g_cfg.event_interval_ms;
+}
+
 static char *collect_otlp(struct ubus_context *ctx, size_t *out_len)
 {
 	char *prom = NULL;
@@ -1976,8 +1998,10 @@ static void collect_and_push(void)
 		free(body);
 	}
 	size_t llen = 0;
-	char *logs = collect_otlp_logs(&llen);
+	char *logs = g_cfg.report_events ? collect_otlp_logs(&llen) : NULL;
+	if (logs && !events_due()) { free(logs); logs = NULL; }
 	if (logs) {
+		g_last_event_flush_ms = monotonic_ms();
 		int all_ok = 1;
 		for (int i = 0; i < g_cfg.endpoint_count; i++) {
 			char logs_url[512];

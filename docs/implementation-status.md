@@ -122,9 +122,10 @@ docs remain the target architecture.
 
 - Telemetry aggregation: collector samples every 30s and aggregates in memory
   (gauge average / counter last, 4096-entry cap) before sending metrics every
-  10 samples (5 min by default); events still send each sample interval.
-  Min/max gauges and long-duration storage tuning at 80k clients still need
-  validation; per-client raw samples are not shipped.
+  10 samples (5 min by default); events are gated by `report_events` and an
+  optional `event_interval_ms` flush interval (default: flush each sample
+  interval). Min/max gauges and long-duration storage tuning at 80k clients
+  still need validation; per-client raw samples are not shipped.
 - `wpad-openssl` reports `RADIUS: TLS not supported`; AP hostapd currently has
   no RadSec client config. Controller RadSec listener is verified with a
   synthetic mTLS RADIUS client; AP side needs a RadSec proxy/client (or UDP
