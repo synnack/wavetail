@@ -5,9 +5,28 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+use x509_parser::prelude::FromDer;
+use x509_parser::parse_x509_certificate;
 
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
+
+fn cert_cn(der: &[u8]) -> Option<String> {
+    let (_, cert) = parse_x509_certificate(der).ok()?;
+    let _ = x509_parser::prelude::X509Certificate::from_der(der);
+    for attr in cert.subject().iter_common_name() {
+        if let Ok(s) = attr.as_str() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct PmkRequest {
+    client: String,
+    pmkid: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct GetRequest {
@@ -85,7 +104,10 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     Ok((method, path, body))
 }
 
-async fn route(store: &StateStore, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool) -> Vec<u8> {
+    if path.starts_with("/v1/state/") && !is_admin {
+        return error_response("403 Forbidden", "controller certificate required");
+    }
     match (method, path) {
         ("GET", "/health") => response(
             "200 OK",
@@ -121,6 +143,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8]) -> Vec
             let expired = store.expire(now_ms());
             response("200 OK", &serde_json::json!({"expired": expired}))
         }
+        ("POST", "/v1/pmk/get") => {
+            let req: PmkRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let key = StateKey::Pmk { client: req.client, pmkid: req.pmkid };
+            let value = store.get(&key, now_ms());
+            response("200 OK", &serde_json::json!({"value": value}))
+        }
         _ => error_response("404 Not Found", "unknown route"),
     }
 }
@@ -133,8 +164,15 @@ async fn handle_conn(
     let Ok(mut tls) = acceptor.accept(stream).await else {
         return;
     };
+    let cn = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(|cert| cert_cn(cert.as_ref()));
+    let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let response = match read_request(&mut tls).await {
-        Ok((method, path, body)) => route(&store, &method, &path, &body).await,
+        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin).await,
         Err(e) => error_response("400 Bad Request", e),
     };
     let _ = tls.write_all(&response).await;
