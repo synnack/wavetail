@@ -1,4 +1,16 @@
 ---
+- name: Optionally remove existing PKI material for regeneration
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/wifictl/pki/ca.key
+    - /etc/wifictl/pki/ca.crt
+    - /etc/wifictl/pki/controller.key
+    - /etc/wifictl/pki/controller.csr
+    - /etc/wifictl/pki/controller.crt
+  when: pki_regen | default(false) | bool
+
 - name: Create PKI directory
   ansible.builtin.file:
     path: /etc/wifictl/pki
@@ -17,7 +29,7 @@
   ansible.builtin.command:
     cmd: >-
       openssl req -x509 -new -key /etc/wifictl/pki/ca.key -sha256
-      -days {{ pki_ca_days | default(7300) }}
+      -days {{ pki_ca_days | default(10950) }}
       -subj /CN=wifictl-ca -out /etc/wifictl/pki/ca.crt
       -addext basicConstraints=critical,CA:TRUE
       -addext keyUsage=critical,keyCertSign,cRLSign
