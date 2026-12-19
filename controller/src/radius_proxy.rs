@@ -114,6 +114,9 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 return None;
             }
             let req_auth = packet.authenticator;
+            if let Ok(Some(status)) = crate::radius::accounting_presence(&packet, &proxy.store) {
+                let _ = status;
+            }
             let mut upstream_pkt = packet.clone();
             if let Some(enc) = packet.get(2) {
                 if let Ok(plain) = crate::radius::decrypt_user_password(enc, &proxy.ap_secret, &req_auth) {

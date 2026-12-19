@@ -27,6 +27,13 @@ pub const ATTR_EAP_MESSAGE: u8 = 79;
 pub const ATTR_MESSAGE_AUTHENTICATOR: u8 = 80;
 pub const VENDOR_MICROSOFT: u32 = 311;
 pub const MS_MPPE_SEND_KEY: u8 = 16;
+pub const ATTR_ACCT_STATUS_TYPE: u8 = 40;
+pub const ATTR_ACCT_SESSION_ID: u8 = 44;
+pub const ATTR_FRAMED_IP_ADDRESS: u8 = 8;
+pub const ATTR_ACCT_INPUT_OCTETS: u8 = 42;
+pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
+pub const ATTR_ACCT_SESSION_TIME: u8 = 46;
+pub const ATTR_ACCT_TERMINATE_CAUSE: u8 = 49;
 pub const MS_MPPE_RECV_KEY: u8 = 17;
 
 #[derive(Clone, Debug)]
@@ -636,6 +643,74 @@ pub fn capture_pmk_from_accept(
     Ok(Some(pmk))
 }
 
+
+/// Best-effort presence record from RADIUS accounting: Start/Stop/Interim
+/// for a client, stored in live state (synced to the peer controller) and
+/// usable for session timelines. Returns the status type when a record was
+/// written.
+pub fn accounting_presence(
+    packet: &Packet,
+    store: &Arc<StateStore>,
+) -> Result<Option<&'static str>, String> {
+    let Some(user) = packet.get_string(ATTR_USER_NAME) else {
+        return Ok(None);
+    };
+    let Some(client_s) = packet.get_string(ATTR_CALLING_STATION_ID) else {
+        return Ok(None);
+    };
+    let Some(client_mac) = parse_mac(&client_s) else {
+        return Ok(None);
+    };
+    let status_code = packet
+        .get(40)
+        .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+        .unwrap_or(0);
+    let status = match status_code {
+        1 => "Start",
+        2 => "Stop",
+        3 => "Interim-Update",
+        _ => return Ok(None),
+    };
+    let client = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        client_mac[0], client_mac[1], client_mac[2], client_mac[3], client_mac[4], client_mac[5]
+    );
+    let mut fields = serde_json::Map::new();
+    fields.insert("user".into(), serde_json::json!(user));
+    fields.insert("status".into(), serde_json::json!(status));
+    if let Some(session_id) = packet.get_string(ATTR_ACCT_SESSION_ID) {
+        fields.insert("acct_session_id".into(), serde_json::json!(session_id));
+    }
+    if let Some(framed) = packet.get(ATTR_FRAMED_IP_ADDRESS) {
+        if framed.len() == 4 {
+            let ip = std::net::Ipv4Addr::new(framed[0], framed[1], framed[2], framed[3]);
+            fields.insert("framed_ip".into(), serde_json::json!(ip.to_string()));
+        }
+    }
+    let u32_be = |v: Option<&[u8]>| -> u64 {
+        match v {
+            Some(v) if v.len() == 4 => u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as u64,
+            _ => 0,
+        }
+    };
+    let input = u32_be(packet.get(ATTR_ACCT_INPUT_OCTETS));
+    let output = u32_be(packet.get(ATTR_ACCT_OUTPUT_OCTETS));
+    fields.insert("input_octets".into(), serde_json::json!(input));
+    fields.insert("output_octets".into(), serde_json::json!(output));
+    let session_time = u32_be(packet.get(ATTR_ACCT_SESSION_TIME));
+    fields.insert("session_time_s".into(), serde_json::json!(session_time));
+    let terminate = packet.get_string(49).unwrap_or_default();
+    if !terminate.is_empty() {
+        fields.insert("terminate_cause".into(), serde_json::json!(terminate));
+    }
+    store.set_local(
+        StateKey::UserField { client: client.clone(), field: "radius_session".into() },
+        serde_json::Value::Object(fields),
+        Some(now_ms() + 24 * 3600 * 1000),
+    );
+    Ok(Some(status))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +779,37 @@ mod tests {
         assert_eq!(r2, recv);
         assert_eq!(s2, send);
         assert!(extract_msk(&resp, upstream, &req_auth).is_err());
+    }
+
+    #[tokio::test]
+    async fn accounting_presence_records_session() {
+        use crate::StateStore;
+        let store = std::sync::Arc::new(StateStore::new("test"));
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 3,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        req.add(ATTR_CALLING_STATION_ID, b"aa:bb:cc:dd:ee:ff".to_vec());
+        req.add(ATTR_ACCT_STATUS_TYPE, [0, 0, 0, 1].to_vec());
+        req.add(ATTR_ACCT_SESSION_ID, b"s-1".to_vec());
+        req.add(ATTR_FRAMED_IP_ADDRESS, [10, 0, 0, 7].to_vec());
+        req.add(ATTR_ACCT_INPUT_OCTETS, [0, 0, 1, 0].to_vec());
+        req.add(ATTR_ACCT_OUTPUT_OCTETS, [0, 0, 2, 0].to_vec());
+        req.add(ATTR_ACCT_SESSION_TIME, [0, 0, 0, 42].to_vec());
+        let status = accounting_presence(&req, &store).unwrap().unwrap();
+        assert_eq!(status, "Start");
+        let key = StateKey::UserField {
+            client: "aa:bb:cc:dd:ee:ff".into(),
+            field: "radius_session".into(),
+        };
+        let stored = store.get(&key, crate::now_ms()).unwrap();
+        assert_eq!(stored["status"], "Start");
+        assert_eq!(stored["framed_ip"], "10.0.0.7");
+        assert_eq!(stored["input_octets"], 256);
+        assert_eq!(stored["session_time_s"], 42);
     }
 
     #[test]

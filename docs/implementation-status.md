@@ -138,8 +138,11 @@ docs remain the target architecture.
   FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
 - RADIUS accounting is structured into `radius_accounting` (session status,
   session IDs, user, MACs, framed IP, octets, terminate cause, event epoch)
-  with ReplacingMergeTree dedupe; real-time presence/timeline correlation with
-  DHCP/EVPN bindings is still pending.
+  with ReplacingMergeTree dedupe. Accounting packets also write a per-client
+  `radius_session` record into live state (status, session id, framed IP,
+  octets, session time, terminate cause), synced to the peer controller for
+  real-time presence; timeline correlation with DHCP/EVPN bindings is still
+  pending.
 - Full desired-state/profile model (radios, per-WLAN local-breakout/tunnel
   modes, BTM, upgrade channels), client MAC/IP EVPN bindings/Type-2 routes
   (controller-side FRR origination prototype verified with static FDB/neigh on

@@ -98,6 +98,12 @@ das="$(run "$CTL0" '/usr/local/bin/wifictlctl disconnect 10.255.5.43 02:00:00:00
 expect_contains "hostapd RADIUS DAS responds" "$das" '"result":"Disconnect-NAK"'
 expect_contains "DAS error cause session-not-found" "$das" '"error_cause":503'
 
+# RADIUS accounting presence recorded in live state and synced to peer
+run "$CTL0" 'printf "User-Name = wifictl-test\nAcct-Status-Type = Start\nAcct-Session-Id = e2e-presence\nCalling-Station-Id = aa:bb:cc:dd:ee:ff\nFramed-IP-Address = 10.255.100.202\n" | radclient -x 10.255.5.44:1813 acct wifictl-ap-secret >/dev/null 2>&1'
+sleep 2
+presence="$(run "$CTL1" '/usr/local/bin/wifictlctl get-field aa:bb:cc:dd:ee:ff radius_session' || true)"
+expect_contains "RADIUS accounting presence synced to peer" "$presence" '"status":"Start"'
+
 # EAP-TLS through controller proxy + PMK capture
 cat > /tmp/e2e-eap.conf <<'EOF'
 network={
