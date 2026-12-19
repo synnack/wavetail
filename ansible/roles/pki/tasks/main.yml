@@ -197,3 +197,57 @@
     mode: "0600"
   loop: "{{ groups['aps'] | default([]) }}"
   when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate EAP test client private key on CA host
+  ansible.builtin.command:
+    cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/eap-client.key
+    creates: /etc/wifictl/pki/eap-client.key
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Write EAP test client certificate extensions on CA host
+  ansible.builtin.copy:
+    dest: /etc/wifictl/pki/eap-client.ext
+    mode: "0644"
+    content: |
+      basicConstraints=CA:FALSE
+      keyUsage=critical,digitalSignature
+      extendedKeyUsage=clientAuth
+      subjectAltName=DNS:wifictl-eap-client
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate EAP test client CSR on CA host
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -new -key /etc/wifictl/pki/eap-client.key
+      -subj /CN=wifictl-eap-client
+      -out /etc/wifictl/pki/eap-client.csr
+    creates: /etc/wifictl/pki/eap-client.csr
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Generate random serial for EAP test client certificate
+  ansible.builtin.command:
+    cmd: openssl rand -hex 16
+  register: pki_eap_client_serial
+  changed_when: false
+  check_mode: false
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Sign EAP test client certificate on CA host
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509 -req -in /etc/wifictl/pki/eap-client.csr
+      -CA /etc/wifictl/pki/ca.crt -CAkey /etc/wifictl/pki/ca.key
+      -set_serial 0x{{ pki_eap_client_serial.stdout }}
+      -out /etc/wifictl/pki/eap-client.crt
+      -days 3650 -sha256
+      -extfile /etc/wifictl/pki/eap-client.ext
+    creates: /etc/wifictl/pki/eap-client.crt
+  when: inventory_hostname == (groups['controllers'][0])
+
+- name: Restrict EAP test client key permissions on CA host
+  ansible.builtin.file:
+    path: /etc/wifictl/pki/eap-client.key
+    owner: root
+    group: root
+    mode: "0600"
+  when: inventory_hostname == (groups['controllers'][0])

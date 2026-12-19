@@ -28,8 +28,11 @@ docs remain the target architecture.
   - decrypts MS-MPPE-Recv/Send-Key from Access-Accept, derives PMK/PMKID from
     Calling/Called-Station-Id, stores PMK+MSK in live state (synced/persisted),
     re-encrypts keys for the AP shared secret.
-- FreeRADIUS on `127.0.0.1:1812/1813` behind the proxy; lab test user and
-  PAP/MS-MPPE round-trip verified with `radclient`.
+- FreeRADIUS on `127.0.0.1:1812/1813` behind the proxy; EAP-TLS configured with
+  controller certificate/CA and a test client cert. Verified end-to-end with
+  `eapol_test` through the controller UDP proxy: EAP-TLS Access-Accept,
+  MS-MPPE keys re-encrypted for the AP secret, PMK captured and persisted in
+  ClickHouse (client `02:00:00:00:00:01`).
 - ClickHouse (`26.8 LTS`, loopback-only, memory capped) with `wifictl` database:
   - `otlp_metrics`, `otlp_logs`, `state`;
 - Vector 0.64 with OTLP/mTLS receiver (`:4318`, client cert required),
@@ -73,7 +76,8 @@ docs remain the target architecture.
 - Hostapd `get_clients` station metrics/events not yet exercised with a real
   associated client; beacon-report policy not yet exercised with a client.
 - AP hostapd not yet configured for WPA2/3-Enterprise against the controller
-  RADIUS proxy; FreeRADIUS upstream is a local test user, not a real IdP.
+  RADIUS proxy; FreeRADIUS upstream is a local test user/EAP-TLS cert, not a
+  real IdP.
 - Desired-state/profile distribution, BTM policy, EVPN IP bindings, BFD,
   VXLAN/EVPN dataplane (FRR/VPP), CoA/Disconnect, OIDC/admin UI, upgrade
   orchestration, dashboards are not implemented yet.

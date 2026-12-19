@@ -43,6 +43,73 @@
           MS-MPPE-Send-Key := 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   notify: Restart freeradius
 
+- name: Install EAP test utility
+  ansible.builtin.apt:
+    name: eapoltest
+    state: present
+
+- name: Create FreeRADIUS TLS certificate directory
+  ansible.builtin.file:
+    path: /etc/freeradius/3.0/certs
+    state: directory
+    owner: freerad
+    group: freerad
+    mode: "0750"
+
+- name: Install FreeRADIUS server certificate
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.crt
+    dest: /etc/freeradius/3.0/certs/wifictl-server.pem
+    remote_src: true
+    owner: freerad
+    group: freerad
+    mode: "0640"
+  notify: Restart freeradius
+
+- name: Install FreeRADIUS server private key
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.key
+    dest: /etc/freeradius/3.0/certs/wifictl-server.key
+    remote_src: true
+    owner: freerad
+    group: freerad
+    mode: "0640"
+  notify: Restart freeradius
+
+- name: Install FreeRADIUS CA certificate
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/ca.crt
+    dest: /etc/freeradius/3.0/certs/wifictl-ca.pem
+    remote_src: true
+    owner: freerad
+    group: freerad
+    mode: "0644"
+  notify: Restart freeradius
+
+- name: Configure FreeRADIUS EAP TLS certificate paths
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/mods-enabled/eap
+    regexp: '{{ item.regexp }}'
+    replace: '{{ item.replace }}'
+  loop:
+    - { regexp: 'private_key_file\s*=\s*/etc/ssl/private/ssl-cert-snakeoil\.key', replace: 'private_key_file = /etc/freeradius/3.0/certs/wifictl-server.key' }
+    - { regexp: 'certificate_file\s*=\s*/etc/ssl/certs/ssl-cert-snakeoil\.pem', replace: 'certificate_file = /etc/freeradius/3.0/certs/wifictl-server.pem' }
+    - { regexp: 'ca_file\s*=\s*/etc/ssl/certs/ca-certificates\.crt', replace: 'ca_file = /etc/freeradius/3.0/certs/wifictl-ca.pem' }
+    - { regexp: '(?m)^(\s*default_eap_type\s*=\s*)md5\s*$', replace: '\g<1>tls' }
+  notify: Restart freeradius
+
+- name: Add EAP-TLS test user to FreeRADIUS files module
+  ansible.builtin.blockinfile:
+    path: /etc/freeradius/3.0/mods-config/files/authorize
+    marker: "# {mark} wifictl eap test user"
+    create: true
+    owner: freerad
+    group: freerad
+    mode: "0640"
+    block: |
+      wifictl-eap-client Cleartext-Password := "unused"
+  notify: Restart freeradius
+
 - name: Enable and start FreeRADIUS
   ansible.builtin.systemd_service:
     name: freeradius
