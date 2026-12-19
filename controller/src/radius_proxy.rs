@@ -15,6 +15,7 @@ use tokio_rustls::TlsAcceptor;
 #[derive(Clone)]
 pub struct RadiusProxy {
     pub upstream: SocketAddr,
+    pub acct_upstream: SocketAddr,
     pub ap_secret: Arc<Vec<u8>>,
     pub upstream_secret: Arc<Vec<u8>>,
     pub store: Arc<StateStore>,
@@ -23,9 +24,10 @@ pub struct RadiusProxy {
 
 async fn upstream_exchange(
     proxy: &RadiusProxy,
+    target: SocketAddr,
     request: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let bind_addr: SocketAddr = if proxy.upstream.is_ipv6() {
+    let bind_addr: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
         "0.0.0.0:0".parse().unwrap()
@@ -33,7 +35,7 @@ async fn upstream_exchange(
     let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| format!("upstream socket: {e}"))?;
-    sock.connect(proxy.upstream)
+    sock.connect(target)
         .await
         .map_err(|e| format!("upstream connect: {e}"))?;
     sock.send(request)
@@ -74,7 +76,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             if upstream_pkt.message_authenticator_attr().is_some() {
                 crate::radius::set_message_authenticator(&mut upstream_pkt, None, &proxy.upstream_secret);
             }
-            let upstream_resp = upstream_exchange(proxy, &upstream_pkt.encode()).await.ok()?;
+            let upstream_resp = upstream_exchange(proxy, proxy.upstream, &upstream_pkt.encode()).await.ok()?;
             let mut resp = Packet::parse(&upstream_resp).ok()?;
             if resp.id != packet.id {
                 return None;
@@ -129,7 +131,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             }
             sign_request_authenticator(&mut upstream_pkt, &proxy.upstream_secret);
             let upstream_auth = upstream_pkt.authenticator;
-            let upstream_resp = upstream_exchange(proxy, &upstream_pkt.encode()).await.ok()?;
+            let upstream_resp = upstream_exchange(proxy, proxy.acct_upstream, &upstream_pkt.encode()).await.ok()?;
             let mut resp = Packet::parse(&upstream_resp).ok()?;
             if resp.code != ACCOUNTING_RESPONSE || resp.id != packet.id {
                 return None;

@@ -76,7 +76,19 @@
               key_file: /etc/vector/tls/controller.key
               ca_file: /etc/vector/tls/ca.crt
               verify_certificate: true
+        radius_detail:
+          type: file
+          include:
+            - /var/log/freeradius/radacct/wifictl-detail
+          read_from: beginning
       transforms:
+        radius_detail_flat:
+          type: remap
+          inputs: [radius_detail]
+          source: |
+            .ts = .timestamp
+            .host = "{{ inventory_hostname }}"
+            .line = to_string(.message) ?? ""
         metrics_to_log:
           type: metric_to_log
           inputs: [otlp.metrics]
@@ -124,6 +136,21 @@
             del(.aggregator)
             del(.namespace)
       sinks:
+        clickhouse_radius_detail:
+          type: clickhouse
+          inputs: [radius_detail_flat]
+          endpoint: http://127.0.0.1:8123
+          database: wifictl
+          table: radius_detail_lines
+          skip_unknown_fields: true
+          date_time_best_effort: true
+          batch:
+            max_bytes: 1048576
+            timeout_secs: 5
+          buffer:
+            type: disk
+            max_size: 268435488
+            when_full: block
         clickhouse_metrics:
           type: clickhouse
           inputs: [metrics_flat]

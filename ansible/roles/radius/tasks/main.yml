@@ -110,6 +110,28 @@
       wifictl-eap-client Cleartext-Password := "unused"
   notify: Restart freeradius
 
+- name: Create FreeRADIUS accounting detail directory
+  ansible.builtin.file:
+    path: /var/log/freeradius/radacct
+    state: directory
+    owner: freerad
+    group: freerad
+    mode: "0755"
+
+- name: Configure FreeRADIUS detail accounting file for Vector
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/mods-enabled/detail
+    regexp: '^\s*filename\s*=.*$'
+    replace: '\tfilename = ${radacctdir}/wifictl-detail'
+  notify: Restart freeradius
+
+- name: Allow Vector to read FreeRADIUS detail file
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/mods-enabled/detail
+    regexp: '(?m)^(\s*permissions\s*=\s*)0600\s*$'
+    replace: '\g<1>0644'
+  notify: Restart freeradius
+
 - name: Enable and start FreeRADIUS
   ansible.builtin.systemd_service:
     name: freeradius

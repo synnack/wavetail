@@ -21,8 +21,10 @@ struct Config {
     clickhouse_url: Option<String>,
     state_flush_ms: Option<u64>,
     radius_listen: Option<String>,
+    radius_acct_listen: Option<String>,
     radius_radsec_listen: Option<String>,
     radius_upstream: Option<String>,
+    radius_acct_upstream: Option<String>,
     radius_ap_secret: Option<String>,
     radius_upstream_secret: Option<String>,
     radius_timeout_ms: Option<u64>,
@@ -83,8 +85,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cfg.radius_ap_secret.clone(),
         cfg.radius_upstream_secret.clone(),
     ) {
+        let acct_upstream = cfg
+            .radius_acct_upstream
+            .clone()
+            .unwrap_or_else(|| {
+                let mut addr: SocketAddr = upstream.parse().unwrap_or_else(|_| "127.0.0.1:1812".parse().unwrap());
+                addr.set_port(addr.port().saturating_add(1));
+                addr.to_string()
+            });
         let proxy = wifictl_core::radius_proxy::RadiusProxy {
             upstream: upstream.parse()?,
+            acct_upstream: acct_upstream.parse()?,
             ap_secret: Arc::new(ap_secret.into_bytes()),
             upstream_secret: Arc::new(upstream_secret.into_bytes()),
             store: store.clone(),
@@ -96,6 +107,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokio::spawn(async move {
                 if let Err(e) = wifictl_core::radius_proxy::run_udp_proxy(addr, proxy).await {
                     eprintln!("radius udp proxy error: {e}");
+                }
+            });
+        }
+        if let Some(listen) = cfg.radius_acct_listen.clone() {
+            let addr: SocketAddr = listen.parse()?;
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wifictl_core::radius_proxy::run_udp_proxy(addr, proxy).await {
+                    eprintln!("radius acct udp proxy error: {e}");
                 }
             });
         }

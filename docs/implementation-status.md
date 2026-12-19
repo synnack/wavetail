@@ -21,7 +21,7 @@ docs remain the target architecture.
     may call `/health` and `/v1/pmk/get` only;
   - `wifictlctl` CLI for health/snapshot/get/set/expire.
 - RADIUS/RadSec proxy in the controller:
-  - UDP `:1812` and RadSec TLS `:2083` listeners;
+  - UDP `:1812` auth, UDP `:1813` accounting, and RadSec TLS `:2083` listeners;
   - forwards Access-Request/Accounting-Request to local FreeRADIUS with
     per-hop shared-secret re-signing, Message-Authenticator validation/recompute,
     User-Password decrypt/re-encrypt, EAP/State/Proxy-State opaque forwarding;
@@ -34,9 +34,11 @@ docs remain the target architecture.
   MS-MPPE keys re-encrypted for the AP secret, PMK captured and persisted in
   ClickHouse (client `02:00:00:00:00:01`).
 - ClickHouse (`26.8 LTS`, loopback-only, memory capped) with `wifictl` database:
-  - `otlp_metrics`, `otlp_logs`, `state`;
+  - `otlp_metrics`, `otlp_logs`, `state`, `radius_detail_lines`;
 - Vector 0.64 with OTLP/mTLS receiver (`:4318`, client cert required),
-  transforms to ClickHouse metrics/logs, disk buffers.
+  transforms to ClickHouse metrics/logs, FreeRADIUS detail file tailing into
+  `radius_detail_lines` (raw lines for now; structured VRL parsing pending),
+  disk buffers.
 - NTP via chrony/`ntp0.nl.net`; AP NTP fixed via UCI `sysntpd`.
 
 ### AP `u6plus-01` (`10.255.5.43`)
@@ -75,9 +77,12 @@ docs remain the target architecture.
   RADIUS to the controller proxy as an interim).
 - Hostapd `get_clients` station metrics/events not yet exercised with a real
   associated client; beacon-report policy not yet exercised with a client.
-- AP hostapd not yet configured for WPA2/3-Enterprise against the controller
-  RADIUS proxy; FreeRADIUS upstream is a local test user/EAP-TLS cert, not a
-  real IdP.
+- U6+ has a lab WPA2-Enterprise SSID (`wifictl-eap`) pointing at the controller
+  RADIUS auth/acct proxy; EAP-TLS was verified with `eapol_test` directly
+  against the proxy, not yet through hostapd with a real Wi-Fi client.
+  FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
+- RADIUS accounting detail ingestion is raw line-level only; structured session
+  parsing/dedupe/rollup is pending.
 - Desired-state/profile distribution, BTM policy, EVPN IP bindings, BFD,
   VXLAN/EVPN dataplane (FRR/VPP), CoA/Disconnect, OIDC/admin UI, upgrade
   orchestration, dashboards are not implemented yet.
