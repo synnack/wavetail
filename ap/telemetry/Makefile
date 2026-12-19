@@ -11,7 +11,7 @@ define Package/wifictl-telemetry
   SECTION:=net
   CATEGORY:=Network
   TITLE:=wifictl AP telemetry collector
-  DEPENDS:=+libnl-core +libnl-genl +libubus +libubox +libopenssl +libcurl
+  DEPENDS:=+libnl-core +libnl-genl +libubus +libubox +libopenssl
 endef
 
 define Package/wifictl-telemetry/description
@@ -26,7 +26,7 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-telemetry \
 		$(PKG_BUILD_DIR)/node_exp.c \
-		-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto -lcurl
+		-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto
 endef
 
 define Package/wifictl-telemetry/install

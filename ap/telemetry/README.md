@@ -1,7 +1,7 @@
 # wifictl-telemetry
 
 Separate OpenWrt apk for read-only AP telemetry. C, dynamic shared libraries
-(OpenSSL/libnl/libubus/libubox/libcurl), single-process event loop, OTLP/mTLS
+(OpenSSL/libnl/libubus/libubox), single-process event loop, OTLP/mTLS
 push to both controllers, no Prometheus scrape/inbound HTTP, no Vector/Beats/
 OTel Collector.
 
