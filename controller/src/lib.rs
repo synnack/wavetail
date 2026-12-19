@@ -1,12 +1,13 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
 pub mod peer;
+pub mod persist;
 pub mod transport;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +53,7 @@ pub struct StateStore {
     map: DashMap<StateKey, StoredValue>,
     seq: AtomicU64,
     pending: Mutex<VecDeque<StateUpdate>>,
+    dirty: AtomicBool,
 }
 
 impl StateStore {
@@ -61,6 +63,7 @@ impl StateStore {
             map: DashMap::new(),
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -111,6 +114,7 @@ impl StateStore {
             if queue {
                 self.pending.lock().unwrap().push_back(update.clone());
             }
+            self.dirty.store(true, Ordering::SeqCst);
         }
         should_apply
     }
@@ -148,6 +152,14 @@ impl StateStore {
 
     pub fn pending_len(&self) -> usize {
         self.pending.lock().unwrap().len()
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
     }
 
     /// Snapshot for reconnect anti-entropy (all non-expired entries).

@@ -17,6 +17,8 @@ struct Config {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
+    clickhouse_url: Option<String>,
+    state_flush_ms: Option<u64>,
 }
 
 fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
@@ -67,6 +69,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    transport::run_peer_client(&cfg.peer, &cfg.peer_name, connector, store).await?;
+    if let Some(url) = cfg.clickhouse_url.clone() {
+        match wifictl_core::persist::load_state(&url, &store).await {
+            Ok(n) => eprintln!("loaded {n} state records from ClickHouse"),
+            Err(e) => eprintln!("state load error: {e}"),
+        }
+        let flush_ms = cfg.state_flush_ms.unwrap_or(1000);
+        let flush_store = store.clone();
+        tokio::spawn(wifictl_core::persist::persistence_loop(url, flush_store, flush_ms));
+    }
+
+    let peer_task = tokio::spawn({
+        let peer = cfg.peer.clone();
+        let peer_name = cfg.peer_name.clone();
+        let store = store.clone();
+        async move {
+            if let Err(e) = transport::run_peer_client(&peer, &peer_name, connector, store).await {
+                eprintln!("peer client error: {e}");
+            }
+        }
+    });
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = term.recv() => {},
+        _ = peer_task => {},
+    }
+    if let Some(url) = cfg.clickhouse_url.as_deref() {
+        if let Err(e) = wifictl_core::persist::flush_state(url, &store).await {
+            eprintln!("final state flush error: {e}");
+        }
+    }
     Ok(())
 }

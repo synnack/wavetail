@@ -1,0 +1,173 @@
+use crate::{now_ms, StateKey, StateStore, StateUpdate, Version};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn parse_url(url: &str) -> Result<(String, u16), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("clickhouse_url must start with http://")?;
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    match hostport.rsplit_once(':') {
+        Some((h, p)) => Ok((h.to_string(), p.parse().map_err(|_| "bad port")?)),
+        None => Ok((hostport.to_string(), 8123)),
+    }
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("truncated chunk header")?;
+        let line = std::str::from_utf8(&data[..line_end]).map_err(|_| "bad chunk header")?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "bad chunk size")?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size + 2 {
+            return Err("truncated chunk body".into());
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+async fn clickhouse_post(url: &str, body: &str) -> Result<String, String> {
+    let (host, port) = parse_url(url)?;
+    let mut tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| format!("clickhouse connect: {e}"))?;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tcp.write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("clickhouse write: {e}"))?;
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("clickhouse read: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("bad clickhouse http response")?;
+    let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_bytes = &raw[split + 4..];
+    let decoded = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+    let text = String::from_utf8_lossy(&decoded).to_string();
+    if status != 200 {
+        return Err(format!("clickhouse status {status}: {}", text.trim()));
+    }
+    Ok(text)
+}
+
+fn as_u64_flex(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> {
+    let query = "SELECT kind, k1, k2, value, version_ts, version_controller, version_seq, expires_at_ms \
+                 FROM wifictl.state \
+                 ORDER BY kind, k1, k2, version_ts DESC, version_controller DESC, version_seq DESC \
+                 LIMIT 1 BY kind, k1, k2 FORMAT JSONEachRow";
+    let text = clickhouse_post(url, query).await?;
+    let mut loaded = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(line).map_err(|e| format!("state row json: {e}"))?;
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+        let k1 = row.get("k1").and_then(Value::as_str).unwrap_or("").to_string();
+        let k2 = row.get("k2").and_then(Value::as_str).unwrap_or("").to_string();
+        let key = match kind {
+            "user_field" => StateKey::UserField { client: k1, field: k2 },
+            "pmk" => StateKey::Pmk { client: k1, pmkid: k2 },
+            _ => continue,
+        };
+        let value_s = row.get("value").and_then(Value::as_str).unwrap_or("null");
+        let value: Value = serde_json::from_str(value_s).unwrap_or(Value::Null);
+        let update = StateUpdate {
+            key,
+            value,
+            version: Version {
+                timestamp_ms: as_u64_flex(row.get("version_ts")).unwrap_or(0),
+                controller_id: row
+                    .get("version_controller")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                seq: as_u64_flex(row.get("version_seq")).unwrap_or(0),
+            },
+            expires_at_ms: as_u64_flex(row.get("expires_at_ms")),
+        };
+        store.apply_remote(update);
+        loaded += 1;
+    }
+    Ok(loaded)
+}
+
+pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String> {
+    let updates = store.snapshot(now_ms());
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let mut body = String::from(
+        "INSERT INTO wifictl.state (kind,k1,k2,value,version_ts,version_controller,version_seq,expires_at_ms) FORMAT JSONEachRow\n",
+    );
+    for u in &updates {
+        let (kind, k1, k2) = match &u.key {
+            StateKey::UserField { client, field } => ("user_field", client.clone(), field.clone()),
+            StateKey::Pmk { client, pmkid } => ("pmk", client.clone(), pmkid.clone()),
+        };
+        let value = serde_json::to_string(&u.value).unwrap_or_else(|_| "null".to_string());
+        let row = serde_json::json!({
+            "kind": kind,
+            "k1": k1,
+            "k2": k2,
+            "value": value,
+            "version_ts": u.version.timestamp_ms,
+            "version_controller": u.version.controller_id,
+            "version_seq": u.version.seq,
+            "expires_at_ms": u.expires_at_ms,
+        });
+        body.push_str(&row.to_string());
+        body.push('\n');
+    }
+    clickhouse_post(url, &body).await?;
+    Ok(updates.len())
+}
+
+pub async fn persistence_loop(url: String, store: std::sync::Arc<StateStore>, interval_ms: u64) {
+    let mut tick = tokio::time::interval(Duration::from_millis(interval_ms.max(100)));
+    loop {
+        tick.tick().await;
+        if store.take_dirty() {
+            if let Err(e) = flush_state(&url, &store).await {
+                eprintln!("state flush error: {e}");
+                store.mark_dirty();
+            }
+        }
+    }
+}

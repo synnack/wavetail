@@ -6,8 +6,8 @@
     - base
     - pki
     - radius
-    - wifictl
     - clickhouse
+    - wifictl
     - vector
 
 - name: AP configuration

@@ -131,4 +131,19 @@
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
 
       ALTER TABLE wifictl.otlp_logs ADD COLUMN IF NOT EXISTS event_id String DEFAULT '' AFTER host;
+
+      CREATE TABLE IF NOT EXISTS wifictl.state (
+        kind LowCardinality(String),
+        k1 String,
+        k2 String,
+        value String,
+        version_ts UInt64,
+        version_controller String,
+        version_seq UInt64,
+        expires_at_ms Nullable(UInt64)
+      ) ENGINE = ReplacingMergeTree(version_ts)
+      ORDER BY (kind, k1, k2);
   notify: Apply ClickHouse schema
+
+- name: Apply ClickHouse configuration and schema before controller start
+  ansible.builtin.meta: flush_handlers
