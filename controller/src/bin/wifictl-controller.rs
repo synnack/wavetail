@@ -20,6 +20,8 @@ struct Config {
     ca: PathBuf,
     clickhouse_url: Option<String>,
     state_flush_ms: Option<u64>,
+    expire_interval_s: Option<u64>,
+    binding_max_age_s: Option<u64>,
     radius_listen: Option<String>,
     radius_acct_listen: Option<String>,
     radius_radsec_listen: Option<String>,
@@ -72,11 +74,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let expire_store = store.clone();
+    let expire_interval = std::time::Duration::from_secs(cfg.expire_interval_s.unwrap_or(30).max(1));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        let mut tick = tokio::time::interval(expire_interval);
         loop {
             tick.tick().await;
             expire_store.expire(wifictl_core::now_ms());
+            let _ = wifictl_core::binding::expire_stale(
+                std::time::Duration::from_secs(cfg.binding_max_age_s.unwrap_or(1800)),
+            );
         }
     });
 
