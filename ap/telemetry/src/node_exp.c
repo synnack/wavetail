@@ -774,6 +774,8 @@ struct config {
 	int endpoint_count;
 	char *cert, *key, *ca;
 	int interval_ms;
+	bool aggregate;
+	int aggregate_samples;
 };
 
 struct attr {
@@ -839,6 +841,8 @@ static int load_config(const char *path, struct config *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->interval_ms = 30000;
+	cfg->aggregate = false;
+	cfg->aggregate_samples = 10;
 	FILE *f = fopen(path, "r");
 	if (!f) return -1;
 	char line[2048];
@@ -1548,6 +1552,161 @@ static void collect_ubus_metrics(struct ubus_context *ctx, FILE *stream)
 	}
 }
 
+
+#define MAX_AGG_ATTRS 8
+#define MAX_AGG_ENTRIES 4096
+
+struct agg_entry {
+	char *name;
+	struct attr attrs[MAX_AGG_ATTRS];
+	int nattrs;
+	double min;
+	double max;
+	double sum;
+	double last;
+	int count;
+	bool is_counter;
+};
+
+static struct agg_entry *g_agg;
+static int g_agg_count;
+static int g_agg_cap;
+static int g_agg_samples;
+
+static bool metric_is_counter(const char *name)
+{
+	static const char *const needles[] = {
+		"_bytes", "_packets", "_retries", "_failed", "_duration",
+		"_msdu", "_beacons", "_mpdus", "_fcs_error", "_time",
+		"_msdu_retries", "_msdu_failed", "_neighbor_report_tx",
+		"_query_rx", "_request_tx", "_response_rx", "_cac_seconds",
+	};
+	for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+		if (strstr(name, needles[i]))
+			return true;
+	}
+	return false;
+}
+
+static void agg_clear(void)
+{
+	for (int i = 0; i < g_agg_count; i++) {
+		free(g_agg[i].name);
+		for (int j = 0; j < g_agg[i].nattrs; j++) {
+			free(g_agg[i].attrs[j].k);
+			free(g_agg[i].attrs[j].v);
+		}
+	}
+	g_agg_count = 0;
+}
+
+static struct agg_entry *agg_find_or_add(const char *name, struct point *pt)
+{
+	for (int i = 0; i < g_agg_count; i++) {
+		struct agg_entry *e = &g_agg[i];
+		if (strcmp(e->name, name) || e->nattrs != pt->nattrs)
+			continue;
+		bool same = true;
+		for (int j = 0; j < e->nattrs; j++) {
+			if (strcmp(e->attrs[j].k, pt->attrs[j].k) ||
+			    strcmp(e->attrs[j].v, pt->attrs[j].v)) {
+				same = false;
+				break;
+			}
+		}
+		if (same)
+			return e;
+	}
+	if (g_agg_count >= MAX_AGG_ENTRIES)
+		return NULL;
+	if (g_agg_count == g_agg_cap) {
+		int ncap = g_agg_cap ? g_agg_cap * 2 : 256;
+		struct agg_entry *np = realloc(g_agg, (size_t)ncap * sizeof(*np));
+		if (!np)
+			return NULL;
+		g_agg = np;
+		g_agg_cap = ncap;
+	}
+	struct agg_entry *e = &g_agg[g_agg_count++];
+	memset(e, 0, sizeof(*e));
+	e->name = strdup(name);
+	e->nattrs = pt->nattrs > MAX_AGG_ATTRS ? MAX_AGG_ATTRS : pt->nattrs;
+	for (int j = 0; j < e->nattrs; j++) {
+		e->attrs[j].k = strdup(pt->attrs[j].k);
+		e->attrs[j].v = strdup(pt->attrs[j].v);
+	}
+	e->is_counter = metric_is_counter(name);
+	e->min = e->max = e->sum = e->last = pt->value;
+	e->count = 1;
+	return e;
+}
+
+static void agg_add_point(const char *name, struct point *pt)
+{
+	bool existed = false;
+	for (int i = 0; i < g_agg_count; i++) {
+		struct agg_entry *e = &g_agg[i];
+		if (strcmp(e->name, name) || e->nattrs != pt->nattrs)
+			continue;
+		bool same = true;
+		for (int j = 0; j < e->nattrs; j++) {
+			if (strcmp(e->attrs[j].k, pt->attrs[j].k) ||
+			    strcmp(e->attrs[j].v, pt->attrs[j].v)) {
+				same = false;
+				break;
+			}
+		}
+		if (same) {
+			if (pt->value < e->min) e->min = pt->value;
+			if (pt->value > e->max) e->max = pt->value;
+			e->sum += pt->value;
+			e->last = pt->value;
+			e->count++;
+			existed = true;
+			break;
+		}
+	}
+	if (!existed)
+		(void)agg_find_or_add(name, pt);
+}
+
+static char *agg_encode_otlp(size_t *out_len)
+{
+	struct pbuf scope_metrics = {0};
+	for (int i = 0; i < g_agg_count; i++) {
+		struct agg_entry *e = &g_agg[i];
+		double value = e->is_counter ? e->last : (e->sum / (double)e->count);
+		struct pbuf gauge = {0};
+		struct pbuf dp = {0};
+		for (int j = 0; j < e->nattrs; j++)
+			pb_put_kv(&dp, 7, e->attrs[j].k, e->attrs[j].v);
+		pb_put_fixed64(&dp, 3, realtime_ns());
+		pb_put_double(&dp, 4, value);
+		pb_put_msg(&gauge, 1, &dp);
+		free(dp.data);
+		struct pbuf metric_msg = {0};
+		pb_put_str(&metric_msg, 1, e->name);
+		pb_put_msg(&metric_msg, 5, &gauge);
+		pb_put_msg(&scope_metrics, 2, &metric_msg);
+		free(gauge.data);
+		free(metric_msg.data);
+	}
+	agg_clear();
+	struct pbuf resource = {0};
+	build_resource(&resource);
+	struct pbuf resource_metrics = {0};
+	pb_put_msg(&resource_metrics, 1, &resource);
+	pb_put_msg(&resource_metrics, 2, &scope_metrics);
+	struct pbuf request = {0};
+	pb_put_msg(&request, 1, &resource_metrics);
+	free(scope_metrics.data);
+	free(resource_metrics.data);
+	free(resource.data);
+	if (request.oom) { free(request.data); return NULL; }
+	*out_len = request.len;
+	return (char *)request.data;
+}
+
 static char *collect_otlp(struct ubus_context *ctx, size_t *out_len)
 {
 	char *prom = NULL;
@@ -1566,6 +1725,20 @@ static char *collect_otlp(struct ubus_context *ctx, size_t *out_len)
 	for (char *line = strtok_r(prom, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
 		parse_prom_line(line, &metrics, &nmetrics);
 	free(prom);
+
+	if (g_cfg.aggregate) {
+		for (int i = 0; i < nmetrics; i++) {
+			for (int j = 0; j < metrics[i].npoints; j++)
+				agg_add_point(metrics[i].name, &metrics[i].points[j]);
+		}
+		free_metrics(metrics, nmetrics);
+		g_agg_samples++;
+		int target = g_cfg.aggregate_samples > 0 ? g_cfg.aggregate_samples : 10;
+		if (g_agg_samples < target && g_agg_count < MAX_AGG_ENTRIES)
+			return NULL;
+		g_agg_samples = 0;
+		return agg_encode_otlp(out_len);
+	}
 
 	uint64_t now_ns = realtime_ns();
 

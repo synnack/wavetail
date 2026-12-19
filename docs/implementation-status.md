@@ -82,9 +82,11 @@ docs remain the target architecture.
 
 ## Known gaps / next work
 
-- High-density telemetry aggregation: current collector sends raw per-station
-  samples at the configured interval (30s in lab). Need 5-minute per-client
-  rollups / 1-5 minute per-AP rollups and retention tuning before 80k clients.
+- Telemetry aggregation: collector samples every 30s and aggregates in memory
+  (gauge average / counter last, 4096-entry cap) before sending metrics every
+  10 samples (5 min by default); events still send each sample interval.
+  Min/max gauges and long-duration storage tuning at 80k clients still need
+  validation; per-client raw samples are not shipped.
 - `wpad-openssl` reports `RADIUS: TLS not supported`; AP hostapd currently has
   no RadSec client config. Controller RadSec listener is verified with a
   synthetic mTLS RADIUS client; AP side needs a RadSec proxy/client (or UDP
