@@ -1,15 +1,24 @@
 ---
-- name: Optionally remove existing PKI material for regeneration
+- name: Optionally remove existing controller PKI material for regeneration
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/wifictl/pki/controller.key
+    - /etc/wifictl/pki/controller.csr
+    - /etc/wifictl/pki/controller.crt
+  when: pki_regen | default(false) | bool
+
+- name: Optionally remove CA material on the CA host
   ansible.builtin.file:
     path: "{{ item }}"
     state: absent
   loop:
     - /etc/wifictl/pki/ca.key
     - /etc/wifictl/pki/ca.crt
-    - /etc/wifictl/pki/controller.key
-    - /etc/wifictl/pki/controller.csr
-    - /etc/wifictl/pki/controller.crt
-  when: pki_regen | default(false) | bool
+  when:
+    - pki_regen | default(false) | bool
+    - inventory_hostname == (pki_ca_host | default('controller0'))
 
 - name: Create PKI directory
   ansible.builtin.file:
@@ -23,7 +32,7 @@
   ansible.builtin.command:
     cmd: openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out /etc/wifictl/pki/ca.key
     creates: /etc/wifictl/pki/ca.key
-  when: inventory_hostname == 'controller0'
+  when: inventory_hostname == (pki_ca_host | default('controller0'))
 
 - name: Generate CA certificate
   ansible.builtin.command:
@@ -34,7 +43,39 @@
       -addext basicConstraints=critical,CA:TRUE
       -addext keyUsage=critical,keyCertSign,cRLSign
     creates: /etc/wifictl/pki/ca.crt
-  when: inventory_hostname == 'controller0'
+  when: inventory_hostname == (pki_ca_host | default('controller0'))
+
+- name: Read CA key from CA host
+  ansible.builtin.slurp:
+    src: /etc/wifictl/pki/ca.key
+  delegate_to: "{{ pki_ca_host | default('controller0') }}"
+  register: pki_ca_key
+  when: inventory_hostname != (pki_ca_host | default('controller0'))
+
+- name: Read CA certificate from CA host
+  ansible.builtin.slurp:
+    src: /etc/wifictl/pki/ca.crt
+  delegate_to: "{{ pki_ca_host | default('controller0') }}"
+  register: pki_ca_cert
+  when: inventory_hostname != (pki_ca_host | default('controller0'))
+
+- name: Install CA key on peer controller
+  ansible.builtin.copy:
+    content: "{{ pki_ca_key.content | b64decode }}"
+    dest: /etc/wifictl/pki/ca.key
+    owner: root
+    group: root
+    mode: "0600"
+  when: inventory_hostname != (pki_ca_host | default('controller0'))
+
+- name: Install CA certificate on peer controller
+  ansible.builtin.copy:
+    content: "{{ pki_ca_cert.content | b64decode }}"
+    dest: /etc/wifictl/pki/ca.crt
+    owner: root
+    group: root
+    mode: "0644"
+  when: inventory_hostname != (pki_ca_host | default('controller0'))
 
 - name: Generate controller private key
   ansible.builtin.command:
