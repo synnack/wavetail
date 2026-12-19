@@ -115,3 +115,29 @@
       /etc/init.d/swanctl stop 2>/dev/null || true
       /etc/init.d/swanctl disable 2>/dev/null || true
     fi
+
+- name: Read ap_info JSON from AP
+  ansible.builtin.raw: /usr/sbin/wifictl-ap-info
+  register: ap_info_json
+  changed_when: false
+
+- name: Push ap_info to controller registry
+  ansible.builtin.raw: /usr/local/bin/wifictlctl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
+  delegate_to: "{{ groups['controllers'][0] }}"
+  changed_when: true
+
+- name: Install ap-info collector script
+  ansible.builtin.raw: |
+    echo IyEvYmluL3NoCiMgYXAtaW5mbzogZW1pdCBoYXJkd2FyZS9yYWRpbyBpbnZlbnRvcnkgSlNPTi4gbWdtdF9pcCBwYXNzZWQgYXMgJDEuCkJPQVJEPSQodWJ1cyBjYWxsIHN5c3RlbSBib2FyZCAyPi9kZXYvbnVsbCkKTUVNX0tCPSQoYXdrICcvTWVtVG90YWwvIHtwcmludCAkMn0nIC9wcm9jL21lbWluZm8pClJBRElPUz0iIgpmb3IgcGh5IGluIC9zeXMvY2xhc3MvaWVlZTgwMjExL3BoeSo7IGRvCiAgWyAtZCAiJHBoeSIgXSB8fCBjb250aW51ZQogIHA9JChiYXNlbmFtZSAkcGh5KQogIGRyaXZlcj0kKHJlYWRsaW5rICRwaHkvZGV2aWNlL2RyaXZlciAyPi9kZXYvbnVsbCB8IHhhcmdzIGJhc2VuYW1lIDI+L2Rldi9udWxsKQogIGRldmlkPSQoYmFzZW5hbWUgJChyZWFkbGluayAtZiAkcGh5L2RldmljZSkgMj4vZGV2L251bGwpCiAgYmFuZD0iIgogIGZvciBpZmFjZSBpbiAkKGl3IGRldiAyPi9kZXYvbnVsbCB8IGdyZXAgIkludGVyZmFjZSIgfCBhd2sgIntwcmludCBcJDJ9Iik7IGRvCiAgICB3cGh5PSQoaXcgZGV2ICRpZmFjZSBpbmZvIDI+L2Rldi9udWxsIHwgZ3JlcCAiXlx0d2lwaHkiIHwgYXdrICJ7cHJpbnQgXCQyfSIpCiAgICBbICIkd3BoeSIgPSAiJHtwI3BoeX0iIF0gfHwgY29udGludWUKICAgIGZyZXE9JChpdyBkZXYgJGlmYWNlIGluZm8gMj4vZGV2L251bGwgfCBncmVwIC1tMSAiY2hhbm5lbCIgfCBhd2sgIntwcmludCBcJDJ9IikKICAgIFsgLW4gIiRmcmVxIiBdICYmIGJhbmQ9JGZyZXEgJiYgYnJlYWsKICBkb25lCiAgZW50cnk9IntcInBoeVwiOlwiJHBcIixcImRyaXZlclwiOlwiJGRyaXZlclwiLFwiZGV2aWNlXCI6XCIkZGV2aWRcIixcImNoYW5uZWxfbWh6XCI6XCIkYmFuZFwifSIKICBpZiBbIC16ICIkUkFESU9TIiBdOyB0aGVuIFJBRElPUz0iJGVudHJ5IjsgZWxzZSBSQURJT1M9IiRSQURJT1MsJGVudHJ5IjsgZmkKZG9uZQpwcmludGYgJ3sibW9kZWwiOiIlcyIsImJvYXJkIjoiJXMiLCJ0YXJnZXQiOiIlcyIsImFyY2giOiIlcyIsIm1lbV9rYiI6JXMsInJhZGlvcyI6WyVzXSwibWdtdF9pcCI6IiVzIiwiZmxvb3IiOm51bGwsInBvc2l0aW9uIjpudWxsLCJmbG9vcnBsYW5fYXNzaWduZWQiOmZhbHNlfScgXAogICIkKGVjaG8gIiRCT0FSRCIgfCBncmVwIC1vICcibW9kZWwiOiAqIlteIl0qIicgfCBjdXQgLWQnIicgLWY0KSIgXAogICIkKGVjaG8gIiRCT0FSRCIgfCBncmVwIC1vICciYm9hcmRfbmFtZSI6ICoiW14iXSoiJyB8IGN1dCAtZCciJyAtZjQpIiBcCiAgIiQoZWNobyAiJEJPQVJEIiB8IGdyZXAgLW8gJyJ0YXJnZXQiOiAqIlteIl0qIicgfCBjdXQgLWQnIicgLWY0KSIgXAogICIkKHVuYW1lIC1tKSIgXAogICIkTUVNX0tCIiBcCiAgIiRSQURJT1MiIFwKICAiJHsxOi11bmtub3dufSIK | base64 -d > /usr/sbin/wifictl-ap-info
+    chmod 755 /usr/sbin/wifictl-ap-info
+    chown root:root /usr/sbin/wifictl-ap-info
+
+- name: Read ap_info JSON from AP
+  ansible.builtin.raw: /usr/sbin/wifictl-ap-info {{ hostvars[inventory_hostname].ansible_host }}
+  register: ap_info_json
+  changed_when: false
+
+- name: Push ap_info to controller registry
+  ansible.builtin.raw: /usr/local/bin/wifictlctl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
+  delegate_to: "{{ groups['controllers'][0] }}"
+  changed_when: true

@@ -762,11 +762,12 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			 const char *auth_secret, const char *acct_server,
 			 const char *acct_port, const char *acct_secret,
 			 const char *dae_client, const char *dae_port,
-			 const char *dae_secret, bool enabled)
+			 const char *dae_secret, const char *country, bool enabled)
 {
 	if (!safe_ifaces(ifaces) || !safe_value(ssid) || !safe_value(encryption) || !safe_value(key))
 		return -1;
-	if ((auth_server && !safe_value(auth_server)) || (auth_port && !safe_value(auth_port)) ||
+	if ((country && !safe_value(country)) ||
+	    (auth_server && !safe_value(auth_server)) || (auth_port && !safe_value(auth_port)) ||
 	    (auth_secret && !safe_value(auth_secret)) ||
 	    (acct_server && !safe_value(acct_server)) || (acct_port && !safe_value(acct_port)) ||
 	    (acct_secret && !safe_value(acct_secret)) ||
@@ -824,6 +825,11 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			if (system(cmd) != 0)
 				goto rollback;
 		}
+	}
+	if (country && *country) {
+		snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s'", country, country);
+		if (system(cmd) != 0)
+			goto rollback;
 	}
 	if (system("uci commit wireless && wifi reload") != 0)
 		goto rollback;
@@ -955,6 +961,7 @@ static void poll_desired(void)
 		const char *dae_client = json_get_string(profile, "dae_client");
 		const char *dae_port = json_get_string(profile, "dae_port");
 		const char *dae_secret = json_get_string(profile, "dae_secret");
+		const char *country = json_get_string(profile, "country");
 		bool enabled = true;
 		json_object *en = NULL;
 		if (json_object_object_get_ex(profile, "enabled", &en))
@@ -963,7 +970,7 @@ static void poll_desired(void)
 				       encryption ? encryption : "psk2", key ? key : "",
 				       auth_server, auth_port, auth_secret,
 				       acct_server, acct_port, acct_secret,
-				       dae_client, dae_port, dae_secret, enabled);
+				       dae_client, dae_port, dae_secret, country, enabled);
 		json_object_put(root);
 		if (rc == 0) {
 			g_last_profile_hash = hash;

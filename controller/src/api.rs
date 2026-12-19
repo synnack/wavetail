@@ -163,15 +163,29 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let client = format!("ap:{}", cn);
             let at = now_ms();
             let mut profile = serde_json::Value::Null;
+            let mut ap_info = serde_json::Value::Null;
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
-                    if c == &client && field == "profile" {
+                    if c != &client {
+                        continue;
+                    }
+                    if field == "profile" {
                         profile = update.value;
-                        break;
+                    } else if field == "ap_info" {
+                        ap_info = update.value;
                     }
                 }
             }
-            response("200 OK", &serde_json::json!({"ap": cn, "profile": profile}))
+            let assigned = !profile.is_null();
+            response(
+                "200 OK",
+                &serde_json::json!({
+                    "ap": cn,
+                    "ap_info": ap_info,
+                    "profile": profile,
+                    "profile_state": if assigned { "assigned" } else { "unassigned" },
+                }),
+            )
         }
         ("POST", "/v1/agent/binding") => {
             if client_cn.is_none() {
@@ -438,11 +452,27 @@ mod desired_state_tests {
     }
 
     #[tokio::test]
-    async fn unknown_ap_gets_null_profile() {
+    async fn unknown_ap_gets_unassigned_profile() {
         let store = StateStore::new("ctl");
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ghost"), None).await;
         let body = String::from_utf8_lossy(&resp);
         assert!(body.contains("\"profile\":null"), "got: {body}");
+        assert!(body.contains("unassigned"), "got: {body}");
+    }
+
+    #[tokio::test]
+    async fn ap_with_ap_info_but_no_profile_is_unassigned() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:lonely".into(), field: "ap_info".into() },
+            serde_json::json!({"model": "test"}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("lonely"), None).await;
+        let body = String::from_utf8_lossy(&resp);
+        assert!(body.contains("unassigned"));
+        assert!(body.contains("test"));
+        assert!(body.contains("\"profile\":null"));
     }
 
     #[tokio::test]

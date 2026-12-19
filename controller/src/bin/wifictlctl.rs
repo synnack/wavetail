@@ -175,13 +175,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let value = &u["value"];
             let matches = match cmd.as_str() {
                 "ap" | "profiles" => {
-                    // "ap" / "profiles" list all profiles; a name arg filters
-                    // by client == "ap:<name>".
-                    if field != "profile" {
+                    // "ap" lists every known AP (ap_info or profile rows);
+                    // a name arg filters by client == "ap:<name>".
+                    if !client.starts_with("ap:") {
                         false
                     } else {
                         match rest.first() {
-                            None => true,
+                            None => field == "profile" || field == "ap_info",
                             Some(name) => client == &format!("ap:{name}"),
                         }
                     }
