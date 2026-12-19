@@ -18,6 +18,7 @@ struct Config {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
+    fleet_path: Option<String>,
     clickhouse_url: Option<String>,
     state_flush_ms: Option<u64>,
     expire_interval_s: Option<u64>,
@@ -145,6 +146,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let flush_ms = cfg.state_flush_ms.unwrap_or(1000);
         let flush_store = store.clone();
         tokio::spawn(wifictl_core::persist::persistence_loop(url, flush_store, flush_ms));
+
+        // Load fleet after state so ap_info (hardware facts) is available
+        // for profile resolution
+        if let Some(fleet_path) = cfg.fleet_path.clone() {
+            match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
+                Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path}"),
+                Err(e) => eprintln!("fleet load error: {e}"),
+            }
+        }
+    } else {
+        // No ClickHouse — still load fleet for AP identity/policy
+        if let Some(fleet_path) = cfg.fleet_path.clone() {
+            match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
+                Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path} (no ClickHouse, profiles unresolved)"),
+                Err(e) => eprintln!("fleet load error: {e}"),
+            }
+        }
     }
 
     let peer_task = tokio::spawn({

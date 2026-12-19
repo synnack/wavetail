@@ -1,0 +1,411 @@
+use crate::{StateKey, StateStore};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Single source of truth for the WiFi fleet.
+/// Contains only operator-declared configuration — hardware facts come from the APs.
+/// Resolution order (highest wins): AP → AP group → site default.
+#[derive(Debug, Deserialize)]
+pub struct FleetConfig {
+    pub site: Site,
+    #[serde(default)]
+    pub profiles: HashMap<String, ProfileConfig>,
+    #[serde(default)]
+    pub groups: HashMap<String, GroupConfig>,
+    #[serde(default, rename = "ap")]
+    pub aps: Vec<ApConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Site {
+    pub name: String,
+    pub country: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ProfileConfig {
+    pub ssid: String,
+    pub encryption: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub auth_server: String,
+    #[serde(default)]
+    pub auth_port: String,
+    #[serde(default)]
+    pub auth_secret: String,
+    #[serde(default)]
+    pub acct_server: String,
+    #[serde(default)]
+    pub acct_port: String,
+    #[serde(default)]
+    pub acct_secret: String,
+    #[serde(default)]
+    pub dae_client: String,
+    #[serde(default)]
+    pub dae_port: String,
+    #[serde(default)]
+    pub dae_secret: String,
+}
+
+/// AP group: per-band profile assignment + shared policy.
+/// band_2g / band_5g / band_6g name the profile for radios of that band.
+/// The band of each radio is discovered from the AP, not declared here.
+#[derive(Debug, Deserialize)]
+pub struct GroupConfig {
+    #[serde(default)]
+    pub band_2g: Option<String>,
+    #[serde(default)]
+    pub band_5g: Option<String>,
+    #[serde(default)]
+    pub band_6g: Option<String>,
+    #[serde(default)]
+    pub ipsec: Option<bool>,
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApConfig {
+    pub name: String,
+    pub mgmt_ip: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub ipsec: Option<bool>,
+    #[serde(default)]
+    pub floor: Option<String>,
+    #[serde(default)]
+    pub position: Option<String>,
+    /// AP-specific overrides: bind a specific iface to a (possibly different) profile
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Binding {
+    pub iface: String,
+    pub profile: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAp {
+    pub name: String,
+    pub mgmt_ip: String,
+    pub country: String,
+    pub ipsec: bool,
+    pub floor: Option<String>,
+    pub position: Option<String>,
+    /// iface → profile_name for each resolved BSS
+    pub bindings: Vec<Binding>,
+}
+
+/// Resolve one AP's effective config.
+/// `discovered_radios` comes from the AP's own report (ap_info state),
+/// not from the fleet file. Each radio has a band, and we map
+/// band → group's band_Ng profile → interface name.
+pub fn resolve_ap(
+    fleet: &FleetConfig,
+    ap: &ApConfig,
+    discovered_radios: &[(String, String)], // (phy, band)
+) -> Result<ResolvedAp, String> {
+    let country = fleet.site.country.clone();
+
+    // Resolve ipsec: AP override → group → default false
+    let mut ipsec = false;
+    for group_name in &ap.groups {
+        if let Some(group) = fleet.groups.get(group_name) {
+            if let Some(g) = group.ipsec {
+                ipsec = g;
+            }
+        }
+    }
+    if let Some(a) = ap.ipsec {
+        ipsec = a;
+    }
+
+    // Resolve per-interface profile bindings:
+    // 1. For each discovered radio, find its band → group's band_Ng profile
+    let mut bindings: Vec<Binding> = Vec::new();
+
+    for (phy, band) in discovered_radios {
+        for group_name in &ap.groups {
+            if let Some(group) = fleet.groups.get(group_name) {
+                let band_profile = match band.as_str() {
+                    "2g" => group.band_2g.as_deref(),
+                    "5g" => group.band_5g.as_deref(),
+                    "6g" => group.band_6g.as_deref(),
+                    _ => None,
+                };
+                if let Some(profile_name) = band_profile {
+                    let iface = format!("default_{}", phy);
+                    if !ap.bindings.iter().any(|b| b.iface == iface) {
+                        bindings.push(Binding { iface, profile: profile_name.to_string() });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Group explicit bindings (e.g. dedicated eap_radio1)
+    for group_name in &ap.groups {
+        if let Some(group) = fleet.groups.get(group_name) {
+            for pb in &group.bindings {
+                if !bindings.iter().any(|b| b.iface == pb.iface) {
+                    bindings.push(pb.clone());
+                }
+            }
+        }
+    }
+
+    // 3. AP explicit bindings (highest priority)
+    for pb in &ap.bindings {
+        bindings.retain(|b| b.iface != pb.iface);
+        bindings.push(pb.clone());
+    }
+
+    Ok(ResolvedAp {
+        name: ap.name.clone(),
+        mgmt_ip: ap.mgmt_ip.clone(),
+        country,
+        ipsec,
+        floor: ap.floor.clone(),
+        position: ap.position.clone(),
+        bindings,
+    })
+}
+
+/// Load fleet.toml and populate the state store.
+/// Hardware state (radios, driver, channel) is NOT declared here —
+/// it comes from the AP's ap_info push. This function stores the
+/// fleet config and resolves profiles using any ap_info already
+/// present in the store.
+pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, String> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| format!("fleet file {}: {e}", path))?;
+    let fleet: FleetConfig = toml::from_str(&text)
+        .map_err(|e| format!("fleet parse: {e}"))?;
+
+    for ap in &fleet.aps {
+        let client = format!("ap:{}", ap.name);
+        let now = crate::now_ms();
+
+        // Discover radios from ap_info state (pushed by the AP or Ansible).
+        // If not yet discovered, we still store the fleet entry but can't
+        // resolve profiles until the AP reports in.
+        let discovered_radios: Vec<(String, String)> = store
+            .snapshot(now)
+            .iter()
+            .filter(|u| {
+                matches!(&u.key, StateKey::UserField { client: c, field } if c == &client && field == "ap_info")
+            })
+            .filter_map(|u| {
+                u.value["radios"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let phy = r["phy"].as_str()?.to_string();
+                            let band = r["band"].as_str().unwrap_or("").to_string();
+                            Some((phy, band))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .next()
+            .unwrap_or_default();
+
+        // Store the fleet-level AP record (identity + policy, not hardware)
+        let ap_entry = serde_json::json!({
+            "mgmt_ip": ap.mgmt_ip,
+            "groups": ap.groups,
+            "ipsec": ap.ipsec.unwrap_or(false),
+            "floor": ap.floor,
+            "position": ap.position,
+            "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
+        });
+        store.set_local(
+            StateKey::UserField { client: client.clone(), field: "fleet".into() },
+            ap_entry,
+            None,
+        );
+
+        // Resolve and store per-interface profiles
+        let resolved = resolve_ap(&fleet, ap, &discovered_radios)
+            .map_err(|e| format!("ap {}: {e}", ap.name))?;
+        for binding in &resolved.bindings {
+            let Some(profile_cfg) = fleet.profiles.get(&binding.profile) else {
+                return Err(format!(
+                    "ap {}: binding '{}'→'{}' references unknown profile",
+                    resolved.name, binding.iface, binding.profile
+                ));
+            };
+            let mut p = serde_json::Map::new();
+            p.insert("ifaces".into(), serde_json::json!(binding.iface));
+            p.insert("profile_name".into(), serde_json::json!(binding.profile));
+            p.insert("ssid".into(), serde_json::json!(profile_cfg.ssid));
+            p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
+            if !profile_cfg.key.is_empty() {
+                p.insert("key".into(), serde_json::json!(profile_cfg.key));
+            }
+            if !profile_cfg.auth_server.is_empty() {
+                p.insert("auth_server".into(), serde_json::json!(profile_cfg.auth_server));
+                p.insert("auth_port".into(), serde_json::json!(profile_cfg.auth_port));
+                p.insert("auth_secret".into(), serde_json::json!(profile_cfg.auth_secret));
+            }
+            if !profile_cfg.acct_server.is_empty() {
+                p.insert("acct_server".into(), serde_json::json!(profile_cfg.acct_server));
+                p.insert("acct_port".into(), serde_json::json!(profile_cfg.acct_port));
+                p.insert("acct_secret".into(), serde_json::json!(profile_cfg.acct_secret));
+            }
+            if !profile_cfg.dae_client.is_empty() {
+                p.insert("dae_client".into(), serde_json::json!(profile_cfg.dae_client));
+                p.insert("dae_port".into(), serde_json::json!(profile_cfg.dae_port));
+                p.insert("dae_secret".into(), serde_json::json!(profile_cfg.dae_secret));
+            }
+            p.insert("country".into(), serde_json::json!(resolved.country));
+            p.insert("enabled".into(), serde_json::json!(true));
+            store.set_local(
+                StateKey::UserField { client: client.clone(), field: format!("profile:{}", binding.iface) },
+                serde_json::Value::Object(p),
+                None,
+            );
+        }
+
+        let binding_names: Vec<&str> = resolved.bindings.iter().map(|b| b.profile.as_str()).collect();
+        if !binding_names.is_empty() {
+            store.set_local(
+                StateKey::UserField { client: client.clone(), field: "profile_names".into() },
+                serde_json::json!(binding_names),
+                None,
+            );
+        }
+    }
+    Ok(fleet.aps.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // fleet.toml declares only identity + policy; radios come from ap_info state
+    const SAMPLE: &str = r#"
+[site]
+name = "lab"
+country = "NL"
+
+[profiles.lab-psk]
+ssid = "lab-ssid"
+encryption = "psk2"
+key = "hunter2"
+
+[profiles.lab-eap]
+ssid = "eap-ssid"
+encryption = "wpa2"
+auth_server = "10.0.0.99"
+auth_port = "1812"
+auth_secret = "s3cret"
+acct_server = "10.0.0.99"
+acct_port = "1813"
+acct_secret = "s3cret"
+dae_client = "10.0.0.99"
+dae_port = "3799"
+dae_secret = "s3cret"
+
+[groups.default]
+band_2g = "lab-psk"
+band_5g = "lab-psk"
+ipsec = false
+
+[[groups.default.bindings]]
+iface = "eap_radio1"
+profile = "lab-eap"
+
+[[ap]]
+name = "test-ap"
+mgmt_ip = "10.0.0.1"
+groups = ["default"]
+"#;
+
+    fn seed_ap_info(store: &Arc<StateStore>) {
+        // Simulate what the AP pushes: hardware facts, not config
+        store.set_local(
+            StateKey::UserField { client: "ap:test-ap".into(), field: "ap_info".into() },
+            serde_json::json!({
+                "model": "Test Model",
+                "board": "test,board",
+                "arch": "aarch64",
+                "mem_kb": 239540,
+                "radios": [
+                    {"phy": "phy0", "driver": "mt798x-wmac", "band": "2g"},
+                    {"phy": "phy1", "driver": "mt798x-wmac", "band": "5g"}
+                ],
+                "mgmt_ip": "10.0.0.1"
+            }),
+            None,
+        );
+    }
+
+    #[test]
+    fn resolution_uses_discovered_radios() {
+        let fleet: FleetConfig = toml::from_str(SAMPLE).unwrap();
+        let ap = fleet.aps.first().unwrap();
+        let discovered = vec![
+            ("phy0".to_string(), "2g".to_string()),
+            ("phy1".to_string(), "5g".to_string()),
+        ];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        assert!(!resolved.ipsec); // from group default
+        // band_2g=lab-psk → default_phy0 gets lab-psk
+        let psk = resolved.bindings.iter().find(|b| b.iface == "default_phy0").unwrap();
+        assert_eq!(psk.profile, "lab-psk");
+        // eap_radio1 from group's explicit binding
+        let eap = resolved.bindings.iter().find(|b| b.iface == "eap_radio1").unwrap();
+        assert_eq!(eap.profile, "lab-eap");
+    }
+
+    #[tokio::test]
+    async fn fleet_load_with_preexisting_ap_info() {
+        let dir = std::env::temp_dir().join(format!("fleet-hw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+
+        let n = load_fleet(path.to_str().unwrap(), &store).await.unwrap();
+        assert_eq!(n, 1);
+
+        let now = crate::now_ms();
+        let psk = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_phy0".into() }, now).unwrap();
+        assert_eq!(psk["ssid"], "lab-ssid");
+        let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
+        assert_eq!(eap["auth_server"], "10.0.0.99");
+        // fleet entry stored separately from ap_info
+        let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
+        assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_load_without_ap_info_still_stores_identity() {
+        let dir = std::env::temp_dir().join(format!("fleet-nohw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.toml");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let store = Arc::new(StateStore::new("test"));
+        let n = load_fleet(path.to_str().unwrap(), &store).await.unwrap();
+        assert_eq!(n, 1);
+
+        let now = crate::now_ms();
+        let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
+        assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
+        // No profiles resolved (no discovered radios)
+        assert!(store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_phy0".into() }, now).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

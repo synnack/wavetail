@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
 pub mod binding;
+pub mod fleet;
 pub mod peer;
 pub mod persist;
 pub mod radius;
