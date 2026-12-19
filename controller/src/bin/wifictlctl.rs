@@ -24,8 +24,8 @@ fn usage() -> ! {
            snapshot\n\
            get-field <client> <field>\n\
            set-field <client> <field> <json-value> [ttl-ms]\n\
-           get-pmk <client> <pmkid>\n\
-           set-pmk <client> <pmkid> <json-value> [ttl-ms]\n\
+           get-pmk <client>              get current PMK for client\n\
+
            expire\n\
            disconnect <ap-ip> <client-mac> [port] [secret]\n\
            binding-add <ap-ip> <client-mac> <client-ip>\n\
@@ -216,26 +216,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "health" => ("GET", "/health".to_string(), None),
         "snapshot" => ("GET", "/v1/state/snapshot".to_string(), None),
         "expire" => ("POST", "/v1/state/expire".to_string(), Some(serde_json::json!({}))),
-        "get-field" | "get-pmk" => {
+        "get-field" => {
             let client = args.next().ok_or("missing client")?;
-            let second = args.next().ok_or("missing field/pmkid")?;
-            let key = if cmd == "get-field" {
-                serde_json::json!({"kind": "user_field", "client": client, "field": second})
-            } else {
-                serde_json::json!({"kind": "pmk", "client": client, "pmkid": second})
-            };
+            let field = args.next().ok_or("missing field")?;
+            let key = serde_json::json!({"kind": "user_field", "client": client, "field": field});
             ("POST", "/v1/state/get".to_string(), Some(serde_json::json!({"key": key})))
         }
-        "set-field" | "set-pmk" => {
+        "get-pmk" => {
             let client = args.next().ok_or("missing client")?;
-            let second = args.next().ok_or("missing field/pmkid")?;
+            let key = serde_json::json!({"kind": "pmk", "client": client, "pmkid": "current"});
+            ("POST", "/v1/state/get".to_string(), Some(serde_json::json!({"key": key})))
+        }
+        "set-field" => {
+            let client = args.next().ok_or("missing client")?;
+            let field = args.next().ok_or("missing field")?;
             let value: serde_json::Value = serde_json::from_str(&args.next().ok_or("missing json-value")?)?;
             let ttl_ms: Option<u64> = args.next().map(|s| s.parse()).transpose()?;
-            let key = if cmd == "set-field" {
-                serde_json::json!({"kind": "user_field", "client": client, "field": second})
-            } else {
-                serde_json::json!({"kind": "pmk", "client": client, "pmkid": second})
-            };
+            let key = serde_json::json!({"kind": "user_field", "client": client, "field": field});
             let mut payload = serde_json::json!({"key": key, "value": value});
             if let Some(ttl) = ttl_ms {
                 payload["ttl_ms"] = serde_json::json!(ttl);

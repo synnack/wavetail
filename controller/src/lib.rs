@@ -221,22 +221,21 @@ mod tests {
     }
 
     #[test]
-    fn pmk_is_per_session_and_latest_wins() {
+    fn pmk_latest_wins_one_per_client() {
         let s = StateStore::new("a");
-        let k1 = StateKey::Pmk { client: "aa:bb".into(), pmkid: "1".into() };
-        let k2 = StateKey::Pmk { client: "aa:bb".into(), pmkid: "2".into() };
-        s.set_local(k1.clone(), json!("pmk-old"), Some(100));
-        s.set_local(k2.clone(), json!("pmk-2"), Some(100));
-        assert_eq!(s.get(&k1, 0), Some(json!("pmk-old")));
-        assert_eq!(s.get(&k2, 0), Some(json!("pmk-2")));
+        // Same key (client only) — new auth replaces old PMK via LWW
+        let k = StateKey::Pmk { client: "aa:bb".into(), pmkid: "current".into() };
+        s.set_local(k.clone(), json!("pmk-old"), Some(100));
+        assert_eq!(s.get(&k, 0), Some(json!("pmk-old")));
+        // A new capture (or peer update) replaces the old PMK
         let update = StateUpdate {
-            key: k1.clone(),
+            key: k.clone(),
             value: json!("pmk-new"),
             version: Version { timestamp_ms: now_ms() + 1, controller_id: "b".into(), seq: 1 },
             expires_at_ms: Some(200),
         };
         assert!(s.apply_remote(update));
-        assert_eq!(s.get(&k1, 0), Some(json!("pmk-new")));
+        assert_eq!(s.get(&k, 0), Some(json!("pmk-new")));
     }
 
     #[test]

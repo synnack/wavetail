@@ -635,9 +635,9 @@ pub fn capture_pmk_from_accept(
     store.set_local(
         StateKey::Pmk {
             client: client_key,
-            pmkid: hex(&pmkid),
+            pmkid: "current".to_string(),
         },
-        json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
+        json!({"pmk": hex(&pmk), "msk": hex(&msk), "pmkid": hex(&pmkid)}),
         Some(now_ms() + 24 * 3600 * 1000),
     );
     Ok(Some(pmk))

@@ -327,13 +327,15 @@ mod tests {
         let mut msk = recv.clone();
         msk.extend_from_slice(&send);
         let pmk = recv.clone();
-        let pmkid = derive_pmkid(&pmk, &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x51], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
-        let hex: String = pmkid.iter().map(|b| format!("{b:02x}")).collect();
-        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: hex };
+        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "current".into() };
         let stored = store.get(&key, crate::now_ms()).expect("pmk stored");
         let expected_msk: String = msk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(stored["pmk"], json!(hex_pmk(&pmk)));
         assert_eq!(stored["msk"], json!(expected_msk));
+        // The derived PMKID is included in the value for the AP's benefit
+        let expected_pmkid = derive_pmkid(&pmk, &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x51], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let expected_hex: String = expected_pmkid.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(stored["pmkid"], json!(expected_hex));
     }
 
     fn hex_pmk(pmk: &[u8]) -> String {
