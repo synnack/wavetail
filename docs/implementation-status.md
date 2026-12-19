@@ -49,6 +49,10 @@ docs remain the target architecture.
   service (VNI 100, static flood FDB entries to both controller VTEPs,
   `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
   including a 1472-byte payload.
+- The AP VXLAN/bridge interface names and VNI are per-AP variables now
+  (`ap_bridge`, `ap_vxlan_if`, `ap_vni`, `ap_binding_iface`), defaulting to
+  `br100`/`vxlan100`/100 so per-site layouts can differ without forking
+  templates.
 - EVPN client binding registry API/CLI: `wifictlctl binding-add` (and
   `POST /v1/agent/binding` for AP/admin certs) stores MAC/IP/AP state, programs
   local FDB/neighbor entries on the controller registry port, and FRR
