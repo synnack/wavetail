@@ -43,7 +43,13 @@ docs remain the target architecture.
 - FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
   (AS 65000, iBGP over `10.255.5.44`/`10.255.5.45`), VXLAN VNI 100 on
   `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
-  entries programmed on both controllers. No AP VTEP/EVPN bindings yet.
+  entries programmed on both controllers.
+- AP VXLAN data plane validated on `u6plus-01` after installing
+  `kmod-vxlan`/`ip-full`/`ip-bridge` (manual lab setup): VNI 100 with static
+  flood FDB entries to both controller VTEPs and `br100` IPs
+  `10.255.100.43/44/45`; AP pings both controllers over VXLAN, including a
+  1472-byte payload. AP VXLAN configuration is not yet persisted/automated, and
+  no client MAC/IP EVPN bindings or FRR Type-2 routes exist yet.
 
 ### AP `u6plus-01` (`10.255.5.43`)
 
@@ -91,9 +97,11 @@ docs remain the target architecture.
   FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
 - RADIUS accounting detail ingestion is raw line-level only; structured session
   parsing/dedupe/rollup is pending.
-- Desired-state/profile distribution, BTM policy, EVPN IP bindings, AP
-  VXLAN/EVPN dataplane, forwarding failover on BFD events, CoA/Disconnect,
-  OIDC/admin UI, upgrade orchestration, dashboards are not implemented yet.
+- Desired-state/profile distribution, BTM policy, client MAC/IP EVPN
+  bindings/Type-2 routes, automated AP VXLAN provisioning, forwarding failover
+  on BFD events, IPsec/WireGuard, BUM drop/RA multicast-to-unicast, CoA/
+  Disconnect, OIDC/admin UI, upgrade orchestration, dashboards are not
+  implemented yet.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
   replace with per-AP secrets/real upstream before production.
