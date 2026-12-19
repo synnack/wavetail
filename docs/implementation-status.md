@@ -66,7 +66,11 @@ docs remain the target architecture.
   - 11k beacon-report sampling policy via hostapd ubus:
     low-SNR threshold `-70 dBm`, interval `900s`, timeout `15s`, 3-strike
     blacklist `86400s`, optional `all_clients` (default false);
-  - subscribes to `beacon-report` notifications; no inbound listener.
+  - subscribes to `beacon-report` notifications; no inbound listener;
+  - minimal RFC 5880 async BFD responder on UDP 3784; FRR `bfdd` on both
+    controllers peers with the AP (`300ms` tx/rx, multiplier 3) and reports
+    `Status: up`; stopping/restarting the agent flips both sessions
+    down/up.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
 
@@ -87,9 +91,9 @@ docs remain the target architecture.
   FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
 - RADIUS accounting detail ingestion is raw line-level only; structured session
   parsing/dedupe/rollup is pending.
-- Desired-state/profile distribution, BTM policy, EVPN IP bindings, BFD,
-  VXLAN/EVPN dataplane (FRR/VPP), CoA/Disconnect, OIDC/admin UI, upgrade
-  orchestration, dashboards are not implemented yet.
+- Desired-state/profile distribution, BTM policy, EVPN IP bindings, AP
+  VXLAN/EVPN dataplane, forwarding failover on BFD events, CoA/Disconnect,
+  OIDC/admin UI, upgrade orchestration, dashboards are not implemented yet.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
   replace with per-AP secrets/real upstream before production.

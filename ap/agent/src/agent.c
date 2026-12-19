@@ -15,6 +15,11 @@
 #include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
@@ -23,6 +28,7 @@
 #define MAX_IFACES 32
 
 struct config {
+	bool bfd_enabled;
 	bool beacon_policy_enabled;
 	bool all_clients;
 	int low_snr_threshold_dbm;
@@ -102,6 +108,7 @@ static bool parse_bool(const char *s)
 
 static int load_config(const char *path, struct config *cfg)
 {
+	cfg->bfd_enabled = true;
 	cfg->beacon_policy_enabled = true;
 	cfg->all_clients = false;
 	cfg->low_snr_threshold_dbm = -70;
@@ -122,7 +129,8 @@ static int load_config(const char *path, struct config *cfg)
 		char *k = trim(s), *v = trim(eq);
 		char buf[256];
 		unquote(v, buf, sizeof(buf));
-		if (!strcmp(k, "beacon_policy_enabled")) cfg->beacon_policy_enabled = parse_bool(buf);
+		if (!strcmp(k, "bfd_enabled")) cfg->bfd_enabled = parse_bool(buf);
+		else if (!strcmp(k, "beacon_policy_enabled")) cfg->beacon_policy_enabled = parse_bool(buf);
 		else if (!strcmp(k, "all_clients")) cfg->all_clients = parse_bool(buf);
 		else if (!strcmp(k, "low_snr_threshold_dbm")) cfg->low_snr_threshold_dbm = atoi(buf);
 		else if (!strcmp(k, "interval_s")) cfg->interval_s = atoi(buf);
@@ -361,6 +369,202 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	}
 }
 
+
+/* Minimal RFC 5880 async BFD responder for AP <-> controller liveness. */
+#define BFD_MAX_SESSIONS 8
+#define BFD_STATE_ADMIN_DOWN 0
+#define BFD_STATE_DOWN 1
+#define BFD_STATE_INIT 2
+#define BFD_STATE_UP 3
+
+struct bfd_session {
+	struct sockaddr_in peer;
+	uint32_t local_disc;
+	uint32_t remote_disc;
+	uint8_t remote_state;
+	uint8_t local_state;
+	uint8_t detect_mult;
+	uint32_t remote_tx_usec;
+	uint32_t remote_rx_usec;
+	uint64_t last_rx_ms;
+	uint64_t next_tx_ms;
+};
+
+static struct bfd_session g_bfd[BFD_MAX_SESSIONS];
+static int g_bfd_count;
+static int g_bfd_fd = -1;
+static struct uloop_fd g_bfd_ufd;
+static uint32_t g_bfd_disc_seq;
+
+static uint32_t get_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+
+static const char *bfd_state_name(uint8_t st)
+{
+	switch (st) {
+	case BFD_STATE_ADMIN_DOWN: return "AdminDown";
+	case BFD_STATE_DOWN: return "Down";
+	case BFD_STATE_INIT: return "Init";
+	case BFD_STATE_UP: return "Up";
+	default: return "?";
+	}
+}
+
+static void bfd_send(struct bfd_session *s, bool final)
+{
+	uint8_t pkt[24];
+	memset(pkt, 0, sizeof(pkt));
+	pkt[0] = 1 << 5; /* version 1, diag 0 */
+	pkt[1] = (s->local_state << 6) | (final ? 0x10 : 0);
+	pkt[2] = 3;
+	pkt[3] = sizeof(pkt);
+	put_be32(&pkt[4], s->local_disc);
+	put_be32(&pkt[8], s->remote_disc);
+	put_be32(&pkt[12], 300000);
+	put_be32(&pkt[16], 300000);
+	put_be32(&pkt[20], 0);
+	sendto(g_bfd_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, sizeof(s->peer));
+	s->next_tx_ms = now_ms() + 300;
+}
+
+static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
+{
+	if (s->local_state == new_state)
+		return;
+	char ip[INET_ADDRSTRLEN];
+	inet_ntop(AF_INET, &s->peer.sin_addr, ip, sizeof(ip));
+	fprintf(stderr, "bfd peer %s state %s -> %s\n", ip,
+		bfd_state_name(s->local_state), bfd_state_name(new_state));
+	s->local_state = new_state;
+}
+
+static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
+{
+	uint8_t pkt[128];
+	struct sockaddr_in src;
+	socklen_t slen = sizeof(src);
+	for (;;) {
+		ssize_t n = recvfrom(g_bfd_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &slen);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			break;
+		}
+		if (n < 24)
+			continue;
+		if ((pkt[0] >> 5) != 1)
+			continue;
+		uint8_t len = pkt[3];
+		if (len < 24 || len > n)
+			continue;
+		if (pkt[2] == 0 || pkt[1] & 0x01) /* detect mult 0 or multipoint */
+			continue;
+		uint32_t my_disc = get_be32(&pkt[4]);
+		uint32_t your_disc = get_be32(&pkt[8]);
+		if (my_disc == 0)
+			continue;
+		uint8_t remote_state = (pkt[1] >> 6) & 3;
+		bool poll = pkt[1] & 0x20;
+		struct bfd_session *s = NULL;
+		for (int i = 0; i < g_bfd_count; i++) {
+			if (g_bfd[i].peer.sin_addr.s_addr == src.sin_addr.s_addr) {
+				s = &g_bfd[i];
+				break;
+			}
+		}
+		if (!s) {
+			if (g_bfd_count >= BFD_MAX_SESSIONS)
+				continue;
+			s = &g_bfd[g_bfd_count++];
+			memset(s, 0, sizeof(*s));
+			s->peer = src;
+			s->peer.sin_port = htons(3784);
+			s->local_disc = ++g_bfd_disc_seq;
+			if (!s->local_disc) s->local_disc = ++g_bfd_disc_seq;
+			s->local_state = BFD_STATE_DOWN;
+		}
+		if (your_disc != 0 && your_disc != s->local_disc)
+			continue;
+		s->remote_disc = my_disc;
+		s->remote_state = remote_state;
+		s->detect_mult = pkt[2];
+		s->remote_tx_usec = get_be32(&pkt[12]);
+		s->remote_rx_usec = get_be32(&pkt[16]);
+		s->last_rx_ms = now_ms();
+		uint8_t old_state = s->local_state;
+		if (remote_state == BFD_STATE_ADMIN_DOWN) {
+			bfd_set_state(s, BFD_STATE_DOWN);
+		} else if (s->local_state == BFD_STATE_DOWN) {
+			if (remote_state == BFD_STATE_DOWN)
+				bfd_set_state(s, BFD_STATE_INIT);
+			else
+				bfd_set_state(s, BFD_STATE_UP);
+		} else if (s->local_state == BFD_STATE_INIT) {
+			if (remote_state == BFD_STATE_INIT || remote_state == BFD_STATE_UP)
+				bfd_set_state(s, BFD_STATE_UP);
+		} else if (s->local_state == BFD_STATE_UP) {
+			if (remote_state == BFD_STATE_DOWN)
+				bfd_set_state(s, BFD_STATE_DOWN);
+		}
+		if (poll || old_state != s->local_state)
+			bfd_send(s, poll);
+	}
+}
+
+static void bfd_tick(void)
+{
+	uint64_t now = now_ms();
+	for (int i = 0; i < g_bfd_count; i++) {
+		struct bfd_session *s = &g_bfd[i];
+		uint32_t max_tx_usec = s->remote_tx_usec > 300000 ? s->remote_tx_usec : 300000;
+		uint32_t detect_ms = (uint32_t)((s->detect_mult ? s->detect_mult : 3) * (max_tx_usec / 1000));
+		if (s->local_state != BFD_STATE_DOWN && s->last_rx_ms &&
+		    now - s->last_rx_ms > detect_ms) {
+			s->remote_disc = 0;
+			bfd_set_state(s, BFD_STATE_DOWN);
+			bfd_send(s, false);
+			continue;
+		}
+		if (now >= s->next_tx_ms)
+			bfd_send(s, false);
+	}
+}
+
+static void bfd_init(void)
+{
+	if (!g_cfg.bfd_enabled)
+		return;
+	g_bfd_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (g_bfd_fd < 0) {
+		fprintf(stderr, "bfd socket failed: %s\n", strerror(errno));
+		return;
+	}
+	int flags = fcntl(g_bfd_fd, F_GETFL, 0);
+	fcntl(g_bfd_fd, F_SETFL, flags | O_NONBLOCK);
+	int ttl = 255;
+	setsockopt(g_bfd_fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+	struct sockaddr_in addr = {0};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = htons(3784);
+	if (bind(g_bfd_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		fprintf(stderr, "bfd bind 3784 failed: %s\n", strerror(errno));
+		close(g_bfd_fd);
+		g_bfd_fd = -1;
+		return;
+	}
+	g_bfd_ufd.fd = g_bfd_fd;
+	g_bfd_ufd.cb = bfd_recv_cb;
+	uloop_fd_add(&g_bfd_ufd, ULOOP_READ);
+}
+
 static void policy_tick(struct uloop_timeout *timer);
 
 static void poll_clients(void)
@@ -394,6 +598,12 @@ static void policy_tick(struct uloop_timeout *timer)
 	uloop_timeout_set(timer, 30000);
 }
 
+static void bfd_timer_cb(struct uloop_timeout *timer)
+{
+	bfd_tick();
+	uloop_timeout_set(timer, 100);
+}
+
 int main(int argc, char **argv)
 {
 	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/agent.conf";
@@ -415,6 +625,10 @@ int main(int argc, char **argv)
 	if (ubus_register_subscriber(g_ubus, &g_sub) < 0)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 
+	bfd_init();
+	static struct uloop_timeout bfd_timer;
+	bfd_timer.cb = bfd_timer_cb;
+	uloop_timeout_set(&bfd_timer, 100);
 	static struct uloop_timeout timer;
 	timer.cb = policy_tick;
 	uloop_timeout_set(&timer, 5000);
