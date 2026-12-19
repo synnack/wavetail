@@ -9,6 +9,7 @@
     - clickhouse
     - wifictl
     - vector
+    - evpn
 
 - name: AP configuration
   hosts: aps

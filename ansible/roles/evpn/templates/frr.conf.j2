@@ -1,0 +1,16 @@
+frr defaults traditional
+hostname {{ inventory_hostname }}
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65000
+ bgp router-id {{ ansible_facts.default_ipv4.address }}
+ no bgp ebgp-requires-policy
+ neighbor {{ wifictl_peer.split(':')[0] }} remote-as 65000
+ neighbor {{ wifictl_peer.split(':')[0] }} update-source {{ ansible_facts.default_ipv4.address }}
+ !
+ address-family l2vpn evpn
+  advertise-all-vni
+  neighbor {{ wifictl_peer.split(':')[0] }} activate
+ exit-address-family
+!

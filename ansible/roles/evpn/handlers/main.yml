@@ -1,0 +1,11 @@
+---
+- name: Restart frr
+  ansible.builtin.systemd_service:
+    name: frr
+    state: restarted
+
+- name: Restart wifictl-vxlan
+  ansible.builtin.systemd_service:
+    name: wifictl-vxlan
+    daemon_reload: true
+    state: restarted

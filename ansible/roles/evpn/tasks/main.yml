@@ -1,0 +1,47 @@
+---
+- name: Install FRR for EVPN/BGP
+  ansible.builtin.apt:
+    name:
+      - frr
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Enable FRR zebra/bgpd/bfdd daemons
+  ansible.builtin.replace:
+    path: /etc/frr/daemons
+    regexp: '^(zebra|bgpd|bfdd)=no$'
+    replace: '\1=yes'
+  notify: Restart frr
+
+- name: Write FRR EVPN configuration
+  ansible.builtin.template:
+    src: frr.conf.j2
+    dest: /etc/frr/frr.conf
+    owner: frr
+    group: frr
+    mode: "0640"
+  notify: Restart frr
+
+- name: Install wifictl VXLAN service unit
+  ansible.builtin.template:
+    src: wifictl-vxlan.service.j2
+    dest: /etc/systemd/system/wifictl-vxlan.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart wifictl-vxlan
+
+- name: Enable and start wifictl VXLAN
+  ansible.builtin.systemd_service:
+    name: wifictl-vxlan
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Enable and start FRR
+  ansible.builtin.systemd_service:
+    name: frr
+    daemon_reload: true
+    enabled: true
+    state: started

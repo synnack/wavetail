@@ -40,6 +40,10 @@ docs remain the target architecture.
   `radius_detail_lines` (raw lines for now; structured VRL parsing pending),
   disk buffers.
 - NTP via chrony/`ntp0.nl.net`; AP NTP fixed via UCI `sysntpd`.
+- FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
+  (AS 65000, iBGP over `10.255.5.44`/`10.255.5.45`), VXLAN VNI 100 on
+  `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
+  entries programmed on both controllers. No AP VTEP/EVPN bindings yet.
 
 ### AP `u6plus-01` (`10.255.5.43`)
 

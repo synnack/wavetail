@@ -1,0 +1,12 @@
+[Unit]
+Description=wifictl VXLAN EVPN uplink
+After=network-online.target
+Before=frr.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge; ip link set br100 up; ip link show vxlan100 >/dev/null 2>&1 || ip link add vxlan100 type vxlan id 100 local {{ ansible_facts.default_ipv4.address }} dstport 4789 nolearning; ip link set vxlan100 master br100; ip link set vxlan100 up'
+
+[Install]
+WantedBy=multi-user.target
