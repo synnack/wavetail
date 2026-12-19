@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::interval;
+use tokio_rustls::rustls::crypto::ring::default_provider;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -48,10 +49,13 @@ pub fn server_config(
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
     let roots = Arc::new(load_roots(ca)?);
-    let verifier = WebPkiClientVerifier::builder(roots)
+    let provider = Arc::new(default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .map_err(|e| format!("client verifier: {e}"))?;
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("server protocol versions: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| format!("server cert: {e}"))?;
@@ -66,7 +70,10 @@ pub fn client_config(
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
     let roots = load_roots(ca)?;
-    let cfg = ClientConfig::builder()
+    let provider = Arc::new(default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("client protocol versions: {e}"))?
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .map_err(|e| format!("client cert: {e}"))?;
