@@ -851,6 +851,7 @@ static char *collect_otlp(size_t *out_len)
 
 static int post_https(const char *url, const struct config *cfg, const char *body, size_t body_len)
 {
+	int use_tls = strncmp(url, "https://", 8) == 0;
 	const char *p = strstr(url, "://");
 	if (!p) return -1;
 	p += 3;
@@ -867,39 +868,54 @@ static int post_https(const char *url, const struct config *cfg, const char *bod
 	}
 	char host[256];
 	snprintf(host, sizeof(host), "%s", hostport);
+	char port[16] = "443";
 	char *colon = strchr(host, ':');
-	if (colon) *colon = 0;
+	if (colon) {
+		snprintf(port, sizeof(port), "%s", colon + 1);
+		*colon = 0;
+	}
 
-	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-	if (!ctx) return -1;
-	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-	if (cfg->ca) SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL);
-	if (cfg->cert) SSL_CTX_use_certificate_chain_file(ctx, cfg->cert);
-	if (cfg->key) SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM);
-	BIO *bio = BIO_new_ssl_connect(ctx);
-	if (!bio) { SSL_CTX_free(ctx); return -1; }
-	SSL *ssl = NULL;
-	BIO_get_ssl(bio, &ssl);
-	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-	SSL_set_tlsext_host_name(ssl, host);
-	SSL_set1_host(ssl, host);
-	BIO_set_conn_hostname(bio, hostport);
-	if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
-		BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
+	SSL_CTX *ctx = NULL;
+	BIO *bio = NULL;
+	if (use_tls) {
+		ctx = SSL_CTX_new(TLS_client_method());
+		if (!ctx) return -1;
+		SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+		if (cfg->ca) SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL);
+		if (cfg->cert) SSL_CTX_use_certificate_chain_file(ctx, cfg->cert);
+		if (cfg->key) SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM);
+		bio = BIO_new_ssl_connect(ctx);
+		if (!bio) { SSL_CTX_free(ctx); return -1; }
+		SSL *ssl = NULL;
+		BIO_get_ssl(bio, &ssl);
+		SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+		SSL_set_tlsext_host_name(ssl, host);
+		SSL_set1_host(ssl, host);
+		BIO_set_conn_hostname(bio, hostport);
+		if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+			BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
+		}
+	} else {
+		bio = BIO_new_connect(host);
+		if (!bio) return -1;
+		BIO_set_conn_port(bio, port);
+		if (BIO_do_connect(bio) <= 0) {
+			BIO_free_all(bio); return -1;
+		}
 	}
 	char hdr[1024];
 	int hlen = snprintf(hdr, sizeof(hdr),
 		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
 		path, host, body_len);
 	if (BIO_write(bio, hdr, hlen) != hlen || BIO_write(bio, body, (int)body_len) != (int)body_len) {
-		BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
+		BIO_free_all(bio); if (ctx) SSL_CTX_free(ctx); return -1;
 	}
 	char resp[512];
 	int r = BIO_read(bio, resp, sizeof(resp) - 1);
 	int ok = 0;
 	if (r > 0) { resp[r] = 0; ok = strstr(resp, " 200 ") != NULL; }
 	BIO_free_all(bio);
-	SSL_CTX_free(ctx);
+	if (ctx) SSL_CTX_free(ctx);
 	return ok ? 0 : -1;
 }
 

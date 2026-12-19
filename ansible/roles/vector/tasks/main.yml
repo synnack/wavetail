@@ -1,0 +1,51 @@
+---
+- name: Download Vector package
+  ansible.builtin.get_url:
+    url: https://apt.vector.dev/pool/v/ve/vector_0.64.0-1_amd64.deb
+    dest: /tmp/vector_0.64.0-1_amd64.deb
+    mode: "0644"
+
+- name: Install Vector package
+  ansible.builtin.apt:
+    deb: /tmp/vector_0.64.0-1_amd64.deb
+
+- name: Create Vector data directory
+  ansible.builtin.file:
+    path: /var/lib/vector
+    state: directory
+    owner: vector
+    group: vector
+    mode: "0750"
+
+- name: Write Vector config
+  ansible.builtin.copy:
+    dest: /etc/vector/vector.yaml
+    owner: root
+    group: vector
+    mode: "0640"
+    content: |
+      data_dir: /var/lib/vector
+      sources:
+        otlp:
+          type: opentelemetry
+          grpc:
+            address: 0.0.0.0:4317
+          http:
+            address: 0.0.0.0:4318
+          decoding:
+            codec: otlp
+            signal_types: [logs, metrics, traces]
+      sinks:
+        file:
+          type: file
+          inputs: [otlp.logs, otlp.metrics, otlp.traces]
+          path: /var/lib/vector/otlp.jsonl
+          encoding:
+            codec: json
+  notify: Restart vector
+
+- name: Enable and start Vector
+  ansible.builtin.systemd_service:
+    name: vector
+    enabled: true
+    state: started
