@@ -16,6 +16,14 @@
     mode: "0755"
   notify: Restart wifictl-controller
 
+- name: Install wifictlctl CLI
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wifictlctl"
+    dest: /usr/local/bin/wifictlctl
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Write controller config
   ansible.builtin.template:
     src: controller.toml.j2

@@ -1,0 +1,161 @@
+use crate::{now_ms, StateKey, StateStore};
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+const MAX_HEADER: usize = 64 * 1024;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct GetRequest {
+    key: StateKey,
+    at_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetRequest {
+    key: StateKey,
+    value: serde_json::Value,
+    ttl_ms: Option<u64>,
+}
+
+fn response(status: &str, body: &serde_json::Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut out = Vec::with_capacity(bytes.len() + 128);
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&bytes);
+    out
+}
+
+fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
+    response(status, &serde_json::json!({"error": msg.into()}))
+}
+
+async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>), String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER {
+            return Err("header too large".into());
+        }
+        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected eof".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header.split("\r\n");
+    let first = lines.next().ok_or("empty request")?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next().ok_or("missing method")?.to_string();
+    let path = parts.next().ok_or("missing path")?.to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().map_err(|_| "bad content-length")?;
+            }
+        }
+    }
+    if content_length > MAX_BODY {
+        return Err("body too large".into());
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected eof in body".into());
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Ok((method, path, body))
+}
+
+async fn route(store: &StateStore, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    match (method, path) {
+        ("GET", "/health") => response(
+            "200 OK",
+            &serde_json::json!({
+                "ok": true,
+                "controller_id": store.controller_id(),
+                "now_ms": now_ms(),
+            }),
+        ),
+        ("GET", "/v1/state/snapshot") => {
+            let updates = store.snapshot(now_ms());
+            response("200 OK", &serde_json::json!({"updates": updates}))
+        }
+        ("POST", "/v1/state/get") => {
+            let req: GetRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let at = req.at_ms.unwrap_or_else(now_ms);
+            let value = store.get(&req.key, at);
+            response("200 OK", &serde_json::json!({"value": value}))
+        }
+        ("POST", "/v1/state/set") => {
+            let req: SetRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let expires = req.ttl_ms.map(|ttl| now_ms().saturating_add(ttl));
+            let update = store.set_local(req.key, req.value, expires);
+            response("200 OK", &serde_json::to_value(update).unwrap_or_default())
+        }
+        ("POST", "/v1/state/expire") => {
+            let expired = store.expire(now_ms());
+            response("200 OK", &serde_json::json!({"expired": expired}))
+        }
+        _ => error_response("404 Not Found", "unknown route"),
+    }
+}
+
+async fn handle_conn(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    store: Arc<StateStore>,
+) {
+    let Ok(mut tls) = acceptor.accept(stream).await else {
+        return;
+    };
+    let response = match read_request(&mut tls).await {
+        Ok((method, path, body)) => route(&store, &method, &path, &body).await,
+        Err(e) => error_response("400 Bad Request", e),
+    };
+    let _ = tls.write_all(&response).await;
+    let _ = tls.flush().await;
+    let _ = tls.shutdown().await;
+}
+
+/// Run the mTLS admin API. Every client must present a certificate signed by
+/// the controller CA.
+pub async fn run_api_server(
+    addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    store: Arc<StateStore>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let store = store.clone();
+        tokio::spawn(async move {
+            handle_conn(tcp, acceptor, store).await;
+        });
+    }
+}

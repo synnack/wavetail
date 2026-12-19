@@ -132,6 +132,10 @@ static int survey_dump_handler(struct nl_msg *msg, void *arg)
 		fprintf(stream, "wlan_survey_channel_tx_time_ms{device=\"%s\",frequency=%u} %ju\n",
 				dev, cur_freq, (uintmax_t)nla_get_u64(sinfo[NL80211_SURVEY_INFO_CHANNEL_TIME_TX]));
 	}
+	if (sinfo[NL80211_SURVEY_INFO_TIME_SCAN]) {
+		fprintf(stream, "wlan_survey_channel_scan_ms{device=\"%s\",frequency=%u} %ju\n",
+				dev, cur_freq, (uintmax_t)nla_get_u64(sinfo[NL80211_SURVEY_INFO_TIME_SCAN]));
+	}
 	if (active_freq) {
 		fprintf(stream, "wlan_active_frequency{device=\"%s\"} %ju\n",
 				dev, (uintmax_t)cur_freq);
@@ -158,6 +162,10 @@ static int survey_dump_handler(struct nl_msg *msg, void *arg)
 		if (sinfo[NL80211_SURVEY_INFO_CHANNEL_TIME_TX]) {
 			fprintf(stream, "wlan_active_channel_tx_time_ms{device=\"%s\"} %ju\n",
 					dev, (uintmax_t)nla_get_u64(sinfo[NL80211_SURVEY_INFO_CHANNEL_TIME_TX]));
+		}
+		if (sinfo[NL80211_SURVEY_INFO_TIME_SCAN]) {
+			fprintf(stream, "wlan_active_channel_scan_ms{device=\"%s\"} %ju\n",
+					dev, (uintmax_t)nla_get_u64(sinfo[NL80211_SURVEY_INFO_TIME_SCAN]));
 		}
 	}
 	return NL_SKIP;
@@ -248,6 +256,16 @@ static void print_bitrate(struct nlattr *bitrate_attr, const char *direction, FI
 		[NL80211_RATE_INFO_VHT_MCS] = { .type = NLA_U8 },
 		[NL80211_RATE_INFO_40_MHZ_WIDTH] = { .type = NLA_FLAG },
 		[NL80211_RATE_INFO_SHORT_GI] = { .type = NLA_FLAG },
+		[NL80211_RATE_INFO_HE_MCS] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_HE_NSS] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_HE_GI] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_HE_DCM] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_HE_RU_ALLOC] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_EHT_MCS] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_EHT_NSS] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_EHT_GI] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_EHT_RU_ALLOC] = { .type = NLA_U8 },
+		[NL80211_RATE_INFO_320_MHZ_WIDTH] = { .type = NLA_FLAG },
 	};
 
 	if (nla_parse_nested(rinfo, NL80211_RATE_INFO_MAX,
@@ -272,7 +290,9 @@ static void print_bitrate(struct nlattr *bitrate_attr, const char *direction, FI
 				direction, dev, sta, (uintmax_t)nla_get_u8(rinfo[NL80211_RATE_INFO_VHT_MCS]));
 	}
 	uint8_t channel_width;
-	if (rinfo[NL80211_RATE_INFO_160_MHZ_WIDTH]) {
+	if (rinfo[NL80211_RATE_INFO_320_MHZ_WIDTH]) {
+		channel_width = 320;
+	} else if (rinfo[NL80211_RATE_INFO_160_MHZ_WIDTH]) {
 		channel_width = 160;
 	} else if (rinfo[NL80211_RATE_INFO_80P80_MHZ_WIDTH]) {
 		channel_width = 160; /* FIXME: Need way of telling controller that this is 80+80, not 160
@@ -294,6 +314,33 @@ static void print_bitrate(struct nlattr *bitrate_attr, const char *direction, FI
 		fprintf(stream, "wlan_station_%s_bitrate_vht_nss{device=\"%s\",station=\"%s\"} %u\n",
 				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_VHT_NSS]));
 	}
+	if (rinfo[NL80211_RATE_INFO_HE_MCS])
+		fprintf(stream, "wlan_station_%s_bitrate_he_mcs{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_HE_MCS]));
+	if (rinfo[NL80211_RATE_INFO_HE_NSS])
+		fprintf(stream, "wlan_station_%s_bitrate_he_nss{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_HE_NSS]));
+	if (rinfo[NL80211_RATE_INFO_HE_GI])
+		fprintf(stream, "wlan_station_%s_bitrate_he_gi{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_HE_GI]));
+	if (rinfo[NL80211_RATE_INFO_HE_DCM])
+		fprintf(stream, "wlan_station_%s_bitrate_he_dcm{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_HE_DCM]));
+	if (rinfo[NL80211_RATE_INFO_HE_RU_ALLOC])
+		fprintf(stream, "wlan_station_%s_bitrate_he_ru_alloc{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_HE_RU_ALLOC]));
+	if (rinfo[NL80211_RATE_INFO_EHT_MCS])
+		fprintf(stream, "wlan_station_%s_bitrate_eht_mcs{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_EHT_MCS]));
+	if (rinfo[NL80211_RATE_INFO_EHT_NSS])
+		fprintf(stream, "wlan_station_%s_bitrate_eht_nss{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_EHT_NSS]));
+	if (rinfo[NL80211_RATE_INFO_EHT_GI])
+		fprintf(stream, "wlan_station_%s_bitrate_eht_gi{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_EHT_GI]));
+	if (rinfo[NL80211_RATE_INFO_EHT_RU_ALLOC])
+		fprintf(stream, "wlan_station_%s_bitrate_eht_ru_alloc{device=\"%s\",station=\"%s\"} %u\n",
+				direction, dev, sta, nla_get_u8(rinfo[NL80211_RATE_INFO_EHT_RU_ALLOC]));
 }
 
 
@@ -343,6 +390,13 @@ static int station_dump_handler(struct nl_msg *msg, void *arg)
 		[NL80211_STA_INFO_TID_STATS] = { .type = NLA_NESTED },
 		[NL80211_STA_INFO_BSS_PARAM] = { .type = NLA_NESTED },
 		[NL80211_STA_INFO_RX_DURATION] = { .type = NLA_U64 },
+		[NL80211_STA_INFO_RX_MPDUS] = { .type = NLA_U32 },
+		[NL80211_STA_INFO_FCS_ERROR_COUNT] = { .type = NLA_U32 },
+		[NL80211_STA_INFO_TX_DURATION] = { .type = NLA_U64 },
+		[NL80211_STA_INFO_AIRTIME_WEIGHT] = { .type = NLA_U16 },
+		[NL80211_STA_INFO_ACK_SIGNAL] = { .type = NLA_U8 },
+		[NL80211_STA_INFO_ACK_SIGNAL_AVG] = { .type = NLA_U8 },
+		[NL80211_STA_INFO_CONNECTED_TO_AS] = { .type = NLA_U8 },
 	};
 	nla_parse(tb_msg, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
 			genlmsg_attrlen(gnlh, 0), NULL);
@@ -466,6 +520,34 @@ static int station_dump_handler(struct nl_msg *msg, void *arg)
 	if (sinfo[NL80211_STA_INFO_RX_DURATION]) {
 		fprintf(stream, "wlan_station_rx_duration{device=\"%s\",station=\"%s\"} %ju\n",
 				dev, sta, (uintmax_t)nla_get_u64(sinfo[NL80211_STA_INFO_RX_DURATION]));
+	}
+	if (sinfo[NL80211_STA_INFO_TX_DURATION]) {
+		fprintf(stream, "wlan_station_tx_duration{device=\"%s\",station=\"%s\"} %ju\n",
+				dev, sta, (uintmax_t)nla_get_u64(sinfo[NL80211_STA_INFO_TX_DURATION]));
+	}
+	if (sinfo[NL80211_STA_INFO_RX_MPDUS]) {
+		fprintf(stream, "wlan_station_rx_mpdus{device=\"%s\",station=\"%s\"} %ju\n",
+				dev, sta, (uintmax_t)nla_get_u32(sinfo[NL80211_STA_INFO_RX_MPDUS]));
+	}
+	if (sinfo[NL80211_STA_INFO_FCS_ERROR_COUNT]) {
+		fprintf(stream, "wlan_station_fcs_error_count{device=\"%s\",station=\"%s\"} %ju\n",
+				dev, sta, (uintmax_t)nla_get_u32(sinfo[NL80211_STA_INFO_FCS_ERROR_COUNT]));
+	}
+	if (sinfo[NL80211_STA_INFO_AIRTIME_WEIGHT]) {
+		fprintf(stream, "wlan_station_airtime_weight{device=\"%s\",station=\"%s\"} %ju\n",
+				dev, sta, (uintmax_t)nla_get_u16(sinfo[NL80211_STA_INFO_AIRTIME_WEIGHT]));
+	}
+	if (sinfo[NL80211_STA_INFO_ACK_SIGNAL]) {
+		fprintf(stream, "wlan_station_ack_signal_dbm{device=\"%s\",station=\"%s\"} %d\n",
+				dev, sta, (int8_t)nla_get_u8(sinfo[NL80211_STA_INFO_ACK_SIGNAL]));
+	}
+	if (sinfo[NL80211_STA_INFO_ACK_SIGNAL_AVG]) {
+		fprintf(stream, "wlan_station_ack_signal_avg_dbm{device=\"%s\",station=\"%s\"} %d\n",
+				dev, sta, (int8_t)nla_get_u8(sinfo[NL80211_STA_INFO_ACK_SIGNAL_AVG]));
+	}
+	if (sinfo[NL80211_STA_INFO_CONNECTED_TO_AS]) {
+		fprintf(stream, "wlan_station_connected_to_as{device=\"%s\",station=\"%s\"} %u\n",
+				dev, sta, nla_get_u8(sinfo[NL80211_STA_INFO_CONNECTED_TO_AS]));
 	}
 
 	if (sinfo[NL80211_STA_INFO_EXPECTED_THROUGHPUT]) {
@@ -727,26 +809,87 @@ static char *trim(char *s)
 	return s;
 }
 
+static void strip_comment(char *s)
+{
+	int in_quote = 0;
+	for (char *p = s; *p; p++) {
+		if (*p == '"') in_quote = !in_quote;
+		else if (*p == '#' && !in_quote) { *p = 0; return; }
+	}
+}
+
+static char *unquote(char *v)
+{
+	v = trim(v);
+	size_t n = strlen(v);
+	if (n >= 2 && v[0] == '"' && v[n - 1] == '"') {
+		v[n - 1] = 0;
+		return v + 1;
+	}
+	return v;
+}
+
+static void add_endpoint(struct config *cfg, const char *v)
+{
+	if (cfg->endpoint_count < 8)
+		cfg->endpoints[cfg->endpoint_count++] = strdup(v);
+}
+
 static int load_config(const char *path, struct config *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->interval_ms = 30000;
 	FILE *f = fopen(path, "r");
 	if (!f) return -1;
-	char line[1024];
+	char line[2048];
+	int in_array = 0;
 	while (fgets(line, sizeof(line), f)) {
+		strip_comment(line);
 		char *s = trim(line);
-		if (!*s || *s == '#') continue;
-		char *eq = strchr(s, '=');
-		if (!eq) continue;
-		*eq++ = 0;
-		char *k = trim(s), *v = trim(eq);
-		if (!strcmp(k, "endpoint") && cfg->endpoint_count < 8)
-			cfg->endpoints[cfg->endpoint_count++] = strdup(v);
-		else if (!strcmp(k, "cert")) cfg->cert = strdup(v);
-		else if (!strcmp(k, "key")) cfg->key = strdup(v);
-		else if (!strcmp(k, "ca")) cfg->ca = strdup(v);
-		else if (!strcmp(k, "interval_ms")) cfg->interval_ms = atoi(v);
+		if (!*s) continue;
+		char *v = NULL;
+		if (in_array) {
+			v = s;
+		} else {
+			char *eq = strchr(s, '=');
+			if (!eq) continue;
+			*eq++ = 0;
+			char *k = trim(s);
+			v = trim(eq);
+			if (!strcmp(k, "endpoints") || !strcmp(k, "endpoint")) {
+				if (*v == '[') {
+					in_array = 1;
+					v++;
+				} else {
+					add_endpoint(cfg, unquote(v));
+					continue;
+				}
+			} else if (!strcmp(k, "cert")) { cfg->cert = strdup(unquote(v)); continue; }
+			else if (!strcmp(k, "key")) { cfg->key = strdup(unquote(v)); continue; }
+			else if (!strcmp(k, "ca")) { cfg->ca = strdup(unquote(v)); continue; }
+			else if (!strcmp(k, "interval_ms")) { cfg->interval_ms = atoi(v); continue; }
+			else continue;
+		}
+		if (in_array) {
+			char *p = v;
+			while (*p) {
+				while (*p && (*p == ' ' || *p == '\t' || *p == ',')) p++;
+				if (*p == ']') { in_array = 0; break; }
+				if (!*p) break;
+				if (*p == '"') {
+					char *start = ++p;
+					while (*p && *p != '"') p++;
+					if (*p) *p++ = 0;
+					add_endpoint(cfg, start);
+				} else {
+					char *start = p;
+					while (*p && *p != ',' && *p != ']') p++;
+					if (*p == ']') { *p = 0; add_endpoint(cfg, trim(start)); in_array = 0; break; }
+					if (*p) *p++ = 0;
+					add_endpoint(cfg, trim(start));
+				}
+			}
+		}
 	}
 	fclose(f);
 	return 0;
@@ -947,6 +1090,7 @@ struct log_attr {
 
 struct log_event {
 	uint64_t ts_ns;
+	char event_id[192];
 	char event[64];
 	char ifname[64];
 	struct log_attr attrs[MAX_EVENT_ATTRS];
@@ -956,6 +1100,21 @@ struct log_event {
 static struct log_event g_events[MAX_LOG_EVENTS];
 static int g_event_head;
 static int g_event_count;
+static char g_event_id_prefix[160];
+static uint64_t g_event_seq;
+
+struct pending_batch {
+	char *data;
+	size_t len;
+};
+
+struct endpoint_state {
+	struct pending_batch batches[8];
+	int head;
+	int count;
+};
+
+static struct endpoint_state g_endpoint_state[8];
 
 static struct ubus_context *g_ubus;
 static struct ubus_subscriber g_subscriber;
@@ -1003,6 +1162,8 @@ static void queue_event(const char *ifname, const char *event, struct blob_attr 
 	struct log_event *ev = &g_events[idx];
 	memset(ev, 0, sizeof(*ev));
 	ev->ts_ns = realtime_ns();
+	snprintf(ev->event_id, sizeof(ev->event_id), "%s-%llu", g_event_id_prefix,
+		 (unsigned long long)++g_event_seq);
 	snprintf(ev->event, sizeof(ev->event), "%s", event ? event : "unknown");
 	snprintf(ev->ifname, sizeof(ev->ifname), "%s", ifname ? ifname : "unknown");
 
@@ -1466,6 +1627,7 @@ static char *collect_otlp_logs(size_t *out_len)
 		struct pbuf body = {0};
 		pb_put_str(&body, 1, ev->event);
 		pb_put_msg(&lr, 5, &body);
+		pb_put_kv(&lr, 6, "event_id", ev->event_id);
 		pb_put_kv(&lr, 6, "event", ev->event);
 		pb_put_kv(&lr, 6, "ifname", ev->ifname);
 		for (int j = 0; j < ev->nattrs; j++)
@@ -1485,11 +1647,6 @@ static char *collect_otlp_logs(size_t *out_len)
 	free(scope_logs.data);
 	free(resource_logs.data);
 	free(resource.data);
-
-	for (int i = 0; i < g_event_count; i++)
-		event_free(&g_events[(g_event_head + i) % MAX_LOG_EVENTS]);
-	g_event_head = 0;
-	g_event_count = 0;
 
 	if (request.oom) { free(request.data); return NULL; }
 	*out_len = request.len;
@@ -1591,27 +1748,75 @@ static void make_logs_url(const char *metrics_url, char *out, size_t outlen)
 		snprintf(out, outlen, "%s", metrics_url);
 }
 
+static void clear_events(void)
+{
+	for (int i = 0; i < g_event_count; i++)
+		event_free(&g_events[(g_event_head + i) % MAX_LOG_EVENTS]);
+	g_event_head = 0;
+	g_event_count = 0;
+}
+
+static void enqueue_metrics(int ep, const char *data, size_t len)
+{
+	struct endpoint_state *st = &g_endpoint_state[ep];
+	if (st->count == 8) {
+		free(st->batches[st->head].data);
+		st->batches[st->head].data = NULL;
+		st->head = (st->head + 1) % 8;
+		st->count--;
+	}
+	int idx = (st->head + st->count) % 8;
+	st->batches[idx].data = malloc(len);
+	if (!st->batches[idx].data)
+		return;
+	memcpy(st->batches[idx].data, data, len);
+	st->batches[idx].len = len;
+	st->count++;
+}
+
+static void flush_endpoint_metrics(int ep)
+{
+	struct endpoint_state *st = &g_endpoint_state[ep];
+	while (st->count > 0) {
+		struct pending_batch *b = &st->batches[st->head];
+		if (post_https(g_cfg.endpoints[ep], &g_cfg, b->data, b->len) < 0) {
+			fprintf(stderr, "OTLP metrics push failed: %s (queued=%d)\n",
+				g_cfg.endpoints[ep], st->count);
+			return;
+		}
+		free(b->data);
+		b->data = NULL;
+		st->head = (st->head + 1) % 8;
+		st->count--;
+	}
+}
+
 static void collect_and_push(void)
 {
 	size_t len = 0;
 	char *body = collect_otlp(g_ubus, &len);
 	if (body) {
 		for (int i = 0; i < g_cfg.endpoint_count; i++) {
-			if (post_https(g_cfg.endpoints[i], &g_cfg, body, len) < 0)
-				fprintf(stderr, "OTLP metrics push failed: %s\n", g_cfg.endpoints[i]);
+			enqueue_metrics(i, body, len);
+			flush_endpoint_metrics(i);
 		}
 		free(body);
 	}
 	size_t llen = 0;
 	char *logs = collect_otlp_logs(&llen);
 	if (logs) {
+		int all_ok = 1;
 		for (int i = 0; i < g_cfg.endpoint_count; i++) {
 			char logs_url[512];
 			make_logs_url(g_cfg.endpoints[i], logs_url, sizeof(logs_url));
-			if (post_https(logs_url, &g_cfg, logs, llen) < 0)
+			if (post_https(logs_url, &g_cfg, logs, llen) < 0) {
 				fprintf(stderr, "OTLP logs push failed: %s\n", logs_url);
+				all_ok = 0;
+			}
 		}
 		free(logs);
+		if (all_ok)
+			clear_events();
 	}
 }
 
@@ -1629,6 +1834,20 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
 	}
+
+	char boot_id[80] = "boot";
+	FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "r");
+	if (bf) {
+		if (fgets(boot_id, sizeof(boot_id), bf)) {
+			char *nl = strchr(boot_id, '\n');
+			if (nl) *nl = 0;
+		}
+		fclose(bf);
+	}
+	char hostname[128] = "ap";
+	gethostname(hostname, sizeof(hostname) - 1);
+	hostname[sizeof(hostname) - 1] = 0;
+	snprintf(g_event_id_prefix, sizeof(g_event_id_prefix), "%s-%s", hostname, boot_id);
 
 	uloop_init();
 	g_ubus = ubus_connect(NULL);

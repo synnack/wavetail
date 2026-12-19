@@ -86,6 +86,7 @@
           source: |
             .ts = .timestamp
             .host = to_string(.resources."host.name") ?? ""
+            .event_id = to_string(.attributes.event_id) ?? ""
             .event = to_string(.attributes.event) ?? ""
             .ifname = to_string(.attributes.ifname) ?? ""
             .message = to_string(.message) ?? ""

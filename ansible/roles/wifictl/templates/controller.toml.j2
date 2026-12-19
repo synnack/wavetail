@@ -1,5 +1,7 @@
 controller_id = "{{ inventory_hostname }}"
 listen = "{{ ansible_facts.default_ipv4.address }}:7443"
+api_listen = "{{ ansible_facts.default_ipv4.address }}:7444"
+api_url = "https://{{ ansible_facts.default_ipv4.address }}:7444"
 peer = "{{ wifictl_peer }}"
 peer_name = "{{ wifictl_peer_name }}"
 cert = "/etc/wifictl/pki/controller.crt"

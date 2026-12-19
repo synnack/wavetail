@@ -11,6 +11,7 @@ use wifictl_core::StateStore;
 struct Config {
     controller_id: String,
     listen: String,
+    api_listen: String,
     peer: String,
     peer_name: String,
     cert: PathBuf,
@@ -36,16 +37,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cfg = load_config(&config_path)?;
 
     let listen: SocketAddr = cfg.listen.parse()?;
+    let api_listen: SocketAddr = cfg.api_listen.parse()?;
     let store = Arc::new(StateStore::new(cfg.controller_id));
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);
     let connector = TlsConnector::from(client_cfg);
 
+    let api_acceptor = TlsAcceptor::from(transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
+
     let server_store = store.clone();
     tokio::spawn(async move {
         if let Err(e) = transport::run_peer_server(listen, acceptor, server_store).await {
             eprintln!("peer server error: {e}");
+        }
+    });
+    let api_store = store.clone();
+    tokio::spawn(async move {
+        if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store).await {
+            eprintln!("api server error: {e}");
+        }
+    });
+    let expire_store = store.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            expire_store.expire(wifictl_core::now_ms());
         }
     });
 
