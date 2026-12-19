@@ -15,7 +15,15 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#define _GNU_SOURCE
 #include <net/if.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#include <stdarg.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <netdb.h>
 #include <linux/if_ether.h>
 #include <arpa/inet.h>
 #include <sys/epoll.h>
@@ -670,172 +678,250 @@ int show_metrics(FILE *stream) {
 	return 0;
 }
 
-/* Single function HTTP/1.0 web server */
-static void http_handler(FILE *stream) {
-	char status[80] = {0};
-	char *rv = fgets(status, sizeof(status) - 1, stream);
-	if (rv != status) {
-		fprintf(stderr, "fgets error: %s\n", strerror(errno));
-		return;
-	}
-	char *saveptr;
-	char *method = strtok_r(status, " \t\r\n", &saveptr);
-	if (strncmp(method, "GET", 4) != 0) {
-		fputs("HTTP/1.0 405 Method Not Allowed\r\n", stream);
-		return;
-	}
-	char *request_uri = strtok_r(NULL, " \t", &saveptr);
-	char *protocol = strtok_r(NULL, " \t\r\n", &saveptr);
-	if (strncmp(protocol, "HTTP/1.", 7) != 0) {
-		fputs("HTTP/1.0 400 Bad Request\r\n", stream);
-		return;
-	}
-	/* Read the other headers */
-	for (;;) {
-		char header[1024];
-		rv = fgets(header, sizeof(header) - 1, stream);
-		if (rv != header) {
-			fprintf(stderr, "fgets error: %s\n", strerror(errno));
-			return;
-		}
-		if (header[0] == '\n' || header[1] == '\n') {
-			break;
-		}
-	}
-	if (strcmp(request_uri, "/") == 0) {
-		fprintf(stream, "HTTP/1.0 200 OK\r\nContent-Length: %lu\r\n\r\n", (unsigned long)strlen(ROOTPAGE));
-		fputs(ROOTPAGE, stream);
-		return;
-	}
-	if (strcmp(request_uri, "/metrics") != 0) {
-		fprintf(stream, "HTTP/1.0 404 Not Found\r\nContent-Length: %lu\r\n\r\n", (unsigned long)strlen(NOT_FOUND_ERROR));
-		fputs(NOT_FOUND_ERROR, stream);
-		return;
-	}
-	fputs("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n", stream);
-	show_metrics(stream);
-}
 
-/* Generic TCP server set-up with multiple sockets */
-static void start_listen(const char *node, const char *service, int *fd, int max_fd)
-{
-	/* This union fixes the broking casting sockaddr API with strict aliasing rules.
-	 *
-	 * It also takes care of alignment problems that may result in issues on
-	 * non-intel platforms.
-	 *
-	 * This construct is explicitly correct since C99:
-	 * "If the member used to access the contents of a union object is not the same
-	 * as the member last used to store a value in the object, the appropriate
-	 * part of the object representation of the value is reinterpreted as an object
-	 * representation in the new type as described in 6.2.6 (a process sometimes
-	 * called "type punning")"
-	 */
-	union {
-		struct sockaddr sa;
-		struct sockaddr_in sa_in;
-		struct sockaddr_in6 sa_in6;
-		struct sockaddr_storage sa_stor;
-	} u;
-	struct addrinfo hints, *res, *p;
-	int numfds = 0;
+/* wifictl-telemetry: single-process libnl collector -> OTLP/HTTP JSON over mTLS.
+ * No inbound HTTP, no fork-per-connection. Initial libnl-only implementation;
+ * ubus/11k/event integration is added in the collector rewrite.
+ */
 
-	memset (&hints, 0, sizeof(hints));
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_flags = AI_PASSIVE;
-
-	if (getaddrinfo(node, service, &hints, &res) != 0) {
-		perror ("getaddrinfo() error");
-		exit(1);
-	}
-
-	for (p = res; p != NULL && numfds < max_fd; p = p->ai_next) {
-		int listenfd = socket (p->ai_family, p->ai_socktype, 0);
-		if (listenfd == -1) {
-			continue;
-		}
-		int enable = 1;
-		int rv = setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(int));
-		char address[INET6_ADDRSTRLEN];
-		if (rv < 0) {
-			perror("Failed setsockopt");
-		}
-		if (p->ai_family == AF_INET6) {
-			u.sa = *p->ai_addr;
-			inet_ntop(AF_INET6, &u.sa_in6.sin6_addr, address, INET6_ADDRSTRLEN);
-			printf("IPv6 Address [%s]:%d\n", address, ntohs(u.sa_in6.sin6_port));
-			rv = setsockopt(listenfd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&enable, sizeof(enable));
-			if (rv < 0) {
-				perror("Failed setsockopt");
-			}
-		} else if (p->ai_family == AF_INET) {
-			u.sa = *p->ai_addr;
-			inet_ntop(AF_INET, &u.sa_in.sin_addr, address, INET6_ADDRSTRLEN);
-			printf("IPv4 Address %s:%d\n", address, ntohs(u.sa_in.sin_port));
-		}
-		if (bind(listenfd, p->ai_addr, p->ai_addrlen) < 0) {
-			fprintf(stderr, "bind() error for %s: %s\n", address, strerror(errno));
-		}
-		if ( listen (listenfd, 1000000) != 0 ) {
-			fprintf(stderr, "listen() error for %s: %s\n", address, strerror(errno));
-		}
-		fd[numfds] = listenfd;
-		numfds++;
-	}
-
-	freeaddrinfo(res);
-
-	return;
-}
-
-/* Socket epoll, linux-specific */
-union my_sockaddr {
-	struct sockaddr_storage storage;
-	struct sockaddr addr;
-	struct sockaddr_in sin_addr;
-	struct sockaddr_in6 sin6_addr;
+struct strbuf {
+	char *s;
+	size_t len;
 };
-int main (int argc, char **argv)
+
+static void sb_append(struct strbuf *b, const char *fmt, ...)
 {
-	UNUSED(argc);
-	UNUSED(argv);
-	int fd[2] = {0};
-	start_listen(NULL, "9100", fd, 2);
-	int epollfd = epoll_create1(0);
-	for (int i = 0; i < 2; i++) {
-		struct epoll_event ev = {0};
-		ev.events = EPOLLIN;
-		ev.data.fd = fd[i];
-		int rv = epoll_ctl(epollfd, EPOLL_CTL_ADD, fd[i], &ev);
-		if (rv == -1) {
-			fprintf(stderr, "epoll add failed for socket %d (fd %d): %s\n", i, fd[i], strerror(errno));
-		}
+	va_list ap;
+	char *tmp = NULL;
+	va_start(ap, fmt);
+	if (vasprintf(&tmp, fmt, ap) < 0) {
+		va_end(ap);
+		return;
 	}
-	for(;;) {
-		struct epoll_event events[10] = {{0}};
-		int nfds = epoll_wait(epollfd, events, 10, -1);
-		if (nfds == -1) {
-			fprintf(stderr, "epoll wait failed: %s", strerror(errno));
-		}
-		for (int i = 0; i < nfds; i++) {
-			union my_sockaddr addr = {{0}};
-			socklen_t addrlen = 0;
-			int conn_sock = accept(events[i].data.fd, &addr.addr, &addrlen);
-			if (conn_sock < 0) {
-				fprintf(stderr, "Accept failed: %s", strerror(errno));
-				continue;
-			}
-			FILE *stream = fdopen(conn_sock, "r+");
-			if (stream == NULL) {
-				fprintf(stderr, "fdopen error: %s\n", strerror(errno));
-				close(conn_sock);
-				continue;
-			}
-			if (!fork()) { http_handler(stream); fclose(stream); exit(0); }
-			fclose(stream);
-		}
+	va_end(ap);
+	size_t n = strlen(tmp);
+	char *p = realloc(b->s, b->len + n + 1);
+	if (!p) {
+		free(tmp);
+		return;
 	}
-	
+	b->s = p;
+	memcpy(b->s + b->len, tmp, n + 1);
+	b->len += n;
+	free(tmp);
+}
+
+struct metric {
+	char *name;
+	struct strbuf points;
+	int count;
+};
+
+struct config {
+	char *endpoints[8];
+	int endpoint_count;
+	char *cert, *key, *ca;
+	int interval_ms;
+};
+
+static char *trim(char *s)
+{
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+	char *e = s + strlen(s);
+	while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+	return s;
+}
+
+static int load_config(const char *path, struct config *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->interval_ms = 30000;
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	char line[1024];
+	while (fgets(line, sizeof(line), f)) {
+		char *s = trim(line);
+		if (!*s || *s == '#') continue;
+		char *eq = strchr(s, '=');
+		if (!eq) continue;
+		*eq++ = 0;
+		char *k = trim(s), *v = trim(eq);
+		if (!strcmp(k, "endpoint") && cfg->endpoint_count < 8)
+			cfg->endpoints[cfg->endpoint_count++] = strdup(v);
+		else if (!strcmp(k, "cert")) cfg->cert = strdup(v);
+		else if (!strcmp(k, "key")) cfg->key = strdup(v);
+		else if (!strcmp(k, "ca")) cfg->ca = strdup(v);
+		else if (!strcmp(k, "interval_ms")) cfg->interval_ms = atoi(v);
+	}
+	fclose(f);
+	return 0;
+}
+
+static int parse_prom_line(char *line, const char *ts, struct metric **metrics, int *nmetrics)
+{
+	char *brace = strchr(line, '{');
+	char *end = strrchr(line, '}');
+	if (!brace || !end || end < brace) return 0;
+	*brace = 0;
+	char *name = trim(line);
+	char *value_s = trim(end + 1);
+	char *endp = NULL;
+	double value = strtod(value_s, &endp);
+	if (endp == value_s) return 0;
+
+	struct strbuf attrs = {0};
+	sb_append(&attrs, "[");
+	int first = 1;
+	char *p = brace + 1;
+	while (p < end) {
+		char *comma = strchr(p, ',');
+		if (!comma || comma > end) comma = end;
+		char save = *comma; *comma = 0;
+		char *eq = strchr(p, '=');
+		if (eq) {
+			*eq = 0;
+			char *k = trim(p);
+			char *v = trim(eq + 1);
+			if (v[0] == '"' && v[strlen(v) - 1] == '"') {
+				v[strlen(v) - 1] = 0; v++;
+			}
+			if (!first) sb_append(&attrs, ",");
+			first = 0;
+			sb_append(&attrs, "{\"key\":\"%s\",\"value\":{\"stringValue\":\"%s\"}}", k, v);
+		}
+		*comma = save;
+		if (comma == end) break;
+		p = comma + 1;
+	}
+	sb_append(&attrs, "]");
+
+	struct metric *m = NULL;
+	for (int i = 0; i < *nmetrics; i++) {
+		if (!strcmp((*metrics)[i].name, name)) { m = &(*metrics)[i]; break; }
+	}
+	if (!m) {
+		if (*nmetrics >= 512) { free(attrs.s); return 0; }
+		m = &(*metrics)[(*nmetrics)++];
+		memset(m, 0, sizeof(*m));
+		m->name = strdup(name);
+	}
+	if (m->count++) sb_append(&m->points, ",");
+	sb_append(&m->points, "{\"attributes\":%s,\"timeUnixNano\":\"%s\",\"asDouble\":%.17g}",
+		  attrs.s ? attrs.s : "[]", ts, value);
+	free(attrs.s);
+	return 1;
+}
+
+static char *collect_otlp(size_t *out_len)
+{
+	char *prom = NULL;
+	size_t plen = 0;
+	FILE *mem = open_memstream(&prom, &plen);
+	if (!mem) return NULL;
+	show_metrics(mem);
+	fclose(mem);
+	if (!prom) return NULL;
+
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	char tsbuf[64];
+	snprintf(tsbuf, sizeof(tsbuf), "%lld%09ld", (long long)ts.tv_sec, ts.tv_nsec);
+
+	struct metric *metrics = calloc(512, sizeof(*metrics));
+	int nmetrics = 0;
+	char *save = NULL;
+	for (char *line = strtok_r(prom, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+		parse_prom_line(line, tsbuf, &metrics, &nmetrics);
+
+	struct strbuf out = {0};
+	sb_append(&out, "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"wifictl-telemetry\"}}]},\"scopeMetrics\":[{\"metrics\":[");
+	for (int i = 0; i < nmetrics; i++) {
+		if (i) sb_append(&out, ",");
+		sb_append(&out, "{\"name\":\"%s\",\"gauge\":{\"dataPoints\":[%s]}}",
+			  metrics[i].name, metrics[i].points.s ? metrics[i].points.s : "");
+		free(metrics[i].name);
+		free(metrics[i].points.s);
+	}
+	sb_append(&out, "]}]}]}");
+	free(metrics);
+	free(prom);
+	*out_len = out.len;
+	return out.s;
+}
+
+static int post_https(const char *url, const struct config *cfg, const char *body, size_t body_len)
+{
+	const char *p = strstr(url, "://");
+	if (!p) return -1;
+	p += 3;
+	const char *slash = strchr(p, '/');
+	char hostport[256];
+	const char *path = "/v1/metrics";
+	if (slash) {
+		size_t n = (size_t)(slash - p);
+		if (n >= sizeof(hostport)) return -1;
+		memcpy(hostport, p, n); hostport[n] = 0;
+		path = slash;
+	} else {
+		snprintf(hostport, sizeof(hostport), "%s", p);
+	}
+	char host[256];
+	snprintf(host, sizeof(host), "%s", hostport);
+	char *colon = strchr(host, ':');
+	if (colon) *colon = 0;
+
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	if (!ctx) return -1;
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	if (cfg->ca) SSL_CTX_load_verify_locations(ctx, cfg->ca, NULL);
+	if (cfg->cert) SSL_CTX_use_certificate_chain_file(ctx, cfg->cert);
+	if (cfg->key) SSL_CTX_use_PrivateKey_file(ctx, cfg->key, SSL_FILETYPE_PEM);
+	BIO *bio = BIO_new_ssl_connect(ctx);
+	if (!bio) { SSL_CTX_free(ctx); return -1; }
+	SSL *ssl = NULL;
+	BIO_get_ssl(bio, &ssl);
+	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+	SSL_set_tlsext_host_name(ssl, host);
+	SSL_set1_host(ssl, host);
+	BIO_set_conn_hostname(bio, hostport);
+	if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+		BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
+	}
+	char hdr[1024];
+	int hlen = snprintf(hdr, sizeof(hdr),
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+		path, host, body_len);
+	if (BIO_write(bio, hdr, hlen) != hlen || BIO_write(bio, body, (int)body_len) != (int)body_len) {
+		BIO_free_all(bio); SSL_CTX_free(ctx); return -1;
+	}
+	char resp[512];
+	int r = BIO_read(bio, resp, sizeof(resp) - 1);
+	int ok = 0;
+	if (r > 0) { resp[r] = 0; ok = strstr(resp, " 200 ") != NULL; }
+	BIO_free_all(bio);
+	SSL_CTX_free(ctx);
+	return ok ? 0 : -1;
+}
+
+int main(int argc, char **argv)
+{
+	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/telemetry.conf";
+	struct config cfg;
+	if (load_config(config_path, &cfg) < 0) {
+		fprintf(stderr, "cannot read config %s\n", config_path);
+		return 1;
+	}
+	for (;;) {
+		size_t len = 0;
+		char *body = collect_otlp(&len);
+		if (body) {
+			for (int i = 0; i < cfg.endpoint_count; i++) {
+				if (post_https(cfg.endpoints[i], &cfg, body, len) < 0)
+					fprintf(stderr, "OTLP push failed: %s\n", cfg.endpoints[i]);
+			}
+			free(body);
+		}
+		usleep((useconds_t)cfg.interval_ms * 1000);
+	}
 	return 0;
 }

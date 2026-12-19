@@ -5,10 +5,12 @@ Separate OpenWrt apk for read-only AP telemetry. C, dynamic shared libraries
 push to both controllers, no Prometheus scrape/inbound HTTP, no Vector/Beats/
 OTel Collector.
 
-`src/node_exp.c` and `src/nl80211.h` are copied from `EventInfra/ap_node_exporter`
-as the starting reference; the old HTTP/fork-per-connection code is being
-replaced. See `docs/telemetry-audit.md` for the completeness audit and required
-metrics (libnl + hostapd ubus data/notifications).
+`src/node_exp.c` is the current initial rewrite: it uses libnl for station/
+survey metrics and pushes OTLP/HTTP JSON over mTLS to both controllers, single
+process, no inbound HTTP, no fork-per-connection. Configuration is
+`/etc/wifictl/telemetry.conf` (endpoints, cert/key/ca, interval_ms).
 
-Not yet build-validated against the OpenWrt SDK; package dependency names and
-OTLP/mTLS transport are to be finalized.
+Still to add: hostapd ubus read-only data/notifications, 11k beacon-report
+policy hooks, events/IP bindings, and the completeness audit items in
+`docs/telemetry-audit.md`. Cross-compiles with the OpenWrt SDK toolchain against
+libnl/ubus/libubox/OpenSSL; full SDK package build still needs config cleanup.

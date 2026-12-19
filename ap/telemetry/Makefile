@@ -30,10 +30,11 @@ define Build/Compile
 endef
 
 define Package/wifictl-telemetry/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/wifictl
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifictl-telemetry $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/etc/init.d/wifictl-telemetry $(1)/etc/init.d/
 	$(INSTALL_CONF) ./files/etc/config/wifictl-telemetry $(1)/etc/config/
+	$(INSTALL_CONF) ./files/etc/wifictl/telemetry.conf $(1)/etc/wifictl/
 endef
 
 $(eval $(call BuildPackage,wifictl-telemetry))
