@@ -65,16 +65,15 @@ pap="$(run "$CTL0" 'printf "User-Name = wifictl-test\nUser-Password = wifictl-te
 expect_contains "RADIUS PAP Access-Accept through proxy" "$pap" "Access-Accept"
 
 # RADIUS accounting through proxy and Vector detail ingest
-acct_before="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.radius_detail_lines"')"
 acct="$(run "$CTL0" 'printf "User-Name = wifictl-test\nAcct-Status-Type = Start\nAcct-Session-Id = e2e-acct\nCalling-Station-Id = aa:bb:cc:dd:ee:ff\n" | radclient -x 10.255.5.44:1813 acct wifictl-ap-secret 2>&1' || true)"
 expect_contains "RADIUS accounting response through proxy" "$acct" "Accounting-Response"
 acct_ok=0
-for _ in $(seq 1 12); do
+for _ in $(seq 1 15); do
   sleep 1
-  acct_now="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.radius_detail_lines"')"
-  if [ "$acct_now" -gt "$acct_before" ]; then acct_ok=1; break; fi
+  acct_now="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.radius_accounting WHERE acct_session_id='\''e2e-acct'\'' AND acct_status='\''Start'\''"')"
+  if [ "${acct_now:-0}" -gt 0 ]; then acct_ok=1; break; fi
 done
-[ "$acct_ok" -eq 1 ] && pass "FreeRADIUS detail lines ingested by Vector" || fail "FreeRADIUS detail lines not ingested"
+[ "$acct_ok" -eq 1 ] && pass "FreeRADIUS detail parsed by Vector into ClickHouse accounting" || fail "structured RADIUS accounting not ingested"
 
 # EAP-TLS through controller proxy + PMK capture
 cat > /tmp/e2e-eap.conf <<'EOF'

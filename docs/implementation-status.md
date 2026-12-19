@@ -36,8 +36,8 @@ docs remain the target architecture.
 - ClickHouse (`26.8 LTS`, loopback-only, memory capped) with `wifictl` database:
   - `otlp_metrics`, `otlp_logs`, `state`, `radius_detail_lines`;
 - Vector 0.64 with OTLP/mTLS receiver (`:4318`, client cert required),
-  transforms to ClickHouse metrics/logs, FreeRADIUS detail file tailing into
-  `radius_detail_lines` (raw lines for now; structured VRL parsing pending),
+  transforms to ClickHouse metrics/logs, FreeRADIUS detail file reduced and
+  parsed by VRL into `radius_accounting` (plus raw `radius_detail_lines`),
   disk buffers.
 - NTP via chrony/`ntp0.nl.net`; AP NTP fixed via UCI `sysntpd`.
 - FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
@@ -97,8 +97,10 @@ docs remain the target architecture.
   RADIUS auth/acct proxy; EAP-TLS was verified with `eapol_test` directly
   against the proxy, not yet through hostapd with a real Wi-Fi client.
   FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
-- RADIUS accounting detail ingestion is raw line-level only; structured session
-  parsing/dedupe/rollup is pending.
+- RADIUS accounting is structured into `radius_accounting` (session status,
+  session IDs, user, MACs, framed IP, octets, terminate cause, event epoch)
+  with ReplacingMergeTree dedupe; real-time presence/timeline correlation with
+  DHCP/EVPN bindings is still pending.
 - Desired-state/profile distribution, BTM policy, client MAC/IP EVPN
   bindings/Type-2 routes, automated AP VXLAN provisioning, forwarding failover
   on BFD events, IPsec/WireGuard, BUM drop/RA multicast-to-unicast, CoA/

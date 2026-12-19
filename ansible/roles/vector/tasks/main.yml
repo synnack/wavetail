@@ -82,6 +82,44 @@
             - /var/log/freeradius/radacct/wifictl-detail
           read_from: beginning
       transforms:
+        radius_records:
+          type: reduce
+          inputs: [radius_detail]
+          group_by: [file]
+          merge_strategies:
+            message: concat_newline
+          starts_when: '!starts_with(string(.message) ?? "", "\t") && (string(.message) ?? "") != ""'
+          expire_after_ms: 2000
+          flush_period_ms: 500
+        radius_accounting_flat:
+          type: remap
+          inputs: [radius_records]
+          source: |
+            raw = string(.message) ?? ""
+            lines = split(raw, "\n")
+            cleaned = []
+            for_each(lines) -> |_idx, line| {
+              t = strip_whitespace(string(line))
+              if t != "" { cleaned = push(cleaned, t) }
+            }
+            joined = join(cleaned, "\n")
+            p = parse_key_value(joined, field_delimiter: "\n", key_value_delimiter: "=") ?? {}
+            . = {}
+            .ts = now()
+            .host = "{{ inventory_hostname }}"
+            .acct_status = string(p."Acct-Status-Type") ?? ""
+            .acct_session_id = string(p."Acct-Session-Id") ?? ""
+            .acct_unique_session_id = string(p."Acct-Unique-Session-Id") ?? ""
+            .user_name = string(p."User-Name") ?? ""
+            .calling_station_id = string(p."Calling-Station-Id") ?? ""
+            .called_station_id = string(p."Called-Station-Id") ?? ""
+            .framed_ip = string(p."Framed-IP-Address") ?? ""
+            .nas_ip = string(p."NAS-IP-Address") ?? ""
+            .input_octets = to_int(p."Acct-Input-Octets") ?? 0
+            .output_octets = to_int(p."Acct-Output-Octets") ?? 0
+            .session_time = to_int(p."Acct-Session-Time") ?? 0
+            .terminate_cause = string(p."Acct-Terminate-Cause") ?? ""
+            .event_epoch = to_int(p.Timestamp) ?? 0
         radius_detail_flat:
           type: remap
           inputs: [radius_detail]
@@ -136,6 +174,21 @@
             del(.aggregator)
             del(.namespace)
       sinks:
+        clickhouse_radius_accounting:
+          type: clickhouse
+          inputs: [radius_accounting_flat]
+          endpoint: http://127.0.0.1:8123
+          database: wifictl
+          table: radius_accounting
+          skip_unknown_fields: true
+          date_time_best_effort: true
+          batch:
+            max_bytes: 1048576
+            timeout_secs: 5
+          buffer:
+            type: disk
+            max_size: 268435488
+            when_full: block
         clickhouse_radius_detail:
           type: clickhouse
           inputs: [radius_detail_flat]
