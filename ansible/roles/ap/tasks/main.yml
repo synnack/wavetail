@@ -83,3 +83,20 @@
         wifi reload
       fi
     fi
+
+- name: Ensure AP strongSwan packages are installed
+  ansible.builtin.raw: |
+    set -e
+    for p in strongswan-default strongswan-swanctl strongswan-mod-kdf; do
+      apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
+    done
+
+- name: Install AP IPsec transport configuration
+  ansible.builtin.raw: |
+    set -e
+    mkdir -p /etc/swanctl/conf.d
+    printf '%s' '{{ lookup('template', 'swanctl.conf.j2') }}' > /etc/swanctl/conf.d/wifictl.conf
+    chmod 640 /etc/swanctl/conf.d/wifictl.conf
+    chown root:root /etc/swanctl/conf.d/wifictl.conf
+    /etc/init.d/swanctl enable
+    /etc/init.d/swanctl restart

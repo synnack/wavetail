@@ -10,6 +10,7 @@
     - wifictl
     - vector
     - evpn
+    - ipsec
 
 - name: AP configuration
   hosts: aps

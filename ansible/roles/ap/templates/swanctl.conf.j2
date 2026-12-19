@@ -1,0 +1,30 @@
+connections {
+{% for ctl in groups['controllers'] | default([]) %}
+  ctl-{{ loop.index0 }} {
+    version = 2
+    local_addrs = {{ hostvars[inventory_hostname].ansible_host }}
+    remote_addrs = {{ hostvars[ctl].wifictl_ip }}
+    proposals = aes256-sha256-modp2048
+    local { auth = psk }
+    remote { auth = psk }
+    children {
+      vxlan-{{ loop.index0 }} {
+        local_ts = {{ hostvars[inventory_hostname].ansible_host }}/32
+        remote_ts = {{ hostvars[ctl].wifictl_ip }}/32
+        mode = transport
+        esp_proposals = aes256-sha256
+        start_action = start
+        dpd_action = restart
+      }
+    }
+  }
+{% endfor %}
+}
+secrets {
+{% for ctl in groups['controllers'] | default([]) %}
+  ike-{{ loop.index0 }} {
+    id-1 = %any
+    secret = "wifictl-ipsec-psk"
+  }
+{% endfor %}
+}

@@ -1,0 +1,32 @@
+---
+- name: Install strongSwan IKEv2 daemon and swanctl
+  ansible.builtin.apt:
+    name:
+      - strongswan
+      - strongswan-swanctl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create swanctl drop-in directory
+  ansible.builtin.file:
+    path: /etc/swanctl/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Write wifictl IPsec transport connections
+  ansible.builtin.template:
+    src: wifictl.conf.j2
+    dest: /etc/swanctl/conf.d/wifictl.conf
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart strongswan
+
+- name: Enable and start strongSwan swanctl
+  ansible.builtin.systemd_service:
+    name: strongswan-swanctl
+    enabled: true
+    state: started

@@ -1,0 +1,30 @@
+connections {
+{% for ap in groups['aps'] | default([]) %}
+  ap-{{ ap }} {
+    version = 2
+    local_addrs = {{ ansible_facts.default_ipv4.address }}
+    remote_addrs = {{ hostvars[ap].ansible_host }}
+    proposals = aes256-sha256-modp2048
+    local { auth = psk }
+    remote { auth = psk }
+    children {
+      vxlan-{{ ap }} {
+        local_ts = {{ ansible_facts.default_ipv4.address }}/32
+        remote_ts = {{ hostvars[ap].ansible_host }}/32
+        mode = transport
+        esp_proposals = aes256-sha256
+        start_action = trap
+        dpd_action = restart
+      }
+    }
+  }
+{% endfor %}
+}
+secrets {
+{% for ap in groups['aps'] | default([]) %}
+  ike-{{ ap }} {
+    id-1 = %any
+    secret = "{{ ipsec_psk | default('wifictl-ipsec-psk') }}"
+  }
+{% endfor %}
+}

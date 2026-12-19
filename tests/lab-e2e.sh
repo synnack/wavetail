@@ -34,6 +34,13 @@ ap_listen="$(run "$AP" 'netstat -lntup 2>/dev/null | grep -E ":53 |:67 |:547 " |
 if [ -z "$ap_listen" ]; then pass "AP has no DNS/DHCP listeners"; else fail "AP has DNS/DHCP listeners: $ap_listen"; fi
 vx_ping="$(run "$AP" 'ping -c 1 -W 2 10.255.100.44 2>&1; ping -c 1 -W 2 10.255.100.45 2>&1' || true)"
 if [ "$(grep -c '0% packet loss' <<<"$vx_ping")" -eq 2 ]; then pass "AP VXLAN ping to both controllers"; else fail "AP VXLAN ping: $vx_ping"; fi
+ap_ipsec="$(run "$AP" 'swanctl --list-sas 2>/dev/null' || true)"
+expect_contains "AP IPsec SAs established" "$ap_ipsec" "ESTABLISHED"
+expect_contains "AP IPsec transport mode" "$ap_ipsec" "TRANSPORT"
+for host in "$CTL0" "$CTL1"; do
+  ctl_ipsec="$(run "$host" 'swanctl --list-sas 2>/dev/null' || true)"
+  expect_contains "$host IPsec SA established" "$ctl_ipsec" "ESTABLISHED"
+done
 
 # Telemetry logs: restart collector to emit collector_started, wait for both controllers
 before0="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.otlp_logs"')"

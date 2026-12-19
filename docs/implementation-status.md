@@ -50,6 +50,12 @@ docs remain the target architecture.
   `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
   including a 1472-byte payload. No client MAC/IP EVPN bindings or FRR Type-2
   routes exist yet.
+- IPsec transport mode between `u6plus-01` and both controllers via strongSwan
+  IKEv2 PSK (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs
+  are `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
+  (including VXLAN UDP 4789), and xfrm packet counters advance during VXLAN
+  ping. Throughput/CPU tuning and certificate-based IKE auth are still pending;
+  lab uses a shared PSK.
 
 ### AP `u6plus-01` (`10.255.5.43`)
 
