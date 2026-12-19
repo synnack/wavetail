@@ -66,6 +66,9 @@ docs remain the target architecture.
   `bindings_programmed` and `/v1/state/expire` runs the sweep. The safe
   forwarding path for client traffic via the registry port still needs work
   (the current lab registry port is local-only).
+- Binding expiry now runs in the controller's periodic loop
+  (`expire_interval_s`, default 30 s; `binding_max_age_s`, default 1800 s),
+  removing stale FDB/neighbor entries when an AP stops re-reporting.
 - Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
   default false for local breakout/basic VXLAN tunneling). Enabled on
   `u6plus-01` to both controllers via strongSwan IKEv2 PSK
