@@ -1,0 +1,5 @@
+---
+- name: Restart freeradius
+  ansible.builtin.systemd_service:
+    name: freeradius
+    state: restarted

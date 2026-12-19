@@ -8,8 +8,43 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: Leave FreeRADIUS stopped until controller config is applied
+- name: Bind FreeRADIUS listeners to loopback behind the controller proxy
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/sites-enabled/default
+    regexp: '(?m)^(\s*ipaddr\s*=\s*)\*'
+    replace: '\g<1>127.0.0.1'
+  notify: Restart freeradius
+
+- name: Set FreeRADIUS client shared secret for controller proxy
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/clients.conf
+    regexp: '(?m)^(\s*secret\s*=\s*)testing123\s*$'
+    replace: '\g<1>wifictl-upstream-secret'
+  notify: Restart freeradius
+
+- name: Remove legacy unkeyed test user line
+  ansible.builtin.replace:
+    path: /etc/freeradius/3.0/mods-config/files/authorize
+    regexp: '(?m)^wifictl-test Cleartext-Password := "wifictl-test-pass"\n(?=# BEGIN wifictl test user)'
+    replace: ''
+  notify: Restart freeradius
+
+- name: Add local test user to FreeRADIUS files module
+  ansible.builtin.blockinfile:
+    path: /etc/freeradius/3.0/mods-config/files/authorize
+    marker: "# {mark} wifictl test user"
+    create: true
+    owner: freerad
+    group: freerad
+    mode: "0640"
+    block: |
+      wifictl-test Cleartext-Password := "wifictl-test-pass"
+          MS-MPPE-Recv-Key := 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,
+          MS-MPPE-Send-Key := 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  notify: Restart freeradius
+
+- name: Enable and start FreeRADIUS
   ansible.builtin.systemd_service:
     name: freeradius
-    enabled: false
-    state: stopped
+    enabled: true
+    state: started

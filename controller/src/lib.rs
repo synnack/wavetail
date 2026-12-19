@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod api;
 pub mod peer;
 pub mod persist;
+pub mod radius;
+pub mod radius_proxy;
 pub mod transport;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

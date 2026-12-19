@@ -19,6 +19,12 @@ struct Config {
     ca: PathBuf,
     clickhouse_url: Option<String>,
     state_flush_ms: Option<u64>,
+    radius_listen: Option<String>,
+    radius_radsec_listen: Option<String>,
+    radius_upstream: Option<String>,
+    radius_ap_secret: Option<String>,
+    radius_upstream_secret: Option<String>,
+    radius_timeout_ms: Option<u64>,
 }
 
 fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
@@ -68,6 +74,39 @@ async fn main() -> Result<(), Box<dyn Error>> {
             expire_store.expire(wifictl_core::now_ms());
         }
     });
+
+    if let (Some(upstream), Some(ap_secret), Some(upstream_secret)) = (
+        cfg.radius_upstream.clone(),
+        cfg.radius_ap_secret.clone(),
+        cfg.radius_upstream_secret.clone(),
+    ) {
+        let proxy = wifictl_core::radius_proxy::RadiusProxy {
+            upstream: upstream.parse()?,
+            ap_secret: Arc::new(ap_secret.into_bytes()),
+            upstream_secret: Arc::new(upstream_secret.into_bytes()),
+            store: store.clone(),
+            timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
+        };
+        if let Some(listen) = cfg.radius_listen.clone() {
+            let addr: SocketAddr = listen.parse()?;
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wifictl_core::radius_proxy::run_udp_proxy(addr, proxy).await {
+                    eprintln!("radius udp proxy error: {e}");
+                }
+            });
+        }
+        if let Some(listen) = cfg.radius_radsec_listen.clone() {
+            let addr: SocketAddr = listen.parse()?;
+            let acceptor = TlsAcceptor::from(transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                if let Err(e) = wifictl_core::radius_proxy::run_radsec_proxy(addr, acceptor, proxy).await {
+                    eprintln!("radius radsec proxy error: {e}");
+                }
+            });
+        }
+    }
 
     if let Some(url) = cfg.clickhouse_url.clone() {
         match wifictl_core::persist::load_state(&url, &store).await {
