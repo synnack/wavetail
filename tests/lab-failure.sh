@@ -60,12 +60,14 @@ else
 fi
 
 # --- Test 4: peer state survives controller0 restart
-peer_val="$(run "$CTL1" "/usr/local/bin/wifictlctl get-field '$key_client' test_key" || true)"
-if echo "$peer_val" | grep -q '"preserved"'; then
-  pass "peer controller still has state after controller0 restart"
-else
-  fail "peer controller lost state after controller0 restart"
-fi
+# The peer client reconnects asynchronously; poll rather than a single read.
+peer_ok=0
+for _ in $(seq 1 30); do
+  sleep 1
+  peer_val="$(run "$CTL1" "/usr/local/bin/wifictlctl get-field '$key_client' test_key" || true)"
+  if echo "$peer_val" | grep -q '"preserved"'; then peer_ok=1; break; fi
+done
+[ "$peer_ok" -eq 1 ] && pass "peer controller still has state after controller0 restart" || fail "peer controller lost state after controller0 restart"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "ALL FAILURE-INJECTION TESTS PASSED"; else echo "$fails FAILURE-INJECTION TEST(S) FAILED"; exit 1; fi

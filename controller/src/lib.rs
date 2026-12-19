@@ -158,6 +158,19 @@ impl StateStore {
         self.pending.lock().unwrap().len()
     }
 
+    /// Queue every live record for re-transmission to the peer. Called after
+    /// loading state from ClickHouse at startup so a restarted controller
+    /// re-publishes anything the peer may have missed while it was down.
+    /// Harmless for records the peer already has: LWW makes re-delivery a no-op.
+    pub fn requeue_all(&self) -> usize {
+        let snap = self.snapshot(now_ms());
+        let mut q = self.pending.lock().unwrap();
+        for u in snap {
+            q.push_back(u);
+        }
+        q.len()
+    }
+
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::SeqCst)
     }

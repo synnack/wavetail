@@ -99,6 +99,15 @@ pub fn client_config(
 async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
     let body = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let kind = match msg {
+        PeerMessage::Hello { .. } => "hello",
+        PeerMessage::SnapshotRequest => "snapreq",
+        PeerMessage::Snapshot { .. } => "snapshot",
+        PeerMessage::Update(_) => "update",
+        PeerMessage::Ack { .. } => "ack",
+    };
+    let prefix = (body.len() as u32).to_be_bytes();
+    eprintln!("peer wire: write {kind} len={} prefix={:02x?} bodyhead={:02x?}", body.len(), prefix, &body[..body.len().min(12)]);
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
@@ -116,7 +125,14 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Optio
     }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+        // Log the first 48 bytes so we can see who is speaking unframed JSON.
+        let mut peek = vec![0u8; 48];
+        let n = r.read(&mut peek).await.unwrap_or(0);
+        peek.truncate(n);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame too large: {len} (bytes {len_buf:02x?}, next: {})", String::from_utf8_lossy(&peek)),
+        ));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
@@ -136,39 +152,80 @@ pub async fn run_peer_server(
     loop {
         let (tcp, _) = listener.accept().await?;
         if !joined.load(Ordering::SeqCst) && !ntp_synced() {
+            eprintln!("peer server: dropping conn from {:?}: not joined and ntp not synced", tcp.peer_addr());
             drop(tcp);
             continue;
+        }
+        {
+            // Peek the first bytes to identify the speaker's protocol.
+            let mut first = [0u8; 16];
+            let _ = tcp.peek(&mut first).await;
+            eprintln!("peer server: accepted conn from {:?} first bytes: {:02x?} ({})", tcp.peer_addr(), first, String::from_utf8_lossy(&first));
         }
         let acceptor = acceptor.clone();
         let store = store.clone();
         let joined = joined.clone();
         tokio::spawn(async move {
-            let Ok(tls) = acceptor.accept(tcp).await else { return };
+            let tls = match acceptor.accept(tcp).await {
+                Ok(t) => t,
+                Err(e) => { eprintln!("peer server: tls accept failed: {e}"); return; }
+            };
+            eprintln!("peer server: tls established");
             joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);
-            let mut poll = interval(Duration::from_millis(10));
-            loop {
-                tokio::select! {
-                    frame = read_frame(&mut reader) => {
-                        match frame {
-                            Ok(Some(msg)) => {
-                                let replies = PeerSync::handle(&store, msg, crate::now_ms());
-                                for reply in replies {
-                                    if write_frame(&mut writer, &reply).await.is_err() { return; }
-                                }
+            // Reads and writes run in separate tasks: a select! that cancels
+            // read_frame mid-body would silently drop a consumed length
+            // prefix and desynchronize the frame stream.
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<PeerMessage>(1024);
+            let read_store = store.clone();
+            let read_task = tokio::spawn(async move {
+                loop {
+                    match read_frame(&mut reader).await {
+                        Ok(Some(msg)) => {
+                            for reply in PeerSync::handle(&read_store, msg, crate::now_ms()) {
+                                if tx.send(reply).await.is_err() { return; }
                             }
-                            Ok(None) => return,
-                            Err(_) => return,
                         }
-                    }
-                    _ = poll.tick() => {
-                        for update in store.drain_pending(256) {
-                            eprintln!("[srv] pushing seq={} to client", update.version.seq);
-                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { return; }
+                        Ok(None) => return,
+                        Err(e) => {
+                            eprintln!("peer server: read error: {e}");
+                            return;
                         }
                     }
                 }
-            }
+            });
+            let mut poll = interval(Duration::from_millis(10));
+            let mut heartbeat = interval(Duration::from_secs(10));
+            heartbeat.tick().await; // consume the immediate first tick
+            let write_err = loop {
+                tokio::select! {
+                    reply = rx.recv() => {
+                        match reply {
+                            Some(msg) => {
+                                if write_frame(&mut writer, &msg).await.is_err() {
+                                    break "reply write failed";
+                                }
+                            }
+                            None => break "reader closed",
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        // Heartbeat: refreshes the peer's 30s read timeout.
+                        if write_frame(&mut writer, &PeerMessage::Hello { controller_id: store.controller_id().to_string() }).await.is_err() {
+                            break "heartbeat write failed";
+                        }
+                    }
+                    _ = poll.tick() => {
+                        let mut failed = false;
+                        for update in store.drain_pending(256) {
+                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+                        }
+                        if failed { break "push write failed"; }
+                    }
+                }
+            };
+            eprintln!("peer server: session ended: {write_err}");
+            read_task.abort();
         });
     }
 }
@@ -193,58 +250,104 @@ pub async fn run_peer_client(
             Ok(mut addrs) => match addrs.next() {
                 Some(addr) => addr,
                 None => {
+                    eprintln!("peer: no addresses for {peer}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
-            Err(_) => {
+            Err(e) => {
+                eprintln!("peer: lookup {peer} failed: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
         let tcp = match TcpStream::connect(peer_addr).await {
             Ok(t) => t,
-            Err(_) => {
+            Err(e) => {
+                eprintln!("peer: connect {peer_addr} failed: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
+        // Detect half-open connections quickly instead of hanging for the
+        // kernel's default retransmit window (can be 15+ minutes).
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(10))
+            .with_interval(Duration::from_secs(5));
+        let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&ka);
+        let _ = tcp.set_nodelay(true);
         let tls = match connector.connect(server_name.clone(), tcp).await {
             Ok(t) => t,
-            Err(_) => {
+            Err(e) => {
+                eprintln!("peer: tls handshake {peer_addr} failed: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
+        eprintln!("peer: tls established with {peer_addr}");
         joined.store(true, Ordering::SeqCst);
         let (mut reader, mut writer) = tokio::io::split(tls);
+        // on_connect frames first (hello + snapshot + queued updates)
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<PeerMessage>(4096);
+        let mut on_connect_err = false;
         for msg in PeerSync::on_connect(&store, crate::now_ms()) {
             if write_frame(&mut writer, &msg).await.is_err() {
+                eprintln!("peer: on_connect write failed");
+                on_connect_err = true;
                 break;
             }
         }
+        if on_connect_err {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        // Reader task: never cancelled mid-frame.
+        let read_store = store.clone();
+        let read_task = tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(30), read_frame(&mut reader)).await {
+                    Ok(Ok(Some(msg))) => {
+                        for reply in PeerSync::handle(&read_store, msg, crate::now_ms()) {
+                            if tx.send(reply).await.is_err() { return; }
+                        }
+                    }
+                    Ok(Ok(None)) => { eprintln!("peer: eof from server"); return; }
+                    Ok(Err(e)) => { eprintln!("peer: read error: {e}"); return; }
+                    Err(_) => { eprintln!("peer: read timeout, reconnecting"); return; }
+                }
+            }
+        });
         let mut poll = interval(Duration::from_millis(10));
-        loop {
+        let mut heartbeat = interval(Duration::from_secs(10));
+        heartbeat.tick().await;
+        let session_err = loop {
             tokio::select! {
-                frame = read_frame(&mut reader) => {
-                    match frame {
-                        Ok(Some(msg)) => {
-                            let replies = PeerSync::handle(&store, msg, crate::now_ms());
-                            for reply in replies {
-                                if write_frame(&mut writer, &reply).await.is_err() { break; }
+                reply = rx.recv() => {
+                    match reply {
+                        Some(msg) => {
+                            if write_frame(&mut writer, &msg).await.is_err() {
+                                break "reply write failed";
                             }
                         }
-                        Ok(None) => break,
-                        Err(_) => break,
+                        None => break "reader closed",
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if write_frame(&mut writer, &PeerMessage::Hello { controller_id: store.controller_id().to_string() }).await.is_err() {
+                        break "heartbeat write failed";
                     }
                 }
                 _ = poll.tick() => {
+                    let mut failed = false;
                     for update in store.drain_pending(256) {
-                        if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { break; }
+                        if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
                     }
+                    if failed { break "update write failed"; }
                 }
             }
-        }
+        };
+        eprintln!("peer: session ended: {session_err}");
+        read_task.abort();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

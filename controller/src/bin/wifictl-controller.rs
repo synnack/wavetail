@@ -140,7 +140,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     if let Some(url) = cfg.clickhouse_url.clone() {
         match wifictl_core::persist::load_state(&url, &store).await {
-            Ok(n) => eprintln!("loaded {n} state records from ClickHouse"),
+            Ok(n) => {
+                let requeued = store.requeue_all();
+                eprintln!("loaded {n} state records from ClickHouse; requeued {requeued} for peer push");
+            }
             Err(e) => eprintln!("state load error: {e}"),
         }
         let flush_ms = cfg.state_flush_ms.unwrap_or(1000);

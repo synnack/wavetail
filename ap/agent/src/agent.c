@@ -1023,21 +1023,20 @@ static void poll_desired(void)
 				const char *ssid = json_get_string(pf, "ssid");
 				const char *encryption = json_get_string(pf, "encryption");
 				const char *key = json_get_string(pf, "key");
-				const char *radius_server = json_get_string(pf, "radius_server");
-				const char *radius_secret = json_get_string(pf, "radius_secret");
 				const char *country = json_get_string(pf, "country");
-				/* Map radius_server → hostapd auth/acct (controller
-				 * is always the AP-facing server; ports 1812/1813) */
-				const char *auth_server = radius_server;
+				/* The AP's RADIUS/DAS always points at the controller
+				 * (provisioned once); the profile's radius_server is
+				 * the controller-proxy upstream and never reaches the
+				 * AP. Pass NULL so hostapd keeps its provisioning. */
 				bool enabled = true;
 				json_object *en = NULL;
 				if (json_object_object_get_ex(pf, "enabled", &en))
 					enabled = json_object_get_boolean(en);
 				int one = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
 						       encryption ? encryption : "psk2", key ? key : "",
-						       auth_server, "1812", radius_secret,
-						       radius_server, "1813", radius_secret,
-						       NULL, "3799", NULL, country, enabled);
+						       NULL, NULL, NULL,
+						       NULL, NULL, NULL,
+						       NULL, NULL, NULL, country, enabled);
 				if (one != 0)
 					rc = one;
 				const char *tm = json_get_string(pf, "tunnel_mode");
@@ -1063,8 +1062,6 @@ static void poll_desired(void)
 			const char *ssid = json_get_string(profile, "ssid");
 			const char *encryption = json_get_string(profile, "encryption");
 			const char *key = json_get_string(profile, "key");
-			const char *radius_server = json_get_string(profile, "radius_server");
-			const char *radius_secret = json_get_string(profile, "radius_secret");
 			const char *country = json_get_string(profile, "country");
 			bool enabled = true;
 			json_object *en = NULL;
@@ -1072,9 +1069,9 @@ static void poll_desired(void)
 				enabled = json_object_get_boolean(en);
 			rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
 					   encryption ? encryption : "psk2", key ? key : "",
-					   radius_server, "1812", radius_secret,
-					   radius_server, "1813", radius_secret,
-					   NULL, "3799", NULL, country, enabled);
+					   NULL, NULL, NULL,
+					   NULL, NULL, NULL,
+					   NULL, NULL, NULL, country, enabled);
 			const char *tm = json_get_string(profile, "tunnel_mode");
 			if (tm && *tm) {
 				int r = -1;
