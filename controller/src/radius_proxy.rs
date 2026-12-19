@@ -327,7 +327,7 @@ mod tests {
         let mut msk = recv.clone();
         msk.extend_from_slice(&send);
         let pmk = recv.clone();
-        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "current".into() };
+        let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "wifictl-lab".into() };
         let stored = store.get(&key, crate::now_ms()).expect("pmk stored");
         let expected_msk: String = msk.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(stored["pmk"], json!(hex_pmk(&pmk)));

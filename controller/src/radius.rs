@@ -584,6 +584,21 @@ fn bssid_from_called_station(s: &str) -> Option<[u8; 6]> {
     parse_mac(&bssid)
 }
 
+/// Extract SSID from Called-Station-Id (format: "AA-BB-CC-DD-EE-FF:SSID")
+fn ssid_from_called_station(s: &str) -> Option<String> {
+    // Called-Station-Id uses colons in the MAC but the SSID follows the last
+    // MAC-colon. Format: "AA-BB-CC-DD-EE-FF:SSID" (or "AA:BB:CC:DD:EE:FF:SSID")
+    // The MAC is exactly 6 fields; anything after is the SSID.
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() < 7 {
+        return None;
+    }
+    // Rejoin everything after the 6th colon (MAC may use dashes or colons)
+    let mac_parts = &parts[..6];
+    let _ = mac_parts; // MAC is parts[0..6], SSID is parts[6..]
+    Some(parts[6..].join(":"))
+}
+
 pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6]) -> [u8; 16] {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, pmk);
     let mut ctx = ring::hmac::Context::with_key(&key);
@@ -622,20 +637,24 @@ pub fn capture_pmk_from_accept(
     let Some(client_mac) = parse_mac(&client_s) else {
         return Ok(Some(pmk));
     };
-    let aa = request
+    let called_station = request
         .get_string(ATTR_CALLED_STATION_ID)
         .or_else(|| packet.get_string(ATTR_CALLED_STATION_ID))
-        .and_then(|s| bssid_from_called_station(&s))
+        .unwrap_or_default();
+    let aa = bssid_from_called_station(&called_station)
         .unwrap_or([0u8; 6]);
+    let ssid = ssid_from_called_station(&called_station).unwrap_or_default();
     let pmkid = derive_pmkid(&pmk, &aa, &client_mac);
     let client_key = format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         client_mac[0], client_mac[1], client_mac[2], client_mac[3], client_mac[4], client_mac[5]
     );
+    // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
+    // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
     store.set_local(
         StateKey::Pmk {
             client: client_key,
-            pmkid: "current".to_string(),
+            pmkid: ssid,
         },
         json!({"pmk": hex(&pmk), "msk": hex(&msk), "pmkid": hex(&pmkid)}),
         Some(now_ms() + 24 * 3600 * 1000),
