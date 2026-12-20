@@ -836,7 +836,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		}
 	}
 	if (country && *country) {
-		snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s'", country, country);
+		snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s' && iw reg set %s", country, country, country);
 		if (system(cmd) != 0)
 			goto rollback;
 	}
