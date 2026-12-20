@@ -1,0 +1,138 @@
+# GRE 700 Mbit/s benchmark — exact recipe (as run 2026-12-20)
+
+This is the reproducible procedure that produced the 638–701 Mbit/s numbers in
+`implementation-status.md` ("Full mode benchmark"). Written down because the
+later dual-client re-benchmark diverged from it in every dimension that
+matters, and the divergence — not the code — is why numbers came out at
+130–240 Mbit/s.
+
+## Hardware topology (as benchmarked)
+
+```
+cudy-00 (mt7915, 2GHz Cudy AP3000 Outdoor)          controller0 (Debian, x86)
+  role: AP under test                                 role: iperf3 SERVER
+  eth0 80:af:ca:e4:19:d9 — 10.255.5.33                eth0 — 10.255.5.44
+  br100 10.255.100.33 (tunnel bridge)                 br100 10.255.100.44
+  wifi SSIDs bridged INTO br100
+                     │
+                     │ vxlan100 (VNI 100, dstport 4789) / gre100 gre101
+                     ▼
+u6plus-01 — NOT PRESENT in the 700Mbps run as an AP.
+```
+
+**Key point: ONE radio box (cudy-00) was both the AP and the only wifi in the
+path. The iperf3 SERVER ran on controller0 and the CLIENT traffic originated
+ON the AP itself** (iperf3 client running on the AP's own OpenWrt shell,
+binding to br100's IP 10.255.100.33, targeting controller0's br100 IP
+10.255.100.44). There was no wifi client in the path at all — the benchmark
+measured the AP's *tunnel encap/decap CPU cost* with the wifi stack idle.
+
+## The knobs that mattered (in order of impact)
+
+1. **flow_offloading=1** — the single biggest lever, roughly doubled every
+   mode:
+   ```
+   uci set firewall.@defaults[0].flow_offloading='1'
+   uci commit firewall && /etc/init.d/firewall restart
+   ```
+   (requires kmod-nft-flow-offload; verify with
+   `ls /lib/modules/$(uname -r)/nft_flow_offload.ko`)
+
+2. **WED=N** — mt7915e's Wireless Ethernet Dispatch must be OFF for gre.
+   With WED=Y, gretap-in-br100 caused kernel WARNINGs and watchdog reboots.
+   ```
+   cat /sys/module/mt7915e/parameters/wed_enable     # check
+   echo N > /sys/module/mt7915e/parameters/wed_enable
+   rmmod mt7915e && sleep 2 && modprobe mt7915e && sleep 10   # takes wifi down ~20s
+   ```
+   WED only accelerates direct wifi↔eth0 bridging (local_breakout); it does
+   nothing for tunnels and destabilizes gre.
+
+3. **2 parallel streams** (`-P 2`), NOT 4 — 2 streams beat 4 on this 2-core
+   AP (fewer context switches). 4-stream numbers were 10–45% lower for every
+   mode.
+
+4. **Tunnel device geometry** (created by `ap/tunnel-setup.sh`):
+   - vxlan: `ip link add vxlan100 type vxlan id 100 local <ap-ip> dstport 4789 nolearning`
+     + `bridge fdb append 00:00:00:00:00:00 dev vxlan100 dst <ctl-ip>`
+     + master br100. **CRITICAL: both ends must use dstport 4789 — busybox `ip`
+     silently DROPS the `dstport` option and the kernel defaults to 8472,
+     which blackholes everything. Full iproute2 (`ip-full` apk) is mandatory
+     on the AP; verify with `ip -d link show vxlan100 | grep dstport` on
+     BOTH ends.**
+   - gre: `ip link add gre100 type gretap local <ap-ip> remote <ctl1-ip>`
+     + gre101 → ctl2, both mastered to br100, MACs preserved across
+     recreations (`address $OLD_MAC`) so controller ARP caches stay valid.
+   - The controllers mirror this: vxlan100 (id 100, dstport 4789, FDB entry
+     for the AP's IP) and gre-<lastoctet> gretaps pointed back at the AP,
+     all mastered into their br100.
+
+5. **IPsec (when on)**: strongSwan transport mode between AP and controllers
+   (aes256-sha256-modp2048, PSK "wifictl-ipsec-psk"), CHILD_SA selectors
+   `<ap-ip>/32 === <ctl-ip>/32` so ONLY the tunnel's UDP is encrypted.
+   `start_action = trap` — meaning: to turn ipsec OFF you must flush xfrm on
+   BOTH ends (`ip xfrm policy flush; ip xfrm state flush` + stop charon),
+   or the leftover trap policies blackhole tunnel traffic silently.
+
+## The measurement commands (as run)
+
+Server (controller0):
+```
+iperf3 -s            # default port 5201
+```
+
+Client — **on the AP itself** (cudy-00's OpenWrt shell), 8s, 2 streams:
+```
+iperf3 -c 10.255.100.44 -P 2 -t 8          # vxlan / ipsec+vxlan / gre
+# raw baseline: iperf3 -c 10.255.5.44       # underlay, no tunnel
+```
+
+Results table this produced (2 streams / 4 streams):
+
+| Mode | 2 streams | 4 streams |
+|---|---|---|
+| raw (no tunnel) | 500 | 459 |
+| gre | 698 | 638 |
+| gre-plain | 701 | — |
+| vxlan | 676 | 356 |
+| ipsec+vxlan | 638 | 369 |
+
+## Why the later dual-client re-benchmark diverged
+
+The re-benchmark changed FOUR variables at once vs the recipe above:
+
+1. **Wifi client in the path** (STA associated to the AP) — adds the wifi
+   airtime + mac80211 + crypto on the client side, a completely different
+   bottleneck. 240 Mbit/s ≈ wifi-rate, not tunnel-rate.
+2. **AP under test moved to u6plus-01** (freshly factory-reset, re-provisioned
+   by hand mid-session — WED state, flow offload, kmod set all different
+   from cudy-00's tuned custom image).
+3. **Client IPs doubled** on each STA (10.255.100.x + 10.255.5.x) and a
+   shared netns with a veth — ambiguous source selection, ARP flux.
+4. **4 streams instead of 2**, and `-O 2` (omit 2s) which the original
+   didn't use.
+
+None of these are wrong per se, but they measure "wifi client throughput
+through an AP under test" — a different (and lower) number than "AP tunnel
+CPU cost with idle wifi". For mode-to-mode comparison (the point of the
+matrix), the original recipe is the right one. For wifi-user-experience,
+the dual-client numbers are the right one. Label accordingly; don't mix.
+
+## State-restore sequence (learned the hard way, twice)
+
+- Stale permanent ARP on controllers (e.g. `10.255.100.36 → old-mac`,
+  `02:aa:bb:cc:dd:03`) blackholes traffic silently after any MAC change:
+  `ip neigh del <ip> dev br100` on BOTH controllers after topology changes.
+- After any vxlan recreation on the AP, re-check controller FDB
+  (`bridge fdb show dev vxlan100 | grep "dst 10.255.5.36"`) — tunnel-setup
+  only appends if missing, but the AP's NEW vxlan MAC means the controllers'
+  learned MACs are stale (EVPN extern_learn entries from FRR advertise them
+  across controllers; `clear bgp l2vpn evpn` if FRR mangles it).
+- Mode switch loop-safety: never have BOTH vxlan-FDB-for-.36 AND gre-36 up
+  at once — controller broadcast floods then loop AP→ctl→AP (observed:
+  133 Mbit/s + dmesg "received packet on gre100 with own address").
+  On mode switch: down one family's controller-side forwarding first.
+- Verify association health via `ubus call hostapd.<iface> get_clients`
+  — `authorized:true` but tiny `bytes.rx/tx` + huge `airtime.tx` = key
+  mismatch / PTK stale (kick the client with `del_client` to force fresh
+  4-way).
