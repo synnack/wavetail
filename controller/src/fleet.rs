@@ -41,6 +41,10 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub tunnel_mode: String,
     #[serde(default)]
+    pub htmode: String,
+    #[serde(default)]
+    pub dtim_period: Option<u32>,
+    #[serde(default)]
     pub key: String,
     #[serde(default)]
     pub radius_server: String,
@@ -248,6 +252,12 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
                 p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
+            if !profile_cfg.htmode.is_empty() {
+                p.insert("htmode".into(), serde_json::json!(profile_cfg.htmode));
+            }
+            if let Some(d) = profile_cfg.dtim_period {
+                p.insert("dtim_period".into(), serde_json::json!(d));
+            }
             p.insert("enabled".into(), serde_json::json!(true));
             store.set_local(
                 StateKey::UserField { client: client.clone(), field: format!("profile:{}", binding.iface) },

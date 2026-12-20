@@ -766,6 +766,32 @@ static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
 	return 0;
 }
 
+/// Apply radio-level settings (htmode, dtim_period) for each iface listed
+/// in `ifaces` (e.g. "default_radio0" -> uci wireless.default_radio0's parent
+/// device section is radio0 — netifd convention: <device> is the section the
+/// iface's .device option names, but conventionally iface name == default_<dev>).
+static void apply_radio_opts(const char *ifaces, const char *htmode, const char *dtim)
+{
+	char copy[256];
+	snprintf(copy, sizeof(copy), "%s", ifaces);
+	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+		// iface "default_radio0" -> device "radio0"
+		const char *dev = strstr(tok, "radio");
+		if (!dev) continue;
+		char cmd[256];
+		
+		if (htmode && *htmode) {
+			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.htmode='%s'", dev, htmode);
+			if (system(cmd) != 0) fprintf(stderr, "htmode %s failed\n", dev);
+		}
+		if (dtim && *dtim) {
+			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.dtim_period='%s'", dev, dtim);
+			if (system(cmd) != 0) fprintf(stderr, "dtim %s failed\n", dev);
+		}
+	}
+	(void)system("uci -q commit wireless");
+}
+
 static int apply_profile(const char *ifaces, const char *ssid, const char *encryption,
 			 const char *key, const char *auth_server, const char *auth_port,
 			 const char *auth_secret, const char *acct_server,
@@ -1338,6 +1364,9 @@ static void poll_desired(void)
 						       NULL, NULL, NULL,
 						       NULL, NULL, NULL,
 						       NULL, NULL, NULL, country, enabled);
+				const char *hm = json_get_string(pf, "htmode");
+				const char *dp = json_get_string(pf, "dtim_period");
+				apply_radio_opts(ifaces ? ifaces : "", hm, dp);
 				if (one != 0)
 					rc = one;
 				const char *tm = json_get_string(pf, "tunnel_mode");

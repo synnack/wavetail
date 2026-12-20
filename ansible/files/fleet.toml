@@ -33,12 +33,16 @@ ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
 tunnel_mode = "vxlan"
+htmode = "HE40"
+dtim_period = 5
 
 [profiles.lab-psk-5g]
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
 tunnel_mode = "vxlan"
+htmode = "HE80"
+dtim_period = 5
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
