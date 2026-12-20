@@ -220,3 +220,46 @@ the inner flow, not just routed flows as I claimed earlier).
 Deployment guidance update: production profiles should default to
 flow_offloading=1 + flow_offloading_hw=1 on filogic APs. The tunnel_mode
 choice (vxlan vs gre) matters far less once PPE is on.
+
+## Clean bring-up runbook (for the next session) — the state machine in order
+
+Every failure tonight traced to state decay between steps. The fix is bringing
+the whole testbed up in ONE pass, verifying each stage before moving on:
+
+1. Power-cycle all three OpenWrt boxes (cold, in order: u6plus-01, cudy-00,
+   cudy-01). Warm reboots leave mt7915e DMA/WED state corrupted — the
+   "assoc works, data doesn't" signature.
+2. Wait 90s; verify all three answer SSH (AP at 10.255.5.36, clients at
+   .33/.35 via DHCP).
+3. AP: /usr/sbin/tunnel-setup vxlan 100 10.255.5.44 10.255.5.45 (the
+   agent's init does this at START=96, but verify: brif must list
+   phy0-ap0 phy1-ap0 vxlan100; br100 must have 10.255.100.36).
+4. Verify AP-to-controller0 tunnel (ping 10.255.100.44).
+5. Clients: recreate netns + ifaces (sta-split.sh pattern), with the
+   lesson learned: create the STA iface INSIDE the ns after moving the wiphy
+   (moving a wiphy with a netifd-managed AP iface fails with EINVAL — the
+   client AP role must be disabled in uci first).
+6. Verify all 4 paths (ping .44 from each ns) before ANY benchmarking.
+7. Kill the ipsec state machine cleanly if cells need ipsec=off:
+   ipsec stop; ip xfrm policy flush; ip xfrm state flush on the AP AND
+   both controllers — controllers swanctl trap policies blackhole plain
+   packets otherwise.
+8. Then and only then run cells (runcell3.sh), one knob at a time.
+
+### The EVPN MAC-reflection blackhole (root cause found)
+
+Both controllers vxlan100 learned client MACs (broadcast flooding reaches
+both — mutual FDB entries), and FRR EVPN (advertise-all-vni) syncs MACs
+between them as type-2 routes. Each controller then held extern_learn
+entries pointing the client MAC at the OTHER controller, so traffic
+ping-ponged and died. Contributing: vxlan devices created WITHOUT the
+nolearning flag (my manual recreations dropped it; the wifictl-vxlan
+service template has it — netifd must own tunnel creation).
+
+Rules:
+- never create vxlan devices by hand — let the service/init script do it
+  (it sets nolearning);
+- the controllers peer vxlan FDB entries (dst .44/.45) are unnecessary
+  (they only reflect); only AP entries belong there;
+- when MACs flap: flush bridge FDB for the client MACs on BOTH controllers
+  simultaneously, then re-verify.
