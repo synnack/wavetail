@@ -263,3 +263,16 @@ Rules:
   (they only reflect); only AP entries belong there;
 - when MACs flap: flush bridge FDB for the client MACs on BOTH controllers
   simultaneously, then re-verify.
+
+## HARD RULE: never disable dropbear password auth (2026-12-20, 3 lockouts)
+
+Setting dropbear PasswordAuth/RootPasswordAuth=off + restart REPEATABLY
+breaks key auth on the same box, same file, same key (6/6 key-auth passes
+before, 0/6 after — reproduced on demand). Root cause unknown; candidates:
+overlay-layer file shadowing, uci commit side effects on the file, dropbear
+key-file caching. Debug it with `dropbear -E -F` in the foreground on ONE
+box while keeping the other as control — AFTER fixing the file.
+
+Until that is understood: password auth stays ON (empty root password is an
+acceptable lab trade; the mgmt LAN is isolated). SSH keys still work
+(authorized_keys content = the AP's file: glan RSA + wilco-agent ed25519).
