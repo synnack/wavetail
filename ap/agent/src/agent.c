@@ -988,7 +988,7 @@ static void apply_min_rate(const char *band, int mbps)
 		"  for r in 6000 9000 12000 18000 24000 36000 48000 54000; do "
 		"    if [ \"\$r\" -ge %d ]; then "
 		"      uci add_list wireless.\$sec.supported_rates=\$r; "
-		"      [ \"\$nb\" -lt 2 ] && uci add_list wireless.\$sec.basic_rate=\$r; "
+		"      [ \"\$r\" -le 24000 ] && uci add_list wireless.\$sec.basic_rate=\$r; "
 		"      nb=\$((nb+1)); "
 		"    fi; "
 		"  done; "
