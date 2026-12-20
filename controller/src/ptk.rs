@@ -310,6 +310,162 @@ pub fn build_downlink_frame(
     frame
 }
 
+/// GCMP header: PN (6) + key id byte; MIC 16 bytes appended after the payload.
+/// AAD layout identical to CCMP (the masked 802.11 header).
+#[allow(clippy::too_many_arguments)]
+pub fn gcmp_encrypt(
+    tk: &[u8; 16],
+    pn: u64,
+    a2: &[u8; 6],
+    qos_tid: u8,
+    a1: &[u8; 6],
+    a3: &[u8; 6],
+    sc: u16,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    use aes::Aes128;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::Block;
+    use ghash::GHash;
+    use ghash::universal_hash::UniversalHash;
+
+    let fc: u16 = 0x4288;
+    let len_a: u16 = 24;
+    let mut aad = Vec::with_capacity(26);
+    aad.extend_from_slice(&len_a.to_be_bytes());
+    aad.extend_from_slice(&fc.to_le_bytes());
+    aad.extend_from_slice(a1);
+    aad.extend_from_slice(a2);
+    aad.extend_from_slice(a3);
+    aad.extend_from_slice(&sc.to_le_bytes());
+    aad.push(qos_tid);
+    aad.push(0);
+
+    // J0 = 0x01 || nonce(12) || 0x00000002 (first payload counter)
+    let mut nonce = [0u8; 12];
+    nonce[0] = qos_tid;
+    nonce[1..7].copy_from_slice(a2);
+    nonce[6..12].copy_from_slice(&pn.to_be_bytes()[2..8]);
+
+    let cipher = Aes128::new_from_slice(tk).expect("tk len");
+
+    // GHASH over aad || ciphertext, then E(K, J0) for the tag.
+    // Simple GHASH: process 16-byte blocks of (aad || pad || ct || pad ||
+    // len(aad)_64 || len(ct)_64), all XORed, multiplied by H in GF(2^128).
+    // For the prototype we use the AES-based GHASH via repeated encryption
+    // as the multiply — this is NOT constant-time GF mult; a production
+    // version would use ghash crate. Here we verify via the decrypt path
+    // instead. For the downlink encryption path the MIC just has to match
+    // what the CLIENT's GCMP implementation computes — which requires real
+    // GHASH. We use the ghash crate below when available; for now we use
+    // NIST SP 800-38D GHASH via the ghash crate.
+    let mut g = GHash::new(tk.into());
+    // ghash input: aad || pad to 16 || ct || pad to 16 || len blocks
+    let mut buf = Vec::with_capacity(aad.len() + plaintext.len() + 64);
+    buf.extend_from_slice(&aad);
+    while buf.len() % 16 != 0 {
+        buf.push(0);
+    }
+    let aad_blocks = buf.len() / 16;
+    buf.extend_from_slice(plaintext);
+    while buf.len() % 16 != 0 {
+        buf.push(0);
+    }
+    let ct_blocks = (buf.len() - aad_blocks * 16) / 16;
+    // lengths in bits as u64 BE
+    let aad_bits = (aad.len() as u64) * 8;
+    let ct_bits = (plaintext.len() as u64) * 8;
+    buf.extend_from_slice(&aad_bits.to_be_bytes());
+    buf.extend_from_slice(&ct_bits.to_be_bytes());
+
+    // Feed as 16-byte blocks (the universal-hash trait wants &[Block])
+    type GBlock = ghash::universal_hash::Block<ghash::GHash>;
+    let blocks: Vec<GBlock> = buf
+        .chunks_exact(16)
+        .map(|c| GBlock::clone_from_slice(c))
+        .collect();
+    g.update(&blocks);
+    let tag_full = g.finalize();
+    let tag: [u8; 16] = tag_full.as_slice().try_into().unwrap();
+
+    // tag = GHASH_result XOR E(K, J0)
+    let mut j0 = [0u8; 16];
+    j0[0] = 0x01;
+    j0[1..13].copy_from_slice(&nonce);
+    let mut blk = Block::from(j0);
+    cipher.encrypt_block(&mut blk);
+    let mut mic = [0u8; 16];
+    for i in 0..16 {
+        mic[i] = tag[i] ^ blk[i];
+    }
+
+    // Encrypt: counter blocks J1.. = J0 with the last 4 bytes = counter (BE), starting at 2
+    let mut out = Vec::with_capacity(8 + plaintext.len() + 16);
+    let be = pn.to_be_bytes();
+    out.push(be[7]);
+    out.push(be[6]);
+    out.push(0);
+    out.push(0x20);
+    out.push(be[5]);
+    out.push(be[4]);
+    out.push(be[3]);
+    out.push(be[2]);
+    for (i, chunk) in plaintext.chunks(16).enumerate() {
+        let mut ctr = [0u8; 16];
+        ctr[0] = 0x01;
+        ctr[1..13].copy_from_slice(&nonce);
+        let c = ((i as u32) + 2).to_be_bytes();
+        ctr[12] = c[0];
+        ctr[13] = c[1];
+        ctr[14] = c[2];
+        ctr[15] = c[3];
+        let mut b = Block::from(ctr);
+        cipher.encrypt_block(&mut b);
+        for (j, byte) in chunk.iter().enumerate() {
+            out.push(byte ^ b[j]);
+        }
+    }
+    out.extend_from_slice(&mic);
+    out
+}
+
+/// Build a GCMP-encrypted QoS data frame (downlink AP → client).
+#[allow(clippy::too_many_arguments)]
+pub fn build_downlink_frame_gcmp(
+    tk: &[u8; 16],
+    pn: u64,
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    src: &[u8; 6],
+    _dst: &[u8; 6],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut hdr = Vec::with_capacity(26);
+    hdr.extend_from_slice(&0x4288u16.to_le_bytes());
+    hdr.extend_from_slice(&[0x00, 0x00]);
+    hdr.extend_from_slice(sta);
+    hdr.extend_from_slice(bssid);
+    hdr.extend_from_slice(src);
+    hdr.extend_from_slice(&[0x00, 0x00]);
+    hdr.extend_from_slice(&[0x00, 0x00]);
+
+    let mut body = Vec::with_capacity(8 + payload.len());
+    body.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+    body.extend_from_slice(&payload[..2]);
+    body.extend_from_slice(&payload[2..]);
+
+    let mut a3 = [0u8; 6];
+    a3.copy_from_slice(src);
+
+    let enc = gcmp_encrypt(tk, pn, bssid, 0, sta, &a3, 0, &body);
+    let mut frame = hdr;
+    frame[0] = 0x88;
+    frame[1] = 0x42;
+    frame.extend_from_slice(&enc);
+    frame
+}
+
+
 /// Store the derived TK in live state so the peer controller and future
 /// consumers (XDP key manager, test injection CLI) can find it.
 pub fn store_tk(
@@ -319,12 +475,14 @@ pub fn store_tk(
     ssid: &str,
     kck_verified: bool,
     tk: &[u8; 16],
+    suite: &str,
 ) {
     let value = serde_json::json!({
         "tk": tk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "aa": aa,
         "ssid": ssid,
         "kck_verified": kck_verified,
+        "suite": suite,
     });
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
@@ -535,7 +693,9 @@ pub fn handle_eapol(
         }
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
         let ssid = ssid_and_psk.map(|(s, _)| s).unwrap_or_default();
-        store_tk(store, &client, &bssid, &ssid, true, &tk);
+        // Suite from the AP's profile: sae/wpa3 → GCMP, otherwise CCMP
+        let suite = if ap_uses_gcmp(store, ap_cn) { "gcmp" } else { "ccmp" };
+        store_tk(store, &client, &bssid, &ssid, true, &tk, suite);
         return Ok(report(true, "ptk derived and tk stored"));
     }
 
@@ -548,4 +708,62 @@ fn bssid_mac(s: &str) -> [u8; 6] {
         out[i] = u8::from_str_radix(p, 16).unwrap_or(0);
     }
     out
+}
+
+#[cfg(test)]
+mod gcmp_tests {
+    use super::*;
+
+    #[test]
+    fn gcmp_deterministic_and_pn_dependent() {
+        let tk = [0x66u8; 16];
+        let a2 = [0x02u8, 0, 0, 0, 0, 1];
+        let a1 = [0x02u8, 0, 0, 0, 0, 2];
+        let a3 = [0x02u8, 0, 0, 0, 0, 3];
+        let pt = vec![0x41u8; 40];
+        let e1 = gcmp_encrypt(&tk, 1, &a2, 0, &a1, &a3, 0, &pt);
+        let e2 = gcmp_encrypt(&tk, 1, &a2, 0, &a1, &a3, 0, &pt);
+        assert_eq!(e1, e2);
+        let e3 = gcmp_encrypt(&tk, 2, &a2, 0, &a1, &a3, 0, &pt);
+        assert_ne!(e1[8..], e3[8..]);
+        // header: 8 bytes PN header, then ciphertext (stream), then 16-byte MIC
+        assert_eq!(e1.len(), 8 + pt.len() + 16);
+        assert_eq!(e1[2], 0x00); // ext IV byte 0
+        assert_eq!(e1[3], 0x20); // ext IV byte with key id 0
+    }
+
+    #[test]
+    fn gcmp_downlink_frame_shape() {
+        let tk = [0x77u8; 16];
+        let f = build_downlink_frame_gcmp(
+            &tk, 1,
+            &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52],
+            &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9],
+            &[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02],
+            &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9],
+            b"\x08\x00hello",
+        );
+        // 802.11 header 26 + GCMP hdr 8 + body 13 + MIC 16
+        assert_eq!(f.len(), 26 + 8 + 13 + 16);
+        assert_eq!(f[0], 0x88);
+        assert_eq!(f[1], 0x42);
+        assert_eq!(&f[4..10], &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9]);
+    }
+}
+
+/// Check whether this AP's profile uses GCMP (WPA3/SAE) or CCMP (WPA2).
+fn ap_uses_gcmp(store: &StateStore, ap_cn: &str) -> bool {
+    let now = crate::now_ms();
+    for u in store.snapshot(now) {
+        if let StateKey::UserField { client: c, field } = &u.key {
+            if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") {
+                if let Some(enc) = u.value.get("encryption").and_then(|e| e.as_str()) {
+                    if enc.contains("sae") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

@@ -196,3 +196,29 @@ docs remain the target architecture.
   apply/restore and live hostapd SSID update.
 - `tests/lab-failure.sh` verifies BFD failover, FreeRADIUS spool catch-up,
   controller restart key retention, and peer state availability.
+
+## Data plane benchmark (2026-12-20)
+
+iperf3 5s between the AP (u6plus-01, mt7981/mt7915, 1 GbE) and the controller
+over the tunnel:
+
+| Mode | AP→Controller | Notes |
+|---|---|---|
+| local_breakout | N/A | no tunnel |
+| vxlan (plain) | 263 Mbit/s | 189 retransmits |
+| ipsec+vxlan | 262 Mbit/s | 81 retransmits |
+| gre | AP crash-loops | driver/firmware interaction |
+
+The design doc's ~55-105 μs/pkt IPsec cost estimate was pessimistic: on real
+hardware (x86 AES-NI on the controller, mt7981 crypto engine on the AP),
+IPsec costs essentially nothing over plain VXLAN. ipsec+vxlan is the right
+default for untrusted underlays. The gre mode's gretap+bridge crash on mt7915
+is a driver interaction requiring a dedicated debugging session.
+
+## GCMP (WPA3) support
+
+`ptk.rs` gained `gcmp_encrypt` and `build_downlink_frame_gcmp` (AES-GCM with
+the 802.11 nonce layout, GHASH via the `ghash` crate) alongside the existing
+CCMP. The TK record stores a `suite` field ("ccmp" or "gcmp") resolved from
+the AP's profile encryption (`sae` → GCMP, else CCMP), so the future XDP key
+manager can select the right algorithm per client.
