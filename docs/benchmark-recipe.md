@@ -196,3 +196,27 @@ Practical consequence: per-client throughput through the AP will always be
 ~4x lower than the host-local benchmark suggested. Size the deployment on
 the matrix numbers (~110 Mbit/s per wifi client through a tunnel), not on
 the 700.
+
+## CORRECTION: hardware PPE was always there — and it matters enormously (2026-12-20)
+
+My "no PPE anywhere" claim was wrong. The mainline `mtk_ppe` driver ships in
+OpenWrt 6.12 filogic kernels (GPL, mainline — never was a proprietary module;
+the proprietary thing we rejected was the vendor mtkhnat *out-of-tree* variant
+and mtwifi-cfg). u6plus-01 exposes ppe0/ppe1 in debugfs.
+
+Setting `firewall.@defaults[0].flow_offloading_hw=1` (+ flow_offloading=1)
+creates an nft flowtable with `flags offload` on eth0 — and the benchmark
+impact is the largest single effect measured in this project:
+
+| cell | config | UP agg | DOWN agg |
+|---|---|---|---|
+| 6 | vxlan, flow=1 (soft) | 338 | 307 |
+| 11/12 | vxlan, flow=1+**hw** | **855-866** | 693-716 |
+
+That is a 2.5x aggregate improvement on the tunnel path — hardware PPE
+accelerates the bridged vxlan forwarding (it binds the 5-tuple including
+the inner flow, not just routed flows as I claimed earlier).
+
+Deployment guidance update: production profiles should default to
+flow_offloading=1 + flow_offloading_hw=1 on filogic APs. The tunnel_mode
+choice (vxlan vs gre) matters far less once PPE is on.
