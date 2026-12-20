@@ -256,7 +256,7 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
                 p.insert("htmode".into(), serde_json::json!(profile_cfg.htmode));
             }
             if let Some(d) = profile_cfg.dtim_period {
-                p.insert("dtim_period".into(), serde_json::json!(d));
+                p.insert("dtim_period".into(), serde_json::json!(d.to_string()));
             }
             p.insert("enabled".into(), serde_json::json!(true));
             store.set_local(
