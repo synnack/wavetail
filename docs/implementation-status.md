@@ -430,3 +430,34 @@ process, no plaintext `syslogd -R`):
 
 Verified: `logger` line on the AP → ClickHouse row within one cycle, on all
 three APs, with correct hostnames.
+
+### cudy-00 tunnel "failure": STA test IP overlapped the tunnel subnet (2026-12-20)
+
+cudy-00's vxlan100 was healthy; pings failed because `sta1` (the STA client
+iface used for the VHE160 stress test) held 10.255.100.210/24 — the same
+subnet as br100's 10.255.100.33/24. Two kernel routes for 10.255.100.0/24,
+sta1's listed first → the AP's own tunnel traffic went out the STA link and
+died (vxlan100 TX didn't even increment during a ping). Fixed by flushing
+the IP from sta1; nothing in uci re-adds it.
+
+**Rule: STA test addresses must never overlap 10.255.100.0/24** (the AP
+tunnel subnet). When the STA tests resume, use e.g. 10.255.200.0/24 on the
+sta ifaces, or add a /32 route via br100 for the controller endpoints.
+
+### Provisioning must rebuild packages first (2026-12-20)
+
+The ap role installs `wifictl-agent`/`wifictl-telemetry` from the prebuilt
+apks in `ap/out/` — hand-pushed binaries on the AP get **overwritten** by
+the next playbook run (this silently reverted the profile-iface fix on all
+three APs mid-verification). Workflow: run `ap/build-package.sh agent|telemetry`
+BEFORE `ansible-playbook`, so the packages carry the current source.
+Both apks rebuilt with today's fixes and reinstalled on all three APs;
+all tunnels green (0.7–1.6 ms RTT).
+
+Also fixed in the inventory: u6plus-01's stale `ansible_host` (.43 → .36,
+DHCP lease changed after the factory reset minted a new DUID) and
+`ap_ipsec: false` (the factory image lacks the xfrm kernel modules; IPsec
+stays off until the custom image re-adds them). `eapol_iface: phy1-ap0`
+added for all APs — the EAPoL sniffer was silently disabled everywhere
+(empty config value → poll_eapol returns early), which would have broken
+gre-mode PTK acquisition.
