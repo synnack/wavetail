@@ -461,3 +461,29 @@ stays off until the custom image re-adds them). `eapol_iface: phy1-ap0`
 added for all APs — the EAPoL sniffer was silently disabled everywhere
 (empty config value → poll_eapol returns early), which would have broken
 gre-mode PTK acquisition.
+
+### STA testing via a dedicated network namespace (2026-12-20)
+
+cudy-00 doubles as AP-under-test and STA traffic source; the two roles
+conflicted (10.255.100.0/24 on both br100 and sta1, plus channel-36 airtime
+contention with u6plus-01's 5G). `tests/sta-netns.sh` now separates them:
+
+- fresh STA ifaces per band (sta-2g on phy0, sta-5g on phy1) with unique
+  MACs — reusing the AP iface's MAC makes SIOCSIFFLAGS fail with
+  "No error information" (mt76 rejects duplicate addrs on one phy)
+- the whole wiphy moves via `iw phy phyN set netns name sta-ns` (per-iface
+  `ip link set NETNS` fails with EINVAL on this kernel — the wiphy is the
+  unit of netns membership)
+- wpa_supplicants run inside the ns; a veth pair (10.255.101.0/24) gives
+  control access; client IPs are 10.255.100.210/211 in the ns's own table,
+  so br100 keeps .33/24 with no route conflict
+- pinned BSSIDs point at u6plus-01 (.51/.52), NOT cudy-00's own APs, else
+  the STA loopbacks to its own host
+
+**Gotcha learned the hard way**: controllers hold PERMANENT ARP entries for
+the old STA MACs (02:aa:bb:cc:dd:0x from earlier tests) — they blackhole
+traffic to the new STAs silently. `ip neigh del <ip> dev br100` on the
+controllers after changing STA MACs.
+
+Verified: both bands associate with u6plus-01 and ping controller0 through
+the tunnel (2.0–2.9 ms).
