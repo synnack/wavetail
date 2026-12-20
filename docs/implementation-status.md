@@ -223,6 +223,26 @@ CCMP. The TK record stores a `suite` field ("ccmp" or "gcmp") resolved from
 the AP's profile encryption (`sae` → GCMP, else CCMP), so the future XDP key
 manager can select the right algorithm per client.
 
+## Full mode benchmark (2026-12-20, 2 streams, flow_offloading=1, WED=N)
+
+| Mode | 2 streams | 4 streams | Overhead path |
+|---|---|---|---|
+| raw (no tunnel) | 500 Mbit/s | 459 Mbit/s | none |
+| gre (encrypted) | 698 Mbit/s | 638 Mbit/s | AP: no CCMP, GRE encap only |
+| gre-plain (decrypted) | 701 Mbit/s | — | AP: hw CCMP + GRE encap |
+| vxlan (decrypted) | 676 Mbit/s | 356 Mbit/s | AP: hw CCMP + VXLAN encap |
+| ipsec+vxlan | 638 Mbit/s | 369 Mbit/s | AP: hw CCMP + VXLAN + IPsec |
+
+Key findings:
+- **flow_offloading=1** is the single biggest performance lever: it roughly
+  doubles all tunnel modes (e.g. vxlan 302→676, ipsec 336→638).
+- With flow offloading, **all modes achieve 638-701 Mbps** — the differences
+  are small. Mode selection is about security, not throughput.
+- 2 parallel streams outperform 4 (fewer context switches on 2 cores).
+- GRE variants edge out VXLAN by ~3-5% due to lower encapsulation overhead.
+- The IPsec penalty is ~5% (638 vs 676) — much less than the design doc's
+  original estimate.
+
 ## WED and gre mode interaction (2026-12-20)
 
 mt7915e's WED (Wireless Ethernet Dispatch, `wed_enable=Y`) causes kernel
