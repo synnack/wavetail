@@ -32,6 +32,15 @@ ensure_bridge() {
     [ -n "$MYIP" ] || return 1
     ip addr show dev br100 | grep -q "10.255.100.${MYIP##*.}/24" || \
         ip addr add "10.255.100.${MYIP##*.}/24" dev br100 2>/dev/null
+    # netifd rebuilds br100 at boot with only the wifi ports — re-assert tunnel
+    # membership on EVERY invocation, not just at device creation, or the tunnel
+    # silently drops off the bridge after any reboot/wifi reload.
+    for t in vxlan100 gre100 gre101; do
+        if ip link show "$t" >/dev/null 2>&1; then
+            ip link set "$t" master br100 2>/dev/null
+            ip link set "$t" up 2>/dev/null
+        fi
+    done
 }
 
 # Get the MAC of an interface (or empty if it doesn't exist)

@@ -64,6 +64,11 @@ pub struct ApConfig {
     pub groups: Vec<String>,
     #[serde(default)]
     pub ap_ipsec: bool,
+    /// Generic extra UCI settings applied by the agent (key=value, e.g.
+    /// "system.led_blue.default"="0"). Hardware-specific by design — the
+    /// controller just relays them; the AP applies what it knows.
+    #[serde(default)]
+    pub uci: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub floor: Option<String>,
     #[serde(default)]
@@ -197,6 +202,7 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
             "ap_ipsec": ap.ap_ipsec,
+            "uci": ap.uci,
             "floor": ap.floor,
             "position": ap.position,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),

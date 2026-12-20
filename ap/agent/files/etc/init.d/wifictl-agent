@@ -5,9 +5,15 @@ USE_PROCD=1
 
 start_service() {
 	# LED configuration: disable blue dome, set white dome to brightness 1
+	# (also persisted via uci by the agent's desired-state uci relay)
 	[ -d /sys/class/leds/blue:dome ] && echo 0 > /sys/class/leds/blue:dome/brightness
 	[ -d /sys/class/leds/white:dome ] && echo 1 > /sys/class/leds/white:dome/brightness
 	[ "$(uci -q get wifictl-agent.main.enabled)" = "1" ] || return 0
+	# Boot-order fix: netifd rebuilds br100 with only the wifi ports; the
+	# tunnel device must be (re-)bound AFTER netifd is done. Re-run
+	# tunnel-setup in the agent's boot path — it is idempotent and
+	# re-asserts bridge membership unconditionally.
+	[ -x /usr/sbin/tunnel-setup ] && (export PATH=/usr/sbin:/sbin:/usr/bin:/bin; /usr/sbin/tunnel-setup vxlan 100 10.255.5.44 10.255.5.45 >/dev/null 2>&1 &)
 	procd_open_instance
 	procd_set_param command /usr/sbin/wifictl-agent /etc/wifictl/agent.conf
 	procd_set_param respawn

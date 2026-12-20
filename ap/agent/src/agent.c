@@ -962,6 +962,34 @@ static void apply_ipsec(bool enabled)
 	fprintf(stderr, "ipsec underlay: %s\n", enabled ? "enabled" : "disabled");
 }
 
+/// Apply one generic UCI setting from desired state ("section.option"=value).
+/// The controller relays hardware-agnostic settings; the AP applies what it
+/// knows (unknown sections/options simply no-op via uci -q).
+static void apply_uci_setting(const char *key, const char *value)
+{
+	char cmd[512];
+	// key must be section.option or section.@n.option — safe_ifaces-like check
+	if (!key || !*key || !value || strchr(key, ';') || strchr(key, '\\'))
+		return;
+	// Values beginning with "+" are uci LISTS (add_list, one item per token);
+	// the value is first cleared so repeated applies are idempotent.
+	if (value[0] == '+') {
+		snprintf(cmd, sizeof(cmd),
+			"uci -q delete %s 2>/dev/null; "
+			"for v in %s; do [ \"\$v\" = \"+\" ] || uci add_list %s=\$v; done; "
+			"uci commit %s",
+			key, value + 1, key, key);
+	} else {
+		snprintf(cmd, sizeof(cmd),
+			"uci -q set %s='%s' 2>/dev/null && uci -q commit %s 2>/dev/null",
+			key, value, key);
+	}
+	if (system(cmd) != 0)
+		fprintf(stderr, "uci apply failed: %s\n", key);
+	else
+		fprintf(stderr, "uci %s=%s\n", key, value);
+}
+
 static const char *json_get_string(json_object *obj, const char *key)
 {
 	json_object *v = NULL;
@@ -1329,6 +1357,16 @@ static void poll_desired(void)
 		json_object *ipsec_obj = NULL;
 		if (json_object_object_get_ex(root, "ap_ipsec", &ipsec_obj))
 			apply_ipsec(json_object_get_boolean(ipsec_obj));
+		// Generic extra UCI settings from desired state
+		json_object *uarr = NULL;
+		if (json_object_object_get_ex(root, "uci", &uarr) &&
+		    json_object_get_type(uarr) == json_type_object) {
+			json_object_object_foreach(uarr, ukey, uval) {
+				const char *uv = json_object_get_string(uval);
+				if (ukey && uval && json_object_get_type(uval) == json_type_string)
+					apply_uci_setting(ukey, uv);
+			}
+		}
 
 		if (rc == 0 && mode[0])
 			apply_tunnel_mode(mode);
