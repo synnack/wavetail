@@ -350,3 +350,26 @@ the image build configuration, not an intentional choice. The fix:
 Controllers already have global IPv6 (2a10:3781:3ec7:5::/64) and use
 `[::1]` for loopback services. When DNS entries are created, they
 should be AAAA-only.
+
+## AP provisioning pipeline and failure modes (2026-12-20)
+
+The controller must guarantee the following for each AP after provisioning:
+- vxlan100 (or the mode's tunnel device) exists on the controller with the
+  SAME dstport as the AP's tunnel device — a dstport mismatch causes silent
+  packet drop (the kernel doesn't decapsulate, no error is logged)
+- FDB entries re-applied on every controller start (they're lost on reboot)
+- No stale xfrm policies from previous IPsec sessions catching VXLAN UDP
+- The AP's `network.lan.device` must be eth0 (not br100) — br100's IP is
+  set by tunnel-setup, not by netifd
+- The AP's vxlan MAC must be preserved across mode changes (ARP cache on
+  the controller)
+
+The AP recovery from a bricked state:
+1. Factory reset (reset button) → AP gets DHCP on eth0
+2. Re-flash with the custom image (sysupgrade -n)
+3. Re-provision via ansible-playbook
+4. The agent re-applies the tunnel and everything comes back
+
+The full provisioning pipeline (what the controller must automate) is
+documented in this section and should be implemented as a
+"provision-ap" playbook step.
