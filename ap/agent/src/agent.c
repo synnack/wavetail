@@ -1095,8 +1095,7 @@ static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 	for (int i = 0; i < 256; i++) {
 		int n = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
 		if (n <= 0) break;
-		if ((++g_eapol_seen % 200) == 0)
-			fprintf(stderr, "eapol sniffed %d frames\n", g_eapol_seen);
+		++g_eapol_seen;
 		int rtlen = buf[2] | (buf[3] << 8);
 		if (rtlen < 8 || rtlen >= n) continue;
 		eapol_report_80211(buf + rtlen, n - rtlen, NULL);
