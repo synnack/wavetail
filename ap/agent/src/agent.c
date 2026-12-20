@@ -24,6 +24,11 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <json-c/json.h>
+#include <net/if.h>
+#include <netinet/ether.h>
+#include <netpacket/packet.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
@@ -39,6 +44,7 @@ struct config {
 	char *ca;
 	int poll_interval_s;
 	char *binding_iface;
+	char *eapol_iface;
 	char *binding_exclude_ips;
 	bool report_bindings;
 	bool apply_profile;
@@ -125,6 +131,7 @@ static int load_config(const char *path, struct config *cfg)
 {
 	cfg->poll_interval_s = 30;
 	cfg->binding_iface = strdup("br100");
+	cfg->eapol_iface = NULL;
 	cfg->binding_exclude_ips = strdup("");
 	cfg->report_bindings = true;
 	cfg->apply_profile = true;
@@ -173,6 +180,7 @@ static int load_config(const char *path, struct config *cfg)
 		else if (!strcmp(k, "ca")) cfg->ca = strdup(buf);
 		else if (!strcmp(k, "poll_interval_s")) cfg->poll_interval_s = atoi(buf);
 		else if (!strcmp(k, "binding_iface")) cfg->binding_iface = strdup(buf);
+		else if (!strcmp(k, "eapol_iface")) cfg->eapol_iface = strdup(buf);
 		else if (!strcmp(k, "binding_exclude_ips")) cfg->binding_exclude_ips = strdup(buf);
 		else if (!strcmp(k, "report_bindings")) cfg->report_bindings = parse_bool(buf);
 		else if (!strcmp(k, "apply_profile")) cfg->apply_profile = parse_bool(buf);
@@ -952,6 +960,195 @@ static bool post_binding(const char *ip, const char *mac)
 	return false;
 }
 
+
+/* ---- EAPoL key acquisition: sniff the air via a monitor interface on the
+ * same phy/channel as the AP, parse raw 802.11 data frames, and report
+ * EAPoL-Key M1/M2 to the controller, which derives the PTK from the PMK it
+ * already holds (RADIUS MSK or PSK) plus the nonces. ---- */
+
+static int hex_encode(const unsigned char *in, int n, char *out, int outsz)
+{
+	if (n * 2 + 1 > outsz) return -1;
+	static const char digits[] = "0123456789abcdef";
+	for (int i = 0; i < n; i++) {
+		out[i * 2] = digits[in[i] >> 4];
+		out[i * 2 + 1] = digits[in[i] & 0x0f];
+	}
+	out[n * 2] = 0;
+	return n * 2;
+}
+
+static void mac_to_str(const unsigned char *m, char *out)
+{
+	snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+static int is_eapol_llc(const unsigned char *p)
+{
+	return p[0] == 0xAA && p[1] == 0xAA && p[2] == 0x03 &&
+	       p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x00 &&
+	       p[6] == 0x88 && p[7] == 0x8E;
+}
+
+struct eapol_ring_entry {
+	char src[18];
+	char dst[18];
+	char frame_hex[600];
+};
+static struct eapol_ring_entry eapol_ring[32];
+static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
+
+/* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
+static void eapol_report_80211(const unsigned char *f, int len, const char *own_mac)
+{
+	if (len < 26 + 8 + 4) return;
+	unsigned short fc = f[0] | (f[1] << 8);
+	unsigned short type = (fc >> 2) & 3;
+	if (type != 2) return;                       /* data only */
+	int qos = ((fc >> 4) & 0xf) == 8;            /* subtype = QoS data */
+	int hlen = 24 + (qos ? 2 : 0);
+	if (!is_eapol_llc(f + hlen)) return;
+	const unsigned char *eapol = f + hlen + 8;
+	int eapol_len = len - hlen - 8;
+	if (eapol_len < 99 || eapol[1] != 3 || eapol[4] != 2) return;
+
+	/* addr1 = dst, addr2 = src (transmitter) */
+	const unsigned char *addr1 = f + 4, *addr2 = f + 10;
+	char src[18], dst[18];
+	mac_to_str(addr2, src);
+	mac_to_str(addr1, dst);
+	char frame_hex[600];
+	if (hex_encode(eapol, eapol_len, frame_hex, sizeof(frame_hex)) < 0) return;
+
+	/* Queue to a file-scope ring drained by a 200ms timer; an inline HTTPS
+	 * POST blocks for up to seconds and the socket buffer overflows,
+	 * dropping the very M2 we came here for. */
+	if (eapol_ring_count < (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]))) {
+		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_tail];
+		snprintf(e->src, sizeof(e->src), "%s", src);
+		snprintf(e->dst, sizeof(e->dst), "%s", dst);
+		snprintf(e->frame_hex, sizeof(e->frame_hex), "%s", frame_hex);
+		eapol_ring_tail = (eapol_ring_tail + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
+		eapol_ring_count++;
+	}
+}
+
+static void eapol_drain_cb(struct uloop_timeout *timer)
+{
+	if (eapol_ring_count > 0) {
+		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_head];
+		char body[1200];
+		int n = snprintf(body, sizeof(body),
+			"{\"src\":\"%s\",\"dst\":\"%s\",\"frame\":\"%s\"}",
+			e->src, e->dst, e->frame_hex);
+		if (n > 0 && n < (int)sizeof(body)) {
+			for (int i = 0; i < g_cfg.controller_count; i++) {
+				size_t rlen = 0;
+				char *resp = https_request(g_cfg.controllers[i], "POST",
+							   "/v1/agent/eapol", body, (size_t)n,
+							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+				if (resp) {
+					fprintf(stderr, "eapol reported %s->%s resp=%.*s\n",
+						e->src, e->dst,
+						(int)(rlen > 200 ? 200 : rlen), resp);
+					free(resp);
+					break;
+				}
+			}
+		}
+		eapol_ring_head = (eapol_ring_head + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
+		eapol_ring_count--;
+	}
+	uloop_timeout_set(timer, 200);
+}
+
+static struct uloop_timeout eapol_drain_timer = { .cb = eapol_drain_cb };
+
+static void eapol_sniff_read(int fd)
+{
+	unsigned char buf[2560];
+	/* blocking reads are fine: called only from the poll tick */
+	for (int i = 0; i < 32; i++) {
+		int n = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n <= 0) break;
+		/* radiotap: len at bytes 2-3 LE */
+		if (n < 26) continue;
+		int rtlen = buf[2] | (buf[3] << 8);
+		if (rtlen < 8 || rtlen >= n) {
+			fprintf(stderr, "eapol bad rtlen=%d n=%d\n", rtlen, n);
+			continue;
+		}
+		eapol_report_80211(buf + rtlen, n - rtlen, NULL);
+	}
+}
+
+static int g_eapol_fd = -1;
+static struct uloop_fd g_eapol_ufd;
+
+static int g_eapol_seen;
+
+static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
+{
+	int fd = u->fd;
+	unsigned char buf[2560];
+	for (int i = 0; i < 256; i++) {
+		int n = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n <= 0) break;
+		if ((++g_eapol_seen % 200) == 0)
+			fprintf(stderr, "eapol sniffed %d frames\n", g_eapol_seen);
+		int rtlen = buf[2] | (buf[3] << 8);
+		if (rtlen < 8 || rtlen >= n) continue;
+		eapol_report_80211(buf + rtlen, n - rtlen, NULL);
+	}
+}
+
+static void poll_eapol(void)
+{
+	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !*g_cfg.eapol_iface)
+		return;
+	if (g_eapol_fd < 0) {
+		char cmd[512];
+		/* derive the phy from the iface name: phy1-ap0 -> phy1 */
+		char phy[IFNAMSIZ];
+		snprintf(phy, sizeof(phy), "%s", g_cfg.eapol_iface);
+		char *dash = strchr(phy, '-');
+		if (dash) *dash = 0;
+		/* create the monitor iface if absent, copy the channel */
+		snprintf(cmd, sizeof(cmd),
+			"ip link show mon0 >/dev/null 2>&1 || "
+			"iw phy %s interface add mon0 type monitor; "
+			"ip link set mon0 up; "
+			"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
+			"[ -n \"$chan\" ] && iw dev mon0 set channel $chan 2>/dev/null; true",
+			phy, g_cfg.eapol_iface);
+		if (system(cmd) != 0) return;
+		g_eapol_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+		if (g_eapol_fd < 0) return;
+		struct ifreq ifr;
+		memset(&ifr, 0, sizeof(ifr));
+		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "mon0");
+		if (ioctl(g_eapol_fd, SIOCGIFINDEX, &ifr) < 0) { close(g_eapol_fd); g_eapol_fd = -1; return; }
+		struct sockaddr_ll sll;
+		memset(&sll, 0, sizeof(sll));
+		sll.sll_family = AF_PACKET;
+		sll.sll_ifindex = ifr.ifr_ifindex;
+		sll.sll_protocol = htons(ETH_P_ALL);
+		if (bind(g_eapol_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+			close(g_eapol_fd); g_eapol_fd = -1; return;
+		}
+		int rcvbuf = 4 * 1024 * 1024;
+		setsockopt(g_eapol_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+		int flags = fcntl(g_eapol_fd, F_GETFL, 0);
+		fcntl(g_eapol_fd, F_SETFL, flags | O_NONBLOCK);
+		memset(&g_eapol_ufd, 0, sizeof(g_eapol_ufd));
+		g_eapol_ufd.cb = eapol_fd_cb;
+		g_eapol_ufd.fd = g_eapol_fd;
+		uloop_fd_add(&g_eapol_ufd, ULOOP_READ);
+		fprintf(stderr, "eapol sniffer bound to mon0\n");
+	}
+}
+
 static void poll_bindings(void)
 {
 	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
@@ -1136,6 +1333,7 @@ static void desired_timer_cb(struct uloop_timeout *timer)
 {
 	poll_desired();
 	poll_bindings();
+	poll_eapol();
 	int interval = g_cfg.poll_interval_s > 0 ? g_cfg.poll_interval_s : 30;
 	uloop_timeout_set(timer, interval * 1000);
 }
@@ -1153,6 +1351,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ubus unavailable\n");
 		return 1;
 	}
+	fprintf(stderr, "agent starting: controllers=%d eapol_iface=%s bfd=%d\n",
+		g_cfg.controller_count,
+		g_cfg.eapol_iface ? g_cfg.eapol_iface : "(null)",
+		g_cfg.bfd_enabled);
 	ubus_add_uloop(g_ubus);
 	memset(&g_sub, 0, sizeof(g_sub));
 	g_sub.cb = notify_cb;
@@ -1162,6 +1364,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 
 	bfd_init();
+	poll_eapol(); /* bind the monitor sniffer before the first handshake can occur */
+	uloop_timeout_set(&eapol_drain_timer, 200);
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;
 	uloop_timeout_set(&desired_timer, 5000);

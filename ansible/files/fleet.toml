@@ -38,7 +38,7 @@ tunnel_mode = "vxlan"
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "gre"
+tunnel_mode = "ipsec"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 

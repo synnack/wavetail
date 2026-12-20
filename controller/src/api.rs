@@ -25,6 +25,16 @@ fn cert_cn(der: &[u8]) -> Option<String> {
 }
 
 #[derive(Debug, Deserialize)]
+struct EapolReport {
+    src: String,
+    dst: String,
+    /// EAPoL frame body hex (starts at the 802.1X version byte)
+    frame: String,
+    #[serde(default)]
+    iface: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BindingRequest {
     mac: String,
     ipv4: Option<String>,
@@ -262,6 +272,45 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 ),
                 Ok(Err(e)) => error_response("500 Internal Server Error", e),
                 Err(e) => error_response("500 Internal Server Error", e.to_string()),
+            }
+        }
+        ("POST", "/v1/agent/eapol") => {
+            if client_cn.is_none() {
+                return error_response("403 Forbidden", "client certificate CN required");
+            }
+            let cn = client_cn.unwrap().to_string();
+            let req: EapolReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let hex = |s: &str| -> Option<Vec<u8>> {
+                let s = s.trim();
+                if s.len() % 2 != 0 { return None; }
+                (0..s.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                    .collect()
+            };
+            let parse_mac = |s: &str| -> Option<[u8; 6]> {
+                let parts: Vec<&str> = s.split(':').collect();
+                if parts.len() != 6 { return None; }
+                let mut out = [0u8; 6];
+                for (i, p) in parts.iter().enumerate() {
+                    out[i] = u8::from_str_radix(p, 16).ok()?;
+                }
+                Some(out)
+            };
+            let Some(src) = parse_mac(&req.src) else {
+                return error_response("400 Bad Request", "bad src mac");
+            };
+            let Some(dst) = parse_mac(&req.dst) else {
+                return error_response("400 Bad Request", "bad dst mac");
+            };
+            let Some(frame) = hex(&req.frame) else {
+                return error_response("400 Bad Request", "bad frame hex");
+            };
+            match crate::ptk::handle_eapol(store, &cn, &src, &dst, &frame, req.iface.as_deref()) {
+                Ok(result) => response("200 OK", &result),
+                Err(e) => error_response("400 Bad Request", e),
             }
         }
         ("POST", "/v1/pmk/get") => {
