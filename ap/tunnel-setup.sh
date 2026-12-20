@@ -13,6 +13,11 @@
 # devices are created/destroyed. The vxlan MAC is preserved so ARP entries
 # on the controllers stay valid across mode switches.
 
+# The agent invokes us via system() under procd, which has a minimal PATH
+# that misses /sbin (where the ip applet lives). Set it explicitly.
+PATH=/usr/sbin:/sbin:/usr/bin:/bin
+export PATH
+
 detect_ip() {
     ip -4 route get 1.1.1.1 2>/dev/null | grep -o 'src [0-9.]*' | awk '{print $2}'
 }

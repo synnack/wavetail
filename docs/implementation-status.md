@@ -373,3 +373,34 @@ The AP recovery from a bricked state:
 The full provisioning pipeline (what the controller must automate) is
 documented in this section and should be implemented as a
 "provision-ap" playbook step.
+
+### u6plus-01 recovery root causes (2026-12-20)
+
+Two silent failure modes caused the entire "VXLAN is broken" saga:
+
+1. **busybox `ip` silently drops `dstport 4789`.** After the factory reset the
+   AP only had busybox `ip`, which ignores the `dstport` option without error
+   → the vxlan device was created on the kernel default port **8472** while
+   the controllers use **4789** → packets arrive on a port with no vxlan
+   handler → silent drop (or ICMP port unreachable). Fix: full iproute2
+   (`/usr/libexec/ip-full` + libbpf1/libelf1/libmnl0, `/sbin/ip` symlink),
+   exactly like the custom images. **Provisioning must verify
+   `ip -d link show vxlan100 | grep dstport` matches on BOTH sides.**
+
+2. **Clock skew breaks TLS in a confusing way.** After the factory reset the
+   AP booted at Oct 17 2026 (no NTP reachability). The controller cert was
+   regenerated in December → `notBefore` in the future from the AP's view →
+   `certificate verify failed`, indistinguishable from a CA mismatch. Fix:
+   NTP must be up BEFORE the agent starts; the APs now point sysntpd at the
+   controllers (chrony). **Provisioning order: clock first, then TLS.**
+
+Also fixed while re-provisioning:
+- `tunnel-setup.sh` now sets `PATH` explicitly — the agent invokes it via
+  `system()` under procd, whose default PATH misses `/sbin` (where `ip` lives),
+  which made IP detection fail with "cannot detect IP".
+- The agent skips profile ifaces not present on the AP (group bindings like
+  `eap_radio1` apply to some APs only) instead of failing the profile with a
+  uci "Invalid argument" and rolling back.
+- The AP's DHCP lease moved .43 → .36 after `network restart`; fleet.toml
+  `mgmt_ip` updated. The br100 tunnel IP follows the last octet, so it is now
+  10.255.100.36, and controller FDB entries must point at the new underlay IP.

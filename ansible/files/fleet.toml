@@ -56,7 +56,7 @@ profile = "lab-eap"
 
 [[ap]]
 name = "u6plus-01"
-mgmt_ip = "10.255.5.43"
+mgmt_ip = "10.255.5.36"
 groups = ["default"]
 ap_ipsec = false
 

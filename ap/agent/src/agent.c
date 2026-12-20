@@ -787,8 +787,19 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	snprintf(copy, sizeof(copy), "%s", ifaces);
 	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16];
 	int count = 0;
+	int requested = 0;
 	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
 		if (!safe_ifaces(tok)) return -1;
+		requested++;
+		/* A group binding (e.g. eap_radio1) applies to every AP in the
+		 * group; skip ifaces this AP does not have instead of failing
+		 * the whole profile with a uci "Invalid argument". */
+		char probe[128];
+		snprintf(probe, sizeof(probe), "uci -q show wireless.%s >/dev/null 2>&1", tok);
+		if (system(probe) != 0) {
+			fprintf(stderr, "profile iface %s not present on this AP; skipping\n", tok);
+			continue;
+		}
 		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
 		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = 0;
 		uci_get(tok, "ssid", old_ssid[count], sizeof(old_ssid[count]));
@@ -797,7 +808,15 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		uci_get(tok, "disabled", old_disabled[count], sizeof(old_disabled[count]));
 		count++;
 	}
-	if (!count) return -1;
+	if (!count) {
+		if (requested > 0) {
+			/* The profile targets only ifaces this AP doesn't have —
+			 * that's a valid group-binding outcome, not an error. */
+			fprintf(stderr, "profile ifaces not present; skipping profile ssid=%s\n", ssid);
+			return 0;
+		}
+		return -1;
+	}
 	char cmd[1024];
 	for (int i = 0; i < count; i++) {
 		snprintf(cmd, sizeof(cmd),
