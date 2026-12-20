@@ -1,26 +1,76 @@
 #!/bin/sh
-# tunnel-setup: create/destroy tunnel interfaces per data plane mode.
+# tunnel-setup: reconcile tunnel interfaces to the desired data plane mode.
+# Idempotent: only creates/modifies what differs from the current state.
+# Preserves MAC addresses across recreations to keep ARP caches valid.
+#
 # Usage:
 #   tunnel-setup teardown
 #   tunnel-setup vxlan <ctl1> <ctl2> [vni]
 #   tunnel-setup ipsec <ctl1> <ctl2> [vni]
 #   tunnel-setup gre   <ctl1> <ctl2>
-# The AP's own IP is auto-detected from the default route.
+#
+# Design: the bridge (br100) and its IP are NEVER touched — only tunnel
+# devices are created/destroyed. The vxlan MAC is preserved so ARP entries
+# on the controllers stay valid across mode switches.
 
 detect_ip() {
     ip -4 route get 1.1.1.1 2>/dev/null | grep -o 'src [0-9.]*' | awk '{print $2}'
 }
 
-setup_vxlan() {
-    VNI="${1:-100}"
+ensure_bridge() {
+    ip link show br100 >/dev/null 2>&1 || {
+        ip link add br100 type bridge
+        ip link set br100 up
+    }
+    # Ensure the tunnel IP exists on the bridge
     MYIP=$(detect_ip)
     [ -n "$MYIP" ] || return 1
-    ip link show vxlan100 >/dev/null 2>&1 || {
-        ip link add vxlan100 type vxlan id "$VNI" local "$MYIP" dstport 4789 nolearning
-        ip link set vxlan100 master br100 2>/dev/null
-        ip link set vxlan100 up
-    }
-    shift
+    ip addr show dev br100 | grep -q "10.255.100.${MYIP##*.}/24" || \
+        ip addr add "10.255.100.${MYIP##*.}/24" dev br100 2>/dev/null
+}
+
+# Get the MAC of an interface (or empty if it doesn't exist)
+get_mac() {
+    cat "/sys/class/net/$1/address" 2>/dev/null
+}
+
+# Delete a tunnel but preserve its MAC for recreation
+del_preserve_mac() {
+    local ifname="$1"
+    if ip link show "$ifname" >/dev/null 2>&1; then
+        OLD_MAC=$(get_mac "$ifname")
+        ip link del "$ifname" 2>/dev/null
+    else
+        OLD_MAC=""
+    fi
+}
+
+# Create a vxlan device, reusing the previous MAC if available
+create_vxlan() {
+    local vni="$1" myip="$2" preserve_mac="$3"
+    if [ -n "$preserve_mac" ]; then
+        ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning address "$preserve_mac"
+    else
+        ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning
+    fi
+    ip link set vxlan100 master br100
+    ip link set vxlan100 up
+}
+
+create_gre() {
+    local myip="$1" remote="$2" ifname="$3" preserve_mac="$4"
+    if [ -n "$preserve_mac" ]; then
+        ip link add "$ifname" type gretap local "$myip" remote "$remote" address "$preserve_mac"
+    else
+        ip link add "$ifname" type gretap local "$myip" remote "$remote"
+    fi
+    ip link set "$ifname" master br100
+    ip link set "$ifname" up
+}
+
+# Ensure the vxlan FDB has entries for the given controller IPs
+ensure_vxlan_fdb() {
+    shift # skip vni
     for ctl in "$@"; do
         [ -n "$ctl" ] || continue
         bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $ctl" || \
@@ -28,58 +78,89 @@ setup_vxlan() {
     done
 }
 
-setup_gre() {
-    MYIP=$(detect_ip)
-    [ -n "$MYIP" ] || return 1
-    CTL1="${1:-}"; CTL2="${2:-}"
-    [ -n "$CTL1" ] || return 1
-    # Primary GRE to the first controller; a second gretap to the secondary
-    # is added when it becomes primary (BFD-driven failover is future work;
-    # for now both tunnels exist and br100 floods).
-    ip link show gre100 >/dev/null 2>&1 || {
-        ip link add gre100 type gretap local "$MYIP" remote "$CTL1"
-        ip link set gre100 master br100 2>/dev/null
-        ip link set gre100 up
-    }
-    if [ -n "$CTL2" ]; then
-        ip link show gre101 >/dev/null 2>&1 || {
-            ip link add gre101 type gretap local "$MYIP" remote "$CTL2"
-            ip link set gre101 master br100 2>/dev/null
-            ip link set gre101 up
-        }
-    fi
+# Check if a vxlan100 exists with the given VNI and controller peers
+vxlan_matches() {
+    local vni="$1"; shift
+    ip link show vxlan100 >/dev/null 2>&1 || return 1
+    ip -d link show vxlan100 2>/dev/null | grep -q "vxlan id $vni " || return 1
+    for ctl in "$@"; do
+        bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $ctl" || return 1
+    done
+    return 0
 }
 
-teardown() {
-    ip link del vxlan100 2>/dev/null
-    ip link del gre100 2>/dev/null
-    ip link del gre101 2>/dev/null
+# Check if a gretap pair exists with the given remote IPs
+gre_matches() {
+    local ctl1="$1" ctl2="$2"
+    ip link show gre100 >/dev/null 2>&1 || return 1
+    ip -d link show gre100 2>/dev/null | grep -q "remote $ctl1 " || return 1
+    if [ -n "$ctl2" ]; then
+        ip link show gre101 >/dev/null 2>&1 || return 1
+        ip -d link show gre101 2>/dev/null | grep -q "remote $ctl2 " || return 1
+    fi
+    return 0
 }
+
+# Remove interfaces that don't belong to the desired mode
+cleanup_extras() {
+    local keep="$1" # vxlan|gre
+    case "$keep" in
+        vxlan)
+            ip link del gre100 2>/dev/null
+            ip link del gre101 2>/dev/null
+            ;;
+        gre)
+            ip link del vxlan100 2>/dev/null
+            ;;
+    esac
+}
+
+MYIP=$(detect_ip)
+[ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
 case "$1" in
     teardown)
-        teardown
+        ip link del vxlan100 2>/dev/null
+        ip link del gre100 2>/dev/null
+        ip link del gre101 2>/dev/null
         ;;
-    vxlan)
+    vxlan|ipsec)
         # $2=vni $3=ctl1 $4=ctl2
-        ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge
-        ip link set br100 up 2>/dev/null
-        teardown
-        setup_vxlan "${2:-100}" "$3" "$4"
-        ;;
-    ipsec)
-        # Same as vxlan; swanctl (installed via ap_ipsec) encrypts the underlay
-        ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge
-        ip link set br100 up 2>/dev/null
-        teardown
-        setup_vxlan "${2:-100}" "$3" "$4"
-        /etc/init.d/swanctl start 2>/dev/null || true
+        VNI="${2:-100}"
+        CTL1="${3:-}"; CTL2="${4:-}"
+        ensure_bridge
+
+        if vxlan_matches "$VNI" "$CTL1" "$CTL2"; then
+            : # already correct, no-op
+        else
+            # Preserve the MAC so ARP caches on the controllers stay valid
+            OLD_MAC=$(get_mac vxlan100)
+            ip link del vxlan100 2>/dev/null
+            create_vxlan "$VNI" "$MYIP" "$OLD_MAC"
+        fi
+        ensure_vxlan_fdb "$VNI" "$CTL1" "$CTL2"
+
+        # ipsec mode additionally ensures swanctl is running
+        if [ "$1" = "ipsec" ]; then
+            /etc/init.d/swanctl start 2>/dev/null || true
+        fi
         ;;
     gre)
-        ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge
-        ip link set br100 up 2>/dev/null
-        teardown
-        setup_gre "$2" "$3"
+        CTL1="${2:-}"; CTL2="${3:-}"
+        ensure_bridge
+
+        if gre_matches "$CTL1" "$CTL2"; then
+            : # already correct
+        else
+            OLD_MAC_100=$(get_mac gre100)
+            OLD_MAC_101=$(get_mac gre101)
+            ip link del gre100 2>/dev/null
+            ip link del gre101 2>/dev/null
+            create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
+            [ -n "$CTL2" ] && create_gre "$MYIP" "$CTL2" "gre101" "$OLD_MAC_101"
+        fi
+        # Remove vxlan if present (mode switch)
+        ip link del vxlan100 2>/dev/null
         ;;
     *)
         echo "usage: $0 {teardown|vxlan|ipsec|gre} ..." >&2

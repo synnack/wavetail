@@ -27,18 +27,18 @@ country = "NL"
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "vxlan"
+tunnel_mode = "ipsec"
 
 [profiles.lab-psk-5g]
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "vxlan"
+tunnel_mode = "ipsec"
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "vxlan"
+tunnel_mode = "ipsec"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
