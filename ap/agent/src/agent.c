@@ -965,6 +965,35 @@ static void apply_ipsec(bool enabled)
 /// Apply one generic UCI setting from desired state ("section.option"=value).
 /// The controller relays hardware-agnostic settings; the AP applies what it
 /// knows (unknown sections/options simply no-op via uci -q).
+/// Apply the minimum-rate policy to all radios of a band. Rates in the uci
+/// lists are in units of 0.1 Mbps (60 = 6 Mbps). Sets:
+///   legacy_rates=0 (kills DSSS/CCK), basic_rate=[floor], supported_rates=[floor..54]
+/// A floor of 0 leaves the radio untouched.
+static void apply_min_rate(const char *band, int mbps)
+{
+	char cmd[1024];
+	if (mbps <= 0)
+		return;
+	int floor10 = mbps * 10; // 0.1 Mbps units
+	// Iterate wifi-device sections, match band, set the rate knobs.
+	// (sec names parsed as field 2 before '='; band matched via uci get.)
+	snprintf(cmd, sizeof(cmd),
+		"for sec in $(uci show wireless 2>/dev/null | sed -n s/=wifi-device//p "
+		"| sed s/wireless\.//); do "
+		"  [ \"\$(uci -q get wireless.\$sec.band 2>/dev/null)\" = \"%s\" ] || continue; "
+		"  uci set wireless.\$sec.legacy_rates=0; "
+		"  uci -q delete wireless.\$sec.basic_rate; "
+		"  uci add_list wireless.\$sec.basic_rate=%d; "
+		"  uci -q delete wireless.\$sec.supported_rates; "
+		"  for r in 60 90 120 180 240 360 480 540; do "
+		"    [ \"\$r\" -ge %d ] && uci add_list wireless.\$sec.supported_rates=\$r; "
+		"  done; "
+		"done; uci commit wireless",
+		band, floor10, floor10);
+	int rc = system(cmd);
+	fprintf(stderr, "min_rate %s=%d apply rc=%d\n", band, mbps, rc);
+}
+
 static void apply_uci_setting(const char *key, const char *value)
 {
 	char cmd[512];
@@ -1367,6 +1396,14 @@ static void poll_desired(void)
 					apply_uci_setting(ukey, uv);
 			}
 		}
+		// Rate policy per band
+		json_object *mr2 = NULL, *mr5 = NULL;
+		if (json_object_object_get_ex(root, "min_rate_2g", &mr2) &&
+		    json_object_get_type(mr2) == json_type_int)
+			apply_min_rate("2g", json_object_get_int(mr2));
+		if (json_object_object_get_ex(root, "min_rate_5g", &mr5) &&
+		    json_object_get_type(mr5) == json_type_int)
+			apply_min_rate("5g", json_object_get_int(mr5));
 
 		if (rc == 0 && mode[0])
 			apply_tunnel_mode(mode);

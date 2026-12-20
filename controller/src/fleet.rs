@@ -21,6 +21,13 @@ pub struct FleetConfig {
 pub struct Site {
     pub name: String,
     pub country: String,
+    /// Minimum legacy rate floor per band (Mbps). Everything below is removed
+    /// from basic+supported rates; also implies no 11b DSSS when >= 12.
+    /// Unset = leave the AP's defaults alone.
+    #[serde(default)]
+    pub min_rate_2g: Option<u32>,
+    #[serde(default)]
+    pub min_rate_5g: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -202,6 +209,8 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
             "ap_ipsec": ap.ap_ipsec,
+            "min_rate_2g": fleet.site.min_rate_2g,
+            "min_rate_5g": fleet.site.min_rate_5g,
             "uci": ap.uci,
             "floor": ap.floor,
             "position": ap.position,

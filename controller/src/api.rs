@@ -203,6 +203,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let assigned = !profile.is_null();
             // Per-AP globals from the fleet entry
             let mut ap_ipsec = false;
+            let mut min_rate_2g: Option<u32> = None;
+            let mut min_rate_5g: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
@@ -213,6 +215,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                         if let Some(v) = update.value.get("uci").and_then(|v| v.as_object()) {
                             extra_uci = v.clone();
                         }
+                        min_rate_2g = update.value.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        min_rate_5g = update.value.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         break;
                     }
                 }
@@ -226,6 +230,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "profiles": profiles,
                     "profile_state": if assigned { "assigned" } else { "unassigned" },
                     "ap_ipsec": ap_ipsec,
+                    "min_rate_2g": min_rate_2g,
+                    "min_rate_5g": min_rate_5g,
                     "uci": extra_uci,
                 }),
             )

@@ -21,6 +21,10 @@
 [site]
 name = "synnack-lab"
 country = "NL"
+# Minimum legacy rate floor per band (Mbps): everything below removed from
+# basic+supported; >= 12 also kills 11b DSSS. 0/unset = AP defaults.
+min_rate_2g = 24
+min_rate_5g = 24
 
 # --- Named profiles ---
 
@@ -63,11 +67,6 @@ ap_ipsec = false
 [ap.uci]
 "system.led_blue.default" = "0"
 "system.led_white.default" = "1"
-# Rate policy: no 11b CCK (2026), OFDM basic rates
-"wireless.radio0.legacy_rates" = "0"
-"wireless.radio1.legacy_rates" = "0"
-"wireless.radio0.basic_rate" = "+ 6000 12000 24000"
-"wireless.radio1.basic_rate" = "+ 6000 12000 24000"
 
 [[ap]]
 name = "cudy-00"
