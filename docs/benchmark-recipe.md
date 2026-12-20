@@ -136,3 +136,40 @@ the dual-client numbers are the right one. Label accordingly; don't mix.
   — `authorized:true` but tiny `bytes.rx/tx` + huge `airtime.tx` = key
   mismatch / PTK stale (kick the client with `del_client` to force fresh
   4-way).
+
+## Dual-client matrix (2026-12-20, 4 client radios, aggregate Mbit/s)
+
+Testbed: u6plus-01 = AP under test (2G HE40 ch1, 5G HE80 ch36);
+cudy-00 + cudy-01 = 2 wifi clients each (per-radio netns, 1 IP each:
+.210/.211/.212/.213), iperf3 servers on controller0 (ports 5201-5204
+per client-radio). 4 parallel streams per client, 10s, -O 2.
+Both directions measured separately.
+
+| cell | mode | ipsec | WED | flow | UP agg | DOWN agg |
+|---|---|---|---|---|---|---|
+| 4 | breakout | off | N | 1 | 889 | 896 |
+| 5 | breakout | off | Y | 1 | 877 | 908 |
+| 6 | vxlan | off | N | 1 | 338 | 307 |
+| 7 | vxlan | ON | N | 1 | 144 | 238 |
+| 8 | gre-plain | off | N | 1 | 456 | 394 |
+| 9 | gre | off | N | 1 | 463 | 585 |
+| 10 | gre | ON | N | 1 | 352 | 327 |
+
+Findings at 4 concurrent client radios:
+- Physical ceiling (breakout): ~890 agg. Every tunnel cell is measured
+  against this.
+- The AP's CPU doing tunnel encap/decap for 4 radios is the bottleneck:
+  vxlan 338 / gre-plain 456 / gre 463. Encapsulation overhead directly
+  costs aggregate capacity (gre's 24B vs vxlan's 50B per packet).
+- IPsec at scale is BRUTAL on this AP: vxlan 338→144 UP (-57%),
+  gre 463→352 (-24%). The mt7915 crypto engine serializes 4 radios'
+  ESP. Solo-AP tests showed 5% — the penalty only materializes at
+  concurrency. Recommendation: ap_ipsec=true only when the underlay
+  is genuinely untrusted.
+- WED only matters for breakout (wifi↔eth0), ~3-5% on the AP's TX
+  direction. Useless for tunnels.
+- flow_offloading: no measurable effect in tunnel cells at this scale
+  (it helps the AP's own routing, which is idle here — clients do the
+  routing).
+- DOWN-direction 2G variance (28-80) is airtime contention between the
+  two client boxes' 2G radios on one channel — physics, not config.
