@@ -243,3 +243,38 @@ With WED enabled (earlier measurements): vxlan 330, ipsec 330 — WED has
 no effect on tunnel throughput (it only offloads wifi↔eth0 direct bridging),
 but it destabilizes gre mode. Recommendation: WED off unless the deployment
 is exclusively local_breakout.
+
+## ImmortalWrt mtkhnat for GRE offloading (2026-12-20)
+
+The 638 Mbps ceiling for gre mode is the AP's CPU doing gretap encap/decap.
+ImmortalWrt-mt798x solves this with mtkhnat (MediaTek Hardware NAT) — the
+PPE (Packet Processing Engine) offloads GRE/L2GRE tunnel forwarding to
+hardware, bypassing the CPU entirely. The commit
+`5578925 "hnat: auto set hnat alg for pptp/l2tp/gre tunnel"` adds ALG
+recognition for GRE; `515bf168 "Fix L2GREoIPsec offload bug"` handles
+L2GRE-over-IPsec specifically.
+
+Requirements:
+- ImmortalWrt-mt798x (or OpenWrt with mtk-openwrt-feeds patches)
+- The MTK proprietary WiFi driver (mtwifi-cfg), not mainline mt76
+- kmod-mediatek_hnat + kmod-mtfwd
+
+Trade-offs:
+- Switching the AP's OS from OpenWrt 25.12.6 to ImmortalWrt is a major change
+- The mtk proprietary WiFi driver replaces wpad/hostapd with mtk-wifi-cfg
+- Our custom wifictl-agent/telemetry apks would need to build against
+  the ImmortalWrt SDK instead
+- The AP's WiFi performance would improve too (mtwifi drivers are
+  optimized for the mt7981's hardware)
+
+This is a Phase 2 migration path: the current OpenWrt 25.12.6 works
+reliably for all four modes; the ImmortalWrt migration would add hardware
+offloading for the tunnel overhead.
+
+## AP stability
+
+u6plus-01 reboots every 5-15 minutes when running multiple tunnel modes
+simultaneously (239 MB RAM, 4 tunnels + bridges + agent + telemetry).
+The mt7915e WARNING in napi context appears consistently before crashes.
+Reducing to a single active tunnel mode (the production configuration)
+keeps the AP stable for hours.
