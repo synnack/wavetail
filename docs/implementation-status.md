@@ -268,7 +268,41 @@ The paths to improve it, all using mainline kernels:
 
 The rejected path: ImmortalWrt-mt798x's mtkhnat requires the MTK
 proprietary WiFi driver (mtwifi-cfg) — **not acceptable** for this
-project. We will not ship proprietary kernel modules.
+project. We will never ship proprietary kernel modules, period.
+
+**Revised approach — port the useful parts from mtkhnat into mainline:**
+
+The mtkhnat PPE GRE/L2GRE offloading is a kernel patch on the mtk_eth_soc
+driver that's already in mainline. The key insight: the PPE is programmed
+via `ndo_flow_offload_check` / `ndo_flow_offload` on the mtk_eth_soc
+netdev — the mainline driver already has the hooks. The mtkhnat patches
+add:
+
+1. **GRE ALG recognition** in `hnat_nf_hook.c` — a netfilter hook that
+   inspects the outer GRE header and calls `mtk_ppe_entry_add()`.
+   This is ~150 lines of code that can be ported to a mainline
+   nf_flow_table offload driver for mtk_eth_soc.
+
+2. **The PPE binding path** — `mtk_ppe_entry_add()` programs the PPE's
+   CAM/forwarding tables with the flow's (src, dst, sport, dport,
+   protocol) tuple so subsequent packets are forwarded in hardware.
+   The mainline mtk_eth_soc driver already does this for NAT via
+   flow offloading; GRE is just a new flow type.
+
+3. **L2GREoIPsec fix** (`515bf168`) — a memcpy from `eth_hdr(skb)`
+   instead of `get_nexthop()` when the hook fires on a tunneled packet
+   where `is_virt_dev` is true. This is a ~10 line fix.
+
+**Practical plan:**
+- Enable `flow_offloading` in the AP's firewall config (mainline,
+  uses `nf_flow_table` + `nft_flow_offload` — both already loaded)
+- The mainline mtk_eth_soc's PPE integration handles eth0 TX acceleration
+- Port the GRE ALG recognition from mtkhnat to a mainline-compatible
+  nf_flow_table offload hook for the gretap interface
+- The PPE entry programming is the mtk_eth_soc driver's existing
+  `mtk_flow_offload` path — it just needs to see the flow
+
+This keeps us 100% on mainline while getting PPE offloading for GRE.
 
 ## AP stability
 
