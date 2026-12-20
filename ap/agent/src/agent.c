@@ -904,9 +904,11 @@ static int apply_tunnel_mode(const char *mode)
 
 	if (strcmp(mode, "local_breakout") == 0) {
 		// No tunnel
-	} else if (strcmp(mode, "vxlan") == 0 || strcmp(mode, "ipsec") == 0) {
-		// tunnel-setup <mode> <vni> <ctl1> <ctl2> (ipsec adds swanctl on top)
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup %s 100 %s %s", mode, ip1, ip2);
+	} else if (strcmp(mode, "vxlan") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup vxlan 100 %s %s", ip1, ip2);
+		if (system(cmd) != 0) return -1;
+	} else if (strcmp(mode, "gre-plain") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-plain %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "gre") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre %s %s", ip1, ip2);
@@ -916,6 +918,29 @@ static int apply_tunnel_mode(const char *mode)
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
 	fprintf(stderr, "tunnel mode set to %s\n", mode);
 	return 0;
+}
+
+/// Start or stop IPsec for the underlay link to the controllers.
+/// This is independent of the tunnel mode: IPsec encrypts the physical
+/// link, the tunnel mode describes what the SSID does with client traffic.
+static int g_active_ipsec = -1; // -1 = unknown
+
+static void apply_ipsec(bool enabled)
+{
+	if (g_active_ipsec == (int)enabled)
+		return; // no change
+	char cmd[128];
+	if (enabled) {
+		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl start");
+		(void)system(cmd);
+	} else {
+		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl stop");
+		(void)system(cmd);
+		snprintf(cmd, sizeof(cmd), "ip xfrm policy flush; ip xfrm state flush");
+		(void)system(cmd);
+	}
+	g_active_ipsec = (int)enabled;
+	fprintf(stderr, "ipsec underlay: %s\n", enabled ? "enabled" : "disabled");
 }
 
 static const char *json_get_string(json_object *obj, const char *key)
@@ -1207,7 +1232,7 @@ static void poll_desired(void)
 		 * the AP's profiles so security is never silently downgraded:
 		 * ipsec > gre > vxlan > local_breakout. */
 		int best_rank = -1;
-		static const char *const rank_names[] = { "local_breakout", "vxlan", "gre", "ipsec" };
+		static const char *const rank_names[] = { "local_breakout", "vxlan", "gre-plain", "gre" };
 		char mode[32] = "";
 		if (have_profiles && json_object_array_length(profiles_arr) > 0) {
 			size_t n = json_object_array_length(profiles_arr);
@@ -1277,7 +1302,15 @@ static void poll_desired(void)
 				best_rank = r;
 				snprintf(mode, sizeof(mode), "%s", rank_names[r]);
 			}
+			json_object *ipsec_obj = NULL;
+			if (json_object_object_get_ex(root, "ap_ipsec", &ipsec_obj))
+				apply_ipsec(json_object_get_boolean(ipsec_obj));
 		}
+		// ap_ipsec is a per-AP global: encrypt the underlay link
+		json_object *ipsec_obj = NULL;
+		if (json_object_object_get_ex(root, "ap_ipsec", &ipsec_obj))
+			apply_ipsec(json_object_get_boolean(ipsec_obj));
+
 		if (rc == 0 && mode[0])
 			apply_tunnel_mode(mode);
 		json_object_put(root);

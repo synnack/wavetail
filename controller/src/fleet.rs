@@ -63,6 +63,8 @@ pub struct ApConfig {
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
+    pub ap_ipsec: bool,
+    #[serde(default)]
     pub floor: Option<String>,
     #[serde(default)]
     pub position: Option<String>,
@@ -194,6 +196,7 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
         let ap_entry = serde_json::json!({
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
+            "ap_ipsec": ap.ap_ipsec,
             "floor": ap.floor,
             "position": ap.position,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),

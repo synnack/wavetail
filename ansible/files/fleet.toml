@@ -1,21 +1,22 @@
 # wifictl fleet configuration — single source of truth
-# Contains ONLY operator decisions: which APs exist, which groups they join,
-# floor/position, and the profile definitions themselves.
-# Hardware facts (model, board, arch, mem, radios, driver, band) come from ap_info.
+#
 # tunnel_mode on each profile controls how client data frames reach the network.
 # Four modes, from cheapest to most expensive on the AP:
 #   "local_breakout" (default) — AP bridges directly; no controller in data path
-#   "gre" — AP forwards the client’s raw CCMP-encrypted 802.11 frames in GRE;
+#   "gre" — AP forwards the client's raw encrypted 802.11 frames in GRE;
 #           controller has the TK (derived from the PMK it already holds) and
 #           decrypts; AP CPU cost is just GRE encapsulation (~2μs)
-#   "ipsec" — AP decrypts, VXLAN inside IPsec transport (remote/untrusted underlay)
-# For gre mode: the controller derives PTK independently from the PMK it
-# already holds, and manages PN/replay windows. Primary/secondary controller
-# ownership determines TX PN; PN gap on failover is tolerated by clients.
-# Block Acks / RTS/CTS stay on the AP (they need the TK for immediate response).
-# 802.11w PMF frames also need IGTK on both sides.
+#   "gre-plain" — AP decrypts with hw CCMP; plaintext 802.3 frames in GRE
+#   "vxlan" — AP decrypts with hw CCMP; plaintext 802.3 frames in VXLAN
 #
-# Modes are per-SSID; tunnel_mode selects the data plane.
+# ap_ipsec (per-AP, in the [[ap]] section) is a GLOBAL flag: when true,
+# ALL traffic between the AP and the controllers is encrypted via IPsec
+# transport mode (strongSwan), regardless of the tunnel mode.
+# This is the correct model: IPsec encrypts the UNDERLAY (the physical
+# link), tunnel_mode describes what the SSID does with client traffic.
+# A "vxlan" SSID on an AP with ap_ipsec=true = the old "ipsec+vxlan" mode.
+# A "local_breakout" SSID on an AP with ap_ipsec=true: client traffic
+# stays on the local LAN; IPsec only affects management/tunnel traffic.
 
 [site]
 name = "synnack-lab"
@@ -27,23 +28,23 @@ country = "NL"
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "ipsec"
+tunnel_mode = "vxlan"
 
 [profiles.lab-psk-5g]
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "ipsec"
+tunnel_mode = "vxlan"
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "ipsec"
+tunnel_mode = "vxlan"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
 # --- AP groups ---
-# Per-band profile assignment. No ipsec/tunnel here — that belongs to the profile.
+# Per-band profile assignment. ap_ipsec is a per-AP global flag.
 
 [groups.default]
 band_2g = "lab-psk-2g"
@@ -57,13 +58,16 @@ profile = "lab-eap"
 name = "u6plus-01"
 mgmt_ip = "10.255.5.43"
 groups = ["default"]
+ap_ipsec = false
 
 [[ap]]
 name = "cudy-00"
 mgmt_ip = "10.255.5.33"
 groups = ["default"]
+ap_ipsec = false
 
 [[ap]]
 name = "cudy-01"
 mgmt_ip = "10.255.5.35"
 groups = ["default"]
+ap_ipsec = false
