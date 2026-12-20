@@ -404,3 +404,29 @@ Also fixed while re-provisioning:
 - The AP's DHCP lease moved .43 → .36 after `network restart`; fleet.toml
   `mgmt_ip` updated. The br100 tunnel IP follows the last octet, so it is now
   10.255.100.36, and controller FDB entries must point at the new underlay IP.
+
+### Syslog → ClickHouse via the OTLP channel (2026-12-20)
+
+AP syslog previously existed only in logd's RAM ring: invisible from the
+controller and lost on reboot — precisely where failure-mode forensics
+happens (the u6plus-01 recovery was entirely logread-over-SSH).
+
+`wifictl-telemetry` now tails it natively over ubus (no `logread` child
+process, no plaintext `syslogd -R`):
+- object `log`, method `read` with `{stream:1, oneshot:0}` — logd hands back
+  a pipe fd and streams the whole ring first, then new lines as they are
+  logged. One request = snapshot + follow, with reconnect on stream close.
+- entries arrive as blobs (`msg`, `id`, `priority`, `source`, `time` ms);
+  priority maps to OTLP severity, `source==0` gets the `kernel: ` prefix.
+  NB: do NOT check the root blob's type — logd writes entries with
+  `blob_buf_init(&b, 0)`, so the root type is UNSPEC.
+- fixed 256-line ring caps volume (EAPoL-logging lesson), flushed each
+  30s cycle; dropped only when every endpoint accepted the push.
+- exported as OTLP logs on the same mTLS endpoints (`/v1/logs`), landing in
+  `wifictl.otlp_logs` with `attributes['source']='syslog'`. No Vector
+  changes needed — the existing `otlp.logs → logs_flat → clickhouse_logs`
+  path passed it through untouched.
+- `report_logs = true|false` in telemetry.conf gates it (default true).
+
+Verified: `logger` line on the AP → ClickHouse row within one cycle, on all
+three APs, with correct hostnames.

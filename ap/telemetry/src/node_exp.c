@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
+#include <libubox/ustream.h>
 #include <libubox/uloop.h>
 
 #include "nl80211.h"
@@ -778,6 +779,7 @@ struct config {
 	int aggregate_samples;
 	bool report_events;
 	int event_interval_ms;
+	bool report_logs;
 };
 
 struct attr {
@@ -847,6 +849,7 @@ static int load_config(const char *path, struct config *cfg)
 	cfg->aggregate_samples = 10;
 	cfg->report_events = true;
 	cfg->event_interval_ms = 0;
+	cfg->report_logs = true;
 	FILE *f = fopen(path, "r");
 	if (!f) return -1;
 	char line[2048];
@@ -876,6 +879,8 @@ static int load_config(const char *path, struct config *cfg)
 			else if (!strcmp(k, "key")) { cfg->key = strdup(unquote(v)); continue; }
 			else if (!strcmp(k, "ca")) { cfg->ca = strdup(unquote(v)); continue; }
 			else if (!strcmp(k, "interval_ms")) { cfg->interval_ms = atoi(v); continue; }
+			else if (!strcmp(k, "report_events")) { cfg->report_events = strcmp(unquote(v), "false") != 0; continue; }
+			else if (!strcmp(k, "report_logs")) { cfg->report_logs = strcmp(unquote(v), "false") != 0; continue; }
 			else continue;
 		}
 		if (in_array) {
@@ -1110,6 +1115,180 @@ static int g_event_head;
 static int g_event_count;
 static char g_event_id_prefix[160];
 static uint64_t g_event_seq;
+
+/* ---- syslog forwarding (ubox logd ubus "log" object → OTLP logs) ----
+ * The AP keeps syslog only in a RAM ring (logread is just a client of the
+ * ubus "log" object: method "read"). With stream=true logd hands us a pipe
+ * fd and streams blob-encoded entries: the whole existing ring first, then
+ * new lines as they are logged — snapshot and follow in one request. We
+ * already speak ubus, so tail it natively: no PATH pitfalls under procd,
+ * no child process, and entries arrive with a numeric priority and ms
+ * timestamp. The ring caps volume so a chatty log cannot starve the AP
+ * (the same lesson as the EAPoL per-frame logging). */
+#define MAX_SYSLOG_LINES 256
+#define SYSLOG_LINE_MAX 256
+struct syslog_line {
+	uint64_t ts_ns;
+	int severity;
+	char text[SYSLOG_LINE_MAX];
+};
+static struct syslog_line g_syslog[MAX_SYSLOG_LINES];
+static int g_syslog_head;
+static int g_syslog_count;
+
+static void syslog_append(uint64_t ts_ns, int severity, const char *text)
+{
+	if (g_syslog_count == MAX_SYSLOG_LINES) {
+		g_syslog_head = (g_syslog_head + 1) % MAX_SYSLOG_LINES;
+		g_syslog_count--;
+	}
+	struct syslog_line *l = &g_syslog[(g_syslog_head + g_syslog_count) % MAX_SYSLOG_LINES];
+	l->ts_ns = ts_ns;
+	l->severity = severity;
+	snprintf(l->text, sizeof(l->text), "%s", text);
+	g_syslog_count++;
+}
+
+/* syslog priority (facility<<3|sev) → OTLP severity number */
+static int severity_from_priority(int prio)
+{
+	switch (prio & 0x7) {
+	case 0: case 1: case 2: case 3:
+		return 17; // ERROR (emerg..err)
+	case 4:
+		return 13; // WARN
+	case 7:
+		return 5;  // DEBUG
+	default:
+		return 9;  // INFO (notice, info)
+	}
+}
+
+static const char *severity_name(int sev)
+{
+	switch (sev) {
+	case 5: return "DEBUG";
+	case 13: return "WARN";
+	case 17: return "ERROR";
+	default: return "INFO";
+	}
+}
+
+/* logd entry fields (mirrors logread's blobmsg policy) */
+enum {
+	LOG_EV_MSG,
+	LOG_EV_ID,
+	LOG_EV_PRIO,
+	LOG_EV_SOURCE,
+	LOG_EV_TIME,
+	LOG_EV_MAX,
+};
+static const struct blobmsg_policy log_ev_policy[LOG_EV_MAX] = {
+	[LOG_EV_MSG] = { .name = "msg", .type = BLOBMSG_TYPE_STRING },
+	[LOG_EV_ID] = { .name = "id", .type = BLOBMSG_TYPE_INT32 },
+	[LOG_EV_PRIO] = { .name = "priority", .type = BLOBMSG_TYPE_INT32 },
+	[LOG_EV_SOURCE] = { .name = "source", .type = BLOBMSG_TYPE_INT32 },
+	[LOG_EV_TIME] = { .name = "time", .type = BLOBMSG_TYPE_INT64 },
+};
+
+static void handle_log_entry(struct blob_attr **tb)
+{
+	if (!tb[LOG_EV_MSG] || !tb[LOG_EV_TIME])
+		return;
+	/* logd timestamps are realtime ms; OTLP wants ns */
+	uint64_t ts_ns = (uint64_t)blobmsg_get_u64(tb[LOG_EV_TIME]) * 1000000ull;
+	int prio = tb[LOG_EV_PRIO] ? (int)blobmsg_get_u32(tb[LOG_EV_PRIO]) : 6;
+	char text[SYSLOG_LINE_MAX];
+	/* source 0 = kernel (logread prefixes "kernel: ") */
+	if (tb[LOG_EV_SOURCE] && blobmsg_get_u32(tb[LOG_EV_SOURCE]) == 0)
+		snprintf(text, sizeof(text), "kernel: %s", blobmsg_get_string(tb[LOG_EV_MSG]));
+	else
+		snprintf(text, sizeof(text), "%s", blobmsg_get_string(tb[LOG_EV_MSG]));
+	syslog_append(ts_ns, severity_from_priority(prio), text);
+}
+
+/* --- stream reading (same pattern as logread's logread_fd_data_cb) --- */
+static void log_stream_read(struct ustream *s, int bytes)
+{
+	while (true) {
+		int len = 0;
+		struct blob_attr *a = (void *)ustream_get_read_buf(s, &len);
+		if (len < (int)sizeof(*a))
+			break;
+		int cur_len = (int)(blob_len(a) + sizeof(*a));
+		if (len < cur_len)
+			break;
+		/* NB: no root-type check — logd writes entries with
+		 * blob_buf_init(&b, 0), so the root blob type is UNSPEC. */
+		struct blob_attr *tb[LOG_EV_MAX];
+		blobmsg_parse(log_ev_policy, LOG_EV_MAX, tb, blob_data(a), blob_len(a));
+		handle_log_entry(tb);
+		ustream_consume(s, cur_len);
+	}
+}
+
+static void log_stream_state(struct ustream *s);
+
+static struct ustream_fd g_log_stream;
+static struct blob_buf g_log_req_buf;
+
+/* logd went away (reboot of logd only happens with logd restarts): retry */
+static void log_retry_timer_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	log_stream_state(NULL);
+}
+
+static struct uloop_timeout g_log_retry_timer = { .cb = log_retry_timer_cb };
+
+static void log_stream_state(struct ustream *s)
+{
+	if (s && !s->eof)
+		return; // normal state change, still connected
+	ustream_free(&g_log_stream.stream);
+	close(g_log_stream.fd.fd);
+	memset(&g_log_stream, 0, sizeof(g_log_stream));
+	g_log_retry_timer.cb = log_retry_timer_cb;
+	uloop_timeout_set(&g_log_retry_timer, 5000);
+}
+
+static void log_fd_cb(struct ubus_request *req, int fd)
+{
+	(void)req;
+	memset(&g_log_stream, 0, sizeof(g_log_stream));
+	g_log_stream.stream.notify_read = log_stream_read;
+	g_log_stream.stream.notify_state = log_stream_state;
+	ustream_fd_init(&g_log_stream, fd);
+}
+
+static struct ubus_request g_log_request;
+
+static void log_stream_connect(struct ubus_context *ctx)
+{
+	uint32_t id;
+	if (ubus_lookup_id(ctx, "log", &id) != 0) {
+		fprintf(stderr, "no ubus log object; log forwarding disabled\n");
+		return;
+	}
+	blob_buf_init(&g_log_req_buf, 0);
+	/* lines=0 → logd sends its whole ring first, then follows */
+	blobmsg_add_u8(&g_log_req_buf, "stream", 1);
+	blobmsg_add_u8(&g_log_req_buf, "oneshot", 0);
+	memset(&g_log_request, 0, sizeof(g_log_request));
+	ubus_invoke_async(ctx, id, "read", g_log_req_buf.head, &g_log_request);
+	g_log_request.fd_cb = log_fd_cb;
+	ubus_complete_request_async(ctx, &g_log_request);
+}
+
+/* Tail procd's (ubox logd's) syslog ring over ubus. */
+static void log_forwarder_init(struct ubus_context *ctx)
+{
+	if (!ctx) {
+		fprintf(stderr, "no ubus; log forwarding disabled\n");
+		return;
+	}
+	log_stream_connect(ctx);
+}
 
 struct pending_batch {
 	char *data;
@@ -1986,6 +2165,45 @@ static void flush_endpoint_metrics(int ep)
 	}
 }
 
+/* Export the syslog ring as an OTLP ExportLogsServiceRequest, mirroring
+ * collect_otlp_logs. Lines are one LogRecord each with severity number +
+ * name from the syslog priority; the raw line (with source prefix) is the
+ * body. Returns NULL when there is nothing to send. */
+static char *collect_syslog_otlp(size_t *out_len)
+{
+	if (g_syslog_count == 0)
+		return NULL;
+	struct pbuf scope_logs = {0};
+	for (int i = 0; i < g_syslog_count; i++) {
+		struct syslog_line *l = &g_syslog[(g_syslog_head + i) % MAX_SYSLOG_LINES];
+		struct pbuf lr = {0};
+		pb_put_fixed64(&lr, 1, l->ts_ns);
+		pb_put_varint_field(&lr, 2, l->severity);
+		pb_put_str(&lr, 3, severity_name(l->severity));
+		struct pbuf body = {0};
+		pb_put_str(&body, 1, l->text);
+		pb_put_msg(&lr, 5, &body);
+		pb_put_kv(&lr, 6, "source", "syslog");
+		pb_put_msg(&scope_logs, 2, &lr);
+		free(body.data);
+		free(lr.data);
+	}
+	struct pbuf resource = {0};
+	build_resource(&resource);
+	struct pbuf resource_logs = {0};
+	pb_put_msg(&resource_logs, 1, &resource);
+	pb_put_msg(&resource_logs, 2, &scope_logs);
+	struct pbuf request = {0};
+	pb_put_msg(&request, 1, &resource_logs);
+	free(scope_logs.data);
+	free(resource_logs.data);
+	free(resource.data);
+
+	if (request.oom) { free(request.data); return NULL; }
+	*out_len = request.len;
+	return (char *)request.data;
+}
+
 static void collect_and_push(void)
 {
 	size_t len = 0;
@@ -2014,6 +2232,27 @@ static void collect_and_push(void)
 		free(logs);
 		if (all_ok)
 			clear_events();
+	}
+	/* syslog ring: flush every cycle, drop only when every endpoint took it */
+	if (g_cfg.report_logs) {
+		size_t slen = 0;
+		char *slogs = collect_syslog_otlp(&slen);
+		if (slogs) {
+			int all_ok = 1;
+			for (int i = 0; i < g_cfg.endpoint_count; i++) {
+				char logs_url[512];
+				make_logs_url(g_cfg.endpoints[i], logs_url, sizeof(logs_url));
+				if (post_https(logs_url, &g_cfg, slogs, slen) < 0) {
+					fprintf(stderr, "OTLP syslog push failed: %s\n", logs_url);
+					all_ok = 0;
+				}
+			}
+			free(slogs);
+			if (all_ok) {
+				g_syslog_head = 0;
+				g_syslog_count = 0;
+			}
+		}
 	}
 }
 
@@ -2059,6 +2298,8 @@ int main(int argc, char **argv)
 	} else {
 		fprintf(stderr, "ubus unavailable; continuing with nl80211 only\n");
 	}
+	/* tail procd's syslog ring (snapshot + subscription) once ubus is up */
+	log_forwarder_init(g_ubus);
 
 	queue_event("system", "collector_started", NULL);
 	static struct uloop_timeout timer;
