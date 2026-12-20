@@ -42,7 +42,12 @@ docs remain the target architecture.
   transforms to ClickHouse metrics/logs, FreeRADIUS detail file reduced and
   parsed by VRL into `radius_accounting` (plus raw `radius_detail_lines`),
   disk buffers.
-- NTP via chrony/`ntp0.nl.net`; AP NTP fixed via UCI `sysntpd`.
+- NTP: APs sync from `controller0.synnack.net` / `controller1.synnack.net`
+  (IPv6 AAAA = the controllers EUI-64 addresses, resolved via DNS — never
+  hardcode ::44-style invented addresses; the controllers run SLAAC).
+  Controllers run chrony with `makestep 0.1 -1` + mutual `peer`, and
+  `allow 10.255.0.0/16` + `allow 2a10:3781:3ec7::/48` so APs can query.
+  `ntp0.nl.net` remains as last-resort fallback.
 - FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
   (AS 65000, iBGP over `10.255.5.44`/`10.255.5.45`), VXLAN VNI 100 on
   `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
