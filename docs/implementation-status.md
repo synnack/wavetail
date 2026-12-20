@@ -333,3 +333,20 @@ simultaneously (239 MB RAM, 4 tunnels + bridges + agent + telemetry).
 The mt7915e WARNING in napi context appears consistently before crashes.
 Reducing to a single active tunnel mode (the production configuration)
 keeps the AP stable for hours.
+
+## IPv6 policy (2026-12-20)
+
+**IPv6 is mandatory. IPv4 is the legacy fallback.**
+
+The cudy APs were built from the imagebuilder without IPv6 support — the
+per-interface `disable_ipv6=1` sysctl was set on eth0. This was a bug in
+the image build configuration, not an intentional choice. The fix:
+- `/proc/sys/net/ipv6/conf/{all,default,eth0}/disable_ipv6` → 0 on all APs
+- Persisted via `/etc/rc.local` on the APs
+- The agent's `apply_profile` now also applies `iw reg set` for the
+  country code (which was similarly missing from the chip, breaking
+  DFS channels and 160MHz)
+
+Controllers already have global IPv6 (2a10:3781:3ec7:5::/64) and use
+`[::1]` for loopback services. When DNS entries are created, they
+should be AAAA-only.
