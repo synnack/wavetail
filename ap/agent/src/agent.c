@@ -974,7 +974,7 @@ static void apply_min_rate(const char *band, int mbps)
 	char cmd[1024];
 	if (mbps <= 0)
 		return;
-	int floor10 = mbps * 10; // 0.1 Mbps units
+	int floor_kbps = mbps * 1000; // uci rate lists are in kbps
 	// Iterate wifi-device sections, match band, set the rate knobs.
 	// (sec names parsed as field 2 before '='; band matched via uci get.)
 	snprintf(cmd, sizeof(cmd),
@@ -983,13 +983,17 @@ static void apply_min_rate(const char *band, int mbps)
 		"  [ \"\$(uci -q get wireless.\$sec.band 2>/dev/null)\" = \"%s\" ] || continue; "
 		"  uci set wireless.\$sec.legacy_rates=0; "
 		"  uci -q delete wireless.\$sec.basic_rate; "
-		"  uci add_list wireless.\$sec.basic_rate=%d; "
 		"  uci -q delete wireless.\$sec.supported_rates; "
-		"  for r in 60 90 120 180 240 360 480 540; do "
-		"    [ \"\$r\" -ge %d ] && uci add_list wireless.\$sec.supported_rates=\$r; "
+		"  nb=0; "
+		"  for r in 6000 9000 12000 18000 24000 36000 48000 54000; do "
+		"    if [ \"\$r\" -ge %d ]; then "
+		"      uci add_list wireless.\$sec.supported_rates=\$r; "
+		"      [ \"\$nb\" -lt 2 ] && uci add_list wireless.\$sec.basic_rate=\$r; "
+		"      nb=\$((nb+1)); "
+		"    fi; "
 		"  done; "
 		"done; uci commit wireless",
-		band, floor10, floor10);
+		band, floor_kbps);
 	int rc = system(cmd);
 	fprintf(stderr, "min_rate %s=%d apply rc=%d\n", band, mbps, rc);
 }
