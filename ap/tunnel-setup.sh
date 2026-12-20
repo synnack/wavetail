@@ -169,8 +169,25 @@ case "$1" in
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
         ;;
+    gre-plain)
+        # Same datapath as vxlan (AP decrypts, plaintext in tunnel) but with
+        # GRE encapsulation (~24 bytes overhead vs ~50 for VXLAN).
+        CTL1="${2:-}"; CTL2="${3:-}"
+        ensure_bridge
+        if gre_matches "$CTL1" "$CTL2"; then
+            :
+        else
+            OLD_MAC_100=$(get_mac gre100)
+            OLD_MAC_101=$(get_mac gre101)
+            ip link del gre100 2>/dev/null
+            ip link del gre101 2>/dev/null
+            create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
+            [ -n "$CTL2" ] && create_gre "$MYIP" "$CTL2" "gre101" "$OLD_MAC_101"
+        fi
+        ip link del vxlan100 2>/dev/null
+        ;;
     *)
-        echo "usage: $0 {teardown|vxlan|ipsec|gre} ..." >&2
+        echo "usage: $0 {teardown|vxlan|ipsec|gre|gre-plain} ..." >&2
         exit 1
         ;;
 esac
