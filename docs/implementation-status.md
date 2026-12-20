@@ -222,3 +222,24 @@ the 802.11 nonce layout, GHASH via the `ghash` crate) alongside the existing
 CCMP. The TK record stores a `suite` field ("ccmp" or "gcmp") resolved from
 the AP's profile encryption (`sae` → GCMP, else CCMP), so the future XDP key
 manager can select the right algorithm per client.
+
+## WED and gre mode interaction (2026-12-20)
+
+mt7915e's WED (Wireless Ethernet Dispatch, `wed_enable=Y`) causes kernel
+WARNINGs and eventual watchdog reboot when gretap interfaces are bridged
+into the same bridge as the wifi interfaces. The fix: set `wed_enable=N`
+before switching to gre mode. Without WED, gre achieves 638 Mbps
+(vs 356 for vxlan, 369 for ipsec).
+
+Benchmark without WED (mt7981, 4 parallel iperf3 streams, 8s):
+
+| Mode | Throughput | Retransmits |
+|---|---|---|
+| gre (no WED) | 638 Mbit/s | 4257 |
+| ipsec+vxlan (no WED) | 369 Mbit/s | 2511 |
+| vxlan (no WED) | 356 Mbit/s | 1905 |
+
+With WED enabled (earlier measurements): vxlan 330, ipsec 330 — WED has
+no effect on tunnel throughput (it only offloads wifi↔eth0 direct bridging),
+but it destabilizes gre mode. Recommendation: WED off unless the deployment
+is exclusively local_breakout.

@@ -148,6 +148,13 @@ case "$1" in
     gre)
         CTL1="${2:-}"; CTL2="${3:-}"
         ensure_bridge
+        # WED (Wireless Ethernet Dispatch) on mt7915/mt7981 interacts badly with
+        # gretap bridges — causes kernel WARNINGs and eventually a watchdog
+        # reboot. If WED is enabled, warn the operator.
+        if [ -f /sys/module/mt7915e/parameters/wed_enable ] && \
+           grep -q "^Y$" /sys/module/mt7915e/parameters/wed_enable 2>/dev/null; then
+            echo "tunnel-setup: WARNING: WED is enabled; gre mode on mt7915 requires wed_enable=N" >&2
+        fi
 
         if gre_matches "$CTL1" "$CTL2"; then
             : # already correct
