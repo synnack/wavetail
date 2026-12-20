@@ -244,32 +244,33 @@ no effect on tunnel throughput (it only offloads wifi↔eth0 direct bridging),
 but it destabilizes gre mode. Recommendation: WED off unless the deployment
 is exclusively local_breakout.
 
-## ImmortalWrt mtkhnat for GRE offloading (2026-12-20)
+## Tunnel throughput optimization path (2026-12-20)
 
-The 638 Mbps ceiling for gre mode is the AP's CPU doing gretap encap/decap.
-ImmortalWrt-mt798x solves this with mtkhnat (MediaTek Hardware NAT) — the
-PPE (Packet Processing Engine) offloads GRE/L2GRE tunnel forwarding to
-hardware, bypassing the CPU entirely. The commit
-`5578925 "hnat: auto set hnat alg for pptp/l2tp/gre tunnel"` adds ALG
-recognition for GRE; `515bf168 "Fix L2GREoIPsec offload bug"` handles
-L2GRE-over-IPsec specifically.
+The gre mode ceiling (~640 Mbps) is the AP CPU doing gretap encap/decap.
+The paths to improve it, all using mainline kernels:
 
-Requirements:
-- ImmortalWrt-mt798x (or OpenWrt with mtk-openwrt-feeds patches)
-- The MTK proprietary WiFi driver (mtwifi-cfg), not mainline mt76
-- kmod-mediatek_hnat + kmod-mtfwd
+1. **Kernel flow offload (nf_flow_table)** — the mainline kernel supports
+   hardware flow offloading via `ndo_flow_offload_check`. The mt76 driver
+   and mtk_eth_soc both implement this on mainline OpenWrt (via
+   `kmod-nf-flow-netfilter` + `openwrt: flow_offloading`). This is what
+   the OpenWrt `turbo-acc` package enables. It would offload the
+   wifi↔eth0 bridging for established flows, freeing CPU for the
+   tunnel encap/decap. No proprietary drivers required.
+2. **XDP on the tunnel interface** — as designed for the gre mode's
+   uplink path; the mt7981's ARM cores handle XDP at near-line-rate
+   for simple encapsulation. The 640→900 Mbps gap is ~20 μs/pkt of
+   kernel networking stack that XDP would eliminate.
+3. **MTK PPE via mtk_eth_soc on mainline** — the mainline mtk_eth_soc
+   driver has hardware flow offload support (`ndo_flow_offload_check`).
+   Combined with flow offloading (option 1), the PPE can accelerate
+   the eth0 TX path. No proprietary drivers needed; this is already
+   in the mainline kernel.
 
-Trade-offs:
-- Switching the AP's OS from OpenWrt 25.12.6 to ImmortalWrt is a major change
-- The mtk proprietary WiFi driver replaces wpad/hostapd with mtk-wifi-cfg
-- Our custom wifictl-agent/telemetry apks would need to build against
-  the ImmortalWrt SDK instead
-- The AP's WiFi performance would improve too (mtwifi drivers are
-  optimized for the mt7981's hardware)
+The rejected path: ImmortalWrt-mt798x's mtkhnat requires the MTK
+proprietary WiFi driver (mtwifi-cfg) — **not acceptable** for this
+project. We will not ship proprietary kernel modules.
 
-This is a Phase 2 migration path: the current OpenWrt 25.12.6 works
-reliably for all four modes; the ImmortalWrt migration would add hardware
-offloading for the tunnel overhead.
+## AP stability
 
 ## AP stability
 
