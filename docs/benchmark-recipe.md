@@ -264,6 +264,20 @@ Rules:
 - when MACs flap: flush bridge FDB for the client MACs on BOTH controllers
   simultaneously, then re-verify.
 
+## ROOT CAUSE (confirmed 2026-12-20, 3 lockouts): /etc/dropbear dir perms
+
+Fresh OpenWrt factory boxes create /etc/dropbear with mode 775 (group/
+other-writable). dropbear REFUSES keys when the directory is group/
+other-writable — silent rejection, "Permission denied (publickey)" with
+no server-side log. The uci PasswordAuth=off + restart was a red
+herring; the "key auth broke after restart" correlation was because
+each provisioned box was freshly reset (775) while the boxes I could
+still reach had their dirs fixed (700).
+
+Fix at provision time: chmod 700 /etc/dropbear after writing
+authorized_keys, BEFORE anything else. Verified: 6/6 pubkey passes on
+both boxes after chmod.
+
 ## HARD RULE: never disable dropbear password auth (2026-12-20, 3 lockouts)
 
 Setting dropbear PasswordAuth/RootPasswordAuth=off + restart REPEATABLY
