@@ -173,3 +173,26 @@ Findings at 4 concurrent client radios:
   routing).
 - DOWN-direction 2G variance (28-80) is airtime contention between the
   two client boxes' 2G radios on one channel — physics, not config.
+
+## The 700 vs 456 discrepancy — local-out vs forward path (2026-12-20)
+
+The 700 Mbit/s gre-plain run and the 456 Mbit/s gre-plain matrix cell are
+BOTH correct; they measure different kernel paths:
+
+- 700 run: iperf3 ran ON the AP (local-out). The AP's own stack generated
+  into gre100 — that's the LOCAL-OUT path, which nf_flow_table accelerates
+  (flow offload hooks routed flows). One flow, zero wifi contention.
+- 456 matrix: wifi clients → bridge (L2) → gre100 (FORWARD path).
+  nf_flow_table does NOT accelerate bridged+encapsulated flows — it needs
+  an L3 route decision to attach to. 4 flows compete for the same 2 cores.
+
+No PPE was involved in either. mt7981's hardware PPE (mtkhnat) stays unused
+per the no-proprietary-modules rule; the mainline equivalent
+(nf_flow_table hw offload via the mt7981 PPE driver, `mt76_ppe` in newer
+kernels) is the only sanctioned path to hardware acceleration here — worth
+testing when mainline grows it for mediatek filogic.
+
+Practical consequence: per-client throughput through the AP will always be
+~4x lower than the host-local benchmark suggested. Size the deployment on
+the matrix numbers (~110 Mbit/s per wifi client through a tunnel), not on
+the 700.
