@@ -303,3 +303,31 @@ box while keeping the other as control — AFTER fixing the file.
 Until that is understood: password auth stays ON (empty root password is an
 acceptable lab trade; the mgmt LAN is isolated). SSH keys still work
 (authorized_keys content = the AP's file: glan RSA + wilco-agent ed25519).
+
+## gre-plain matrix — single controller, correct topology (2026-12-20, verified)
+
+Topology: AP br100 = {phy0-ap0, phy1-ap0, gre100 to ctl0, gre101 to ctl1 standby down};
+ctl0: gre-36 standalone (NOT bridged), IP 10.255.100.44/24;
+ctl1: gre-36 standalone, IP 10.255.100.45/24. No loops, no conflicting routes.
+Only ONE tunnel active at a time (gre101 hot standby). Servers: ctl0:5201/5202.
+
+| cell | mode | ipsec | hw | WED | 5G Mbit/s | 2G Mbit/s |
+|---|---|---|---|---|---|---|
+| A | gre-plain | off | 0 | N | 300-315 | 365 |
+| B | gre-plain | off | 1 | N | 273 | 287 |
+| C | gre-plain | ON | 0 | N | 280 | 283 |
+| D | gre-plain | ON | 1 | N | 278 | 279 |
+
+Findings (STABLE, unlike all earlier runs):
+- 2G outperforms 5G (365 vs 300) — the 2G radio handles tunnel encap better
+  at these rates; 2G HE40 has more than enough PHY headroom for ~365 Mbit/s TCP.
+- All configurations land in 273-365 Mbit/s — the knobs matter far less
+  than the earlier chaos suggested. The earlier variation (24-488) was entirely
+  topology bugs (bridged controllers, loops, conflicting routes), not knob effects.
+- IPsec on gre-plain costs ~7% (300 to 280) — consistent with the original
+  single-AP finding of ~5%.
+- PPE (flow_offloading_hw) provides no benefit for gre-plain (300 to 273,
+  365 to 287 — slightly negative), and adds nothing with IPsec.
+- The correct gre topology has NO bridging on the controller side — the
+  controller gre device is standalone with a /24 IP, and the mode hot
+  standby tunnel stays down.
