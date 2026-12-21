@@ -32,6 +32,7 @@
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
+static volatile int g_bindings_dirty;
 
 #define MAX_CLIENTS 512
 #define MAX_IFACES 32
@@ -257,6 +258,14 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	if (!msg || !method)
 		return 0;
+	if (!strcmp(method, "sta_authorized")) {
+		// A client just associated+authorized: the ARP snooper will
+		// pick up its IP the moment it ARPs for anything. Ask the
+		// main loop to flush bindings immediately rather than on
+		// the next 30s tick.
+		g_bindings_dirty = 1;
+		return 0;
+	}
 	if (!strcmp(method, "beacon-report")) {
 		enum { BR_ADDR, BR_REPORT, BR_RCPI, BR_RSNI, __BR_MAX };
 		static const struct blobmsg_policy p[__BR_MAX] = {
@@ -1135,6 +1144,7 @@ static bool post_binding(const char *ip, const char *mac)
 
 #define ARP_MAX_ENTRIES 64
 struct arp_entry { char mac[18]; char ip[46]; time_t seen; };
+static struct uloop_timeout bindings_fast_timer;
 static struct arp_entry g_arp_snoop[ARP_MAX_ENTRIES];
 static int g_arp_snoop_n;
 static int g_arp_fd = -1;
@@ -1408,12 +1418,14 @@ static void poll_bindings(void)
 	arp_snoop_start();
 	// Post bindings learned from ARP snooping on the bridge (authoritative:
 	// every client ARP that traverses the AP is seen here). Refresh each
-	// entry at most once per poll cycle.
+	// entry at most once per poll cycle, or immediately after an
+	// association event (g_bindings_dirty set by sta_authorized).
 	time_t now = time(NULL);
 	for (int i = 0; i < g_arp_snoop_n; i++) {
 		if (now - g_arp_snoop[i].seen > 3600) continue; // stale entry
 		post_binding(g_arp_snoop[i].ip, g_arp_snoop[i].mac);
 	}
+	g_bindings_dirty = 0;
 }
 
 static void poll_desired(void)
@@ -1611,8 +1623,21 @@ static void desired_timer_cb(struct uloop_timeout *timer)
 		reassert_counter = 0;
 		reassert_tunnel_mode();
 	}
+	// If a client just associated, flush bindings on a short timer so the
+	// controller learns the new STA within ~2s instead of 30s.
+	if (g_bindings_dirty) {
+		g_bindings_dirty = 0;
+		uloop_timeout_set(&bindings_fast_timer, 2000);
+	}
 	int interval = g_cfg.poll_interval_s > 0 ? g_cfg.poll_interval_s : 30;
 	uloop_timeout_set(timer, interval * 1000);
+}
+
+
+static void bindings_fast_cb(struct uloop_timeout *timer)
+{
+	(void)timer;
+	poll_bindings();
 }
 
 int main(int argc, char **argv)
