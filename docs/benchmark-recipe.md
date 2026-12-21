@@ -221,6 +221,19 @@ Deployment guidance update: production profiles should default to
 flow_offloading=1 + flow_offloading_hw=1 on filogic APs. The tunnel_mode
 choice (vxlan vs gre) matters far less once PPE is on.
 
+## GRE-plain routing architecture (correct config, 2026-12-20)
+
+The gre-plain mode requires SEPARATE L2 segments per end — no shared bridge:
+- AP: br100 = { wifi ifaces, gre100(→ctl0 outer .36→.44), gre101(→ctl1 .36→.45) }
+- Controllers: gre-36 standalone (NOT in br100), IP 10.255.100.44/.45 /24,
+  route 10.255.100.0/24 dev gre-36 (covers all clients)
+- Controllers' br100 does NOT exist in gre mode (torn down; recreated by
+  wifictl-vxlan.service when switching back to vxlan)
+
+The controllers' br100 must NEVER contain gre devices — a bridge with both
+the gre tunnel and the local subnet creates a broadcast loop (measured:
+8000 pkt/s).
+
 ## Clean bring-up runbook (for the next session) — the state machine in order
 
 Every failure tonight traced to state decay between steps. The fix is bringing
