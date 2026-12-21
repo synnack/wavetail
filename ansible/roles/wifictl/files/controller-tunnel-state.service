@@ -1,0 +1,12 @@
+[Unit]
+Description=wifictl controller tunnel state machine
+After=network-online.target wifictl-controller.service
+Wants=wifictl-controller.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/controller-tunnel-state.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

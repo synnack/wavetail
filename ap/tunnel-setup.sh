@@ -117,13 +117,13 @@ gre_matches() {
 
 # Remove interfaces that don't belong to the desired mode
 cleanup_extras() {
-    local keep="$1" # vxlan|gre
+    local keep="$1" # vxlan|gre|gre-plain
     case "$keep" in
         vxlan)
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
             ;;
-        gre)
+        gre|gre-plain)
             ip link del vxlan100 2>/dev/null
             ;;
     esac
@@ -139,6 +139,7 @@ case "$1" in
         ip link del gre101 2>/dev/null
         ;;
     vxlan|ipsec)
+        cleanup_extras vxlan
         # $2=vni $3=ctl1 $4=ctl2
         VNI="${2:-100}"
         CTL1="${3:-}"; CTL2="${4:-}"
@@ -160,6 +161,7 @@ case "$1" in
         fi
         ;;
     gre)
+        cleanup_extras gre
         CTL1="${2:-}"; CTL2="${3:-}"
         ensure_bridge
         # WED (Wireless Ethernet Dispatch) on mt7915/mt7981 interacts badly with
@@ -184,6 +186,7 @@ case "$1" in
         ip link del vxlan100 2>/dev/null
         ;;
     gre-plain)
+        cleanup_extras gre
         # Same datapath as vxlan (AP decrypts, plaintext in tunnel) but with
         # GRE encapsulation (~24 bytes overhead vs ~50 for VXLAN).
         CTL1="${2:-}"; CTL2="${3:-}"

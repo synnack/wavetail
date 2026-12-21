@@ -14,6 +14,7 @@ pub mod persist;
 pub mod radius;
 pub mod radius_proxy;
 pub mod transport;
+pub mod tunnel_state;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
