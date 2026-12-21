@@ -1039,7 +1039,8 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 		(void)system("/usr/sbin/tunnel-setup teardown");
 
 	if (strcmp(mode, "local_breakout") == 0) {
-		// No tunnel
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local_breakout");
+		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "vxlan") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup vxlan 100 %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;

@@ -1,0 +1,33 @@
+# Benchmark matrix 2026-12-21 — 4 STAs simultaneous, 10s, -O 2, -P 4 per radio
+# Rates in Mbit/s. UP = [SUM] sender, DOWN = [SUM] receiver (iperf3 -R).
+# Platform: u6plus-01 (AP, WED=N, mtu 1650 underlay, 1500 tunnel devices)
+#           controller0 (10.255.5.44), AP<->ctl0 only (single-controller datapath)
+#           cd00: 2g=10.255.100.210 cd00: 5g=10.255.100.211
+#           cd01: 2g=10.255.100.212 cd01: 5g=10.255.100.213
+# NOTE: ipsec=off cells were measured BEFORE the hypervisor-MTU fix and the
+# tunnel-recreate (matches()) fix; they may be understated. ipsec=ON cells
+# were measured after the fixes.
+
+MODE=vxlan ipsec=off UP:   cd00-2g=159 cd00-5g=152 cd01-2g=155 cd01-5g=161 agg=627
+MODE=vxlan ipsec=off DOWN: cd00-2g=53.8 cd00-5g=174 cd01-2g=52.3 cd01-5g=176 agg=476
+
+MODE=gre-plain ipsec=off UP:   cd00-2g=172 cd00-5g=157 cd01-2g=177 cd01-5g=190 agg=696
+MODE=gre-plain ipsec=off DOWN: cd00-2g=47.1 cd00-5g=172 cd01-2g=45.8 cd01-5g=337 agg=602
+
+MODE=gre ipsec=off UP:   cd00-2g=171 cd00-5g=206 cd01-2g=161 cd01-5g=210 agg=748
+MODE=gre ipsec=off DOWN: cd00-2g=39.3 cd00-5g=260 cd01-2g=39.2 cd01-5g=264 agg=602
+
+MODE=local_breakout ipsec=off UP:   cd00-2g=191 cd00-5g=164 cd01-2g=179 cd01-5g=240 agg=774
+MODE=local_breakout ipsec=off DOWN: cd00-2g=48.4 cd00-5g=269 cd01-2g=48.7 cd01-5g=285 agg=651
+
+MODE=vxlan ipsec=ON UP:   cd00-2g=68.9 cd00-5g=65.8 cd01-2g=84.3 cd01-5g=132 agg=351
+MODE=vxlan ipsec=ON DOWN: cd00-2g=38.0 cd00-5g=60.1 cd01-2g=39.7 cd01-5g=64.9 agg=203
+
+MODE=gre-plain ipsec=ON UP:   cd00-2g=60.1 cd00-5g=76.5 cd01-2g=91.5 cd01-5g=142 agg=370
+MODE=gre-plain ipsec=ON DOWN: cd00-2g=34.7 cd00-5g=157 cd01-2g=33.1 cd01-5g=179 agg=404
+
+MODE=gre ipsec=ON UP:   cd00-2g=76.3 cd00-5g=115 cd01-2g=73.3 cd01-5g=104 agg=369
+MODE=gre ipsec=ON DOWN: cd00-2g=35.4 cd00-5g=144 cd01-2g=35.3 cd01-5g=192 agg=407
+
+MODE=local_breakout ipsec=ON UP:   cd00-2g=199 cd00-5g=219 cd01-2g=172 cd01-5g=205 agg=795
+MODE=local_breakout ipsec=ON DOWN: cd00-2g=54.2 cd00-5g=294 cd01-2g=55.1 cd01-5g=285 agg=688

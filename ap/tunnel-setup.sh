@@ -154,6 +154,11 @@ cleanup_extras() {
         gre|gre-plain)
             ip link del vxlan100 2>/dev/null
             ;;
+        local_breakout)
+            ip link del vxlan100 2>/dev/null
+            ip link del gre100 2>/dev/null
+            ip link del gre101 2>/dev/null
+            ;;
     esac
 }
 
@@ -165,6 +170,14 @@ case "$1" in
         ip link del vxlan100 2>/dev/null
         ip link del gre100 2>/dev/null
         ip link del gre101 2>/dev/null
+        ;;
+    local_breakout)
+        cleanup_extras local_breakout
+        # Local breakout: client frames egress the AP's local LAN (VLAN 5).
+        # The wifi ifaces belong to br-lan, not the tunnel bridge.
+        for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
+            ip link set "$w" master br-lan 2>/dev/null
+        done
         ;;
     vxlan|ipsec)
         cleanup_extras vxlan
