@@ -282,9 +282,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let Some(ip) = stored_ip else {
                 return error_response("400 Bad Request", "ipv4 or ipv6 required");
             };
+            // The AP's identity is its certificate CN (e.g. "u6plus-01") —
+            // stable across DHCP changes, unlike its current IP.
+            let ap_id = match client_cn {
+                Some(cn) => cn.to_string(),
+                None => ap_ip.to_string(),
+            };
             store.set_local(
                 StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
-                serde_json::json!(ap_ip.to_string()),
+                serde_json::json!(ap_id),
                 expires,
             );
             // The binding lives in the user table only. The kernel FDB is

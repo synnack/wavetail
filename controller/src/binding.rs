@@ -59,16 +59,8 @@ fn sync_neigh_bindings_blocking(store: &crate::StateStore) {
         }
         let expires = Some(now + 3_600_000);
         store.set_local(
-            crate::StateKey::UserField { client: mac.clone(), field: "ipv4".into() },
+            crate::StateKey::UserField { client: mac, field: "ipv4".into() },
             serde_json::json!(ip),
-            expires,
-        );
-        // Record that this controller's edge sees the client (the "ap" field
-        // in the user table normally names the owning AP's tunnel IP; the
-        // controller's own tunnel IP is the closest truth it has).
-        store.set_local(
-            crate::StateKey::UserField { client: mac, field: "ap".into() },
-            serde_json::json!("controller-edge"),
             expires,
         );
     }
