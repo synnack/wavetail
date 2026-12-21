@@ -183,35 +183,16 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
 
 /// Idempotently ensure the vxlan100 FDB contains exactly the desired
 /// permanent entries (one per AP). Never touches learned entries.
+/// Ensure an FDB bootstrap entry exists for every AP this controller
+/// serves (so the AP's ARP for the controller's tunnel IP gets answered
+/// before any learning happens). Never DELETE entries: FRR (evpn) owns
+/// the vxlan100 FDB and re-adds remote VTEPs; deleting them just makes
+/// FRR re-add them and fights the dataplane.
 fn ensure_vxlan_fdb(ap_ips: &[String]) {
-    eprintln!("ensure_vxlan_fdb: desired={:?}", ap_ips);
-    let mut desired: Vec<String> = ap_ips.to_vec();
-
-    // Remove stale permanent entries pointing at unknown dsts
-    let out = Command::new("bridge").args(["fdb", "show", "dev", "vxlan100"]).output();
-    if let Ok(o) = out {
-        let txt = String::from_utf8_lossy(&o.stdout).to_string();
-        for line in txt.lines() {
-            if let Some(idx) = line.find("dst ") {
-                let dst = line[idx + 4..].split_whitespace().next().unwrap_or("");
-                if !desired.iter().any(|d| d == dst) {
-                    // NOTE: the del MUST include 'self' — without it the
-                    // kernel returns success but deletes nothing (permanent
-                    // entries were created with self). This silent no-op is
-                    // why stale FDB entries accumulated.
-                    let _ = Command::new("bridge")
-                        .args(["fdb", "del", "00:00:00:00:00:00", "dev", "vxlan100", "dst", dst, "self"])
-                        .status();
-                }
-                desired.retain(|d| d != dst);
-            }
-        }
-    }
-    // Add missing
-    eprintln!("ensure_vxlan_fdb: after del pass, to_add={:?}", desired);
-    for d in desired {
+    for ap in ap_ips {
+        if ap.is_empty() { continue; }
         let _ = Command::new("bridge")
-            .args(["fdb", "append", "00:00:00:00:00:00", "dev", "vxlan100", "dst", &d, "self", "permanent"])
+            .args(["fdb", "append", "00:00:00:00:00:00", "dev", "vxlan100", "dst", ap, "self", "permanent"])
             .status();
     }
 }
@@ -270,12 +251,12 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             run_cmd(&cmd);
         }
 
-        // Phase 1b: FDB points only at the primary AP (first desired).
-        // Dual-homing without ESI-LAG on unbonded links = loop.
+        // Phase 1b: the controller's vxlan100 FDB lists every AP it serves
+        // (each AP encapsulates toward this controller; bootstrapping ARP
+        // needs the reverse path too). The LOOP constraint is on the AP
+        // side: the AP must not bridge two tunnels to two controllers.
         if mode.uses_vxlan() {
-            let primary = ap_ips.first().cloned().unwrap_or_default();
-            let one = if primary.is_empty() { Vec::new() } else { vec![primary] };
-            ensure_vxlan_fdb(&one);
+            ensure_vxlan_fdb(&ap_ips);
         }
 
         // Phase 2: IPsec — provision or terminate via vici.
