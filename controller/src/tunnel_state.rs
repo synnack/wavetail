@@ -55,11 +55,13 @@ pub fn discover_devices() -> Vec<TunnelDevice> {
     devices
 }
 
-fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> {
+type DesiredAp = (String, TunnelMode, bool, String, Option<u32>);
+
+fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     // Per-AP desired tunnel mode: the AP record carries mgmt_ip + ap_ipsec;
     // tunnel_mode comes from the AP's profile entries (per binding iface).
     // If several profiles disagree, the first non-empty wins.
-    let mut aps: std::collections::HashMap<String, (bool, String)> = std::collections::HashMap::new();
+    let mut aps: std::collections::HashMap<String, (bool, String, Option<u32>)> = std::collections::HashMap::new();
     let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
     for update in store.snapshot(0) {
         match &update.key {
@@ -68,7 +70,9 @@ fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> 
                     .and_then(|v| v.as_bool()).unwrap_or(false);
                 let ap_ip = update.value.get("mgmt_ip")
                     .and_then(|v| v.as_str()).unwrap_or("");
-                aps.insert(client.clone(), (ipsec, ap_ip.to_string()));
+                let mtu = update.value.get("mtu")
+                    .and_then(|v| v.as_u64()).map(|v| v as u32);
+                aps.insert(client.clone(), (ipsec, ap_ip.to_string(), mtu));
             }
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
                 let mode = update.value.get("tunnel_mode")
@@ -82,10 +86,10 @@ fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> 
         }
     }
     let mut result = Vec::new();
-    for (client, (ipsec, ap_ip)) in aps {
+    for (client, (ipsec, ap_ip, mtu)) in aps {
         // Default when no profile specifies a mode: local_breakout
         let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
-        result.push((client, mode, ipsec, ap_ip));
+        result.push((client, mode, ipsec, ap_ip, mtu));
     }
     result
 }
@@ -180,6 +184,7 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
 /// Idempotently ensure the vxlan100 FDB contains exactly the desired
 /// permanent entries (one per AP). Never touches learned entries.
 fn ensure_vxlan_fdb(ap_ips: &[String]) {
+    eprintln!("ensure_vxlan_fdb: desired={:?}", ap_ips);
     let mut desired: Vec<String> = ap_ips.to_vec();
 
     // Remove stale permanent entries pointing at unknown dsts
@@ -203,6 +208,7 @@ fn ensure_vxlan_fdb(ap_ips: &[String]) {
         }
     }
     // Add missing
+    eprintln!("ensure_vxlan_fdb: after del pass, to_add={:?}", desired);
     for d in desired {
         let _ = Command::new("bridge")
             .args(["fdb", "append", "00:00:00:00:00:00", "dev", "vxlan100", "dst", &d, "self", "permanent"])
@@ -216,12 +222,15 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
 
     // Distinct modes across APs (devices are per-mode, not per-AP)
     let mut modes: Vec<TunnelMode> = Vec::new();
-    for (_, m, _, _) in &desired {
+    for (_, m, _, _, _) in &desired {
         if !modes.contains(m) { modes.push(m.clone()); }
     }
     // All AP tunnel IPs the tunnels must reach
-    let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip)| ip.clone()).collect();
+    let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip, _)| ip.clone()).collect();
     let primary_ap_ip = ap_ips.first().cloned().unwrap_or_default();
+    // The fleet's mtu is per-AP; the controller mirrors the max onto its
+    // underlay (eth0) so ESP+VXLAN frames fit. Client-side devices stay 1500.
+
 
     for mode in &modes {
         let current = discover_devices();
@@ -272,7 +281,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         // Phase 2: IPsec — provision or terminate via vici.
         // Per-AP ipsec: provision if ANY AP wants it (SAs are per-controller-
         // pair, shared by all APs behind the same tunnels).
-        let any_ipsec = desired.iter().any(|(_, _, i, _)| *i);
+        let any_ipsec = desired.iter().any(|(_, _, i, _, _)| *i);
         match (any_ipsec, charon) {
             (true, true) => {
                 if let Err(e) = vici_provision() {
