@@ -254,9 +254,12 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             run_cmd(&cmd);
         }
 
-        // Phase 1b: keep the FDB exactly matching desired peers
+        // Phase 1b: FDB points only at the primary AP (first desired).
+        // Dual-homing without ESI-LAG on unbonded links = loop.
         if mode.uses_vxlan() {
-            ensure_vxlan_fdb(&ap_ips);
+            let primary = ap_ips.first().cloned().unwrap_or_default();
+            let one = if primary.is_empty() { Vec::new() } else { vec![primary] };
+            ensure_vxlan_fdb(&one);
         }
 
         // Phase 2: IPsec — provision or terminate via vici.

@@ -84,11 +84,19 @@ create_gre() {
 
 # Ensure the vxlan FDB has entries for the given controller IPs
 ensure_vxlan_fdb() {
-    shift # skip vni
-    for ctl in "$@"; do
-        [ -n "$ctl" ] || continue
-        bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $ctl" || \
-            bridge fdb append 00:00:00:00:00:00 dst "$ctl" dev vxlan100 2>/dev/null
+    # ONLY the primary controller gets an FDB entry. A dual-homed AP
+    # (bridged) with tunnels to two unbonded controllers is a broadcast
+    # loop unless the controllers run ESI-LAG — which they don't. The
+    # standby stays cold (no FDB entry, no forwarding) until failover
+    # re-runs this script with the roles swapped.
+    local vni="$1"; shift
+    local primary="$1"
+    [ -n "$primary" ] || return 0
+    bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $primary" || \
+        bridge fdb append 00:00:00:00:00:00 dst "$primary" dev vxlan100 2>/dev/null
+    # Remove any other permanent entries (stale/loop-forming)
+    for dst in $(bridge fdb show dev vxlan100 2>/dev/null | grep "dst " | grep "00:00:00:00:00:00" | awk '{print $NF}'); do
+        [ "$dst" = "$primary" ] || bridge fdb del 00:00:00:00:00:00 dev vxlan100 dst "$dst" 2>/dev/null
     done
 }
 
