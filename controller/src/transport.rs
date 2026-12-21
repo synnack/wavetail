@@ -246,13 +246,29 @@ pub async fn run_peer_client(
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
+        // Resolve, preferring IPv6 (our rule: IPv6 everywhere when available;
+        // IPv4 is the tunnel-transport fallback). lookup_host returns A first
+        // for dual-stack names, so scan for the v6 address and fall back.
         let peer_addr = match tokio::net::lookup_host(peer).await {
-            Ok(mut addrs) => match addrs.next() {
+            Ok(addrs) => match addrs.into_iter().find(|a| a.is_ipv6()) {
                 Some(addr) => addr,
                 None => {
-                    eprintln!("peer: no addresses for {peer}");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
+                    eprintln!("peer: no IPv6 address for {peer}, falling back to IPv4");
+                    match tokio::net::lookup_host(peer).await {
+                        Ok(a) => match a.into_iter().next() {
+                            Some(addr) => addr,
+                            None => {
+                                eprintln!("peer: no addresses for {peer}");
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("peer: lookup {peer} failed: {e}");
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                    }
                 }
             },
             Err(e) => {
