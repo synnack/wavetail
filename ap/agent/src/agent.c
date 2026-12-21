@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1640,6 +1641,46 @@ static void bindings_fast_cb(struct uloop_timeout *timer)
 	poll_bindings();
 }
 
+/* ---- pstore crash-log upload ----
+ * After a panic the kernel leaves dmesg-ramoops-* in /sys/fs/pstore. The
+ * logd ring dies with the box, so those lines NEVER reach the OTLP logs
+ * pipeline — ship them to the controller at boot, then clear them so the
+ * next panic starts clean. */
+static void upload_pstore(void)
+{
+	DIR *d = opendir("/sys/fs/pstore");
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (strncmp(e->d_name, "dmesg-ramoops", 13) != 0) continue;
+		char path[300];
+		snprintf(path, sizeof(path), "/sys/fs/pstore/%s", e->d_name);
+		FILE *f = fopen(path, "rb");
+		if (!f) continue;
+		static char body[256 * 1024];
+		size_t n = fread(body, 1, sizeof(body) - 1, f);
+		fclose(f);
+		if (n == 0) continue;
+		body[n] = 0;
+		for (int i = 0; i < g_cfg.controller_count; i++) {
+			size_t len = 0;
+			char *resp = https_request(g_cfg.controllers[i], "POST",
+						   "/v1/agent/pstore", body, n,
+						   g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+			if (resp) {
+				fprintf(stderr, "pstore uploaded %s (%zu bytes)\n", e->d_name, n);
+				free(resp);
+				/* remove only after at least one controller accepted it */
+				char del[320];
+				snprintf(del, sizeof(del), "rm -f %s", path);
+				system(del);
+				break;
+			}
+		}
+	}
+	closedir(d);
+}
+
 int main(int argc, char **argv)
 {
 	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/agent.conf";
@@ -1648,6 +1689,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	uloop_init();
+	upload_pstore();
 	g_ubus = ubus_connect(NULL);
 	if (!g_ubus) {
 		fprintf(stderr, "ubus unavailable\n");

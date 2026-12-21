@@ -236,6 +236,25 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 }),
             )
         }
+        ("POST", "/v1/agent/pstore") => {
+            // Crash log upload from an AP's boot (ramoops dump). Body is raw
+            // text; store under /var/lib/wifictl/pstore/ named by AP + time.
+            if client_cn.is_none() {
+                return error_response("403 Forbidden", "client certificate CN required");
+            }
+            let cn = client_cn.unwrap().to_string();
+            let dir = "/var/lib/wifictl/pstore";
+            let _ = std::fs::create_dir_all(dir);
+            let fname = format!(
+                "{dir}/{}-{}.log",
+                cn.replace(['/', ':'], "_"),
+                now_ms()
+            );
+            match std::fs::write(&fname, body) {
+                Ok(_) => response("200 OK", &serde_json::json!({"ok": true, "file": fname})),
+                Err(e) => error_response("500 Internal Server Error", &e.to_string()),
+            }
+        }
         ("POST", "/v1/agent/binding") => {
             if client_cn.is_none() {
                 return error_response("403 Forbidden", "client certificate CN required");

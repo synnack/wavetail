@@ -32,7 +32,7 @@ min_rate_5g = 24
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "vxlan"
+tunnel_mode = "local_breakout"
 htmode = "HE40"
 dtim_period = 5
 
@@ -40,14 +40,14 @@ dtim_period = 5
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "vxlan"
+tunnel_mode = "local_breakout"
 htmode = "HE80"
 dtim_period = 5
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "vxlan"
+tunnel_mode = "local_breakout"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
