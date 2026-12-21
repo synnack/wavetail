@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => "/etc/wifictl/controller.toml".to_string(),
     };
     let cfg = load_config(&config_path)?;
+    let fleet_path = cfg.fleet_path.clone().unwrap_or_else(|| "/etc/wifictl/fleet.toml".to_string());
 
     let listen: SocketAddr = cfg.listen.parse()?;
     let api_listen: SocketAddr = cfg.api_listen.parse()?;
@@ -69,8 +70,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let api_store = store.clone();
+    let fleet_path_for_api = fleet_path.clone();
     tokio::spawn(async move {
-        if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store).await {
+        let lan_ip_for_api = wifictl_core::tunnel_state::discover_lan_ip()
+            .unwrap_or_else(|| "10.255.5.44".to_string());
+        if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store, fleet_path_for_api, lan_ip_for_api).await {
             eprintln!("api server error: {e}");
         }
     });
@@ -152,7 +156,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         // Load fleet after state so ap_info (hardware facts) is available
         // for profile resolution
-        if let Some(fleet_path) = cfg.fleet_path.clone() {
+        if !fleet_path.is_empty() {
             match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
                 Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path}"),
                 Err(e) => eprintln!("fleet load error: {e}"),
@@ -161,7 +165,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     } else {
         // No ClickHouse — still load fleet for AP identity/policy
-        if let Some(fleet_path) = cfg.fleet_path.clone() {
+        if !fleet_path.is_empty() {
             match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
                 Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path} (no ClickHouse, profiles unresolved)"),
                 Err(e) => eprintln!("fleet load error: {e}"),

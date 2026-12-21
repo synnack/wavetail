@@ -354,6 +354,8 @@ async fn handle_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     store: Arc<StateStore>,
+    fleet_path: String,
+    lan_ip: String,
 ) {
     let Ok(mut tls) = acceptor.accept(stream).await else {
         return;
@@ -367,6 +369,16 @@ async fn handle_conn(
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let response = match read_request(&mut tls).await {
+        Ok((method, path, body)) if path == "/v1/admin/reload" && method == "POST" && is_admin => {
+            let result = crate::fleet::load_fleet(&fleet_path, &store).await;
+            match result {
+                Ok(_) => {
+                    crate::tunnel_state::reconcile(&store, &lan_ip).await;
+                    response("200 OK", &serde_json::json!({"status": "reloaded"}))
+                }
+                Err(e) => error_response("500 Internal Server Error", &e),
+            }
+        }
         Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin, cn.as_deref(), peer_ip).await,
         Err(e) => error_response("400 Bad Request", e),
     };
@@ -381,14 +393,18 @@ pub async fn run_api_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
     store: Arc<StateStore>,
+    fleet_path: String,
+    lan_ip: String,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     loop {
         let (tcp, _) = listener.accept().await?;
         let acceptor = acceptor.clone();
         let store = store.clone();
+        let fleet_path = fleet_path.clone();
+        let lan_ip = lan_ip.clone();
         tokio::spawn(async move {
-            handle_conn(tcp, acceptor, store).await;
+            handle_conn(tcp, acceptor, store, fleet_path, lan_ip).await;
         });
     }
 }

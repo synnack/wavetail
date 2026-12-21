@@ -92,25 +92,32 @@ ensure_vxlan_fdb() {
     done
 }
 
-# Check if a vxlan100 exists with the given VNI and controller peers
+# Check if a vxlan100 exists with the given VNI and controller peers,
+# AND is a bridge port in br100. netifd can rebuild the device at boot
+# leaving it unbridged (RX "otherhost" drops) — membership must be checked
+# so the agent re-asserts it instead of no-op'ing.
 vxlan_matches() {
     local vni="$1"; shift
     ip link show vxlan100 >/dev/null 2>&1 || return 1
     ip -d link show vxlan100 2>/dev/null | grep -q "vxlan id $vni " || return 1
+    [ -d /sys/class/net/vxlan100/brport ] || return 1
     for ctl in "$@"; do
         bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $ctl" || return 1
     done
     return 0
 }
 
-# Check if a gretap pair exists with the given remote IPs
+# Check if a gretap pair exists with the given remote IPs,
+# AND is a bridge port in br100 (same netifd rebuild hazard).
 gre_matches() {
     local ctl1="$1" ctl2="$2"
     ip link show gre100 >/dev/null 2>&1 || return 1
     ip -d link show gre100 2>/dev/null | grep -q "remote $ctl1 " || return 1
+    [ -d /sys/class/net/gre100/brport ] || return 1
     if [ -n "$ctl2" ]; then
         ip link show gre101 >/dev/null 2>&1 || return 1
         ip -d link show gre101 2>/dev/null | grep -q "remote $ctl2 " || return 1
+        [ -d /sys/class/net/gre101/brport ] || return 1
     fi
     return 0
 }

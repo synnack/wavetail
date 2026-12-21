@@ -916,13 +916,34 @@ rollback:
 	return -1;
 }
 
+static int tunnel_setup_for_mode(const char *mode, bool teardown_first);
+
 /// Set up or tear down tunnel interfaces based on tunnel_mode.
 /// Modes: local_breakout (no tunnel), vxlan, ipsec, gre.
 static int apply_tunnel_mode(const char *mode)
 {
+	if (strcmp(g_active_tunnel_mode, mode) != 0)
+		g_active_tunnel_mode[0] = 0; /* force the path below to run */
+	return tunnel_setup_for_mode(mode, true);
+}
+
+/// Idempotently re-assert the current mode's tunnel config WITHOUT a
+/// teardown. tunnel-setup's *_matches() checks include bridge membership,
+/// so this heals drift (e.g. netifd rebuilding a device unbridged at boot)
+/// without disrupting a healthy tunnel.
+static void reassert_tunnel_mode(void)
+{
+	if (!g_active_tunnel_mode[0] ||
+	    strcmp(g_active_tunnel_mode, "local_breakout") == 0)
+		return;
+	tunnel_setup_for_mode(g_active_tunnel_mode, false);
+}
+
+/// Build the controller IP list and run tunnel-setup for the mode.
+/// teardown_first: only on a real mode change (destroys existing tunnels).
+static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
+{
 	char cmd[512];
-	if (strcmp(g_active_tunnel_mode, mode) == 0)
-		return 0; // no change
 
 	// Determine controller IPs from agent config. URLs look like
 	// "https://10.255.5.44:7444" — strip scheme and port. DNS names are
@@ -944,8 +965,10 @@ static int apply_tunnel_mode(const char *mode)
 		memcpy(ip2, h, n); ip2[n] = 0;
 	}
 
-	// Teardown first (destroys any existing tunnels)
-	(void)system("/usr/sbin/tunnel-setup teardown");
+	// Teardown only on a real mode change (destroys any existing tunnels);
+	// a periodic re-assert must be non-destructive.
+	if (teardown_first)
+		(void)system("/usr/sbin/tunnel-setup teardown");
 
 	if (strcmp(mode, "local_breakout") == 0) {
 		// No tunnel
@@ -961,7 +984,8 @@ static int apply_tunnel_mode(const char *mode)
 	}
 
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
-	fprintf(stderr, "tunnel mode set to %s\n", mode);
+	if (teardown_first)
+		fprintf(stderr, "tunnel mode set to %s\n", mode);
 	return 0;
 }
 
@@ -1490,9 +1514,16 @@ static void bfd_timer_cb(struct uloop_timeout *timer)
 
 static void desired_timer_cb(struct uloop_timeout *timer)
 {
+	static int reassert_counter;
 	poll_desired();
 	poll_bindings();
 	poll_eapol();
+	// Every 10th poll (~5 min): idempotently re-assert the tunnel config
+	// so bridge membership survives netifd device rebuilds.
+	if (++reassert_counter >= 10) {
+		reassert_counter = 0;
+		reassert_tunnel_mode();
+	}
 	int interval = g_cfg.poll_interval_s > 0 ? g_cfg.poll_interval_s : 30;
 	uloop_timeout_set(timer, interval * 1000);
 }
