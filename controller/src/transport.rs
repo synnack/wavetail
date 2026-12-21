@@ -230,6 +230,20 @@ pub async fn run_peer_server(
     }
 }
 
+/// Resolve the peer to a socket address, preferring IPv6 (AAAA) and falling
+/// back to IPv4 only when no v6 address exists.
+async fn resolve_peer(peer: &str) -> std::io::Result<SocketAddr> {
+    let addrs = tokio::net::lookup_host(peer).await?;
+    if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv6()) {
+        return Ok(addr);
+    }
+    let addrs = tokio::net::lookup_host(peer).await?;
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no addresses for {peer}")))
+}
+
 /// Connect to the peer, send snapshot/live updates, and receive replies.
 pub async fn run_peer_client(
     peer: &str,
@@ -240,6 +254,11 @@ pub async fn run_peer_client(
 ) -> std::io::Result<()> {
     let server_name = ServerName::try_from(peer_name.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // Cache the resolved peer address: heartbeats fire every few seconds and
+    // must not hit the resolver each time. Re-resolve only after repeated
+    // connect failures (the peer may have moved).
+    let mut cached_addr: Option<SocketAddr> = None;
+    let mut fail_streak: u32 = 0;
     loop {
         if !joined.load(Ordering::SeqCst) && !ntp_synced() {
             eprintln!("peer: waiting for chrony NTP sync before first join");
@@ -249,42 +268,31 @@ pub async fn run_peer_client(
         // Resolve, preferring IPv6 (our rule: IPv6 everywhere when available;
         // IPv4 is the tunnel-transport fallback). lookup_host returns A first
         // for dual-stack names, so scan for the v6 address and fall back.
-        let peer_addr = match tokio::net::lookup_host(peer).await {
-            Ok(addrs) => match addrs.into_iter().find(|a| a.is_ipv6()) {
-                Some(addr) => addr,
-                None => {
-                    eprintln!("peer: no IPv6 address for {peer}, falling back to IPv4");
-                    match tokio::net::lookup_host(peer).await {
-                        Ok(a) => match a.into_iter().next() {
-                            Some(addr) => addr,
-                            None => {
-                                eprintln!("peer: no addresses for {peer}");
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                                continue;
-                            }
-                        },
-                        Err(e) => {
-                            eprintln!("peer: lookup {peer} failed: {e}");
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            continue;
-                        }
-                    }
+        let peer_addr = match cached_addr {
+            Some(addr) if fail_streak < 3 => addr,
+            _ => match resolve_peer(peer).await {
+                Ok(addr) => {
+                    cached_addr = Some(addr);
+                    fail_streak = 0;
+                    addr
+                }
+                Err(e) => {
+                    eprintln!("peer: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
                 }
             },
-            Err(e) => {
-                eprintln!("peer: lookup {peer} failed: {e}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
         };
         let tcp = match TcpStream::connect(peer_addr).await {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("peer: connect {peer_addr} failed: {e}");
+                fail_streak += 1; // force re-resolve after 3 consecutive failures
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
+        fail_streak = 0;
         // Detect half-open connections quickly instead of hanging for the
         // kernel's default retransmit window (can be 15+ minutes).
         let ka = socket2::TcpKeepalive::new()
