@@ -250,7 +250,11 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             run_cmd(&cmd);
         }
         if mode.uses_gre() && !has_gre {
-            let cmd = format!("ip link add gre-36 type gretap local {my_lan_ip} remote {primary_ap_ip} && ip link set gre-36 up");
+            // gre-36 is a br100 PORT on the controller side — allowed only
+            // because the AP tears down vxlan100 in gre mode and tunnels to
+            // exactly one controller (no dual-homing loop). The tunnel IP
+            // (10.255.100.x/24) lives on br100.
+            let cmd = format!("ip link add gre-36 type gretap local {my_lan_ip} remote {primary_ap_ip} && ip link set gre-36 master br100 && ip link set gre-36 up");
             run_cmd(&cmd);
         }
 
