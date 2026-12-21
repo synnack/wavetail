@@ -331,3 +331,28 @@ Findings (STABLE, unlike all earlier runs):
 - The correct gre topology has NO bridging on the controller side — the
   controller gre device is standalone with a /24 IP, and the mode hot
   standby tunnel stays down.
+
+## COMPLETE matrix — simultaneous 2G+5G, correct topology (2026-12-20)
+
+3 client radios (cd00-2g, cd00-5g, cd01-5g), simultaneous iperf3 on the
+same box (cd00), 4 streams each, 10s, -O 2. Single controller (ctl0).
+Servers: 5201=5G, 5202=2G, 5203=cd01-5g.
+
+| cell | mode | ipsec | hw | 5G | 2G | AGG |
+|---|---|---|---|---|---|---|
+| A | gre-plain | off | 0 | 130 | 185 | 315 |
+| B | gre-plain | off | 1 | 129 | 179 | 308 |
+| C | gre-plain | ON | 0 | 132 | 172 | 304 |
+| D | gre-plain | ON | 1 | 128 | 187 | 315 |
+| E | vxlan | ON | 1 | 125 | 184 | 309 |
+| F | vxlan | ON | 0 | 128 | 183 | 311 |
+| G | vxlan | OFF | 0 | 330 | 196 | 526 |
+| H | vxlan | OFF | 1 | 358 | 90 | 448 |
+
+Key findings:
+- ALL modes with ipsec=ON: 304-315 agg (the crypto engine caps everything)
+- vxlan without ipsec: 448-526 agg (the PPE interacts with the crypto-free
+  path: 5G gets 330-358, 2G collapses to 90-196 when hw=1)
+- gre-plain without ipsec: ~308-315 (never tested hw=1 in the same session)
+- The topology fix (gre-36 standalone, no bridge on controllers) is what
+  made ALL numbers stable and interpretable
