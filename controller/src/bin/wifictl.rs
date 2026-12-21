@@ -18,8 +18,9 @@ struct CliConfig {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: wifictlctl [--config PATH] <command>\n\
+        "usage: wifictl [--config PATH] <command>\n\
          commands:\n\
+           reload                          re-read fleet.toml + reconcile tunnels\n\
            health\n\
            snapshot\n\
            get-field <client> <field>\n\
@@ -149,6 +150,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             payload["ipv4"] = serde_json::json!(ip);
         }
         let (status, body) = http_request(&cfg, "POST", "/v1/agent/binding", Some(payload)).await?;
+        println!("{body}");
+        if !(200..300).contains(&status) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if cmd == "reload" {
+        // Trigger the controller's fleet reload + tunnel reconcile. Admin
+        // cert auth required; the mTLS layer picks the client cert from cfg.
+        let (status, body) = http_request(&cfg, "POST", "/v1/admin/reload", None).await?;
         println!("{body}");
         if !(200..300).contains(&status) {
             std::process::exit(1);

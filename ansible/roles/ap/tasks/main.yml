@@ -122,6 +122,6 @@
   changed_when: false
 
 - name: Push ap_info to controller registry
-  ansible.builtin.raw: /usr/local/bin/wifictlctl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
+  ansible.builtin.raw: /usr/local/bin/wifictl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
   delegate_to: "{{ groups['controllers'][0] }}"
   changed_when: true

@@ -19,7 +19,7 @@ docs remain the target architecture.
     (`ReplacingMergeTree`) and loaded at startup;
   - mTLS admin API on `:7444` with controller-certificate role check; AP certs
     may call `/health` and `/v1/pmk/get` only;
-  - `wifictlctl` CLI for health/snapshot/get/set/expire plus debug views with a
+  - `wifictl` CLI for health/snapshot/get/set/expire plus debug views with a
   consistent pattern — `<cmd> [prefix]` lists everything on no arg and filters
   on a prefix arg: `ap [name]` / `profiles` (alias), `bindings`, `presence`,
   `pmk [client-prefix]` (all filtered from the snapshot).
@@ -67,7 +67,7 @@ docs remain the target architecture.
   (`ap_bridge`, `ap_vxlan_if`, `ap_vni`, `ap_binding_iface`), defaulting to
   `br100`/`vxlan100`/100 so per-site layouts can differ without forking
   templates.
-- EVPN client binding registry API/CLI: `wifictlctl binding-add` (and
+- EVPN client binding registry API/CLI: `wifictl binding-add` (and
   `POST /v1/agent/binding` for AP/admin certs) stores MAC/IP/AP state, programs
   local FDB/neighbor entries on the controller registry port, and FRR
   originates Type-2 MAC/IP routes to the peer controller, which installs
@@ -132,7 +132,7 @@ docs remain the target architecture.
     `u6plus-01`. Full profile/radio model, health gates, and broader rollback
     are still pending;
   - enterprise BSS configured for hostapd RADIUS DAS (`radius_das_port=3799`,
-    controller0 client/secret); `wifictlctl disconnect` sends RFC 5176
+    controller0 client/secret); `wifictl disconnect` sends RFC 5176
     Disconnect-Request and verifies the hostapd response (unknown MAC returns
     Disconnect-NAK/Error-Cause 503 in the lab). Actual connected-client
     disconnect and CoA/VLAN/HS20 policy changes still need a real client test.

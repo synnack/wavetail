@@ -1,12 +1,16 @@
 // Controller tunnel state machine - event-driven reconcile.
 // Triggered by wifictl reload (API POST /v1/admin/reload).
-// Uses vici for IPsec, netlink for tunnel devices.
+// IPsec via vici (rustici, direct unix socket) — no CLI parsing.
+// Tunnel devices via iproute2 commands (netlink wrapper would be better).
 
-use serde_json::Value;
+use rustici::client::Client;
+use rustici::wire::Message;
 use std::process::Command;
 use std::sync::Arc;
 
 use crate::StateStore;
+
+const VICI_SOCKET: &str = "/var/run/charon.vici";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TunnelMode {
@@ -89,14 +93,86 @@ pub fn discover_lan_ip() -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+// ---------------------------------------------------------------------------
+// vici (rustici) — IPsec control plane. Synchronous client used from the
+// async reconcile via spawn_blocking.
+// ---------------------------------------------------------------------------
+
+/// Is charon reachable via vici?
+fn charon_alive() -> bool {
+    Client::connect(VICI_SOCKET).is_ok()
+}
+
+/// Gracefully terminate the named IKE SAs via vici. No-op if charon is down.
+fn vici_terminate(ike: &str) -> Result<(), String> {
+    let mut cli = Client::connect(VICI_SOCKET).map_err(|e| e.to_string())?;
+    let req = Message::new().kv_str("ike", ike);
+    cli.call("terminate", &req).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Load connection definitions and credentials from the swanctl conf dir,
+/// then initiate the tunnel SAs. Errors are non-fatal for reconcile: the
+/// loop re-runs and retries.
+fn vici_provision() -> Result<(), String> {
+    let mut cli = Client::connect(VICI_SOCKET).map_err(|e| e.to_string())?;
+    // load-all re-reads creds + conns in one shot (strongSwan >= 5.9)
+    let resp = cli.call("load-all", &Message::new()).or_else(|_| {
+        // fall back to the split commands for older daemons
+        let mut cli2 = Client::connect(VICI_SOCKET).map_err(|e| e.to_string())?;
+        cli2.call("load-creds", &Message::new()).map_err(|e| e.to_string())?;
+        cli2.call("load-conns", &Message::new()).map_err(|e| e.to_string())
+    })?;
+    let _ = resp;
+    for child in ["vxlan-0", "vxlan-1"] {
+        let req = Message::new().kv_str("child", child);
+        let _ = cli.call("initiate", &req).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Sweep kernel xfrm state when charon is gone but kernel state remains.
+/// The orphaned SA/policy pair blackholes plain IPv4 — the exact failure
+/// mode that took down AP<->ctl0.
+fn sweep_orphaned_xfrm() {
+    let out = Command::new("ip").args(["xfrm", "state", "count"]).output();
+    let sad = out.ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let has_state = sad.lines().any(|l| l.contains("SAD") && {
+        let n = l.split_whitespace().last().and_then(|x| x.parse::<u32>().ok());
+        n.unwrap_or(0) > 0
+    });
+    if has_state {
+        eprintln!("tunnel-state: charon down with kernel xfrm state — flushing orphans");
+        let _ = Command::new("ip").args(["xfrm", "state", "flush"]).status();
+        let _ = Command::new("ip").args(["xfrm", "policy", "flush"]).status();
+    }
+}
+
 pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     let desired = desired_state(store);
+    let store = store.clone();
+    let my_lan_ip = my_lan_ip.to_string();
+    // vici client is blocking; keep the async runtime unblocked.
+    tokio::task::spawn_blocking(move || {
+        reconcile_blocking(&store, &my_lan_ip)
+    })
+    .await
+    .map_err(|e| format!("reconcile join: {e}"))?
+}
+
+fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
+    let desired = desired_state(store);
+    let charon = charon_alive();
+
     for (_ap_name, mode, ipsec, ap_ip) in &desired {
         let current = discover_devices();
         let has_bridge = current.iter().any(|d| d.name == "br100");
         let has_vxlan = current.iter().any(|d| d.name == "vxlan100");
         let has_gre = current.iter().any(|d| d.name == "gre-36");
 
+        // Phase 1: bring up new devices
         if mode.uses_bridge() && !has_bridge {
             run_cmd("ip link add br100 type bridge && ip link set br100 up");
         }
@@ -109,10 +185,24 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
             run_cmd(&cmd);
         }
 
-        if *ipsec {
-            run_cmd("swanctl --load-conns 2>/dev/null; swanctl --load-creds 2>/dev/null; swanctl --initiate --child vxlan-0 --ike ctl-0 2>/dev/null; swanctl --initiate --child vxlan-1 --ike ctl-1 2>/dev/null");
+        // Phase 2: IPsec — provision or terminate via vici
+        match (*ipsec, charon) {
+            (true, true) => {
+                if let Err(e) = vici_provision() {
+                    eprintln!("tunnel-state: vici provision failed: {e}");
+                }
+            }
+            (true, false) => {
+                eprintln!("tunnel-state: ap_ipsec desired but charon is down — kernel sweep will run");
+            }
+            (false, true) => {
+                if let Err(e) = vici_terminate("ctl-0") { eprintln!("vici terminate ctl-0: {e}"); }
+                if let Err(e) = vici_terminate("ctl-1") { eprintln!("vici terminate ctl-1: {e}"); }
+            }
+            (false, false) => {}
         }
 
+        // Phase 3: nomaster old devices from the bridge (graceful)
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link set vxlan100 nomaster 2>/dev/null");
         }
@@ -120,10 +210,12 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
             run_cmd("ip link set gre-36 nomaster 2>/dev/null");
         }
 
-        if !ipsec {
-            run_cmd("swanctl --terminate --ike ctl-0 2>/dev/null; swanctl --terminate --ike ctl-1 2>/dev/null");
+        // Phase 4: orphaned kernel xfrm (charon gone, state remains)
+        if !charon {
+            sweep_orphaned_xfrm();
         }
 
+        // Phase 5: delete old devices
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link del vxlan100");
         }
@@ -132,4 +224,25 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_predicates() {
+        assert!(TunnelMode::Vxlan.uses_bridge() && TunnelMode::Vxlan.uses_vxlan());
+        assert!(TunnelMode::GrePlain.uses_gre() && !TunnelMode::GrePlain.uses_vxlan());
+        assert!(!TunnelMode::LocalBreakout.uses_gre());
+        assert!(TunnelMode::from_str("gre-plain").is_some());
+        assert!(TunnelMode::from_str("bogus").is_none());
+    }
+
+    #[test]
+    fn discover_finds_loopback() {
+        // any Linux box has lo at minimum; kinds must not panic
+        let devs = discover_devices();
+        assert!(!devs.is_empty());
+    }
 }

@@ -501,6 +501,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustici"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ac9eee002e0914e396c86fc6ec668a43ff212678145fb33907cccf125f3c3e4"
+
+[[package]]
 name = "rustls"
 version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -872,6 +878,7 @@ dependencies = [
  "hmac",
  "md-5",
  "ring",
+ "rustici",
  "rustls",
  "rustls-pemfile",
  "serde",
