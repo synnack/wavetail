@@ -32,7 +32,7 @@ min_rate_5g = 24
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "local_breakout"
+tunnel_mode = "vxlan"
 htmode = "HE40"
 dtim_period = 5
 
@@ -40,14 +40,14 @@ dtim_period = 5
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "local_breakout"
+tunnel_mode = "vxlan"
 htmode = "HE80"
 dtim_period = 5
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "local_breakout"
+tunnel_mode = "vxlan"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
@@ -72,10 +72,6 @@ ap_ipsec = false
 [ap.uci]
 "system.led_blue.default" = "0"
 "system.led_white.default" = "1"
-# tunnel interface (br100) gets its IP from netifd — no manual ip addr
-# firewall: named zone + forwardings, all idempotent via uci
-"firewall.lan_forward.dest" = "+tunnel"
-"firewall.tunnel_forward.src" = "+tunnel"
 
 [[ap]]
 name = "cudy-00"
