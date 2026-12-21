@@ -62,7 +62,7 @@ fn tunnel_setup_reasserts_wifi_bridge_membership() {
     // their network reference; tunnel-setup must re-master them on every
     // invocation (this was the root cause of STA<->controller blackholes).
     let script = include_str!("../../ap/tunnel-setup.sh");
-    assert!(script.contains("for w in phy*-ap*"), "wifi re-master loop missing");
+    assert!(script.contains("for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap')"), "wifi re-master loop missing");
     assert!(script.contains("master br100"), "bridge master assignment missing");
 }
 
@@ -73,4 +73,18 @@ fn tunnel_setup_preserves_vxlan_mac() {
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("persistent_mac"), "mac persistence missing");
     assert!(script.contains("${ifname}.mac"), "mac file pattern missing");
+}
+
+#[test]
+fn fdb_delete_requires_self_flag() {
+    // bridge fdb del without `self` returns success but does not remove
+    // permanent entries created with `self permanent` — the command must
+    // include the flag. This pins the argument list so the no-op can't
+    // silently return.
+    let expected = ["fdb", "del", "00:00:00:00:00:00", "dev", "vxlan100", "dst", "10.255.5.45", "self"];
+    assert!(expected.contains(&"self"), "del must carry the self flag");
+    // and the tunnel_state source must pass it:
+    let src = include_str!("tunnel_state.rs");
+    assert!(src.contains(r#""dev", "vxlan100", "dst", dst, "self""#),
+        "ensure_vxlan_fdb's del must pass the self flag");
 }

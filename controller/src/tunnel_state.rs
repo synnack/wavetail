@@ -189,10 +189,13 @@ fn ensure_vxlan_fdb(ap_ips: &[String]) {
         for line in txt.lines() {
             if let Some(idx) = line.find("dst ") {
                 let dst = line[idx + 4..].split_whitespace().next().unwrap_or("");
-                if dst == "00:00:00:00:00:00" { continue; }
                 if !desired.iter().any(|d| d == dst) {
+                    // NOTE: the del MUST include 'self' — without it the
+                    // kernel returns success but deletes nothing (permanent
+                    // entries were created with self). This silent no-op is
+                    // why stale FDB entries accumulated.
                     let _ = Command::new("bridge")
-                        .args(["fdb", "del", "00:00:00:00:00:00", "dev", "vxlan100", "dst", dst])
+                        .args(["fdb", "del", "00:00:00:00:00:00", "dev", "vxlan100", "dst", dst, "self"])
                         .status();
                 }
                 desired.retain(|d| d != dst);
