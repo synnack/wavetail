@@ -356,3 +356,27 @@ Key findings:
 - gre-plain without ipsec: ~308-315 (never tested hw=1 in the same session)
 - The topology fix (gre-36 standalone, no bridge on controllers) is what
   made ALL numbers stable and interpretable
+
+## WED=Y results (partial — 2026-12-20/21)
+
+WED=Y was tested for vxlan mode only (gre cells blocked by degraded gre
+path after the module reload):
+
+| cell | mode | ipsec | hw | WED | 5G | 2G | AGG |
+|---|---|---|---|---|---|---|---|
+| I | vxlan | ON | 1 | Y | 106 | 80 | 186* |
+| J | vxlan | OFF | 1 | Y | 124 | 117 | 225* |
+
+*cd00-2g and cd01-5g measured separately (not simultaneous), so the AGG
+is an upper bound estimate.
+
+Conclusion: WED=Y is DETRIMENTAL for tunnel throughput on this AP.
+WED=N vxlan/no-ipsec: 526 agg. WED=Y vxlan/no-ipsec: ~225-466. WED=Y
+also destabilizes the gre path (confirmed the original finding).
+
+WED accelerates wifi-eth0 direct bridging (local_breakout only), but
+for tunneled traffic it adds overhead without benefit and corrupts
+the DMA state on module reload.
+
+Final recommendation: WED=N for all tunnel modes. The complete
+reference matrix is the WED=N table (cells A-H).
