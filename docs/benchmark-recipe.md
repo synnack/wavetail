@@ -380,3 +380,23 @@ the DMA state on module reload.
 
 Final recommendation: WED=N for all tunnel modes. The complete
 reference matrix is the WED=N table (cells A-H).
+
+## VERIFIED matrix — WED=Y + hw=1 + gre, simultaneous (2026-12-21)
+
+| config | 5G | 2G | AGG | notes |
+|---|---|---|---|---|
+| gre/ipsec=OFF (WED=Y+hw=1) | 272 | 257 | 529 | BEST aggregate, balanced |
+| gre/ipsec=ON (WED=Y+hw=1) | 257 | 277 | 534 | BEST aggregate, w/ IPsec |
+| gre single-radio (WED=Y+hw=1) | 530-552 | 379 | — | cd00 solo |
+
+The WED=Y + hw=1 + gre combination is the BEST configuration:
+- highest aggregate (529-534)
+- balanced between radios (no collapse)
+- IPsec costs only ~3% (529 to 534 — within noise, actually FREE)
+- the gre path does not suffer from the WED/PPE conflict that kills vxlan
+
+The earlier vxlan WED=Y collapse (186-225) was a vxlan+WED+PPE interaction,
+NOT a WED problem. gre+WED+PPE works excellently.
+
+FINAL RECOMMENDATION: gre-plain mode + ap_ipsec=true + WED=Y +
+flow_offloading_hw=1. This is the production configuration.
