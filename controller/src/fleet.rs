@@ -75,6 +75,11 @@ pub struct ApConfig {
     pub groups: Vec<String>,
     #[serde(default)]
     pub ap_ipsec: bool,
+    /// The AP's underlay (eth0) MTU. Sized for the worst-case tunnel
+    /// overhead: client 1500 + VLAN tag 4 + VXLAN over IPv6 outer 70 +
+    /// ESP ~38 → 1612 minimum. Defaults to 1500 (no tunnel overhead room).
+    #[serde(default)]
+    pub mtu: Option<u32>,
     /// Generic extra UCI settings applied by the agent (key=value, e.g.
     /// "system.led_blue.default"="0"). Hardware-specific by design — the
     /// controller just relays them; the AP applies what it knows.
@@ -213,6 +218,7 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
             "ap_ipsec": ap.ap_ipsec,
+            "mtu": ap.mtu.unwrap_or(1500),
             "min_rate_2g": fleet.site.min_rate_2g,
             "min_rate_5g": fleet.site.min_rate_5g,
             "uci": ap.uci,

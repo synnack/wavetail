@@ -1,4 +1,4 @@
-use crate::{binding, now_ms, StateKey, StateStore};
+use crate::{now_ms, StateKey, StateStore};
 use std::net::IpAddr;
 use std::str::FromStr;
 use serde::Deserialize;
@@ -136,7 +136,6 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 "ok": true,
                 "controller_id": store.controller_id(),
                 "now_ms": now_ms(),
-                "bindings_programmed": binding::programmed_count(),
             }),
         ),
         ("GET", "/v1/state/snapshot") => {
@@ -163,8 +162,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
         }
         ("POST", "/v1/state/expire") => {
             let expired = store.expire(now_ms());
-            let stale = binding::expire_stale(std::time::Duration::from_secs(1800));
-            response("200 OK", &serde_json::json!({"expired": expired, "stale_bindings": stale}))
+            response("200 OK", &serde_json::json!({"expired": expired}))
         }
         ("GET", "/v1/agent/desired") => {
             let Some(cn) = client_cn else {
@@ -205,6 +203,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let mut ap_ipsec = false;
             let mut min_rate_2g: Option<u32> = None;
             let mut min_rate_5g: Option<u32> = None;
+            let mut mtu: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
@@ -217,6 +216,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                         }
                         min_rate_2g = update.value.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         min_rate_5g = update.value.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        mtu = update.value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
                         break;
                     }
                 }
@@ -232,28 +232,10 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ap_ipsec": ap_ipsec,
                     "min_rate_2g": min_rate_2g,
                     "min_rate_5g": min_rate_5g,
+                    "mtu": mtu,
                     "uci": extra_uci,
                 }),
             )
-        }
-        ("POST", "/v1/agent/pstore") => {
-            // Crash log upload from an AP's boot (ramoops dump). Body is raw
-            // text; store under /var/lib/wifictl/pstore/ named by AP + time.
-            if client_cn.is_none() {
-                return error_response("403 Forbidden", "client certificate CN required");
-            }
-            let cn = client_cn.unwrap().to_string();
-            let dir = "/var/lib/wifictl/pstore";
-            let _ = std::fs::create_dir_all(dir);
-            let fname = format!(
-                "{dir}/{}-{}.log",
-                cn.replace(['/', ':'], "_"),
-                now_ms()
-            );
-            match std::fs::write(&fname, body) {
-                Ok(_) => response("200 OK", &serde_json::json!({"ok": true, "file": fname})),
-                Err(e) => error_response("500 Internal Server Error", &e.to_string()),
-            }
         }
         ("POST", "/v1/agent/binding") => {
             if client_cn.is_none() {
@@ -312,11 +294,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 serde_json::json!(ap_id),
                 expires,
             );
-            // The binding lives in the user table only. The kernel FDB is
-            // populated by dynamic learning on vxlan100 (the edge port) and
-            // advertised by FRR — programming it here created static pins
-            // that outlived the client and fought the dataplane on roaming.
-            let _ = (&req.mac, ip, ap_ip); // binding context logged via store
+            // The binding lives in the user table only: MAC → {ipv4, ap}.
             response(
                 "200 OK",
                 &serde_json::json!({"ok": true, "programmed": false, "mac": req.mac, "ip": ip.to_string(), "ap_ip": ap_ip.to_string()}),

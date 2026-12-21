@@ -41,6 +41,20 @@ ensure_bridge() {
             ip link set "$t" up 2>/dev/null
         fi
     done
+    # Firewall: client frames transit br100 (tunnel) and br-lan (local) —
+    # OpenWrt's default forward policy REJECTs traffic between un-zoned
+    # interfaces. Idempotent, named section; no-op if it already exists.
+    if ! uci -q get firewall.cfg_tunnel >/dev/null 2>&1; then
+        uci set firewall.cfg_tunnel=zone
+        uci set firewall.cfg_tunnel.name='tunnel'
+        uci set firewall.cfg_tunnel.input='ACCEPT'
+        uci set firewall.cfg_tunnel.output='ACCEPT'
+        uci set firewall.cfg_tunnel.forward='ACCEPT'
+        uci set firewall.cfg_tunnel.device='br100'
+        uci -q add_list firewall.cfg_tunnel.network='tunnel'
+        uci commit firewall
+        /etc/init.d/firewall reload 2>/dev/null
+    fi
 }
 
 # Get the MAC of an interface (or empty if it doesn't exist)

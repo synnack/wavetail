@@ -65,12 +65,17 @@ profile = "lab-eap"
 [[ap]]
 name = "u6plus-01"
 mgmt_ip = "10.255.5.36"
+mtu = 1650
 groups = ["default"]
 ap_ipsec = false
 # AP-specific extras (generic uci relay — hardware knobs live here)
 [ap.uci]
 "system.led_blue.default" = "0"
 "system.led_white.default" = "1"
+# tunnel interface (br100) gets its IP from netifd — no manual ip addr
+# firewall: named zone + forwardings, all idempotent via uci
+"firewall.lan_forward.dest" = "+tunnel"
+"firewall.tunnel_forward.src" = "+tunnel"
 
 [[ap]]
 name = "cudy-00"

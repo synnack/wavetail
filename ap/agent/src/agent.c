@@ -41,6 +41,7 @@ static volatile int g_bindings_dirty;
 struct config {
 	char *controllers[2];
 	int controller_count;
+	char *hostname;
 	char *cert;
 	char *key;
 	char *ca;
@@ -183,6 +184,7 @@ static int load_config(const char *path, struct config *cfg)
 		else if (!strcmp(k, "poll_interval_s")) cfg->poll_interval_s = atoi(buf);
 		else if (!strcmp(k, "binding_iface")) cfg->binding_iface = strdup(buf);
 		else if (!strcmp(k, "eapol_iface")) cfg->eapol_iface = strdup(buf);
+		else if (!strcmp(k, "hostname")) cfg->hostname = strdup(buf);
 		else if (!strcmp(k, "binding_exclude_ips")) cfg->binding_exclude_ips = strdup(buf);
 		else if (!strcmp(k, "report_bindings")) cfg->report_bindings = parse_bool(buf);
 		else if (!strcmp(k, "apply_profile")) cfg->apply_profile = parse_bool(buf);
@@ -1040,6 +1042,28 @@ static void apply_ipsec(bool enabled)
 /// lists are in units of 0.1 Mbps (60 = 6 Mbps). Sets:
 ///   legacy_rates=0 (kills DSSS/CCK), basic_rate=[floor], supported_rates=[floor..54]
 /// A floor of 0 leaves the radio untouched.
+/// Apply the underlay MTU via uci — netifd owns the interfaces and will
+/// revert raw `ip link set` on the next reload.
+/// Worst-case tunnel overhead: client 1500 + VLAN tag 4 + VXLAN over IPv6
+/// outer 70 + ESP ~38 → underlay ≥ 1612. Client-facing devices (br100,
+/// tunnels) carry plain 1500.
+static void apply_mtu(int mtu)
+{
+	char cmd[1024];
+	if (mtu < 1500 || mtu > 9000)
+		return;
+	/* netifd owns interfaces: underlay device section (br-lan, holds eth0)
+	 * gets the tunnel-overhead headroom; br100 (client side) stays 1500. */
+	snprintf(cmd, sizeof(cmd),
+		"uci set network.@device[0].mtu=%d; "
+		"uci set network.br100.mtu=1500 2>/dev/null; "
+		"uci commit network; "
+		"/sbin/service network reload 2>/dev/null",
+		mtu);
+	int rc = system(cmd);
+	fprintf(stderr, "mtu=%d apply rc=%d\n", mtu, rc);
+}
+
 static void apply_min_rate(const char *band, int mbps)
 {
 	char cmd[1024];
@@ -1562,6 +1586,12 @@ static void poll_desired(void)
 		    json_object_get_type(mr5) == json_type_int)
 			apply_min_rate("5g", json_object_get_int(mr5));
 
+		// Underlay MTU (worst-case: IPsec + VXLAN over IPv6 + VLAN tag)
+		json_object *jmtu = NULL;
+		if (json_object_object_get_ex(root, "mtu", &jmtu) &&
+		    json_object_get_type(jmtu) == json_type_int)
+			apply_mtu(json_object_get_int(jmtu));
+
 		if (rc == 0 && mode[0])
 			apply_tunnel_mode(mode);
 		json_object_put(root);
@@ -1644,8 +1674,8 @@ static void bindings_fast_cb(struct uloop_timeout *timer)
 /* ---- pstore crash-log upload ----
  * After a panic the kernel leaves dmesg-ramoops-* in /sys/fs/pstore. The
  * logd ring dies with the box, so those lines NEVER reach the OTLP logs
- * pipeline — ship them to the controller at boot, then clear them so the
- * next panic starts clean. */
+ * pipeline. Upload them into the state store (user field per AP, 7-day
+ * TTL) at boot, then clear pstore so the next panic starts clean. */
 static void upload_pstore(void)
 {
 	DIR *d = opendir("/sys/fs/pstore");
@@ -1657,22 +1687,39 @@ static void upload_pstore(void)
 		snprintf(path, sizeof(path), "/sys/fs/pstore/%s", e->d_name);
 		FILE *f = fopen(path, "rb");
 		if (!f) continue;
-		static char body[256 * 1024];
-		size_t n = fread(body, 1, sizeof(body) - 1, f);
+		static char raw[256 * 1024];
+		size_t n = fread(raw, 1, sizeof(raw) - 1, f);
 		fclose(f);
 		if (n == 0) continue;
-		body[n] = 0;
+		raw[n] = 0;
+		/* JSON-escape the text minimally (newlines, quotes, backslashes) */
+		static char esc[512 * 1024];
+		size_t j = 0;
+		for (size_t i = 0; i < n && j < sizeof(esc) - 8; i++) {
+			unsigned char c = raw[i];
+			if (c == '\\' || c == '"') { esc[j++] = '\\'; esc[j++] = c; }
+			else if (c == '\n') { esc[j++] = '\\'; esc[j++] = 'n'; }
+			else if (c == '\r') { /* skip */ }
+			else if (c == '\t') { esc[j++] = '\\'; esc[j++] = 't'; }
+			else esc[j++] = c;
+		}
+		esc[j] = 0;
+		char body[512 * 1024];
+		int blen = snprintf(body, sizeof(body),
+			"{\"key\":{\"kind\":\"user_field\",\"client\":\"ap:%s\",\"field\":\"pstore\"},"
+			"\"value\":\"%s\",\"ttl_ms\":604800000}",
+			g_cfg.hostname ? g_cfg.hostname : "unknown", esc);
+		if (blen <= 0 || blen >= (int)sizeof(body)) continue;
 		for (int i = 0; i < g_cfg.controller_count; i++) {
 			size_t len = 0;
 			char *resp = https_request(g_cfg.controllers[i], "POST",
-						   "/v1/agent/pstore", body, n,
+						   "/v1/state/set", body, (size_t)blen,
 						   g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
 			if (resp) {
 				fprintf(stderr, "pstore uploaded %s (%zu bytes)\n", e->d_name, n);
 				free(resp);
-				/* remove only after at least one controller accepted it */
 				char del[320];
-				snprintf(del, sizeof(del), "rm -f %s", path);
+			snprintf(del, sizeof(del), "rm -f %s", path);
 				system(del);
 				break;
 			}

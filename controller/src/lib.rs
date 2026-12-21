@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
-pub mod binding;
+pub mod bindings;
 pub mod fleet;
 pub mod ptk;
 pub mod peer;

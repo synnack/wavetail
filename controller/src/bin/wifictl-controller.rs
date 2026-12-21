@@ -85,15 +85,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         loop {
             tick.tick().await;
             expire_store.expire(wifictl_core::now_ms());
-            let _ = wifictl_core::binding::expire_stale(
-                std::time::Duration::from_secs(cfg.binding_max_age_s.unwrap_or(1800)),
-            );
             // Learn MAC->IP bindings from the kernel's vxlan100 neighbor
             // table: the controller is the L3 endpoint that sees client ARP
             // through the tunnels, so its neigh table is the authoritative
-            // source. This populates the user table (client keyed by MAC)
-            // without the AP guessing. Runs with the expire cadence.
-            wifictl_core::binding::sync_neigh_bindings(&expire_store).await;
+            // source. Runs with the expire cadence.
+            wifictl_core::bindings::sync_neigh_bindings(&expire_store).await;
         }
     });
 
