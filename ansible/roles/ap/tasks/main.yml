@@ -104,12 +104,7 @@
   ansible.builtin.raw: |
     set -e
     if [ "{{ (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) | lower }}" = "true" ]; then
-      mkdir -p /etc/swanctl/conf.d /etc/swanctl/x509 /etc/swanctl/private /etc/swanctl/x509ca
-      cp /etc/wifictl/pki/ap.crt /etc/swanctl/x509/ap.crt
-      cp /etc/wifictl/pki/ap.key /etc/swanctl/private/ap.key
-      cp /etc/wifictl/pki/ca.crt /etc/swanctl/x509ca/ca.crt
-      chmod 644 /etc/swanctl/x509/ap.crt /etc/swanctl/x509ca/ca.crt
-      chmod 600 /etc/swanctl/private/ap.key
+      mkdir -p /etc/swanctl/conf.d
       printf '%s' '{{ lookup('template', 'swanctl.conf.j2') }}' > /etc/swanctl/conf.d/wifictl.conf
       chmod 640 /etc/swanctl/conf.d/wifictl.conf
       chown root:root /etc/swanctl/conf.d/wifictl.conf
