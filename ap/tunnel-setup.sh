@@ -35,7 +35,7 @@ ensure_bridge() {
     # netifd rebuilds br100 at boot with only the wifi ports — re-assert tunnel
     # membership on EVERY invocation, not just at device creation, or the tunnel
     # silently drops off the bridge after any reboot/wifi reload.
-    for t in vxlan100 gre100 gre101; do
+    for t in vxlan100 gre100; do
         if ip link show "$t" >/dev/null 2>&1; then
             ip link set "$t" master br100 2>/dev/null
             ip link set "$t" up 2>/dev/null
@@ -215,7 +215,6 @@ case "$1" in
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
             create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
-            [ -n "$CTL2" ] && create_gre "$MYIP" "$CTL2" "gre101" "$OLD_MAC_101"
         fi
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
@@ -234,7 +233,6 @@ case "$1" in
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
             create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
-            [ -n "$CTL2" ] && create_gre "$MYIP" "$CTL2" "gre101" "$OLD_MAC_101"
         fi
         ip link del vxlan100 2>/dev/null
         ;;
