@@ -1126,6 +1126,93 @@ static bool post_binding(const char *ip, const char *mac)
 	return false;
 }
 
+/* ---- ARP snooping on the client bridge ----
+ * The AP L2-bridges client<->controller traffic: it never ARP-resolves its
+ * own STAs (proxy replies don't record the asker, transit frames bypass the
+ * IP stack), so `ip neigh show dev br100` only ever contains the AP's own
+ * peers. The reliable source of MAC->IP is the bridge itself: sniff ARP
+ * frames on binding_iface with an AF_PACKET socket and maintain the map. */
+
+#define ARP_MAX_ENTRIES 64
+struct arp_entry { char mac[18]; char ip[46]; time_t seen; };
+static struct arp_entry g_arp_snoop[ARP_MAX_ENTRIES];
+static int g_arp_snoop_n;
+static int g_arp_fd = -1;
+static struct uloop_fd g_arp_ufd;
+
+/* Parse an Ethernet ARP frame; record sender protocol/hardware addr. */
+static void arp_snoop_frame(const unsigned char *buf, int n)
+{
+	// eth: dst(6) src(6) type(2); ARP: htype(2) ptype(2) hlen(1) plen(1)
+	// oper(2) sha(6) spa(4) tha(6) tpa(4)
+	if (n < 14 + 28) return;
+	if (buf[12] != 0x08 || buf[13] != 0x06) return;
+	if (buf[14 + 2] != 0x08 || buf[14 + 3] != 0x00) return; // IPv4 in ptype
+	unsigned char hlen = buf[14 + 4], plen = buf[14 + 5];
+	if (hlen != 6 || plen != 4) return;
+	unsigned short oper = (unsigned short)((buf[14 + 6] << 8) | buf[14 + 7]);
+	// record sender bindings from requests AND replies
+	const unsigned char *sha = buf + 14 + 8;
+	const unsigned char *spa = buf + 14 + 8 + 6;
+	if (oper != 1 && oper != 2) return;
+
+	char mac[18], ip[46];
+	snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 sha[0], sha[1], sha[2], sha[3], sha[4], sha[5]);
+	snprintf(ip, sizeof(ip), "%u.%u.%u.%u", spa[0], spa[1], spa[2], spa[3]);
+	if (ip_excluded(ip)) return;
+
+	time_t now = time(NULL);
+	for (int i = 0; i < g_arp_snoop_n; i++) {
+		if (!strcmp(g_arp_snoop[i].mac, mac)) {
+			snprintf(g_arp_snoop[i].ip, sizeof(g_arp_snoop[i].ip), "%s", ip);
+			g_arp_snoop[i].seen = now;
+			return;
+		}
+	}
+	if (g_arp_snoop_n < ARP_MAX_ENTRIES) {
+		struct arp_entry *e = &g_arp_snoop[g_arp_snoop_n++];
+		snprintf(e->mac, sizeof(e->mac), "%s", mac);
+		snprintf(e->ip, sizeof(e->ip), "%s", ip);
+		e->seen = now;
+	}
+}
+
+static void arp_fd_cb(struct uloop_fd *u, unsigned int events)
+{
+	(void)u; (void)events;
+	unsigned char buf[1600];
+	for (int i = 0; i < 64; i++) {
+		int n = (int)recv(g_arp_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n <= 0) break;
+		arp_snoop_frame(buf, n);
+	}
+}
+
+static void arp_snoop_start(void)
+{
+	if (g_arp_fd >= 0) return;
+	if (!g_cfg.binding_iface || !*g_cfg.binding_iface) return;
+	g_arp_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+	if (g_arp_fd < 0) return;
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", g_cfg.binding_iface);
+	if (ioctl(g_arp_fd, SIOCGIFINDEX, &ifr) < 0) { close(g_arp_fd); g_arp_fd = -1; return; }
+	struct sockaddr_ll sll;
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_ifindex = ifr.ifr_ifindex;
+	sll.sll_protocol = htons(ETH_P_ARP);
+	if (bind(g_arp_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		close(g_arp_fd); g_arp_fd = -1; return;
+	}
+	g_arp_ufd.cb = arp_fd_cb;
+	g_arp_ufd.fd = g_arp_fd;
+	uloop_fd_add(&g_arp_ufd, ULOOP_READ);
+	fprintf(stderr, "arp snooper bound to %s\n", g_cfg.binding_iface);
+}
+
 
 /* ---- EAPoL key acquisition: sniff the air via a monitor interface on the
  * same phy/channel as the AP, parse raw 802.11 data frames, and report
@@ -1318,26 +1405,15 @@ static void poll_bindings(void)
 {
 	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
 		return;
-	char cmd[256];
-	snprintf(cmd, sizeof(cmd), "ip -4 neigh show dev %s 2>/dev/null", g_cfg.binding_iface);
-	FILE *f = popen(cmd, "r");
-	if (!f)
-		return;
-	char line[512];
-	while (fgets(line, sizeof(line), f)) {
-		char ip[128], lladdr[32], mac[32], state[32];
-		ip[0] = lladdr[0] = mac[0] = state[0] = 0;
-		if (sscanf(line, "%127s %31s %31s %31s", ip, lladdr, mac, state) < 3)
-			continue;
-		if (strcmp(lladdr, "lladdr") || !strchr(mac, ':'))
-			continue;
-		if (state[0] && (!strcmp(state, "FAILED") || !strcmp(state, "INCOMPLETE")))
-			continue;
-		if (ip_excluded(ip))
-			continue;
-		post_binding(ip, mac);
+	arp_snoop_start();
+	// Post bindings learned from ARP snooping on the bridge (authoritative:
+	// every client ARP that traverses the AP is seen here). Refresh each
+	// entry at most once per poll cycle.
+	time_t now = time(NULL);
+	for (int i = 0; i < g_arp_snoop_n; i++) {
+		if (now - g_arp_snoop[i].seen > 3600) continue; // stale entry
+		post_binding(g_arp_snoop[i].ip, g_arp_snoop[i].mac);
 	}
-	pclose(f);
 }
 
 static void poll_desired(void)
