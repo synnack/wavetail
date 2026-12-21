@@ -177,31 +177,93 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
     .map_err(|e| format!("reconcile join: {e}"))?
 }
 
+/// Idempotently ensure the vxlan100 FDB contains exactly the desired
+/// permanent entries (one per AP). Never touches learned entries.
+fn ensure_vxlan_fdb(ap_ips: &[String]) {
+    let mut desired: Vec<String> = ap_ips.to_vec();
+
+    // Remove stale permanent entries pointing at unknown dsts
+    let out = Command::new("bridge").args(["fdb", "show", "dev", "vxlan100"]).output();
+    if let Ok(o) = out {
+        let txt = String::from_utf8_lossy(&o.stdout).to_string();
+        for line in txt.lines() {
+            if let Some(idx) = line.find("dst ") {
+                let dst = line[idx + 4..].split_whitespace().next().unwrap_or("");
+                if dst == "00:00:00:00:00:00" { continue; }
+                if !desired.iter().any(|d| d == dst) {
+                    let _ = Command::new("bridge")
+                        .args(["fdb", "del", "00:00:00:00:00:00", "dev", "vxlan100", "dst", dst])
+                        .status();
+                }
+                desired.retain(|d| d != dst);
+            }
+        }
+    }
+    // Add missing
+    for d in desired {
+        let _ = Command::new("bridge")
+            .args(["fdb", "append", "00:00:00:00:00:00", "dev", "vxlan100", "dst", &d, "self", "permanent"])
+            .status();
+    }
+}
+
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     let desired = desired_state(store);
     let charon = charon_alive();
 
-    for (_ap_name, mode, ipsec, ap_ip) in &desired {
+    // Distinct modes across APs (devices are per-mode, not per-AP)
+    let mut modes: Vec<TunnelMode> = Vec::new();
+    for (_, m, _, _) in &desired {
+        if !modes.contains(m) { modes.push(m.clone()); }
+    }
+    // All AP tunnel IPs the tunnels must reach
+    let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip)| ip.clone()).collect();
+    let primary_ap_ip = ap_ips.first().cloned().unwrap_or_default();
+
+    for mode in &modes {
         let current = discover_devices();
         let has_bridge = current.iter().any(|d| d.name == "br100");
         let has_vxlan = current.iter().any(|d| d.name == "vxlan100");
         let has_gre = current.iter().any(|d| d.name == "gre-36");
 
-        // Phase 1: bring up new devices
+        // Phase 1: bring up missing devices, preserving identities
         if mode.uses_bridge() && !has_bridge {
             run_cmd("ip link add br100 type bridge && ip link set br100 up");
         }
         if mode.uses_vxlan() && !has_vxlan {
-            let cmd = format!("ip link add vxlan100 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning && ip link set vxlan100 master br100 && ip link set vxlan100 up && bridge fdb append 00:00:00:00:00:00 dev vxlan100 dst {ap_ip} self permanent");
+            // Preserve the existing MAC across recreation: every peer's ARP
+            // cache keys off this MAC, and changing it blackholes the tunnel
+            // until remote caches re-resolve.
+            let old_mac = std::fs::read_to_string("/sys/class/net/vxlan100/address")
+                .map(|s| s.trim().to_string())
+                .ok();
+            run_cmd("ip link del vxlan100 2>/dev/null");
+            let mac_arg = old_mac
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(" address {m}"))
+                .unwrap_or_default();
+            let cmd = format!(
+                "ip link add vxlan100 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
+                 ip link set vxlan100 master br100 && ip link set vxlan100 up"
+            );
             run_cmd(&cmd);
         }
         if mode.uses_gre() && !has_gre {
-            let cmd = format!("ip link add gre-36 type gretap local {my_lan_ip} remote {ap_ip} && ip link set gre-36 up");
+            let cmd = format!("ip link add gre-36 type gretap local {my_lan_ip} remote {primary_ap_ip} && ip link set gre-36 up");
             run_cmd(&cmd);
         }
 
-        // Phase 2: IPsec — provision or terminate via vici
-        match (*ipsec, charon) {
+        // Phase 1b: keep the FDB exactly matching desired peers
+        if mode.uses_vxlan() {
+            ensure_vxlan_fdb(&ap_ips);
+        }
+
+        // Phase 2: IPsec — provision or terminate via vici.
+        // Per-AP ipsec: provision if ANY AP wants it (SAs are per-controller-
+        // pair, shared by all APs behind the same tunnels).
+        let any_ipsec = desired.iter().any(|(_, _, i, _)| *i);
+        match (any_ipsec, charon) {
             (true, true) => {
                 if let Err(e) = vici_provision() {
                     eprintln!("tunnel-state: vici provision failed: {e}");
