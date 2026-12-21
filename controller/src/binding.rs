@@ -51,6 +51,12 @@ pub fn programmed_count() -> usize {
 /// Program a client MAC/IP binding into the controller EVPN registry port.
 /// FRR's `advertise-all-vni` turns local FDB/neighbor entries into Type-2
 /// MAC/IP routes; remote controllers install the corresponding VTEP FDB/neigh.
+///
+/// The FDB entry is deliberately DYNAMIC (no `static` flag): bindings are
+/// facts about where a client currently is, not operator config. Dynamic
+/// entries age out with the bridge ageing timer if the client disappears,
+/// so a crashed agent or a stale controller can never pin a ghost binding
+/// forever. expire_stale() only handles the neigh cleanup + bookkeeping.
 pub fn program_binding(mac: &str, ip: IpAddr, ap_ip: IpAddr) -> Result<bool, String> {
     if !valid_mac(mac) {
         return Err("invalid mac".into());
@@ -59,7 +65,7 @@ pub fn program_binding(mac: &str, ip: IpAddr, ap_ip: IpAddr) -> Result<bool, Str
         return Ok(false);
     }
     let st = Command::new("bridge")
-        .args(["fdb", "replace", mac, "dev", "vxclients", "master", "static"])
+        .args(["fdb", "replace", mac, "dev", "vxclients", "master"])
         .status()
         .map_err(|e| format!("bridge fdb: {e}"))?;
     if !st.success() {

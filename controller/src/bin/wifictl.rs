@@ -32,6 +32,7 @@ fn usage() -> ! {
            binding-add <ap-ip> <client-mac> <client-ip>\n\
            ap [name]                       list AP profiles (optional name filter)\n\
            bindings                        list all MAC/IP bindings\n\
+           users [mac-prefix]              list wireless clients (user table)\n\
            presence                        list live radius_session records\n\
            profiles                        list AP profiles (alias for ap)\n\
            pmk [client-prefix]             list PMKs (optional client prefix)"
@@ -169,7 +170,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Commands that filter the local snapshot need it first.
-    if matches!(cmd.as_str(), "ap" | "bindings" | "presence" | "profiles" | "pmk") {
+    if matches!(cmd.as_str(), "ap" | "bindings" | "users" | "presence" | "profiles" | "pmk") {
         let (status, body) = http_request(&cfg, "GET", "/v1/state/snapshot", None).await?;
         if !(200..300).contains(&status) {
             println!("{body}");
@@ -199,6 +200,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 "bindings" => field == "ipv4" || field == "ipv6",
+                "users" => {
+                    // "users" lists every wireless client (STA) in the user
+                    // table: clients keyed by MAC. A MAC prefix arg filters.
+                    let is_mac = client.split(':').count() == 6
+                        && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
+                    match rest.first() {
+                        None => is_mac,
+                        Some(prefix) => is_mac && client.starts_with(prefix.as_str()),
+                    }
+                }
                 "presence" => field == "radius_session",
                 "pmk" => {
                     // "pmk" lists all PMKs; a client prefix filters. Note
