@@ -84,6 +84,7 @@ create_vxlan() {
     else
         ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning
     fi
+    ip link set vxlan100 mtu 1400 2>/dev/null
     ip link set vxlan100 master br100
     ip link set vxlan100 up
 }
@@ -95,6 +96,7 @@ create_gre() {
     else
         ip link add "$ifname" type gretap local "$myip" remote "$remote"
     fi
+    ip link set "$ifname" mtu 1400 2>/dev/null
     ip link set "$ifname" master br100
     ip link set "$ifname" up
 }

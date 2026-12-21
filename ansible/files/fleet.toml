@@ -32,7 +32,7 @@ min_rate_5g = 24
 ssid = "wifictl-lab"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "gre-plain"
+tunnel_mode = "vxlan"
 htmode = "HE40"
 dtim_period = 5
 
@@ -40,14 +40,14 @@ dtim_period = 5
 ssid = "wifictl-lab-5g"
 encryption = "psk2"
 key = "wifictl-lab-test-key"
-tunnel_mode = "gre-plain"
+tunnel_mode = "vxlan"
 htmode = "HE80"
 dtim_period = 5
 
 [profiles.lab-eap]
 ssid = "wifictl-eap"
 encryption = "wpa2"
-tunnel_mode = "gre-plain"
+tunnel_mode = "vxlan"
 radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
@@ -65,9 +65,9 @@ profile = "lab-eap"
 [[ap]]
 name = "u6plus-01"
 mgmt_ip = "10.255.5.36"
-mtu = 1650
+mtu = 1500
 groups = ["default"]
-ap_ipsec = false
+ap_ipsec = true
 # AP-specific extras (generic uci relay — hardware knobs live here)
 [ap.uci]
 "system.led_blue.default" = "0"
@@ -77,10 +77,10 @@ ap_ipsec = false
 name = "cudy-00"
 mgmt_ip = "10.255.5.193"
 groups = ["default"]
-ap_ipsec = false
+ap_ipsec = true
 
 [[ap]]
 name = "cudy-01"
 mgmt_ip = "10.255.5.194"
 groups = ["default"]
-ap_ipsec = false
+ap_ipsec = true

@@ -247,7 +247,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
                 .map(|m| format!(" address {m}"))
                 .unwrap_or_default();
             let cmd = format!(
-                "ip link add vxlan100 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
+                "ip link add vxlan100 mtu 1400 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
                  ip link set vxlan100 master br100 && ip link set vxlan100 up"
             );
             run_cmd(&cmd);
