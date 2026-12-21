@@ -208,16 +208,18 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     }
     // All AP tunnel IPs the tunnels must reach
     let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip, _)| ip.clone()).collect();
-    let primary_ap_ip = ap_ips.first().cloned().unwrap_or_default();
-    // The fleet's mtu is per-AP; the controller mirrors the max onto its
-    // underlay (eth0) so ESP+VXLAN frames fit. Client-side devices stay 1500.
+    // One gre device per AP in a gre mode: gre-<last octet of the AP's IP>,
+    // remote = that AP. (A point-to-point tunnel has exactly one peer.)
+    let gre_aps: Vec<(String, String)> = desired.iter()
+        .filter(|(_, m, _, _, _)| m.uses_gre())
+        .map(|(_, _, _, ip, _)| (format!("gre-{}", ip.rsplit('.').next().unwrap_or("0")), ip.clone()))
+        .collect();
 
 
     for mode in &modes {
         let current = discover_devices();
         let has_bridge = current.iter().any(|d| d.name == "br100");
         let has_vxlan = current.iter().any(|d| d.name == "vxlan100");
-        let has_gre = current.iter().any(|d| d.name == "gre-36");
 
         // Phase 1: bring up missing devices, preserving identities
         if mode.uses_bridge() && !has_bridge {
@@ -237,17 +239,9 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
                 .map(|m| format!(" address {m}"))
                 .unwrap_or_default();
             let cmd = format!(
-                "ip link add vxlan100 mtu 1400 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
+                "ip link add vxlan100 mtu 1500 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
                  ip link set vxlan100 master br100 && ip link set vxlan100 up"
             );
-            run_cmd(&cmd);
-        }
-        if mode.uses_gre() && !has_gre {
-            // gre-36 is a br100 PORT on the controller side — allowed only
-            // because the AP tears down vxlan100 in gre mode and tunnels to
-            // exactly one controller (no dual-homing loop). The tunnel IP
-            // (10.255.100.x/24) lives on br100.
-            let cmd = format!("ip link add gre-36 type gretap local {my_lan_ip} remote {primary_ap_ip} && ip link set gre-36 master br100 && ip link set gre-36 up");
             run_cmd(&cmd);
         }
 
@@ -283,9 +277,6 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link set vxlan100 nomaster 2>/dev/null");
         }
-        if !mode.uses_gre() && has_gre {
-            run_cmd("ip link set gre-36 nomaster 2>/dev/null");
-        }
 
         // Phase 4: orphaned kernel xfrm (charon gone, state remains)
         if !charon {
@@ -296,8 +287,31 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link del vxlan100");
         }
-        if !mode.uses_gre() && has_gre {
-            run_cmd("ip link del gre-36");
+    }
+
+    // Per-AP gre devices: create missing (remote = the AP), bridge into
+    // br100 (allowed: the AP tears down vxlan100 in gre mode and tunnels
+    // to exactly one controller — no loop), remove stale gre-* devices
+    // for APs no longer in gre mode.
+    let want: Vec<String> = gre_aps.iter().map(|(name, _)| name.clone()).collect();
+    for (name, ap_ip) in &gre_aps {
+        let exists = std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
+        if exists {
+            // Exists but with the wrong remote (e.g. created from a
+            // different AP's IP) → recreate with the right peer.
+            let (ok, out) = run_cmd(&format!("ip -d link show {name} 2>/dev/null"));
+            if ok && out.contains(&format!("remote {ap_ip} ")) {
+                let _ = run_cmd(&format!("ip link set {name} master br100 2>/dev/null; ip link set {name} up 2>/dev/null"));
+                continue;
+            }
+            run_cmd(&format!("ip link del {name} 2>/dev/null"));
+        }
+        let cmd = format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up");
+        run_cmd(&cmd);
+    }
+    for dev in discover_devices() {
+        if dev.name.starts_with("gre-") && !want.contains(&dev.name) {
+            run_cmd(&format!("ip link set {} nomaster 2>/dev/null; ip link del {}", dev.name, dev.name));
         }
     }
     Ok(())

@@ -19,6 +19,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <openssl/ssl.h>
@@ -681,10 +683,57 @@ static char *https_request(const char *url, const char *method, const char *path
 		SSL_CTX_free(ctx);
 		return NULL;
 	}
-	BIO *bio = BIO_new_ssl_connect(ctx);
-	if (!bio) { SSL_CTX_free(ctx); return NULL; }
-	SSL *ssl = NULL;
-	BIO_get_ssl(bio, &ssl);
+	/* Bounded TCP connect: a stuck controller (unacked frames, dead
+	 * path) must never wedge the agent — it is single-threaded. */
+	int fd = -1;
+	struct addrinfo hints = {0}, *res = NULL;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+		fprintf(stderr, "tls resolve failed: %s\n", host);
+		SSL_CTX_free(ctx);
+		return NULL;
+	}
+	for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
+		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (sfd < 0) continue;
+		int fl = fcntl(sfd, F_GETFL, 0);
+		fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
+		int rc = connect(sfd, ai->ai_addr, ai->ai_addrlen);
+		if (rc < 0 && errno == EINPROGRESS) {
+			fd_set wf;
+			FD_ZERO(&wf);
+			FD_SET(sfd, &wf);
+			struct timeval ctv = { .tv_sec = 5, .tv_usec = 0 };
+			rc = select(sfd + 1, NULL, &wf, NULL, &ctv);
+			if (rc > 0) {
+				int soerr = 0;
+				socklen_t sl = sizeof(soerr);
+				getsockopt(sfd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+				rc = soerr ? -1 : 0;
+			} else {
+				rc = -1;
+			}
+		}
+		if (rc == 0) {
+			fcntl(sfd, F_SETFL, fl);
+			fd = sfd;
+		} else {
+			close(sfd);
+		}
+	}
+	freeaddrinfo(res);
+	if (fd < 0) {
+		fprintf(stderr, "tls connect failed: %s\n", host);
+		SSL_CTX_free(ctx);
+		return NULL;
+	}
+	struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	SSL *ssl = SSL_new(ctx);
+	if (!ssl) { close(fd); SSL_CTX_free(ctx); return NULL; }
+	SSL_set_fd(ssl, fd);
 	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 	SSL_set_tlsext_host_name(ssl, host);
 	struct in_addr v4;
@@ -694,10 +743,10 @@ static char *https_request(const char *url, const char *method, const char *path
 	} else {
 		SSL_set1_host(ssl, host);
 	}
-	BIO_set_conn_hostname(bio, hostport);
-	if (BIO_do_connect(bio) <= 0 || BIO_do_handshake(bio) <= 0) {
+	if (SSL_connect(ssl) <= 0) {
 		fprintf(stderr, "desired tls connect failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
-		BIO_free_all(bio);
+		SSL_free(ssl);
+		close(fd);
 		SSL_CTX_free(ctx);
 		return NULL;
 	}
@@ -706,14 +755,14 @@ static char *https_request(const char *url, const char *method, const char *path
 		"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
 		method, path, host, body_len);
 	if (rlen < 0 || rlen >= (int)sizeof(req) ||
-	    BIO_write(bio, req, rlen) != rlen ||
-	    (body_len && BIO_write(bio, req_body, (int)body_len) != (int)body_len)) {
+	    SSL_write(ssl, req, rlen) != rlen ||
+	    (body_len && SSL_write(ssl, req_body, (int)body_len) != (int)body_len)) {
 		fprintf(stderr, "desired tls write failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
-		BIO_free_all(bio); SSL_CTX_free(ctx); return NULL;
+		SSL_free(ssl); close(fd); SSL_CTX_free(ctx); return NULL;
 	}
 	size_t cap = 4096, len = 0;
 	char *raw = malloc(cap);
-	if (!raw) { BIO_free_all(bio); SSL_CTX_free(ctx); return NULL; }
+	if (!raw) { SSL_free(ssl); close(fd); SSL_CTX_free(ctx); return NULL; }
 	for (;;) {
 		if (len + 1024 + 1 > cap) {
 			size_t ncap = cap * 2;
@@ -721,12 +770,13 @@ static char *https_request(const char *url, const char *method, const char *path
 			if (!nr) break;
 			raw = nr; cap = ncap;
 		}
-		int n = BIO_read(bio, raw + len, (int)(cap - len - 1));
+		int n = SSL_read(ssl, raw + len, (int)(cap - len - 1));
 		if (n <= 0) break;
 		len += (size_t)n;
 		if (len > 256 * 1024) break;
 	}
-	BIO_free_all(bio);
+	SSL_free(ssl);
+	close(fd);
 	SSL_CTX_free(ctx);
 	raw[len] = 0;
 	char *hdr_end = strstr(raw, "\r\n\r\n");
@@ -1736,7 +1786,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	uloop_init();
-	upload_pstore();
 	g_ubus = ubus_connect(NULL);
 	if (!g_ubus) {
 		fprintf(stderr, "ubus unavailable\n");
@@ -1766,6 +1815,9 @@ int main(int argc, char **argv)
 	static struct uloop_timeout timer;
 	timer.cb = policy_tick;
 	uloop_timeout_set(&timer, 5000);
+	/* Crash-log upload after the agent is fully up; every request is
+	 * bounded (5s connect + 5s r/w) so a dead controller cannot wedge it. */
+	upload_pstore();
 	uloop_run();
 	return 0;
 }

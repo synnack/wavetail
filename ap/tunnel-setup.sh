@@ -84,7 +84,7 @@ create_vxlan() {
     else
         ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning
     fi
-    ip link set vxlan100 mtu 1400 2>/dev/null
+    ip link set vxlan100 mtu 1500 2>/dev/null
     ip link set vxlan100 master br100
     ip link set vxlan100 up
 }
@@ -96,7 +96,7 @@ create_gre() {
     else
         ip link add "$ifname" type gretap local "$myip" remote "$remote"
     fi
-    ip link set "$ifname" mtu 1400 2>/dev/null
+    ip link set "$ifname" mtu 1500 2>/dev/null
     ip link set "$ifname" master br100
     ip link set "$ifname" up
 }
@@ -115,7 +115,7 @@ ensure_vxlan_fdb() {
         bridge fdb append 00:00:00:00:00:00 dst "$primary" dev vxlan100 2>/dev/null
     # Remove any other permanent entries (stale/loop-forming)
     for dst in $(bridge fdb show dev vxlan100 2>/dev/null | grep "dst " | grep "00:00:00:00:00:00" | awk '{print $NF}'); do
-        [ "$dst" = "$primary" ] || bridge fdb del 00:00:00:00:00:00 dev vxlan100 dst "$dst" 2>/dev/null
+        [ "$dst" = "$primary" ] || bridge fdb del 00:00:00:00:00:00 dev vxlan100 dst "$dst" self 2>/dev/null
     done
 }
 
@@ -125,27 +125,21 @@ ensure_vxlan_fdb() {
 # so the agent re-asserts it instead of no-op'ing.
 vxlan_matches() {
     local vni="$1"; shift
+    local primary="$1"
     ip link show vxlan100 >/dev/null 2>&1 || return 1
     ip -d link show vxlan100 2>/dev/null | grep -q "vxlan id $vni " || return 1
     [ -d /sys/class/net/vxlan100/brport ] || return 1
-    for ctl in "$@"; do
-        bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $ctl" || return 1
-    done
+    bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $primary" || return 1
     return 0
 }
 
 # Check if a gretap pair exists with the given remote IPs,
 # AND is a bridge port in br100 (same netifd rebuild hazard).
 gre_matches() {
-    local ctl1="$1" ctl2="$2"
+    local ctl1="$1"
     ip link show gre100 >/dev/null 2>&1 || return 1
     ip -d link show gre100 2>/dev/null | grep -q "remote $ctl1 " || return 1
     [ -d /sys/class/net/gre100/brport ] || return 1
-    if [ -n "$ctl2" ]; then
-        ip link show gre101 >/dev/null 2>&1 || return 1
-        ip -d link show gre101 2>/dev/null | grep -q "remote $ctl2 " || return 1
-        [ -d /sys/class/net/gre101/brport ] || return 1
-    fi
     return 0
 }
 

@@ -75,3 +75,21 @@ fn tunnel_setup_preserves_vxlan_mac() {
     assert!(script.contains("${ifname}.mac"), "mac file pattern missing");
 }
 
+
+#[test]
+fn tunnel_setup_matches_single_controller_datapath() {
+    // The datapath is single-controller: only the primary peer gets a
+    // tunnel/FDB entry. The *_matches() guards must not require the
+    // secondary (gre101 / ctl2 FDB entry) — otherwise the periodic
+    // re-assert thinks the tunnel is wrong and recreates it every cycle,
+    // stalling traffic.
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    let gre_fn = script.split("gre_matches()").nth(1).unwrap_or("");
+    let gre_body = gre_fn.split('}').next().unwrap_or("");
+    assert!(!gre_body.contains("gre101"), "gre_matches must not require gre101");
+    let vx_fn = script.split("vxlan_matches()").nth(1).unwrap_or("");
+    let vx_body = vx_fn.split('}').next().unwrap_or("");
+    assert!(!vx_body.contains("for ctl in"), "vxlan_matches must check only the primary");
+    // fdb del needs 'self' or the kernel silently no-ops
+    assert!(script.contains(r#"dst "$dst" self"#), "fdb del must pass self");
+}
