@@ -16,16 +16,18 @@
     cache_valid_time: 3600
 
 - name: Configure chrony (aggressive peer sync, step anywhere)
-  ansible.builtin.copy:
-    dest: /etc/chrony/chrony.conf
-    mode: "0644"
-    content: |
+  ansible.builtin.blockinfile:
+    path: /etc/chrony/chrony.conf
+    marker: "# {mark} ANSIBLE MANAGED - wifictl controller pair"
+    insertafter: EOF
+    block: |
       # Controllers form a mutual peer pair; poll aggressively (1-3 = 2s-8s)
       # so the pair converges fast after boot or a clock jump.
       makestep 0.1 -1
       peer 10.255.5.{{ inventory_hostname[-2:] == '45' and '44' or '45' }} iburst minpoll 1 maxpoll 3
       allow 10.255.0.0/16
       allow 2a10:3781:3ec7::/48
+  notify: restart chrony
 
 - name: Enable chrony
   ansible.builtin.systemd_service:
