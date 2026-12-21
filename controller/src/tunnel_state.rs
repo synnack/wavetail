@@ -1,12 +1,6 @@
-//! Controller-side tunnel state machine.
-//!
-//! Reconciles the controller's tunnel topology with the desired state
-//! from fleet.toml. Manages tunnel devices (vxlan100, gre-36, br100)
-//! via netlink, and strongSwan SAs via the vici protocol.
-//!
-//! Design: bring up new tunnels first, never have both gre and vxlan
-//! in the same bridge while both are up. AP-side config changes go
-//! through the agent's desired state (least intrusive).
+// Controller tunnel state machine - event-driven reconcile.
+// Triggered by wifictl reload (API POST /v1/admin/reload).
+// Uses vici for IPsec, netlink for tunnel devices.
 
 use serde_json::Value;
 use std::process::Command;
@@ -41,7 +35,6 @@ impl TunnelMode {
 pub struct TunnelDevice {
     pub name: String,
     pub kind: String,
-    pub master: Option<String>,
 }
 
 pub fn discover_devices() -> Vec<TunnelDevice> {
@@ -53,12 +46,12 @@ pub fn discover_devices() -> Vec<TunnelDevice> {
             else if name.starts_with("gre") && name != "gre0" && name != "gretap0" { "gre".to_string() }
             else if name.starts_with("br") { "bridge".to_string() }
             else { "other".to_string() };
-        devices.push(TunnelDevice { name, kind, master: None });
+        devices.push(TunnelDevice { name, kind });
     }
     devices
 }
 
-pub fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> {
+fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> {
     let mut result = Vec::new();
     for update in store.snapshot(0) {
         if let crate::StateKey::UserField { client, field } = &update.key {
@@ -86,11 +79,10 @@ fn run_cmd(cmd: &str) -> (bool, String) {
     }
 }
 
-/// Discover the controller's LAN IP from eth0
 pub fn discover_lan_ip() -> Option<String> {
     let output = Command::new("sh")
         .arg("-c")
-        .arg("ip -4 addr show eth0 | grep -oE '10\\.255\\.5\\.[0-9]+' | head -1")
+        .arg("ip -4 addr show eth0 | grep -oE '10..255.5.[0-9]+' | head -1")
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -117,12 +109,10 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
             run_cmd(&cmd);
         }
 
-        // IPsec via vici
         if *ipsec {
             run_cmd("swanctl --load-conns 2>/dev/null; swanctl --load-creds 2>/dev/null; swanctl --initiate --child vxlan-0 --ike ctl-0 2>/dev/null; swanctl --initiate --child vxlan-1 --ike ctl-1 2>/dev/null");
         }
 
-        // Remove old from bridge (graceful: nomaster before delete)
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link set vxlan100 nomaster 2>/dev/null");
         }
@@ -130,12 +120,10 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
             run_cmd("ip link set gre-36 nomaster 2>/dev/null");
         }
 
-        // IPsec teardown via vici
         if !ipsec {
             run_cmd("swanctl --terminate --ike ctl-0 2>/dev/null; swanctl --terminate --ike ctl-1 2>/dev/null");
         }
 
-        // Delete old devices (after nomaster)
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link del vxlan100");
         }
@@ -144,16 +132,4 @@ pub async fn reconcile(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), S
         }
     }
     Ok(())
-}
-
-pub fn spawn_reconcile_loop(store: Arc<StateStore>, my_lan_ip: String) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        loop {
-            interval.tick().await;
-            if let Err(e) = reconcile(&store, &my_lan_ip).await {
-                eprintln!("tunnel-state reconcile error: {e}");
-            }
-        }
-    })
 }

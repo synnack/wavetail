@@ -158,15 +158,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Err(e) => eprintln!("fleet load error: {e}"),
             }
         }
-        // Spawn the tunnel state machine reconcile loop
-        {
-            let store = store.clone();
-            let my_ip = wifictl_core::tunnel_state::discover_lan_ip()
-                .unwrap_or_else(|| "10.255.5.44".to_string());
-            tokio::spawn(async move {
-                wifictl_core::tunnel_state::spawn_reconcile_loop(store, my_ip).await;
-            });
-        }
+
     } else {
         // No ClickHouse — still load fleet for AP identity/policy
         if let Some(fleet_path) = cfg.fleet_path.clone() {
