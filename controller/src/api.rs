@@ -287,16 +287,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 serde_json::json!(ap_ip.to_string()),
                 expires,
             );
-            let mac = req.mac.clone();
-            let prog = tokio::task::spawn_blocking(move || binding::program_binding(&mac, ip, ap_ip)).await;
-            match prog {
-                Ok(Ok(programmed)) => response(
-                    "200 OK",
-                    &serde_json::json!({"ok": true, "programmed": programmed, "mac": req.mac, "ip": ip.to_string(), "ap_ip": ap_ip.to_string()}),
-                ),
-                Ok(Err(e)) => error_response("500 Internal Server Error", e),
-                Err(e) => error_response("500 Internal Server Error", e.to_string()),
-            }
+            // The binding lives in the user table only. The kernel FDB is
+            // populated by dynamic learning on vxlan100 (the edge port) and
+            // advertised by FRR — programming it here created static pins
+            // that outlived the client and fought the dataplane on roaming.
+            let _ = (&req.mac, ip, ap_ip); // binding context logged via store
+            response(
+                "200 OK",
+                &serde_json::json!({"ok": true, "programmed": false, "mac": req.mac, "ip": ip.to_string(), "ap_ip": ap_ip.to_string()}),
+            )
         }
         ("POST", "/v1/agent/eapol") => {
             if client_cn.is_none() {
