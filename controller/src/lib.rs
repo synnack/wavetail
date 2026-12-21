@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
 pub mod bindings;
+pub mod config;
 pub mod fleet;
 pub mod ptk;
 pub mod peer;
@@ -133,6 +134,23 @@ impl StateStore {
             }
         }
         Some(entry.value.clone())
+    }
+
+    /// Like `get`, but also returns the transport version that produced the
+    /// value (used for audit metadata, not for config revisioning).
+    pub fn get_update(&self, key: &StateKey, at_ms: u64) -> Option<StateUpdate> {
+        let entry = self.map.get(key)?;
+        if let Some(exp) = entry.expires_at_ms {
+            if exp <= at_ms {
+                return None;
+            }
+        }
+        Some(StateUpdate {
+            key: key.clone(),
+            value: entry.value.clone(),
+            version: entry.version.clone(),
+            expires_at_ms: entry.expires_at_ms,
+        })
     }
 
     /// Return and remove expired entries. Called periodically by the controller.

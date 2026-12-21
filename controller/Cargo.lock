@@ -876,6 +876,7 @@ dependencies = [
  "dashmap",
  "ghash",
  "hmac",
+ "libc",
  "md-5",
  "ring",
  "rustici",

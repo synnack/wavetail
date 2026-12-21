@@ -1,4 +1,4 @@
-use crate::{now_ms, StateKey, StateStore};
+use crate::{config::ConfigManager, now_ms, StateKey, StateStore};
 use std::net::IpAddr;
 use std::str::FromStr;
 use serde::Deserialize;
@@ -352,11 +352,138 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
     }
 }
 
+async fn route_config(
+    cfg: &ConfigManager,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    actor: Option<&str>,
+) -> Vec<u8> {
+    if !is_admin {
+        return error_response("403 Forbidden", "controller certificate required");
+    }
+    match (method, path) {
+        ("GET", "/v1/config/active") => response(
+            "200 OK",
+            &serde_json::json!({"config": cfg.active_text()}),
+        ),
+        ("GET", "/v1/config/candidate") => response(
+            "200 OK",
+            &serde_json::json!({"config": cfg.candidate_text()}),
+        ),
+        ("POST", "/v1/config/configure") => match cfg.configure() {
+            Ok(text) => response("200 OK", &serde_json::json!({"config": text})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("POST", "/v1/config/load") => {
+            #[derive(Deserialize)]
+            struct LoadReq { mode: String, text: String }
+            let req: LoadReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let result = match req.mode.as_str() {
+                "override" => cfg.load_override(&req.text),
+                "merge" => cfg.load_merge(&req.text),
+                other => Err(format!("unknown load mode '{other}' (expected override or merge)")),
+            };
+            match result {
+                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("GET", "/v1/config/compare") => match cfg.compare() {
+            Ok(diff) => response("200 OK", &serde_json::json!({"diff": diff})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("POST", "/v1/config/commit") => {
+            #[derive(Deserialize)]
+            struct CommitReq {
+                #[serde(default)]
+                check_only: bool,
+                comment: Option<String>,
+                confirmed_minutes: Option<u64>,
+            }
+            let req: CommitReq = if body.is_empty() {
+                CommitReq { check_only: false, comment: None, confirmed_minutes: None }
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(r) => r,
+                    Err(e) => return error_response("400 Bad Request", e.to_string()),
+                }
+            };
+            if req.check_only {
+                match cfg.check_candidate() {
+                    Ok(_) => response("200 OK", &serde_json::json!({"ok": true, "check": "passed"})),
+                    Err(e) => error_response("400 Bad Request", e),
+                }
+            } else {
+                match cfg.commit(
+                    actor.unwrap_or("unknown"),
+                    req.comment.as_deref(),
+                    req.confirmed_minutes,
+                ) {
+                    Ok(outcome) => response(
+                        "200 OK",
+                        &serde_json::json!({"status": "committed", "outcome": outcome}),
+                    ),
+                    Err(e) => error_response("400 Bad Request", e),
+                }
+            }
+        }
+        ("POST", "/v1/config/confirm") => match cfg.confirm() {
+            Ok(()) => response("200 OK", &serde_json::json!({"status": "confirmed"})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("POST", "/v1/config/rollback") => {
+            #[derive(Deserialize)]
+            struct RollbackReq { #[serde(default)] n: usize }
+            let req: RollbackReq = if body.is_empty() {
+                RollbackReq { n: 1 }
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(r) => r,
+                    Err(e) => return error_response("400 Bad Request", e.to_string()),
+                }
+            };
+            match cfg.rollback(req.n) {
+                Ok(text) => response("200 OK", &serde_json::json!({"config": text})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("POST", "/v1/config/discard") => {
+            cfg.discard();
+            response("200 OK", &serde_json::json!({"status": "discarded"}))
+        }
+        ("GET", "/v1/config/log") => match cfg.git_log() {
+            Ok(log) => response("200 OK", &serde_json::json!({"log": log})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("GET", "/v1/config/git/status") => match cfg.git_status() {
+            Ok(status) => response("200 OK", &serde_json::json!({"status": status})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("POST", "/v1/config/git/push") => match cfg.git_push_explicit() {
+            Ok(()) => response("200 OK", &serde_json::json!({"status": "pushed"})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        ("POST", "/v1/config/git/pull") => match cfg.poll_upstream() {
+            Ok(changed) => response(
+                "200 OK",
+                &serde_json::json!({"changed": changed.is_some()}),
+            ),
+            Err(e) => error_response("400 Bad Request", e),
+        },
+        _ => error_response("404 Not Found", "unknown config route"),
+    }
+}
+
 async fn handle_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     store: Arc<StateStore>,
-    fleet_path: String,
+    config: Arc<ConfigManager>,
     lan_ip: String,
 ) {
     let Ok(mut tls) = acceptor.accept(stream).await else {
@@ -370,20 +497,41 @@ async fn handle_conn(
         .and_then(|cert| cert_cn(cert.as_ref()));
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
-    let response = match read_request(&mut tls).await {
-        Ok((method, path, body)) if path == "/v1/admin/reload" && method == "POST" && is_admin => {
-            let result = crate::fleet::load_fleet(&fleet_path, &store).await;
-            match result {
-                Ok(_) => {
-                    crate::tunnel_state::reconcile(&store, &lan_ip).await;
-                    response("200 OK", &serde_json::json!({"status": "reloaded"}))
+    let (response, config_changed) = match read_request(&mut tls).await {
+        Ok((method, path, body)) if path == "/v1/admin/reload" && method == "POST" => {
+            if !is_admin {
+                (error_response("403 Forbidden", "controller certificate required"), false)
+            } else {
+                match config.reload_from_file(cn.as_deref().unwrap_or("unknown")) {
+                    Ok(outcome) => (
+                        response(
+                            "200 OK",
+                            &serde_json::json!({"status": "reloaded", "outcome": outcome}),
+                        ),
+                        true,
+                    ),
+                    Err(e) => (error_response("400 Bad Request", e), false),
                 }
-                Err(e) => error_response("500 Internal Server Error", &e),
             }
         }
-        Ok((method, path, body)) => route(&store, &method, &path, &body, is_admin, cn.as_deref(), peer_ip).await,
-        Err(e) => error_response("400 Bad Request", e),
+        Ok((method, path, body)) if path.starts_with("/v1/config") => {
+            let resp = route_config(&config, &method, &path, &body, is_admin, cn.as_deref()).await;
+            let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
+            let changed = ok && (path == "/v1/config/commit"
+                || path == "/v1/config/rollback"
+                || path == "/v1/config/git/pull"
+                || path == "/v1/config/confirm");
+            (resp, changed)
+        }
+        Ok((method, path, body)) => (
+            route(&store, &method, &path, &body, is_admin, cn.as_deref(), peer_ip).await,
+            false,
+        ),
+        Err(e) => (error_response("400 Bad Request", e), false),
     };
+    if config_changed && !lan_ip.is_empty() {
+        let _ = crate::tunnel_state::reconcile(&store, &lan_ip).await;
+    }
     let _ = tls.write_all(&response).await;
     let _ = tls.flush().await;
     let _ = tls.shutdown().await;
@@ -395,7 +543,7 @@ pub async fn run_api_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
     store: Arc<StateStore>,
-    fleet_path: String,
+    config: Arc<ConfigManager>,
     lan_ip: String,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -403,10 +551,10 @@ pub async fn run_api_server(
         let (tcp, _) = listener.accept().await?;
         let acceptor = acceptor.clone();
         let store = store.clone();
-        let fleet_path = fleet_path.clone();
+        let config = config.clone();
         let lan_ip = lan_ip.clone();
         tokio::spawn(async move {
-            handle_conn(tcp, acceptor, store, fleet_path, lan_ip).await;
+            handle_conn(tcp, acceptor, store, config, lan_ip).await;
         });
     }
 }
@@ -589,5 +737,93 @@ mod desired_state_tests {
         assert!(String::from_utf8_lossy(&resp).contains("200"));
         let get = route(&store, "GET", "/v1/agent/desired", b"", false, Some("x"), None).await;
         assert!(String::from_utf8_lossy(&get).contains("\"ssid\":\"s\""));
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+    use crate::config::{ConfigManager, GitConfig, GitMode};
+
+    const CFG: &str = r#"
+[site]
+name = "lab"
+country = "NL"
+
+[profiles.p]
+ssid = "ssid"
+encryption = "psk2"
+key = "psk-public"
+tunnel_mode = "vxlan"
+
+[groups.g]
+band_2g = "p"
+
+[[ap]]
+name = "ap1"
+mgmt_ip = "10.0.0.1"
+groups = ["g"]
+"#;
+
+    fn manager(tag: &str) -> (Arc<ConfigManager>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wifictl-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(StateStore::new("controller0"));
+        let mgr = Arc::new(ConfigManager::new(
+            store,
+            dir.join("fleet.toml"),
+            GitConfig {
+                dir: Some(dir.join("git")),
+                mode: GitMode::Local,
+                remote: None,
+                branch: "main".into(),
+                push: false,
+                poll_s: 60,
+            },
+        ));
+        std::fs::write(&mgr.fleet_path, CFG).unwrap();
+        mgr.startup().unwrap();
+        (mgr, dir)
+    }
+
+    fn json_body(resp: &[u8]) -> serde_json::Value {
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        serde_json::from_slice(&resp[split + 4..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn config_routes_require_admin_and_workflow() {
+        let (mgr, dir) = manager("flow");
+        let denied = route_config(&mgr, "GET", "/v1/config/active", b"", false, Some("ap1")).await;
+        assert!(String::from_utf8_lossy(&denied).contains("403"));
+
+        let active = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        assert!(json_body(&active)["config"].as_str().unwrap().contains("psk-public"));
+
+        let conf = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&conf).contains("200"));
+
+        let changed = CFG.replace("ssid = \"ssid\"", "ssid = \"changed\"");
+        let load = serde_json::json!({"mode": "override", "text": changed}).to_string();
+        let r = route_config(&mgr, "POST", "/v1/config/load", load.as_bytes(), true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&r).contains("200"));
+
+        let cmp = route_config(&mgr, "GET", "/v1/config/compare", b"", true, Some("controller0")).await;
+        assert!(json_body(&cmp)["diff"].as_str().unwrap().contains("+ssid = \"changed\""));
+
+        let check = route_config(&mgr, "POST", "/v1/config/commit", br#"{"check_only":true}"#, true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&check).contains("passed"));
+        let active_before = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        assert!(json_body(&active_before)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
+
+        let commit = route_config(&mgr, "POST", "/v1/config/commit", br#"{"comment":"api commit"}"#, true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&commit).contains("committed"));
+        let active_after = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
+        assert!(json_body(&active_after)["config"].as_str().unwrap().contains("ssid = \"changed\""));
+
+        let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0")).await;
+        assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

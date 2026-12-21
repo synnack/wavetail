@@ -10,6 +10,16 @@ ca = "/etc/wifictl/pki/ca.crt"
 clickhouse_url = "http://[::1]:8123"
 state_flush_ms = 1000
 fleet_path = "/etc/wifictl/fleet.toml"
+git_dir = "/var/lib/wifictl/fleet"
+git_mode = "{{ wifictl_git_mode | default('local') }}"
+{% if wifictl_git_remote is defined and wifictl_git_remote %}
+git_remote = "{{ wifictl_git_remote }}"
+{% endif %}
+git_branch = "{{ wifictl_git_branch | default('main') }}"
+{% if wifictl_git_push is defined %}
+git_push = {{ wifictl_git_push | lower }}
+{% endif %}
+git_poll_s = 30
 expire_interval_s = 30
 binding_max_age_s = 1800
 radius_listen = "[::]:1812"

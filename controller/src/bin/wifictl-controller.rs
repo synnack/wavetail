@@ -31,6 +31,12 @@ struct Config {
     radius_ap_secret: Option<String>,
     radius_upstream_secret: Option<String>,
     radius_timeout_ms: Option<u64>,
+    git_dir: Option<PathBuf>,
+    git_mode: Option<String>,
+    git_remote: Option<String>,
+    git_branch: Option<String>,
+    git_push: Option<bool>,
+    git_poll_s: Option<u64>,
 }
 
 fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
@@ -54,6 +60,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listen: SocketAddr = cfg.listen.parse()?;
     let api_listen: SocketAddr = cfg.api_listen.parse()?;
     let store = Arc::new(StateStore::new(cfg.controller_id));
+    let git_mode = wifictl_core::config::GitMode::parse(cfg.git_mode.as_deref().unwrap_or("local"))?;
+    let git_cfg = wifictl_core::config::GitConfig {
+        dir: cfg.git_dir.clone(),
+        mode: git_mode,
+        remote: cfg.git_remote.clone(),
+        branch: cfg.git_branch.clone().unwrap_or_else(|| "main".to_string()),
+        push: cfg.git_push.unwrap_or(cfg.git_remote.is_some()),
+        poll_s: cfg.git_poll_s.unwrap_or(30),
+    };
+    let config = Arc::new(wifictl_core::config::ConfigManager::new(
+        store.clone(),
+        PathBuf::from(&fleet_path),
+        git_cfg,
+    ));
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);
@@ -70,11 +90,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let api_store = store.clone();
-    let fleet_path_for_api = fleet_path.clone();
+    let api_config = config.clone();
     tokio::spawn(async move {
         let lan_ip_for_api = wifictl_core::tunnel_state::discover_lan_ip()
             .unwrap_or_else(|| "10.255.5.44".to_string());
-        if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store, fleet_path_for_api, lan_ip_for_api).await {
+        if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store, api_config, lan_ip_for_api).await {
             eprintln!("api server error: {e}");
         }
     });
@@ -156,24 +176,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let flush_store = store.clone();
         tokio::spawn(wifictl_core::persist::persistence_loop(url, flush_store, flush_ms));
 
-        // Load fleet after state so ap_info (hardware facts) is available
-        // for profile resolution
-        if !fleet_path.is_empty() {
-            match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
-                Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path}"),
-                Err(e) => eprintln!("fleet load error: {e}"),
-            }
-        }
-
     } else {
-        // No ClickHouse — still load fleet for AP identity/policy
-        if !fleet_path.is_empty() {
-            match wifictl_core::fleet::load_fleet(&fleet_path, &store).await {
-                Ok(n) => eprintln!("fleet: loaded {n} APs from {fleet_path} (no ClickHouse, profiles unresolved)"),
-                Err(e) => eprintln!("fleet load error: {e}"),
+        eprintln!("no ClickHouse configured; active config comes from peer/state");
+    }
+
+    // Start from the synced active config if present; otherwise bootstrap from
+    // the local fleet.toml once. The file is rendered from active state after
+    // that, never read as authority on every start.
+    match config.startup() {
+        Ok(Some(_)) => eprintln!("config: active configuration loaded"),
+        Ok(None) => eprintln!("config: no active configuration yet"),
+        Err(e) => eprintln!("config startup error: {e}"),
+    }
+
+    // Background config reconciler: applies peer updates, writes/commits the
+    // rendered fleet.toml, handles commit-confirmed expiry, and optionally
+    // polls an upstream git branch.
+    let tick_config = config.clone();
+    let tick_store = store.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            match tick_config.tick() {
+                Ok(res) => {
+                    if res.active_changed {
+                        if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
+                            let _ = wifictl_core::tunnel_state::reconcile(&tick_store, &lan_ip).await;
+                        }
+                    }
+                }
+                Err(e) => eprintln!("config tick error: {e}"),
             }
         }
-    }
+    });
 
     let peer_task = tokio::spawn({
         let peer = cfg.peer.clone();

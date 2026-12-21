@@ -33,6 +33,14 @@
     mode: "0640"
   notify: Restart wifictl-controller
 
+- name: Create controller config git directory
+  ansible.builtin.file:
+    path: /var/lib/wifictl/fleet
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
 - name: Install controller systemd unit
   ansible.builtin.copy:
     dest: /etc/systemd/system/wifictl-controller.service
@@ -53,6 +61,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet
 
       [Install]
       WantedBy=multi-user.target

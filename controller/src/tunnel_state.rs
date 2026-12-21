@@ -133,7 +133,7 @@ fn vici_terminate(ike: &str) -> Result<(), String> {
 /// Load connection definitions and credentials from the swanctl conf dir,
 /// then initiate the tunnel SAs. Errors are non-fatal for reconcile: the
 /// loop re-runs and retries.
-fn vici_provision() -> Result<(), String> {
+fn vici_provision(desired: &[(String, TunnelMode, bool, String, Option<u32>)]) -> Result<(), String> {
     let mut cli = Client::connect(VICI_SOCKET).map_err(|e| e.to_string())?;
     // load-all re-reads creds + conns in one shot (strongSwan >= 5.9)
     let resp = cli.call("load-all", &Message::new()).or_else(|_| {
@@ -143,8 +143,13 @@ fn vici_provision() -> Result<(), String> {
         cli2.call("load-conns", &Message::new()).map_err(|e| e.to_string())
     })?;
     let _ = resp;
-    for child in ["vxlan-0", "vxlan-1"] {
-        let req = Message::new().kv_str("child", child);
+    for (client, _, ipsec, _, _) in desired {
+        if !*ipsec {
+            continue;
+        }
+        let name = client.strip_prefix("ap:").unwrap_or(client);
+        let child = format!("vxlan-{name}");
+        let req = Message::new().kv_str("child", &child);
         let _ = cli.call("initiate", &req).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -259,7 +264,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         let any_ipsec = desired.iter().any(|(_, _, i, _, _)| *i);
         match (any_ipsec, charon) {
             (true, true) => {
-                if let Err(e) = vici_provision() {
+                if let Err(e) = vici_provision(&desired) {
                     eprintln!("tunnel-state: vici provision failed: {e}");
                 }
             }
@@ -267,8 +272,13 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
                 eprintln!("tunnel-state: ap_ipsec desired but charon is down — kernel sweep will run");
             }
             (false, true) => {
-                if let Err(e) = vici_terminate("ctl-0") { eprintln!("vici terminate ctl-0: {e}"); }
-                if let Err(e) = vici_terminate("ctl-1") { eprintln!("vici terminate ctl-1: {e}"); }
+                for (client, _, _, _, _) in &desired {
+                    let name = client.strip_prefix("ap:").unwrap_or(client);
+                    let conn = format!("ap-{name}");
+                    if let Err(e) = vici_terminate(&conn) {
+                        eprintln!("vici terminate {conn}: {e}");
+                    }
+                }
             }
             (false, false) => {}
         }

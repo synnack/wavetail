@@ -185,7 +185,13 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
         .map_err(|e| format!("fleet file {}: {e}", path))?;
     let fleet: FleetConfig = toml::from_str(&text)
         .map_err(|e| format!("fleet parse: {e}"))?;
+    apply_fleet(&fleet, store)
+}
 
+/// Apply an already-parsed fleet config to the derived per-AP state. This does
+/// not touch the canonical active-config record; callers (config manager) own
+/// that. Hardware facts still come from `ap_info` in the store.
+pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize, String> {
     for ap in &fleet.aps {
         let client = format!("ap:{}", ap.name);
         let now = crate::now_ms();

@@ -8,13 +8,48 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: Create swanctl drop-in directory
+- name: Create swanctl directories
   ansible.builtin.file:
-    path: /etc/swanctl/conf.d
+    path: "{{ item }}"
     state: directory
     owner: root
     group: root
     mode: "0750"
+  loop:
+    - /etc/swanctl/conf.d
+    - /etc/swanctl/x509
+    - /etc/swanctl/private
+    - /etc/swanctl/x509ca
+
+- name: Install controller certificate for IKEv2
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.crt
+    dest: /etc/swanctl/x509/controller.crt
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart strongswan
+
+- name: Install controller private key for IKEv2
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/controller.key
+    dest: /etc/swanctl/private/controller.key
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart strongswan
+
+- name: Install CA certificate for IKEv2
+  ansible.builtin.copy:
+    src: /etc/wifictl/pki/ca.crt
+    dest: /etc/swanctl/x509ca/ca.crt
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart strongswan
 
 - name: Write wifictl IPsec transport connections
   ansible.builtin.template:

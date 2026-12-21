@@ -4,27 +4,26 @@ connections {
     version = 2
     local_addrs = {{ hostvars[inventory_hostname].ansible_host }}
     remote_addrs = {{ hostvars[ctl].wifictl_ip }}
-    proposals = aes256-sha256-modp2048
-    local { auth = psk }
-    remote { auth = psk }
+    proposals = aes128gcm16-prfsha256-modp2048
+    local {
+      auth = pubkey
+      certs = ap.crt
+      id = {{ hostvars[inventory_hostname].pki_dns_name | default(inventory_hostname) }}
+    }
+    remote {
+      auth = pubkey
+      id = {{ hostvars[ctl].pki_dns_name | default(ctl) }}
+    }
     children {
       vxlan-{{ loop.index0 }} {
         local_ts = {{ hostvars[inventory_hostname].ansible_host }}/32
         remote_ts = {{ hostvars[ctl].wifictl_ip }}/32
         mode = transport
-        esp_proposals = aes256-sha256
+        esp_proposals = aes128gcm16
         start_action = start
         dpd_action = restart
       }
     }
-  }
-{% endfor %}
-}
-secrets {
-{% for ctl in groups['controllers'] | default([]) if (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) %}
-  ike-{{ loop.index0 }} {
-    id-1 = %any
-    secret = "wifictl-ipsec-psk"
   }
 {% endfor %}
 }
