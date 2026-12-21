@@ -57,13 +57,24 @@ del_preserve_mac() {
     else
         OLD_MAC=""
     fi
+    # Persist across reboots/wifi reloads: a changed tunnel MAC blackholes
+    # every peer's ARP cache until it re-resolves.
+    if [ -n "$OLD_MAC" ]; then
+        mkdir -p /etc/wifictl 2>/dev/null
+        echo "$OLD_MAC" > "/etc/wifictl/${ifname}.mac"
+    fi
+}
+
+# Return the persistent MAC for an interface (file), else empty
+persistent_mac() {
+    cat "/etc/wifictl/$1.mac" 2>/dev/null
 }
 
 # Create a vxlan device, reusing the previous MAC if available
 create_vxlan() {
     local vni="$1" myip="$2" preserve_mac="$3"
     if [ -n "$preserve_mac" ]; then
-        ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning address "$preserve_mac"
+        ip link add vxlan100 address "$preserve_mac" type vxlan id "$vni" local "$myip" dstport 4789 nolearning
     else
         ip link add vxlan100 type vxlan id "$vni" local "$myip" dstport 4789 nolearning
     fi
@@ -74,7 +85,7 @@ create_vxlan() {
 create_gre() {
     local myip="$1" remote="$2" ifname="$3" preserve_mac="$4"
     if [ -n "$preserve_mac" ]; then
-        ip link add "$ifname" type gretap local "$myip" remote "$remote" address "$preserve_mac"
+        ip link add "$ifname" address "$preserve_mac" type gretap local "$myip" remote "$remote"
     else
         ip link add "$ifname" type gretap local "$myip" remote "$remote"
     fi
@@ -165,6 +176,7 @@ case "$1" in
         else
             # Preserve the MAC so ARP caches on the controllers stay valid
             OLD_MAC=$(get_mac vxlan100)
+            [ -n "$OLD_MAC" ] || OLD_MAC=$(persistent_mac vxlan100)
             ip link del vxlan100 2>/dev/null
             create_vxlan "$VNI" "$MYIP" "$OLD_MAC"
         fi
