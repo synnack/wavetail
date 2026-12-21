@@ -44,9 +44,7 @@ ensure_bridge() {
     # The AP's wifi ifaces belong here too: netifd re-asserts their network
     # reference on every wifi reload, and if the referenced interface is
     # missing they detach silently. Re-master them on every invocation.
-    for w in phy*-ap*; do
-        [ -e "/sys/class/net/$w" ] || continue
-        grep -q "$w" /proc/net/dev || continue
+    for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
         ip link set "$w" master br100 2>/dev/null
     done
 }
