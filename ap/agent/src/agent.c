@@ -937,6 +937,12 @@ static void reassert_tunnel_mode(void)
 	    strcmp(g_active_tunnel_mode, "local_breakout") == 0)
 		return;
 	tunnel_setup_for_mode(g_active_tunnel_mode, false);
+	// fw4's hardware flowtable caches UDP flows by (src,dst,port); if a
+	// tunnel was rebuilt, stale entries keep forwarding into a dead path
+	// (symptom: ICMP works, UDP tunnels silently dead). Flush so flows
+	// re-learn through the new devices.
+	(void)system("nft flush flowtable inet fw4 ft 2>/dev/null;"
+		     "nft flush flowtable 2>/dev/null");
 }
 
 /// Build the controller IP list and run tunnel-setup for the mode.
@@ -984,8 +990,13 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	}
 
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
-	if (teardown_first)
+	if (teardown_first) {
 		fprintf(stderr, "tunnel mode set to %s\n", mode);
+		// Device recreation invalidates cached flows — flush the
+		// flowtable so UDP tunnels re-learn through the new devices.
+		(void)system("nft flush flowtable inet fw4 ft 2>/dev/null;"
+			     "nft flush flowtable 2>/dev/null");
+	}
 	return 0;
 }
 
