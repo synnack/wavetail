@@ -56,21 +56,36 @@ pub fn discover_devices() -> Vec<TunnelDevice> {
 }
 
 fn desired_state(store: &StateStore) -> Vec<(String, TunnelMode, bool, String)> {
-    let mut result = Vec::new();
+    // Per-AP desired tunnel mode: the AP record carries mgmt_ip + ap_ipsec;
+    // tunnel_mode comes from the AP's profile entries (per binding iface).
+    // If several profiles disagree, the first non-empty wins.
+    let mut aps: std::collections::HashMap<String, (bool, String)> = std::collections::HashMap::new();
+    let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
     for update in store.snapshot(0) {
-        if let crate::StateKey::UserField { client, field } = &update.key {
-            if field == "fleet" {
-                let mode = update.value.get("tunnel_mode")
-                    .and_then(|v| v.as_str()).unwrap_or("local_breakout");
+        match &update.key {
+            crate::StateKey::UserField { client, field } if field == "fleet" => {
                 let ipsec = update.value.get("ap_ipsec")
                     .and_then(|v| v.as_bool()).unwrap_or(false);
                 let ap_ip = update.value.get("mgmt_ip")
                     .and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(mode) = TunnelMode::from_str(mode) {
-                    result.push((client.clone(), mode, ipsec, ap_ip.to_string()));
+                aps.insert(client.clone(), (ipsec, ap_ip.to_string()));
+            }
+            crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
+                let mode = update.value.get("tunnel_mode")
+                    .and_then(|v| v.as_str())
+                    .and_then(TunnelMode::from_str);
+                if let Some(m) = mode {
+                    modes.entry(client.clone()).or_insert(m);
                 }
             }
+            _ => {}
         }
+    }
+    let mut result = Vec::new();
+    for (client, (ipsec, ap_ip)) in aps {
+        // Default when no profile specifies a mode: local_breakout
+        let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
+        result.push((client, mode, ipsec, ap_ip));
     }
     result
 }

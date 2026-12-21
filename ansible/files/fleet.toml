@@ -74,12 +74,12 @@ ap_ipsec = false
 
 [[ap]]
 name = "cudy-00"
-mgmt_ip = "10.255.5.33"
+mgmt_ip = "10.255.5.193"
 groups = ["default"]
 ap_ipsec = false
 
 [[ap]]
 name = "cudy-01"
-mgmt_ip = "10.255.5.35"
+mgmt_ip = "10.255.5.194"
 groups = ["default"]
 ap_ipsec = false
