@@ -149,8 +149,9 @@ pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) 
 /// CCMP header: PN (6) + key id byte; MIC 8 bytes appended after the payload.
 /// AAD per 802.11-2016 Table 12-6 for QoS data without A4 (len 24 + 2-byte prefix).
 #[allow(clippy::too_many_arguments)]
-pub fn ccmp_encrypt(
+pub fn ccmp_encrypt_fc(
     tk: &[u8; 16],
+    fc: u16,
     pn: u64,
     a2: &[u8; 6],
     qos_tid: u8,
@@ -159,7 +160,6 @@ pub fn ccmp_encrypt(
     sc: u16,
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let fc: u16 = 0x4288; // QoS data, From DS, Protected
     let len_a: u16 = 24;
     let mut aad = Vec::with_capacity(26);
     aad.extend_from_slice(&len_a.to_be_bytes());
@@ -182,7 +182,7 @@ pub fn ccmp_encrypt(
 
     // CBC-MAC over B0 || aad-blocks || plaintext-blocks
     let mut b0 = [0u8; 16];
-    b0[0] = 0x49; // Adata=1, t=8 → (8-2)/2=3 in bits 3-5, L-1=1 in bits 0-2
+    b0[0] = 0x59; // Adata=1, M=8 → (8-2)/2=3 in bits 3-5, L-1=1 in bits 0-2
     b0[1..14].copy_from_slice(&nonce);
     let qlen = plaintext.len() as u16;
     b0[14..16].copy_from_slice(&qlen.to_be_bytes());
@@ -264,6 +264,161 @@ pub fn ccmp_encrypt(
     out.extend_from_slice(&mic);
     let _ = n_blocks;
     out
+}
+
+/// Downlink CCMP encrypt (AP → client: From DS=1, Protected).
+#[allow(clippy::too_many_arguments)]
+pub fn ccmp_encrypt(
+    tk: &[u8; 16],
+    pn: u64,
+    a2: &[u8; 6],
+    qos_tid: u8,
+    a1: &[u8; 6],
+    a3: &[u8; 6],
+    sc: u16,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    ccmp_encrypt_fc(tk, 0x4288, pn, a2, qos_tid, a1, a3, sc, plaintext)
+}
+
+/// Decrypt a protected 802.11 QoS data frame (3-address, CCMP-128).
+/// Returns the decrypted LLC/SNAP payload if the MIC verifies.
+pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if frame.len() < 24 + 8 + 8 {
+        return Err("short frame");
+    }
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    if fc & 0x4000 == 0 {
+        return Err("not protected");
+    }
+    let to_ds = fc & 0x0100 != 0;
+    let from_ds = fc & 0x0200 != 0;
+    if to_ds && from_ds {
+        return Err("4-address not supported");
+    }
+    let qos = (fc & 0x00f0) == 0x0080;
+    let hdr_len = if qos { 26 } else { 24 };
+    if frame.len() < hdr_len + 8 + 8 {
+        return Err("short frame");
+    }
+    let a1 = &frame[4..10];
+    let a2 = &frame[10..16];
+    let a3 = &frame[16..22];
+    let sc = u16::from_le_bytes([frame[22], frame[23]]);
+    let qos_ctl = if qos {
+        u16::from_le_bytes([frame[24], frame[25]])
+    } else {
+        0
+    };
+    let ccmp = &frame[hdr_len..hdr_len + 8];
+    if ccmp[3] & 0x20 == 0 {
+        return Err("no ext IV");
+    }
+    // PN bytes in transmission order: PN0=ccmp[0], PN1=ccmp[1],
+    // PN2..PN5=ccmp[4..8]. nonce uses PN5..PN0 (MSB first).
+    let pn0 = ccmp[0];
+    let pn1 = ccmp[1];
+    let pn2 = ccmp[4];
+    let pn3 = ccmp[5];
+    let pn4 = ccmp[6];
+    let pn5 = ccmp[7];
+
+    let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
+    let mut nonce = [0u8; 13];
+    nonce[0] = tid;
+    nonce[1..7].copy_from_slice(a2);
+    nonce[7] = pn5;
+    nonce[8] = pn4;
+    nonce[9] = pn3;
+    nonce[10] = pn2;
+    nonce[11] = pn1;
+    nonce[12] = pn0;
+
+    // AAD: 2-byte length || masked FC || A1 || A2 || A3 || SC || [QoS]
+    // FC mask: Retry (0x0800), PwrMgmt (0x1000), MoreData (0x2000) cleared;
+    // Protected bit set.
+    let fc_masked = (fc & !0x3800) | 0x4000;
+    let aad_len: u16 = if qos { 24 } else { 22 };
+    let mut aad = Vec::with_capacity(2 + aad_len as usize);
+    aad.extend_from_slice(&aad_len.to_be_bytes());
+    aad.extend_from_slice(&fc_masked.to_le_bytes());
+    aad.extend_from_slice(a1);
+    aad.extend_from_slice(a2);
+    aad.extend_from_slice(a3);
+    aad.extend_from_slice(&sc.to_le_bytes());
+    if qos {
+        aad.extend_from_slice(&qos_ctl.to_le_bytes());
+    }
+
+    let ct = &frame[hdr_len + 8..frame.len() - 8];
+    let mic = &frame[frame.len() - 8..];
+
+    let cipher = aes::Aes128::new_from_slice(tk).map_err(|_| "bad tk")?;
+    let mut ctr_block = [0u8; 16];
+    ctr_block[0] = 0x01;
+    ctr_block[1..14].copy_from_slice(&nonce);
+
+    // CTR decrypt
+    let mut plaintext = Vec::with_capacity(ct.len());
+    for (i, chunk) in ct.chunks(16).enumerate() {
+        let mut ctr = ctr_block;
+        let c = (i as u16 + 1).to_be_bytes();
+        ctr[14] = c[0];
+        ctr[15] = c[1];
+        let mut b = Block::from(ctr);
+        cipher.encrypt_block(&mut b);
+        for (j, byte) in chunk.iter().enumerate() {
+            plaintext.push(byte ^ b[j]);
+        }
+    }
+
+    // CBC-MAC over B0 || AAD || plaintext
+    let mut b0 = [0u8; 16];
+    b0[0] = 0x59;
+    b0[1..14].copy_from_slice(&nonce);
+    let qlen = plaintext.len() as u16;
+    b0[14..16].copy_from_slice(&qlen.to_be_bytes());
+    let mut x = [0u8; 16];
+    cipher.encrypt_block(Block::from_mut_slice(&mut b0));
+    x.copy_from_slice(&b0);
+
+    let mut aad_padded = aad.clone();
+    while aad_padded.len() % 16 != 0 {
+        aad_padded.push(0);
+    }
+    for chunk in aad_padded.chunks(16) {
+        for i in 0..16 {
+            x[i] ^= chunk[i];
+        }
+        let mut b = Block::from(x);
+        cipher.encrypt_block(&mut b);
+        x.copy_from_slice(&b);
+    }
+    for chunk in plaintext.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        for i in 0..16 {
+            x[i] ^= blk[i];
+        }
+        let mut b = Block::from(x);
+        cipher.encrypt_block(&mut b);
+        x.copy_from_slice(&b);
+    }
+    let tag: [u8; 8] = x[..8].try_into().unwrap();
+
+    let mut s0_block = ctr_block;
+    s0_block[14] = 0;
+    s0_block[15] = 0;
+    let mut s0 = Block::from(s0_block);
+    cipher.encrypt_block(&mut s0);
+    let mut expected = [0u8; 8];
+    for i in 0..8 {
+        expected[i] = tag[i] ^ s0[i];
+    }
+    if expected != mic {
+        return Err("mic mismatch");
+    }
+    Ok(plaintext)
 }
 
 /// Build a complete encrypted QoS data frame (downlink AP → client).
@@ -581,6 +736,54 @@ mod tests {
         assert_eq!(f[1], 0x42);
         // addr1 = STA
         assert_eq!(&f[4..10], &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9]);
+    }
+
+    #[test]
+    fn ccmp_decrypt_roundtrip_downlink() {
+        let tk = [0x66u8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let src = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+        let payload = b"\x08\x00hello-ccmp-downlink";
+        let f = build_downlink_frame(&tk, 7, &bssid, &sta, &src, &sta, payload);
+        let pt = ccmp_decrypt(&tk, &f).expect("decrypt");
+        let mut expected = vec![0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
+        expected.extend_from_slice(payload);
+        assert_eq!(pt, expected);
+        // tampered ciphertext must fail MIC
+        let mut bad = f.clone();
+        let idx = 26 + 8 + 2;
+        bad[idx] ^= 0x01;
+        assert!(ccmp_decrypt(&tk, &bad).is_err());
+        // wrong TK must fail
+        assert!(ccmp_decrypt(&[0x67u8; 16], &f).is_err());
+    }
+
+    #[test]
+    fn ccmp_decrypt_roundtrip_uplink() {
+        let tk = [0x77u8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x12];
+        let da = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
+        let body = b"\xaa\xaa\x03\x00\x00\x00\x08\x00uplink";
+        let fc: u16 = 0x4188; // QoS data, To DS=1, Protected
+        let enc = ccmp_encrypt_fc(&tk, fc, 9, &sta, 0, &bssid, &da, 0, body);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&fc.to_le_bytes());
+        frame.extend_from_slice(&[0, 0]); // duration
+        frame.extend_from_slice(&bssid); // A1
+        frame.extend_from_slice(&sta); // A2
+        frame.extend_from_slice(&da); // A3
+        frame.extend_from_slice(&[0, 0]); // SC
+        frame.extend_from_slice(&[0, 0]); // QoS
+        frame.extend_from_slice(&enc);
+        let pt = ccmp_decrypt(&tk, &frame).expect("decrypt uplink");
+        assert_eq!(pt, body.to_vec());
+        // MIC-only tamper
+        let mut bad = frame.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 0x80;
+        assert!(ccmp_decrypt(&tk, &bad).is_err());
     }
 }
 
