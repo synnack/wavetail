@@ -150,42 +150,22 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    let validate_radio_list = |owner: &str, band: &str, list: &[String]| -> Result<(), String> {
+        for p in list {
+            let Some(pc) = fleet.profiles.get(p) else {
+                return Err(format!("{owner}: radio '{band}' references unknown ssid-profile '{p}'"));
+            };
+            if list.len() > 1 && pc.vlan.is_none() {
+                return Err(format!("{owner}: radio '{band}': ssid-profile '{p}' needs vlan when multiple SSIDs share a radio"));
+            }
+        }
+        Ok(())
+    };
     for (group_name, group) in &fleet.groups {
-        for (band, profile_name) in [
-            ("2g", group.band_2g.as_deref()),
-            ("5g", group.band_5g.as_deref()),
-            ("6g", group.band_6g.as_deref()),
-        ] {
-            if let Some(p) = profile_name {
-                if !fleet.profiles.contains_key(p) {
-                    return Err(format!(
-                        "group '{group_name}': band_{band} references unknown profile '{p}'"
-                    ));
-                }
-            }
-        }
-        for (band, list) in [
-            ("2g", &group.profiles_2g),
-            ("5g", &group.profiles_5g),
-            ("6g", &group.profiles_6g),
-        ] {
-            for p in list {
-                let Some(pc) = fleet.profiles.get(p) else {
-                    return Err(format!("group '{group_name}': profiles_{band} references unknown profile '{p}'"));
-                };
-                if pc.vlan.is_none() {
-                    return Err(format!("group '{group_name}': profile '{p}' in profiles_{band} needs vlan"));
-                }
-            }
-        }
-        for b in &group.bindings {
-            if !fleet.profiles.contains_key(&b.profile) {
-                return Err(format!(
-                    "group '{group_name}': binding '{}' references unknown profile '{}'",
-                    b.iface, b.profile
-                ));
-            }
-        }
+        let owner = format!("ap-group '{group_name}'");
+        validate_radio_list(&owner, "2g", &group.profiles_2g)?;
+        validate_radio_list(&owner, "5g", &group.profiles_5g)?;
+        validate_radio_list(&owner, "6g", &group.profiles_6g)?;
     }
     let mut names = HashSet::new();
     for ap in &fleet.aps {
@@ -197,17 +177,13 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         }
         for g in &ap.groups {
             if !fleet.groups.contains_key(g) {
-                return Err(format!("AP '{}' references unknown group '{g}'", ap.name));
+                return Err(format!("AP '{}' references unknown ap-group '{g}'", ap.name));
             }
         }
-        for b in &ap.bindings {
-            if !fleet.profiles.contains_key(&b.profile) {
-                return Err(format!(
-                    "AP '{}': binding '{}' references unknown profile '{}'",
-                    ap.name, b.iface, b.profile
-                ));
-            }
-        }
+        let owner = format!("ap '{}'", ap.name);
+        if let Some(list) = &ap.profiles_2g { validate_radio_list(&owner, "2g", list)?; }
+        if let Some(list) = &ap.profiles_5g { validate_radio_list(&owner, "5g", list)?; }
+        if let Some(list) = &ap.profiles_6g { validate_radio_list(&owner, "6g", list)?; }
     }
     Ok(())
 }
@@ -521,24 +497,6 @@ fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> Result<&'a mut Kd
     }).unwrap())
 }
 
-fn ensure_binding<'a>(parent: &'a mut KdlNode, iface: &str) -> Result<&'a mut KdlNode, String> {
-    let children = parent.children_mut().get_or_insert_with(KdlDocument::new);
-    if !children.nodes().iter().any(|n| {
-        n.name().value() == "binding"
-            && (n.get("iface").and_then(|v| v.as_string()) == Some(iface)
-                || n.get(0).and_then(|v| v.as_string()) == Some(iface))
-    }) {
-        let mut b = new_kdl_node("binding");
-        b.push(KdlEntry::new(KdlValue::from(iface)));
-        push_kdl_child(children, b);
-    }
-    Ok(children.nodes_mut().iter_mut().find(|n| {
-        n.name().value() == "binding"
-            && (n.get("iface").and_then(|v| v.as_string()) == Some(iface)
-                || n.get(0).and_then(|v| v.as_string()) == Some(iface))
-    }).unwrap())
-}
-
 fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Result<(), String> {
     let Some(first) = segs.first().map(|s| s.as_str()) else {
         return Err("empty path".into());
@@ -601,23 +559,6 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     push_kdl_child(children, u);
                 }
                 return Ok(());
-            }
-            if segs.len() >= 4 && segs[2] == "binding" {
-                let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
-                if segs.len() == 4 {
-                    ensure_binding(node, &segs[3])?;
-                    return Ok(());
-                }
-                if segs.len() == 5 {
-                    let b = ensure_binding(node, &segs[3])?;
-                    if segs[4] == "profile" {
-                        let v = coerce_kdl_value("profile", raw)?;
-                        set_kdl_arg(b, 1, v);
-                        return Ok(());
-                    }
-                    return set_kdl_property(b, &segs[4], raw);
-                }
-                return Err("usage: set ap-group <name> binding <iface> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
             let prop = &segs[2];
@@ -702,24 +643,57 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 let _ = &key;
                 return Ok(());
             }
-            if segs.len() >= 4 && segs[2] == "binding" {
+            let ap = ensure_root_ap(doc, &segs[1])?;
+            if segs[2] == "radio" {
+                if segs.len() < 4 {
+                    return Err("usage: set ap <name> radio <2g|5g|6g> <comma-separated ssids>".into());
+                }
+                let band = &segs[3];
+                if !matches!(band.as_str(), "2g" | "5g" | "6g") {
+                    return Err(format!("unknown band '{band}'"));
+                }
                 let ap = ensure_root_ap(doc, &segs[1])?;
-                if segs.len() == 4 {
-                    ensure_binding(ap, &segs[3])?;
+                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                let existing = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "radio"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                });
+                let child = if let Some(c) = existing {
+                    c.entries_mut().clear();
+                    c.push(KdlEntry::new(KdlValue::from(band.as_str())));
+                    c
+                } else {
+                    let mut c = new_kdl_node("radio");
+                    c.push(KdlEntry::new(KdlValue::from(band.as_str())));
+                    push_kdl_child(children, c);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                let rchildren = child.children_mut().get_or_insert_with(KdlDocument::new);
+                if segs.len() == 5 && segs[4] == "ssid" {
+                    let ssid = raw.trim().trim_matches('"').trim_matches('\'');
+                    if !rchildren.nodes().iter().any(|n| {
+                        n.name().value() == "ssid"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(ssid)
+                    }) {
+                        let mut sn = new_kdl_node("ssid");
+                        sn.push(KdlEntry::new(KdlValue::from(ssid)));
+                        push_kdl_child(rchildren, sn);
+                    }
                     return Ok(());
                 }
-                if segs.len() == 5 {
-                    let b = ensure_binding(ap, &segs[3])?;
-                    if segs[4] == "profile" {
-                        let v = coerce_kdl_value("profile", raw)?;
-                        set_kdl_arg(b, 1, v);
-                        return Ok(());
-                    }
-                    return set_kdl_property(b, &segs[4], raw);
+                let values: Vec<String> = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                rchildren.nodes_mut().clear();
+                for v in values {
+                    let mut sn = new_kdl_node("ssid");
+                    sn.push(KdlEntry::new(KdlValue::from(v.as_str())));
+                    push_kdl_child(rchildren, sn);
                 }
-                return Err("usage: set ap <name> binding <iface> <property> <value>".into());
+                return Ok(());
             }
-            let ap = ensure_root_ap(doc, &segs[1])?;
             if segs[2] == "ap-group" {
                 if segs.len() != 3 {
                     return Err("usage: set ap <name> ap-group <group>".into());
@@ -800,31 +774,6 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
-            if segs.len() >= 4 && segs[2] == "binding" {
-                let node = find_container_node_mut(doc, container, child, &segs[1])
-                    .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
-                let children = node.children_mut().as_mut().ok_or("no bindings")?;
-                if segs.len() == 4 {
-                    let before = children.nodes().len();
-                    children.nodes_mut().retain(|n| {
-                        !(n.name().value() == "binding"
-                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
-                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str())))
-                    });
-                    if children.nodes().len() == before {
-                        return Err(format!("binding '{}' not found", segs[3]));
-                    }
-                    return Ok(());
-                }
-                if segs.len() == 5 {
-                    let b = children.nodes_mut().iter_mut().find(|n| {
-                        n.name().value() == "binding"
-                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
-                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
-                    }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
-                    return remove_kdl_property(b, &segs[4]);
-                }
-            }
             let node = find_container_node_mut(doc, container, child, &segs[1])
                 .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
             if segs.len() >= 3 && segs[2] == "radio" {
@@ -897,6 +846,41 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
+            if segs[2] == "radio" {
+                if segs.len() < 4 {
+                    return Err("usage: delete ap <name> radio <band>".into());
+                }
+                let band = &segs[3];
+                let children = ap.children_mut().as_mut().ok_or("no radios")?;
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("radio '{band}' not found"));
+                    }
+                    return Ok(());
+                }
+                if segs.len() == 6 && segs[4] == "ssid" {
+                    let radio = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                    }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                    let rchildren = radio.children_mut().as_mut().ok_or("no ssids")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| {
+                        !(n.name().value() == "ssid"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(segs[5].as_str()))
+                    });
+                    if rchildren.nodes().len() == before {
+                        return Err(format!("ssid '{}' not found", segs[5]));
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete ap <name> radio <band> [ssid <profile>]".into());
+            }
             if segs[2] == "ap-group" {
                 let children = ap.children_mut().as_mut().ok_or("no ap-groups")?;
                 if segs.len() == 3 {
@@ -915,29 +899,6 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     return Ok(());
                 }
                 return Err("usage: delete ap <name> ap-group [<group>]".into());
-            }
-            if segs[2] == "binding" {
-                let children = ap.children_mut().as_mut().ok_or("no bindings")?;
-                if segs.len() == 4 {
-                    let before = children.nodes().len();
-                    children.nodes_mut().retain(|n| {
-                        !(n.name().value() == "binding"
-                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
-                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str())))
-                    });
-                    if children.nodes().len() == before {
-                        return Err(format!("binding '{}' not found", segs[3]));
-                    }
-                    return Ok(());
-                }
-                if segs.len() == 5 {
-                    let b = children.nodes_mut().iter_mut().find(|n| {
-                        n.name().value() == "binding"
-                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
-                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
-                    }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
-                    return remove_kdl_property(b, &segs[4]);
-                }
             }
             if segs.len() != 3 {
                 return Err("usage: delete ap <name> <property>".into());
@@ -1571,8 +1532,12 @@ ssid-profiles {
 
 ap-groups {
     ap-group "default" {
-        band-2g "lab-psk"
-        band-5g "lab-psk"
+        radio "2g" {
+            ssid "lab-psk"
+        }
+        radio "5g" {
+            ssid "lab-psk"
+        }
     }
 }
 
@@ -1613,8 +1578,8 @@ ap "ap1" {
 
     #[test]
     fn validation_rejects_bad_references_and_duplicates() {
-        let bad_ref = BASE.replace("band-2g \"lab-psk\"", "band-2g \"missing\"");
-        assert!(parse_fleet_text(&bad_ref).unwrap_err().contains("unknown profile"));
+        let bad_ref = BASE.replace("ssid \"lab-psk\"", "ssid \"missing\"");
+        assert!(parse_fleet_text(&bad_ref).unwrap_err().contains("unknown ssid-profile"));
         let dup = format!("{BASE}\nap \"ap1\" {{\n    mgmt-ip \"10.0.0.2\"\n}}\n");
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
         let bad_mode = BASE.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"wat\"");
@@ -1674,11 +1639,15 @@ ap "ap1" {
         let bad_subnet = multi.replace("subnet \"10.255.100.0/24\"", "subnet \"not-a-subnet\"");
         assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
         let missing_vlan = multi.replace("        vlan 100\n", "");
-        assert!(parse_fleet_text(&missing_vlan).unwrap_err().contains("needs vlan"));
+        assert!(parse_fleet_text(&missing_vlan).is_ok());
+        let multi_no_vlan = multi
+            .replace("        vlan 100\n", "")
+            .replace("ssid \"p\"", "ssid \"p\"\n            ssid \"p\"");
+        assert!(parse_fleet_text(&multi_no_vlan).unwrap_err().contains("needs vlan"));
         let unknown_profile = multi.replace("ssid \"p\"", "ssid \"missing\"");
         assert!(parse_fleet_text(&unknown_profile)
             .unwrap_err()
-            .contains("unknown profile"));
+            .contains("unknown ssid-profile"));
     }
 
     #[test]

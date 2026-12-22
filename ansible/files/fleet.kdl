@@ -137,9 +137,12 @@ ssid-profiles {
 // --- AP groups ---
 ap-groups {
     ap-group "default" {
-        band-2g "lab-psk-2g"
-        band-5g "lab-psk-5g"
-        binding "eap_radio1" "lab-eap"
+        radio "2g" {
+            ssid "lab-psk-2g"
+        }
+        radio "5g" {
+            ssid "lab-psk-5g"
+        }
     }
     ap-group "dev-multimode" {
         radio "2g" {

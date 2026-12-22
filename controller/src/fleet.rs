@@ -62,14 +62,10 @@ pub struct ProfileConfig {
 /// AP-level settings in a group are defaults; per-AP settings override them.
 #[derive(Debug)]
 pub struct GroupConfig {
-    pub band_2g: Option<String>,
-    pub band_5g: Option<String>,
-    pub band_6g: Option<String>,
-    /// Multi-SSID per radio: ordered SSID profiles per band.
+    /// Ordered SSID profiles per radio band.
     pub profiles_2g: Vec<String>,
     pub profiles_5g: Vec<String>,
     pub profiles_6g: Vec<String>,
-    pub bindings: Vec<Binding>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
@@ -81,13 +77,14 @@ pub struct ApConfig {
     pub mgmt_ip: String,
     pub groups: Vec<String>,
     /// Per-AP overrides; None inherits from the AP group.
+    pub profiles_2g: Option<Vec<String>>,
+    pub profiles_5g: Option<Vec<String>>,
+    pub profiles_6g: Option<Vec<String>>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
     pub floor: Option<String>,
     pub position: Option<String>,
-    /// AP-specific overrides: bind a specific iface to a (possibly different) SSID profile
-    pub bindings: Vec<Binding>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,97 +118,91 @@ pub fn resolve_ap(
     discovered_radios: &[(String, String)], // (phy, band)
 ) -> Result<ResolvedAp, String> {
     let country = fleet.site.country.clone();
-
-    // Resolve per-interface profile bindings:
-    // 1. For each discovered radio, find its band → group's band_Ng profile
     let mut bindings: Vec<Binding> = Vec::new();
 
     for (phy, band) in discovered_radios {
         let radio_idx = phy.strip_prefix("phy").unwrap_or(phy);
+        let band_tag = match band.as_str() {
+            "2g" => "2g",
+            "5g" => "5g",
+            "6g" => "6g",
+            _ => "xx",
+        };
+        let band_short = match band.as_str() {
+            "2g" => "2",
+            "5g" => "5",
+            "6g" => "6",
+            _ => "x",
+        };
+        // Group defaults, then per-AP radio override.
+        let mut list: Vec<String> = Vec::new();
         for group_name in &ap.groups {
-            if let Some(group) = fleet.groups.get(group_name) {
-                let multi: Vec<String> = match band.as_str() {
-                    "2g" => group.profiles_2g.clone(),
-                    "5g" => group.profiles_5g.clone(),
-                    "6g" => group.profiles_6g.clone(),
-                    _ => Vec::new(),
-                };
-                if !multi.is_empty() {
-                    let band_tag = match band.as_str() {
-                        "2g" => "2g",
-                        "5g" => "5g",
-                        "6g" => "6g",
-                        _ => "xx",
-                    };
-                    let band_short = match band.as_str() {
-                        "2g" => "2",
-                        "5g" => "5",
-                        "6g" => "6",
-                        _ => "x",
-                    };
-                    for (idx, profile_name) in multi.iter().enumerate() {
-                        let Some(profile_cfg) = fleet.profiles.get(profile_name) else {
-                            return Err(format!(
-                                "group '{group_name}': profiles_{band} references unknown profile '{profile_name}'"
-                            ));
-                        };
-                        let vlan = profile_cfg.vlan.ok_or_else(|| {
-                            format!("profile '{profile_name}': vlan is required for multi-SSID profiles")
-                        })?;
-                        let ifname = format!("w{}v{}", band_short, vlan);
-                        let iface = format!("wifictl_{}_{}", band_tag, vlan);
-                        if !bindings.iter().any(|b| b.iface == iface) {
-                            bindings.push(Binding {
-                                iface,
-                                profile: profile_name.clone(),
-                                device: Some(format!("radio{}", radio_idx)),
-                                ifname: Some(ifname),
-                                band: Some(band.clone()),
-                                bss_index: Some(idx as u32),
-                            });
-                        }
-                    }
-                } else {
-                    let band_profile = match band.as_str() {
-                        "2g" => group.band_2g.as_deref(),
-                        "5g" => group.band_5g.as_deref(),
-                        "6g" => group.band_6g.as_deref(),
-                        _ => None,
-                    };
-                    if let Some(profile_name) = band_profile {
-                        // phy index → OpenWrt uci wifi-iface section: phy0 → default_radio0
-                        let iface = format!("default_radio{}", radio_idx);
-                        if !ap.bindings.iter().any(|b| b.iface == iface) {
-                            bindings.push(Binding {
-                                iface,
-                                profile: profile_name.to_string(),
-                                device: None,
-                                ifname: None,
-                                band: None,
-                                bss_index: None,
-                            });
-                        }
-                    }
-                }
+            let group = fleet
+                .groups
+                .get(group_name)
+                .ok_or_else(|| format!("ap '{}': unknown ap-group '{group_name}'", ap.name))?;
+            let gl = match band.as_str() {
+                "2g" => &group.profiles_2g,
+                "5g" => &group.profiles_5g,
+                "6g" => &group.profiles_6g,
+                _ => continue,
+            };
+            if !gl.is_empty() {
+                list = gl.clone();
             }
         }
-    }
-
-    // 2. Group explicit bindings (e.g. dedicated eap_radio1)
-    for group_name in &ap.groups {
-        if let Some(group) = fleet.groups.get(group_name) {
-            for pb in &group.bindings {
-                if !bindings.iter().any(|b| b.iface == pb.iface) {
-                    bindings.push(pb.clone());
-                }
+        let ap_override = match band.as_str() {
+            "2g" => &ap.profiles_2g,
+            "5g" => &ap.profiles_5g,
+            "6g" => &ap.profiles_6g,
+            _ => &None,
+        };
+        if let Some(v) = ap_override {
+            list = v.clone();
+        }
+        if list.is_empty() {
+            continue;
+        }
+        if list.len() == 1 {
+            let profile_name = &list[0];
+            let profile_cfg = fleet
+                .profiles
+                .get(profile_name)
+                .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
+            if profile_cfg.vlan.is_none() {
+                let iface = format!("default_radio{}", radio_idx);
+                bindings.push(Binding {
+                    iface,
+                    profile: profile_name.clone(),
+                    device: None,
+                    ifname: None,
+                    band: None,
+                    bss_index: None,
+                });
+                continue;
             }
         }
-    }
-
-    // 3. AP explicit bindings (highest priority)
-    for pb in &ap.bindings {
-        bindings.retain(|b| b.iface != pb.iface);
-        bindings.push(pb.clone());
+        for (idx, profile_name) in list.iter().enumerate() {
+            let profile_cfg = fleet
+                .profiles
+                .get(profile_name)
+                .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
+            let vlan = profile_cfg.vlan.ok_or_else(|| {
+                format!("ssid-profile '{profile_name}': vlan is required when multiple SSIDs share a radio")
+            })?;
+            let ifname = format!("w{}v{}", band_short, vlan);
+            let iface = format!("wifictl_{}_{}", band_tag, vlan);
+            if !bindings.iter().any(|b| b.iface == iface) {
+                bindings.push(Binding {
+                    iface,
+                    profile: profile_name.clone(),
+                    device: Some(format!("radio{}", radio_idx)),
+                    ifname: Some(ifname),
+                    band: Some(band.clone()),
+                    bss_index: Some(idx as u32),
+                });
+            }
+        }
     }
 
     Ok(ResolvedAp {
@@ -308,21 +299,6 @@ fn node_arg_strings(node: &KdlNode) -> Vec<String> {
     out
 }
 
-fn parse_binding_node(node: &KdlNode) -> Result<Binding, String> {
-    let iface = node_arg_string(node, 0).ok_or("binding missing iface")?;
-    let profile = node_arg_string(node, 1)
-        .or_else(|| node_field_string(node, &["profile"]))
-        .ok_or("binding missing ssid profile")?;
-    Ok(Binding {
-        iface,
-        profile,
-        device: node_field_string(node, &["device"]),
-        ifname: node_field_string(node, &["ifname"]),
-        band: node_field_string(node, &["band"]),
-        bss_index: node_field_u32(node, &["bss-index"])?,
-    })
-}
-
 fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
@@ -364,16 +340,53 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     ))
 }
 
+fn parse_radio_nodes(
+    node: &KdlNode,
+    owner: &str,
+) -> Result<(Option<Vec<String>>, Option<Vec<String>>, Option<Vec<String>>), String> {
+    let mut b2 = None;
+    let mut b5 = None;
+    let mut b6 = None;
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() != "radio" {
+                continue;
+            }
+            let band = node_arg_string(child, 0)
+                .ok_or_else(|| format!("{owner}: radio requires band argument"))?;
+            let mut list = Vec::new();
+            if let Some(rchildren) = child.children() {
+                for snode in rchildren.nodes() {
+                    if snode.name().value() != "ssid" {
+                        return Err(format!(
+                            "{owner}: radio '{band}': unknown child '{}'",
+                            snode.name().value()
+                        ));
+                    }
+                    let sname = node_arg_string(snode, 0)
+                        .ok_or_else(|| format!("{owner}: radio '{band}': ssid missing name"))?;
+                    list.push(sname);
+                }
+            }
+            match band.as_str() {
+                "2g" => b2 = Some(list),
+                "5g" => b5 = Some(list),
+                "6g" => b6 = Some(list),
+                other => return Err(format!("{owner}: unknown radio band '{other}'")),
+            }
+        }
+    }
+    Ok((b2, b5, b6))
+}
+
 fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
-    let name = node_arg_string(node, 0).ok_or("group missing name argument")?;
+    let name = node_arg_string(node, 0).ok_or("ap-group missing name argument")?;
+    let owner = format!("ap-group '{name}'");
+    let (r2, r5, r6) = parse_radio_nodes(node, &owner)?;
     let mut group = GroupConfig {
-        band_2g: node_field_string(node, &["band-2g"]),
-        band_5g: node_field_string(node, &["band-5g"]),
-        band_6g: node_field_string(node, &["band-6g"]),
-        profiles_2g: Vec::new(),
-        profiles_5g: Vec::new(),
-        profiles_6g: Vec::new(),
-        bindings: Vec::new(),
+        profiles_2g: r2.unwrap_or_default(),
+        profiles_5g: r5.unwrap_or_default(),
+        profiles_6g: r6.unwrap_or_default(),
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
         mtu: node_field_u32(node, &["mtu"])?,
         uci: HashMap::new(),
@@ -381,38 +394,13 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "radio" => {
-                    let band = node_arg_string(child, 0)
-                        .ok_or_else(|| format!("ap-group '{name}': radio requires band argument"))?;
-                    let mut list = Vec::new();
-                    if let Some(rchildren) = child.children() {
-                        for snode in rchildren.nodes() {
-                            if snode.name().value() != "ssid" {
-                                return Err(format!(
-                                    "ap-group '{name}': radio '{band}': unknown child '{}'",
-                                    snode.name().value()
-                                ));
-                            }
-                            let sname = node_arg_string(snode, 0)
-                                .ok_or_else(|| format!("ap-group '{name}': radio '{band}': ssid missing name"))?;
-                            list.push(sname);
-                        }
-                    }
-                    match band.as_str() {
-                        "2g" => group.profiles_2g = list,
-                        "5g" => group.profiles_5g = list,
-                        "6g" => group.profiles_6g = list,
-                        other => return Err(format!("ap-group '{name}': unknown radio band '{other}'")),
-                    }
-                }
-                "binding" => group.bindings.push(parse_binding_node(child)?),
                 "uci" => {
                     let k = node_arg_string(child, 0).ok_or("uci node missing key")?;
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "band-2g" | "band-5g" | "band-6g" | "ap-ipsec" | "mtu" => {}
-                other => return Err(format!("ap-group '{name}': unknown child node '{other}'")),
+                "radio" | "ap-ipsec" | "mtu" => {}
+                other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
     }
@@ -426,9 +414,9 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let mtu = node_field_u32(node, &["mtu"])?;
     let floor = node_field_string(node, &["floor"]);
     let position = node_field_string(node, &["position"]);
+    let (r2, r5, r6) = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
-    let mut bindings = Vec::new();
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
@@ -442,8 +430,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
                 }
-                "binding" => bindings.push(parse_binding_node(child)?),
-                "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" => {}
+                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -452,12 +439,14 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         name,
         mgmt_ip,
         groups,
+        profiles_2g: r2,
+        profiles_5g: r5,
+        profiles_6g: r6,
         ap_ipsec,
         mtu,
         uci,
         floor,
         position,
-        bindings,
     })
 }
 
@@ -577,21 +566,6 @@ fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
     push_stmt(doc, name, KdlValue::from(value));
 }
 
-fn render_binding_node(b: &Binding) -> KdlNode {
-    let mut n = KdlNode::new("binding");
-    n.push(KdlEntry::new(KdlValue::from(b.iface.as_str())));
-    n.push(KdlEntry::new(KdlValue::from(b.profile.as_str())));
-    let mut children = KdlDocument::new();
-    push_stmt_opt_str(&mut children, "device", &b.device);
-    push_stmt_opt_str(&mut children, "ifname", &b.ifname);
-    push_stmt_opt_str(&mut children, "band", &b.band);
-    push_stmt_opt_u32(&mut children, "bss-index", b.bss_index);
-    if !children.nodes().is_empty() {
-        n.set_children(children);
-    }
-    n
-}
-
 /// Render a FleetConfig to the KDL fleet configuration format.
 pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
@@ -680,9 +654,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("ap-group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut gc = KdlDocument::new();
-            push_stmt_opt_str(&mut gc, "band-2g", &g.band_2g);
-            push_stmt_opt_str(&mut gc, "band-5g", &g.band_5g);
-            push_stmt_opt_str(&mut gc, "band-6g", &g.band_6g);
             if let Some(v) = g.ap_ipsec {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
             }
@@ -713,9 +684,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     gc.nodes_mut().push(rn);
                 }
             }
-            for b in &g.bindings {
-                gc.nodes_mut().push(render_binding_node(b));
-            }
             if !gc.nodes().is_empty() {
                 n.set_children(gc);
             }
@@ -739,6 +707,24 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
+        for (band, list_opt) in [
+            ("2g", &ap.profiles_2g),
+            ("5g", &ap.profiles_5g),
+            ("6g", &ap.profiles_6g),
+        ] {
+            if let Some(list) = list_opt {
+                let mut rn = KdlNode::new("radio");
+                rn.push(KdlEntry::new(KdlValue::from(band)));
+                let mut rc = KdlDocument::new();
+                for p in list {
+                    let mut ssid = KdlNode::new("ssid");
+                    ssid.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                    rc.nodes_mut().push(ssid);
+                }
+                rn.set_children(rc);
+                ac.nodes_mut().push(rn);
+            }
+        }
         let mut uci_keys: Vec<&String> = ap.uci.keys().collect();
         uci_keys.sort();
         for k in uci_keys {
@@ -746,9 +732,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             un.push(KdlEntry::new(KdlValue::from(k.as_str())));
             un.push(KdlEntry::new(KdlValue::from(ap.uci[k].as_str())));
             ac.nodes_mut().push(un);
-        }
-        for b in &ap.bindings {
-            ac.nodes_mut().push(render_binding_node(b));
         }
         n.set_children(ac);
         doc.nodes_mut().push(n);
@@ -963,9 +946,12 @@ ssid-profiles {
 
 ap-groups {
     ap-group "default" {
-        band-2g "lab-psk"
-        band-5g "lab-psk"
-        binding "eap_radio1" "lab-eap"
+        radio "2g" {
+            ssid "lab-psk"
+        }
+        radio "5g" {
+            ssid "lab-psk"
+        }
     }
 }
 
@@ -1007,9 +993,7 @@ ap "test-ap" {
         // band_2g=lab-psk → default_radio0 gets lab-psk
         let psk = resolved.bindings.iter().find(|b| b.iface == "default_radio0").unwrap();
         assert_eq!(psk.profile, "lab-psk");
-        // eap_radio1 from group's explicit binding
-        let eap = resolved.bindings.iter().find(|b| b.iface == "eap_radio1").unwrap();
-        assert_eq!(eap.profile, "lab-eap");
+        assert_eq!(resolved.bindings.len(), 2);
     }
 
     const MULTI_SAMPLE: &str = r#"site "lab" {
@@ -1095,12 +1079,15 @@ ssid-profiles {
 
 ap-groups {
     ap-group "g" {
-        band-2g "p"
-        band-5g "p"
+        radio "2g" {
+            ssid "p"
+        }
+        radio "5g" {
+            ssid "p"
+        }
         mtu 1650
         ap-ipsec #true
         uci "system.led_blue.default" "0"
-        binding "eap_radio1" "p"
     }
 }
 
@@ -1260,9 +1247,6 @@ ap "a2" {
         let now = crate::now_ms();
         let psk = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() }, now).unwrap();
         assert_eq!(psk["ssid"], "lab-ssid");
-        let eap = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:eap_radio1".into() }, now).unwrap();
-        assert_eq!(eap["tunnel_mode"], "ipsec");
-        assert_eq!(eap["radius_server"], "10.0.0.99");
         // fleet entry stored separately from ap_info
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");

@@ -834,7 +834,9 @@ ssid-profiles {
 
 ap-groups {
     ap-group "g" {
-        band-2g "p"
+        radio "2g" {
+            ssid "p"
+        }
     }
 }
 
