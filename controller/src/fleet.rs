@@ -1,54 +1,43 @@
 use crate::{StateKey, StateStore};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Single source of truth for the WiFi fleet.
 /// Contains only operator-declared configuration — hardware facts come from the APs.
 /// Resolution order (highest wins): AP → AP group → site default.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct FleetConfig {
     pub site: Site,
-    #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
-    #[serde(default)]
     pub vlans: HashMap<String, VlanConfig>,
-    #[serde(default)]
     pub groups: HashMap<String, GroupConfig>,
-    #[serde(default, rename = "ap")]
     pub aps: Vec<ApConfig>,
 }
 
 /// A VLAN-scoped forwarding domain and its tunnel settings. The VNI is an
 /// explicit EVPN/VXLAN fabric identifier, never derived from the VLAN ID.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct VlanConfig {
-    #[serde(default)]
     pub tunnel_mode: String,
-    #[serde(default)]
     pub vni: Option<u32>,
-    #[serde(default)]
     pub tagged: Option<bool>,
     /// Optional controller/AP data subnet (e.g. "10.255.101.0/24").
-    #[serde(default)]
     pub subnet: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct Site {
     pub name: String,
     pub country: String,
     /// Minimum legacy rate floor per band (Mbps). Everything below is removed
     /// from basic+supported rates; also implies no 11b DSSS when >= 12.
     /// Unset = leave the AP's defaults alone.
-    #[serde(default)]
     pub min_rate_2g: Option<u32>,
-    #[serde(default)]
     pub min_rate_5g: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct ProfileConfig {
     pub ssid: String,
     pub encryption: String,
@@ -56,87 +45,61 @@ pub struct ProfileConfig {
     ///   "local_breakout" — AP bridges directly (default)
     ///   "vxlan" — plain VXLAN to controller (no IPsec)
     ///   "ipsec" — IPsec transport + VXLAN to controller
-    #[serde(default)]
     pub tunnel_mode: String,
-    #[serde(default)]
     pub htmode: String,
-    #[serde(default)]
     pub dtim_period: Option<u32>,
-    #[serde(default)]
     pub key: String,
-    #[serde(default)]
     pub radius_server: String,
-    #[serde(default)]
     pub radius_secret: String,
     /// Default VLAN for this SSID/profile.
-    #[serde(default)]
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
-    #[serde(default)]
     pub dynamic_vlan: bool,
 }
 
 /// AP group: per-band profile assignment + shared policy.
 /// band_2g / band_5g / band_6g name the profile for radios of that band.
 /// The band of each radio is discovered from the AP, not declared here.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct GroupConfig {
-    #[serde(default)]
     pub band_2g: Option<String>,
-    #[serde(default)]
     pub band_5g: Option<String>,
-    #[serde(default)]
     pub band_6g: Option<String>,
     /// Multi-SSID per radio: ordered profiles per band (each profile selects
     /// its VLAN; per-VLAN tunnel settings live in [vlans.<id>]).
-    #[serde(default)]
     pub profiles_2g: Vec<String>,
-    #[serde(default)]
     pub profiles_5g: Vec<String>,
-    #[serde(default)]
     pub profiles_6g: Vec<String>,
-    #[serde(default)]
     pub bindings: Vec<Binding>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct ApConfig {
     pub name: String,
     pub mgmt_ip: String,
-    #[serde(default)]
     pub groups: Vec<String>,
-    #[serde(default)]
     pub ap_ipsec: bool,
     /// The AP's underlay (eth0) MTU. Sized for the worst-case tunnel
     /// overhead: client 1500 + VLAN tag 4 + VXLAN over IPv6 outer 70 +
     /// ESP ~38 → 1612 minimum. Defaults to 1500 (no tunnel overhead room).
-    #[serde(default)]
     pub mtu: Option<u32>,
     /// Generic extra UCI settings applied by the agent (key=value, e.g.
     /// "system.led_blue.default"="0"). Hardware-specific by design — the
     /// controller just relays them; the AP applies what it knows.
-    #[serde(default)]
     pub uci: std::collections::HashMap<String, String>,
-    #[serde(default)]
     pub floor: Option<String>,
-    #[serde(default)]
     pub position: Option<String>,
     /// AP-specific overrides: bind a specific iface to a (possibly different) profile
-    #[serde(default)]
     pub bindings: Vec<Binding>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Binding {
     pub iface: String,
     pub profile: String,
-    #[serde(default)]
     pub device: Option<String>,
-    #[serde(default)]
     pub ifname: Option<String>,
-    #[serde(default)]
     pub band: Option<String>,
-    #[serde(default)]
     pub bss_index: Option<u32>,
 }
 
@@ -274,15 +237,11 @@ fn kdl_value_string(v: &KdlValue) -> Option<String> {
 }
 
 fn node_field_value<'a>(node: &'a KdlNode, names: &[&str]) -> Option<&'a KdlValue> {
+    let children = node.children()?;
     for name in names {
-        if let Some(v) = node.get(*name) {
-            return Some(v);
-        }
-        if let Some(children) = node.children() {
-            if let Some(child) = children.nodes().iter().find(|n| n.name().value() == *name) {
-                if let Some(v) = child.get(0) {
-                    return Some(v);
-                }
+        if let Some(child) = children.nodes().iter().find(|n| n.name().value() == *name) {
+            if let Some(v) = child.get(0) {
+                return Some(v);
             }
         }
     }
@@ -353,19 +312,15 @@ fn node_arg_strings(node: &KdlNode) -> Vec<String> {
 }
 
 fn parse_binding_node(node: &KdlNode) -> Result<Binding, String> {
-    let iface = node_arg_string(node, 0)
-        .or_else(|| node_field_string(node, &["iface"]))
-        .ok_or("binding missing iface")?;
-    let profile = node_field_string(node, &["profile"])
-        .or_else(|| node_arg_string(node, 1))
-        .ok_or("binding missing profile")?;
+    let iface = node_arg_string(node, 0).ok_or("binding missing iface")?;
+    let profile = node_field_string(node, &["profile"]).ok_or("binding missing profile")?;
     Ok(Binding {
         iface,
         profile,
         device: node_field_string(node, &["device"]),
         ifname: node_field_string(node, &["ifname"]),
         band: node_field_string(node, &["band"]),
-        bss_index: node_field_u32(node, &["bss-index", "bss_index"])?,
+        bss_index: node_field_u32(node, &["bss-index"])?,
     })
 }
 
@@ -373,14 +328,14 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String>
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
     let encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
-    let tunnel_mode = node_field_string(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let tunnel_mode = node_field_string(node, &["tunnel-mode"]).unwrap_or_default();
     let htmode = node_field_string(node, &["htmode"]).unwrap_or_default();
-    let dtim_period = node_field_u32(node, &["dtim-period", "dtim_period"])?;
+    let dtim_period = node_field_u32(node, &["dtim-period"])?;
     let key = node_field_string(node, &["key"]).unwrap_or_default();
-    let radius_server = node_field_string(node, &["radius-server", "radius_server"]).unwrap_or_default();
-    let radius_secret = node_field_string(node, &["radius-secret", "radius_secret"]).unwrap_or_default();
+    let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
+    let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
-    let dynamic_vlan = node_field_bool(node, &["dynamic-vlan", "dynamic_vlan"])?.unwrap_or(false);
+    let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
     Ok((
         name,
         ProfileConfig {
@@ -400,7 +355,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String>
 
 fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
-    let tunnel_mode = node_field_string(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let tunnel_mode = node_field_string(node, &["tunnel-mode"]).unwrap_or_default();
     let vni = node_field_u32(node, &["vni"])?;
     let tagged = node_field_bool(node, &["tagged"])?;
     let subnet = node_field_string(node, &["subnet"]);
@@ -413,9 +368,9 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
 fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
     let name = node_arg_string(node, 0).ok_or("group missing name argument")?;
     let mut group = GroupConfig {
-        band_2g: node_field_string(node, &["band-2g", "band_2g"]),
-        band_5g: node_field_string(node, &["band-5g", "band_5g"]),
-        band_6g: node_field_string(node, &["band-6g", "band_6g"]),
+        band_2g: node_field_string(node, &["band-2g"]),
+        band_5g: node_field_string(node, &["band-5g"]),
+        band_6g: node_field_string(node, &["band-6g"]),
         profiles_2g: Vec::new(),
         profiles_5g: Vec::new(),
         profiles_6g: Vec::new(),
@@ -424,11 +379,32 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "profiles-2g" | "profiles_2g" => group.profiles_2g.extend(node_arg_strings(child)),
-                "profiles-5g" | "profiles_5g" => group.profiles_5g.extend(node_arg_strings(child)),
-                "profiles-6g" | "profiles_6g" => group.profiles_6g.extend(node_arg_strings(child)),
+                "radio" => {
+                    let band = node_arg_string(child, 0)
+                        .ok_or_else(|| format!("group '{name}': radio requires band argument"))?;
+                    let mut list = Vec::new();
+                    if let Some(rchildren) = child.children() {
+                        for snode in rchildren.nodes() {
+                            if snode.name().value() != "ssid" {
+                                return Err(format!(
+                                    "group '{name}': radio '{band}': unknown child '{}'",
+                                    snode.name().value()
+                                ));
+                            }
+                            let sname = node_arg_string(snode, 0)
+                                .ok_or_else(|| format!("group '{name}': radio '{band}': ssid missing name"))?;
+                            list.push(sname);
+                        }
+                    }
+                    match band.as_str() {
+                        "2g" => group.profiles_2g = list,
+                        "5g" => group.profiles_5g = list,
+                        "6g" => group.profiles_6g = list,
+                        other => return Err(format!("group '{name}': unknown radio band '{other}'")),
+                    }
+                }
                 "binding" => group.bindings.push(parse_binding_node(child)?),
-                "band-2g" | "band_5g" | "band-5g" | "band-6g" => {}
+                "band-2g" | "band-5g" | "band-6g" => {}
                 other => return Err(format!("group '{name}': unknown child node '{other}'")),
             }
         }
@@ -438,8 +414,8 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
 
 fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let name = node_arg_string(node, 0).ok_or("ap missing name argument")?;
-    let mgmt_ip = node_field_string(node, &["mgmt-ip", "mgmt_ip"]).ok_or("ap missing mgmt-ip")?;
-    let ap_ipsec = node_field_bool(node, &["ap-ipsec", "ap_ipsec"])?.unwrap_or(false);
+    let mgmt_ip = node_field_string(node, &["mgmt-ip"]).ok_or("ap missing mgmt-ip")?;
+    let ap_ipsec = node_field_bool(node, &["ap-ipsec"])?.unwrap_or(false);
     let mtu = node_field_u32(node, &["mtu"])?;
     let floor = node_field_string(node, &["floor"]);
     let position = node_field_string(node, &["position"]);
@@ -460,7 +436,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     uci.insert(k, v);
                 }
                 "binding" => bindings.push(parse_binding_node(child)?),
-                "mgmt-ip" | "mgmt_ip" | "ap-ipsec" | "ap_ipsec" | "mtu" | "floor" | "position" => {}
+                "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -478,8 +454,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     })
 }
 
-/// Parse the KDL fleet configuration format. Both Juniper-style child
-/// statements and the earlier inline property form are accepted.
+/// Parse the KDL fleet configuration format (Juniper-style child statements).
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut site: Option<Site> = None;
@@ -498,14 +473,10 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 if site.is_some() {
                     return Err("duplicate site node".into());
                 }
-                let name = node_arg_string(node, 0)
-                    .or_else(|| node_field_string(node, &["name"]))
-                    .ok_or("site missing name")?;
-                let country = node_field_string(node, &["country"])
-                    .or_else(|| node_arg_string(node, 1))
-                    .ok_or("site missing country")?;
-                let min_rate_2g = node_field_u32(node, &["min-rate-2g", "min_rate_2g"])?;
-                let min_rate_5g = node_field_u32(node, &["min-rate-5g", "min_rate_5g"])?;
+                let name = node_arg_string(node, 0).ok_or("site missing name")?;
+                let country = node_field_string(node, &["country"]).ok_or("site missing country")?;
+                let min_rate_2g = node_field_u32(node, &["min-rate-2g"])?;
+                let min_rate_5g = node_field_u32(node, &["min-rate-5g"])?;
                 site = Some(Site { name, country, min_rate_2g, min_rate_5g });
             }
             "profiles" => {
@@ -706,16 +677,21 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_opt_str(&mut gc, "band-5g", &g.band_5g);
             push_stmt_opt_str(&mut gc, "band-6g", &g.band_6g);
             for (band, list) in [
-                ("profiles-2g", &g.profiles_2g),
-                ("profiles-5g", &g.profiles_5g),
-                ("profiles-6g", &g.profiles_6g),
+                ("2g", &g.profiles_2g),
+                ("5g", &g.profiles_5g),
+                ("6g", &g.profiles_6g),
             ] {
                 if !list.is_empty() {
-                    let mut pn = KdlNode::new(band);
+                    let mut rn = KdlNode::new("radio");
+                    rn.push(KdlEntry::new(KdlValue::from(band)));
+                    let mut rc = KdlDocument::new();
                     for p in list {
-                        pn.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                        let mut ssid = KdlNode::new("ssid");
+                        ssid.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                        rc.nodes_mut().push(ssid);
                     }
-                    gc.nodes_mut().push(pn);
+                    rn.set_children(rc);
+                    gc.nodes_mut().push(rn);
                 }
             }
             for b in &g.bindings {
@@ -910,20 +886,37 @@ mod tests {
     use super::*;
 
     // fleet.kdl declares only identity + policy; radios come from ap_info state
-    const SAMPLE: &str = r#"site name="lab" country="NL"
-
-profiles {
-    profile "lab-psk" ssid="lab-ssid" encryption="psk2" key="hunter2"
-    profile "lab-eap" ssid="eap-ssid" encryption="wpa2" tunnel-mode="ipsec" radius-server="10.0.0.99" radius-secret="s3cret"
+    const SAMPLE: &str = r#"site "lab" {
+    country "NL"
 }
 
-groups {
-    group "default" band-2g="lab-psk" band-5g="lab-psk" {
-        binding iface="eap_radio1" profile="lab-eap"
+profiles {
+    profile "lab-psk" {
+        ssid "lab-ssid"
+        encryption "psk2"
+        key "hunter2"
+    }
+    profile "lab-eap" {
+        ssid "eap-ssid"
+        encryption "wpa2"
+        tunnel-mode "ipsec"
+        radius-server "10.0.0.99"
+        radius-secret "s3cret"
     }
 }
 
-ap "test-ap" mgmt-ip="10.0.0.1" {
+groups {
+    group "default" {
+        band-2g "lab-psk"
+        band-5g "lab-psk"
+        binding "eap_radio1" {
+            profile "lab-eap"
+        }
+    }
+}
+
+ap "test-ap" {
+    mgmt-ip "10.0.0.1"
     group "default"
 }
 "#;
@@ -965,32 +958,82 @@ ap "test-ap" mgmt-ip="10.0.0.1" {
         assert_eq!(eap.profile, "lab-eap");
     }
 
-    const MULTI_SAMPLE: &str = r#"site name="lab" country="NL"
+    const MULTI_SAMPLE: &str = r#"site "lab" {
+    country "NL"
+}
 
 vlans {
-    vlan 5 tunnel-mode="local_breakout" tagged=#false
-    vlan 100 tunnel-mode="vxlan" vni=5000 subnet="10.255.100.0/24"
-    vlan 102 tunnel-mode="gre" subnet="10.255.102.0/24"
+    vlan 5 {
+        tunnel-mode "local_breakout"
+        tagged #false
+    }
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 5000
+        subnet "10.255.100.0/24"
+    }
+    vlan 102 {
+        tunnel-mode "gre"
+        subnet "10.255.102.0/24"
+    }
 }
 
 profiles {
-    profile "local-2g" ssid="local-2g" encryption="psk2" key="public-psk" vlan=5
-    profile "gre-2g" ssid="gre-2g" encryption="psk2" key="public-psk" vlan=102
-    profile "vxlan-5g" ssid="vxlan-5g" encryption="psk2" key="public-psk" vlan=100
-    profile "gre-5g" ssid="gre-5g" encryption="psk2" key="public-psk" vlan=102 dynamic-vlan=#true
+    profile "local-2g" {
+        ssid "local-2g"
+        encryption "psk2"
+        key "public-psk"
+        vlan 5
+    }
+    profile "gre-2g" {
+        ssid "gre-2g"
+        encryption "psk2"
+        key "public-psk"
+        vlan 102
+    }
+    profile "vxlan-5g" {
+        ssid "vxlan-5g"
+        encryption "psk2"
+        key "public-psk"
+        vlan 100
+    }
+    profile "gre-5g" {
+        ssid "gre-5g"
+        encryption "psk2"
+        key "public-psk"
+        vlan 102
+        dynamic-vlan #true
+    }
 }
 
 groups {
     group "multi" {
-        profiles-2g "local-2g" "gre-2g"
-        profiles-5g "vxlan-5g" "gre-5g"
+        radio "2g" {
+            ssid "local-2g"
+            ssid "gre-2g"
+        }
+        radio "5g" {
+            ssid "vxlan-5g"
+            ssid "gre-5g"
+        }
     }
 }
 
-ap "test-ap" mgmt-ip="10.0.0.1" {
+ap "test-ap" {
+    mgmt-ip "10.0.0.1"
     group "multi"
 }
 "#;
+
+    #[test]
+    fn render_uses_radio_ssid_blocks() {
+        let fleet = parse_kdl(MULTI_SAMPLE).unwrap();
+        let out = render_kdl(&fleet).unwrap();
+        assert!(out.contains("radio \"2g\" {"), "{out}");
+        assert!(out.contains("ssid local-2g"), "{out}");
+        assert!(out.contains("radio \"5g\" {"), "{out}");
+        assert!(!out.contains("profiles-2g"), "{out}");
+    }
 
     #[test]
     fn multi_profile_resolution_uses_per_band_bss_names() {

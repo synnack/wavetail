@@ -144,8 +144,18 @@ groups {
         }
     }
     group "dev-multimode" {
-        profiles-2g "dev-local-2g" "dev-vxlan-2g" "dev-gre-plain-2g" "dev-gre-2g"
-        profiles-5g "dev-local-5g" "dev-vxlan-5g" "dev-gre-plain-5g" "dev-gre-5g"
+        radio "2g" {
+            ssid "dev-local-2g"
+            ssid "dev-vxlan-2g"
+            ssid "dev-gre-plain-2g"
+            ssid "dev-gre-2g"
+        }
+        radio "5g" {
+            ssid "dev-local-5g"
+            ssid "dev-vxlan-5g"
+            ssid "dev-gre-plain-5g"
+            ssid "dev-gre-5g"
+        }
     }
 }
 

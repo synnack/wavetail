@@ -430,16 +430,6 @@ fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
 
 fn set_kdl_field(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
     let value = coerce_kdl_value(prop, raw)?;
-    let repr = value.to_string();
-    // Legacy inline property form.
-    if let Some(entry) = node.entry_mut(prop) {
-        *entry.value_mut() = value;
-        if let Some(fmt) = entry.format_mut() {
-            fmt.value_repr = repr;
-        }
-        return Ok(());
-    }
-    // New child-statement form: `prop <value>` inside braces.
     if let Some(children) = node.children_mut().as_mut() {
         if let Some(child) = children.nodes_mut().iter_mut().find(|n| n.name().value() == prop) {
             set_kdl_arg(child, 0, value);
@@ -458,20 +448,14 @@ fn set_kdl_property(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), Str
 }
 
 fn remove_kdl_property(node: &mut KdlNode, prop: &str) -> Result<(), String> {
-    let before_entries = node.len();
-    node.entries_mut().retain(|e| {
-        e.name().map(|n| n.value() != prop).unwrap_or(true)
-    });
-    let mut removed_child = false;
     if let Some(children) = node.children_mut().as_mut() {
         let before = children.nodes().len();
         children.nodes_mut().retain(|n| n.name().value() != prop);
-        removed_child = children.nodes().len() != before;
+        if children.nodes().len() != before {
+            return Ok(());
+        }
     }
-    if node.len() == before_entries && !removed_child {
-        return Err(format!("field '{prop}' not found"));
-    }
-    Ok(())
+    Err(format!("field '{prop}' not found"))
 }
 
 fn find_container_node_mut<'a>(
@@ -562,7 +546,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
     match first {
         "site" => {
             if segs.len() != 2 {
-                return Err("usage: set site.<property> <value>".into());
+                return Err("usage: set site <property> <value>".into());
             }
             if doc.get("site").is_none() {
                 return Err("missing site node".into());
@@ -570,15 +554,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let site = doc.get_mut("site").unwrap();
             if segs[1] == "name" {
                 let value = KdlValue::String(raw.trim().trim_matches('"').trim_matches('\'').to_string());
-                if let Some(entry) = site.entry_mut("name") {
-                    let repr = value.to_string();
-                    *entry.value_mut() = value;
-                    if let Some(fmt) = entry.format_mut() {
-                        fmt.value_repr = repr;
-                    }
-                } else {
-                    set_kdl_arg(site, 0, value);
-                }
+                set_kdl_arg(site, 0, value);
                 Ok(())
             } else {
                 set_kdl_property(site, &segs[1], raw)
@@ -586,21 +562,21 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
         }
         "profile" => {
             if segs.len() < 3 {
-                return Err("usage: set profile.<name>.<property> <value>".into());
+                return Err("usage: set profile <name> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "profiles", "profile", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
         "vlan" => {
             if segs.len() < 3 {
-                return Err("usage: set vlan.<id>.<property> <value>".into());
+                return Err("usage: set vlan <id> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
             set_kdl_property(node, &segs[2], raw)
         }
         "group" => {
             if segs.len() < 3 {
-                return Err("usage: set group.<name>.<property> <value>".into());
+                return Err("usage: set group <name> <property> <value>".into());
             }
             if segs.len() >= 4 && segs[2] == "binding" {
                 let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
@@ -612,27 +588,56 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     let b = ensure_binding(node, &segs[3])?;
                     return set_kdl_property(b, &segs[4], raw);
                 }
-                return Err("usage: set group.<name>.binding.<iface>.<property> <value>".into());
+                return Err("usage: set group <name> binding <iface> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
             let prop = &segs[2];
-            if matches!(prop.as_str(), "profiles-2g" | "profiles-5g" | "profiles-6g") {
+            if prop == "radio" {
+                if segs.len() < 4 {
+                    return Err("usage: set group <name> radio <2g|5g|6g> <comma-separated ssids>".into());
+                }
+                let band = &segs[3];
+                if !matches!(band.as_str(), "2g" | "5g" | "6g") {
+                    return Err(format!("unknown band '{band}'"));
+                }
+                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+                let existing = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "radio"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                });
+                let child = if let Some(c) = existing {
+                    c.entries_mut().clear();
+                    c.push(KdlEntry::new(KdlValue::from(band.as_str())));
+                    c
+                } else {
+                    let mut c = new_kdl_node("radio");
+                    c.push(KdlEntry::new(KdlValue::from(band.as_str())));
+                    push_kdl_child(children, c);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                let rchildren = child.children_mut().get_or_insert_with(KdlDocument::new);
+                if segs.len() == 5 && segs[4] == "ssid" {
+                    let ssid = raw.trim().trim_matches('"').trim_matches('\'');
+                    if !rchildren.nodes().iter().any(|n| {
+                        n.name().value() == "ssid"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(ssid)
+                    }) {
+                        let mut sn = new_kdl_node("ssid");
+                        sn.push(KdlEntry::new(KdlValue::from(ssid)));
+                        push_kdl_child(rchildren, sn);
+                    }
+                    return Ok(());
+                }
                 let values: Vec<String> = raw
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
-                let existing = children.nodes_mut().iter_mut().find(|n| n.name().value() == prop);
-                let child = if let Some(c) = existing {
-                    c.entries_mut().clear();
-                    c
-                } else {
-                    push_kdl_child(children, new_kdl_node(prop.as_str()));
-                    children.nodes_mut().last_mut().unwrap()
-                };
+                rchildren.nodes_mut().clear();
                 for v in values {
-                    child.push(KdlEntry::new(KdlValue::from(v)));
+                    let mut sn = new_kdl_node("ssid");
+                    sn.push(KdlEntry::new(KdlValue::from(v.as_str())));
+                    push_kdl_child(rchildren, sn);
                 }
                 Ok(())
             } else {
@@ -641,11 +646,11 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
         }
         "ap" => {
             if segs.len() < 3 {
-                return Err("usage: set ap.<name>.<property> <value>".into());
+                return Err("usage: set ap <name> <property> <value>".into());
             }
             if segs[2] == "uci" {
                 if segs.len() < 4 {
-                    return Err("usage: set ap.<name>.uci.<key> <value>".into());
+                    return Err("usage: set ap <name> uci <key> <value>".into());
                 }
                 let ap = ensure_root_ap(doc, &segs[1])?;
                 let key = segs[3..].join(".");
@@ -678,12 +683,12 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     let b = ensure_binding(ap, &segs[3])?;
                     return set_kdl_property(b, &segs[4], raw);
                 }
-                return Err("usage: set ap.<name>.binding.<iface>.<property> <value>".into());
+                return Err("usage: set ap <name> binding <iface> <property> <value>".into());
             }
             let ap = ensure_root_ap(doc, &segs[1])?;
             if segs[2] == "group" {
                 if segs.len() != 3 {
-                    return Err("usage: set ap.<name>.group <group>".into());
+                    return Err("usage: set ap <name> group <group>".into());
                 }
                 let group = raw.trim().trim_matches('"').trim_matches('\'');
                 let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
@@ -717,7 +722,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
     match first {
         "site" => {
             if segs.len() != 2 {
-                return Err("usage: delete site.<property>".into());
+                return Err("usage: delete site <property>".into());
             }
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
@@ -729,7 +734,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 _ => ("groups", "group"),
             };
             if segs.len() < 2 {
-                return Err(format!("usage: delete {first}.<name>[.<property>]"));
+                return Err(format!("usage: delete {first} <name> [<property>]"));
             }
             if segs.len() == 2 {
                 let cont = doc.get_mut(container).ok_or_else(|| format!("missing {container} node"))?;
@@ -770,20 +775,46 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }
             let node = find_container_node_mut(doc, container, child, &segs[1])
                 .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
-            if segs.len() == 3 && matches!(segs[2].as_str(), "profiles-2g" | "profiles-5g" | "profiles-6g") {
-                let children = node.children_mut().as_mut().ok_or("no children")?;
-                let before = children.nodes().len();
-                children.nodes_mut().retain(|n| n.name().value() != segs[2]);
-                if children.nodes().len() == before {
-                    return Err(format!("{} not found", segs[2]));
+            if segs.len() >= 3 && segs[2] == "radio" {
+                if segs.len() < 4 {
+                    return Err("usage: delete group <name> radio <band>".into());
                 }
-                return Ok(());
+                let band = &segs[3];
+                let children = node.children_mut().as_mut().ok_or("no children")?;
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("radio '{band}' not found"));
+                    }
+                    return Ok(());
+                }
+                if segs.len() == 6 && segs[4] == "ssid" {
+                    let radio = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                    }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                    let rchildren = radio.children_mut().as_mut().ok_or("no ssids")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| {
+                        !(n.name().value() == "ssid"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(segs[5].as_str()))
+                    });
+                    if rchildren.nodes().len() == before {
+                        return Err(format!("ssid '{}' not found", segs[5]));
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete group <name> radio <band>[.ssid.<profile>]".into());
             }
             remove_kdl_property(node, &segs[2])
         }
         "ap" => {
             if segs.len() < 2 {
-                return Err("usage: delete ap.<name>[.<property>]".into());
+                return Err("usage: delete ap <name> [<property>]".into());
             }
             if segs.len() == 2 {
                 let before = doc.nodes().len();
@@ -800,7 +831,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }).ok_or_else(|| format!("ap '{}' not found", segs[1]))?;
             if segs[2] == "uci" {
                 if segs.len() < 4 {
-                    return Err("usage: delete ap.<name>.uci.<key>".into());
+                    return Err("usage: delete ap <name> uci <key>".into());
                 }
                 let key = segs[3..].join(".");
                 let children = ap.children_mut().as_mut().ok_or("no uci entries")?;
@@ -831,7 +862,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     }
                     return Ok(());
                 }
-                return Err("usage: delete ap.<name>.group[.<group>]".into());
+                return Err("usage: delete ap <name> group [<group>]".into());
             }
             if segs[2] == "binding" {
                 let children = ap.children_mut().as_mut().ok_or("no bindings")?;
@@ -857,7 +888,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
             }
             if segs.len() != 3 {
-                return Err("usage: delete ap.<name>.<property>".into());
+                return Err("usage: delete ap <name> <property>".into());
             }
             remove_kdl_property(ap, &segs[2])
         }
@@ -872,17 +903,6 @@ pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Convert legacy TOML fleet text to KDL. Returns Ok(None) when already KDL.
-pub fn migrate_legacy_text(text: &str) -> Result<Option<String>, String> {
-    if fleet::parse_kdl(text).is_ok() {
-        return Ok(None);
-    }
-    let legacy: FleetConfig = toml::from_str(text)
-        .map_err(|e| format!("not KDL and not legacy TOML: {e}"))?;
-    validate_fleet(&legacy)?;
-    let kdl = fleet::render_kdl(&legacy)?;
-    Ok(Some(kdl))
-}
 
 pub fn unified_diff(old: &str, new: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
@@ -1378,29 +1398,12 @@ impl ConfigManager {
 
     pub fn startup(&self) -> Result<Option<String>, String> {
         if let Some(text) = self.active_text() {
-            if let Some(kdl) = migrate_legacy_text(&text)? {
-                self.commit_with_deadline(
-                    &kdl,
-                    "migration",
-                    Some("migrate legacy TOML to KDL"),
-                    None,
-                )?;
-                return Ok(Some(kdl));
-            }
             self.apply_active_text(&text)?;
             return Ok(Some(text));
         }
-        let mut source_path = self.fleet_path.clone();
-        if !source_path.as_os_str().is_empty() && !source_path.exists() {
-            let legacy = source_path.with_extension("toml");
-            if legacy.exists() {
-                source_path = legacy;
-            }
-        }
-        if !source_path.as_os_str().is_empty() && source_path.exists() {
-            let raw = fs::read_to_string(&source_path)
-                .map_err(|e| format!("read {}: {e}", source_path.display()))?;
-            let text = migrate_legacy_text(&raw)?.unwrap_or(raw);
+        if !self.fleet_path.as_os_str().is_empty() && self.fleet_path.exists() {
+            let text = fs::read_to_string(&self.fleet_path)
+                .map_err(|e| format!("read {}: {e}", self.fleet_path.display()))?;
             let _ = parse_fleet_text(&text)?;
             self.commit_with_deadline(&text, "bootstrap", Some("bootstrap from fleet.kdl"), None)?;
             return Ok(Some(text));
@@ -1409,9 +1412,8 @@ impl ConfigManager {
     }
 
     pub fn reload_from_file(&self, actor: &str) -> Result<CommitOutcome, String> {
-        let raw = fs::read_to_string(&self.fleet_path)
+        let text = fs::read_to_string(&self.fleet_path)
             .map_err(|e| format!("read {}: {e}", self.fleet_path.display()))?;
-        let text = migrate_legacy_text(&raw)?.unwrap_or(raw);
         let _ = parse_fleet_text(&text)?;
         if self.active_text().as_deref() == Some(text.as_str()) {
             self.apply_active_text(&text)?;
@@ -1426,26 +1428,15 @@ impl ConfigManager {
             if let Some(text) = update.value.as_str() {
                 let changed = self.last_applied.lock().unwrap().as_deref() != Some(text);
                 if changed {
-                    let (text, migrated) = match migrate_legacy_text(text)? {
-                        Some(kdl) => (kdl, true),
-                        None => (text.to_string(), false),
-                    };
-                    if migrated {
-                        self.store.set_local(active_key(), serde_json::json!(text), None);
-                    }
                     if self.git.dir.is_some() {
-                        let msg = if migrated {
-                            self.commit_message("migration", &update.version.controller_id, Some("migrate legacy TOML to KDL"))
-                        } else {
-                            self.commit_message(
-                                "apply active",
-                                &update.version.controller_id,
-                                Some("synced from peer"),
-                            )
-                        };
-                        let _ = self.git_commit(&text, &msg);
+                        let msg = self.commit_message(
+                            "apply active",
+                            &update.version.controller_id,
+                            Some("synced from peer"),
+                        );
+                        let _ = self.git_commit(text, &msg);
                     }
-                    self.apply_active_text(&text)?;
+                    self.apply_active_text(text)?;
                     res.active_changed = true;
                 }
             }
@@ -1506,18 +1497,35 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(1);
 
-    const BASE: &str = r#"site name="lab" country="NL"
+    const BASE: &str = r#"site "lab" {
+    country "NL"
+}
 
 profiles {
-    profile "lab-psk" ssid="lab-ssid" encryption="psk2" key="public-psk" tunnel-mode="vxlan"
-    profile "lab-eap" ssid="eap-ssid" encryption="wpa2" tunnel-mode="vxlan" radius-server="radius.example.com" radius-secret="radius-secret"
+    profile "lab-psk" {
+        ssid "lab-ssid"
+        encryption "psk2"
+        key "public-psk"
+        tunnel-mode "vxlan"
+    }
+    profile "lab-eap" {
+        ssid "eap-ssid"
+        encryption "wpa2"
+        tunnel-mode "vxlan"
+        radius-server "radius.example.com"
+        radius-secret "radius-secret"
+    }
 }
 
 groups {
-    group "default" band-2g="lab-psk" band-5g="lab-psk"
+    group "default" {
+        band-2g "lab-psk"
+        band-5g "lab-psk"
+    }
 }
 
-ap "ap1" mgmt-ip="10.0.0.1" {
+ap "ap1" {
+    mgmt-ip "10.0.0.1"
     group "default"
 }
 "#;
@@ -1553,55 +1561,69 @@ ap "ap1" mgmt-ip="10.0.0.1" {
 
     #[test]
     fn validation_rejects_bad_references_and_duplicates() {
-        let bad_ref = BASE.replace("band-2g=\"lab-psk\"", "band-2g=\"missing\"");
+        let bad_ref = BASE.replace("band-2g \"lab-psk\"", "band-2g \"missing\"");
         assert!(parse_fleet_text(&bad_ref).unwrap_err().contains("unknown profile"));
-        let dup = format!("{BASE}\nap \"ap1\" mgmt-ip=\"10.0.0.2\"\n");
+        let dup = format!("{BASE}\nap \"ap1\" {{\n    mgmt-ip \"10.0.0.2\"\n}}\n");
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
-        let bad_mode = BASE.replace("tunnel-mode=\"vxlan\"", "tunnel-mode=\"wat\"");
+        let bad_mode = BASE.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
     }
 
     #[test]
     fn validation_rejects_bad_vlan_and_multi_profile_config() {
-        let multi = r#"site name="lab" country="NL"
+        let multi = r#"site "lab" {
+    country "NL"
+}
 
 vlans {
-    vlan 100 tunnel-mode="vxlan" vni=5000 subnet="10.255.100.0/24"
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 5000
+        subnet "10.255.100.0/24"
+    }
 }
 
 profiles {
-    profile "p" ssid="multi-ssid" encryption="psk2" key="public-psk" vlan=100
+    profile "p" {
+        ssid "multi-ssid"
+        encryption "psk2"
+        key "public-psk"
+        vlan 100
+    }
 }
 
 groups {
     group "g" {
-        profiles-5g "p"
+        radio "5g" {
+            ssid "p"
+        }
     }
 }
 
-ap "ap1" mgmt-ip="10.0.0.1" {
+ap "ap1" {
+    mgmt-ip "10.0.0.1"
     group "g"
 }
 "#;
         assert!(parse_fleet_text(multi).is_ok());
 
-        let no_vni = multi.replace(" vni=5000", "");
+        let no_vni = multi.replace("        vni 5000\n", "");
         assert!(parse_fleet_text(&no_vni).unwrap_err().contains("explicit vni"));
-        let zero_vni = multi.replace("vni=5000", "vni=0");
+        let zero_vni = multi.replace("vni 5000", "vni 0");
         assert!(parse_fleet_text(&zero_vni).unwrap_err().contains("out of range"));
-        let vni_on_gre = multi.replace("tunnel-mode=\"vxlan\"", "tunnel-mode=\"gre\"");
+        let vni_on_gre = multi.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"gre\"");
         assert!(parse_fleet_text(&vni_on_gre).unwrap_err().contains("only valid for vxlan"));
         let bad_id = multi
             .replace("vlan 100", "vlan 4095")
-            .replace("vlan=100", "vlan=4095");
+            .replace("vlan 100", "vlan 4095");
         assert!(parse_fleet_text(&bad_id).unwrap_err().contains("out of range"));
-        let unknown_vlan = multi.replace("vlan=100", "vlan=999");
+        let unknown_vlan = multi.replace("        vlan 100", "        vlan 999");
         assert!(parse_fleet_text(&unknown_vlan).unwrap_err().contains("unknown vlan"));
-        let bad_subnet = multi.replace("subnet=\"10.255.100.0/24\"", "subnet=\"not-a-subnet\"");
+        let bad_subnet = multi.replace("subnet \"10.255.100.0/24\"", "subnet \"not-a-subnet\"");
         assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
-        let missing_vlan = multi.replace(" vlan=100", "");
+        let missing_vlan = multi.replace("        vlan 100\n", "");
         assert!(parse_fleet_text(&missing_vlan).unwrap_err().contains("needs vlan"));
-        let unknown_profile = multi.replace("profiles-5g \"p\"", "profiles-5g \"missing\"");
+        let unknown_profile = multi.replace("ssid \"p\"", "ssid \"missing\"");
         assert!(parse_fleet_text(&unknown_profile)
             .unwrap_err()
             .contains("unknown profile"));
@@ -1663,43 +1685,13 @@ profiles {
     }
 
     #[test]
-    fn migrates_legacy_toml_to_kdl() {
-        let legacy = r#"
-[site]
-name = "lab"
-country = "NL"
-
-[profiles.p]
-ssid = "ssid"
-encryption = "psk2"
-key = "psk-public"
-
-[groups.g]
-band_2g = "p"
-
-[[ap]]
-name = "ap1"
-mgmt_ip = "10.0.0.1"
-groups = ["g"]
-"#;
-        let kdl = migrate_legacy_text(legacy).unwrap().expect("legacy TOML should migrate");
-        assert!(kdl.contains("site "));
-        assert!(kdl.contains("profiles"));
-        assert!(kdl.contains("ap "));
-        let parsed = parse_fleet_text(&kdl).unwrap();
-        assert_eq!(parsed.profiles.get("p").unwrap().ssid, "ssid");
-        assert_eq!(parsed.aps[0].name, "ap1");
-        assert!(migrate_legacy_text(&kdl).unwrap().is_none());
-    }
-
-    #[test]
     fn diff_only_shows_changed_hunks() {
-        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"new-ssid\"");
+        let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"new-ssid\"");
         let d = unified_diff(BASE, &changed);
-        assert!(d.contains("-") && d.contains("ssid=\"lab-ssid\""));
-        assert!(d.contains("+") && d.contains("ssid=\"new-ssid\""));
+        assert!(d.contains("-") && d.contains("ssid \"lab-ssid\""));
+        assert!(d.contains("+") && d.contains("ssid \"new-ssid\""));
         assert!(d.lines().count() < BASE.lines().count(), "diff should not dump full config: {d}");
-        assert!(!d.contains("mgmt-ip=\"10.0.0.1\""));
+        assert!(!d.contains("mgmt-ip \"10.0.0.1\""));
     }
 
     #[test]
@@ -1711,12 +1703,12 @@ groups = ["g"]
         assert!(mgr.active_text().unwrap().contains("public-psk"));
         assert!(mgr.active_text().unwrap().contains("radius-secret"));
 
-        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"new-ssid\"");
+        let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"new-ssid\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         let diff = mgr.compare().unwrap();
-        assert!(diff.contains("-") && diff.contains("ssid=\"lab-ssid\""));
-        assert!(diff.contains("+") && diff.contains("ssid=\"new-ssid\""));
+        assert!(diff.contains("-") && diff.contains("ssid \"lab-ssid\""));
+        assert!(diff.contains("+") && diff.contains("ssid \"new-ssid\""));
         // commit check does not activate
         let _ = mgr.check_candidate().unwrap();
         assert_eq!(mgr.active_text().unwrap(), BASE);
@@ -1748,7 +1740,7 @@ groups = ["g"]
         let (mgr, dir) = manager("merge", true);
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let first = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"first\"");
+        let first = BASE.replace("ssid \"lab-ssid\"", "ssid \"first\"");
         mgr.configure().unwrap();
         mgr.load_override(&first).unwrap();
         mgr.commit("controller0", Some("first"), None).unwrap();
@@ -1761,11 +1753,11 @@ groups = ["g"]
         assert!(rb.contains("first"));
         assert_eq!(mgr.candidate_text().unwrap(), rb);
 
-        let overlay = "profiles {\n    profile \"lab-psk\" key=\"merged-psk\"\n}\n";
+        let overlay = "profiles {\n    profile \"lab-psk\" {\n        key \"merged-psk\"\n    }\n}\n";
         mgr.load_merge(overlay).unwrap();
         let cand = mgr.candidate_text().unwrap();
         assert!(cand.contains("merged-psk"));
-        assert!(cand.contains("ssid=\"first\""));
+        assert!(cand.contains("ssid \"first\""));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1774,7 +1766,7 @@ groups = ["g"]
         let (mgr, dir) = manager("confirmed", true);
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"confirmed\"");
+        let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"confirmed\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         mgr.commit_with_deadline(&changed, "controller0", Some("confirmed"), Some(now_ms() + 10))
@@ -1801,7 +1793,7 @@ groups = ["g"]
         let (a, dir) = manager("peer-a", true);
         fs::write(&a.fleet_path, BASE).unwrap();
         a.startup().unwrap();
-        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"from-peer\"");
+        let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"from-peer\"");
         a.configure().unwrap();
         a.load_override(&changed).unwrap();
         let update = a.store.set_local(active_key(), serde_json::json!(changed), None);
@@ -1841,7 +1833,7 @@ groups = ["g"]
         );
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"pushed\"");
+        let changed = BASE.replace("ssid \"lab-ssid\"", "ssid \"pushed\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         let out = mgr.commit("controller0", Some("push me"), None).unwrap();
@@ -1868,7 +1860,7 @@ groups = ["g"]
         run_git(&dir, &["clone", "-q", &bare.to_string_lossy(), &work.to_string_lossy()]).unwrap();
         run_git(&work, &["config", "user.name", "test"]).unwrap();
         run_git(&work, &["config", "user.email", "test@example.com"]).unwrap();
-        let remote_cfg = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"upstream-ssid\"");
+        let remote_cfg = BASE.replace("ssid \"lab-ssid\"", "ssid \"upstream-ssid\"");
         fs::write(work.join("fleet.kdl"), &remote_cfg).unwrap();
         run_git(&work, &["add", "--", "fleet.kdl"]).unwrap();
         run_git(&work, &["commit", "-q", "-m", "upstream change"]).unwrap();
