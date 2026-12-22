@@ -514,6 +514,18 @@ struct RawMode {
     orig: libc::termios,
 }
 
+fn raw_termios(orig: &libc::termios) -> libc::termios {
+    let mut raw = *orig;
+    unsafe {
+        libc::cfmakeraw(&mut raw);
+    }
+    // cfmakeraw disables output post-processing, so `\n` would move down
+    // without returning to column 0. Keep OPOST/ONLCR for normal println
+    // output while still reading input raw.
+    raw.c_oflag |= libc::OPOST | libc::ONLCR;
+    raw
+}
+
 impl RawMode {
     fn enter() -> Option<Self> {
         unsafe {
@@ -524,8 +536,7 @@ impl RawMode {
             if libc::tcgetattr(0, &mut orig) != 0 {
                 return None;
             }
-            let mut raw = orig;
-            libc::cfmakeraw(&mut raw);
+            let raw = raw_termios(&orig);
             if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
                 return None;
             }
@@ -728,5 +739,15 @@ mod tests {
         assert!(help_text("show").contains("configuration"));
         assert!(help_text("commit").contains("confirmed"));
         assert!(help_text("").contains("commands"));
+    }
+
+    #[test]
+    fn raw_termios_keeps_output_newline_translation() {
+        let orig: libc::termios = unsafe { std::mem::zeroed() };
+        let raw = raw_termios(&orig);
+        assert_ne!(raw.c_oflag & libc::OPOST, 0);
+        assert_ne!(raw.c_oflag & libc::ONLCR, 0);
+        assert_eq!(raw.c_lflag & libc::ECHO, 0);
+        assert_eq!(raw.c_lflag & libc::ICANON, 0);
     }
 }
