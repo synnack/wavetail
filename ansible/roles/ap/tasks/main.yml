@@ -156,6 +156,23 @@
     sysctl -e -p /etc/sysctl.d/99-wifictl-brnetfilter.conf >/dev/null 2>&1 || true
     nft flush flowtable inet fw4 ft 2>/dev/null || true
 
+- name: Put br100 in a firewall zone so fw4 includes tunnel ports in the flowtable
+  ansible.builtin.raw: |
+    uci -q get network.tunnel >/dev/null 2>&1 || uci set network.tunnel=interface
+    uci set network.tunnel.proto='none'
+    uci set network.tunnel.device='br100'
+    uci -q get firewall.cfg_tunnel >/dev/null 2>&1 || uci set firewall.cfg_tunnel=zone
+    uci set firewall.cfg_tunnel.name='tunnel'
+    uci set firewall.cfg_tunnel.input='ACCEPT'
+    uci set firewall.cfg_tunnel.output='ACCEPT'
+    uci set firewall.cfg_tunnel.forward='ACCEPT'
+    uci -q delete firewall.cfg_tunnel.network
+    uci -q add_list firewall.cfg_tunnel.network='tunnel'
+    uci commit network
+    uci commit firewall
+    /etc/init.d/network reload 2>/dev/null || true
+    /etc/init.d/firewall reload 2>/dev/null || true
+
 - name: Collect ap_info JSON from AP (hardware/radio inventory)
   ansible.builtin.script: "{{ playbook_dir }}/../ap/ap-info.sh {{ hostvars[inventory_hostname].ansible_host }}"
   register: ap_info_json

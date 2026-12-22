@@ -201,6 +201,12 @@ fn ap_enables_bridge_netfilter_for_flow_offload() {
     assert!(ap.contains("kmod-br-netfilter"), "bridge netfilter package missing");
     assert!(ap.contains("net.bridge.bridge-nf-call-iptables=1"), "IPv4 bridge netfilter missing");
     assert!(ap.contains("net.bridge.bridge-nf-call-ip6tables=1"), "IPv6 bridge netfilter missing");
+    assert!(ap.contains("network.tunnel.device='br100'"), "br100 must be a netifd device for flowtable resolution");
+    assert!(ap.contains("add_list firewall.cfg_tunnel.network='tunnel'"), "br100 tunnel zone missing");
+    let src = include_str!("../../ap/agent/src/agent.c");
+    let idx = src.find("tunnel mode set to").expect("tunnel mode log marker missing");
+    let tail = &src[idx..(idx + 600).min(src.len())];
+    assert!(tail.contains("/etc/init.d/firewall reload"), "firewall must refresh flowtable after tunnel setup");
 }
 
 #[test]

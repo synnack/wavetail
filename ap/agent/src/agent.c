@@ -1087,9 +1087,10 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
 	if (teardown_first) {
 		fprintf(stderr, "tunnel mode set to %s\n", mode);
-		// Device recreation invalidates cached flows — flush the
-		// flowtable so UDP tunnels re-learn through the new devices.
-		(void)system("nft flush flowtable inet fw4 ft 2>/dev/null;"
+		// BSS/tunnel devices now exist: refresh fw4's flowtable device list,
+		// then flush cached flows so traffic re-learns through the new devices.
+		(void)system("/etc/init.d/firewall reload 2>/dev/null; "
+			     "nft flush flowtable inet fw4 ft 2>/dev/null; "
 			     "nft flush flowtable 2>/dev/null");
 	}
 	return 0;
