@@ -33,6 +33,7 @@
 #include <netpacket/packet.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
@@ -1523,6 +1524,38 @@ static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+/* Keep the monitor socket from copying every data frame into userspace.
+ * Radiotap length is little-endian at offset 2; compute X = rtlen, then
+ * require a data frame (type bits 2-3 = 2) whose LLC ethertype is EAPoL
+ * (0x888e) at either the 24-byte or 26-byte (QoS) 802.11 header offset. */
+static void eapol_attach_filter(int fd)
+{
+	struct sock_filter code[] = {
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 2),
+		BPF_STMT(BPF_ST, 0),
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 3),
+		BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 8),
+		BPF_STMT(BPF_LDX | BPF_MEM, 0),
+		BPF_STMT(BPF_ALU | BPF_OR | BPF_X, 0),
+		BPF_STMT(BPF_MISC | BPF_TAX, 0),
+		BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),
+		BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0c),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x08, 0, 4),
+		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 30),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x888e, 3, 0),
+		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 32),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x888e, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, 0),
+		BPF_STMT(BPF_RET | BPF_K, 0xffff),
+	};
+	struct sock_fprog prog = {
+		.len = (unsigned short)(sizeof(code) / sizeof(code[0])),
+		.filter = code,
+	};
+	if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0)
+		fprintf(stderr, "eapol filter attach failed: %s\n", strerror(errno));
+}
+
 static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 {
 	char cmd[768];
@@ -1574,6 +1607,7 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 		close(fd);
 		return -1;
 	}
+	eapol_attach_filter(fd);
 	int rcvbuf = 4 * 1024 * 1024;
 	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 	int flags = fcntl(fd, F_GETFL, 0);

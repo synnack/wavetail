@@ -145,6 +145,22 @@ fn controller_underlay_mtu_comes_from_inventory() {
 }
 
 #[test]
+fn ap_never_sends_router_advertisements() {
+    // APs are L2 bridges, not IPv6 routers. No RA/DHCPv6/NDP server, no
+    // self-assigned ULA; AP itself accepts the lab router's RA as a host.
+    let ap = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(ap.contains("dhcp.lan.ra='disabled'"), "AP RA server must be disabled");
+    assert!(ap.contains("dhcp.lan.dhcpv6='disabled'"), "AP DHCPv6 server must be disabled");
+    assert!(ap.contains("dhcp.lan.ndp='disabled'"), "AP NDP proxy must be disabled");
+    assert!(ap.contains("dhcp.lan.ignore='1'"), "AP must not serve DHCP on br-lan");
+    assert!(ap.contains("uci -q delete network.globals.ula_prefix"), "AP must not assign a ULA prefix");
+    assert!(ap.contains("uci -q delete network.lan.ip6assign"), "AP must not self-assign an IPv6 prefix");
+    assert!(!ap.contains("ula_prefix='fdf6:"), "hardcoded AP ULA prefix must be gone");
+    assert!(ap.contains("net.ipv6.conf.br-lan.accept_ra=2"), "AP must accept the lab router RA as a host");
+    assert!(ap.contains("odhcp6c -N none"), "AP must solicit the lab router RA as a host");
+}
+
+#[test]
 fn clickhouse_memory_is_tuned_for_small_fleet() {
     // ClickHouse must stay small on the 4GB controller: 512MiB cap and capped
     // merge block sizes. TTL shortening is intentionally not part of this.
@@ -165,6 +181,9 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol_iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
     assert!(src.contains(r#"\"iface\":\"%s\""#), "eapol report must include reporting iface");
+    assert!(src.contains("eapol_attach_filter"), "monitor socket filter missing");
+    assert!(src.contains("SO_ATTACH_FILTER"), "monitor socket must filter in kernel");
+    assert!(src.contains("0x888e"), "EAPoL ethertype filter missing");
 }
 
 #[test]
@@ -236,6 +255,10 @@ fn tunnel_setup_multi_is_vlan_aware() {
         "per-VLAN gretap missing"
     );
     assert!(multi.contains("bridge_port_vlan wifictl0 \"$vid\""), "split-MAC wifictl0 VLAN binding missing");
+    assert!(script.contains("set_rps_cpu1()"), "RPS helper missing");
+    assert!(multi.contains("set_rps_cpu1 \"$ifname\""), "BSS RX must be steered off the NAPI core");
+    assert!(multi.contains("set_rps_cpu1 wifictl0"), "split-MAC wifictl0 RPS steering missing");
+    assert!(multi.contains("taskset -p -c 0-1"), "NAPI/TX threads must be schedulable on both cores");
 }
 
 #[test]

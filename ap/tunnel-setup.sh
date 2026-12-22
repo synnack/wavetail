@@ -228,6 +228,11 @@ bridge_port_vlan() {
     bridge vlan add dev "$port" vid "$vid" pvid untagged 2>/dev/null || true
 }
 
+set_rps_cpu1() {
+    [ -w "/sys/class/net/$1/queues/rx-0/rps_cpus" ] && \
+        echo 2 > "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null || true
+}
+
 MYIP=$(detect_ip)
 [ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
@@ -300,12 +305,14 @@ case "$1" in
                         ip link set wifictl0 up 2>/dev/null || true
                         bridge_port_vlan wifictl0 "$vid"
                         bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                        [ -w /sys/class/net/wifictl0/queues/rx-0/rps_cpus ] && \
-                            echo 2 > /sys/class/net/wifictl0/queues/rx-0/rps_cpus 2>/dev/null || true
+                        set_rps_cpu1 wifictl0
+                        # Keep NAPI/TX threads schedulable on both cores:
+                        # local_breakout/plain modes need CPU1 for the upper
+                        # stack path, not just split-MAC's wifictl0 backlog.
                         for d in /proc/[0-9]*; do
                             c=$(cat "$d/comm" 2>/dev/null) || continue
                             case "$c" in
-                                napi/phy*|mt76-tx*) taskset -p -c 0 "${d#/proc/}" >/dev/null 2>&1 || true ;;
+                                napi/phy*|mt76-tx*) taskset -p -c 0-1 "${d#/proc/}" >/dev/null 2>&1 || true ;;
                             esac
                         done
                     fi
@@ -333,6 +340,7 @@ case "$1" in
             if [ "$mode" = "local_breakout" ]; then
                 ip link set "$ifname" master br-lan 2>/dev/null || true
                 ip link set "$ifname" up
+                set_rps_cpu1 "$ifname"
             elif [ "$mode" = "gre" ]; then
                 ip link set "$ifname" up
             else
@@ -340,6 +348,7 @@ case "$1" in
                 ip link set "$ifname" up
                 bridge_port_vlan "$ifname" "$vid"
                 bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                set_rps_cpu1 "$ifname"
             fi
         done < /etc/wifictl/bss.runtime
 
