@@ -413,7 +413,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
         .map(|o| o.to_string())
         .collect();
     if matches.len() == 1 {
-        return (format!("{before}{}", matches[0]), Vec::new());
+        return (format!("{before}{} ", matches[0]), Vec::new());
     }
     if matches.len() > 1 {
         let mut common = matches[0].clone();
@@ -1536,22 +1536,22 @@ mod tests {
         assert!(cands.contains(&"configure".to_string()));
         assert!(cands.contains(&"confirm".to_string()));
         let (line, _) = complete_line("show co", &ctx);
-        assert_eq!(line, "show configuration");
+        assert_eq!(line, "show configuration ");
         let (line, _) = complete_line("show conf", &ctx);
-        assert_eq!(line, "show configuration");
+        assert_eq!(line, "show configuration ");
         let (line, _) = complete_line("show dif", &ctx);
-        assert_eq!(line, "show diff");
+        assert_eq!(line, "show diff ");
         let (line, _) = complete_line("load over", &ctx);
-        assert_eq!(line, "load override");
+        assert_eq!(line, "load override ");
         let (line, cands) = complete_line("git pu", &ctx);
         assert_eq!(line, "git pu");
         assert!(cands.contains(&"push".to_string()) && cands.contains(&"pull".to_string()));
         let (line, _) = complete_line("git pus", &ctx);
-        assert_eq!(line, "git push");
+        assert_eq!(line, "git push ");
         let (line, _) = complete_line("git hist", &ctx);
-        assert_eq!(line, "git history");
+        assert_eq!(line, "git history ");
         let (line, _) = complete_line("del", &ctx);
-        assert_eq!(line, "delete");
+        assert_eq!(line, "delete ");
     }
 
     #[test]
@@ -1585,19 +1585,19 @@ ap "ap1" {
 "#,
         );
         let (line, _) = complete_line("set ssid-p", &ctx);
-        assert_eq!(line, "set ssid-profile");
+        assert_eq!(line, "set ssid-profile ");
         let (line, _) = complete_line("set ssid-profile ", &ctx);
-        assert_eq!(line, "set ssid-profile lab-eap");
+        assert_eq!(line, "set ssid-profile lab-eap ");
         let (line, _) = complete_line("set ssid-profile lab-eap ss", &ctx);
-        assert_eq!(line, "set ssid-profile lab-eap ssid");
+        assert_eq!(line, "set ssid-profile lab-eap ssid ");
         let (line, _) = complete_line("set ap-group default radio 2g ssid l", &ctx);
-        assert_eq!(line, "set ap-group default radio 2g ssid lab-eap");
+        assert_eq!(line, "set ap-group default radio 2g ssid lab-eap ");
         let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
-        assert_eq!(line, "set ap-group default radio 2g radio-profile rp1");
+        assert_eq!(line, "set ap-group default radio 2g radio-profile rp1 ");
         let (line, _) = complete_line("set radio-profile rp1 ch", &ctx);
-        assert_eq!(line, "set radio-profile rp1 channel");
+        assert_eq!(line, "set radio-profile rp1 channel ");
         let (line, _) = complete_line("show configuration | di", &ctx);
-        assert_eq!(line, "show configuration | display");
+        assert_eq!(line, "show configuration | display ");
     }
 
     #[test]
