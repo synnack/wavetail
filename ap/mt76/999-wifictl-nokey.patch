@@ -1,5 +1,324 @@
+diff --git a/mac80211.c b/mac80211.c
+index 084d9cc..b084981 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1511,6 +1511,53 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+ 	ieee80211_sta_ps_transition(sta, ps);
+ }
+ 
++/*
++ * wifictl split-MAC uplink: the AP's firmware leaves pairwise-encrypted
++ * frames undecrypted (wifictl_nokey), so hand the raw 802.11 frame to the
++ * controller over the wifictl netdev instead of letting mac80211 decrypt it.
++ * The controller derives the PTK from the PMK and owns the data crypto.
++ */
++static bool mt76_wifictl_rx_frame(struct mt76_dev *dev, struct sk_buff *skb)
++{
++	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
++	struct net_device *ndev = dev->wifictl_netdev;
++	struct ieee80211_hdr *hdr;
++	struct sk_buff *nskb;
++	struct ethhdr *eth;
++	int off, len;
++
++	if (!dev->wifictl_nokey || !ndev || !netif_running(ndev))
++		return false;
++	if (status->flag & RX_FLAG_8023)
++		return false;
++	if (!status->wcid || !status->wcid->sta)
++		return false;
++
++	hdr = mt76_skb_get_hdr(skb);
++	if (!ieee80211_is_data(hdr->frame_control) ||
++	    !ieee80211_has_protected(hdr->frame_control))
++		return false;
++
++	off = (u8 *)hdr - skb->data;
++	if (off < 0 || off >= skb->len)
++		return true;
++	len = skb->len - off;
++
++	nskb = netdev_alloc_skb(ndev, ETH_HLEN + len + NET_IP_ALIGN);
++	if (!nskb)
++		return true;
++	skb_reserve(nskb, NET_IP_ALIGN);
++	eth = skb_put(nskb, ETH_HLEN + len);
++	eth_broadcast_addr(eth->h_dest);
++	ether_addr_copy(eth->h_source, hdr->addr2);
++	eth->h_proto = htons(WIFICTL_ETH_P);
++	skb_copy_bits(skb, off, eth + 1, len);
++	nskb->protocol = eth->h_proto;
++	nskb->dev = ndev;
++	netif_rx(nskb);
++	return true;
++}
++
+ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 		      struct napi_struct *napi)
+ {
+@@ -1523,10 +1570,14 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 	while ((skb = __skb_dequeue(frames)) != NULL) {
+ 		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
+ 
+-		mt76_check_ccmp_pn(skb);
+ 		skb_shinfo(skb)->frag_list = NULL;
+-		mt76_rx_convert(dev, skb, &hw, &sta);
+-		ieee80211_rx_list(hw, sta, skb, &list);
++		if (mt76_wifictl_rx_frame(dev, skb)) {
++			dev_kfree_skb(skb);
++		} else {
++			mt76_check_ccmp_pn(skb);
++			mt76_rx_convert(dev, skb, &hw, &sta);
++			ieee80211_rx_list(hw, sta, skb, &list);
++		}
+ 
+ 		/* subsequent amsdu frames */
+ 		while (nskb) {
+@@ -1534,8 +1585,12 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 			nskb = nskb->next;
+ 			skb->next = NULL;
+ 
+-			mt76_rx_convert(dev, skb, &hw, &sta);
+-			ieee80211_rx_list(hw, sta, skb, &list);
++			if (mt76_wifictl_rx_frame(dev, skb)) {
++				dev_kfree_skb(skb);
++			} else {
++				mt76_rx_convert(dev, skb, &hw, &sta);
++				ieee80211_rx_list(hw, sta, skb, &list);
++			}
+ 		}
+ 	}
+ 	spin_unlock(&dev->rx_lock);
+diff --git a/mt76.h b/mt76.h
+index 273f38e..1916221 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -33,6 +33,10 @@
+ #define MT_RX_BUF_SIZE		2048
+ #define MT_SKB_HEAD_LEN		256
+ 
++/* wifictl split-MAC: raw 802.11 frames between the AP's wifictl netdev and
++ * the controller use this locally-administered EtherType. */
++#define WIFICTL_ETH_P		0x88B5
++
+ #define MT_MAX_NON_AQL_PKT	16
+ #define MT_TXQ_FREE_THR		32
+ 
+@@ -958,6 +962,8 @@ struct mt76_dev {
+ 
+ 	struct net_device *napi_dev;
+ 	struct net_device *tx_napi_dev;
++	struct net_device *wifictl_netdev;
++	bool wifictl_nokey;
+ 	spinlock_t rx_lock;
+ 	struct napi_struct napi[__MT_RXQ_MAX];
+ 	struct sk_buff_head rx_skb[__MT_RXQ_MAX];
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 04788db..345f493 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1220,6 +1220,170 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
+ 		mt7986_wmac_disable(dev);
+ }
+ 
++/* wifictl split-MAC downlink injection: the controller encrypts the 802.11
++ * frame and sends it over GRE inside an Ethernet frame with WIFICTL_ETH_P.
++ * The AP bridge forwards it to this netdev; we look up the station by the
++ * 802.11 RA (addr1) and inject the frame through the normal mt76 TX path
++ * (STA wcid / rate control / Block Ack), with no crypto on the AP. */
++static int mt7915_wifictl_open(struct net_device *ndev)
++{
++	return 0;
++}
++
++static int mt7915_wifictl_stop(struct net_device *ndev)
++{
++	return 0;
++}
++
++static netdev_tx_t mt7915_wifictl_xmit(struct sk_buff *skb,
++				       struct net_device *ndev)
++{
++	struct mt7915_dev *dev = *(struct mt7915_dev **)netdev_priv(ndev);
++	struct mt76_dev *mdev = &dev->mt76;
++	struct ieee80211_tx_info *info;
++	struct ieee80211_sta *sta = NULL;
++	struct mt76_wcid *wcid = NULL;
++	struct ieee80211_hdr *hdr;
++	struct mt7915_sta *msta;
++	struct ieee80211_vif *vif;
++	struct mt76_phy *phy;
++	struct ethhdr *eth;
++	int i, tid, qid;
++	bool found = false;
++
++	if (skb->len < ETH_HLEN + 10)
++		goto drop;
++	if (skb_linearize(skb))
++		goto drop;
++
++	eth = (struct ethhdr *)skb->data;
++	if (eth->h_proto != htons(WIFICTL_ETH_P))
++		goto drop;
++	skb_pull(skb, ETH_HLEN);
++
++	hdr = (struct ieee80211_hdr *)skb->data;
++	if (skb->len < ieee80211_hdrlen(hdr->frame_control))
++		goto drop;
++	if (!ieee80211_is_data(hdr->frame_control) ||
++	    !ieee80211_has_protected(hdr->frame_control))
++		goto drop;
++
++	rcu_read_lock();
++	for (i = 0; i < MT76_N_WCIDS; i++) {
++		struct mt76_wcid *w = rcu_dereference(mdev->wcid[i]);
++		struct ieee80211_sta *s;
++
++		if (!w || !w->sta)
++			continue;
++		s = wcid_to_sta(w);
++		if (s && ether_addr_equal(s->addr, hdr->addr1)) {
++			wcid = w;
++			sta = s;
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		rcu_read_unlock();
++		goto drop;
++	}
++
++	msta = (struct mt7915_sta *)wcid;
++	if (!msta->vif) {
++		rcu_read_unlock();
++		goto drop;
++	}
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	phy = mt76_dev_phy(mdev, wcid->phy_idx);
++	if (!phy) {
++		rcu_read_unlock();
++		goto drop;
++	}
++
++	if (ieee80211_is_data_qos(hdr->frame_control)) {
++		u8 *qc = ieee80211_get_qos_ctl(hdr);
++
++		tid = qc[0] & IEEE80211_QOS_CTL_TID_MASK;
++	} else {
++		tid = 0;
++	}
++	switch (tid) {
++	case 1:
++	case 2:
++		qid = IEEE80211_AC_BK;
++		break;
++	case 4:
++	case 5:
++		qid = IEEE80211_AC_VI;
++		break;
++	case 6:
++	case 7:
++		qid = IEEE80211_AC_VO;
++		break;
++	default:
++		qid = IEEE80211_AC_BE;
++		break;
++	}
++	skb->priority = tid;
++	skb_set_queue_mapping(skb, qid);
++
++	info = IEEE80211_SKB_CB(skb);
++	memset(info, 0, sizeof(*info));
++	info->control.vif = vif;
++
++	mt76_tx(phy, sta, wcid, skb);
++	rcu_read_unlock();
++	return NETDEV_TX_OK;
++
++drop:
++	dev_kfree_skb(skb);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops mt7915_wifictl_netdev_ops = {
++	.ndo_open = mt7915_wifictl_open,
++	.ndo_stop = mt7915_wifictl_stop,
++	.ndo_start_xmit = mt7915_wifictl_xmit,
++};
++
++static int mt7915_wifictl_register(struct mt7915_dev *dev)
++{
++	struct net_device *ndev;
++	int ret;
++
++	ndev = alloc_netdev(sizeof(struct mt7915_dev *), "wifictl%d",
++			    NET_NAME_ENUM, ether_setup);
++	if (!ndev)
++		return -ENOMEM;
++
++	ndev->netdev_ops = &mt7915_wifictl_netdev_ops;
++	ndev->mtu = 1700;
++	ndev->max_mtu = 1800;
++	eth_hw_addr_random(ndev);
++	*(struct mt7915_dev **)netdev_priv(ndev) = dev;
++	SET_NETDEV_DEV(ndev, dev->mt76.dev);
++
++	ret = register_netdev(ndev);
++	if (ret) {
++		free_netdev(ndev);
++		return ret;
++	}
++	dev->mt76.wifictl_netdev = ndev;
++	dev->mt76.wifictl_nokey = true;
++	return 0;
++}
++
++static void mt7915_wifictl_unregister(struct mt7915_dev *dev)
++{
++	struct net_device *ndev = dev->mt76.wifictl_netdev;
++
++	if (!ndev)
++		return;
++	dev->mt76.wifictl_netdev = NULL;
++	unregister_netdev(ndev);
++	free_netdev(ndev);
++}
++
+ int mt7915_register_device(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy2;
+@@ -1259,6 +1423,12 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	if (ret)
+ 		goto stop_hw;
+ 
++	if (wifictl_nokey) {
++		ret = mt7915_wifictl_register(dev);
++		if (ret)
++			goto unreg_dev;
++	}
++
+ 	ret = mt7915_thermal_init(&dev->phy);
+ 	if (ret)
+ 		goto unreg_dev;
+@@ -1286,6 +1456,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ unreg_thermal:
+ 	mt7915_unregister_thermal(&dev->phy);
+ unreg_dev:
++	mt7915_wifictl_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
+ stop_hw:
+ 	mt7915_stop_hardware(dev);
+@@ -1298,6 +1469,7 @@ free_phy2:
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
+ 	cancel_work_sync(&dev->dump_work);
++	mt7915_wifictl_unregister(dev);
+ 	mt7915_unregister_ext_phy(dev);
+ 	mt7915_coredump_unregister(dev);
+ 	mt7915_unregister_thermal(&dev->phy);
 diff --git a/mt7915/main.c b/mt7915/main.c
-index 8eca65e..2e68d1b 100644
+index 8eca65e..8dd5f08 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
 @@ -352,6 +352,15 @@ out:
@@ -10,7 +329,7 @@ index 8eca65e..2e68d1b 100644
 + * installs the pairwise/IGTK keys; the controller decrypts instead.
 + * The key is still reported up (mac80211 keeps it), EAPoL still works
 + * because M1-M4 are unencrypted. */
-+static bool wifictl_nokey = false;
++bool wifictl_nokey;
 +module_param_named(wifictl_nokey, wifictl_nokey, bool, 0644);
 +MODULE_PARM_DESC(wifictl_nokey,
 +		 "wifictl: decline hw key install (controller-side decryption)");
@@ -34,3 +353,16 @@ index 8eca65e..2e68d1b 100644
  	/* The hardware does not support per-STA RX GTK, fallback
  	 * to software mode for these.
  	 */
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index b2fc713..8f07558 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -9,6 +9,8 @@
+ #include "../mt76_connac.h"
+ #include "regs.h"
+ 
++extern bool wifictl_nokey;
++
+ #define MT7915_MAX_INTERFACES		19
+ #define MT7915_WTBL_SIZE		288
+ #define MT7916_WTBL_SIZE		544
