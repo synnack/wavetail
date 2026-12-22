@@ -211,27 +211,265 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_toml_values(base: &mut toml::Value, overlay: toml::Value) {
-    match (base, overlay) {
-        (toml::Value::Table(base), toml::Value::Table(overlay)) => {
-            for (k, v) in overlay {
-                match base.get_mut(&k) {
-                    Some(existing) => merge_toml_values(existing, v),
-                    None => {
-                        base.insert(k, v);
-                    }
-                }
+fn merge_toml_tables(base: &mut toml_edit::Table, overlay: &toml_edit::Table) {
+    for (key, item) in overlay.iter() {
+        if let (Some(base_item), Some(overlay_table)) = (base.get_mut(key), item.as_table()) {
+            if let Some(base_table) = base_item.as_table_mut() {
+                merge_toml_tables(base_table, overlay_table);
+                continue;
             }
         }
-        (base, overlay) => *base = overlay,
+        base.insert(key, item.clone());
     }
 }
 
 pub fn merge_config_text(base: &str, overlay: &str) -> Result<String, String> {
-    let mut base_v: toml::Value = toml::from_str(base).map_err(|e| format!("candidate parse: {e}"))?;
-    let overlay_v: toml::Value = toml::from_str(overlay).map_err(|e| format!("load parse: {e}"))?;
-    merge_toml_values(&mut base_v, overlay_v);
-    toml::to_string(&base_v).map_err(|e| format!("config render: {e}"))
+    let mut base_doc: toml_edit::DocumentMut =
+        base.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let overlay_doc: toml_edit::DocumentMut =
+        overlay.parse().map_err(|e| format!("load parse: {e}"))?;
+    merge_toml_tables(base_doc.as_table_mut(), overlay_doc.as_table());
+    Ok(base_doc.to_string())
+}
+
+#[derive(Debug, Clone)]
+enum ConfigPathSeg {
+    Key(String),
+    Index(usize),
+}
+
+fn parse_config_path(path: &str) -> Result<Vec<ConfigPathSeg>, String> {
+    let chars: Vec<char> = path.chars().collect();
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 1;
+                cur.push(chars[i]);
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '.' => {
+                if cur.is_empty() {
+                    if matches!(segs.last(), Some(ConfigPathSeg::Index(_))) {
+                        i += 1;
+                        continue;
+                    }
+                    return Err("empty path segment".into());
+                }
+                segs.push(ConfigPathSeg::Key(std::mem::take(&mut cur)));
+                i += 1;
+            }
+            '[' => {
+                if !cur.is_empty() {
+                    segs.push(ConfigPathSeg::Key(std::mem::take(&mut cur)));
+                }
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err("unterminated '[' in path".into());
+                }
+                let idx_s: String = chars[start..i].iter().collect();
+                let idx: usize = idx_s
+                    .parse()
+                    .map_err(|_| format!("invalid array index '{idx_s}'"))?;
+                segs.push(ConfigPathSeg::Index(idx));
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in path".into());
+    }
+    if !cur.is_empty() {
+        segs.push(ConfigPathSeg::Key(cur));
+    }
+    if segs.is_empty() {
+        return Err("empty path".into());
+    }
+    Ok(segs)
+}
+
+fn parse_config_value(raw: &str) -> Result<toml_edit::Value, String> {
+    let s = raw.trim();
+    if let Ok(v) = s.parse::<toml_edit::Value>() {
+        return Ok(v);
+    }
+    Ok(toml_edit::Value::from(s.to_string()))
+}
+
+fn set_path_table(
+    table: &mut toml_edit::Table,
+    segs: &[ConfigPathSeg],
+    value: toml_edit::Value,
+) -> Result<(), String> {
+    let Some(first) = segs.first() else {
+        return Err("empty path".into());
+    };
+    match first {
+        ConfigPathSeg::Key(key) => {
+            if segs.len() == 1 {
+                if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
+                    let decor = existing.decor().clone();
+                    let mut value = value;
+                    *value.decor_mut() = decor;
+                    *existing = value;
+                } else {
+                    table.insert(key, toml_edit::Item::Value(value));
+                }
+                return Ok(());
+            }
+            if !table.contains_key(key) {
+                table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+            }
+            let item = table.get_mut(key).ok_or_else(|| format!("missing path key '{key}'"))?;
+            set_path_item(item, &segs[1..], value, key)
+        }
+        ConfigPathSeg::Index(_) => Err("array index must follow a key".into()),
+    }
+}
+
+fn set_path_item(
+    item: &mut toml_edit::Item,
+    segs: &[ConfigPathSeg],
+    value: toml_edit::Value,
+    parent: &str,
+) -> Result<(), String> {
+    let Some(first) = segs.first() else {
+        return Err(format!("cannot replace '{parent}' with a value without a key"));
+    };
+    match first {
+        ConfigPathSeg::Key(_) => {
+            if let Some(table) = item.as_table_mut() {
+                set_path_table(table, segs, value)
+            } else {
+                Err(format!("'{parent}' is not a table"))
+            }
+        }
+        ConfigPathSeg::Index(idx) => {
+            if let Some(aot) = item.as_array_of_tables_mut() {
+                if *idx > aot.len() {
+                    return Err(format!(
+                        "index {idx} out of range for array of tables (len {})",
+                        aot.len()
+                    ));
+                }
+                if *idx == aot.len() {
+                    if segs.len() == 1 {
+                        return Err("cannot set an array-of-tables entry directly".into());
+                    }
+                    aot.push(toml_edit::Table::new());
+                }
+                let table = aot
+                    .get_mut(*idx)
+                    .ok_or_else(|| format!("missing array-of-tables index {idx}"))?;
+                if segs.len() == 1 {
+                    return Err("cannot set an array-of-tables entry directly".into());
+                }
+                set_path_table(table, &segs[1..], value)
+            } else if let Some(inline) = item.as_inline_table_mut() {
+                let _ = inline;
+                Err(format!("'{parent}' is an inline table, cannot index with {idx}"))
+            } else {
+                Err(format!("'{parent}' is not an array of tables"))
+            }
+        }
+    }
+}
+
+pub fn set_config_path(text: &str, path: &str, raw_value: &str) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let segs = parse_config_path(path)?;
+    let value = parse_config_value(raw_value)?;
+    set_path_table(doc.as_table_mut(), &segs, value)?;
+    Ok(doc.to_string())
+}
+
+fn delete_path_table(table: &mut toml_edit::Table, segs: &[ConfigPathSeg]) -> Result<(), String> {
+    let Some(first) = segs.first() else {
+        return Err("empty path".into());
+    };
+    match first {
+        ConfigPathSeg::Key(key) => {
+            if segs.len() == 1 {
+                table
+                    .remove(key)
+                    .map(|_| ())
+                    .ok_or_else(|| format!("path not found: '{key}'"))
+            } else {
+                let item = table.get_mut(key).ok_or_else(|| format!("path not found: '{key}'"))?;
+                delete_path_item(item, &segs[1..], key)
+            }
+        }
+        ConfigPathSeg::Index(_) => Err("array index must follow a key".into()),
+    }
+}
+
+fn delete_path_item(
+    item: &mut toml_edit::Item,
+    segs: &[ConfigPathSeg],
+    parent: &str,
+) -> Result<(), String> {
+    let Some(first) = segs.first() else {
+        return Err(format!("cannot delete '{parent}' directly"));
+    };
+    match first {
+        ConfigPathSeg::Key(_) => {
+            if let Some(table) = item.as_table_mut() {
+                delete_path_table(table, segs)
+            } else {
+                Err(format!("'{parent}' is not a table"))
+            }
+        }
+        ConfigPathSeg::Index(idx) => {
+            if let Some(aot) = item.as_array_of_tables_mut() {
+                if segs.len() == 1 {
+                    if *idx >= aot.len() {
+                        return Err(format!("index {idx} out of range"));
+                    }
+                    aot.remove(*idx);
+                    Ok(())
+                } else {
+                    let table = aot
+                        .get_mut(*idx)
+                        .ok_or_else(|| format!("index {idx} out of range"))?;
+                    delete_path_table(table, &segs[1..])
+                }
+            } else {
+                Err(format!("'{parent}' is not an array of tables"))
+            }
+        }
+    }
+}
+
+pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let segs = parse_config_path(path)?;
+    delete_path_table(doc.as_table_mut(), &segs)?;
+    Ok(doc.to_string())
 }
 
 pub fn unified_diff(old: &str, new: &str) -> String {
@@ -408,6 +646,28 @@ impl ConfigManager {
         let _: FleetConfig = toml::from_str(&merged).map_err(|e| format!("load merge parse: {e}"))?;
         *self.candidate.lock().unwrap() = Some(merged);
         Ok(())
+    }
+
+    fn current_or_active_candidate(&self) -> Result<String, String> {
+        let mut c = self.candidate.lock().unwrap();
+        if c.is_none() {
+            *c = self.active_text();
+        }
+        c.clone().ok_or_else(|| "no active configuration and no candidate".to_string())
+    }
+
+    pub fn set_path(&self, path: &str, raw_value: &str) -> Result<String, String> {
+        let base = self.current_or_active_candidate()?;
+        let updated = set_config_path(&base, path, raw_value)?;
+        *self.candidate.lock().unwrap() = Some(updated.clone());
+        Ok(updated)
+    }
+
+    pub fn delete_path(&self, path: &str) -> Result<String, String> {
+        let base = self.current_or_active_candidate()?;
+        let updated = delete_config_path(&base, path)?;
+        *self.candidate.lock().unwrap() = Some(updated.clone());
+        Ok(updated)
     }
 
     pub fn compare(&self) -> Result<String, String> {
@@ -923,6 +1183,42 @@ groups = ["g"]
         assert!(parse_fleet_text(&unknown_profile)
             .unwrap_err()
             .contains("unknown profile"));
+    }
+
+    #[test]
+    fn set_delete_and_merge_preserve_comments_and_order() {
+        let commented = r#"# top comment
+[site]
+# country comment
+name = "lab" # inline name
+country = "NL"
+
+[profiles.p]
+ssid = "s"
+encryption = "psk2"
+key = "k"
+"#;
+        let updated = set_config_path(commented, "site.name", "newlab").unwrap();
+        assert!(updated.contains("# top comment"));
+        assert!(updated.contains("# country comment"));
+        assert!(updated.contains("name = \"newlab\" # inline name"), "{updated}");
+        assert!(updated.find("name =").unwrap() < updated.find("country =").unwrap());
+
+        let added = set_config_path(&updated, "site.min_rate_2g", "12").unwrap();
+        assert!(added.contains("min_rate_2g = 12"));
+        let deleted = delete_config_path(&added, "site.min_rate_2g").unwrap();
+        assert!(!deleted.contains("min_rate_2g"));
+        assert!(deleted.contains("# country comment"));
+
+        let ap_mtu = set_config_path(BASE, "ap[0].mtu", "1650").unwrap();
+        assert!(ap_mtu.contains("mtu = 1650"));
+        let nested = set_config_path(BASE, "ap[0].uci.system.led_blue.default", "\"0\"").unwrap();
+        assert!(nested.contains("default = \"0\""), "{nested}");
+
+        let merged = merge_config_text(commented, "[profiles.p]\nkey = \"k2\"\n").unwrap();
+        assert!(merged.contains("# top comment"));
+        assert!(merged.contains("key = \"k2\""));
+        assert!(merged.find("ssid =").unwrap() < merged.find("encryption =").unwrap());
     }
 
     #[test]

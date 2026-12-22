@@ -18,7 +18,7 @@ struct CliConfig {
 }
 
 const COMMANDS: &[&str] = &[
-    "show", "configure", "load", "commit", "confirm", "rollback", "discard", "git",
+    "show", "configure", "set", "delete", "load", "commit", "confirm", "rollback", "discard", "git",
     "reload", "health", "snapshot", "get-field", "set-field", "get-pmk", "expire",
     "disconnect", "binding-add", "ap", "bindings", "users", "presence", "profiles",
     "pmk", "help", "exit", "quit",
@@ -32,6 +32,8 @@ fn usage() -> ! {
            show configuration              show active fleet.toml (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
+           set <path> <value>              set candidate value, preserving comments/order\n\
+           delete <path>                   delete candidate path, preserving comments/order\n\
            load override <file>            replace candidate from file\n\
            load merge <file>               merge file into candidate\n\
            commit [check] [comment TEXT] [confirmed MINUTES]\n\
@@ -147,6 +149,8 @@ fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
         ["show"] => "show configuration | show candidate | show diff".into(),
+        ["set"] => "set <path> <value>  (e.g. set profiles.lab-psk.ssid new-ssid, set ap[0].mtu 1650)".into(),
+        ["delete"] => "delete <path>  (e.g. delete ap[0].uci.system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
         ["git"] => "git status | git log | git history | git push | git pull".into(),
@@ -252,6 +256,34 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
         "configure" => {
             let v = api_json(cfg, "POST", "/v1/config/configure", Some(serde_json::json!({}))).await?;
             println!("{}", v["config"].as_str().unwrap_or(""));
+            return Ok(());
+        }
+        "set" => {
+            let path = rest.first().ok_or("usage: set <path> <value>")?;
+            if rest.len() < 2 {
+                return Err("usage: set <path> <value>".into());
+            }
+            let value = rest[1..].join(" ");
+            api_json(
+                cfg,
+                "POST",
+                "/v1/config/set",
+                Some(serde_json::json!({"path": path, "value": value})),
+            )
+            .await?;
+            println!("set complete");
+            return Ok(());
+        }
+        "delete" => {
+            let path = rest.first().ok_or("usage: delete <path>")?;
+            api_json(
+                cfg,
+                "POST",
+                "/v1/config/delete",
+                Some(serde_json::json!({"path": path})),
+            )
+            .await?;
+            println!("delete complete");
             return Ok(());
         }
         "load" => {
@@ -889,6 +921,8 @@ mod tests {
         assert_eq!(line, "git push");
         let (line, _) = complete_line("git hist");
         assert_eq!(line, "git history");
+        let (line, _) = complete_line("del");
+        assert_eq!(line, "delete");
     }
 
     #[test]

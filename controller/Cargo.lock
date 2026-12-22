@@ -889,6 +889,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_edit",
  "x509-parser",
 ]
 

@@ -410,6 +410,30 @@ async fn route_config(
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
+        ("POST", "/v1/config/set") => {
+            #[derive(Deserialize)]
+            struct SetPathReq { path: String, value: String }
+            let req: SetPathReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            match cfg.set_path(&req.path, &req.value) {
+                Ok(_) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("POST", "/v1/config/delete") => {
+            #[derive(Deserialize)]
+            struct DeletePathReq { path: String }
+            let req: DeletePathReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            match cfg.delete_path(&req.path) {
+                Ok(_) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
         ("GET", "/v1/config/compare") => match cfg.compare() {
             Ok(diff) => response("200 OK", &serde_json::json!({"diff": diff})),
             Err(e) => error_response("400 Bad Request", e),
@@ -878,6 +902,23 @@ groups = ["g"]
 
         let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0")).await;
         assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn config_set_and_delete_routes_edit_candidate() {
+        let (mgr, dir) = manager("set");
+        let _ = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
+        let set = serde_json::json!({"path": "profiles.p.ssid", "value": "set-ssid"}).to_string();
+        let r = route_config(&mgr, "POST", "/v1/config/set", set.as_bytes(), true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&r).contains("200"));
+        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
+        assert!(json_body(&cand)["config"].as_str().unwrap().contains("ssid = \"set-ssid\""));
+        let del = br#"{"path":"profiles.p.key"}"#;
+        let r = route_config(&mgr, "POST", "/v1/config/delete", del, true, Some("controller0")).await;
+        assert!(String::from_utf8_lossy(&r).contains("200"));
+        let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
+        assert!(!json_body(&cand)["config"].as_str().unwrap().contains("psk-public"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
