@@ -572,12 +572,12 @@ mod tests {
         // Small frame passes through unchanged.
         let small = vec![0x88, 0x41, 1, 2, 3];
         assert_eq!(r.push(&small, 0).unwrap(), Some(small.clone()));
-        // 3000-byte frame split into two chunks (1400 + 1600).
+        // 3000-byte frame split into two chunks (1900 + 1100).
         let full: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
         let mut c0 = vec![0x57, 0x43, 0, 7, 1, 0, 0, 0, 0x0b, 0xb8];
-        c0.extend_from_slice(&full[..1400]);
-        let mut c1 = vec![0x57, 0x43, 0, 7, 0, 0, 0x05, 0x78, 0x0b, 0xb8];
-        c1.extend_from_slice(&full[1400..]);
+        c0.extend_from_slice(&full[..1900]);
+        let mut c1 = vec![0x57, 0x43, 0, 7, 0, 0, 0x07, 0x6c, 0x0b, 0xb8];
+        c1.extend_from_slice(&full[1900..]);
         assert_eq!(r.push(&c0, 1).unwrap(), None);
         assert_eq!(r.push(&c1, 2).unwrap(), Some(full));
         // Out-of-order chunks also reassemble.

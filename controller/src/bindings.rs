@@ -124,7 +124,9 @@ fn mt76_splitmac_chunks_large_raw_frames() {
     // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
     // must chunk them over 0x88B5 instead of relying on IP fragmentation.
     let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    assert!(patch.contains("WIFICTL_FRAG_SIZE"), "chunk size missing");
+    // 1900 + 10-byte chunk header + 14-byte inner Ethernet + 20 IP + 4 GRE
+    // (+ ESP headroom) fits the mt7981 eth0 maxmtu of 2030.
+    assert!(patch.contains("WIFICTL_FRAG_SIZE\t1900"), "chunk size must be 1900");
     assert!(patch.contains("WIFICTL_FRAG_HDR_LEN"), "chunk header missing");
     assert!(patch.contains("wifictl_frag_id"), "fragment id missing");
 }

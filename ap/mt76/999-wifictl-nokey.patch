@@ -147,7 +147,7 @@ index 273f38e..3cc1f9e 100644
 +#define WIFICTL_ETH_P		0x88B5
 +/* Split-MAC raw frames larger than this (e.g. 8K A-MSDUs) are chunked
 + * over multiple 0x88B5 frames so the AP underlay MTU stays small. */
-+#define WIFICTL_FRAG_SIZE	1400
++#define WIFICTL_FRAG_SIZE	1900
 +#define WIFICTL_FRAG_HDR_LEN	10
 +
  #define MT_MAX_NON_AQL_PKT	16
