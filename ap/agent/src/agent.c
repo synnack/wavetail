@@ -1184,6 +1184,26 @@ static void apply_uci_setting(const char *key, const char *value)
 		fprintf(stderr, "uci %s=%s\n", key, value);
 }
 
+/// Enable hardware flow offloading out of the box. fw4 needs
+/// flow_offloading=1 to create the flowtable and flow_offloading_hw=1 to
+/// request PPE offload; if hardware is unavailable fw4 falls back to
+/// software offloading. This is an AP performance default, not user policy.
+static void apply_flow_offloading(void)
+{
+	const char *cmd =
+		"[ -f /etc/config/firewall ] || exit 0; "
+		"cur=$(uci -q get 'firewall.@defaults[0].flow_offloading' 2>/dev/null); "
+		"curhw=$(uci -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null); "
+		"if [ \"$cur\" != \"1\" ] || [ \"$curhw\" != \"1\" ]; then "
+		"uci -q set 'firewall.@defaults[0].flow_offloading=1'; "
+		"uci -q set 'firewall.@defaults[0].flow_offloading_hw=1'; "
+		"uci commit firewall; "
+		"[ -x /etc/init.d/firewall ] && /etc/init.d/firewall restart 2>/dev/null; "
+		"fi";
+	if (system(cmd) != 0)
+		fprintf(stderr, "flow offloading apply failed\n");
+}
+
 static const char *json_get_string(json_object *obj, const char *key)
 {
 	json_object *v = NULL;
@@ -2072,6 +2092,7 @@ int main(int argc, char **argv)
 		g_cfg.controller_count,
 		g_cfg.eapol_iface ? g_cfg.eapol_iface : "(null)",
 		g_cfg.bfd_enabled);
+	apply_flow_offloading();
 	ubus_add_uloop(g_ubus);
 	memset(&g_sub, 0, sizeof(g_sub));
 	g_sub.cb = notify_cb;
