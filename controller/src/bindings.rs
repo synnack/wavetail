@@ -310,3 +310,29 @@ fn controller_reconciles_per_vlan_tunnels_at_startup() {
     let dp = include_str!("../src/dataplane.rs");
     assert!(dp.contains("split0.vlan"), "split0 VLAN PVID restore missing");
 }
+
+#[test]
+fn controller_local_benchmarks_cover_hot_paths() {
+    let manifest = include_str!("../Cargo.toml");
+    let bench = include_str!("../benches/controller.rs");
+    let src = include_str!("bench.rs");
+    assert!(manifest.contains("name = \"controller\""), "controller bench target missing");
+    assert!(manifest.contains("harness = false"), "local bench needs custom harness");
+    assert!(bench.contains("wifictl_core::bench::run()"), "bench target must call bench::run");
+    for marker in [
+        "ptk::ccmp_encrypt",
+        "ptk::ccmp_decrypt",
+        "ptk::build_downlink_frame_qos",
+        "ptk::build_downlink_frame_gcmp_qos",
+        "splitmac::encrypt_downlink_for_entry",
+        "splitmac::decrypt_uplink_frames_with_entry",
+        "dataplane::ClientTx::next",
+        "dataplane::amsdu_subframe_plain_len",
+        "dataplane::downlink_recipients",
+        "fleet::parse_kdl",
+        "config::validate_fleet",
+        "radius::verify_request_authenticator",
+    ] {
+        assert!(src.contains(marker), "missing local benchmark for {marker}");
+    }
+}

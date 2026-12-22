@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
+pub mod bench;
 pub mod bindings;
 pub mod config;
 pub mod dataplane;

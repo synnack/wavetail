@@ -50,7 +50,7 @@ struct Shared {
 
 /// Per-client downlink sequence-number and PN counters (TID 0).
 #[derive(Clone, Default)]
-struct ClientTx {
+pub(crate) struct ClientTx {
     tk_hex: String,
     seq: u16,
     pn: u64,
@@ -61,7 +61,7 @@ impl ClientTx {
     /// the counters from the wall clock so a controller restart never reuses
     /// a PN the client has already accepted (which would be dropped as a
     /// CCMP replay).
-    fn next(&mut self, tk_hex: &str, now_ms: u64) -> (u16, u64) {
+    pub(crate) fn next(&mut self, tk_hex: &str, now_ms: u64) -> (u16, u64) {
         if self.tk_hex != tk_hex {
             self.tk_hex = tk_hex.to_string();
             self.seq = (now_ms & 0x0fff) as u16;
@@ -75,7 +75,7 @@ impl ClientTx {
 
 /// Pick downlink recipients for an Ethernet destination MAC: one client for
 /// unicast, every verified-TK client for multicast/broadcast.
-fn downlink_recipients(
+pub(crate) fn downlink_recipients(
     store: &StateStore,
     dst: &[u8; 6],
     at_ms: u64,
@@ -93,7 +93,7 @@ fn downlink_recipients(
 /// Resolve target gre interface indices for a client. If the client's AP is
 /// known and still active, send only there; otherwise fall back to every
 /// active split-MAC gre interface (the AP that doesn't own the station drops).
-fn target_ifindices(
+pub(crate) fn target_ifindices(
     client: &[u8; 6],
     client_ifaces: &HashMap<[u8; 6], String>,
     active_ifaces: &HashMap<String, i32>,
@@ -221,9 +221,9 @@ fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
 /// AP's underlay MTU (2030 on MT7981) must fit the gretap IP packet without
 /// fragmentation: 20 IP + 4 GRE + 14 Ethernet + 1900 raw <= 2030.
 const MAX_DOWNLINK_RAW: usize = 1900;
-const MAX_AMSDU_PLAIN: usize = 1800;
+pub(crate) const MAX_AMSDU_PLAIN: usize = 1800;
 
-fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
+pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
     if eth.len() < 14 {
         return 0;
     }
@@ -306,7 +306,7 @@ fn send_downlink_amsdu(
     }
 }
 
-fn is_amsdu_candidate(eth: &[u8]) -> bool {
+pub(crate) fn is_amsdu_candidate(eth: &[u8]) -> bool {
     if eth.len() < 14 || eth.len() > 256 {
         return false;
     }
