@@ -154,10 +154,36 @@
   delegate_to: "{{ groups['controllers'][0] }}"
   changed_when: true
 
-- name: Ensure AP LAN IPv6 prefix assignment
+- name: APs are L2 bridges, not IPv6 routers (no RA/DHCPv6/ULA)
   ansible.builtin.raw: |
-    uci -q get network.globals >/dev/null 2>&1 || uci set network.globals=globals
-    uci -q set network.globals.ula_prefix='fdf6:8bf9:4a1f::/48'
-    uci -q set network.lan.ip6assign='60'
-    uci -q commit network
+    cat > /etc/sysctl.d/99-wifictl-ipv6.conf <<'EOF'
+    net.ipv6.conf.br-lan.accept_ra=2
+    net.ipv6.conf.br-lan.autoconf=1
+    net.ipv6.conf.eth0.accept_ra=2
+    net.ipv6.conf.eth0.autoconf=1
+    EOF
+    sysctl -e -p /etc/sysctl.d/99-wifictl-ipv6.conf >/dev/null 2>&1 || true
+    uci -q delete network.globals.ula_prefix
+    uci -q delete network.lan.ip6assign
+    uci set dhcp.lan.ignore='1'
+    uci set dhcp.lan.dhcpv4='disabled'
+    uci set dhcp.lan.dhcpv6='disabled'
+    uci set dhcp.lan.ra='disabled'
+    uci set dhcp.lan.ndp='disabled'
+    uci -q delete dhcp.lan.ra_flags
+    uci -q delete dhcp.lan.ra_slaac
+    uci commit network
+    uci commit dhcp
+    if [ -x /etc/init.d/odhcpd ]; then
+      /etc/init.d/odhcpd stop 2>/dev/null || true
+      /etc/init.d/odhcpd disable 2>/dev/null || true
+    fi
+    /etc/init.d/dnsmasq restart 2>/dev/null || true
     /etc/init.d/network reload 2>/dev/null || true
+    # AP is a host: solicit the lab router RA so kernel SLAAC learns the
+    # global prefix immediately (the AP itself must never advertise).
+    odhcp6c -N none -s /bin/true -e br-lan >/dev/null 2>&1 &
+    rs_pid=$!
+    sleep 2
+    kill "$rs_pid" 2>/dev/null || true
+    wait "$rs_pid" 2>/dev/null || true
