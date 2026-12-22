@@ -156,8 +156,11 @@ fn ap_never_sends_router_advertisements() {
     assert!(ap.contains("uci -q delete network.globals.ula_prefix"), "AP must not assign a ULA prefix");
     assert!(ap.contains("uci -q delete network.lan.ip6assign"), "AP must not self-assign an IPv6 prefix");
     assert!(!ap.contains("ula_prefix='fdf6:"), "hardcoded AP ULA prefix must be gone");
-    assert!(ap.contains("net.ipv6.conf.br-lan.accept_ra=2"), "AP must accept the lab router RA as a host");
-    assert!(ap.contains("odhcp6c -N none"), "AP must solicit the lab router RA as a host");
+    assert!(ap.contains("network.lan6.proto='dhcpv6'"), "AP must use dumb-AP DHCPv6 client");
+    assert!(ap.contains("network.lan6.device='@lan'"), "AP DHCPv6 client must attach to @lan");
+    assert!(ap.contains("network.lan6.reqaddress='try'"), "AP DHCPv6 client must try RA/DHCPv6 address");
+    assert!(ap.contains("network.lan6.reqprefix='no'"), "AP must not request prefix delegation");
+    assert!(!ap.contains("cat > /etc/sysctl.d/99-wifictl-ipv6.conf"), "AP IPv6 must be UCI/netifd managed");
 }
 
 #[test]
