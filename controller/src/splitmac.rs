@@ -209,13 +209,35 @@ fn is_qos(fc: u16) -> bool {
     (fc & 0x000c) == 0x0008 && (fc & 0x0080) != 0
 }
 
-/// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
-/// Returns (ethernet_frames, client_mac, tid, pn, tk_hex).
-pub fn decrypt_uplink_frames(
-    store: &StateStore,
+/// Extract the client MAC from an uplink raw 802.11 data frame.
+pub fn uplink_client_mac(raw: &[u8]) -> Option<[u8; 6]> {
+    if raw.len() < 24 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([raw[0], raw[1]]);
+    if (fc & 0x000c) != 0x0008 || fc & 0x4000 == 0 {
+        return None;
+    }
+    let to_ds = fc & 0x0100 != 0;
+    let from_ds = fc & 0x0200 != 0;
+    if to_ds && from_ds {
+        return None;
+    }
+    if to_ds {
+        Some(raw[10..16].try_into().ok()?)
+    } else if from_ds {
+        Some(raw[4..10].try_into().ok()?)
+    } else {
+        None
+    }
+}
+
+/// Decrypt an uplink raw 802.11 frame using a known TK entry.
+/// Returns (ethernet_frames, client_mac, tid, pn).
+pub fn decrypt_uplink_frames_with_entry(
     raw: &[u8],
-    at_ms: u64,
-) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64, String), String> {
+    entry: &TkEntry,
+) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
     if raw.len() < 24 {
         return Err("short 802.11 frame".into());
     }
@@ -239,8 +261,6 @@ pub fn decrypt_uplink_frames(
     let a1 = &raw[4..10];
     let a2 = &raw[10..16];
     let a3 = &raw[16..22];
-    // Uplink (To DS): A2 is the client/transmitter, A3 is the destination.
-    // Downlink (From DS): A1 is the client/recipient, A3 is the source.
     let client: [u8; 6] = if to_ds {
         a2.try_into().unwrap()
     } else if from_ds {
@@ -255,8 +275,6 @@ pub fn decrypt_uplink_frames(
     };
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
 
-    let client_s = mac_str(&client);
-    let entry = lookup_tk(store, &client_s, at_ms).ok_or("no TK for client")?;
     let (plaintext, pn) = match entry.suite.as_str() {
         "ccmp" => ptk::ccmp_decrypt_pn(&entry.tk, raw).map_err(|e| e.to_string())?,
         "gcmp" => return Err("gcmp decrypt not implemented".into()),
@@ -281,33 +299,44 @@ pub fn decrypt_uplink_frames(
             let mut eth = Vec::with_capacity(14 + sub.len() - 8);
             eth.extend_from_slice(da);
             eth.extend_from_slice(sa);
-            eth.extend_from_slice(&sub[6..8]); // EtherType after LLC/SNAP
+            eth.extend_from_slice(&sub[6..8]);
             eth.extend_from_slice(&sub[8..]);
             frames.push(eth);
-            // Each subframe (14-byte header + payload) is padded to a
-            // 4-byte boundary; the last subframe may omit trailing padding.
             off += (14 + len + 3) & !3;
         }
     } else {
         if plaintext.len() < 8 {
             return Err("short LLC payload".into());
         }
-        // LLC/SNAP: AA AA 03 00 00 00 <ethertype>
         if plaintext[0..3] != [0xAA, 0xAA, 0x03] {
             return Err("not LLC/SNAP".into());
         }
         let mut eth = Vec::with_capacity(14 + plaintext.len() - 8);
         if to_ds {
-            eth.extend_from_slice(a3); // DA
-            eth.extend_from_slice(a2); // SA = client
+            eth.extend_from_slice(a3);
+            eth.extend_from_slice(a2);
         } else {
-            eth.extend_from_slice(a1); // DA = client
-            eth.extend_from_slice(a3); // SA
+            eth.extend_from_slice(a1);
+            eth.extend_from_slice(a3);
         }
         eth.extend_from_slice(&plaintext[6..8]);
         eth.extend_from_slice(&plaintext[8..]);
         frames.push(eth);
     }
+    Ok((frames, client, tid, pn))
+}
+
+/// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
+/// Returns (ethernet_frames, client_mac, tid, pn, tk_hex).
+pub fn decrypt_uplink_frames(
+    store: &StateStore,
+    raw: &[u8],
+    at_ms: u64,
+) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64, String), String> {
+    let client = uplink_client_mac(raw).ok_or("short 802.11 frame")?;
+    let client_s = mac_str(&client);
+    let entry = lookup_tk(store, &client_s, at_ms).ok_or("no TK for client")?;
+    let (frames, client, tid, pn) = decrypt_uplink_frames_with_entry(raw, &entry)?;
     Ok((frames, client, tid, pn, entry.tk_hex))
 }
 
@@ -609,6 +638,35 @@ mod tests {
         let tks = list_tks(&store, now);
         assert_eq!(tks.len(), 1);
         assert_eq!(tks[0].0, mac_str(&client));
+    }
+
+    #[test]
+    fn uplink_client_mac_and_entry_decrypt_match() {
+        let tk = [0x51u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let da = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let store = setup(&tk, &mac_str(&client), &mac_str(&bssid));
+        let now = crate::now_ms();
+        let body = b"\xaa\xaa\x03\x00\x00\x00\x08\x00hello";
+        let fc: u16 = 0x4188;
+        let enc = ptk::ccmp_encrypt_fc(&tk, fc, 3, &client, 0, &bssid, &da, 0, body);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&fc.to_le_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&da);
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&enc);
+        assert_eq!(uplink_client_mac(&raw), Some(client));
+        let entry = lookup_tk(&store, &mac_str(&client), now).unwrap();
+        let (frames, c, tid, pn) = decrypt_uplink_frames_with_entry(&raw, &entry).unwrap();
+        assert_eq!(c, client);
+        assert_eq!(tid, 0);
+        assert_eq!(pn, 3);
+        assert_eq!(frames.len(), 1);
     }
 
     #[test]

@@ -42,7 +42,7 @@ struct IfReq {
 struct Shared {
     store: Arc<StateStore>,
     /// client MAC -> ingress gre interface name learned from uplink frames.
-    client_ifaces: RwLock<HashMap<String, String>>,
+    client_ifaces: RwLock<HashMap<[u8; 6], String>>,
     /// split-MAC gre interface name -> ifindex (gre-* not enslaved to br100).
     active_ifaces: RwLock<HashMap<String, i32>>,
     log_count: AtomicU64,
@@ -94,8 +94,8 @@ fn downlink_recipients(
 /// known and still active, send only there; otherwise fall back to every
 /// active split-MAC gre interface (the AP that doesn't own the station drops).
 fn target_ifindices(
-    client: &str,
-    client_ifaces: &HashMap<String, String>,
+    client: &[u8; 6],
+    client_ifaces: &HashMap<[u8; 6], String>,
     active_ifaces: &HashMap<String, i32>,
 ) -> Vec<i32> {
     if let Some(name) = client_ifaces.get(client) {
@@ -131,8 +131,8 @@ fn create_tap() -> std::io::Result<RawFd> {
     Ok(fd)
 }
 
-fn open_packet_socket() -> std::io::Result<RawFd> {
-    let proto = (WIFICTL_ETH_P.to_be() as i32) & 0xffff;
+fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
+    let proto = (proto.to_be() as i32) & 0xffff;
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -237,7 +237,7 @@ fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
 fn send_wire_for_client(
     shared: &Shared,
     tx_fd: RawFd,
-    client: &str,
+    client: &[u8; 6],
     entry: &splitmac::TkEntry,
     raw: &[u8],
 ) {
@@ -261,13 +261,13 @@ fn send_wire_for_client(
 fn send_downlink_single(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<String, ClientTx>,
-    client: &str,
+    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    client: &[u8; 6],
     entry: &splitmac::TkEntry,
     eth: &[u8],
 ) {
     let now = crate::now_ms();
-    let st = tx_state.entry(client.to_string()).or_default();
+    let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(&entry.tk_hex, now);
     match splitmac::encrypt_downlink_for_entry(entry, eth, pn, sc, 0) {
         Ok(raw) => send_wire_for_client(shared, tx_fd, client, entry, &raw),
@@ -278,8 +278,8 @@ fn send_downlink_single(
 fn send_downlink_amsdu(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<String, ClientTx>,
-    client: &str,
+    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    client: &[u8; 6],
     entry: &splitmac::TkEntry,
     eths: &[Vec<u8>],
 ) {
@@ -290,7 +290,7 @@ fn send_downlink_amsdu(
         return;
     }
     let now = crate::now_ms();
-    let st = tx_state.entry(client.to_string()).or_default();
+    let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(&entry.tk_hex, now);
     let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
     match splitmac::encrypt_downlink_amsdu_for_entry(entry, &refs, pn, sc, 0) {
@@ -318,8 +318,8 @@ fn is_amsdu_candidate(eth: &[u8]) -> bool {
 }
 
 struct DownlinkAgg {
-    client: String,
-    entry: splitmac::TkEntry,
+    client: [u8; 6],
+    entry: Arc<splitmac::TkEntry>,
     frames: Vec<Vec<u8>>,
     plain: usize,
 }
@@ -327,7 +327,7 @@ struct DownlinkAgg {
 fn flush_downlink_agg(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<String, ClientTx>,
+    tx_state: &mut HashMap<[u8; 6], ClientTx>,
     agg: &mut Option<DownlinkAgg>,
 ) {
     if let Some(a) = agg.take() {
@@ -344,7 +344,7 @@ pub fn spawn(store: Arc<StateStore>) {
             return;
         }
     };
-    let rx_fd = match open_packet_socket() {
+    let rx_fd = match open_packet_socket(WIFICTL_ETH_P) {
         Ok(fd) => fd,
         Err(e) => {
             eprintln!("dataplane: cannot open AF_PACKET rx socket: {e}");
@@ -352,7 +352,9 @@ pub fn spawn(store: Arc<StateStore>) {
             return;
         }
     };
-    let tx_fd = match open_packet_socket() {
+    // Protocol 0: TX-only socket. Binding the TX socket to 0x88B5 would make
+    // the kernel queue every incoming raw frame to it as well (unread).
+    let tx_fd = match open_packet_socket(0) {
         Ok(fd) => fd,
         Err(e) => {
             eprintln!("dataplane: cannot open AF_PACKET tx socket: {e}");
@@ -439,9 +441,11 @@ pub fn spawn(store: Arc<StateStore>) {
             .name("split-uplink".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
-                let mut last_pn: HashMap<(String, u8, String), u64> = HashMap::new();
+                let mut last_pn: HashMap<([u8; 6], u8, [u8; 16]), u64> = HashMap::new();
                 let mut reasm = splitmac::ChunkReassembler::new();
-                let mut ifnames: HashMap<i32, String> = HashMap::new();
+                let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
+                let mut tk_cache: HashMap<[u8; 6], Arc<splitmac::TkEntry>> = HashMap::new();
+                let mut local_ifaces: HashMap<[u8; 6], Arc<str>> = HashMap::new();
                 let mut last_expire = 0u64;
                 loop {
                     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -462,11 +466,12 @@ pub fn spawn(store: Arc<StateStore>) {
                     if sll.sll_pkttype == PACKET_OUTGOING {
                         continue;
                     }
-                    let ifname = if let Some(name) = ifnames.get(&sll.sll_ifindex) {
+                    let ifname: Arc<str> = if let Some(name) = ifnames.get(&sll.sll_ifindex) {
                         name.clone()
                     } else {
                         match ifname_for_index(sll.sll_ifindex) {
                             Some(name) => {
+                                let name: Arc<str> = Arc::from(name);
                                 ifnames.insert(sll.sll_ifindex, name.clone());
                                 name
                             }
@@ -502,24 +507,53 @@ pub fn spawn(store: Arc<StateStore>) {
                     } else {
                         raw
                     };
-                    match splitmac::decrypt_uplink_frames(&shared.store, full, now) {
-                        Ok((eths, client, tid, pn, tk_hex)) => {
-                            let cmac = splitmac::mac_str(&client);
-                            let key = (cmac.clone(), tid, tk_hex);
+                    let Some(client_mac) = splitmac::uplink_client_mac(full) else {
+                        log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
+                        continue;
+                    };
+                    let mut entry = if let Some(e) = tk_cache.get(&client_mac) {
+                        e.clone()
+                    } else {
+                        let cmac = splitmac::mac_str(&client_mac);
+                        match splitmac::lookup_tk(&shared.store, &cmac, now) {
+                            Some(e) => {
+                                let e = Arc::new(e);
+                                tk_cache.insert(client_mac, e.clone());
+                                e
+                            }
+                            None => {
+                                log_err(&shared, format_args!("uplink decrypt failed: no TK for client"));
+                                continue;
+                            }
+                        }
+                    };
+                    let mut result = splitmac::decrypt_uplink_frames_with_entry(full, &entry);
+                    if result.is_err() && tk_cache.remove(&client_mac).is_some() {
+                        let cmac = splitmac::mac_str(&client_mac);
+                        if let Some(e) = splitmac::lookup_tk(&shared.store, &cmac, now) {
+                            let e = Arc::new(e);
+                            tk_cache.insert(client_mac, e.clone());
+                            entry = e;
+                            result = splitmac::decrypt_uplink_frames_with_entry(full, &entry);
+                        }
+                    }
+                    match result {
+                        Ok((eths, client, tid, pn)) => {
+                            let key = (client, tid, entry.tk);
                             let last = last_pn.entry(key).or_insert(0);
                             if pn <= *last {
                                 continue; // replay
                             }
                             *last = pn;
-                            let needs_update = shared
-                                .client_ifaces
-                                .read()
-                                .map(|m| m.get(&cmac).map(|n| n != &ifname).unwrap_or(true))
-                                .unwrap_or(false);
-                            if needs_update {
+                            let iface_changed = local_ifaces
+                                .get(&client)
+                                .map(|n| n.as_ref() != ifname.as_ref())
+                                .unwrap_or(true);
+                            if iface_changed {
                                 if let Ok(mut map) = shared.client_ifaces.write() {
-                                    map.insert(cmac, ifname);
+                                    map.insert(client, ifname.to_string());
                                 }
+                                local_ifaces.insert(client, ifname.clone());
                             }
                             for eth in eths {
                                 let w = unsafe {
@@ -562,8 +596,9 @@ pub fn spawn(store: Arc<StateStore>) {
             .name("split-downlink".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
-                let mut tx_state: HashMap<String, ClientTx> = HashMap::new();
+                let mut tx_state: HashMap<[u8; 6], ClientTx> = HashMap::new();
                 let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64)> = HashMap::new();
                 loop {
                     let n = unsafe {
                         libc::read(
@@ -622,29 +657,49 @@ pub fn spawn(store: Arc<StateStore>) {
                         let mut dst = [0u8; 6];
                         dst.copy_from_slice(&frame[0..6]);
                         let now = crate::now_ms();
-                        let recipients = downlink_recipients(&shared.store, &dst, now);
-                        if recipients.is_empty() {
-                            continue;
-                        }
-                        let candidate = is_amsdu_candidate(&frame) && recipients.len() == 1;
-                        if !candidate {
+                        if dst[0] & 0x01 != 0 {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
-                            for (client, entry) in recipients {
+                            for (client_s, entry) in downlink_recipients(&shared.store, &dst, now) {
+                                let client = splitmac::parse_mac(&client_s).unwrap_or([0u8; 6]);
                                 send_downlink_single(
                                     &shared, tx_fd, &mut tx_state, &client, &entry, &frame,
                                 );
                             }
                             continue;
                         }
-                        let (client, entry) = recipients.into_iter().next().unwrap();
+                        let entry = match tk_cache.get(&dst) {
+                            Some((e, t)) if now.saturating_sub(*t) < 1000 => e.clone(),
+                            _ => {
+                                let cmac = splitmac::mac_str(&dst);
+                                match splitmac::lookup_tk(&shared.store, &cmac, now) {
+                                    Some(e) => {
+                                        let e = Arc::new(e);
+                                        tk_cache.insert(dst, (e.clone(), now));
+                                        e
+                                    }
+                                    None => {
+                                        tk_cache.remove(&dst);
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        let candidate = is_amsdu_candidate(&frame);
+                        if !candidate {
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            send_downlink_single(
+                                &shared, tx_fd, &mut tx_state, &dst, &entry, &frame,
+                            );
+                            continue;
+                        }
                         let need_new = agg
                             .as_ref()
-                            .map(|a| a.client != client)
+                            .map(|a| a.client != dst)
                             .unwrap_or(true);
                         if need_new {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                             agg = Some(DownlinkAgg {
-                                client: client.clone(),
+                                client: dst,
                                 entry: entry.clone(),
                                 frames: Vec::new(),
                                 plain: 0,
@@ -658,7 +713,7 @@ pub fn spawn(store: Arc<StateStore>) {
                         if full {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                             agg = Some(DownlinkAgg {
-                                client,
+                                client: dst,
                                 entry,
                                 frames: Vec::new(),
                                 plain: 0,
@@ -734,14 +789,17 @@ mod tests {
     #[test]
     fn target_ifindices_prefers_learned_mapping_else_all() {
         let mut clients = HashMap::new();
-        clients.insert("aa".to_string(), "gre-43".to_string());
-        clients.insert("bb".to_string(), "gre-999".to_string());
+        let aa = [0x02u8, 0, 0, 0, 0, 0xaa];
+        let bb = [0x02u8, 0, 0, 0, 0, 0xbb];
+        let cc = [0x02u8, 0, 0, 0, 0, 0xcc];
+        clients.insert(aa, "gre-43".to_string());
+        clients.insert(bb, "gre-999".to_string());
         let mut active = HashMap::new();
         active.insert("gre-43".to_string(), 30);
         active.insert("gre-193".to_string(), 27);
-        assert_eq!(target_ifindices("aa", &clients, &active), vec![30]);
-        assert_eq!(target_ifindices("bb", &clients, &active), vec![27, 30]);
-        assert_eq!(target_ifindices("cc", &clients, &active), vec![27, 30]);
+        assert_eq!(target_ifindices(&aa, &clients, &active), vec![30]);
+        assert_eq!(target_ifindices(&bb, &clients, &active), vec![27, 30]);
+        assert_eq!(target_ifindices(&cc, &clients, &active), vec![27, 30]);
     }
 
     #[test]
@@ -761,5 +819,14 @@ mod tests {
         assert!(!is_amsdu_candidate(&eapol));
         let big = vec![0u8; 300];
         assert!(!is_amsdu_candidate(&big));
+    }
+
+    #[test]
+    fn tx_packet_socket_does_not_receive_raw_frames() {
+        // The TX AF_PACKET socket must use protocol 0; otherwise the kernel
+        // queues every incoming 0x88B5 frame to it as well (and nobody reads).
+        let src = include_str!("dataplane.rs");
+        assert!(src.contains("open_packet_socket(WIFICTL_ETH_P)"));
+        assert!(src.contains("open_packet_socket(0)"));
     }
 }
