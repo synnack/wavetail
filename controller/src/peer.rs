@@ -30,6 +30,11 @@ impl PeerSync {
         for update in pending {
             out.push(PeerMessage::Update(update));
         }
+        // Ask the server for its snapshot too. The peer client runs on both
+        // controllers, but a restarted controller must not wait for the other
+        // side's outbound connection to notice the disconnect before it gets
+        // the surviving state (TKs, profiles, config).
+        out.push(PeerMessage::SnapshotRequest);
         out
     }
 
@@ -80,6 +85,32 @@ mod tests {
             }
         }
         assert_eq!(b.get(&k, 0), Some(json!("ap1")));
+    }
+
+    #[test]
+    fn fresh_controller_restores_tk_from_peer_snapshot() {
+        let survivor = StateStore::new("controller1");
+        let restarted = StateStore::new("controller0");
+        let k = StateKey::UserField {
+            client: "02:00:00:00:00:11".into(),
+            field: "tk".into(),
+        };
+        let tk = json!({"tk": "aac1f628d2b103b8ef2ac85214d400e9", "suite": "ccmp"});
+        survivor.set_local(k.clone(), tk.clone(), Some(now_ms() + 60_000));
+        let _ = survivor.drain_pending(100);
+
+        // The restarted controller has empty state. Its on_connect includes a
+        // SnapshotRequest, so the survivor replies with its full snapshot.
+        let msgs = PeerSync::on_connect(&restarted, now_ms());
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, PeerMessage::SnapshotRequest)));
+        for m in msgs {
+            for reply in PeerSync::handle(&survivor, m, now_ms()) {
+                let _ = PeerSync::handle(&restarted, reply, now_ms());
+            }
+        }
+        assert_eq!(restarted.get(&k, now_ms()), Some(tk));
     }
 
     #[test]

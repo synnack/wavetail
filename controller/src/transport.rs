@@ -428,6 +428,12 @@ mod tests {
         let joined = Arc::new(AtomicBool::new(false));
         let a = Arc::new(StateStore::new("a"));
         let b = Arc::new(StateStore::new("b"));
+        let pre = StateKey::UserField {
+            client: "02:00:00:00:00:11".into(),
+            field: "tk".into(),
+        };
+        a.set_local(pre.clone(), serde_json::json!({"tk": "survivor"}), None);
+        let _ = a.drain_pending(100); // only the snapshot can deliver this
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -450,6 +456,11 @@ mod tests {
             run_peer_client_inner(addr, name, client_cfg.into(), cli_store, cli_joined).await
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            b.get(&pre, crate::now_ms()),
+            Some(serde_json::json!({"tk": "survivor"})),
+            "fresh peer client must receive the server snapshot on connect"
+        );
         let k = StateKey::UserField { client: "aa:bb".into(), field: "ap".into() };
         a.set_local(k.clone(), serde_json::json!("ap1"), None);
         tokio::time::sleep(Duration::from_millis(800)).await;
