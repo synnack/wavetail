@@ -203,38 +203,92 @@ pub fn unified_diff(old: &str, new: &str) -> String {
             };
         }
     }
-    let mut out = String::from("--- active\n+++ candidate\n");
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Eq(&'a str),
+        Del(&'a str),
+        Ins(&'a str),
+    }
+    let mut ops: Vec<Op> = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < n && j < m {
         if old_lines[i] == new_lines[j] {
-            out.push(' ');
-            out.push_str(old_lines[i]);
-            out.push('\n');
+            ops.push(Op::Eq(old_lines[i]));
             i += 1;
             j += 1;
         } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            out.push('-');
-            out.push_str(old_lines[i]);
-            out.push('\n');
+            ops.push(Op::Del(old_lines[i]));
             i += 1;
         } else {
-            out.push('+');
-            out.push_str(new_lines[j]);
-            out.push('\n');
+            ops.push(Op::Ins(new_lines[j]));
             j += 1;
         }
     }
     while i < n {
-        out.push('-');
-        out.push_str(old_lines[i]);
-        out.push('\n');
+        ops.push(Op::Del(old_lines[i]));
         i += 1;
     }
     while j < m {
-        out.push('+');
-        out.push_str(new_lines[j]);
-        out.push('\n');
+        ops.push(Op::Ins(new_lines[j]));
         j += 1;
+    }
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| !matches!(op, Op::Eq(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    // Build hunks with 3 lines of context and emit only changed regions.
+    let context = 3usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed {
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+    let mut old_before = vec![0usize; ops.len() + 1];
+    let mut new_before = vec![0usize; ops.len() + 1];
+    for (k, op) in ops.iter().enumerate() {
+        old_before[k + 1] = old_before[k] + usize::from(!matches!(op, Op::Ins(_)));
+        new_before[k + 1] = new_before[k] + usize::from(!matches!(op, Op::Del(_)));
+    }
+    let mut out = String::from("--- active\n+++ candidate\n");
+    for (start, end) in ranges {
+        let old_count = old_before[end] - old_before[start];
+        let new_count = new_before[end] - new_before[start];
+        let old_start = if old_count == 0 { old_before[start] } else { old_before[start] + 1 };
+        let new_start = if new_count == 0 { new_before[start] } else { new_before[start] + 1 };
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in &ops[start..end] {
+            match op {
+                Op::Eq(l) => {
+                    out.push(' ');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Del(l) => {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Ins(l) => {
+                    out.push('+');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
     }
     out
 }
@@ -754,6 +808,16 @@ groups = ["default"]
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
         let bad_mode = BASE.replace("tunnel_mode = \"vxlan\"", "tunnel_mode = \"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
+    }
+
+    #[test]
+    fn diff_only_shows_changed_hunks() {
+        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"new-ssid\"");
+        let d = unified_diff(BASE, &changed);
+        assert!(d.contains("-ssid = \"lab-ssid\""));
+        assert!(d.contains("+ssid = \"new-ssid\""));
+        assert!(d.lines().count() < BASE.lines().count(), "diff should not dump full config: {d}");
+        assert!(!d.contains("mgmt_ip = \"10.0.0.1\""));
     }
 
     #[test]

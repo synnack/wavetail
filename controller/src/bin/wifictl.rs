@@ -553,9 +553,70 @@ impl Drop for RawMode {
     }
 }
 
-fn redraw(prompt: &str, line: &str) {
+#[derive(Default)]
+struct LineEditor {
+    buf: Vec<char>,
+    cursor: usize,
+}
+
+impl LineEditor {
+    fn text(&self) -> String {
+        self.buf.iter().collect()
+    }
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    fn set(&mut self, s: &str) {
+        self.buf = s.chars().collect();
+        self.cursor = self.buf.len();
+    }
+    fn insert(&mut self, c: char) {
+        self.buf.insert(self.cursor, c);
+        self.cursor += 1;
+    }
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.buf.remove(self.cursor);
+        }
+    }
+    fn delete(&mut self) {
+        if self.cursor < self.buf.len() {
+            self.buf.remove(self.cursor);
+        }
+    }
+    fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+    fn right(&mut self) {
+        if self.cursor < self.buf.len() {
+            self.cursor += 1;
+        }
+    }
+    fn home(&mut self) {
+        self.cursor = 0;
+    }
+    fn end(&mut self) {
+        self.cursor = self.buf.len();
+    }
+}
+
+fn redraw(prompt: &str, line: &str, cursor: usize) {
     print!("\r\x1b[K{prompt}{line}");
+    let after = line.chars().count().saturating_sub(cursor);
+    if after > 0 {
+        print!("\x1b[{after}D");
+    }
     let _ = std::io::stdout().flush();
+}
+
+fn read_byte() -> std::io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    match std::io::stdin().read(&mut b) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(b[0])),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Option<String>> {
@@ -572,82 +633,108 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
             return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()));
         }
     };
-    let mut line = String::new();
+    let mut ed = LineEditor::default();
     let mut hist_idx = history.len();
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     loop {
-        let mut b = [0u8; 1];
-        if std::io::stdin().read_exact(&mut b).is_err() {
+        let Some(b) = read_byte()? else {
             println!();
             return Ok(None);
-        }
-        match b[0] {
+        };
+        match b {
             b'\r' | b'\n' => {
                 println!();
-                return Ok(Some(line));
+                return Ok(Some(ed.text()));
             }
             3 => {
                 println!("^C");
                 return Ok(Some(String::new()));
             }
             4 => {
-                if line.is_empty() {
+                if ed.is_empty() {
                     println!();
                     return Ok(None);
                 }
             }
+            1 => {
+                ed.home();
+                redraw(prompt, &ed.text(), ed.cursor);
+            }
+            5 => {
+                ed.end();
+                redraw(prompt, &ed.text(), ed.cursor);
+            }
             127 | 8 => {
-                line.pop();
-                redraw(prompt, &line);
+                ed.backspace();
+                redraw(prompt, &ed.text(), ed.cursor);
             }
             b'\t' => {
-                let (completed, candidates) = complete_line(&line);
+                let (completed, candidates) = complete_line(&ed.text());
                 if candidates.is_empty() {
-                    line = completed;
+                    ed.set(&completed);
                 } else {
                     println!();
                     for c in candidates {
                         print!("{c} ");
                     }
                     println!();
-                    line = completed;
+                    ed.set(&completed);
                 }
-                redraw(prompt, &line);
+                redraw(prompt, &ed.text(), ed.cursor);
             }
-            b'?' if line.is_empty() || line.ends_with(' ') => {
+            b'?' if ed.is_empty() || ed.text().ends_with(' ') => {
                 println!();
-                println!("{}", help_text(&line));
-                redraw(prompt, &line);
+                println!("{}", help_text(&ed.text()));
+                redraw(prompt, &ed.text(), ed.cursor);
             }
             27 => {
-                // Arrow keys: ESC [ A/B for history.
-                let mut seq = [0u8; 2];
-                if std::io::stdin().read_exact(&mut seq).is_ok() && seq[0] == b'[' {
-                    match seq[1] {
-                        b'A' if !history.is_empty() => {
-                            hist_idx = hist_idx.saturating_sub(1);
-                            line = history[hist_idx].clone();
-                            redraw(prompt, &line);
-                        }
-                        b'B' if !history.is_empty() => {
-                            if hist_idx + 1 < history.len() {
-                                hist_idx += 1;
-                                line = history[hist_idx].clone();
-                            } else {
-                                hist_idx = history.len();
-                                line.clear();
+                // Arrow/home/end/delete: CSI (ESC [) and SS3 (ESC O) forms.
+                if let Some(kind) = read_byte()? {
+                    if kind == b'[' || kind == b'O' {
+                        if let Some(code) = read_byte()? {
+                            match code {
+                                b'A' => {
+                                    if !history.is_empty() {
+                                        hist_idx = hist_idx.saturating_sub(1);
+                                        ed.set(&history[hist_idx]);
+                                    }
+                                }
+                                b'B' => {
+                                    if !history.is_empty() {
+                                        if hist_idx + 1 < history.len() {
+                                            hist_idx += 1;
+                                            ed.set(&history[hist_idx]);
+                                        } else {
+                                            hist_idx = history.len();
+                                            ed.set("");
+                                        }
+                                    }
+                                }
+                                b'C' => ed.right(),
+                                b'D' => ed.left(),
+                                b'H' => ed.home(),
+                                b'F' => ed.end(),
+                                b'1' | b'3' | b'4' | b'7' | b'8' => {
+                                    if let Some(b'~') = read_byte()? {
+                                        match code {
+                                            b'1' | b'7' => ed.home(),
+                                            b'4' | b'8' => ed.end(),
+                                            b'3' => ed.delete(),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            redraw(prompt, &line);
                         }
-                        _ => {}
                     }
                 }
+                redraw(prompt, &ed.text(), ed.cursor);
             }
             c if (0x20..0x7f).contains(&c) => {
-                line.push(c as char);
-                print!("{}", c as char);
-                let _ = std::io::stdout().flush();
+                ed.insert(c as char);
+                redraw(prompt, &ed.text(), ed.cursor);
             }
             _ => {}
         }
@@ -749,5 +836,29 @@ mod tests {
         assert_ne!(raw.c_oflag & libc::ONLCR, 0);
         assert_eq!(raw.c_lflag & libc::ECHO, 0);
         assert_eq!(raw.c_lflag & libc::ICANON, 0);
+    }
+
+    #[test]
+    fn line_editor_supports_cursor_movement_and_delete() {
+        let mut ed = LineEditor::default();
+        ed.set("show conf");
+        assert_eq!(ed.cursor, 9);
+        ed.left();
+        ed.left();
+        assert_eq!(ed.cursor, 7);
+        ed.insert('X');
+        assert_eq!(ed.text(), "show coXnf");
+        ed.right();
+        assert_eq!(ed.cursor, 9);
+        ed.backspace();
+        assert_eq!(ed.text(), "show coXf");
+        ed.delete();
+        assert_eq!(ed.text(), "show coX");
+        ed.home();
+        ed.insert('>');
+        assert_eq!(ed.text(), ">show coX");
+        ed.end();
+        ed.backspace();
+        assert_eq!(ed.text(), ">show co");
     }
 }
