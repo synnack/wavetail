@@ -112,6 +112,11 @@
       printf '%s' '{{ lookup('template', 'swanctl.conf.j2') }}' > /etc/swanctl/conf.d/wifictl.conf
       chmod 640 /etc/swanctl/conf.d/wifictl.conf
       chown root:root /etc/swanctl/conf.d/wifictl.conf
+      # Only one charon instance: the legacy ipsec init script (starter)
+      # would otherwise start a second charon that fights over the vici
+      # socket and sockets, breaking IKE after a reboot.
+      /etc/init.d/ipsec stop 2>/dev/null || true
+      /etc/init.d/ipsec disable 2>/dev/null || true
       /etc/init.d/swanctl enable
       /etc/init.d/swanctl restart
     else
