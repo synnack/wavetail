@@ -83,6 +83,13 @@
           <merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>
           <max_bytes_to_merge_at_max_space_in_pool>268435456</max_bytes_to_merge_at_max_space_in_pool>
         </merge_tree>
+        <metric_log><remove>1</remove></metric_log>
+        <trace_log><remove>1</remove></trace_log>
+        <text_log><remove>1</remove></text_log>
+        <part_log><remove>1</remove></part_log>
+        <asynchronous_metric_log><remove>1</remove></asynchronous_metric_log>
+        <asynchronous_insert_log><remove>1</remove></asynchronous_insert_log>
+        <processors_profile_log><remove>1</remove></processors_profile_log>
       </clickhouse>
   notify: Restart clickhouse-server
 

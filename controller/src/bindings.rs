@@ -171,6 +171,7 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
     assert!(tasks.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
     assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
     assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
+    assert!(tasks.contains("<metric_log><remove>1</remove></metric_log>"), "internal ClickHouse logs burn controller CPU");
     assert!(!tasks.contains("<ttl>"), "do not shorten ClickHouse TTLs");
     assert!(tasks.contains("ALTER TABLE system.query_log MODIFY TTL event_date + INTERVAL 30 DAY DELETE"));
 }
