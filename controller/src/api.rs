@@ -219,6 +219,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let mut ap_ipsec = false;
             let mut min_rate_2g: Option<u32> = None;
             let mut min_rate_5g: Option<u32> = None;
+            let mut basic_rate_2g: Option<u32> = None;
+            let mut basic_rate_5g: Option<u32> = None;
             let mut mtu: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
             for update in store.snapshot(at) {
@@ -232,6 +234,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                         }
                         min_rate_2g = update.value.get("min_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         min_rate_5g = update.value.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        basic_rate_2g = update.value.get("basic_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        basic_rate_5g = update.value.get("basic_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         mtu = update.value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
                         break;
                     }
@@ -249,6 +253,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ap_ipsec": ap_ipsec,
                     "min_rate_2g": min_rate_2g,
                     "min_rate_5g": min_rate_5g,
+                    "basic_rate_2g": basic_rate_2g,
+                    "basic_rate_5g": basic_rate_5g,
                     "mtu": mtu,
                     "uci": extra_uci,
                 }),
@@ -820,7 +826,6 @@ mod config_api_tests {
     use crate::config::{ConfigManager, GitConfig, GitMode};
 
     const CFG: &str = r#"site "lab" {
-    country "NL"
 }
 
 ssid-profiles {
@@ -834,6 +839,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "g" {
+        country "NL"
         radio "2g" {
             ssid "p"
         }

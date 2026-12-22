@@ -101,27 +101,312 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-fn complete_tokens(tokens: &[&str]) -> &'static [&'static str] {
-    match tokens {
-        [] => COMMANDS,
-        ["show"] => &["configuration", "candidate", "diff", "compare"],
-        ["show", "|"] => &["compare"],
-        ["load"] => &["override", "merge"],
-        ["commit"] => &["check", "comment", "confirmed"],
-        ["git"] => &["status", "log", "history", "push", "pull"],
-        ["rollback"] => &[],
+const ROOTS: &[&str] = &["site", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
+const SITE_PROPS: &[&str] = &["name"];
+const SSID_PROPS: &[&str] = &[
+    "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
+    "radius-secret", "vlan", "dynamic-vlan",
+];
+const RADIO_PROFILE_PROPS: &[&str] = &["htmode", "txpower", "channel", "min-rate", "basic-rate"];
+const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
+const GROUP_PROPS: &[&str] = &["country", "ap-ipsec", "mtu", "uci", "radio"];
+const AP_PROPS: &[&str] = &[
+    "mgmt-ip", "country", "ap-ipsec", "mtu", "floor", "position", "uci", "radio", "ap-group",
+];
+const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
+const BANDS: &[&str] = &["2g", "5g", "6g"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff"];
+const LOAD_MODES: &[&str] = &["override", "merge"];
+const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
+const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
+const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
+
+#[derive(Default, Clone)]
+struct CompletionContext {
+    ssid_profiles: Vec<String>,
+    radio_profiles: Vec<String>,
+    vlans: Vec<String>,
+    ap_groups: Vec<String>,
+    aps: Vec<String>,
+}
+
+impl CompletionContext {
+    fn from_text(text: &str) -> Self {
+        let Ok(fleet) = wifictl_core::fleet::parse_kdl(text) else {
+            return Self::default();
+        };
+        let mut ctx = Self::default();
+        ctx.ssid_profiles = fleet.ssid_profiles.keys().cloned().collect();
+        ctx.ssid_profiles.sort();
+        ctx.radio_profiles = fleet.radio_profiles.keys().cloned().collect();
+        ctx.radio_profiles.sort();
+        ctx.vlans = fleet.vlans.keys().cloned().collect();
+        ctx.vlans.sort();
+        ctx.ap_groups = fleet.groups.keys().cloned().collect();
+        ctx.ap_groups.sort();
+        ctx.aps = fleet.aps.iter().map(|a| a.name.clone()).collect();
+        ctx.aps.sort();
+        ctx
+    }
+
+    fn names_for_root(&self, root: &str) -> Vec<String> {
+        match root {
+            "ssid-profile" => self.ssid_profiles.clone(),
+            "radio-profile" => self.radio_profiles.clone(),
+            "vlan" => self.vlans.clone(),
+            "ap-group" => self.ap_groups.clone(),
+            "ap" => self.aps.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn unique_prefix<'a>(token: &str, options: &'a [&'a str]) -> Result<&'a str, String> {
+    if let Some(exact) = options.iter().find(|o| **o == token) {
+        return Ok(*exact);
+    }
+    let matches: Vec<&str> = options
+        .iter()
+        .copied()
+        .filter(|o| o.starts_with(token))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!("unknown '{token}'")),
+        _ => Err(format!("ambiguous '{token}': {}", matches.join(", "))),
+    }
+}
+
+fn props_for_root(root: &str) -> &'static [&'static str] {
+    match root {
+        "site" => SITE_PROPS,
+        "ssid-profile" => SSID_PROPS,
+        "radio-profile" => RADIO_PROFILE_PROPS,
+        "vlan" => VLAN_PROPS,
+        "ap-group" => GROUP_PROPS,
+        "ap" => AP_PROPS,
         _ => &[],
+    }
+}
+
+fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = unique_prefix(&args[0], ROOTS).map_err(|e| format!("config root: {e}"))?;
+    let mut out = vec![root.to_string()];
+    let rest = &args[1..];
+    if rest.is_empty() {
+        return Ok(out);
+    }
+    if root == "site" {
+        let prop = unique_prefix(&rest[0], SITE_PROPS)?;
+        out.push(prop.to_string());
+        out.extend(rest[1..].iter().cloned());
+        return Ok(out);
+    }
+    out.push(rest[0].clone());
+    if rest.len() < 2 {
+        return Ok(out);
+    }
+    let props = props_for_root(root);
+    let prop = unique_prefix(&rest[1], props)?;
+    out.push(prop.to_string());
+    if (root == "ap-group" || root == "ap") && prop == "radio" {
+        if let Some(band_tok) = rest.get(2) {
+            let band = unique_prefix(band_tok, BANDS)?;
+            out.push(band.to_string());
+            if let Some(child_tok) = rest.get(3) {
+                let child = unique_prefix(child_tok, RADIO_CHILDREN)?;
+                out.push(child.to_string());
+                out.extend(rest[4..].iter().cloned());
+            } else {
+                out.extend(rest[3..].iter().cloned());
+            }
+        } else {
+            out.extend(rest[2..].iter().cloned());
+        }
+    } else {
+        out.extend(rest[2..].iter().cloned());
+    }
+    Ok(out)
+}
+
+fn resolve_command_tokens(args: &[String]) -> Result<Vec<String>, String> {
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cmd = unique_prefix(&args[0], COMMANDS).map_err(|e| format!("command: {e}"))?;
+    let mut out = vec![cmd.to_string()];
+    match cmd {
+        "show" => {
+            if let Some(tok) = args.get(1) {
+                let sub = unique_prefix(tok, SHOW_SUBS)?;
+                out.push(sub.to_string());
+                out.extend(args[2..].iter().cloned());
+            }
+        }
+        "load" => {
+            if let Some(tok) = args.get(1) {
+                let mode = unique_prefix(tok, LOAD_MODES)?;
+                out.push(mode.to_string());
+                out.extend(args[2..].iter().cloned());
+            }
+        }
+        "git" => {
+            if let Some(tok) = args.get(1) {
+                let sub = unique_prefix(tok, GIT_SUBS)?;
+                out.push(sub.to_string());
+                out.extend(args[2..].iter().cloned());
+            }
+        }
+        "set" | "delete" => {
+            out.extend(resolve_path_args(&args[1..])?);
+        }
+        "commit" => {
+            let mut i = 1usize;
+            while i < args.len() {
+                let tok = &args[i];
+                match unique_prefix(tok, COMMIT_OPTS)? {
+                    "comment" => {
+                        out.push("comment".into());
+                        out.extend(args[i + 1..].iter().cloned());
+                        break;
+                    }
+                    "confirmed" => {
+                        out.push("confirmed".into());
+                        if let Some(v) = args.get(i + 1) {
+                            out.push(v.clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    other => {
+                        out.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+        }
+        _ => out.extend(args[1..].iter().cloned()),
+    }
+    Ok(out)
+}
+
+fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
+    if rest.is_empty() {
+        return ROOTS.iter().map(|s| s.to_string()).collect();
+    }
+    let Ok(root) = unique_prefix(rest[0], ROOTS) else {
+        return Vec::new();
+    };
+    if rest.len() == 1 {
+        if root == "site" {
+            return SITE_PROPS.iter().map(|s| s.to_string()).collect();
+        }
+        return ctx.names_for_root(root);
+    }
+    if root == "site" {
+        return Vec::new();
+    }
+    let props = props_for_root(root);
+    if rest.len() == 2 {
+        return props.iter().map(|s| s.to_string()).collect();
+    }
+    let Ok(prop) = unique_prefix(rest[2], props) else {
+        return Vec::new();
+    };
+    if (root == "ap-group" || root == "ap") && prop == "radio" {
+        if rest.len() == 3 {
+            return BANDS.iter().map(|s| s.to_string()).collect();
+        }
+        if rest.len() == 4 {
+            return RADIO_CHILDREN.iter().map(|s| s.to_string()).collect();
+        }
+        if rest.len() == 5 {
+            return match rest[4] {
+                "ssid" => ctx.ssid_profiles.clone(),
+                "radio-profile" => ctx.radio_profiles.clone(),
+                _ => Vec::new(),
+            };
+        }
+        return Vec::new();
+    }
+    if root == "ap" && prop == "ap-group" && rest.len() == 3 {
+        return ctx.ap_groups.clone();
+    }
+    Vec::new()
+}
+
+fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
+    if let Some(pipe_pos) = tokens.iter().rposition(|t| *t == "|") {
+        let stage = &tokens[pipe_pos + 1..];
+        if stage.is_empty() {
+            return PIPE_STAGES.iter().map(|s| s.to_string()).collect();
+        }
+        if let Ok(first) = unique_prefix(stage[0], PIPE_STAGES) {
+            if first == "display" && stage.len() == 1 {
+                return vec!["set".to_string()];
+            }
+        }
+        return Vec::new();
+    }
+    if tokens.is_empty() {
+        return COMMANDS.iter().map(|s| s.to_string()).collect();
+    }
+    let Ok(cmd) = unique_prefix(tokens[0], COMMANDS) else {
+        return Vec::new();
+    };
+    let rest = &tokens[1..];
+    match cmd {
+        "show" => {
+            if rest.is_empty() {
+                return SHOW_SUBS.iter().map(|s| s.to_string()).collect();
+            }
+            Vec::new()
+        }
+        "load" => {
+            if rest.is_empty() {
+                return LOAD_MODES.iter().map(|s| s.to_string()).collect();
+            }
+            Vec::new()
+        }
+        "git" => {
+            if rest.is_empty() {
+                return GIT_SUBS.iter().map(|s| s.to_string()).collect();
+            }
+            Vec::new()
+        }
+        "commit" => {
+            if rest.iter().any(|t| unique_prefix(t, COMMIT_OPTS).ok() == Some("comment")) {
+                return Vec::new();
+            }
+            if rest.last().is_some_and(|t| unique_prefix(t, COMMIT_OPTS).ok() == Some("confirmed")) {
+                return Vec::new();
+            }
+            COMMIT_OPTS.iter().map(|s| s.to_string()).collect()
+        }
+        "set" | "delete" => path_completion(rest, ctx),
+        "ap" => {
+            if rest.is_empty() {
+                ctx.aps.clone()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
     }
 }
 
 /// Complete the token at the end of `line`. Returns the completed line and,
 /// when ambiguous, the matching candidates to display.
-pub fn complete_line(line: &str) -> (String, Vec<String>) {
+fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
     let start = line.rfind(' ').map(|i| i + 1).unwrap_or(0);
     let before = &line[..start];
     let prefix = &line[start..];
     let tokens: Vec<&str> = before.split_whitespace().collect();
-    let options = complete_tokens(&tokens);
+    let options = completion_options(&tokens, ctx);
     let matches: Vec<String> = options
         .iter()
         .filter(|o| o.starts_with(prefix))
@@ -148,14 +433,14 @@ pub fn complete_line(line: &str) -> (String, Vec<String>) {
 fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
-        ["show"] => "show configuration | show candidate | show diff".into(),
-        ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650)".into(),
+        ["show"] => "show configuration | show candidate | show diff  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
+        ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650, set radio-profile 5g-default channel 36)".into(),
         ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
         ["git"] => "git status | git log | git history | git push | git pull".into(),
         ["rollback"] => "rollback [N]  (load previous committed config into candidate)".into(),
-        _ => "commands: configure, show, load, commit, confirm, rollback, discard, git, reload, health, snapshot, ap, bindings, users, presence, pmk, exit\nUse TAB to complete, ? for context help.".into(),
+        _ => "commands: configure, show, set, delete, load, commit, confirm, rollback, discard, git, reload, health, snapshot, ap, bindings, users, presence, pmk, exit\nUse TAB to complete, ? for context help. Unambiguous prefixes are accepted.".into(),
     }
 }
 
@@ -216,47 +501,292 @@ async fn api_json(
     Ok(serde_json::from_str(&text)?)
 }
 
-async fn print_config_value(
-    cfg: &CliConfig,
-    path: &str,
-    key: &str,
-) -> Result<(), Box<dyn Error>> {
-    let v = api_json(cfg, "GET", path, None).await?;
-    match v.get(key).and_then(|c| c.as_str()) {
-        Some(s) => println!("{s}"),
-        None => println!("(none)"),
-    }
-    Ok(())
+struct CommandOutput {
+    text: String,
+    config_kdl: bool,
+    no_pager: bool,
 }
 
-async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>> {
+impl CommandOutput {
+    fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), config_kdl: false, no_pager: false }
+    }
+    fn config(text: impl Into<String>) -> Self {
+        Self { text: text.into(), config_kdl: true, no_pager: false }
+    }
+}
+
+fn with_newline(mut s: String) -> String {
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+fn split_pipeline(args: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut main = Vec::new();
+    let mut stages: Vec<Vec<String>> = Vec::new();
+    for a in args {
+        if a == "|" {
+            stages.push(Vec::new());
+        } else if let Some(last) = stages.last_mut() {
+            last.push(a.clone());
+        } else {
+            main.push(a.clone());
+        }
+    }
+    (main, stages)
+}
+
+struct CompiledRegex {
+    re: libc::regex_t,
+    active: bool,
+}
+
+impl Drop for CompiledRegex {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                libc::regfree(&mut self.re);
+            }
+        }
+    }
+}
+
+fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
+    let mut ignore_case = false;
+    let mut invert = false;
+    let mut line_numbers = false;
+    let mut count = false;
+    let mut fixed = false;
+    let mut before = 0usize;
+    let mut after = 0usize;
+    let mut pattern: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if pattern.is_none() && a.starts_with('-') && a != "-" {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                match chars[j] {
+                    'i' => ignore_case = true,
+                    'v' => invert = true,
+                    'n' => line_numbers = true,
+                    'c' => count = true,
+                    'F' => fixed = true,
+                    'E' => {}
+                    'A' | 'B' | 'C' => {
+                        let flag = chars[j];
+                        let rest: String = chars[j + 1..].iter().collect();
+                        let val = if !rest.is_empty() {
+                            rest
+                        } else {
+                            i += 1;
+                            args.get(i)
+                                .cloned()
+                                .ok_or_else(|| "grep: missing context count".to_string())?
+                        };
+                        let n: usize = val
+                            .parse()
+                            .map_err(|_| format!("grep: invalid context count '{val}'"))?;
+                        match flag {
+                            'A' => after = n,
+                            'B' => before = n,
+                            'C' => {
+                                before = n;
+                                after = n;
+                            }
+                            _ => {}
+                        }
+                        j = chars.len();
+                        continue;
+                    }
+                    'e' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        let val = if !rest.is_empty() {
+                            rest
+                        } else {
+                            i += 1;
+                            args.get(i)
+                                .cloned()
+                                .ok_or_else(|| "grep: missing pattern".to_string())?
+                        };
+                        pattern = Some(val);
+                        j = chars.len();
+                        continue;
+                    }
+                    other => return Err(format!("grep: unknown option -{other}")),
+                }
+                j += 1;
+            }
+        } else if pattern.is_none() {
+            pattern = Some(a.clone());
+        } else {
+            return Err(format!("grep: unexpected argument '{a}'"));
+        }
+        i += 1;
+    }
+    let pattern = pattern.ok_or_else(|| "grep: pattern required".to_string())?;
+
+    let mut compiled = CompiledRegex {
+        re: unsafe { std::mem::zeroed() },
+        active: false,
+    };
+    if !fixed {
+        let cpat = std::ffi::CString::new(pattern.as_bytes().to_vec())
+            .map_err(|_| "grep: pattern contains NUL".to_string())?;
+        let mut flags = libc::REG_EXTENDED | libc::REG_NOSUB;
+        if ignore_case {
+            flags |= libc::REG_ICASE;
+        }
+        let rc = unsafe { libc::regcomp(&mut compiled.re, cpat.as_ptr(), flags) };
+        if rc != 0 {
+            return Err("grep: invalid regular expression".into());
+        }
+        compiled.active = true;
+    }
+    let pat_lower = pattern.to_lowercase();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut matched: Vec<bool> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let raw_match = if fixed {
+            if ignore_case {
+                line.to_lowercase().contains(&pat_lower)
+            } else {
+                line.contains(&pattern)
+            }
+        } else {
+            let c_line = std::ffi::CString::new(line.as_bytes().to_vec())
+                .map_err(|_| "grep: input contains NUL".to_string())?;
+            unsafe { libc::regexec(&compiled.re, c_line.as_ptr(), 0, std::ptr::null_mut(), 0) == 0 }
+        };
+        matched.push(if invert { !raw_match } else { raw_match });
+    }
+    if count {
+        let n = matched.iter().filter(|m| **m).count();
+        return Ok(format!("{n}\n"));
+    }
+    let selected: Vec<usize> = matched
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| **m)
+        .map(|(i, _)| i)
+        .collect();
+    if selected.is_empty() {
+        return Ok(String::new());
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in selected {
+        let start = idx.saturating_sub(before);
+        let end = (idx + after + 1).min(lines.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+    let mut out = String::new();
+    for (ri, (start, end)) in ranges.iter().enumerate() {
+        if ri > 0 && (before > 0 || after > 0) {
+            out.push_str("--\n");
+        }
+        for idx in *start..*end {
+            if line_numbers {
+                let sep = if matched[idx] { ':' } else { '-' };
+                out.push_str(&format!("{}{}{}\n", idx + 1, sep, lines[idx]));
+            } else {
+                out.push_str(lines[idx]);
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
+}
+
+const DISPLAY_MODES: &[&str] = &["set"];
+
+async fn apply_pipeline(
+    cfg: &CliConfig,
+    mut out: CommandOutput,
+    stages: &[Vec<String>],
+) -> Result<CommandOutput, Box<dyn Error>> {
+    for stage in stages {
+        if stage.is_empty() {
+            return Err("empty pipe stage".into());
+        }
+        let name = unique_prefix(&stage[0], PIPE_STAGES)?;
+        match name {
+            "display" => {
+                if stage.len() != 2 {
+                    return Err("usage: | display set".into());
+                }
+                let mode = unique_prefix(&stage[1], DISPLAY_MODES)?;
+                if mode != "set" {
+                    unreachable!();
+                }
+                if !out.config_kdl {
+                    return Err("display set requires configuration output".into());
+                }
+                out.text = wifictl_core::config::render_set_commands(&out.text)?;
+                out.config_kdl = false;
+            }
+            "no-pager" => {
+                if stage.len() != 1 {
+                    return Err("usage: | no-pager".into());
+                }
+                out.no_pager = true;
+            }
+            "grep" => {
+                out.text = grep_text(&out.text, &stage[1..])?;
+                out.config_kdl = false;
+            }
+            "compare" => {
+                let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
+                out.text = v["diff"].as_str().unwrap_or("").to_string();
+                out.config_kdl = false;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput, Box<dyn Error>> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
     let rest = &args[1..];
     match cmd {
         "help" | "?" => {
-            println!("{}", help_text(&rest.join(" ")));
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{}\n", help_text(&rest.join(" ")))))
         }
         "show" => {
             match rest {
-                [a] if a == "configuration" => print_config_value(cfg, "/v1/config/active", "config").await?,
-                [a] if a == "candidate" => print_config_value(cfg, "/v1/config/candidate", "config").await?,
-                [a] if a == "diff" || a == "compare" => {
-                    let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
-                    print!("{}", v["diff"].as_str().unwrap_or(""));
+                [a] if a == "configuration" => {
+                    let v = api_json(cfg, "GET", "/v1/config/active", None).await?;
+                    Ok(CommandOutput::config(with_newline(
+                        v["config"].as_str().unwrap_or("").to_string(),
+                    )))
                 }
-                [a, b] if a == "|" && b == "compare" => {
-                    let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
-                    print!("{}", v["diff"].as_str().unwrap_or(""));
+                [a] if a == "candidate" => {
+                    let v = api_json(cfg, "GET", "/v1/config/candidate", None).await?;
+                    Ok(CommandOutput::config(with_newline(
+                        v["config"].as_str().unwrap_or("").to_string(),
+                    )))
                 }
-                _ => return Err("usage: show configuration | show candidate | show diff".into()),
+                [a] if a == "diff" => {
+                    let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
+                    Ok(CommandOutput::plain(v["diff"].as_str().unwrap_or("").to_string()))
+                }
+                _ => Err("usage: show configuration | show candidate | show diff".into()),
             }
-            return Ok(());
         }
         "configure" => {
             let v = api_json(cfg, "POST", "/v1/config/configure", Some(serde_json::json!({}))).await?;
-            println!("{}", v["config"].as_str().unwrap_or(""));
-            return Ok(());
+            Ok(CommandOutput::config(with_newline(
+                v["config"].as_str().unwrap_or("").to_string(),
+            )))
         }
         "set" => {
             if rest.len() < 2 {
@@ -271,8 +801,7 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 Some(serde_json::json!({"path": path, "value": value})),
             )
             .await?;
-            println!("set complete");
-            return Ok(());
+            Ok(CommandOutput::plain("set complete\n"))
         }
         "delete" => {
             if rest.is_empty() {
@@ -286,8 +815,7 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 Some(serde_json::json!({"path": path})),
             )
             .await?;
-            println!("delete complete");
-            return Ok(());
+            Ok(CommandOutput::plain("delete complete\n"))
         }
         "load" => {
             let (mode, file) = match rest {
@@ -302,8 +830,7 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 Some(serde_json::json!({"mode": mode, "text": text})),
             )
             .await?;
-            println!("load {mode} complete");
-            return Ok(());
+            Ok(CommandOutput::plain(format!("load {mode} complete\n")))
         }
         "commit" => {
             let mut check_only = false;
@@ -342,13 +869,11 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 body["confirmed_minutes"] = serde_json::json!(m);
             }
             let v = api_json(cfg, "POST", "/v1/config/commit", Some(body)).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
         }
         "confirm" => {
             let v = api_json(cfg, "POST", "/v1/config/confirm", Some(serde_json::json!({}))).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
         }
         "rollback" => {
             let n: usize = match rest.first() {
@@ -356,44 +881,42 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 None => 1,
             };
             let v = api_json(cfg, "POST", "/v1/config/rollback", Some(serde_json::json!({"n": n}))).await?;
-            println!("{}", v["config"].as_str().unwrap_or(""));
-            return Ok(());
+            Ok(CommandOutput::config(with_newline(
+                v["config"].as_str().unwrap_or("").to_string(),
+            )))
         }
         "discard" => {
             let v = api_json(cfg, "POST", "/v1/config/discard", Some(serde_json::json!({}))).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
         }
         "git" => {
             match rest.first().map(|s| s.as_str()) {
                 Some("log") => {
                     let v = api_json(cfg, "GET", "/v1/config/log", None).await?;
-                    print!("{}", v["log"].as_str().unwrap_or(""));
+                    Ok(CommandOutput::plain(v["log"].as_str().unwrap_or("").to_string()))
                 }
                 Some("status") => {
                     let v = api_json(cfg, "GET", "/v1/config/git/status", None).await?;
-                    print!("{}", v["status"].as_str().unwrap_or(""));
+                    Ok(CommandOutput::plain(v["status"].as_str().unwrap_or("").to_string()))
                 }
                 Some("history") => {
                     let v = api_json(cfg, "GET", "/v1/config/git/history", None).await?;
-                    print!("{}", v["history"].as_str().unwrap_or(""));
+                    Ok(CommandOutput::plain(v["history"].as_str().unwrap_or("").to_string()))
                 }
                 Some("push") => {
                     let v = api_json(cfg, "POST", "/v1/config/git/push", Some(serde_json::json!({}))).await?;
-                    println!("{}", serde_json::to_string_pretty(&v)?);
+                    Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
                 }
                 Some("pull") => {
                     let v = api_json(cfg, "POST", "/v1/config/git/pull", Some(serde_json::json!({}))).await?;
-                    println!("{}", serde_json::to_string_pretty(&v)?);
+                    Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
                 }
-                _ => return Err("usage: git status|log|push|pull".into()),
+                _ => Err("usage: git status|log|history|push|pull".into()),
             }
-            return Ok(());
         }
         "reload" => {
             let v = api_json(cfg, "POST", "/v1/admin/reload", None).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
         }
         "disconnect" => {
             let ap_ip = rest.first().ok_or("missing ap-ip")?;
@@ -431,11 +954,13 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 .get(101)
                 .and_then(|v| if v.len() >= 4 { Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]])) } else { None })
                 .unwrap_or(0);
-            println!("{}", serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause}));
             if resp.code != wifictl_core::radius::DISCONNECT_ACK {
                 return Err("disconnect not acknowledged".into());
             }
-            return Ok(());
+            Ok(CommandOutput::plain(format!(
+                "{}\n",
+                serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause})
+            )))
         }
         "binding-add" => {
             let ap_ip = rest.first().ok_or("missing ap-ip")?;
@@ -448,11 +973,10 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 payload["ipv4"] = serde_json::json!(ip);
             }
             let (status, body) = http_request(cfg, "POST", "/v1/agent/binding", Some(payload)).await?;
-            println!("{body}");
             if !(200..300).contains(&status) {
-                return Err(format!("binding-add failed: HTTP {status}").into());
+                return Err(format!("binding-add failed: HTTP {status}: {body}").into());
             }
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{body}\n")))
         }
         "ap" | "profiles" | "bindings" | "users" | "presence" | "pmk" => {
             let (status, body) = http_request(cfg, "GET", "/v1/state/snapshot", None).await?;
@@ -499,13 +1023,10 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 }
             }
             if rows.is_empty() {
-                println!("(none)");
+                Ok(CommandOutput::plain("(none)\n"))
             } else {
-                for r in rows {
-                    println!("{r}");
-                }
+                Ok(CommandOutput::plain(format!("{}\n", rows.join("\n"))))
             }
-            return Ok(());
         }
         "health" | "snapshot" | "expire" | "get-field" | "get-pmk" | "set-field" => {
             let (method, path, body) = match cmd {
@@ -538,15 +1059,21 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 _ => unreachable!(),
             };
             let (status, body) = http_request(cfg, method, &path, body).await?;
-            println!("{body}");
             if !(200..300).contains(&status) {
-                return Err(format!("HTTP {status}").into());
+                return Err(format!("HTTP {status}: {body}").into());
             }
-            return Ok(());
+            Ok(CommandOutput::plain(format!("{body}\n")))
         }
-        "" => return Err("missing command (try help)".into()),
-        other => return Err(format!("unknown command '{other}' (try help)").into()),
+        "" => Err("missing command (try help)".into()),
+        other => Err(format!("unknown command '{other}' (try help)").into()),
     }
+}
+
+async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput, Box<dyn Error>> {
+    let (main_raw, stages) = split_pipeline(args);
+    let main = resolve_command_tokens(&main_raw)?;
+    let out = execute_main(cfg, &main).await?;
+    apply_pipeline(cfg, out, &stages).await
 }
 
 struct RawMode {
@@ -691,7 +1218,11 @@ fn read_byte() -> std::io::Result<Option<u8>> {
     }
 }
 
-fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Option<String>> {
+fn read_interactive_line(
+    prompt: &str,
+    history: &[String],
+    ctx: &CompletionContext,
+) -> std::io::Result<Option<String>> {
     let _raw = match RawMode::enter() {
         Some(r) => r,
         None => {
@@ -746,7 +1277,7 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
                 redraw(prompt, &ed.text(), ed.cursor);
             }
             b'\t' => {
-                let (completed, candidates) = complete_line(&ed.text());
+                let (completed, candidates) = complete_line(&ed.text(), ctx);
                 if candidates.is_empty() {
                     ed.set(&completed);
                 } else {
@@ -850,11 +1381,95 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
     }
 }
 
+fn pager_needed(line_count: usize, rows: Option<usize>) -> bool {
+    match rows {
+        Some(r) if r > 0 => line_count > r.saturating_sub(1),
+        _ => false,
+    }
+}
+
+fn terminal_rows() -> Option<usize> {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_row > 0 {
+            Some(ws.ws_row as usize)
+        } else {
+            None
+        }
+    }
+}
+
+fn page_output(text: &str, no_pager: bool) -> std::io::Result<()> {
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    if no_pager || !is_tty || text.is_empty() {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+    let rows = terminal_rows();
+    let lines: Vec<&str> = text.lines().collect();
+    if !pager_needed(lines.len(), rows) {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+    let page = rows.unwrap_or(24).saturating_sub(1).max(1);
+    let mut top = 0usize;
+    loop {
+        print!("\x1b[2J\x1b[H");
+        let end = (top + page).min(lines.len());
+        for line in &lines[top..end] {
+            print!("{line}\n");
+        }
+        let pct = (end * 100) / lines.len();
+        print!("--More-- ({pct}%, Space next, b back, q quit)");
+        let _ = std::io::stdout().flush();
+        let _raw = RawMode::enter();
+        let key = read_byte()?.unwrap_or(b'q');
+        drop(_raw);
+        match key {
+            b'q' | 3 => {
+                println!();
+                break;
+            }
+            b' ' | b'f' => {
+                if end >= lines.len() {
+                    break;
+                }
+                top = end;
+            }
+            b'\r' | b'\n' | b'j' => {
+                if end >= lines.len() {
+                    break;
+                }
+                top = (top + 1).min(lines.len());
+            }
+            b'b' | b'k' => {
+                top = top.saturating_sub(page);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_completion_context(cfg: &CliConfig) -> CompletionContext {
+    for path in ["/v1/config/candidate", "/v1/config/active"] {
+        if let Ok(v) = api_json(cfg, "GET", path, None).await {
+            if let Some(s) = v.get("config").and_then(|c| c.as_str()) {
+                return CompletionContext::from_text(s);
+            }
+        }
+    }
+    CompletionContext::default()
+}
+
 async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
     println!("wifictl interactive configure mode. TAB completes, ? shows help, exit/quit leaves.");
     let mut history: Vec<String> = Vec::new();
     loop {
-        let line = match read_interactive_line("wifictl> ", &history)? {
+        let ctx = fetch_completion_context(cfg).await;
+        let line = match read_interactive_line("wifictl> ", &history, &ctx)? {
             Some(l) => l,
             None => break,
         };
@@ -871,8 +1486,13 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
             continue;
         }
         let args = split_args(trimmed);
-        if let Err(e) = dispatch(cfg, &args).await {
-            eprintln!("error: {e}");
+        match dispatch(cfg, &args).await {
+            Ok(out) => {
+                if let Err(e) = page_output(&out.text, out.no_pager) {
+                    eprintln!("error: {e}");
+                }
+            }
+            Err(e) => eprintln!("error: {e}"),
         }
     }
     Ok(())
@@ -893,9 +1513,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args[0] == "configure" || args[0] == "cli" {
         return interactive(&cfg).await;
     }
-    if let Err(e) = dispatch(&cfg, &args).await {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    match dispatch(&cfg, &args).await {
+        Ok(out) => print!("{}", out.text),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
     Ok(())
 }
@@ -906,26 +1529,129 @@ mod tests {
 
     #[test]
     fn completes_commands_and_subcommands() {
-        let (line, cands) = complete_line("co");
+        let ctx = CompletionContext::default();
+        let (line, cands) = complete_line("co", &ctx);
         assert_eq!(line, "co");
         assert!(cands.contains(&"commit".to_string()));
         assert!(cands.contains(&"configure".to_string()));
         assert!(cands.contains(&"confirm".to_string()));
-        let (line, _) = complete_line("show conf");
+        let (line, _) = complete_line("show co", &ctx);
         assert_eq!(line, "show configuration");
-        let (line, _) = complete_line("show dif");
+        let (line, _) = complete_line("show conf", &ctx);
+        assert_eq!(line, "show configuration");
+        let (line, _) = complete_line("show dif", &ctx);
         assert_eq!(line, "show diff");
-        let (line, _) = complete_line("load over");
+        let (line, _) = complete_line("load over", &ctx);
         assert_eq!(line, "load override");
-        let (line, cands) = complete_line("git pu");
+        let (line, cands) = complete_line("git pu", &ctx);
         assert_eq!(line, "git pu");
         assert!(cands.contains(&"push".to_string()) && cands.contains(&"pull".to_string()));
-        let (line, _) = complete_line("git pus");
+        let (line, _) = complete_line("git pus", &ctx);
         assert_eq!(line, "git push");
-        let (line, _) = complete_line("git hist");
+        let (line, _) = complete_line("git hist", &ctx);
         assert_eq!(line, "git history");
-        let (line, _) = complete_line("del");
+        let (line, _) = complete_line("del", &ctx);
         assert_eq!(line, "delete");
+    }
+
+    #[test]
+    fn completes_config_paths_and_names() {
+        let ctx = CompletionContext::from_text(
+            r#"site "lab" {
+}
+radio-profiles {
+    radio-profile "rp1" {
+        htmode "HE80"
+    }
+}
+ssid-profiles {
+    ssid-profile "lab-eap" {
+        ssid "eap"
+        encryption "wpa2"
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "2g" {
+            ssid "lab-eap"
+        }
+    }
+}
+ap "ap1" {
+    mgmt-ip "10.0.0.1"
+    ap-group "default"
+}
+"#,
+        );
+        let (line, _) = complete_line("set ssid-p", &ctx);
+        assert_eq!(line, "set ssid-profile");
+        let (line, _) = complete_line("set ssid-profile ", &ctx);
+        assert_eq!(line, "set ssid-profile lab-eap");
+        let (line, _) = complete_line("set ssid-profile lab-eap ss", &ctx);
+        assert_eq!(line, "set ssid-profile lab-eap ssid");
+        let (line, _) = complete_line("set ap-group default radio 2g ssid l", &ctx);
+        assert_eq!(line, "set ap-group default radio 2g ssid lab-eap");
+        let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
+        assert_eq!(line, "set ap-group default radio 2g radio-profile rp1");
+        let (line, _) = complete_line("set radio-profile rp1 ch", &ctx);
+        assert_eq!(line, "set radio-profile rp1 channel");
+        let (line, _) = complete_line("show configuration | di", &ctx);
+        assert_eq!(line, "show configuration | display");
+    }
+
+    #[test]
+    fn resolves_unambiguous_command_prefixes() {
+        let args: Vec<String> = ["sh", "co"].iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["show", "configuration"]);
+        let args: Vec<String> = ["set", "ssid-p", "lab-eap", "ss", "x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "ssid-profile", "lab-eap", "ssid", "x"]);
+        let args: Vec<String> = ["set", "ap", "ap1", "radio", "2g", "ssid", "lab-eap"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "ap", "ap1", "radio", "2g", "ssid", "lab-eap"]);
+        let args: Vec<String> = ["show", "c"].iter().map(|s| s.to_string()).collect();
+        assert!(resolve_command_tokens(&args).is_err());
+    }
+
+    #[test]
+    fn grep_filters_output_with_options() {
+        let text = "alpha\nBeta\nbeta two\ngamma\n";
+        let args: Vec<String> = ["-i", "beta"].iter().map(|s| s.to_string()).collect();
+        let out = grep_text(text, &args).unwrap();
+        assert_eq!(out, "Beta\nbeta two\n");
+        let args: Vec<String> = ["-v", "-i", "beta"].iter().map(|s| s.to_string()).collect();
+        let out = grep_text(text, &args).unwrap();
+        assert_eq!(out, "alpha\ngamma\n");
+        let args: Vec<String> = ["-n", "^beta"].iter().map(|s| s.to_string()).collect();
+        let out = grep_text(text, &args).unwrap();
+        assert_eq!(out, "3:beta two\n");
+        let args: Vec<String> = ["-c", "beta"].iter().map(|s| s.to_string()).collect();
+        let out = grep_text(text, &args).unwrap();
+        assert_eq!(out, "1\n");
+        let args: Vec<String> = ["-i", "-c", "beta"].iter().map(|s| s.to_string()).collect();
+        let out = grep_text(text, &args).unwrap();
+        assert_eq!(out, "2\n");
+    }
+
+    #[test]
+    fn splits_pipeline_and_preserves_stage_order() {
+        let args: Vec<String> = ["show", "configuration", "|", "display", "set", "|", "grep", "ap"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (main, stages) = split_pipeline(&args);
+        assert_eq!(main, vec!["show", "configuration"]);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0], vec!["display", "set"]);
+        assert_eq!(stages[1], vec!["grep", "ap"]);
     }
 
     #[test]
@@ -941,6 +1667,13 @@ mod tests {
         assert!(help_text("show").contains("configuration"));
         assert!(help_text("commit").contains("confirmed"));
         assert!(help_text("").contains("commands"));
+    }
+
+    #[test]
+    fn pager_activates_only_when_output_exceeds_screen() {
+        assert!(!pager_needed(23, Some(24)));
+        assert!(pager_needed(24, Some(24)));
+        assert!(!pager_needed(100, None));
     }
 
     #[test]

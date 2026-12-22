@@ -14,9 +14,18 @@
 // ap-ipsec (per-AP) is a GLOBAL underlay flag, independent of VLAN mode.
 
 site "synnack-lab" {
-    country "NL"
-    min-rate-2g 24
-    min-rate-5g 24
+}
+
+// --- Radio profiles: per-band PHY settings ---
+radio-profiles {
+    radio-profile "2g-default" {
+        htmode "HE40"
+        min-rate 24
+    }
+    radio-profile "5g-default" {
+        htmode "HE80"
+        min-rate 24
+    }
 }
 
 // --- VLANs: forwarding domains + per-VLAN tunnel settings ---
@@ -40,14 +49,13 @@ vlans {
     }
 }
 
-// --- Named profiles: 4 modes per radio (dev AP) ---
+// --- SSID profiles: 4 modes per radio (dev AP) ---
 ssid-profiles {
     ssid-profile "dev-local-2g" {
         ssid "wifictl-local-2g"
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 5
-        htmode "HE40"
         dtim-period 5
     }
     ssid-profile "dev-vxlan-2g" {
@@ -55,7 +63,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 100
-        htmode "HE40"
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-2g" {
@@ -63,7 +70,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 101
-        htmode "HE40"
         dtim-period 5
     }
     ssid-profile "dev-gre-2g" {
@@ -71,7 +77,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 102
-        htmode "HE40"
         dtim-period 5
     }
 
@@ -80,7 +85,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 5
-        htmode "HE80"
         dtim-period 5
     }
     ssid-profile "dev-vxlan-5g" {
@@ -88,7 +92,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 100
-        htmode "HE80"
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-5g" {
@@ -96,7 +99,6 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 101
-        htmode "HE80"
         dtim-period 5
     }
     ssid-profile "dev-gre-5g" {
@@ -104,31 +106,27 @@ ssid-profiles {
         encryption "psk2"
         key "wifictl-lab-test-key"
         vlan 102
-        htmode "HE80"
         dtim-period 5
     }
 
-    // Legacy single-profile profiles (kept for the cudy test boxes)
     ssid-profile "lab-psk-2g" {
         ssid "wifictl-lab"
         encryption "psk2"
         key "wifictl-lab-test-key"
-        tunnel-mode "gre"
-        htmode "HE40"
+        vlan 5
         dtim-period 5
     }
     ssid-profile "lab-psk-5g" {
         ssid "wifictl-lab-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
-        tunnel-mode "gre"
-        htmode "HE80"
+        vlan 5
         dtim-period 5
     }
     ssid-profile "lab-eap" {
         ssid "wifictl-eap"
         encryption "wpa2"
-        tunnel-mode "gre"
+        vlan 102
         radius-server "radius.example.com"
         radius-secret "radius-secret"
     }
@@ -137,25 +135,33 @@ ssid-profiles {
 // --- AP groups ---
 ap-groups {
     ap-group "default" {
+        country "NL"
         radio "2g" {
             ssid "lab-psk-2g"
+            ssid "lab-eap"
+            radio-profile "2g-default"
         }
         radio "5g" {
             ssid "lab-psk-5g"
+            ssid "lab-eap"
+            radio-profile "5g-default"
         }
     }
     ap-group "dev-multimode" {
+        country "NL"
         radio "2g" {
             ssid "dev-local-2g"
             ssid "dev-vxlan-2g"
             ssid "dev-gre-plain-2g"
             ssid "dev-gre-2g"
+            radio-profile "2g-default"
         }
         radio "5g" {
             ssid "dev-local-5g"
             ssid "dev-vxlan-5g"
             ssid "dev-gre-plain-5g"
             ssid "dev-gre-5g"
+            radio-profile "5g-default"
         }
     }
 }

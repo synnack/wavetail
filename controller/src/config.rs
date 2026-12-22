@@ -1,4 +1,4 @@
-//! Juniper-like configuration workflow for fleet.kdl.
+//! Configuration workflow for fleet.kdl.
 //!
 //! The active configuration is one document in the synced StateStore. There
 //! are no revision/hash fields inside the config; git (optional) is the
@@ -103,9 +103,6 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     if fleet.site.name.trim().is_empty() {
         return Err("site.name must not be empty".into());
     }
-    if fleet.site.country.trim().is_empty() {
-        return Err("site.country must not be empty".into());
-    }
     let allowed_modes = ["", "local_breakout", "vxlan", "gre", "gre-plain", "ipsec", "ipsec+vxlan"];
     for (vid, vc) in &fleet.vlans {
         let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
@@ -134,29 +131,49 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
-    for (name, profile) in &fleet.profiles {
+    for (name, rp) in &fleet.radio_profiles {
+        if let Some(hm) = &rp.htmode {
+            if hm.trim().is_empty() {
+                return Err(format!("radio-profile '{name}': htmode must not be empty"));
+            }
+        }
+        if let Some(ch) = rp.channel {
+            if ch == 0 || ch > 233 {
+                return Err(format!("radio-profile '{name}': channel {ch} out of range"));
+            }
+        }
+    }
+    for (name, profile) in &fleet.ssid_profiles {
         if profile.ssid.is_empty() {
-            return Err(format!("profile '{name}': ssid must not be empty"));
+            return Err(format!("ssid-profile '{name}': ssid must not be empty"));
         }
         if profile.encryption.is_empty() {
-            return Err(format!("profile '{name}': encryption must not be empty"));
+            return Err(format!("ssid-profile '{name}': encryption must not be empty"));
         }
         if !allowed_modes.contains(&profile.tunnel_mode.as_str()) {
-            return Err(format!("profile '{name}': unknown tunnel_mode '{}'", profile.tunnel_mode));
+            return Err(format!("ssid-profile '{name}': unknown tunnel_mode '{}'", profile.tunnel_mode));
         }
         if let Some(vid) = profile.vlan {
             if !fleet.vlans.contains_key(&vid.to_string()) {
-                return Err(format!("profile '{name}': unknown vlan {vid}"));
+                return Err(format!("ssid-profile '{name}': unknown vlan {vid}"));
             }
         }
     }
     let validate_radio_list = |owner: &str, band: &str, list: &[String]| -> Result<(), String> {
         for p in list {
-            let Some(pc) = fleet.profiles.get(p) else {
+            let Some(pc) = fleet.ssid_profiles.get(p) else {
                 return Err(format!("{owner}: radio '{band}' references unknown ssid-profile '{p}'"));
             };
             if list.len() > 1 && pc.vlan.is_none() {
                 return Err(format!("{owner}: radio '{band}': ssid-profile '{p}' needs vlan when multiple SSIDs share a radio"));
+            }
+        }
+        Ok(())
+    };
+    let validate_radio_profile_ref = |owner: &str, band: &str, rp: &Option<String>| -> Result<(), String> {
+        if let Some(name) = rp {
+            if !fleet.radio_profiles.contains_key(name) {
+                return Err(format!("{owner}: radio '{band}' references unknown radio-profile '{name}'"));
             }
         }
         Ok(())
@@ -166,6 +183,14 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         validate_radio_list(&owner, "2g", &group.profiles_2g)?;
         validate_radio_list(&owner, "5g", &group.profiles_5g)?;
         validate_radio_list(&owner, "6g", &group.profiles_6g)?;
+        validate_radio_profile_ref(&owner, "2g", &group.radio_profile_2g)?;
+        validate_radio_profile_ref(&owner, "5g", &group.radio_profile_5g)?;
+        validate_radio_profile_ref(&owner, "6g", &group.radio_profile_6g)?;
+        if let Some(c) = &group.country {
+            if c.trim().is_empty() {
+                return Err(format!("{owner}: country must not be empty"));
+            }
+        }
     }
     let mut names = HashSet::new();
     for ap in &fleet.aps {
@@ -184,6 +209,23 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if let Some(list) = &ap.profiles_2g { validate_radio_list(&owner, "2g", list)?; }
         if let Some(list) = &ap.profiles_5g { validate_radio_list(&owner, "5g", list)?; }
         if let Some(list) = &ap.profiles_6g { validate_radio_list(&owner, "6g", list)?; }
+        validate_radio_profile_ref(&owner, "2g", &ap.radio_profile_2g)?;
+        validate_radio_profile_ref(&owner, "5g", &ap.radio_profile_5g)?;
+        validate_radio_profile_ref(&owner, "6g", &ap.radio_profile_6g)?;
+        if let Some(c) = &ap.country {
+            if c.trim().is_empty() {
+                return Err(format!("AP '{}': country must not be empty", ap.name));
+            }
+        }
+        let mut country = ap.country.clone().unwrap_or_default();
+        for g in &ap.groups {
+            if let Some(c) = fleet.groups.get(g).and_then(|g| g.country.as_ref()) {
+                country = c.clone();
+            }
+        }
+        if country.trim().is_empty() {
+            return Err(format!("AP '{}': country required (set on AP or ap-group)", ap.name));
+        }
     }
     Ok(())
 }
@@ -296,10 +338,10 @@ fn parse_kdl_path(path: &str) -> Result<Vec<String>, String> {
 
 fn parse_kdl_value(raw: &str) -> KdlValue {
     let s = raw.trim();
-    if s == "true" {
+    if s == "true" || s == "#true" {
         return KdlValue::Bool(true);
     }
-    if s == "false" {
+    if s == "false" || s == "#false" {
         return KdlValue::Bool(false);
     }
     if s == "#null" || s == "null" {
@@ -328,10 +370,10 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "mgmt-ip", "floor", "position", "subnet",
-        "band-2g", "band-5g", "band-6g", "iface", "profile", "device", "ifname", "band",
     ];
     let int_props = [
-        "min-rate-2g", "min-rate-5g", "dtim-period", "vlan", "vni", "mtu", "bss-index",
+        "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
+        "min-rate", "basic-rate",
     ];
     let bool_props = ["tagged", "dynamic-vlan", "ap-ipsec"];
     if string_props.contains(&prop) {
@@ -515,7 +557,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 set_kdl_arg(site, 0, value);
                 Ok(())
             } else {
-                set_kdl_property(site, &segs[1], raw)
+                Err("usage: set site name <value>".into())
             }
         }
         "ssid-profile" => {
@@ -523,6 +565,13 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1], false)?;
+            set_kdl_property(node, &segs[2], raw)
+        }
+        "radio-profile" => {
+            if segs.len() < 3 {
+                return Err("usage: set radio-profile <name> <property> <value>".into());
+            }
+            let node = ensure_container_node(doc, "radio-profiles", "radio-profile", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
         "vlan" => {
@@ -595,6 +644,21 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                         let mut sn = new_kdl_node("ssid");
                         sn.push(KdlEntry::new(KdlValue::from(ssid)));
                         push_kdl_child(rchildren, sn);
+                    }
+                    return Ok(());
+                }
+                if segs.len() == 5 && segs[4] == "radio-profile" {
+                    let rp = raw.trim().trim_matches('"').trim_matches('\'');
+                    if let Some(existing) = rchildren
+                        .nodes_mut()
+                        .iter_mut()
+                        .find(|n| n.name().value() == "radio-profile")
+                    {
+                        set_kdl_arg(existing, 0, KdlValue::from(rp));
+                    } else {
+                        let mut rpn = new_kdl_node("radio-profile");
+                        rpn.push(KdlEntry::new(KdlValue::from(rp)));
+                        push_kdl_child(rchildren, rpn);
                     }
                     return Ok(());
                 }
@@ -681,6 +745,21 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     }
                     return Ok(());
                 }
+                if segs.len() == 5 && segs[4] == "radio-profile" {
+                    let rp = raw.trim().trim_matches('"').trim_matches('\'');
+                    if let Some(existing) = rchildren
+                        .nodes_mut()
+                        .iter_mut()
+                        .find(|n| n.name().value() == "radio-profile")
+                    {
+                        set_kdl_arg(existing, 0, KdlValue::from(rp));
+                    } else {
+                        let mut rpn = new_kdl_node("radio-profile");
+                        rpn.push(KdlEntry::new(KdlValue::from(rp)));
+                        push_kdl_child(rchildren, rpn);
+                    }
+                    return Ok(());
+                }
                 let values: Vec<String> = raw
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
@@ -735,9 +814,10 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
         }
-        "ssid-profile" | "vlan" | "ap-group" => {
+        "ssid-profile" | "radio-profile" | "vlan" | "ap-group" => {
             let (container, child) = match first {
                 "ssid-profile" => ("ssid-profiles", "ssid-profile"),
+                "radio-profile" => ("radio-profiles", "radio-profile"),
                 "vlan" => ("vlans", "vlan"),
                 _ => ("ap-groups", "ap-group"),
             };
@@ -809,7 +889,24 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     }
                     return Ok(());
                 }
-                return Err("usage: delete ap-group <name> radio <band> [ssid <profile>]".into());
+                if segs.len() >= 5 && segs[4] == "radio-profile" {
+                    let radio = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                    }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                    let rchildren = radio.children_mut().as_mut().ok_or("no radio-profile")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| {
+                        !(n.name().value() == "radio-profile"
+                            && (segs.len() == 5
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[5].as_str())))
+                    });
+                    if rchildren.nodes().len() == before {
+                        return Err("radio-profile not found".into());
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete ap-group <name> radio <band> [ssid <profile> | radio-profile [<name>]]".into());
             }
             remove_kdl_property(node, &segs[2])
         }
@@ -879,7 +976,24 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     }
                     return Ok(());
                 }
-                return Err("usage: delete ap <name> radio <band> [ssid <profile>]".into());
+                if segs.len() >= 5 && segs[4] == "radio-profile" {
+                    let radio = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                    }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                    let rchildren = radio.children_mut().as_mut().ok_or("no radio-profile")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| {
+                        !(n.name().value() == "radio-profile"
+                            && (segs.len() == 5
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[5].as_str())))
+                    });
+                    if rchildren.nodes().len() == before {
+                        return Err("radio-profile not found".into());
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete ap <name> radio <band> [ssid <profile> | radio-profile [<name>]]".into());
             }
             if segs[2] == "ap-group" {
                 let children = ap.children_mut().as_mut().ok_or("no ap-groups")?;
@@ -916,6 +1030,195 @@ pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
+
+fn quote_set_token(s: &str) -> String {
+    if s.is_empty()
+        || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '|')
+    {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn kdl_value_set_repr(v: &KdlValue) -> String {
+    match v {
+        KdlValue::String(s) => quote_set_token(s),
+        KdlValue::Bool(b) => b.to_string(),
+        KdlValue::Integer(i) => i.to_string(),
+        KdlValue::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn set_command_line(path: &[String], value: &str) -> String {
+    let path: Vec<String> = path.iter().map(|p| quote_set_token(p)).collect();
+    format!("set {} {}\n", path.join(" "), value)
+}
+
+fn emit_set_leaf(out: &mut String, parent: &[String], node: &KdlNode) -> Result<(), String> {
+    let mut path = parent.to_vec();
+    path.push(node.name().value().to_string());
+    let mut args = Vec::new();
+    let mut idx = 0usize;
+    while let Some(v) = node.get(idx) {
+        args.push(kdl_value_set_repr(v));
+        idx += 1;
+    }
+    if args.is_empty() {
+        return Err(format!("node '{}' has no value for display set", node.name().value()));
+    }
+    if node.name().value() == "uci" && args.len() >= 2 {
+        path.push(args[0].trim_matches('"').to_string());
+        out.push_str(&set_command_line(&path, &args[1..].join(" ")));
+    } else {
+        out.push_str(&set_command_line(&path, &args.join(" ")));
+    }
+    Ok(())
+}
+
+/// Render a KDL configuration document as CLI `set` statements.
+pub fn render_set_commands(text: &str) -> Result<String, String> {
+    let doc: KdlDocument = text.parse().map_err(|e| format!("config parse: {e}"))?;
+    let mut out = String::new();
+    for node in doc.nodes() {
+        match node.name().value() {
+            "site" => {
+                if let Some(name) = kdl_node_ident(node) {
+                    out.push_str(&set_command_line(
+                        &["site".to_string(), "name".to_string()],
+                        &quote_set_token(&name),
+                    ));
+                }
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        emit_set_leaf(&mut out, &["site".to_string()], child)?;
+                    }
+                }
+            }
+            "ssid-profiles" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "ssid-profile" {
+                            continue;
+                        }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["ssid-profile".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() {
+                                emit_set_leaf(&mut out, &parent, c)?;
+                            }
+                        }
+                    }
+                }
+            }
+            "radio-profiles" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "radio-profile" {
+                            continue;
+                        }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["radio-profile".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() {
+                                emit_set_leaf(&mut out, &parent, c)?;
+                            }
+                        }
+                    }
+                }
+            }
+            "vlans" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "vlan" {
+                            continue;
+                        }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["vlan".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() {
+                                emit_set_leaf(&mut out, &parent, c)?;
+                            }
+                        }
+                    }
+                }
+            }
+            "ap-groups" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "ap-group" {
+                            continue;
+                        }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["ap-group".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() {
+                                if c.name().value() == "radio" {
+                                    let band = c
+                                        .get(0)
+                                        .map(kdl_value_set_repr)
+                                        .unwrap_or_default();
+                                    let mut rparent = parent.clone();
+                                    rparent.push("radio".into());
+                                    rparent.push(band.trim_matches('"').to_string());
+                                    if let Some(rcs) = c.children() {
+                                        for rc in rcs.nodes() {
+                                            emit_set_leaf(&mut out, &rparent, rc)?;
+                                        }
+                                    }
+                                } else {
+                                    emit_set_leaf(&mut out, &parent, c)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "ap" => {
+                let Some(ident) = kdl_node_ident(node) else { continue };
+                let parent = vec!["ap".to_string(), ident];
+                if let Some(cs) = node.children() {
+                    for c in cs.nodes() {
+                        if c.name().value() == "radio" {
+                            let band = c.get(0).map(kdl_value_set_repr).unwrap_or_default();
+                            let mut rparent = parent.clone();
+                            rparent.push("radio".into());
+                            rparent.push(band.trim_matches('"').to_string());
+                            if let Some(rcs) = c.children() {
+                                for rc in rcs.nodes() {
+                                    emit_set_leaf(&mut out, &rparent, rc)?;
+                                }
+                            }
+                        } else {
+                            emit_set_leaf(&mut out, &parent, c)?;
+                        }
+                    }
+                }
+            }
+            "ssid-profile" | "radio-profile" | "vlan" | "ap-group" => {
+                let root = node.name().value().to_string();
+                let Some(ident) = kdl_node_ident(node) else { continue };
+                let parent = vec![root, ident];
+                if let Some(cs) = node.children() {
+                    for c in cs.nodes() {
+                        emit_set_leaf(&mut out, &parent, c)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
 
 pub fn unified_diff(old: &str, new: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
@@ -1511,7 +1814,6 @@ mod tests {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
 
     const BASE: &str = r#"site "lab" {
-    country "NL"
 }
 
 ssid-profiles {
@@ -1532,6 +1834,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "default" {
+        country "NL"
         radio "2g" {
             ssid "lab-psk"
         }
@@ -1589,7 +1892,6 @@ ap "ap1" {
     #[test]
     fn validation_rejects_bad_vlan_and_multi_profile_config() {
         let multi = r#"site "lab" {
-    country "NL"
 }
 
 vlans {
@@ -1611,6 +1913,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "g" {
+        country "NL"
         radio "5g" {
             ssid "p"
         }
@@ -1653,9 +1956,7 @@ ap "ap1" {
     #[test]
     fn set_delete_and_merge_preserve_comments_and_order() {
         let commented = r#"// top comment
-site "lab" {
-    // country comment
-    country "NL" // inline name
+site "lab" { // inline name
 }
 
 ssid-profiles {
@@ -1673,14 +1974,22 @@ ssid-profiles {
         assert!(updated.contains("site newlab"), "{updated}");
         assert!(updated.find("site ").unwrap() < updated.find("ssid-profiles").unwrap());
 
-        let added = set_config_path(&updated, "site.min-rate-2g", "12").unwrap();
-        assert!(added.contains("min-rate-2g 12"), "{added}");
-        let deleted = delete_config_path(&added, "site.min-rate-2g").unwrap();
-        assert!(!deleted.contains("min-rate-2g"));
+        let added = set_config_path(&updated, "radio-profile.rp.htmode", "HE80").unwrap();
+        assert!(added.contains("htmode HE80") || added.contains("htmode \"HE80\""), "{added}");
+        let added = set_config_path(&added, "radio-profile.rp.channel", "36").unwrap();
+        assert!(added.contains("channel 36"), "{added}");
+        let added = set_config_path(&added, "radio-profile.rp.min-rate", "12").unwrap();
+        assert!(added.contains("min-rate 12"), "{added}");
+        let deleted = delete_config_path(&added, "radio-profile.rp.min-rate").unwrap();
+        assert!(!deleted.contains("min-rate 12"));
         assert!(deleted.contains("// inline name"));
 
         let ap_mtu = set_config_path(BASE, "ap.ap1.mtu", "1650").unwrap();
         assert!(ap_mtu.contains("mtu 1650"), "{ap_mtu}");
+        let group_rp = set_config_path(BASE, "ap-group.default.radio.2g.radio-profile", "rp2").unwrap();
+        assert!(group_rp.contains("radio-profile rp2") || group_rp.contains("radio-profile \"rp2\""), "{group_rp}");
+        let group_country = set_config_path(BASE, "ap-group.default.country", "DE").unwrap();
+        assert!(group_country.contains("country \"DE\"") || group_country.contains("country DE"), "{group_country}");
         let nested = set_config_path(BASE, "ap.ap1.uci.system.led_blue.default", "\"0\"").unwrap();
         assert!(nested.contains("system.led_blue.default"), "{nested}");
         assert!(nested.contains("\"0\""), "{nested}");
@@ -1693,7 +2002,20 @@ ssid-profiles {
     }
 
     #[test]
-    fn render_kdl_emits_juniper_style_with_spacing() {
+    fn display_set_renders_cli_set_statements() {
+        let fleet = parse_fleet_text(BASE).unwrap();
+        let rendered = fleet::render_kdl(&fleet).unwrap();
+        let cmds = render_set_commands(&rendered).unwrap();
+        assert!(cmds.contains("set site name lab"), "{cmds}");
+        assert!(cmds.contains("set ssid-profile lab-psk ssid lab-ssid"), "{cmds}");
+        assert!(cmds.contains("set ap-group default country NL"), "{cmds}");
+        assert!(cmds.contains("set ap-group default radio 2g ssid lab-psk"), "{cmds}");
+        assert!(cmds.contains("set ap ap1 mgmt-ip 10.0.0.1"), "{cmds}");
+        assert!(cmds.contains("set ap ap1 ap-group default"), "{cmds}");
+    }
+
+    #[test]
+    fn render_kdl_emits_hierarchical_style_with_spacing() {
         let fleet = parse_fleet_text(BASE).unwrap();
         let kdl = fleet::render_kdl(&fleet).unwrap();
         assert!(kdl.contains("ap ap1 {"), "{kdl}");

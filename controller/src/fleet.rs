@@ -9,7 +9,8 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct FleetConfig {
     pub site: Site,
-    pub profiles: HashMap<String, ProfileConfig>,
+    pub radio_profiles: HashMap<String, RadioProfileConfig>,
+    pub ssid_profiles: HashMap<String, SsidProfileConfig>,
     pub vlans: HashMap<String, VlanConfig>,
     pub groups: HashMap<String, GroupConfig>,
     pub aps: Vec<ApConfig>,
@@ -29,16 +30,21 @@ pub struct VlanConfig {
 #[derive(Debug)]
 pub struct Site {
     pub name: String,
-    pub country: String,
-    /// Minimum legacy rate floor per band (Mbps). Everything below is removed
-    /// from basic+supported rates; also implies no 11b DSSS when >= 12.
-    /// Unset = leave the AP's defaults alone.
-    pub min_rate_2g: Option<u32>,
-    pub min_rate_5g: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
-pub struct ProfileConfig {
+pub struct RadioProfileConfig {
+    pub htmode: Option<String>,
+    pub txpower: Option<i32>,
+    pub channel: Option<u32>,
+    /// Minimum legacy rate floor (Mbps).
+    pub min_rate: Option<u32>,
+    /// Basic rate set floor (Mbps).
+    pub basic_rate: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SsidProfileConfig {
     pub ssid: String,
     pub encryption: String,
     /// How client traffic reaches the network:
@@ -46,7 +52,6 @@ pub struct ProfileConfig {
     ///   "vxlan" — plain VXLAN to controller (no IPsec)
     ///   "ipsec" — IPsec transport + VXLAN to controller
     pub tunnel_mode: String,
-    pub htmode: String,
     pub dtim_period: Option<u32>,
     pub key: String,
     pub radius_server: String,
@@ -66,6 +71,10 @@ pub struct GroupConfig {
     pub profiles_2g: Vec<String>,
     pub profiles_5g: Vec<String>,
     pub profiles_6g: Vec<String>,
+    pub radio_profile_2g: Option<String>,
+    pub radio_profile_5g: Option<String>,
+    pub radio_profile_6g: Option<String>,
+    pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
@@ -80,6 +89,10 @@ pub struct ApConfig {
     pub profiles_2g: Option<Vec<String>>,
     pub profiles_5g: Option<Vec<String>>,
     pub profiles_6g: Option<Vec<String>>,
+    pub radio_profile_2g: Option<String>,
+    pub radio_profile_5g: Option<String>,
+    pub radio_profile_6g: Option<String>,
+    pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
@@ -95,6 +108,11 @@ pub struct Binding {
     pub ifname: Option<String>,
     pub band: Option<String>,
     pub bss_index: Option<u32>,
+    pub htmode: Option<String>,
+    pub txpower: Option<i32>,
+    pub channel: Option<u32>,
+    pub min_rate: Option<u32>,
+    pub basic_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +135,25 @@ pub fn resolve_ap(
     ap: &ApConfig,
     discovered_radios: &[(String, String)], // (phy, band)
 ) -> Result<ResolvedAp, String> {
-    let country = fleet.site.country.clone();
+    let mut country = String::new();
+    for group_name in &ap.groups {
+        let group = fleet
+            .groups
+            .get(group_name)
+            .ok_or_else(|| format!("ap '{}': unknown ap-group '{group_name}'", ap.name))?;
+        if let Some(c) = &group.country {
+            country = c.clone();
+        }
+    }
+    if let Some(c) = &ap.country {
+        country = c.clone();
+    }
+    if country.trim().is_empty() {
+        return Err(format!(
+            "ap '{}': country required (set on ap or ap-group)",
+            ap.name
+        ));
+    }
     let mut bindings: Vec<Binding> = Vec::new();
 
     for (phy, band) in discovered_radios {
@@ -136,6 +172,7 @@ pub fn resolve_ap(
         };
         // Group defaults, then per-AP radio override.
         let mut list: Vec<String> = Vec::new();
+        let mut radio_profile_name: Option<String> = None;
         for group_name in &ap.groups {
             let group = fleet
                 .groups
@@ -150,6 +187,15 @@ pub fn resolve_ap(
             if !gl.is_empty() {
                 list = gl.clone();
             }
+            let grp = match band.as_str() {
+                "2g" => &group.radio_profile_2g,
+                "5g" => &group.radio_profile_5g,
+                "6g" => &group.radio_profile_6g,
+                _ => &None,
+            };
+            if grp.is_some() {
+                radio_profile_name = grp.clone();
+            }
         }
         let ap_override = match band.as_str() {
             "2g" => &ap.profiles_2g,
@@ -160,13 +206,36 @@ pub fn resolve_ap(
         if let Some(v) = ap_override {
             list = v.clone();
         }
+        let ap_rp = match band.as_str() {
+            "2g" => &ap.radio_profile_2g,
+            "5g" => &ap.radio_profile_5g,
+            "6g" => &ap.radio_profile_6g,
+            _ => &None,
+        };
+        if ap_rp.is_some() {
+            radio_profile_name = ap_rp.clone();
+        }
+        let radio_cfg = match &radio_profile_name {
+            Some(name) => Some(fleet.radio_profiles.get(name).ok_or_else(|| {
+                format!(
+                    "ap '{}': radio '{band}' references unknown radio-profile '{name}'",
+                    ap.name
+                )
+            })?),
+            None => None,
+        };
+        let htmode = radio_cfg.and_then(|r| r.htmode.clone());
+        let txpower = radio_cfg.and_then(|r| r.txpower);
+        let channel = radio_cfg.and_then(|r| r.channel);
+        let min_rate = radio_cfg.and_then(|r| r.min_rate);
+        let basic_rate = radio_cfg.and_then(|r| r.basic_rate);
         if list.is_empty() {
             continue;
         }
         if list.len() == 1 {
             let profile_name = &list[0];
             let profile_cfg = fleet
-                .profiles
+                .ssid_profiles
                 .get(profile_name)
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
             if profile_cfg.vlan.is_none() {
@@ -178,13 +247,18 @@ pub fn resolve_ap(
                     ifname: None,
                     band: None,
                     bss_index: None,
+                    htmode: htmode.clone(),
+                    txpower,
+                    channel,
+                    min_rate,
+                    basic_rate,
                 });
                 continue;
             }
         }
         for (idx, profile_name) in list.iter().enumerate() {
             let profile_cfg = fleet
-                .profiles
+                .ssid_profiles
                 .get(profile_name)
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
             let vlan = profile_cfg.vlan.ok_or_else(|| {
@@ -200,6 +274,11 @@ pub fn resolve_ap(
                     ifname: Some(ifname),
                     band: Some(band.clone()),
                     bss_index: Some(idx as u32),
+                    htmode: htmode.clone(),
+                    txpower,
+                    channel,
+                    min_rate,
+                    basic_rate,
                 });
             }
         }
@@ -254,6 +333,38 @@ fn node_field_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String>
     }
 }
 
+fn node_field_i32(node: &KdlNode, names: &[&str]) -> Result<Option<i32>, String> {
+    let Some(v) = node_field_value(node, names) else {
+        return Ok(None);
+    };
+    match v {
+        KdlValue::Integer(i) if *i >= i32::MIN as i128 && *i <= i32::MAX as i128 => Ok(Some(*i as i32)),
+        KdlValue::String(s) => s
+            .parse::<i32>()
+            .map(Some)
+            .map_err(|_| format!("node '{}': invalid integer '{s}'", node.name().value())),
+        _ => Err(format!("node '{}': expected integer", node.name().value())),
+    }
+}
+
+fn parse_radio_profile_node(node: &KdlNode) -> Result<(String, RadioProfileConfig), String> {
+    let name = node_arg_string(node, 0).ok_or("radio-profile missing name argument")?;
+    let htmode = node_field_string(node, &["htmode"]);
+    let txpower = node_field_i32(node, &["txpower"])?;
+    let channel = node_field_u32(node, &["channel"])?;
+    let min_rate = node_field_u32(node, &["min-rate"])?;
+    let basic_rate = node_field_u32(node, &["basic-rate"])?;
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "htmode" | "txpower" | "channel" | "min-rate" | "basic-rate" => {}
+                other => return Err(format!("radio-profile '{name}': unknown child node '{other}'")),
+            }
+        }
+    }
+    Ok((name, RadioProfileConfig { htmode, txpower, channel, min_rate, basic_rate }))
+}
+
 fn node_field_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
     let Some(v) = node_field_value(node, names) else {
         return Ok(None);
@@ -299,25 +410,36 @@ fn node_arg_strings(node: &KdlNode) -> Vec<String> {
     out
 }
 
-fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String> {
+fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
     let encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
     let tunnel_mode = node_field_string(node, &["tunnel-mode"]).unwrap_or_default();
-    let htmode = node_field_string(node, &["htmode"]).unwrap_or_default();
     let dtim_period = node_field_u32(node, &["dtim-period"])?;
     let key = node_field_string(node, &["key"]).unwrap_or_default();
     let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
+                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan" => {}
+                other => {
+                    return Err(format!(
+                        "ssid-profile '{name}': unknown child node '{other}'"
+                    ))
+                }
+            }
+        }
+    }
     Ok((
         name,
-        ProfileConfig {
+        SsidProfileConfig {
             ssid,
             encryption,
             tunnel_mode,
-            htmode,
             dtim_period,
             key,
             radius_server,
@@ -340,13 +462,24 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     ))
 }
 
-fn parse_radio_nodes(
-    node: &KdlNode,
-    owner: &str,
-) -> Result<(Option<Vec<String>>, Option<Vec<String>>, Option<Vec<String>>), String> {
-    let mut b2 = None;
-    let mut b5 = None;
-    let mut b6 = None;
+struct ParsedRadios {
+    profiles_2g: Option<Vec<String>>,
+    profiles_5g: Option<Vec<String>>,
+    profiles_6g: Option<Vec<String>>,
+    radio_profile_2g: Option<String>,
+    radio_profile_5g: Option<String>,
+    radio_profile_6g: Option<String>,
+}
+
+fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String> {
+    let mut out = ParsedRadios {
+        profiles_2g: None,
+        profiles_5g: None,
+        profiles_6g: None,
+        radio_profile_2g: None,
+        radio_profile_5g: None,
+        radio_profile_6g: None,
+    };
     if let Some(children) = node.children() {
         for child in children.nodes() {
             if child.name().value() != "radio" {
@@ -355,38 +488,69 @@ fn parse_radio_nodes(
             let band = node_arg_string(child, 0)
                 .ok_or_else(|| format!("{owner}: radio requires band argument"))?;
             let mut list = Vec::new();
+            let mut saw_ssid = false;
+            let mut radio_profile = None;
             if let Some(rchildren) = child.children() {
                 for snode in rchildren.nodes() {
-                    if snode.name().value() != "ssid" {
-                        return Err(format!(
-                            "{owner}: radio '{band}': unknown child '{}'",
-                            snode.name().value()
-                        ));
+                    match snode.name().value() {
+                        "ssid" => {
+                            let sname = node_arg_string(snode, 0)
+                                .ok_or_else(|| format!("{owner}: radio '{band}': ssid missing name"))?;
+                            saw_ssid = true;
+                            list.push(sname);
+                        }
+                        "radio-profile" => {
+                            let rp = node_arg_string(snode, 0).ok_or_else(|| {
+                                format!("{owner}: radio '{band}': radio-profile missing name")
+                            })?;
+                            radio_profile = Some(rp);
+                        }
+                        other => {
+                            return Err(format!(
+                                "{owner}: radio '{band}': unknown child '{other}'"
+                            ))
+                        }
                     }
-                    let sname = node_arg_string(snode, 0)
-                        .ok_or_else(|| format!("{owner}: radio '{band}': ssid missing name"))?;
-                    list.push(sname);
                 }
             }
             match band.as_str() {
-                "2g" => b2 = Some(list),
-                "5g" => b5 = Some(list),
-                "6g" => b6 = Some(list),
+                "2g" => {
+                    if saw_ssid {
+                        out.profiles_2g = Some(list);
+                    }
+                    out.radio_profile_2g = radio_profile;
+                }
+                "5g" => {
+                    if saw_ssid {
+                        out.profiles_5g = Some(list);
+                    }
+                    out.radio_profile_5g = radio_profile;
+                }
+                "6g" => {
+                    if saw_ssid {
+                        out.profiles_6g = Some(list);
+                    }
+                    out.radio_profile_6g = radio_profile;
+                }
                 other => return Err(format!("{owner}: unknown radio band '{other}'")),
             }
         }
     }
-    Ok((b2, b5, b6))
+    Ok(out)
 }
 
 fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
     let name = node_arg_string(node, 0).ok_or("ap-group missing name argument")?;
     let owner = format!("ap-group '{name}'");
-    let (r2, r5, r6) = parse_radio_nodes(node, &owner)?;
+    let radios = parse_radio_nodes(node, &owner)?;
     let mut group = GroupConfig {
-        profiles_2g: r2.unwrap_or_default(),
-        profiles_5g: r5.unwrap_or_default(),
-        profiles_6g: r6.unwrap_or_default(),
+        profiles_2g: radios.profiles_2g.unwrap_or_default(),
+        profiles_5g: radios.profiles_5g.unwrap_or_default(),
+        profiles_6g: radios.profiles_6g.unwrap_or_default(),
+        radio_profile_2g: radios.radio_profile_2g,
+        radio_profile_5g: radios.radio_profile_5g,
+        radio_profile_6g: radios.radio_profile_6g,
+        country: node_field_string(node, &["country"]),
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
         mtu: node_field_u32(node, &["mtu"])?,
         uci: HashMap::new(),
@@ -399,7 +563,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" => {}
+                "radio" | "ap-ipsec" | "mtu" | "country" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
@@ -414,7 +578,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let mtu = node_field_u32(node, &["mtu"])?;
     let floor = node_field_string(node, &["floor"]);
     let position = node_field_string(node, &["position"]);
-    let (r2, r5, r6) = parse_radio_nodes(node, &format!("ap '{name}'"))?;
+    let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
     if let Some(children) = node.children() {
@@ -430,7 +594,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
                 }
-                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" => {}
+                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -439,9 +603,13 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         name,
         mgmt_ip,
         groups,
-        profiles_2g: r2,
-        profiles_5g: r5,
-        profiles_6g: r6,
+        profiles_2g: radios.profiles_2g,
+        profiles_5g: radios.profiles_5g,
+        profiles_6g: radios.profiles_6g,
+        radio_profile_2g: radios.radio_profile_2g,
+        radio_profile_5g: radios.radio_profile_5g,
+        radio_profile_6g: radios.radio_profile_6g,
+        country: node_field_string(node, &["country"]),
         ap_ipsec,
         mtu,
         uci,
@@ -450,16 +618,18 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     })
 }
 
-/// Parse the KDL fleet configuration format (Juniper-style child statements).
+/// Parse the KDL fleet configuration format (hierarchical child statements).
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut site: Option<Site> = None;
-    let mut profiles = HashMap::new();
+    let mut ssid_profiles = HashMap::new();
+    let mut radio_profiles = HashMap::new();
     let mut vlans = HashMap::new();
     let mut groups = HashMap::new();
     let mut aps = Vec::new();
     let mut root_ap_nodes = Vec::new();
     let mut root_profile_nodes = Vec::new();
+    let mut root_radio_profile_nodes = Vec::new();
     let mut root_group_nodes = Vec::new();
     let mut root_vlan_nodes = Vec::new();
 
@@ -470,10 +640,26 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     return Err("duplicate site node".into());
                 }
                 let name = node_arg_string(node, 0).ok_or("site missing name")?;
-                let country = node_field_string(node, &["country"]).ok_or("site missing country")?;
-                let min_rate_2g = node_field_u32(node, &["min-rate-2g"])?;
-                let min_rate_5g = node_field_u32(node, &["min-rate-5g"])?;
-                site = Some(Site { name, country, min_rate_2g, min_rate_5g });
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        return Err(format!(
+                            "site: unknown child node '{}'",
+                            child.name().value()
+                        ));
+                    }
+                }
+                site = Some(Site { name });
+            }
+            "radio-profiles" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "radio-profile" {
+                            root_radio_profile_nodes.push(child);
+                        } else {
+                            return Err(format!("radio-profiles: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
             }
             "ssid-profiles" => {
                 if let Some(children) = node.children() {
@@ -510,16 +696,23 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
             }
             "ap" => root_ap_nodes.push(node),
             "ssid-profile" => root_profile_nodes.push(node),
+            "radio-profile" => root_radio_profile_nodes.push(node),
             "vlan" => root_vlan_nodes.push(node),
             "ap-group" => root_group_nodes.push(node),
             other => return Err(format!("unknown top-level node '{other}'")),
         }
     }
     let site = site.ok_or("missing site node")?;
+    for node in root_radio_profile_nodes {
+        let (name, rp) = parse_radio_profile_node(node)?;
+        if radio_profiles.insert(name.clone(), rp).is_some() {
+            return Err(format!("duplicate radio-profile '{name}'"));
+        }
+    }
     for node in root_profile_nodes {
         let (name, p) = parse_profile_node(node)?;
-        if profiles.insert(name.clone(), p).is_some() {
-            return Err(format!("duplicate profile '{name}'"));
+        if ssid_profiles.insert(name.clone(), p).is_some() {
+            return Err(format!("duplicate ssid-profile '{name}'"));
         }
     }
     for node in root_vlan_nodes {
@@ -537,7 +730,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { site, profiles, vlans, groups, aps })
+    Ok(FleetConfig { site, radio_profiles, ssid_profiles, vlans, groups, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -571,11 +764,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
     let mut site = KdlNode::new("site");
     site.push(KdlEntry::new(KdlValue::from(fleet.site.name.as_str())));
-    let mut sc = KdlDocument::new();
-    push_stmt_str(&mut sc, "country", &fleet.site.country);
-    push_stmt_opt_u32(&mut sc, "min-rate-2g", fleet.site.min_rate_2g);
-    push_stmt_opt_u32(&mut sc, "min-rate-5g", fleet.site.min_rate_5g);
-    site.set_children(sc);
     doc.nodes_mut().push(site);
 
     if !fleet.vlans.is_empty() {
@@ -607,13 +795,37 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         doc.nodes_mut().push(vlans);
     }
 
-    if !fleet.profiles.is_empty() {
-        let mut profiles = KdlNode::new("ssid-profiles");
-        let mut names: Vec<&String> = fleet.profiles.keys().collect();
+    if !fleet.radio_profiles.is_empty() {
+        let mut rps = KdlNode::new("radio-profiles");
+        let mut names: Vec<&String> = fleet.radio_profiles.keys().collect();
         names.sort();
         let mut children = KdlDocument::new();
         for name in names {
-            let p = &fleet.profiles[name];
+            let rp = &fleet.radio_profiles[name];
+            let mut n = KdlNode::new("radio-profile");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            let mut pc = KdlDocument::new();
+            push_stmt_opt_str(&mut pc, "htmode", &rp.htmode);
+            if let Some(t) = rp.txpower {
+                push_stmt(&mut pc, "txpower", KdlValue::from(t as i128));
+            }
+            push_stmt_opt_u32(&mut pc, "channel", rp.channel);
+            push_stmt_opt_u32(&mut pc, "min-rate", rp.min_rate);
+            push_stmt_opt_u32(&mut pc, "basic-rate", rp.basic_rate);
+            n.set_children(pc);
+            children.nodes_mut().push(n);
+        }
+        rps.set_children(children);
+        doc.nodes_mut().push(rps);
+    }
+
+    if !fleet.ssid_profiles.is_empty() {
+        let mut profiles = KdlNode::new("ssid-profiles");
+        let mut names: Vec<&String> = fleet.ssid_profiles.keys().collect();
+        names.sort();
+        let mut children = KdlDocument::new();
+        for name in names {
+            let p = &fleet.ssid_profiles[name];
             let mut n = KdlNode::new("ssid-profile");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut pc = KdlDocument::new();
@@ -621,9 +833,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_str(&mut pc, "encryption", &p.encryption);
             if !p.tunnel_mode.is_empty() {
                 push_stmt_str(&mut pc, "tunnel-mode", &p.tunnel_mode);
-            }
-            if !p.htmode.is_empty() {
-                push_stmt_str(&mut pc, "htmode", &p.htmode);
             }
             push_stmt_opt_u32(&mut pc, "dtim-period", p.dtim_period);
             if !p.key.is_empty() {
@@ -654,6 +863,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("ap-group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut gc = KdlDocument::new();
+            push_stmt_opt_str(&mut gc, "country", &g.country);
             if let Some(v) = g.ap_ipsec {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
             }
@@ -666,12 +876,12 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 un.push(KdlEntry::new(KdlValue::from(g.uci[k].as_str())));
                 gc.nodes_mut().push(un);
             }
-            for (band, list) in [
-                ("2g", &g.profiles_2g),
-                ("5g", &g.profiles_5g),
-                ("6g", &g.profiles_6g),
+            for (band, list, rp) in [
+                ("2g", &g.profiles_2g, &g.radio_profile_2g),
+                ("5g", &g.profiles_5g, &g.radio_profile_5g),
+                ("6g", &g.profiles_6g, &g.radio_profile_6g),
             ] {
-                if !list.is_empty() {
+                if !list.is_empty() || rp.is_some() {
                     let mut rn = KdlNode::new("radio");
                     rn.push(KdlEntry::new(KdlValue::from(band)));
                     let mut rc = KdlDocument::new();
@@ -679,6 +889,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                         let mut ssid = KdlNode::new("ssid");
                         ssid.push(KdlEntry::new(KdlValue::from(p.as_str())));
                         rc.nodes_mut().push(ssid);
+                    }
+                    if let Some(rp) = rp {
+                        let mut rpn = KdlNode::new("radio-profile");
+                        rpn.push(KdlEntry::new(KdlValue::from(rp.as_str())));
+                        rc.nodes_mut().push(rpn);
                     }
                     rn.set_children(rc);
                     gc.nodes_mut().push(rn);
@@ -698,6 +913,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
         let mut ac = KdlDocument::new();
         push_stmt_str(&mut ac, "mgmt-ip", &ap.mgmt_ip);
+        push_stmt_opt_str(&mut ac, "country", &ap.country);
         if let Some(v) = ap.ap_ipsec {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
         }
@@ -707,19 +923,26 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
-        for (band, list_opt) in [
-            ("2g", &ap.profiles_2g),
-            ("5g", &ap.profiles_5g),
-            ("6g", &ap.profiles_6g),
+        for (band, list_opt, rp_opt) in [
+            ("2g", &ap.profiles_2g, &ap.radio_profile_2g),
+            ("5g", &ap.profiles_5g, &ap.radio_profile_5g),
+            ("6g", &ap.profiles_6g, &ap.radio_profile_6g),
         ] {
-            if let Some(list) = list_opt {
+            if list_opt.is_some() || rp_opt.is_some() {
                 let mut rn = KdlNode::new("radio");
                 rn.push(KdlEntry::new(KdlValue::from(band)));
                 let mut rc = KdlDocument::new();
-                for p in list {
-                    let mut ssid = KdlNode::new("ssid");
-                    ssid.push(KdlEntry::new(KdlValue::from(p.as_str())));
-                    rc.nodes_mut().push(ssid);
+                if let Some(list) = list_opt {
+                    for p in list {
+                        let mut ssid = KdlNode::new("ssid");
+                        ssid.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                        rc.nodes_mut().push(ssid);
+                    }
+                }
+                if let Some(rp) = rp_opt {
+                    let mut rpn = KdlNode::new("radio-profile");
+                    rpn.push(KdlEntry::new(KdlValue::from(rp.as_str())));
+                    rc.nodes_mut().push(rpn);
                 }
                 rn.set_children(rc);
                 ac.nodes_mut().push(rn);
@@ -753,10 +976,52 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
     apply_fleet(&fleet, store)
 }
 
+fn effective_radio_profile_name(
+    fleet: &FleetConfig,
+    ap: &ApConfig,
+    band: &str,
+) -> Result<Option<String>, String> {
+    let mut name: Option<String> = None;
+    for gname in &ap.groups {
+        let g = fleet
+            .groups
+            .get(gname)
+            .ok_or_else(|| format!("ap '{}': unknown ap-group '{gname}'", ap.name))?;
+        let grp = match band {
+            "2g" => &g.radio_profile_2g,
+            "5g" => &g.radio_profile_5g,
+            "6g" => &g.radio_profile_6g,
+            _ => &None,
+        };
+        if grp.is_some() {
+            name = grp.clone();
+        }
+    }
+    let ap_rp = match band {
+        "2g" => &ap.radio_profile_2g,
+        "5g" => &ap.radio_profile_5g,
+        "6g" => &ap.radio_profile_6g,
+        _ => &None,
+    };
+    if ap_rp.is_some() {
+        name = ap_rp.clone();
+    }
+    if let Some(n) = &name {
+        if !fleet.radio_profiles.contains_key(n) {
+            return Err(format!(
+                "ap '{}': radio '{band}' references unknown radio-profile '{n}'",
+                ap.name
+            ));
+        }
+    }
+    Ok(name)
+}
+
 fn effective_ap_settings(
     fleet: &FleetConfig,
     ap: &ApConfig,
-) -> Result<(bool, u32, HashMap<String, String>), String> {
+) -> Result<(String, bool, u32, HashMap<String, String>), String> {
+    let mut country = String::new();
     let mut ap_ipsec = false;
     let mut mtu = 1500u32;
     let mut uci: HashMap<String, String> = HashMap::new();
@@ -765,6 +1030,9 @@ fn effective_ap_settings(
             .groups
             .get(gname)
             .ok_or_else(|| format!("ap '{}': unknown ap-group '{gname}'", ap.name))?;
+        if let Some(v) = &g.country {
+            country = v.clone();
+        }
         if let Some(v) = g.ap_ipsec {
             ap_ipsec = v;
         }
@@ -775,6 +1043,15 @@ fn effective_ap_settings(
             uci.insert(k.clone(), v.clone());
         }
     }
+    if let Some(v) = &ap.country {
+        country = v.clone();
+    }
+    if country.trim().is_empty() {
+        return Err(format!(
+            "ap '{}': country required (set on ap or ap-group)",
+            ap.name
+        ));
+    }
     if let Some(v) = ap.ap_ipsec {
         ap_ipsec = v;
     }
@@ -784,7 +1061,7 @@ fn effective_ap_settings(
     for (k, v) in &ap.uci {
         uci.insert(k.clone(), v.clone());
     }
-    Ok((ap_ipsec, mtu, uci))
+    Ok((country, ap_ipsec, mtu, uci))
 }
 
 /// Apply an already-parsed fleet config to the derived per-AP state. This does
@@ -833,15 +1110,30 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             .next()
             .unwrap_or_default();
 
-        let (eff_ipsec, eff_mtu, eff_uci) = effective_ap_settings(fleet, ap)?;
+        let (eff_country, eff_ipsec, eff_mtu, eff_uci) = effective_ap_settings(fleet, ap)?;
+        let min_rate_2g = effective_radio_profile_name(fleet, ap, "2g")?
+            .and_then(|n| fleet.radio_profiles.get(&n))
+            .and_then(|r| r.min_rate);
+        let min_rate_5g = effective_radio_profile_name(fleet, ap, "5g")?
+            .and_then(|n| fleet.radio_profiles.get(&n))
+            .and_then(|r| r.min_rate);
+        let basic_rate_2g = effective_radio_profile_name(fleet, ap, "2g")?
+            .and_then(|n| fleet.radio_profiles.get(&n))
+            .and_then(|r| r.basic_rate);
+        let basic_rate_5g = effective_radio_profile_name(fleet, ap, "5g")?
+            .and_then(|n| fleet.radio_profiles.get(&n))
+            .and_then(|r| r.basic_rate);
         // Store the fleet-level AP record (identity + effective policy, not hardware)
         let ap_entry = serde_json::json!({
             "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
+            "country": eff_country,
             "ap_ipsec": eff_ipsec,
             "mtu": eff_mtu,
-            "min_rate_2g": fleet.site.min_rate_2g,
-            "min_rate_5g": fleet.site.min_rate_5g,
+            "min_rate_2g": min_rate_2g,
+            "min_rate_5g": min_rate_5g,
+            "basic_rate_2g": basic_rate_2g,
+            "basic_rate_5g": basic_rate_5g,
             "uci": eff_uci,
             "floor": ap.floor,
             "position": ap.position,
@@ -857,9 +1149,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
         let resolved = resolve_ap(&fleet, ap, &discovered_radios)
             .map_err(|e| format!("ap {}: {e}", ap.name))?;
         for binding in &resolved.bindings {
-            let Some(profile_cfg) = fleet.profiles.get(&binding.profile) else {
+            let Some(profile_cfg) = fleet.ssid_profiles.get(&binding.profile) else {
                 return Err(format!(
-                    "ap {}: binding '{}'→'{}' references unknown profile",
+                    "ap {}: binding '{}'→'{}' references unknown ssid-profile",
                     resolved.name, binding.iface, binding.profile
                 ));
             };
@@ -870,7 +1162,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
             let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local_breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
             if let Some(vid) = profile_cfg.vlan {
-                let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
+                let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: ssid-profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
                 effective_mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
                 p.insert("vlan".into(), serde_json::json!(vid));
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
@@ -894,8 +1186,20 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
                 p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
-            if !profile_cfg.htmode.is_empty() {
-                p.insert("htmode".into(), serde_json::json!(profile_cfg.htmode));
+            if let Some(hm) = &binding.htmode {
+                p.insert("htmode".into(), serde_json::json!(hm));
+            }
+            if let Some(tp) = binding.txpower {
+                p.insert("txpower".into(), serde_json::json!(tp));
+            }
+            if let Some(ch) = binding.channel {
+                p.insert("channel".into(), serde_json::json!(ch));
+            }
+            if let Some(mr) = binding.min_rate {
+                p.insert("min_rate".into(), serde_json::json!(mr));
+            }
+            if let Some(br) = binding.basic_rate {
+                p.insert("basic_rate".into(), serde_json::json!(br));
             }
             if let Some(d) = profile_cfg.dtim_period {
                 p.insert("dtim_period".into(), serde_json::json!(d.to_string()));
@@ -926,7 +1230,6 @@ mod tests {
 
     // fleet.kdl declares only identity + policy; radios come from ap_info state
     const SAMPLE: &str = r#"site "lab" {
-    country "NL"
 }
 
 ssid-profiles {
@@ -946,6 +1249,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "default" {
+        country "NL"
         radio "2g" {
             ssid "lab-psk"
         }
@@ -997,7 +1301,6 @@ ap "test-ap" {
     }
 
     const MULTI_SAMPLE: &str = r#"site "lab" {
-    country "NL"
 }
 
 vlans {
@@ -1046,6 +1349,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "multi" {
+        country "NL"
         radio "2g" {
             ssid "local-2g"
             ssid "gre-2g"
@@ -1066,7 +1370,6 @@ ap "test-ap" {
     #[test]
     fn ap_group_settings_are_defaults_and_ap_overrides() {
         let kdl = r#"site "lab" {
-    country "NL"
 }
 
 ssid-profiles {
@@ -1079,6 +1382,7 @@ ssid-profiles {
 
 ap-groups {
     ap-group "g" {
+        country "NL"
         radio "2g" {
             ssid "p"
         }
@@ -1121,6 +1425,134 @@ ap "a2" {
         assert_eq!(a2["mtu"], 9000);
         assert_eq!(a2["ap_ipsec"], false);
         assert_eq!(a2["uci"]["system.led_blue.default"], "1");
+    }
+
+    #[test]
+    fn radio_profiles_and_country_resolve_with_ap_overrides() {
+        let kdl = r#"site "lab" {
+}
+
+radio-profiles {
+    radio-profile "rp2" {
+        htmode "HE40"
+        txpower 18
+        channel 6
+        min-rate 12
+        basic-rate 12
+    }
+    radio-profile "rp5" {
+        htmode "HE80"
+        txpower 20
+        channel 36
+        min-rate 24
+        basic-rate 24
+    }
+    radio-profile "rp5-ap" {
+        htmode "HE160"
+        channel 100
+    }
+}
+
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "p"
+            radio-profile "rp2"
+        }
+        radio "5g" {
+            ssid "p"
+            radio-profile "rp5"
+        }
+    }
+}
+
+ap "a1" {
+    mgmt-ip "10.0.0.1"
+    ap-group "g"
+}
+
+ap "a2" {
+    mgmt-ip "10.0.0.2"
+    ap-group "g"
+    country "DE"
+    radio "5g" {
+        radio-profile "rp5-ap"
+    }
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let discovered = vec![
+            ("phy0".to_string(), "2g".to_string()),
+            ("phy1".to_string(), "5g".to_string()),
+        ];
+        let a1 = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
+        let r1 = resolve_ap(&fleet, a1, &discovered).unwrap();
+        assert_eq!(r1.country, "NL");
+        let b2 = r1.bindings.iter().find(|b| b.iface == "default_radio0").unwrap();
+        assert_eq!(b2.htmode.as_deref(), Some("HE40"));
+        assert_eq!(b2.txpower, Some(18));
+        assert_eq!(b2.channel, Some(6));
+        assert_eq!(b2.min_rate, Some(12));
+        assert_eq!(b2.basic_rate, Some(12));
+        let b5 = r1.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
+        assert_eq!(b5.htmode.as_deref(), Some("HE80"));
+        assert_eq!(b5.txpower, Some(20));
+        assert_eq!(b5.channel, Some(36));
+
+        let a2 = fleet.aps.iter().find(|a| a.name == "a2").unwrap();
+        let r2 = resolve_ap(&fleet, a2, &discovered).unwrap();
+        assert_eq!(r2.country, "DE");
+        let a2_5g = r2.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
+        assert_eq!(a2_5g.htmode.as_deref(), Some("HE160"));
+        assert_eq!(a2_5g.channel, Some(100));
+        assert_eq!(a2_5g.txpower, None);
+
+        let store = Arc::new(StateStore::new("test"));
+        for (name, phy0, phy1) in [("a1", "phy0", "phy1"), ("a2", "phy0", "phy1")] {
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{name}"), field: "ap_info".into() },
+                serde_json::json!({"radios":[
+                    {"phy": phy0, "band": "2g"},
+                    {"phy": phy1, "band": "5g"}
+                ]}),
+                None,
+            );
+        }
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let a1_entry = store
+            .get(&StateKey::UserField { client: "ap:a1".into(), field: "fleet".into() }, now)
+            .unwrap();
+        assert_eq!(a1_entry["country"], "NL");
+        assert_eq!(a1_entry["min_rate_2g"], 12);
+        assert_eq!(a1_entry["min_rate_5g"], 24);
+        assert_eq!(a1_entry["basic_rate_2g"], 12);
+        assert_eq!(a1_entry["basic_rate_5g"], 24);
+        let a2_entry = store
+            .get(&StateKey::UserField { client: "ap:a2".into(), field: "fleet".into() }, now)
+            .unwrap();
+        assert_eq!(a2_entry["country"], "DE");
+
+        let missing_country = kdl.replace("country \"NL\"\n", "");
+        let fleet = parse_kdl(&missing_country).unwrap();
+        assert!(crate::config::validate_fleet(&fleet)
+            .unwrap_err()
+            .contains("country required"));
+        let bad_rp = kdl.replace("radio-profile \"rp2\" {", "radio-profile \"rp2x\" {");
+        let fleet = parse_kdl(&bad_rp).unwrap();
+        assert!(crate::config::validate_fleet(&fleet)
+            .unwrap_err()
+            .contains("unknown radio-profile"));
     }
 
     #[test]
@@ -1220,7 +1652,7 @@ ap "a2" {
             .profiles_5g
             .iter()
             .map(|name| {
-                let p = fleet.profiles.get(name).unwrap();
+                let p = fleet.ssid_profiles.get(name).unwrap();
                 let v = fleet.vlans.get(&p.vlan.unwrap().to_string()).unwrap();
                 v.tunnel_mode.clone()
             })
