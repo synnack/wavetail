@@ -135,15 +135,15 @@ profiles {
 }
 
 // --- AP groups ---
-groups {
-    group "default" {
+ap-groups {
+    ap-group "default" {
         band-2g "lab-psk-2g"
         band-5g "lab-psk-5g"
         binding "eap_radio1" {
             profile "lab-eap"
         }
     }
-    group "dev-multimode" {
+    ap-group "dev-multimode" {
         radio "2g" {
             ssid "dev-local-2g"
             ssid "dev-vxlan-2g"
@@ -163,7 +163,7 @@ ap "u6plus-01" {
     mgmt-ip "10.255.5.43"
     mtu 9000
     ap-ipsec #false
-    group "dev-multimode"
+    ap-group "dev-multimode"
     // AP-specific extras (generic uci relay — hardware knobs live here)
     uci "system.led_blue.default" "0"
     uci "system.led_white.default" "1"
@@ -172,11 +172,11 @@ ap "u6plus-01" {
 ap "cudy-00" {
     mgmt-ip "10.255.5.193"
     ap-ipsec #false
-    group "default"
+    ap-group "default"
 }
 
 ap "cudy-01" {
     mgmt-ip "10.255.5.194"
     ap-ipsec #false
-    group "default"
+    ap-group "default"
 }

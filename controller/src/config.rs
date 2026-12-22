@@ -574,12 +574,12 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
             set_kdl_property(node, &segs[2], raw)
         }
-        "group" => {
+        "ap-group" => {
             if segs.len() < 3 {
-                return Err("usage: set group <name> <property> <value>".into());
+                return Err("usage: set ap-group <name> <property> <value>".into());
             }
             if segs.len() >= 4 && segs[2] == "binding" {
-                let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
+                let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
                 if segs.len() == 4 {
                     ensure_binding(node, &segs[3])?;
                     return Ok(());
@@ -588,13 +588,13 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     let b = ensure_binding(node, &segs[3])?;
                     return set_kdl_property(b, &segs[4], raw);
                 }
-                return Err("usage: set group <name> binding <iface> <property> <value>".into());
+                return Err("usage: set ap-group <name> binding <iface> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
+            let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
             let prop = &segs[2];
             if prop == "radio" {
                 if segs.len() < 4 {
-                    return Err("usage: set group <name> radio <2g|5g|6g> <comma-separated ssids>".into());
+                    return Err("usage: set ap-group <name> radio <2g|5g|6g> <comma-separated ssids>".into());
                 }
                 let band = &segs[3];
                 if !matches!(band.as_str(), "2g" | "5g" | "6g") {
@@ -686,17 +686,17 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set ap <name> binding <iface> <property> <value>".into());
             }
             let ap = ensure_root_ap(doc, &segs[1])?;
-            if segs[2] == "group" {
+            if segs[2] == "ap-group" {
                 if segs.len() != 3 {
-                    return Err("usage: set ap <name> group <group>".into());
+                    return Err("usage: set ap <name> ap-group <group>".into());
                 }
                 let group = raw.trim().trim_matches('"').trim_matches('\'');
                 let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
                 if !children.nodes().iter().any(|n| {
-                    n.name().value() == "group"
+                    n.name().value() == "ap-group"
                         && n.get(0).and_then(|v| v.as_string()) == Some(group)
                 }) {
-                    let mut g = new_kdl_node("group");
+                    let mut g = new_kdl_node("ap-group");
                     g.push(KdlEntry::new(KdlValue::from(group)));
                     push_kdl_child(children, g);
                 }
@@ -727,11 +727,11 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
         }
-        "profile" | "vlan" | "group" => {
+        "profile" | "vlan" | "ap-group" => {
             let (container, child) = match first {
                 "profile" => ("profiles", "profile"),
                 "vlan" => ("vlans", "vlan"),
-                _ => ("groups", "group"),
+                _ => ("ap-groups", "ap-group"),
             };
             if segs.len() < 2 {
                 return Err(format!("usage: delete {first} <name> [<property>]"));
@@ -777,7 +777,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
             if segs.len() >= 3 && segs[2] == "radio" {
                 if segs.len() < 4 {
-                    return Err("usage: delete group <name> radio <band>".into());
+                    return Err("usage: delete ap-group <name> radio <band>".into());
                 }
                 let band = &segs[3];
                 let children = node.children_mut().as_mut().ok_or("no children")?;
@@ -808,7 +808,7 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     }
                     return Ok(());
                 }
-                return Err("usage: delete group <name> radio <band>[.ssid.<profile>]".into());
+                return Err("usage: delete ap-group <name> radio <band> [ssid <profile>]".into());
             }
             remove_kdl_property(node, &segs[2])
         }
@@ -845,24 +845,24 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
-            if segs[2] == "group" {
-                let children = ap.children_mut().as_mut().ok_or("no groups")?;
+            if segs[2] == "ap-group" {
+                let children = ap.children_mut().as_mut().ok_or("no ap-groups")?;
                 if segs.len() == 3 {
-                    children.nodes_mut().retain(|n| n.name().value() != "group");
+                    children.nodes_mut().retain(|n| n.name().value() != "ap-group");
                     return Ok(());
                 }
                 if segs.len() == 4 {
                     let before = children.nodes().len();
                     children.nodes_mut().retain(|n| {
-                        !(n.name().value() == "group"
+                        !(n.name().value() == "ap-group"
                             && n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
                     });
                     if children.nodes().len() == before {
-                        return Err(format!("group '{}' not found", segs[3]));
+                        return Err(format!("ap-group '{}' not found", segs[3]));
                     }
                     return Ok(());
                 }
-                return Err("usage: delete ap <name> group [<group>]".into());
+                return Err("usage: delete ap <name> ap-group [<group>]".into());
             }
             if segs[2] == "binding" {
                 let children = ap.children_mut().as_mut().ok_or("no bindings")?;
@@ -1517,8 +1517,8 @@ profiles {
     }
 }
 
-groups {
-    group "default" {
+ap-groups {
+    ap-group "default" {
         band-2g "lab-psk"
         band-5g "lab-psk"
     }
@@ -1526,7 +1526,7 @@ groups {
 
 ap "ap1" {
     mgmt-ip "10.0.0.1"
-    group "default"
+    ap-group "default"
 }
 "#;
 
@@ -1592,8 +1592,8 @@ profiles {
     }
 }
 
-groups {
-    group "g" {
+ap-groups {
+    ap-group "g" {
         radio "5g" {
             ssid "p"
         }
@@ -1602,7 +1602,7 @@ groups {
 
 ap "ap1" {
     mgmt-ip "10.0.0.1"
-    group "g"
+    ap-group "g"
 }
 "#;
         assert!(parse_fleet_text(multi).is_ok());
@@ -1678,7 +1678,7 @@ profiles {
         assert!(kdl.contains("ap ap1 {"), "{kdl}");
         assert!(kdl.contains("\n    mgmt-ip "), "{kdl}");
         assert!(!kdl.contains("mgmt-ip="), "{kdl}");
-        assert!(kdl.contains("\n    group default\n"), "{kdl}");
+        assert!(kdl.contains("\n    ap-group default\n"), "{kdl}");
         // render is stable and parseable
         let reparsed = parse_fleet_text(&kdl).unwrap();
         assert_eq!(reparsed.aps[0].mgmt_ip, "10.0.0.1");

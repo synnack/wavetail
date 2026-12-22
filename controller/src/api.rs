@@ -832,15 +832,15 @@ profiles {
     }
 }
 
-groups {
-    group "g" {
+ap-groups {
+    ap-group "g" {
         band-2g "p"
     }
 }
 
 ap "ap1" {
     mgmt-ip "10.0.0.1"
-    group "g"
+    ap-group "g"
 }
 "#;
 

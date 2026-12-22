@@ -425,7 +425,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "group" => {
+                "ap-group" => {
                     if let Some(g) = node_arg_string(child, 0) {
                         groups.push(g);
                     }
@@ -501,13 +501,13 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     }
                 }
             }
-            "groups" => {
+            "ap-groups" => {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
-                        if child.name().value() == "group" {
+                        if child.name().value() == "ap-group" {
                             root_group_nodes.push(child);
                         } else {
-                            return Err(format!("groups: unknown child '{}'", child.name().value()));
+                            return Err(format!("ap-groups: unknown child '{}'", child.name().value()));
                         }
                     }
                 }
@@ -515,7 +515,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
             "ap" => root_ap_nodes.push(node),
             "profile" => root_profile_nodes.push(node),
             "vlan" => root_vlan_nodes.push(node),
-            "group" => root_group_nodes.push(node),
+            "ap-group" => root_group_nodes.push(node),
             other => return Err(format!("unknown top-level node '{other}'")),
         }
     }
@@ -664,13 +664,13 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     }
 
     if !fleet.groups.is_empty() {
-        let mut groups = KdlNode::new("groups");
+        let mut groups = KdlNode::new("ap-groups");
         let mut names: Vec<&String> = fleet.groups.keys().collect();
         names.sort();
         let mut children = KdlDocument::new();
         for name in names {
             let g = &fleet.groups[name];
-            let mut n = KdlNode::new("group");
+            let mut n = KdlNode::new("ap-group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut gc = KdlDocument::new();
             push_stmt_opt_str(&mut gc, "band-2g", &g.band_2g);
@@ -716,7 +716,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         for g in &ap.groups {
-            push_stmt_str(&mut ac, "group", g);
+            push_stmt_str(&mut ac, "ap-group", g);
         }
         let mut uci_keys: Vec<&String> = ap.uci.keys().collect();
         uci_keys.sort();
@@ -905,8 +905,8 @@ profiles {
     }
 }
 
-groups {
-    group "default" {
+ap-groups {
+    ap-group "default" {
         band-2g "lab-psk"
         band-5g "lab-psk"
         binding "eap_radio1" {
@@ -917,7 +917,7 @@ groups {
 
 ap "test-ap" {
     mgmt-ip "10.0.0.1"
-    group "default"
+    ap-group "default"
 }
 "#;
 
@@ -1006,8 +1006,8 @@ profiles {
     }
 }
 
-groups {
-    group "multi" {
+ap-groups {
+    ap-group "multi" {
         radio "2g" {
             ssid "local-2g"
             ssid "gre-2g"
@@ -1021,7 +1021,7 @@ groups {
 
 ap "test-ap" {
     mgmt-ip "10.0.0.1"
-    group "multi"
+    ap-group "multi"
 }
 "#;
 
