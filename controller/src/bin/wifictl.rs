@@ -31,7 +31,7 @@ fn usage() -> ! {
            configure                       interactive CLI (tab/? completion)\n\
            show configuration              show active fleet.toml (secrets unredacted)\n\
            show candidate                  show candidate config\n\
-           show | compare                  diff candidate vs active\n\
+           show diff                       diff candidate vs active\n\
            load override <file>            replace candidate from file\n\
            load merge <file>               merge file into candidate\n\
            commit [check] [comment TEXT] [confirmed MINUTES]\n\
@@ -102,7 +102,7 @@ fn split_args(line: &str) -> Vec<String> {
 fn complete_tokens(tokens: &[&str]) -> &'static [&'static str] {
     match tokens {
         [] => COMMANDS,
-        ["show"] => &["configuration", "candidate", "compare"],
+        ["show"] => &["configuration", "candidate", "diff", "compare"],
         ["show", "|"] => &["compare"],
         ["load"] => &["override", "merge"],
         ["commit"] => &["check", "comment", "confirmed"],
@@ -146,7 +146,7 @@ pub fn complete_line(line: &str) -> (String, Vec<String>) {
 fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
-        ["show"] => "show configuration | show candidate | show | compare".into(),
+        ["show"] => "show configuration | show candidate | show diff".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
         ["git"] => "git status | git log | git push | git pull".into(),
@@ -237,7 +237,7 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
             match rest {
                 [a] if a == "configuration" => print_config_value(cfg, "/v1/config/active", "config").await?,
                 [a] if a == "candidate" => print_config_value(cfg, "/v1/config/candidate", "config").await?,
-                [a] if a == "compare" => {
+                [a] if a == "diff" || a == "compare" => {
                     let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
                     print!("{}", v["diff"].as_str().unwrap_or(""));
                 }
@@ -245,7 +245,7 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                     let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
                     print!("{}", v["diff"].as_str().unwrap_or(""));
                 }
-                _ => return Err("usage: show configuration | show candidate | show | compare".into()),
+                _ => return Err("usage: show configuration | show candidate | show diff".into()),
             }
             return Ok(());
         }
@@ -599,6 +599,39 @@ impl LineEditor {
     fn end(&mut self) {
         self.cursor = self.buf.len();
     }
+    fn word_left(&mut self) {
+        let mut i = self.cursor;
+        while i > 0 && self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.cursor = i;
+    }
+    fn word_right(&mut self) {
+        let len = self.buf.len();
+        let mut i = self.cursor;
+        while i < len && self.buf[i].is_whitespace() {
+            i += 1;
+        }
+        while i < len && !self.buf[i].is_whitespace() {
+            i += 1;
+        }
+        self.cursor = i;
+    }
+    fn delete_word_back(&mut self) {
+        let end = self.cursor;
+        let mut i = end;
+        while i > 0 && self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.buf[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        self.buf.drain(i..end);
+        self.cursor = i;
+    }
 }
 
 fn redraw(prompt: &str, line: &str, cursor: usize) {
@@ -665,6 +698,10 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
                 ed.end();
                 redraw(prompt, &ed.text(), ed.cursor);
             }
+            23 => {
+                ed.delete_word_back();
+                redraw(prompt, &ed.text(), ed.cursor);
+            }
             127 | 8 => {
                 ed.backspace();
                 redraw(prompt, &ed.text(), ed.cursor);
@@ -689,10 +726,31 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
                 redraw(prompt, &ed.text(), ed.cursor);
             }
             27 => {
-                // Arrow/home/end/delete: CSI (ESC [) and SS3 (ESC O) forms.
+                // Arrow/home/end/delete: CSI (ESC [), SS3 (ESC O), and
+                // Alt-b/f word motion. CSI parameters handle Ctrl/Alt arrows
+                // such as ESC[1;5D and ESC[1;5C.
                 if let Some(kind) = read_byte()? {
                     if kind == b'[' || kind == b'O' {
-                        if let Some(code) = read_byte()? {
+                        let mut params = String::new();
+                        let mut code = None;
+                        loop {
+                            match read_byte()? {
+                                Some(c) if (0x40..=0x7e).contains(&c) => {
+                                    code = Some(c);
+                                    break;
+                                }
+                                Some(c) => params.push(c as char),
+                                None => break,
+                            }
+                        }
+                        if let Some(code) = code {
+                            let parts: Vec<u32> = params
+                                .split(';')
+                                .filter_map(|p| p.parse().ok())
+                                .collect();
+                            let first = parts.first().copied().unwrap_or(0);
+                            let modifier = parts.get(1).copied().unwrap_or(0);
+                            let word_motion = modifier == 5 || modifier == 3 || (first == 5 && modifier == 0);
                             match code {
                                 b'A' => {
                                     if !history.is_empty() {
@@ -711,23 +769,35 @@ fn read_interactive_line(prompt: &str, history: &[String]) -> std::io::Result<Op
                                         }
                                     }
                                 }
-                                b'C' => ed.right(),
-                                b'D' => ed.left(),
-                                b'H' => ed.home(),
-                                b'F' => ed.end(),
-                                b'1' | b'3' | b'4' | b'7' | b'8' => {
-                                    if let Some(b'~') = read_byte()? {
-                                        match code {
-                                            b'1' | b'7' => ed.home(),
-                                            b'4' | b'8' => ed.end(),
-                                            b'3' => ed.delete(),
-                                            _ => {}
-                                        }
+                                b'C' => {
+                                    if word_motion {
+                                        ed.word_right();
+                                    } else {
+                                        ed.right();
                                     }
                                 }
+                                b'D' => {
+                                    if word_motion {
+                                        ed.word_left();
+                                    } else {
+                                        ed.left();
+                                    }
+                                }
+                                b'H' => ed.home(),
+                                b'F' => ed.end(),
+                                b'~' => match first {
+                                    1 | 7 => ed.home(),
+                                    4 | 8 => ed.end(),
+                                    3 => ed.delete(),
+                                    _ => {}
+                                },
                                 _ => {}
                             }
                         }
+                    } else if kind == b'b' {
+                        ed.word_left();
+                    } else if kind == b'f' {
+                        ed.word_right();
                     }
                 }
                 redraw(prompt, &ed.text(), ed.cursor);
@@ -804,6 +874,8 @@ mod tests {
         assert!(cands.contains(&"confirm".to_string()));
         let (line, _) = complete_line("show conf");
         assert_eq!(line, "show configuration");
+        let (line, _) = complete_line("show dif");
+        assert_eq!(line, "show diff");
         let (line, _) = complete_line("load over");
         assert_eq!(line, "load override");
         let (line, cands) = complete_line("git pu");
@@ -860,5 +932,23 @@ mod tests {
         ed.end();
         ed.backspace();
         assert_eq!(ed.text(), ">show co");
+    }
+
+    #[test]
+    fn line_editor_supports_word_motion_and_ctrl_w() {
+        let mut ed = LineEditor::default();
+        ed.set("show configuration now");
+        ed.word_left();
+        assert_eq!(ed.cursor, 19);
+        ed.word_left();
+        assert_eq!(ed.cursor, 5);
+        ed.word_right();
+        assert_eq!(ed.cursor, 18);
+        ed.end();
+        ed.delete_word_back();
+        assert_eq!(ed.text(), "show configuration ");
+        ed.set("one two three");
+        ed.delete_word_back();
+        assert_eq!(ed.text(), "one two ");
     }
 }
