@@ -284,6 +284,11 @@ pub fn ccmp_encrypt(
 /// Decrypt a protected 802.11 QoS data frame (3-address, CCMP-128).
 /// Returns the decrypted LLC/SNAP payload if the MIC verifies.
 pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+    ccmp_decrypt_pn(tk, frame).map(|(pt, _pn)| pt)
+}
+
+/// Like [`ccmp_decrypt`], also returning the 48-bit PN for replay checks.
+pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'static str> {
     if frame.len() < 24 + 8 + 8 {
         return Err("short frame");
     }
@@ -322,6 +327,12 @@ pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str
     let pn3 = ccmp[5];
     let pn4 = ccmp[6];
     let pn5 = ccmp[7];
+    let pn: u64 = ((pn5 as u64) << 40)
+        | ((pn4 as u64) << 32)
+        | ((pn3 as u64) << 24)
+        | ((pn2 as u64) << 16)
+        | ((pn1 as u64) << 8)
+        | (pn0 as u64);
 
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
     let mut nonce = [0u8; 13];
@@ -418,7 +429,7 @@ pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str
     if expected != mic {
         return Err("mic mismatch");
     }
-    Ok(plaintext)
+    Ok((plaintext, pn))
 }
 
 /// Build a complete encrypted QoS data frame (downlink AP → client).
