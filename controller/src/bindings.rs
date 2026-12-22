@@ -93,3 +93,15 @@ fn tunnel_setup_matches_single_controller_datapath() {
     // fdb del needs 'self' or the kernel silently no-ops
     assert!(script.contains(r#"dst "$dst" self"#), "fdb del must pass self");
 }
+
+#[test]
+fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
+    // The bridge MTU does not propagate to its port eth0; apply_mtu must
+    // set eth0's device MTU too or >1500 frames (TLS ClientHello + ESP,
+    // VXLAN + ESP) are dropped after a reboot. The agent also bounds its
+    // HTTPS socket MSS so the handshake survives a 1500-MTU underlay
+    // before the desired-state MTU has been applied.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("uci set network.eth0.mtu=%d"), "apply_mtu must set eth0 MTU");
+    assert!(src.contains("TCP_MAXSEG"), "HTTPS socket must bound TCP MSS");
+}

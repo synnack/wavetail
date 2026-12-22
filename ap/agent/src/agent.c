@@ -22,6 +22,7 @@
 #include <sys/select.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -697,6 +698,11 @@ static char *https_request(const char *url, const char *method, const char *path
 	for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
 		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (sfd < 0) continue;
+		/* Keep TLS handshake segments below a 1500-MTU underlay so a
+		 * large ClientHello (OpenSSL PQ key share) can still reach the
+		 * controller before the underlay MTU has been applied. */
+		int mss = 1400;
+		setsockopt(sfd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss));
 		int fl = fcntl(sfd, F_GETFL, 0);
 		fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
 		int rc = connect(sfd, ai->ai_addr, ai->ai_addrlen);
@@ -1104,13 +1110,19 @@ static void apply_mtu(int mtu)
 	if (mtu < 1500 || mtu > 9000)
 		return;
 	/* netifd owns interfaces: underlay device section (br-lan, holds eth0)
-	 * gets the tunnel-overhead headroom; br100 (client side) stays 1500. */
+	 * gets the tunnel-overhead headroom; br100 (client side) stays 1500.
+	 * The bridge's MTU does not propagate to its port eth0, so the port
+	 * needs its own device section — otherwise frames >1500 (e.g. a TLS
+	 * ClientHello + ESP) are dropped on eth0 after a reboot. */
 	snprintf(cmd, sizeof(cmd),
 		"uci set network.@device[0].mtu=%d; "
+		"uci set network.eth0=device; "
+		"uci set network.eth0.name=eth0; "
+		"uci set network.eth0.mtu=%d; "
 		"uci set network.br100.mtu=1500 2>/dev/null; "
 		"uci commit network; "
 		"/sbin/service network reload 2>/dev/null",
-		mtu);
+		mtu, mtu);
 	int rc = system(cmd);
 	fprintf(stderr, "mtu=%d apply rc=%d\n", mtu, rc);
 }
