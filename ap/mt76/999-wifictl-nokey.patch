@@ -1,5 +1,5 @@
 diff --git a/mac80211.c b/mac80211.c
-index 084d9cc..f775563 100644
+index 084d9cc..78cd6fe 100644
 --- a/mac80211.c
 +++ b/mac80211.c
 @@ -4,6 +4,7 @@
@@ -10,7 +10,7 @@ index 084d9cc..f775563 100644
  #include "mt76.h"
  
  #define CHAN2G(_idx, _freq) {			\
-@@ -1511,6 +1512,94 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+@@ -1511,6 +1512,90 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
  	ieee80211_sta_ps_transition(sta, ps);
  }
  
@@ -57,8 +57,6 @@ index 084d9cc..f775563 100644
 +		ether_addr_copy(eth->h_source, hdr->addr2);
 +		eth->h_proto = htons(WIFICTL_ETH_P);
 +		skb_copy_bits(skb, off, eth + 1, len);
-+		skb_set_hash(nskb, dev->wifictl_rps_seq++ * 0x9e3779b9u,
-+			     PKT_HASH_TYPE_L4);
 +		nskb->dev = ndev;
 +		eth_type_trans(nskb, ndev);
 +		netif_rx(nskb);
@@ -93,8 +91,6 @@ index 084d9cc..f775563 100644
 +		p[8] = len >> 8;
 +		p[9] = len & 0xff;
 +		skb_copy_bits(skb, off + pos, p + WIFICTL_FRAG_HDR_LEN, chunk);
-+		skb_set_hash(nskb, dev->wifictl_rps_seq++ * 0x9e3779b9u,
-+			     PKT_HASH_TYPE_L4);
 +		nskb->dev = ndev;
 +		eth_type_trans(nskb, ndev);
 +		netif_rx(nskb);
@@ -105,7 +101,7 @@ index 084d9cc..f775563 100644
  void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  		      struct napi_struct *napi)
  {
-@@ -1523,10 +1612,14 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1523,10 +1608,14 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  	while ((skb = __skb_dequeue(frames)) != NULL) {
  		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
  
@@ -123,7 +119,7 @@ index 084d9cc..f775563 100644
  
  		/* subsequent amsdu frames */
  		while (nskb) {
-@@ -1534,8 +1627,12 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1534,8 +1623,12 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  			nskb = nskb->next;
  			skb->next = NULL;
  
@@ -139,7 +135,7 @@ index 084d9cc..f775563 100644
  	}
  	spin_unlock(&dev->rx_lock);
 diff --git a/mt76.h b/mt76.h
-index 273f38e..e2020bf 100644
+index 273f38e..50ff4f8 100644
 --- a/mt76.h
 +++ b/mt76.h
 @@ -33,6 +33,14 @@
@@ -157,14 +153,13 @@ index 273f38e..e2020bf 100644
  #define MT_MAX_NON_AQL_PKT	16
  #define MT_TXQ_FREE_THR		32
  
-@@ -958,6 +966,10 @@ struct mt76_dev {
+@@ -958,6 +966,9 @@ struct mt76_dev {
  
  	struct net_device *napi_dev;
  	struct net_device *tx_napi_dev;
 +	struct net_device *wifictl_netdev;
 +	bool wifictl_nokey;
 +	u16 wifictl_frag_id;
-+	u32 wifictl_rps_seq;
  	spinlock_t rx_lock;
  	struct napi_struct napi[__MT_RXQ_MAX];
  	struct sk_buff_head rx_skb[__MT_RXQ_MAX];
