@@ -161,14 +161,23 @@ pub fn ccmp_encrypt_fc(
     plaintext: &[u8],
 ) -> Vec<u8> {
     let len_a: u16 = 24;
+    // 802.11-2016 CCMP AAD: mask Retry/PwrMgmt/MoreData, clear subtype
+    // bits 4-6 for non-management frames, clear Order for QoS, set Protected.
+    let mut mask_fc = fc & !0x3800;
+    if (fc & 0x000c) != 0 {
+        mask_fc &= !0x0070;
+    }
+    mask_fc &= !0x8000;
+    mask_fc |= 0x4000;
     let mut aad = Vec::with_capacity(26);
     aad.extend_from_slice(&len_a.to_be_bytes());
-    aad.extend_from_slice(&fc.to_le_bytes());
+    aad.extend_from_slice(&mask_fc.to_le_bytes());
     aad.extend_from_slice(a1);
     aad.extend_from_slice(a2);
     aad.extend_from_slice(a3);
-    aad.extend_from_slice(&sc.to_le_bytes());
-    aad.push(qos_tid);
+    // Sequence Number is masked to zero in the AAD; only fragment number stays.
+    aad.extend_from_slice(&(sc & 0x000f).to_le_bytes());
+    aad.push(qos_tid & 0x0f);
     aad.push(0);
 
     // nonce = priority || A2 || PN (13 bytes, matching mac80211's b_0[1..14])
@@ -345,10 +354,17 @@ pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'
     nonce[11] = pn1;
     nonce[12] = pn0;
 
-    // AAD: 2-byte length || masked FC || A1 || A2 || A3 || SC || [QoS]
-    // FC mask: Retry (0x0800), PwrMgmt (0x1000), MoreData (0x2000) cleared;
-    // Protected bit set.
-    let fc_masked = (fc & !0x3800) | 0x4000;
+    // AAD: 2-byte length || masked FC || A1 || A2 || A3 || masked SC || [QoS]
+    // FC mask: Retry/PwrMgmt/MoreData cleared; subtype bits 4-6 cleared for
+    // non-management frames; Order cleared for QoS; Protected set. SC keeps
+    // only the fragment number (sequence number masked to zero). QoS keeps
+    // only the TID in byte 0 (byte 1 zero).
+    let mut fc_masked = fc & !0x3800;
+    if (fc & 0x000c) != 0 {
+        fc_masked &= !0x0070;
+    }
+    fc_masked &= !0x8000;
+    fc_masked |= 0x4000;
     let aad_len: u16 = if qos { 24 } else { 22 };
     let mut aad = Vec::with_capacity(2 + aad_len as usize);
     aad.extend_from_slice(&aad_len.to_be_bytes());
@@ -356,9 +372,10 @@ pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'
     aad.extend_from_slice(a1);
     aad.extend_from_slice(a2);
     aad.extend_from_slice(a3);
-    aad.extend_from_slice(&sc.to_le_bytes());
+    aad.extend_from_slice(&(sc & 0x000f).to_le_bytes());
     if qos {
-        aad.extend_from_slice(&qos_ctl.to_le_bytes());
+        aad.push((qos_ctl & 0x000f) as u8);
+        aad.push(0);
     }
 
     let ct = &frame[hdr_len + 8..frame.len() - 8];
@@ -442,11 +459,24 @@ pub fn build_downlink_frame(
     dst: &[u8; 6],
     payload: &[u8],
 ) -> Vec<u8> {
-    // 802.11 header: FC, Dur, A1=STA, A2=BSSID, A3=src(DA), SeqCtl, QoS
-    let fc: u16 = 0x0288; // QoS data, To DS=0 From DS=0 for the header we emit...
-    // Actually AP→client uses To DS=0, From DS=1 → but the *outer* frame we build
-    // must match what the client expects: addr1=STA (recipient), addr2=BSSID,
-    // addr3=source. FC = data QoS, protected set after encryption.
+    build_downlink_frame_qos(tk, pn, bssid, sta, src, dst, 0, 0, payload)
+}
+
+/// Like [`build_downlink_frame`], with an explicit sequence-control field
+/// and QoS TID. The controller owns both the PN and the sequence number for
+/// split-MAC downlink frames so the CCMP AAD matches what the client sees.
+#[allow(clippy::too_many_arguments)]
+pub fn build_downlink_frame_qos(
+    tk: &[u8; 16],
+    pn: u64,
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    src: &[u8; 6],
+    _dst: &[u8; 6],
+    sc: u16,
+    tid: u8,
+    payload: &[u8],
+) -> Vec<u8> {
     let fc: u16 = 0x4288;
     let mut hdr = Vec::with_capacity(26);
     hdr.extend_from_slice(&fc.to_le_bytes());
@@ -454,8 +484,8 @@ pub fn build_downlink_frame(
     hdr.extend_from_slice(sta); // A1
     hdr.extend_from_slice(bssid); // A2
     hdr.extend_from_slice(src); // A3
-    hdr.extend_from_slice(&[0x00, 0x00]); // seq ctl
-    hdr.extend_from_slice(&[0x00, 0x00]); // QoS control (tid 0)
+    hdr.extend_from_slice(&sc.to_le_bytes()); // seq ctl
+    hdr.extend_from_slice(&[(tid & 0x0f), 0x00]); // QoS control
 
     // LLC/SNAP for the payload
     let mut body = Vec::with_capacity(8 + payload.len());
@@ -463,15 +493,11 @@ pub fn build_downlink_frame(
     body.extend_from_slice(&payload[..2]); // ethertype from caller payload
     body.extend_from_slice(&payload[2..]);
 
-    // a3 for the AAD should be the DA (addr3) = src; sc=0
     let mut a3 = [0u8; 6];
     a3.copy_from_slice(src);
 
-    let enc = ccmp_encrypt(tk, pn, bssid, 0, sta, &a3, 0, &body);
+    let enc = ccmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, &body);
     let mut frame = hdr;
-    // set the Protected bit in the emitted FC
-    frame[0] = 0x88;
-    frame[1] = 0x42;
     frame.extend_from_slice(&enc);
     frame
 }
@@ -603,7 +629,23 @@ pub fn build_downlink_frame_gcmp(
     bssid: &[u8; 6],
     sta: &[u8; 6],
     src: &[u8; 6],
+    dst: &[u8; 6],
+    payload: &[u8],
+) -> Vec<u8> {
+    build_downlink_frame_gcmp_qos(tk, pn, bssid, sta, src, dst, 0, 0, payload)
+}
+
+/// GCMP downlink frame with explicit sequence-control field and QoS TID.
+#[allow(clippy::too_many_arguments)]
+pub fn build_downlink_frame_gcmp_qos(
+    tk: &[u8; 16],
+    pn: u64,
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    src: &[u8; 6],
     _dst: &[u8; 6],
+    sc: u16,
+    tid: u8,
     payload: &[u8],
 ) -> Vec<u8> {
     let mut hdr = Vec::with_capacity(26);
@@ -612,8 +654,8 @@ pub fn build_downlink_frame_gcmp(
     hdr.extend_from_slice(sta);
     hdr.extend_from_slice(bssid);
     hdr.extend_from_slice(src);
-    hdr.extend_from_slice(&[0x00, 0x00]);
-    hdr.extend_from_slice(&[0x00, 0x00]);
+    hdr.extend_from_slice(&sc.to_le_bytes());
+    hdr.extend_from_slice(&[(tid & 0x0f), 0x00]);
 
     let mut body = Vec::with_capacity(8 + payload.len());
     body.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
@@ -623,10 +665,8 @@ pub fn build_downlink_frame_gcmp(
     let mut a3 = [0u8; 6];
     a3.copy_from_slice(src);
 
-    let enc = gcmp_encrypt(tk, pn, bssid, 0, sta, &a3, 0, &body);
+    let enc = gcmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, &body);
     let mut frame = hdr;
-    frame[0] = 0x88;
-    frame[1] = 0x42;
     frame.extend_from_slice(&enc);
     frame
 }
@@ -796,6 +836,60 @@ mod tests {
         bad[n - 1] ^= 0x80;
         assert!(ccmp_decrypt(&tk, &bad).is_err());
     }
+
+    #[test]
+    fn ccmp_aad_masks_seq_and_qos_control() {
+        let tk = [0x78u8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x13];
+        let da = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x04];
+        let body = b"\xaa\xaa\x03\x00\x00\x00\x08\x00masked-aad";
+        let fc: u16 = 0x4188; // QoS data, ToDS, Protected
+        let sc: u16 = 0x1234; // nonzero sequence number
+        let enc = ccmp_encrypt_fc(&tk, fc, 11, &sta, 3, &bssid, &da, sc, body);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&fc.to_le_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&bssid); // A1
+        frame.extend_from_slice(&sta); // A2
+        frame.extend_from_slice(&da); // A3
+        frame.extend_from_slice(&sc.to_le_bytes());
+        // QoS control: TID 3 plus A-MSDU-present bit; AAD masks to TID only.
+        frame.extend_from_slice(&(3u16 | 0x0080).to_le_bytes());
+        frame.extend_from_slice(&enc);
+        let pt = ccmp_decrypt(&tk, &frame).expect("decrypt with nonzero seq/qos");
+        assert_eq!(pt, body.to_vec());
+    }
+
+    #[test]
+    fn eapol_profile_selected_by_reporting_radio() {
+        let store = StateStore::new("test");
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ssid": "wifictl-lab",
+                "key": "wifictl-lab-test-key",
+                "encryption": "psk2"
+            }),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio1".into() },
+            serde_json::json!({
+                "ifaces": "default_radio1",
+                "ssid": "wifictl-lab-5g",
+                "key": "wifictl-lab-test-key",
+                "encryption": "psk2"
+            }),
+            None,
+        );
+        let p0 = find_ap_profile(&store, "u6plus-01", Some("phy0-ap0"), now).unwrap();
+        assert_eq!(p0.0, "wifictl-lab");
+        let p1 = find_ap_profile(&store, "u6plus-01", Some("phy1-ap0"), now).unwrap();
+        assert_eq!(p1.0, "wifictl-lab-5g");
+    }
 }
 
 /// Result payload for the eapol endpoint.
@@ -821,11 +915,13 @@ pub fn handle_eapol(
     };
     let now = crate::now_ms();
 
-    // Discriminate M1 vs M2 by whether the MIC field is zero (M1) or non-zero (M2).
-    // Key-info bit layouts vary between stacks; a real KCK MIC is never all-zeros.
+    // M1 has a zero MIC; M2 has a non-zero MIC, ACK clear and a non-zero
+    // SNonce. M3 has ACK set; M4 has an all-zero nonce.
     let mic_is_zero = ek.mic.iter().all(|&b| b == 0);
     let is_m1 = mic_is_zero;
-    let is_m2 = !mic_is_zero;
+    let is_m2 = !mic_is_zero
+        && (ek.key_info & 0x0080) == 0
+        && ek.nonce.iter().any(|&b| b != 0);
 
     if is_m1 {
         // src = BSSID (AP), dst = client
@@ -849,22 +945,12 @@ pub fn handle_eapol(
         // src = client, dst = BSSID
         let client = mac_str(src);
         let bssid = mac_str(dst);
-        // SSID + PMK lookup: prefer the profile on this AP (PSK path), else the
+        // SSID + PMK lookup: select the profile bound to the radio whose
+        // monitor reported this frame (phy1-ap0 → default_radio1), else the
         // RADIUS-captured PMK keyed by (client, ssid).
-        let ssid_and_psk: Option<(String, String)> = (|| {
-            for u in store.snapshot(now) {
-                if let StateKey::UserField { client: c, field } = &u.key {
-                    if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") {
-                        let ssid = u.value.get("ssid")?.as_str()?.to_string();
-                        let key = u.value.get("key")?.as_str()?.to_string();
-                        return Some((ssid, key));
-                    }
-                }
-            }
-            None
-        })();
+        let ssid_and_psk = find_ap_profile(store, ap_cn, iface, now);
 
-        let pmk: [u8; 32] = if let Some((ssid, psk)) = &ssid_and_psk {
+        let pmk: [u8; 32] = if let Some((ssid, psk, _enc)) = &ssid_and_psk {
             // PSK profile: PMK = PBKDF2(psk, ssid) — only valid if this M2 is
             // for that SSID, which we check via the RADIUS PMK record first.
             let radius_pmk = store
@@ -906,14 +992,71 @@ pub fn handle_eapol(
             return Ok(report(false, "kck mic mismatch (wrong pmk or nonces)"));
         }
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
-        let ssid = ssid_and_psk.map(|(s, _)| s).unwrap_or_default();
-        // Suite from the AP's profile: sae/wpa3 → GCMP, otherwise CCMP
-        let suite = if ap_uses_gcmp(store, ap_cn) { "gcmp" } else { "ccmp" };
+        let ssid = ssid_and_psk.as_ref().map(|(s, _, _)| s.clone()).unwrap_or_default();
+        // Suite from the AP's selected profile: sae/wpa3 → GCMP, else CCMP
+        let suite = if ssid_and_psk
+            .as_ref()
+            .map(|(_, _, enc)| enc.contains("sae"))
+            .unwrap_or(false)
+        {
+            "gcmp"
+        } else {
+            "ccmp"
+        };
         store_tk(store, &client, &bssid, &ssid, true, &tk, suite);
         return Ok(report(true, "ptk derived and tk stored"));
     }
 
     Ok(report(true, "eapol noted (not M1/M2)"))
+}
+
+/// Select the AP profile matching the reporting radio interface. The agent
+/// reports the Linux AP iface (e.g. `phy1-ap0`), which maps to OpenWrt uci
+/// section `default_radio1` (stored as `ifaces` on the profile state entry).
+fn find_ap_profile(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: Option<&str>,
+    at_ms: u64,
+) -> Option<(String, String, String)> {
+    let want = iface.and_then(|i| {
+        i.strip_prefix("phy")
+            .and_then(|rest| rest.split('-').next())
+            .map(|n| format!("default_radio{n}"))
+    });
+    let ap_key = format!("ap:{ap_cn}");
+    let mut fallback = None;
+    for u in store.snapshot(at_ms) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if client != &ap_key || !field.starts_with("profile:") {
+                continue;
+            }
+            let Some(ssid) = u.value.get("ssid").and_then(|v| v.as_str()).map(String::from)
+            else {
+                continue;
+            };
+            let Some(key) = u.value.get("key").and_then(|v| v.as_str()).map(String::from)
+            else {
+                continue;
+            };
+            let enc = u
+                .value
+                .get("encryption")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let entry = (ssid, key, enc);
+            if let Some(want) = &want {
+                if u.value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()) {
+                    return Some(entry);
+                }
+            }
+            if fallback.is_none() {
+                fallback = Some(entry);
+            }
+        }
+    }
+    fallback
 }
 
 fn bssid_mac(s: &str) -> [u8; 6] {
@@ -965,19 +1108,3 @@ mod gcmp_tests {
     }
 }
 
-/// Check whether this AP's profile uses GCMP (WPA3/SAE) or CCMP (WPA2).
-fn ap_uses_gcmp(store: &StateStore, ap_cn: &str) -> bool {
-    let now = crate::now_ms();
-    for u in store.snapshot(now) {
-        if let StateKey::UserField { client: c, field } = &u.key {
-            if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") {
-                if let Some(enc) = u.value.get("encryption").and_then(|e| e.as_str()) {
-                    if enc.contains("sae") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}

@@ -42,3 +42,18 @@
     owner: root
     group: root
     mode: "0750"
+
+- name: Persist controller underlay MTU from inventory
+  ansible.builtin.lineinfile:
+    path: /etc/network/interfaces
+    regexp: '^\s+mtu\s+\d+\s*$'
+    line: "    mtu {{ underlay_mtu }}"
+    insertafter: '^iface eth0 inet dhcp'
+  when: underlay_mtu is defined
+
+- name: Apply controller underlay MTU from inventory
+  ansible.builtin.shell: |
+    cur=$(cat /sys/class/net/eth0/mtu)
+    [ "$cur" = "{{ underlay_mtu }}" ] || ip link set eth0 mtu {{ underlay_mtu }}
+  when: underlay_mtu is defined
+  changed_when: false

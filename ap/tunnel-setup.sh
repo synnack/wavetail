@@ -32,6 +32,19 @@ ensure_bridge() {
     [ -n "$MYIP" ] || return 1
     ip addr show dev br100 | grep -q "10.255.100.${MYIP##*.}/24" || \
         ip addr add "10.255.100.${MYIP##*.}/24" dev br100 2>/dev/null
+    # netifd sets the bridge MTU (jumbo for split-MAC A-MSDU) but does not
+    # propagate it to the underlay port; keep eth0 in sync with br-lan,
+    # clamped to the port driver's maxmtu (mt7981 GMAC caps at 2030).
+    if [ -r /sys/class/net/br-lan/mtu ] && [ -r /sys/class/net/eth0/mtu ]; then
+        BRMTU=$(cat /sys/class/net/br-lan/mtu)
+        ETHMTU=$(cat /sys/class/net/eth0/mtu)
+        MAXMTU=$(ip -d link show eth0 2>/dev/null | sed -n 's/.*maxmtu \([0-9][0-9]*\).*/\1/p')
+        TARGET=$BRMTU
+        if [ -n "$MAXMTU" ] && [ "$TARGET" -gt "$MAXMTU" ]; then
+            TARGET=$MAXMTU
+        fi
+        [ "$TARGET" = "$ETHMTU" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
+    fi
     # netifd rebuilds br100 at boot with only the wifi ports — re-assert tunnel
     # membership on EVERY invocation, not just at device creation, or the tunnel
     # silently drops off the bridge after any reboot/wifi reload.
@@ -41,12 +54,34 @@ ensure_bridge() {
             ip link set "$t" up 2>/dev/null
         fi
     done
-    # The AP's wifi ifaces belong here too: netifd re-asserts their network
-    # reference on every wifi reload, and if the referenced interface is
-    # missing they detach silently. Re-master them on every invocation.
+}
+
+# Plain tunnel modes (vxlan/gre-plain) bridge the AP's wifi netdevs into br100:
+# the AP decrypts 802.11 in hardware and forwards plain 802.3 frames.
+attach_wifi_bridge() {
     for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
         ip link set "$w" master br100 2>/dev/null
     done
+}
+
+# Split-MAC mode: wifi netdevs stay out of the bridge; raw 802.11 frames move
+# between the driver's wifictl0 netdev and the controller over gre100.
+detach_wifi_bridge() {
+    for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
+        ip link set "$w" nomaster 2>/dev/null
+    done
+}
+
+# Split-MAC mode: wifictl0 is the bridge port that injects controller-encrypted
+# 802.11 frames into the driver and carries uplink raw frames to gre100.
+ensure_wifictl_bridge() {
+    if ip link show wifictl0 >/dev/null 2>&1; then
+        ip link set wifictl0 mtu 9000 2>/dev/null
+        ip link set wifictl0 master br100 2>/dev/null
+        ip link set wifictl0 up 2>/dev/null
+    else
+        echo "tunnel-setup: WARNING: wifictl0 missing (custom mt7915e wifictl_nokey module not loaded)" >&2
+    fi
 }
 
 # Get the MAC of an interface (or empty if it doesn't exist)
@@ -175,6 +210,7 @@ case "$1" in
         cleanup_extras local_breakout
         # Local breakout: client frames egress the AP's local LAN (VLAN 5).
         # The wifi ifaces belong to br-lan, not the tunnel bridge.
+        ip link set wifictl0 nomaster 2>/dev/null
         for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
             ip link set "$w" master br-lan 2>/dev/null
         done
@@ -185,6 +221,8 @@ case "$1" in
         VNI="${2:-100}"
         CTL1="${3:-}"; CTL2="${4:-}"
         ensure_bridge
+        attach_wifi_bridge
+        ip link set wifictl0 nomaster 2>/dev/null
 
         if vxlan_matches "$VNI" "$CTL1" "$CTL2"; then
             : # already correct, no-op
@@ -223,6 +261,13 @@ case "$1" in
             ip link del gre101 2>/dev/null
             create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
         fi
+        # Split-MAC raw 802.11 frames are larger than plain 802.3 (CCMP
+        # header + MIC + 802.11 header), so the tunnel/bridge MTU needs room.
+        ip link set gre100 mtu 9000 2>/dev/null
+        ip link set br100 mtu 9000 2>/dev/null
+        # Wifi netdevs stay out of br100; wifictl0 + gre100 are the only ports.
+        detach_wifi_bridge
+        ensure_wifictl_bridge
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
         ;;
@@ -232,6 +277,8 @@ case "$1" in
         # GRE encapsulation (~24 bytes overhead vs ~50 for VXLAN).
         CTL1="${2:-}"; CTL2="${3:-}"
         ensure_bridge
+        attach_wifi_bridge
+        ip link set wifictl0 nomaster 2>/dev/null
         if gre_matches "$CTL1" "$CTL2"; then
             :
         else
@@ -241,6 +288,7 @@ case "$1" in
             ip link del gre101 2>/dev/null
             create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
         fi
+        ip link set gre100 mtu 1500 2>/dev/null
         ip link del vxlan100 2>/dev/null
         ;;
     *)

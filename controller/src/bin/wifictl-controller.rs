@@ -74,6 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(&fleet_path),
         git_cfg,
     ));
+    wifictl_core::dataplane::spawn(store.clone());
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);

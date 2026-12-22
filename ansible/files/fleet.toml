@@ -65,7 +65,7 @@ profile = "lab-eap"
 [[ap]]
 name = "u6plus-01"
 mgmt_ip = "10.255.5.43"
-mtu = 1650
+mtu = 9000
 groups = ["default"]
 ap_ipsec = true
 # AP-specific extras (generic uci relay — hardware knobs live here)

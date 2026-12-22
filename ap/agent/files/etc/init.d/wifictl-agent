@@ -9,11 +9,10 @@ start_service() {
 	[ -d /sys/class/leds/blue:dome ] && echo 0 > /sys/class/leds/blue:dome/brightness
 	[ -d /sys/class/leds/white:dome ] && echo 1 > /sys/class/leds/white:dome/brightness
 	[ "$(uci -q get wifictl-agent.main.enabled)" = "1" ] || return 0
-	# Boot-order fix: netifd rebuilds br100 with only the wifi ports; the
-	# tunnel device must be (re-)bound AFTER netifd is done. Re-run
-	# tunnel-setup in the agent's boot path — it is idempotent and
-	# re-asserts bridge membership unconditionally.
-	[ -x /usr/sbin/tunnel-setup ] && (export PATH=/usr/sbin:/sbin:/usr/bin:/bin; /usr/sbin/tunnel-setup vxlan 100 10.255.5.44 10.255.5.45 >/dev/null 2>&1 &)
+	# The agent applies the controller's desired tunnel mode (gre/gre-plain/
+	# vxlan/local_breakout) on its first desired-state poll and re-asserts it
+	# periodically. Do not hardcode a tunnel mode here: a vxlan call would
+	# tear down a gre tunnel (and attach wifi netdevs to br100 in split-MAC).
 	procd_open_instance
 	procd_set_param command /usr/sbin/wifictl-agent /etc/wifictl/agent.conf
 	procd_set_param respawn

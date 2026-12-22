@@ -30,9 +30,14 @@ impl TunnelMode {
             _ => None,
         }
     }
-    pub fn uses_bridge(&self) -> bool { matches!(self, Self::Vxlan) }
+    pub fn uses_bridge(&self) -> bool {
+        matches!(self, Self::Vxlan | Self::GrePlain | Self::Gre)
+    }
     pub fn uses_gre(&self) -> bool { matches!(self, Self::GrePlain | Self::Gre) }
     pub fn uses_vxlan(&self) -> bool { matches!(self, Self::Vxlan) }
+    /// Split-MAC gre: controller terminates raw 802.11 over the gre device
+    /// in userspace, so the gre device must NOT be bridged into br100.
+    pub fn is_splitmac(&self) -> bool { matches!(self, Self::Gre) }
 }
 
 #[derive(Debug, Clone)]
@@ -210,9 +215,14 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip, _)| ip.clone()).collect();
     // One gre device per AP in a gre mode: gre-<last octet of the AP's IP>,
     // remote = that AP. (A point-to-point tunnel has exactly one peer.)
-    let gre_aps: Vec<(String, String)> = desired.iter()
+    // The third field marks split-MAC mode (userspace raw 802.11).
+    let gre_aps: Vec<(String, String, bool)> = desired.iter()
         .filter(|(_, m, _, _, _)| m.uses_gre())
-        .map(|(_, _, _, ip, _)| (format!("gre-{}", ip.rsplit('.').next().unwrap_or("0")), ip.clone()))
+        .map(|(_, m, _, ip, _)| (
+            format!("gre-{}", ip.rsplit('.').next().unwrap_or("0")),
+            ip.clone(),
+            m.is_splitmac(),
+        ))
         .collect();
 
 
@@ -293,20 +303,29 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     // br100 (allowed: the AP tears down vxlan100 in gre mode and tunnels
     // to exactly one controller — no loop), remove stale gre-* devices
     // for APs no longer in gre mode.
-    let want: Vec<String> = gre_aps.iter().map(|(name, _)| name.clone()).collect();
-    for (name, ap_ip) in &gre_aps {
+    let want: Vec<String> = gre_aps.iter().map(|(name, _, _)| name.clone()).collect();
+    for (name, ap_ip, splitmac) in &gre_aps {
         let exists = std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
+        let apply = if *splitmac {
+            format!("ip link set {name} nomaster 2>/dev/null; ip link set {name} mtu 9000 2>/dev/null; ip link set {name} up 2>/dev/null")
+        } else {
+            format!("ip link set {name} master br100 2>/dev/null; ip link set {name} up 2>/dev/null")
+        };
         if exists {
             // Exists but with the wrong remote (e.g. created from a
             // different AP's IP) → recreate with the right peer.
             let (ok, out) = run_cmd(&format!("ip -d link show {name} 2>/dev/null"));
             if ok && out.contains(&format!("remote {ap_ip} ")) {
-                let _ = run_cmd(&format!("ip link set {name} master br100 2>/dev/null; ip link set {name} up 2>/dev/null"));
+                let _ = run_cmd(&apply);
                 continue;
             }
             run_cmd(&format!("ip link del {name} 2>/dev/null"));
         }
-        let cmd = format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up");
+        let cmd = if *splitmac {
+            format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} mtu 9000 && ip link set {name} up")
+        } else {
+            format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up")
+        };
         run_cmd(&cmd);
     }
     for dev in discover_devices() {
@@ -325,6 +344,8 @@ mod tests {
     fn mode_predicates() {
         assert!(TunnelMode::Vxlan.uses_bridge() && TunnelMode::Vxlan.uses_vxlan());
         assert!(TunnelMode::GrePlain.uses_gre() && !TunnelMode::GrePlain.uses_vxlan());
+        assert!(TunnelMode::Gre.uses_bridge() && TunnelMode::Gre.is_splitmac());
+        assert!(!TunnelMode::GrePlain.is_splitmac());
         assert!(!TunnelMode::LocalBreakout.uses_gre());
         assert!(TunnelMode::from_str("gre-plain").is_some());
         assert!(TunnelMode::from_str("bogus").is_none());

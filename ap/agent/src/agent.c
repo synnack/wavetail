@@ -1345,13 +1345,14 @@ static int is_eapol_llc(const unsigned char *p)
 struct eapol_ring_entry {
 	char src[18];
 	char dst[18];
+	char iface[IFNAMSIZ];
 	char frame_hex[600];
 };
 static struct eapol_ring_entry eapol_ring[32];
 static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
 
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
-static void eapol_report_80211(const unsigned char *f, int len, const char *own_mac)
+static void eapol_report_80211(const unsigned char *f, int len, const char *iface)
 {
 	if (len < 26 + 8 + 4) return;
 	unsigned short fc = f[0] | (f[1] << 8);
@@ -1379,6 +1380,7 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *own_
 		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_tail];
 		snprintf(e->src, sizeof(e->src), "%s", src);
 		snprintf(e->dst, sizeof(e->dst), "%s", dst);
+		snprintf(e->iface, sizeof(e->iface), "%s", iface ? iface : "");
 		snprintf(e->frame_hex, sizeof(e->frame_hex), "%s", frame_hex);
 		eapol_ring_tail = (eapol_ring_tail + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
 		eapol_ring_count++;
@@ -1391,8 +1393,8 @@ static void eapol_drain_cb(struct uloop_timeout *timer)
 		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_head];
 		char body[1200];
 		int n = snprintf(body, sizeof(body),
-			"{\"src\":\"%s\",\"dst\":\"%s\",\"frame\":\"%s\"}",
-			e->src, e->dst, e->frame_hex);
+			"{\"src\":\"%s\",\"dst\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
+			e->src, e->dst, e->iface, e->frame_hex);
 		if (n > 0 && n < (int)sizeof(body)) {
 			for (int i = 0; i < g_cfg.controller_count; i++) {
 				size_t rlen = 0;
@@ -1434,14 +1436,28 @@ static void eapol_sniff_read(int fd)
 	}
 }
 
-static int g_eapol_fd = -1;
-static struct uloop_fd g_eapol_ufd;
-
+#define MAX_EAPOL 4
+struct eapol_mon {
+	int fd;
+	struct uloop_fd ufd;
+	char iface[IFNAMSIZ];
+	char phy[IFNAMSIZ];
+	char mon[IFNAMSIZ];
+};
+static struct eapol_mon g_eapol[MAX_EAPOL];
+static bool g_eapol_init;
 static int g_eapol_seen;
 
 static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	int fd = u->fd;
+	const char *iface = NULL;
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		if (g_eapol[i].fd == fd) {
+			iface = g_eapol[i].iface;
+			break;
+		}
+	}
 	unsigned char buf[2560];
 	for (int i = 0; i < 256; i++) {
 		int n = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
@@ -1449,53 +1465,89 @@ static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 		++g_eapol_seen;
 		int rtlen = buf[2] | (buf[3] << 8);
 		if (rtlen < 8 || rtlen >= n) continue;
-		eapol_report_80211(buf + rtlen, n - rtlen, NULL);
+		eapol_report_80211(buf + rtlen, n - rtlen, iface);
 	}
+}
+
+static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
+{
+	char cmd[768];
+	/* derive the phy from the iface name: phy1-ap0 -> phy1 */
+	snprintf(m->iface, sizeof(m->iface), "%s", iface);
+	snprintf(m->phy, sizeof(m->phy), "%s", iface);
+	char *dash = strchr(m->phy, '-');
+	if (dash) *dash = 0;
+	const char *suffix = m->phy;
+	if (!strncmp(suffix, "phy", 3)) suffix += 3;
+	snprintf(m->mon, sizeof(m->mon), "mon%s", suffix);
+	/* Recreate the monitor on this phy (name is phy-derived) and copy the
+	 * current AP channel. Retries harmlessly until the driver/phy exists. */
+	snprintf(cmd, sizeof(cmd),
+		"iw dev %s del 2>/dev/null; "
+		"iw phy %s interface add %s type monitor && "
+		"ip link set %s up && "
+		"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
+		"[ -n \"$chan\" ] && iw dev %s set channel $chan 2>/dev/null; true",
+		m->mon, m->phy, m->mon, m->mon, m->iface, m->mon);
+	if (system(cmd) != 0) return -1;
+	int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+	if (fd < 0) return -1;
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", m->mon);
+	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) { close(fd); return -1; }
+	struct sockaddr_ll sll;
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_ifindex = ifr.ifr_ifindex;
+	sll.sll_protocol = htons(ETH_P_ALL);
+	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		close(fd);
+		return -1;
+	}
+	int rcvbuf = 4 * 1024 * 1024;
+	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+	int flags = fcntl(fd, F_GETFL, 0);
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	memset(&m->ufd, 0, sizeof(m->ufd));
+	m->ufd.cb = eapol_fd_cb;
+	m->ufd.fd = fd;
+	uloop_fd_add(&m->ufd, ULOOP_READ);
+	m->fd = fd;
+	fprintf(stderr, "eapol sniffer bound to %s (%s)\n", m->mon, m->iface);
+	return 0;
 }
 
 static void poll_eapol(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !*g_cfg.eapol_iface)
 		return;
-	if (g_eapol_fd < 0) {
-		char cmd[512];
-		/* derive the phy from the iface name: phy1-ap0 -> phy1 */
-		char phy[IFNAMSIZ];
-		snprintf(phy, sizeof(phy), "%s", g_cfg.eapol_iface);
-		char *dash = strchr(phy, '-');
-		if (dash) *dash = 0;
-		/* create the monitor iface if absent, copy the channel */
-		snprintf(cmd, sizeof(cmd),
-			"ip link show mon0 >/dev/null 2>&1 || "
-			"iw phy %s interface add mon0 type monitor; "
-			"ip link set mon0 up; "
-			"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
-			"[ -n \"$chan\" ] && iw dev mon0 set channel $chan 2>/dev/null; true",
-			phy, g_cfg.eapol_iface);
-		if (system(cmd) != 0) return;
-		g_eapol_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-		if (g_eapol_fd < 0) return;
-		struct ifreq ifr;
-		memset(&ifr, 0, sizeof(ifr));
-		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "mon0");
-		if (ioctl(g_eapol_fd, SIOCGIFINDEX, &ifr) < 0) { close(g_eapol_fd); g_eapol_fd = -1; return; }
-		struct sockaddr_ll sll;
-		memset(&sll, 0, sizeof(sll));
-		sll.sll_family = AF_PACKET;
-		sll.sll_ifindex = ifr.ifr_ifindex;
-		sll.sll_protocol = htons(ETH_P_ALL);
-		if (bind(g_eapol_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-			close(g_eapol_fd); g_eapol_fd = -1; return;
+	if (!g_eapol_init) {
+		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
+		g_eapol_init = true;
+	}
+	char list[256];
+	snprintf(list, sizeof(list), "%s", g_cfg.eapol_iface);
+	char *save = NULL;
+	int idx = 0;
+	for (char *tok = strtok_r(list, ",", &save); tok && idx < MAX_EAPOL;
+	     tok = strtok_r(NULL, ",", &save), idx++) {
+		while (*tok == ' ' || *tok == '\t') tok++;
+		char *e = tok + strlen(tok);
+		while (e > tok && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+		if (!*tok) continue;
+		struct eapol_mon *m = &g_eapol[idx];
+		if (m->fd < 0) {
+			if (eapol_open_monitor(m, tok) < 0) continue;
+		} else {
+			/* Keep the monitor on the AP's current channel. */
+			char cmd[384];
+			snprintf(cmd, sizeof(cmd),
+				"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
+				"[ -n \"$chan\" ] && iw dev %s set channel $chan 2>/dev/null; true",
+				m->iface, m->mon);
+			(void)system(cmd);
 		}
-		int rcvbuf = 4 * 1024 * 1024;
-		setsockopt(g_eapol_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-		int flags = fcntl(g_eapol_fd, F_GETFL, 0);
-		fcntl(g_eapol_fd, F_SETFL, flags | O_NONBLOCK);
-		memset(&g_eapol_ufd, 0, sizeof(g_eapol_ufd));
-		g_eapol_ufd.cb = eapol_fd_cb;
-		g_eapol_ufd.fd = g_eapol_fd;
-		uloop_fd_add(&g_eapol_ufd, ULOOP_READ);
-		fprintf(stderr, "eapol sniffer bound to mon0\n");
 	}
 }
 

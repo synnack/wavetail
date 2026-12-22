@@ -12,6 +12,104 @@ use crate::{StateKey, StateStore};
 /// AP mt76 `WIFICTL_ETH_P` and `ap/tunnel-setup.sh`).
 pub const WIFICTL_ETH_P: u16 = 0x88B5;
 
+/// Large raw frames (A-MSDU) are chunked by the AP RX hook with this
+/// 8-byte header so each tunnel packet fits the AP underlay MTU.
+pub const FRAG_MAGIC: [u8; 2] = [0x57, 0x43]; // "WC"
+pub const FRAG_HDR_LEN: usize = 10;
+
+pub fn is_chunked(payload: &[u8]) -> bool {
+    payload.len() >= FRAG_HDR_LEN && payload[0..2] == FRAG_MAGIC
+}
+
+struct PartialFrame {
+    total: usize,
+    data: Vec<u8>,
+    got: Vec<bool>,
+    received: usize,
+    last_ms: u64,
+}
+
+/// Reassembles chunked raw 802.11 frames from the AP. Small frames pass
+/// through unchanged.
+#[derive(Default)]
+pub struct ChunkReassembler {
+    partial: std::collections::HashMap<u16, PartialFrame>,
+}
+
+impl ChunkReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) {
+        self.partial.retain(|_, p| now_ms.saturating_sub(p.last_ms) <= ttl_ms);
+    }
+
+    pub fn push(&mut self, payload: &[u8], now_ms: u64) -> Result<Option<Vec<u8>>, String> {
+        if !is_chunked(payload) {
+            return Ok(Some(payload.to_vec()));
+        }
+        let id = u16::from_be_bytes([payload[2], payload[3]]);
+        let _flags = payload[4];
+        let off = u16::from_be_bytes([payload[6], payload[7]]) as usize;
+        let total = u16::from_be_bytes([payload[8], payload[9]]) as usize;
+        let chunk = &payload[FRAG_HDR_LEN..];
+        if total == 0 || total > 16384 || off + chunk.len() > total {
+            return Err("bad chunk header".into());
+        }
+        if off == 0 {
+            let keep = self
+                .partial
+                .get(&id)
+                .map(|p| p.total == total && !p.got[0])
+                .unwrap_or(false);
+            if !keep {
+                self.partial.insert(
+                    id,
+                    PartialFrame {
+                        total,
+                        data: vec![0u8; total],
+                        got: vec![false; total],
+                        received: 0,
+                        last_ms: now_ms,
+                    },
+                );
+            }
+        }
+        let p = self.partial.entry(id).or_insert_with(|| PartialFrame {
+            total,
+            data: vec![0u8; total],
+            got: vec![false; total],
+            received: 0,
+            last_ms: now_ms,
+        });
+        if p.total != total {
+            *p = PartialFrame {
+                total,
+                data: vec![0u8; total],
+                got: vec![false; total],
+                received: 0,
+                last_ms: now_ms,
+            };
+        }
+        for (i, &b) in chunk.iter().enumerate() {
+            let idx = off + i;
+            if !p.got[idx] {
+                p.got[idx] = true;
+                p.received += 1;
+            }
+            p.data[idx] = b;
+        }
+        p.last_ms = now_ms;
+        if p.received == p.total {
+            let done = self.partial.remove(&id).unwrap();
+            Ok(Some(done.data))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 pub fn mac_str(m: &[u8; 6]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
 }
@@ -51,10 +149,7 @@ pub struct TkEntry {
     pub tk_hex: String,
 }
 
-/// Look up the controller-derived TK for a client MAC.
-pub fn lookup_tk(store: &StateStore, client: &str, at_ms: u64) -> Option<TkEntry> {
-    let key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
-    let v = store.get(&key, at_ms)?;
+fn parse_tk_value(v: &serde_json::Value) -> Option<TkEntry> {
     if !v.get("kck_verified").and_then(|x| x.as_bool()).unwrap_or(false) {
         return None;
     }
@@ -64,6 +159,30 @@ pub fn lookup_tk(store: &StateStore, client: &str, at_ms: u64) -> Option<TkEntry
     let aa = parse_mac(v.get("aa")?.as_str()?)?;
     let suite = v.get("suite").and_then(|x| x.as_str()).unwrap_or("ccmp").to_string();
     Some(TkEntry { tk, aa, suite, tk_hex })
+}
+
+/// Look up the controller-derived TK for a client MAC.
+pub fn lookup_tk(store: &StateStore, client: &str, at_ms: u64) -> Option<TkEntry> {
+    let key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
+    let v = store.get(&key, at_ms)?;
+    parse_tk_value(&v)
+}
+
+/// List every live client with a verified TK. Used to replicate
+/// broadcast/multicast downlink frames as per-client unicast MPDUs.
+pub fn list_tks(store: &StateStore, at_ms: u64) -> Vec<(String, TkEntry)> {
+    let mut out = Vec::new();
+    for update in store.snapshot(at_ms) {
+        if let StateKey::UserField { client, field } = update.key {
+            if field != "tk" {
+                continue;
+            }
+            if let Some(entry) = parse_tk_value(&update.value) {
+                out.push((client, entry));
+            }
+        }
+    }
+    out
 }
 
 /// Wrap a raw 802.11 frame in the split-MAC Ethernet frame. Destination is
@@ -91,12 +210,12 @@ fn is_qos(fc: u16) -> bool {
 }
 
 /// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
-/// Returns (ethernet_frames, client_mac, tid, pn).
+/// Returns (ethernet_frames, client_mac, tid, pn, tk_hex).
 pub fn decrypt_uplink_frames(
     store: &StateStore,
     raw: &[u8],
     at_ms: u64,
-) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64, String), String> {
     if raw.len() < 24 {
         return Err("short 802.11 frame".into());
     }
@@ -165,7 +284,9 @@ pub fn decrypt_uplink_frames(
             eth.extend_from_slice(&sub[6..8]); // EtherType after LLC/SNAP
             eth.extend_from_slice(&sub[8..]);
             frames.push(eth);
-            off += 14 + ((len + 3) & !3);
+            // Each subframe (14-byte header + payload) is padded to a
+            // 4-byte boundary; the last subframe may omit trailing padding.
+            off += (14 + len + 3) & !3;
         }
     } else {
         if plaintext.len() < 8 {
@@ -187,7 +308,34 @@ pub fn decrypt_uplink_frames(
         eth.extend_from_slice(&plaintext[8..]);
         frames.push(eth);
     }
-    Ok((frames, client, tid, pn))
+    Ok((frames, client, tid, pn, entry.tk_hex))
+}
+
+/// Encrypt an Ethernet frame for downlink to a specific client using its TK.
+/// `sc` is the full 16-bit 802.11 Sequence Control field (sequence << 4);
+/// `tid` is the QoS TID. Returns the raw 802.11 MPDU.
+pub fn encrypt_downlink_for_entry(
+    entry: &TkEntry,
+    eth: &[u8],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    if eth.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
+    let dst: [u8; 6] = eth[0..6].try_into().unwrap();
+    let src: [u8; 6] = eth[6..12].try_into().unwrap();
+    let body = &eth[12..]; // ethertype + payload
+    match entry.suite.as_str() {
+        "ccmp" => Ok(ptk::build_downlink_frame_qos(
+            &entry.tk, pn, &entry.aa, &dst, &src, &dst, sc, tid, body,
+        )),
+        "gcmp" => Ok(ptk::build_downlink_frame_gcmp_qos(
+            &entry.tk, pn, &entry.aa, &dst, &src, &dst, sc, tid, body,
+        )),
+        other => Err(format!("unsupported suite {other}")),
+    }
 }
 
 /// Encrypt an Ethernet frame for downlink to a client. Returns the raw
@@ -196,29 +344,17 @@ pub fn encrypt_downlink_frame(
     store: &StateStore,
     eth: &[u8],
     pn: u64,
+    sc: u16,
+    tid: u8,
     at_ms: u64,
 ) -> Result<Vec<u8>, String> {
     if eth.len() < 14 {
         return Err("short ethernet frame".into());
     }
     let dst: [u8; 6] = eth[0..6].try_into().unwrap();
-    let src: [u8; 6] = eth[6..12].try_into().unwrap();
     let dst_s = mac_str(&dst);
     let entry = lookup_tk(store, &dst_s, at_ms).ok_or("no TK for client")?;
-    let body = &eth[12..]; // ethertype + payload
-    match entry.suite.as_str() {
-        "ccmp" => Ok(ptk::build_downlink_frame(
-            &entry.tk,
-            pn,
-            &entry.aa,
-            &dst,
-            &src,
-            &dst,
-            body,
-        )),
-        "gcmp" => Err("gcmp encrypt not implemented".into()),
-        other => Err(format!("unsupported suite {other}")),
-    }
+    encrypt_downlink_for_entry(&entry, eth, pn, sc, tid)
 }
 
 #[cfg(test)]
@@ -267,10 +403,11 @@ mod tests {
         raw.extend_from_slice(&[0, 0]);
         raw.extend_from_slice(&enc);
 
-        let (frames, c, tid, pn) = decrypt_uplink_frames(&store, &raw, now).unwrap();
+        let (frames, c, tid, pn, tk_hex) = decrypt_uplink_frames(&store, &raw, now).unwrap();
         assert_eq!(c, client);
         assert_eq!(tid, 0);
         assert_eq!(pn, 42);
+        assert_eq!(tk_hex.len(), 32);
         assert_eq!(frames.len(), 1);
         let eth = &frames[0];
         assert_eq!(&eth[0..6], &da);
@@ -293,7 +430,7 @@ mod tests {
         eth.extend_from_slice(&src);
         eth.extend_from_slice(&[0x08, 0x00]);
         eth.extend_from_slice(b"hello-downlink");
-        let raw = encrypt_downlink_frame(&store, &eth, 7, now).unwrap();
+        let raw = encrypt_downlink_frame(&store, &eth, 7, 0, 0, now).unwrap();
         assert_eq!(&raw[0..2], &0x4288u16.to_le_bytes());
         assert_eq!(&raw[4..10], &client);
         assert_eq!(&raw[10..16], &bssid);
@@ -303,4 +440,125 @@ mod tests {
         assert_eq!(&pt[6..8], &[0x08, 0x00]);
         assert_eq!(&pt[8..], b"hello-downlink");
     }
+
+    #[test]
+    fn downlink_seq_and_tid_are_in_aad() {
+        let tk = [0x35u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x13];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03];
+        let store = setup(&tk, &mac_str(&client), &mac_str(&bssid));
+        let now = crate::now_ms();
+        let mut eth = Vec::new();
+        eth.extend_from_slice(&client);
+        eth.extend_from_slice(&src);
+        eth.extend_from_slice(&[0x08, 0x00]);
+        eth.extend_from_slice(b"seq-test");
+        let sc: u16 = 0x0123 << 4;
+        let raw = encrypt_downlink_frame(&store, &eth, 9, sc, 3, now).unwrap();
+        assert_eq!(&raw[22..24], &sc.to_le_bytes());
+        assert_eq!(&raw[24..26], &[3, 0]);
+        let pt = ptk::ccmp_decrypt(&tk, &raw).unwrap();
+        assert_eq!(&pt[8..], b"seq-test");
+    }
+
+    #[test]
+    fn decrypt_uplink_amsdu_padding() {
+        let tk = [0x41u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x13];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let da = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let store = setup(&tk, &mac_str(&client), &mac_str(&bssid));
+        let now = crate::now_ms();
+
+        let llc = [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let mut sub1 = Vec::new();
+        sub1.extend_from_slice(&da);
+        sub1.extend_from_slice(&client);
+        sub1.extend_from_slice(&((llc.len() + 3) as u16).to_be_bytes());
+        sub1.extend_from_slice(&llc);
+        sub1.extend_from_slice(b"one");
+        while sub1.len() % 4 != 0 {
+            sub1.push(0);
+        }
+        let mut sub2 = Vec::new();
+        sub2.extend_from_slice(&da);
+        sub2.extend_from_slice(&client);
+        sub2.extend_from_slice(&((llc.len() + 3) as u16).to_be_bytes());
+        sub2.extend_from_slice(&llc);
+        sub2.extend_from_slice(b"two");
+        let mut plaintext = sub1;
+        plaintext.extend_from_slice(&sub2);
+
+        let fc: u16 = 0x4188;
+        let seq: u16 = 0x0120;
+        let qos_ctl: u16 = 0x0080; // A-MSDU present, TID 0
+        let enc = ptk::ccmp_encrypt_fc(&tk, fc, 5, &client, 0, &bssid, &da, seq, &plaintext);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&fc.to_le_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&da);
+        raw.extend_from_slice(&seq.to_le_bytes());
+        raw.extend_from_slice(&qos_ctl.to_le_bytes());
+        raw.extend_from_slice(&enc);
+
+        let (frames, c, tid, pn, _) = decrypt_uplink_frames(&store, &raw, now).unwrap();
+        assert_eq!(c, client);
+        assert_eq!(tid, 0);
+        assert_eq!(pn, 5);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[0][0..6], &da);
+        assert_eq!(&frames[0][6..12], &client);
+        assert_eq!(&frames[0][12..14], &[0x08, 0x00]);
+        assert_eq!(&frames[0][14..], b"one");
+        assert_eq!(&frames[1][14..], b"two");
+    }
+
+    #[test]
+    fn chunk_reassembler_roundtrip_and_passthrough() {
+        let mut r = ChunkReassembler::new();
+        // Small frame passes through unchanged.
+        let small = vec![0x88, 0x41, 1, 2, 3];
+        assert_eq!(r.push(&small, 0).unwrap(), Some(small.clone()));
+        // 3000-byte frame split into two chunks (1400 + 1600).
+        let full: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let mut c0 = vec![0x57, 0x43, 0, 7, 1, 0, 0, 0, 0x0b, 0xb8];
+        c0.extend_from_slice(&full[..1400]);
+        let mut c1 = vec![0x57, 0x43, 0, 7, 0, 0, 0x05, 0x78, 0x0b, 0xb8];
+        c1.extend_from_slice(&full[1400..]);
+        assert_eq!(r.push(&c0, 1).unwrap(), None);
+        assert_eq!(r.push(&c1, 2).unwrap(), Some(full));
+        // Out-of-order chunks also reassemble.
+        let mut a = vec![0x57, 0x43, 0, 9, 0, 0, 0x00, 0x02, 0x00, 0x04];
+        a.extend_from_slice(&[3, 4]);
+        let mut b = vec![0x57, 0x43, 0, 9, 1, 0, 0x00, 0x00, 0x00, 0x04];
+        b.extend_from_slice(&[1, 2]);
+        assert_eq!(r.push(&a, 3).unwrap(), None);
+        assert_eq!(r.push(&b, 4).unwrap(), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn list_tks_returns_verified_entries_only() {
+        let tk = [0x36u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x14];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let store = setup(&tk, &mac_str(&client), &mac_str(&bssid));
+        let now = crate::now_ms();
+        // An unverified entry must not be used for downlink.
+        ptk::store_tk(
+            &store,
+            "02:00:00:00:00:15",
+            &mac_str(&bssid),
+            "wifictl-lab-5g",
+            false,
+            &[0x37u8; 16],
+            "ccmp",
+        );
+        let tks = list_tks(&store, now);
+        assert_eq!(tks.len(), 1);
+        assert_eq!(tks[0].0, mac_str(&client));
+    }
 }
+

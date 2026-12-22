@@ -105,3 +105,54 @@ fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
     assert!(src.contains("uci set network.eth0.mtu=%d"), "apply_mtu must set eth0 MTU");
     assert!(src.contains("TCP_MAXSEG"), "HTTPS socket must bound TCP MSS");
 }
+
+#[test]
+fn tunnel_setup_gre_is_splitmac_layout() {
+    // gre mode is raw-802.11 split-MAC: the AP bridge has gre100 + wifictl0
+    // only; wifi netdevs stay out and the MTU carries CCMP/802.11 overhead.
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("ensure_wifictl_bridge"), "wifictl0 bridge helper missing");
+    assert!(script.contains("ip link set wifictl0 master br100"), "wifictl0 must join br100");
+    assert!(script.contains("detach_wifi_bridge"), "split-MAC must detach wifi ifaces");
+    assert!(script.contains("ip link set gre100 mtu 9000"), "split-MAC gre MTU missing");
+    assert!(script.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
+    assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
+}
+
+#[test]
+fn mt76_splitmac_chunks_large_raw_frames() {
+    // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
+    // must chunk them over 0x88B5 instead of relying on IP fragmentation.
+    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    assert!(patch.contains("WIFICTL_FRAG_SIZE"), "chunk size missing");
+    assert!(patch.contains("WIFICTL_FRAG_HDR_LEN"), "chunk header missing");
+    assert!(patch.contains("wifictl_frag_id"), "fragment id missing");
+}
+
+#[test]
+fn controller_underlay_mtu_comes_from_inventory() {
+    // Controller eth0 MTU is OS provisioning from inventory underlay_mtu
+    // (jumbo for split-MAC A-MSDU frames), not a hand-run ip link.
+    let base = include_str!("../../ansible/roles/base/tasks/main.yml");
+    assert!(base.contains("underlay_mtu"), "base role must consume underlay_mtu");
+    assert!(base.contains("ip link set eth0 mtu"), "base role must apply eth0 MTU");
+}
+
+#[test]
+fn agent_sniffs_eapol_on_multiple_radios() {
+    // Split-MAC needs TKs for both 2G and 5G clients; the agent must parse a
+    // comma-separated eapol_iface list and create one monitor per phy.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("#define MAX_EAPOL"), "multi-radio eapol array missing");
+    assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol_iface parse missing");
+    assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
+    assert!(src.contains(r#"\"iface\":\"%s\""#), "eapol report must include reporting iface");
+}
+
+#[test]
+fn agent_init_does_not_hardcode_vxlan_tunnel_mode() {
+    // The agent applies the controller's desired tunnel mode; a hardcoded
+    // vxlan boot call tears down gre/split-MAC tunnels on every restart.
+    let init = include_str!("../../ap/agent/files/etc/init.d/wifictl-agent");
+    assert!(!init.contains("tunnel-setup vxlan"), "init script must not force vxlan mode");
+}
