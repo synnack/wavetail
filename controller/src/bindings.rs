@@ -117,6 +117,8 @@ fn tunnel_setup_gre_is_splitmac_layout() {
     assert!(script.contains("ip link set gre100 mtu 9000"), "split-MAC gre MTU missing");
     assert!(script.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
     assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
+    assert!(script.contains("wifictl0/queues/rx-0/rps_cpus"), "split-MAC RPS steering missing");
+    assert!(script.contains("taskset -p -c 0"), "split-MAC NAPI pinning missing");
 }
 
 #[test]
@@ -138,6 +140,8 @@ fn controller_underlay_mtu_comes_from_inventory() {
     let base = include_str!("../../ansible/roles/base/tasks/main.yml");
     assert!(base.contains("underlay_mtu"), "base role must consume underlay_mtu");
     assert!(base.contains("ip link set eth0 mtu"), "base role must apply eth0 MTU");
+    assert!(base.contains("rps_cpus"), "base role must spread eth0 RX processing");
+    assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
 }
 
 #[test]

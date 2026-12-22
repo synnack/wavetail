@@ -79,6 +79,18 @@ ensure_wifictl_bridge() {
         ip link set wifictl0 mtu 9000 2>/dev/null
         ip link set wifictl0 master br100 2>/dev/null
         ip link set wifictl0 up 2>/dev/null
+        # Pipeline the uplink across both cores without reordering: the
+        # mt7915 NAPI/raw-hook kthreads stay on CPU0, and wifictl0 RPS
+        # moves the bridge/gretap/eth0 TX backlog to CPU1.
+        [ -w /sys/class/net/wifictl0/queues/rx-0/rps_cpus ] && \
+            echo 2 > /sys/class/net/wifictl0/queues/rx-0/rps_cpus 2>/dev/null
+        for d in /proc/[0-9]*; do
+            c=$(cat "$d/comm" 2>/dev/null) || continue
+            case "$c" in
+                napi/phy*|mt76-tx*)
+                    taskset -p -c 0 "${d#/proc/}" >/dev/null 2>&1 ;;
+            esac
+        done
     else
         echo "tunnel-setup: WARNING: wifictl0 missing (custom mt7915e wifictl_nokey module not loaded)" >&2
     fi
