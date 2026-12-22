@@ -174,3 +174,73 @@ fn agent_init_does_not_hardcode_vxlan_tunnel_mode() {
     let init = include_str!("../../ap/agent/files/etc/init.d/wifictl-agent");
     assert!(!init.contains("tunnel-setup vxlan"), "init script must not force vxlan mode");
 }
+
+#[test]
+fn agent_applies_multi_profile_bss_and_raw_bssids() {
+    // Multi-SSID mode creates one wifi-iface per profile with stable ifnames,
+    // disables stale sections, publishes generated runtime files, and tells
+    // mt76 which BSSIDs are keyless split-MAC.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("apply_profiles_multi"), "multi-profile apply missing");
+    assert!(src.contains("/etc/wifictl/vlans.runtime"), "VLAN runtime file missing");
+    assert!(src.contains("/etc/wifictl/bss.runtime"), "BSS runtime file missing");
+    assert!(src.contains("/etc/wifictl/bss.sections"), "desired section list missing");
+    assert!(src.contains("uci set wireless.%s.device='%s'"), "BSS radio device not set");
+    assert!(src.contains("uci set wireless.%s.ifname='%s'"), "stable ifname not set");
+    assert!(
+        src.contains(r#"uci -q set wireless.$sec.disabled=1"#),
+        "stale wifi-iface sections must be disabled"
+    );
+    assert!(
+        src.contains("/sys/module/mt76/parameters/wifictl_raw_bssids"),
+        "raw BSSID sysfs write missing"
+    );
+    assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
+    assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
+    assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
+}
+
+#[test]
+fn tunnel_setup_multi_is_vlan_aware() {
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    let multi = script.split("\n    multi)").nth(1).unwrap_or("");
+    let multi = multi.split("\n    local_breakout)").next().unwrap_or("");
+    assert!(!multi.is_empty(), "multi branch missing");
+    assert!(multi.contains("vlan_filtering 1"), "br100 must be VLAN-aware");
+    assert!(multi.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
+    assert!(multi.contains("/etc/wifictl/vlans.runtime"), "VLAN runtime input missing");
+    assert!(multi.contains("/etc/wifictl/bss.runtime"), "BSS runtime input missing");
+    assert!(script.contains("bridge_port_vlan()"), "per-port VLAN helper missing");
+    assert!(
+        multi.contains(r#"ip link add link br100 name "$vif" type vlan id "$vid""#),
+        "per-VLAN gateway interface missing"
+    );
+    assert!(
+        multi.contains(r#"ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid""#),
+        "per-VLAN gretap missing"
+    );
+    assert!(multi.contains("bridge_port_vlan wifictl0 \"$vid\""), "split-MAC wifictl0 VLAN binding missing");
+}
+
+#[test]
+fn mt76_raw_bssids_filters_per_bss() {
+    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    assert!(patch.contains("module_param_string(wifictl_raw_bssids"), "raw BSSID module param missing");
+    assert!(patch.contains("EXPORT_SYMBOL_GPL(wifictl_raw_bssids)"), "raw BSSID symbol not exported");
+    assert!(patch.contains("wifictl_bssid_is_raw(hdr->addr1)"), "raw RX hook not scoped to BSSID");
+    assert!(
+        patch.contains("vif && wifictl_bssid_is_raw(vif->addr)"),
+        "keyless set_key override must be scoped to raw BSS"
+    );
+}
+
+#[test]
+fn controller_reconciles_per_vlan_tunnels_at_startup() {
+    let main = include_str!("../src/bin/wifictl-controller.rs");
+    assert!(main.contains("startup tunnel reconcile"), "controller must reconcile tunnels at startup");
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains("split0.vlan"), "split-MAC TAP VLAN state missing");
+    assert!(ts.contains("vlan_filtering 1"), "controller bridge must be VLAN-aware");
+    let dp = include_str!("../src/dataplane.rs");
+    assert!(dp.contains("split0.vlan"), "split0 VLAN PVID restore missing");
+}

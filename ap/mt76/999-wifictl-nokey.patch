@@ -1,16 +1,25 @@
 diff --git a/mac80211.c b/mac80211.c
-index 084d9cc..78cd6fe 100644
+index 084d9cc..e9067a1 100644
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -4,6 +4,7 @@
+@@ -4,8 +4,16 @@
   */
  #include <linux/sched.h>
  #include <linux/of.h>
 +#include <linux/etherdevice.h>
  #include "mt76.h"
  
++char wifictl_raw_bssids[128] = "";
++module_param_string(wifictl_raw_bssids, wifictl_raw_bssids,
++		    sizeof(wifictl_raw_bssids), 0644);
++MODULE_PARM_DESC(wifictl_raw_bssids,
++		 "wifictl: comma-separated BSSIDs using keyless raw split-MAC forwarding");
++EXPORT_SYMBOL_GPL(wifictl_raw_bssids);
++
  #define CHAN2G(_idx, _freq) {			\
-@@ -1511,6 +1512,90 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+ 	.band = NL80211_BAND_2GHZ,		\
+ 	.center_freq = (_freq),			\
+@@ -1511,6 +1519,92 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
  	ieee80211_sta_ps_transition(sta, ps);
  }
  
@@ -40,6 +49,8 @@ index 084d9cc..78cd6fe 100644
 +	hdr = mt76_skb_get_hdr(skb);
 +	if (!ieee80211_is_data(hdr->frame_control) ||
 +	    !ieee80211_has_protected(hdr->frame_control))
++		return false;
++	if (!wifictl_bssid_is_raw(hdr->addr1))
 +		return false;
 +
 +	off = (u8 *)hdr - skb->data;
@@ -101,7 +112,7 @@ index 084d9cc..78cd6fe 100644
  void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  		      struct napi_struct *napi)
  {
-@@ -1523,10 +1608,14 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1523,10 +1617,14 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  	while ((skb = __skb_dequeue(frames)) != NULL) {
  		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
  
@@ -119,7 +130,7 @@ index 084d9cc..78cd6fe 100644
  
  		/* subsequent amsdu frames */
  		while (nskb) {
-@@ -1534,8 +1623,12 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1534,8 +1632,12 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  			nskb = nskb->next;
  			skb->next = NULL;
  
@@ -135,10 +146,10 @@ index 084d9cc..78cd6fe 100644
  	}
  	spin_unlock(&dev->rx_lock);
 diff --git a/mt76.h b/mt76.h
-index 273f38e..50ff4f8 100644
+index 273f38e..aac590c 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -33,6 +33,14 @@
+@@ -33,6 +33,58 @@
  #define MT_RX_BUF_SIZE		2048
  #define MT_SKB_HEAD_LEN		256
  
@@ -149,11 +160,55 @@ index 273f38e..50ff4f8 100644
 + * over multiple 0x88B5 frames so the AP underlay MTU stays small. */
 +#define WIFICTL_FRAG_SIZE	1900
 +#define WIFICTL_FRAG_HDR_LEN	10
++/* Comma-separated list of BSSIDs whose protected data frames use the
++ * keyless split-MAC raw-forwarding path (all other BSSes use normal
++ * mac80211/hardware crypto). */
++extern char wifictl_raw_bssids[128];
++
++static inline int wifictl_hexval(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static inline bool wifictl_bssid_is_raw(const u8 *addr)
++{
++	const char *p = wifictl_raw_bssids;
++	while (*p) {
++		while (*p == ',' || *p == ' ' || *p == '\n' || *p == '\t')
++			p++;
++		u8 m[6];
++		int i;
++		bool ok = true;
++		for (i = 0; i < 6; i++) {
++			int hi = wifictl_hexval(p[0]);
++			int lo = wifictl_hexval(p[1]);
++			if (hi < 0 || lo < 0) { ok = false; break; }
++			m[i] = (hi << 4) | lo;
++			p += 2;
++			if (i < 5) {
++				if (*p != ':') { ok = false; break; }
++				p++;
++			}
++		}
++		if (ok) {
++			bool same = true;
++			for (i = 0; i < 6; i++)
++				if (m[i] != addr[i]) { same = false; break; }
++			if (same) return true;
++		}
++		while (*p && *p != ',') p++;
++		if (*p == ',') p++;
++	}
++	return false;
++}
 +
  #define MT_MAX_NON_AQL_PKT	16
  #define MT_TXQ_FREE_THR		32
  
-@@ -958,6 +966,9 @@ struct mt76_dev {
+@@ -958,6 +1010,9 @@ struct mt76_dev {
  
  	struct net_device *napi_dev;
  	struct net_device *tx_napi_dev;
@@ -389,7 +444,7 @@ index 04788db..e19a772 100644
  	mt7915_coredump_unregister(dev);
  	mt7915_unregister_thermal(&dev->phy);
 diff --git a/mt7915/main.c b/mt7915/main.c
-index 8eca65e..cfb5237 100644
+index 8eca65e..489d8be 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
 @@ -36,7 +36,7 @@ int mt7915_run(struct ieee80211_hw *hw)
@@ -433,7 +488,7 @@ index 8eca65e..cfb5237 100644
 +	/* wifictl experiment: refuse hw install of pairwise data keys so the
 +	 * firmware leaves RX undecrypted; mac80211 falls back to software
 +	 * crypto for the downlink. EAPoL (M1-M4) never reaches set_key. */
-+	if (wifictl_nokey && sta &&
++	if (wifictl_nokey && sta && vif && wifictl_bssid_is_raw(vif->addr) &&
 +	    (key->cipher == WLAN_CIPHER_SUITE_CCMP ||
 +	     key->cipher == WLAN_CIPHER_SUITE_GCMP) &&
 +	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))

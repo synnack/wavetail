@@ -209,14 +209,153 @@ cleanup_extras() {
     esac
 }
 
+
+vlan_host_ip() {
+    # subnet e.g. 10.255.101.0/24, host last octet from MYIP
+    local subnet="$1"
+    local net="${subnet%/*}"
+    local pfx="${subnet#*/}"
+    local last="${MYIP##*.}"
+    case "$pfx" in
+        24) echo "${net%.*}.${last}/24" ;;
+        *) echo "" ;;
+    esac
+}
+
+bridge_port_vlan() {
+    local port="$1" vid="$2"
+    bridge vlan del dev "$port" vid 1 2>/dev/null || true
+    bridge vlan add dev "$port" vid "$vid" pvid untagged 2>/dev/null || true
+}
+
 MYIP=$(detect_ip)
 [ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
 case "$1" in
     teardown)
-        ip link del vxlan100 2>/dev/null
-        ip link del gre100 2>/dev/null
-        ip link del gre101 2>/dev/null
+        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
+            [ -e "$d" ] || continue
+            ip link del "$(basename "$d")" 2>/dev/null || true
+        done
+        ;;
+    multi)
+        CTL1="${2:-}"; CTL2="${3:-}"
+        [ -n "$CTL1" ] || { echo "tunnel-setup: multi requires controller IP" >&2; exit 1; }
+        [ -r /etc/wifictl/vlans.runtime ] || { echo "tunnel-setup: no vlans.runtime" >&2; exit 1; }
+        [ -r /etc/wifictl/bss.runtime ] || { echo "tunnel-setup: no bss.runtime" >&2; exit 1; }
+        # VLAN-aware bridge. Local breakout stays on untagged br-lan.
+        ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge
+        ip link set br100 up
+        # Split-MAC raw 802.11 frames (header+CCMP+A-MSDU) exceed 1500B.
+        ip link set br100 mtu 9000 2>/dev/null || true
+        ip link set dev br100 type bridge vlan_filtering 1 2>/dev/null || true
+        ip -4 addr flush dev br100 2>/dev/null || true
+        bridge vlan del dev br100 vid 1 self 2>/dev/null || true
+        # Underlay MTU sync (clamp eth0 to driver maxmtu)
+        if [ -r /sys/class/net/br-lan/mtu ] && [ -r /sys/class/net/eth0/mtu ]; then
+            BRMTU=$(cat /sys/class/net/br-lan/mtu)
+            MAXMTU=$(ip -d link show eth0 2>/dev/null | sed -n 's/.*maxmtu \([0-9][0-9]*\).*/\1/p')
+            TARGET=$BRMTU
+            [ -n "$MAXMTU" ] && [ "$TARGET" -gt "$MAXMTU" ] && TARGET=$MAXMTU
+            [ "$TARGET" = "$(cat /sys/class/net/eth0/mtu)" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
+        fi
+
+        # Per-VLAN tunnel devices and controller-side gateway addresses.
+        while read -r vid mode vni tagged subnet; do
+            [ -n "$vid" ] || continue
+            case "$mode" in
+                vxlan)
+                    dev="vxlan${vid}"
+                    ip link show "$dev" >/dev/null 2>&1 || \
+                        ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$MYIP" dstport 4789 nolearning
+                    ip link set "$dev" master br100 2>/dev/null || true
+                    ip link set "$dev" up
+                    bridge_port_vlan "$dev" "$vid"
+                    bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                    bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $CTL1" || \
+                        bridge fdb append 00:00:00:00:00:00 dst "$CTL1" dev "$dev" self permanent 2>/dev/null || true
+                    ;;
+                gre-plain)
+                    dev="gre${vid}"
+                    ip link show "$dev" >/dev/null 2>&1 || \
+                        ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid"
+                    ip link set "$dev" mtu 1500 2>/dev/null || true
+                    ip link set "$dev" master br100 2>/dev/null || true
+                    ip link set "$dev" up
+                    bridge_port_vlan "$dev" "$vid"
+                    bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                    ;;
+                gre)
+                    dev="gre${vid}"
+                    ip link show "$dev" >/dev/null 2>&1 || \
+                        ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid"
+                    ip link set "$dev" mtu 9000 2>/dev/null || true
+                    ip link set "$dev" master br100 2>/dev/null || true
+                    ip link set "$dev" up
+                    bridge_port_vlan "$dev" "$vid"
+                    bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                    if ip link show wifictl0 >/dev/null 2>&1; then
+                        ip link set wifictl0 mtu 9000 2>/dev/null || true
+                        ip link set wifictl0 master br100 2>/dev/null || true
+                        ip link set wifictl0 up 2>/dev/null || true
+                        bridge_port_vlan wifictl0 "$vid"
+                        bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                        [ -w /sys/class/net/wifictl0/queues/rx-0/rps_cpus ] && \
+                            echo 2 > /sys/class/net/wifictl0/queues/rx-0/rps_cpus 2>/dev/null || true
+                        for d in /proc/[0-9]*; do
+                            c=$(cat "$d/comm" 2>/dev/null) || continue
+                            case "$c" in
+                                napi/phy*|mt76-tx*) taskset -p -c 0 "${d#/proc/}" >/dev/null 2>&1 || true ;;
+                            esac
+                        done
+                    fi
+                    ;;
+                local_breakout)
+                    ;;
+            esac
+            if [ "$subnet" != "-" ] && [ -n "$subnet" ]; then
+                ipaddr=$(vlan_host_ip "$subnet")
+                if [ -n "$ipaddr" ]; then
+                    vif="br100.${vid}"
+                    ip link show "$vif" >/dev/null 2>&1 || \
+                        ip link add link br100 name "$vif" type vlan id "$vid"
+                    ip link set "$vif" up
+                    ip addr replace "$ipaddr" dev "$vif"
+                fi
+            fi
+        done < /etc/wifictl/vlans.runtime
+
+        # Attach each BSS netdev to its VLAN/bridge (split-MAC BSS stays
+        # unbridged; its raw frames are intercepted by mt7915).
+        while read -r ifname vid mode sec splitmac; do
+            [ -n "$ifname" ] || continue
+            [ -e "/sys/class/net/$ifname" ] || continue
+            if [ "$mode" = "local_breakout" ]; then
+                ip link set "$ifname" master br-lan 2>/dev/null || true
+                ip link set "$ifname" up
+            elif [ "$mode" = "gre" ]; then
+                ip link set "$ifname" up
+            else
+                ip link set "$ifname" master br100 2>/dev/null || true
+                ip link set "$ifname" up
+                bridge_port_vlan "$ifname" "$vid"
+                bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+            fi
+        done < /etc/wifictl/bss.runtime
+
+        # Remove stale tunnel devices not in the current VLAN table.
+        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
+            [ -e "$d" ] || continue
+            name=$(basename "$d")
+            keep=0
+            while read -r vid mode vni tagged subnet; do
+                case "$mode" in
+                    vxlan) [ "$name" = "vxlan${vid}" ] && keep=1 ;;
+                    gre|gre-plain) [ "$name" = "gre${vid}" ] && keep=1 ;;
+                esac
+            done < /etc/wifictl/vlans.runtime
+            [ "$keep" = "1" ] || ip link del "$name" 2>/dev/null || true
+        done
         ;;
     local_breakout)
         cleanup_extras local_breakout

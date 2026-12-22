@@ -1044,7 +1044,10 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	if (teardown_first)
 		(void)system("/usr/sbin/tunnel-setup teardown");
 
-	if (strcmp(mode, "local_breakout") == 0) {
+	if (strcmp(mode, "multi") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi %s %s", ip1, ip2);
+		if (system(cmd) != 0) return -1;
+	} else if (strcmp(mode, "local_breakout") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local_breakout");
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "vxlan") == 0) {
@@ -1351,6 +1354,31 @@ struct eapol_ring_entry {
 static struct eapol_ring_entry eapol_ring[32];
 static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
 
+static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen)
+{
+	out[0] = 0;
+	char want[18];
+	mac_to_str(bssid, want);
+	DIR *d = opendir("/sys/class/net");
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue;
+		char path[160], addr[32];
+		snprintf(path, sizeof(path), "/sys/class/net/%s/address", e->d_name);
+		FILE *f = fopen(path, "r");
+		if (!f) continue;
+		if (!fgets(addr, sizeof(addr), f)) { fclose(f); continue; }
+		fclose(f);
+		char *nl = strchr(addr, '\n'); if (nl) *nl = 0;
+		if (!strcasecmp(addr, want)) {
+			snprintf(out, outlen, "%s", e->d_name);
+			break;
+		}
+	}
+	closedir(d);
+}
+
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
 static void eapol_report_80211(const unsigned char *f, int len, const char *iface)
 {
@@ -1370,6 +1398,12 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	char src[18], dst[18];
 	mac_to_str(addr2, src);
 	mac_to_str(addr1, dst);
+	/* Resolve the actual BSS netdev for this frame's BSSID (multi-BSS
+	 * profiles need per-SSID PMK selection on the controller). */
+	char bss_iface[IFNAMSIZ];
+	const unsigned char *bssid = (fc & 0x0100) ? addr1 : addr2;
+	iface_for_bssid(bssid, bss_iface, sizeof(bss_iface));
+	if (bss_iface[0]) iface = bss_iface;
 	char frame_hex[600];
 	if (hex_encode(eapol, eapol_len, frame_hex, sizeof(frame_hex)) < 0) return;
 
@@ -1472,11 +1506,26 @@ static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 {
 	char cmd[768];
-	/* derive the phy from the iface name: phy1-ap0 -> phy1 */
 	snprintf(m->iface, sizeof(m->iface), "%s", iface);
-	snprintf(m->phy, sizeof(m->phy), "%s", iface);
-	char *dash = strchr(m->phy, '-');
-	if (dash) *dash = 0;
+	/* Derive the phy from sysfs (works for arbitrary BSS ifnames such as
+	 * w2v5/w5v102); fall back to the legacy phy1-ap0 naming scheme. */
+	m->phy[0] = 0;
+	char phypath[160];
+	snprintf(phypath, sizeof(phypath), "/sys/class/net/%s/phy80211", iface);
+	char link[256];
+	ssize_t ln = readlink(phypath, link, sizeof(link) - 1);
+	if (ln > 0) {
+		link[ln] = 0;
+		char *base = strrchr(link, '/');
+		base = base ? base + 1 : link;
+		if (!strncmp(base, "phy", 3))
+			snprintf(m->phy, sizeof(m->phy), "%s", base);
+	}
+	if (!m->phy[0]) {
+		snprintf(m->phy, sizeof(m->phy), "%s", iface);
+		char *dash = strchr(m->phy, '-');
+		if (dash) *dash = 0;
+	}
 	const char *suffix = m->phy;
 	if (!strncmp(suffix, "phy", 3)) suffix += 3;
 	snprintf(m->mon, sizeof(m->mon), "mon%s", suffix);
@@ -1568,6 +1617,162 @@ static void poll_bindings(void)
 	g_bindings_dirty = 0;
 }
 
+
+static bool json_get_bool_or(json_object *obj, const char *key, bool def)
+{
+	json_object *v = NULL;
+	if (!json_object_object_get_ex(obj, key, &v))
+		return def;
+	return json_object_get_boolean(v);
+}
+
+static int read_iface_mac(const char *ifname, char *out, size_t outlen)
+{
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	if (!fgets(out, (int)outlen, f)) { fclose(f); return -1; }
+	fclose(f);
+	char *nl = strchr(out, '\n');
+	if (nl) *nl = 0;
+	return 0;
+}
+
+static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
+{
+	char desired_secs[32][64];
+	int ndes = 0;
+	char gre_ifnames[32][32];
+	int ngre = 0;
+	char wait_ifnames[32][32];
+	int nwait = 0;
+
+	FILE *fv = fopen("/etc/wifictl/vlans.runtime", "w");
+	if (fv) {
+		json_object_object_foreach(vlans_obj, vkey, vval) {
+			const char *tm = json_get_string(vval, "tunnel_mode");
+			const char *sub = json_get_string(vval, "subnet");
+			json_object *vni_o = NULL, *tag_o = NULL;
+			int vni = -1;
+			if (json_object_object_get_ex(vval, "vni", &vni_o) && vni_o)
+				vni = json_object_get_int(vni_o);
+			int tagged = 0;
+			if (json_object_object_get_ex(vval, "tagged", &tag_o) && tag_o)
+				tagged = json_object_get_boolean(tag_o) ? 1 : 0;
+			if (tm && safe_value(tm) && (!sub || safe_value(sub)))
+				fprintf(fv, "%s %s %d %d %s\n", vkey, tm, vni, tagged, (sub && *sub) ? sub : "-");
+		}
+		fclose(fv);
+	}
+	FILE *fb = fopen("/etc/wifictl/bss.runtime", "w");
+	FILE *fs = fopen("/etc/wifictl/bss.sections", "w");
+	size_t n = json_object_array_length(profiles_arr);
+	for (size_t i = 0; i < n && ndes < 32; i++) {
+		json_object *pf = json_object_array_get_idx(profiles_arr, i);
+		if (!pf || json_object_get_type(pf) != json_type_object) continue;
+		const char *sec = json_get_string(pf, "ifaces");
+		const char *ifname = json_get_string(pf, "ifname");
+		const char *device = json_get_string(pf, "device");
+		const char *ssid = json_get_string(pf, "ssid");
+		const char *enc = json_get_string(pf, "encryption");
+		const char *key = json_get_string(pf, "key");
+		const char *tm = json_get_string(pf, "tunnel_mode");
+		const char *country = json_get_string(pf, "country");
+		json_object *vlan_o = NULL;
+		int vlan = -1;
+		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
+			vlan = json_object_get_int(vlan_o);
+		if (!sec || !safe_ifaces(sec) || !ifname || !safe_ifaces(ifname) ||
+		    !device || !safe_ifaces(device) || !ssid || !safe_value(ssid) ||
+		    !enc || !safe_value(enc) || !key || !safe_value(key))
+			continue;
+		snprintf(desired_secs[ndes], sizeof(desired_secs[ndes]), "%s", sec);
+		ndes++;
+		snprintf(wait_ifnames[nwait], sizeof(wait_ifnames[nwait]), "%s", ifname);
+		nwait++;
+		if (tm && !strcmp(tm, "gre")) {
+			snprintf(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), "%s", ifname);
+			ngre++;
+		}
+		if (fb && tm && safe_value(tm))
+			fprintf(fb, "%s %d %s %s %d\n", ifname, vlan, tm, sec,
+				json_get_bool_or(pf, "splitmac", false) ? 1 : 0);
+		if (fs) fprintf(fs, "%s\n", sec);
+		bool enabled = json_get_bool_or(pf, "enabled", true);
+		char cmd[1024];
+		snprintf(cmd, sizeof(cmd),
+			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
+			"uci set wireless.%s.device='%s'; uci set wireless.%s.mode='ap'; "
+			"uci set wireless.%s.ifname='%s'; uci set wireless.%s.ssid='%s'; "
+			"uci set wireless.%s.encryption='%s'; uci set wireless.%s.key='%s'; "
+			"uci set wireless.%s.disabled='%s'; uci -q delete wireless.%s.network 2>/dev/null; "
+			"uci -q delete wireless.%s.macaddr 2>/dev/null || true",
+			sec, sec, sec, device, sec, sec, ifname, sec, ssid, sec, enc, sec, key,
+			sec, enabled ? "0" : "1", sec, sec);
+		if (system(cmd) != 0) {
+			fprintf(stderr, "multi profile %s apply failed\n", sec);
+		}
+		if (country && *country && safe_value(country)) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.country='%s'; uci set wireless.%s.ieee80211w='0'",
+				device, country, device);
+			(void)system(cmd);
+			char reg[64];
+			snprintf(reg, sizeof(reg), "iw reg set %s 2>/dev/null", country);
+			(void)system(reg);
+		}
+	}
+	if (fb) fclose(fb);
+	if (fs) fclose(fs);
+
+	/* Disable any wifi-iface sections that are no longer desired. */
+	(void)system("for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\\.\\([^=]*\\)=wifi-iface$/\\1/p'); do "
+		     "grep -qx \"$sec\" /etc/wifictl/bss.sections || uci -q set wireless.$sec.disabled=1; done");
+	/* Apply radio-level htmode/dtim from the first profile per device. */
+	for (size_t i = 0; i < n; i++) {
+		json_object *pf = json_object_array_get_idx(profiles_arr, i);
+		if (!pf || json_object_get_type(pf) != json_type_object) continue;
+		const char *device = json_get_string(pf, "device");
+		const char *hm = json_get_string(pf, "htmode");
+		const char *dp = json_get_string(pf, "dtim_period");
+		if (device && safe_ifaces(device)) apply_radio_opts(device, hm, dp);
+	}
+	if (system("uci commit wireless && wifi reload") != 0) {
+		fprintf(stderr, "multi wifi reload failed\n");
+		return -1;
+	}
+	/* Wait briefly for the BSS netdevs to appear, then tell mt7915 which
+	 * BSSIDs are keyless/raw split-MAC. */
+	for (int t = 0; t < 50; t++) {
+		bool all = true;
+		for (int j = 0; j < nwait; j++) {
+			char path[128], mac[32];
+			snprintf(path, sizeof(path), "/sys/class/net/%s/address", wait_ifnames[j]);
+			if (access(path, R_OK) != 0) { all = false; break; }
+			(void)mac;
+		}
+		if (all) break;
+		usleep(200000);
+	}
+	char raw[256] = "";
+	for (int j = 0; j < ngre; j++) {
+		char mac[32];
+		if (read_iface_mac(gre_ifnames[j], mac, sizeof(mac)) == 0) {
+			if (raw[0]) strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+		}
+	}
+	FILE *fr = fopen("/sys/module/mt76/parameters/wifictl_raw_bssids", "w");
+	if (fr) {
+		fputs(raw, fr);
+		fputc('\n', fr);
+		fclose(fr);
+	}
+	fprintf(stderr, "multi profile applied: %d BSS, raw_bssids=%s\n", ndes, raw);
+	return 0;
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -1596,6 +1801,10 @@ static void poll_desired(void)
 		json_object *profiles_arr = NULL;
 		bool have_profiles = json_object_object_get_ex(root, "profiles", &profiles_arr) &&
 				     json_object_get_type(profiles_arr) == json_type_array;
+		json_object *vlans_obj = NULL;
+		bool have_vlans = json_object_object_get_ex(root, "vlans", &vlans_obj) &&
+				  json_object_get_type(vlans_obj) == json_type_object &&
+				  json_object_object_length(vlans_obj) > 0;
 		int rc = 0;
 		/* One tunnel per AP today; pick the most demanding mode among
 		 * the AP's profiles so security is never silently downgraded:
@@ -1603,7 +1812,10 @@ static void poll_desired(void)
 		int best_rank = -1;
 		static const char *const rank_names[] = { "local_breakout", "vxlan", "gre-plain", "gre" };
 		char mode[32] = "";
-		if (have_profiles && json_object_array_length(profiles_arr) > 0) {
+		if (have_profiles && have_vlans) {
+			rc = apply_profiles_multi(root, profiles_arr, vlans_obj);
+			snprintf(mode, sizeof(mode), "multi");
+		} else if (have_profiles && json_object_array_length(profiles_arr) > 0) {
 			size_t n = json_object_array_length(profiles_arr);
 			for (size_t i = 0; i < n; i++) {
 				json_object *pf = json_object_array_get_idx(profiles_arr, i);
