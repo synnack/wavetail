@@ -1,4 +1,11 @@
 ---
+- name: Ensure git is installed for controller config history
+  ansible.builtin.apt:
+    name: git
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
 - name: Create wifictl config directory
   ansible.builtin.file:
     path: /etc/wifictl
