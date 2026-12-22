@@ -25,8 +25,23 @@ local_breakout: clients on VLAN 5 via DHCP, target controller0 10.255.5.44; tunn
 | gre-plain | 60.1 | 76.5 | 91.5 | 142 | **370** | 34.7 | 157 | 33.1 | 179 | **404** |
 | gre | 76.3 | 115 | 73.3 | 104 | **369** | 35.4 | 144 | 35.3 | 192 | **407** |
 
+## IPsec ON (ESP transport, aes128gcm16, rfc4106-gcm-aes-ce)
+
+| Mode | UP cd00-2g | UP cd00-5g | UP cd01-2g | UP cd01-5g | **UP agg** | DOWN cd00-2g | DOWN cd00-5g | DOWN cd01-2g | DOWN cd01-5g | **DOWN agg** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| local_breakout | 199 | 219 | 172 | 205 | **795** | 54.2 | 294 | 55.1 | 285 | **688** |
+| vxlan | 76.3 | 110 | 75.7 | 91.2 | **353** | 37.1 | 66.4 | 43.2 | 54.1 | **201** |
+| gre-plain | 79.7 | 103 | 73.2 | 112 | **368** | 46.5 | 119 | 42.9 | 178 | **386** |
+| gre | 79.7 | 103 | 73.2 | 112 | **368** | 46.5 | 119 | 42.9 | 178 | **386** |
+
 ## Notes
 
+- GCM cells use `aes128gcm16` with the ARMv8 `rfc4106-gcm-aes-ce` driver (safexcel
+  module disabled). Safexcel-GCM measured UP 358–367 (one 502 outlier), DOWN ~198:
+  no material difference vs CE on this AP.
+- local_breakout GCM row = CBC row: client traffic is bridged L2, IPsec only covers
+  the AP's management underlay, so the ESP cipher does not affect the data path.
+- gre-plain = gre in current code (identical datapath); measured once.
 - `ipsec=off` cells were measured before the hypervisor-MTU fix and the tunnel-recreate
   (`*_matches`) fix; they may be understated. `ipsec=on` cells were measured after those fixes.
 - `gre` and `gre-plain` are the same datapath in the current code (identical tunnel creation).
