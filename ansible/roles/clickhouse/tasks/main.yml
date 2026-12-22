@@ -83,36 +83,8 @@
           <merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>
           <max_bytes_to_merge_at_max_space_in_pool>268435456</max_bytes_to_merge_at_max_space_in_pool>
         </merge_tree>
-        <metric_log>
-          <collect_interval_milliseconds>10000</collect_interval_milliseconds>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </metric_log>
-        <asynchronous_metric_log>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </asynchronous_metric_log>
-        <trace_log>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </trace_log>
-        <text_log>
-          <level>warning</level>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </text_log>
-        <part_log>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </part_log>
-        <query_log>
-          <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
-        </query_log>
-        <query_thread_log>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </query_thread_log>
-        <instrumentation_trace_log>
-          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
-        </instrumentation_trace_log>
       </clickhouse>
-  notify:
-    - Restart clickhouse-server
-    - Trim ClickHouse system logs
+  notify: Restart clickhouse-server
 
 - name: Create ClickHouse systemd drop-in directory
   ansible.builtin.file:
@@ -218,6 +190,13 @@
       ) ENGINE = ReplacingMergeTree(version_ts)
       ORDER BY (kind, k1, k2);
   notify: Apply ClickHouse schema
+
+- name: Restore ClickHouse query_log TTL (30 days)
+  ansible.builtin.command:
+    cmd: >-
+      clickhouse-client --max_query_size=1048576 -q
+      "ALTER TABLE system.query_log MODIFY TTL event_date + INTERVAL 30 DAY DELETE"
+  changed_when: false
 
 - name: Apply ClickHouse configuration and schema before controller start
   ansible.builtin.meta: flush_handlers
