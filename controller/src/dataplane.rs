@@ -398,6 +398,16 @@ pub fn spawn(store: Arc<StateStore>) {
                         let _ = std::process::Command::new("ip")
                             .args(["link", "set", &tap_name, "up"])
                             .status();
+                        if let Ok(v) = std::fs::read_to_string("/etc/wifictl/split0.vlan") {
+                            if let Ok(vid) = v.trim().parse::<u16>() {
+                                let _ = std::process::Command::new("bridge")
+                                    .args(["vlan", "del", "dev", &tap_name, "vid", "1"])
+                                    .status();
+                                let _ = std::process::Command::new("bridge")
+                                    .args(["vlan", "add", "dev", &tap_name, "vid", &vid.to_string(), "pvid", "untagged"])
+                                    .status();
+                            }
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(500));

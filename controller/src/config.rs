@@ -106,6 +106,33 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         return Err("site.country must not be empty".into());
     }
     let allowed_modes = ["", "local_breakout", "vxlan", "gre", "gre-plain", "ipsec", "ipsec+vxlan"];
+    for (vid, vc) in &fleet.vlans {
+        let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
+        if id == 0 || id > 4094 {
+            return Err(format!("vlan '{vid}': VLAN id out of range"));
+        }
+        if !allowed_modes.contains(&vc.tunnel_mode.as_str()) {
+            return Err(format!("vlan '{vid}': unknown tunnel_mode '{}'", vc.tunnel_mode));
+        }
+        if vc.tunnel_mode == "vxlan" {
+            let Some(vni) = vc.vni else {
+                return Err(format!("vlan '{vid}': vxlan requires an explicit vni"));
+            };
+            if vni == 0 || vni > 0xff_ffff {
+                return Err(format!("vlan '{vid}': vni {vni} out of range"));
+            }
+        } else if vc.vni.is_some() {
+            return Err(format!("vlan '{vid}': vni is only valid for vxlan"));
+        }
+        if let Some(subnet) = &vc.subnet {
+            let ok = subnet.split_once('/').map(|(a, p)| {
+                a.parse::<std::net::Ipv4Addr>().is_ok() && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
+            }).unwrap_or(false);
+            if !ok {
+                return Err(format!("vlan '{vid}': invalid subnet '{subnet}'"));
+            }
+        }
+    }
     for (name, profile) in &fleet.profiles {
         if profile.ssid.is_empty() {
             return Err(format!("profile '{name}': ssid must not be empty"));
@@ -115,6 +142,11 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         }
         if !allowed_modes.contains(&profile.tunnel_mode.as_str()) {
             return Err(format!("profile '{name}': unknown tunnel_mode '{}'", profile.tunnel_mode));
+        }
+        if let Some(vid) = profile.vlan {
+            if !fleet.vlans.contains_key(&vid.to_string()) {
+                return Err(format!("profile '{name}': unknown vlan {vid}"));
+            }
         }
     }
     for (group_name, group) in &fleet.groups {
@@ -128,6 +160,20 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     return Err(format!(
                         "group '{group_name}': band_{band} references unknown profile '{p}'"
                     ));
+                }
+            }
+        }
+        for (band, list) in [
+            ("2g", &group.profiles_2g),
+            ("5g", &group.profiles_5g),
+            ("6g", &group.profiles_6g),
+        ] {
+            for p in list {
+                let Some(pc) = fleet.profiles.get(p) else {
+                    return Err(format!("group '{group_name}': profiles_{band} references unknown profile '{p}'"));
+                };
+                if pc.vlan.is_none() {
+                    return Err(format!("group '{group_name}': profile '{p}' in profiles_{band} needs vlan"));
                 }
             }
         }
@@ -824,6 +870,59 @@ groups = ["default"]
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
         let bad_mode = BASE.replace("tunnel_mode = \"vxlan\"", "tunnel_mode = \"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
+    }
+
+    #[test]
+    fn validation_rejects_bad_vlan_and_multi_profile_config() {
+        let multi = r#"
+[site]
+name = "lab"
+country = "NL"
+
+[vlans.100]
+tunnel_mode = "vxlan"
+vni = 5000
+subnet = "10.255.100.0/24"
+
+[profiles.p]
+ssid = "multi-ssid"
+encryption = "psk2"
+key = "public-psk"
+vlan = 100
+
+[groups.g]
+profiles_5g = ["p"]
+
+[[ap]]
+name = "ap1"
+mgmt_ip = "10.0.0.1"
+groups = ["g"]
+"#;
+        assert!(parse_fleet_text(multi).is_ok());
+
+        let no_vni = multi.replace("vni = 5000\n", "");
+        assert!(parse_fleet_text(&no_vni).unwrap_err().contains("explicit vni"));
+        let zero_vni = multi.replace("vni = 5000", "vni = 0");
+        assert!(parse_fleet_text(&zero_vni).unwrap_err().contains("out of range"));
+        let vni_on_gre = multi.replace("tunnel_mode = \"vxlan\"", "tunnel_mode = \"gre\"");
+        assert!(parse_fleet_text(&vni_on_gre).unwrap_err().contains("only valid for vxlan"));
+        let bad_id = multi
+            .replace("[vlans.100]", "[vlans.4095]")
+            .replace("vlan = 100", "vlan = 4095");
+        assert!(parse_fleet_text(&bad_id).unwrap_err().contains("out of range"));
+        let unknown_vlan = multi.replace("vlan = 100", "vlan = 999");
+        assert!(parse_fleet_text(&unknown_vlan).unwrap_err().contains("unknown vlan"));
+        let bad_subnet = multi.replace(
+            "subnet = \"10.255.100.0/24\"",
+            "subnet = \"not-a-subnet\"",
+        );
+        assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
+        let missing_vlan = multi.replace("vlan = 100\n", "");
+        assert!(parse_fleet_text(&missing_vlan).unwrap_err().contains("needs vlan"));
+        let unknown_profile = multi.replace("profiles_5g = [\"p\"]", "profiles_5g = [\"missing\"]");
+        assert!(parse_fleet_text(&unknown_profile)
+            .unwrap_err()
+            .contains("unknown profile"));
     }
 
     #[test]

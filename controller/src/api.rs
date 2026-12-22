@@ -173,8 +173,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let mut profile = serde_json::Value::Null;
             let mut profiles: Vec<serde_json::Value> = Vec::new();
             let mut ap_info = serde_json::Value::Null;
+            let mut all_vlans: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
+                    if let Some(vid) = c.strip_prefix("vlan:") {
+                        if field == "config" {
+                            all_vlans.insert(vid.to_string(), update.value.clone());
+                        }
+                        continue;
+                    }
                     if c != &client {
                         continue;
                     }
@@ -199,6 +206,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 }
             }
             let assigned = !profile.is_null();
+            let mut used_vlans = serde_json::Map::new();
+            for p in &profiles {
+                if let Some(vid) = p.get("vlan").and_then(|v| v.as_u64()) {
+                    let key = vid.to_string();
+                    if let Some(vc) = all_vlans.get(&key) {
+                        used_vlans.insert(key, vc.clone());
+                    }
+                }
+            }
             // Per-AP globals from the fleet entry
             let mut ap_ipsec = false;
             let mut min_rate_2g: Option<u32> = None;
@@ -228,6 +244,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ap_info": ap_info,
                     "profile": profile,
                     "profiles": profiles,
+                    "vlans": used_vlans,
                     "profile_state": if assigned { "assigned" } else { "unassigned" },
                     "ap_ipsec": ap_ipsec,
                     "min_rate_2g": min_rate_2g,
@@ -707,6 +724,35 @@ mod desired_state_tests {
         for needle in ["net1", "psk2", "hunter2", "default_radio0", "enabled"] {
             assert!(body.contains(needle), "missing {needle} in {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn desired_includes_only_vlans_used_by_ap_profiles() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_100".into() },
+            serde_json::json!({"ifaces":"wifictl_5g_100","ifname":"w5v100","vlan":100,"tunnel_mode":"vxlan","ssid":"vx","encryption":"psk2","key":"k"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_102".into() },
+            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"tunnel_mode":"gre","ssid":"gr","encryption":"psk2","key":"k"}),
+            None,
+        );
+        for vid in [100, 102, 999] {
+            store.set_local(
+                StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
+                serde_json::json!({"vlan":vid,"tunnel_mode":"vxlan","vni":vid}),
+                None,
+            );
+        }
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert!(body["vlans"].get("100").is_some());
+        assert!(body["vlans"].get("102").is_some());
+        assert!(body["vlans"].get("999").is_none(), "unused VLANs must not leak to AP");
+        assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

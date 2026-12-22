@@ -1184,6 +1184,34 @@ mod tests {
         let p1 = find_ap_profile(&store, "u6plus-01", Some("phy1-ap0"), now).unwrap();
         assert_eq!(p1.0, "wifictl-lab-5g");
     }
+
+    #[test]
+    fn eapol_profile_selected_by_multi_bss_ifname() {
+        let store = StateStore::new("test");
+        let now = crate::now_ms();
+        for (ifname, ssid, key) in [
+            ("w5v5", "wifictl-local-5g", "local-key"),
+            ("w5v102", "wifictl-gre-5g", "gre-key"),
+        ] {
+            store.set_local(
+                StateKey::UserField {
+                    client: "ap:u6plus-01".into(),
+                    field: format!("profile:wifictl_5g_{ifname}"),
+                },
+                serde_json::json!({
+                    "ifaces": format!("wifictl_5g_{ifname}"),
+                    "ifname": ifname,
+                    "ssid": ssid,
+                    "key": key,
+                    "encryption": "psk2"
+                }),
+                None,
+            );
+        }
+        let p = find_ap_profile(&store, "u6plus-01", Some("w5v102"), now).unwrap();
+        assert_eq!(p.0, "wifictl-gre-5g");
+        assert_eq!(p.1, "gre-key");
+    }
 }
 
 /// Result payload for the eapol endpoint.
@@ -1340,6 +1368,13 @@ fn find_ap_profile(
                 .unwrap_or("")
                 .to_string();
             let entry = (ssid, key, enc);
+            if let Some(iface) = iface {
+                if u.value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+                    || u.value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
+                {
+                    return Some(entry);
+                }
+            }
             if let Some(want) = &want {
                 if u.value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()) {
                     return Some(entry);

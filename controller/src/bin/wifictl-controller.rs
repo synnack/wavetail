@@ -190,6 +190,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(e) => eprintln!("config startup error: {e}"),
     }
 
+    // Reconcile tunnels once at startup: dataplane::spawn() attaches split0
+    // before the active fleet config is loaded, so the per-VLAN state must be
+    // re-applied here even when the active config did not change.
+    if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
+        if let Err(e) = wifictl_core::tunnel_state::reconcile(&store, &lan_ip).await {
+            eprintln!("startup tunnel reconcile failed: {e}");
+        }
+    }
+
     // Background config reconciler: applies peer updates, writes/commits the
     // rendered fleet.toml, handles commit-confirmed expiry, and optionally
     // polls an upstream git branch.

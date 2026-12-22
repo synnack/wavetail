@@ -202,9 +202,227 @@ fn ensure_vxlan_fdb(ap_ips: &[String]) {
     }
 }
 
+
+#[derive(Debug, Clone)]
+struct VlanDesired {
+    id: u16,
+    mode: TunnelMode,
+    vni: Option<u32>,
+    subnet: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApVlans {
+    name: String,
+    mgmt_ip: String,
+    ipsec: bool,
+    vlans: Vec<VlanDesired>,
+}
+
+fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
+    let snap = store.snapshot(0);
+    let mut aps: std::collections::HashMap<String, (String, bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
+    let mut vlans: std::collections::HashMap<u16, VlanDesired> = std::collections::HashMap::new();
+    for update in snap {
+        if let crate::StateKey::UserField { client, field } = &update.key {
+            if let Some(vid) = client.strip_prefix("vlan:") {
+                if field == "config" {
+                    if let Ok(id) = vid.parse::<u16>() {
+                        let mode = update.value.get("tunnel_mode").and_then(|v| v.as_str()).and_then(TunnelMode::from_str).unwrap_or(TunnelMode::LocalBreakout);
+                        let vni = update.value.get("vni").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        let subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        vlans.insert(id, VlanDesired { id, mode, vni, subnet });
+                    }
+                }
+            } else if field == "fleet" {
+                let ip = update.value.get("mgmt_ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ent = aps.entry(client.clone()).or_insert((ip, ipsec, std::collections::HashSet::new()));
+                ent.0 = update.value.get("mgmt_ip").and_then(|v| v.as_str()).unwrap_or(&ent.0).to_string();
+                ent.1 = ipsec;
+            } else if field.starts_with("profile:") {
+                if let Some(vid) = update.value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
+                    if let Some(ent) = aps.get_mut(client) {
+                        ent.2.insert(vid);
+                    } else {
+                        aps.insert(client.clone(), (String::new(), false, [vid].into_iter().collect()));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (client, (mgmt_ip, ipsec, vids)) in aps {
+        if vids.is_empty() || mgmt_ip.is_empty() { continue; }
+        let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|id| vlans.get(&id).cloned()).collect();
+        list.sort_by_key(|v| v.id);
+        if !list.is_empty() {
+            out.push(ApVlans { name: client, mgmt_ip, ipsec, vlans: list });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
+    let (addr, prefix_s) = subnet.split_once('/')?;
+    let base: std::net::Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix_s.parse().ok()?;
+    if prefix > 32 { return None; }
+    let mut o = base.octets();
+    if prefix >= 24 {
+        o[3] = last_octet;
+    } else {
+        return None;
+    }
+    Some((std::net::Ipv4Addr::from(o).to_string(), prefix))
+}
+
+fn bridge_port_vlan(port: &str, vid: u16) {
+    run_cmd(&format!("bridge vlan del dev {port} vid 1 2>/dev/null"));
+    run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
+}
+
+fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], charon: bool) -> Result<(), String> {
+    let last_octet: u8 = my_lan_ip.rsplit('.').next().and_then(|s| s.parse().ok()).unwrap_or(44);
+    // Any IPsec is per-AP global; provision/terminate via vici.
+    let any_ipsec = aps.iter().any(|a| a.ipsec);
+    match (any_ipsec, charon) {
+        (true, true) => { if let Err(e) = vici_provision() { eprintln!("tunnel-state: vici provision failed: {e}"); } }
+        (false, true) => {
+            let _ = vici_terminate("ctl-0");
+            let _ = vici_terminate("ctl-1");
+        }
+        _ => {}
+    }
+    if !charon { sweep_orphaned_xfrm(); }
+
+    // Ensure VLAN-aware bridge exists.
+    if !std::path::Path::new("/sys/class/net/br100").exists() {
+        run_cmd("ip link add br100 type bridge");
+    }
+    run_cmd("ip link set dev br100 up");
+    run_cmd("ip link set dev br100 type bridge vlan_filtering 1 2>/dev/null");
+    run_cmd("ip -4 addr flush dev br100 2>/dev/null");
+    run_cmd("bridge vlan del dev br100 vid 1 self 2>/dev/null");
+
+    // Collect VLANs globally (same VLAN config across APs) and desired devices.
+    let mut all_vlans: std::collections::BTreeMap<u16, VlanDesired> = std::collections::BTreeMap::new();
+    for ap in aps {
+        for v in &ap.vlans {
+            all_vlans.entry(v.id).or_insert_with(|| v.clone());
+        }
+    }
+    let mut want_devices: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (vid, v) in &all_vlans {
+        match v.mode {
+            TunnelMode::Vxlan => {
+                let Some(vni) = v.vni else { continue; };
+                let dev = format!("vxlan{vid}");
+                want_devices.insert(dev.clone());
+                let exists = std::path::Path::new(&format!("/sys/class/net/{dev}")).exists();
+                let mut ok = false;
+                if exists {
+                    let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
+                    ok = good && out.contains(&format!("vxlan id {vni} ")) && std::path::Path::new(&format!("/sys/class/net/{dev}/brport")).exists();
+                }
+                if !ok {
+                    let old_mac = std::fs::read_to_string(format!("/sys/class/net/{dev}/address")).ok().map(|s| s.trim().to_string());
+                    run_cmd(&format!("ip link del {dev} 2>/dev/null"));
+                    let mac_arg = old_mac.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" address {m}")).unwrap_or_default();
+                    run_cmd(&format!("ip link add {dev} mtu 1500 type vxlan id {vni} local {my_lan_ip} dstport 4789 nolearning{mac_arg}"));
+                    run_cmd(&format!("ip link set {dev} master br100"));
+                }
+                run_cmd(&format!("ip link set {dev} up"));
+                bridge_port_vlan(&dev, *vid);
+                run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
+                // FDB bootstrap entries for APs using this VLAN.
+                for ap in aps {
+                    if ap.vlans.iter().any(|x| x.id == *vid) {
+                        run_cmd(&format!("bridge fdb append 00:00:00:00:00:00 dst {} dev {dev} self permanent", ap.mgmt_ip));
+                    }
+                }
+            }
+            TunnelMode::GrePlain | TunnelMode::Gre => {
+                let splitmac = v.mode.is_splitmac();
+                for ap in aps {
+                    if !ap.vlans.iter().any(|x| x.id == *vid) { continue; }
+                    let octet = ap.mgmt_ip.rsplit('.').next().unwrap_or("0");
+                    let dev = format!("gre-{octet}-{vid}");
+                    want_devices.insert(dev.clone());
+                    let exists = std::path::Path::new(&format!("/sys/class/net/{dev}")).exists();
+                    let mut ok = false;
+                    if exists {
+                        let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
+                        ok = good && out.contains(&format!("remote {} ", ap.mgmt_ip));
+                    }
+                    if !ok {
+                        run_cmd(&format!("ip link del {dev} 2>/dev/null"));
+                        run_cmd(&format!("ip link add {dev} type gretap local {my_lan_ip} remote {} ikey {vid} okey {vid}", ap.mgmt_ip));
+                    }
+                    if splitmac {
+                        run_cmd(&format!("ip link set {dev} nomaster 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} mtu 9000 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} up"));
+                    } else {
+                        run_cmd(&format!("ip link set {dev} mtu 1500 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} master br100 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} up"));
+                        bridge_port_vlan(&dev, *vid);
+                        run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
+                    }
+                }
+            }
+            TunnelMode::LocalBreakout => {}
+        }
+        if let Some(subnet) = &v.subnet {
+            if let Some((ip, prefix)) = vlan_host_ip(subnet, last_octet) {
+                let vif = format!("br100.{vid}");
+                if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
+                    run_cmd(&format!("ip link add link br100 name {vif} type vlan id {vid}"));
+                }
+                run_cmd(&format!("ip link set {vif} up"));
+                run_cmd(&format!("ip addr replace {ip}/{prefix} dev {vif}"));
+            }
+        }
+    }
+
+    // Split-MAC TAP(s): the controller userspace dataplane creates split0 and
+    // attaches it to br100. Put it in the split-MAC VLAN (dev uses one).
+    let split_vid = all_vlans.iter().find(|(_, v)| v.mode.is_splitmac()).map(|(id, _)| *id);
+    if let Some(vid) = split_vid {
+        let _ = std::fs::write("/etc/wifictl/split0.vlan", format!("{vid}\n"));
+        if std::path::Path::new("/sys/class/net/split0").exists() {
+            run_cmd("ip link set split0 master br100 2>/dev/null");
+            run_cmd("ip link set split0 up 2>/dev/null");
+            bridge_port_vlan("split0", vid);
+            run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
+        }
+    } else {
+        let _ = std::fs::remove_file("/etc/wifictl/split0.vlan");
+    }
+
+    // Remove stale tunnel devices from previous single-mode/VLAN configs.
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let is_tun = name.starts_with("vxlan") || (name.starts_with("gre-") && name != "gre-");
+            if is_tun && !want_devices.contains(&name) {
+                run_cmd(&format!("ip link set {name} nomaster 2>/dev/null; ip link del {name} 2>/dev/null"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
-    let desired = desired_state(store);
     let charon = charon_alive();
+    let ap_vlans = desired_state_vlans(store);
+    if !ap_vlans.is_empty() {
+        return reconcile_vlans(store, my_lan_ip, &ap_vlans, charon);
+    }
+    let desired = desired_state(store);
 
     // Distinct modes across APs (devices are per-mode, not per-AP)
     let mut modes: Vec<TunnelMode> = Vec::new();
@@ -349,6 +567,82 @@ mod tests {
         assert!(!TunnelMode::LocalBreakout.uses_gre());
         assert!(TunnelMode::from_str("gre-plain").is_some());
         assert!(TunnelMode::from_str("bogus").is_none());
+    }
+
+    #[test]
+    fn desired_vlans_from_state() {
+        let store = crate::StateStore::new("test");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            serde_json::json!({"mgmt_ip":"10.255.5.43","ap_ipsec":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false,"subnet":"10.255.102.0/24"}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:wifictl_5g_102".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_5g_102"}),
+            None,
+        );
+        let aps = desired_state_vlans(&store);
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].mgmt_ip, "10.255.5.43");
+        assert_eq!(aps[0].vlans.len(), 1);
+        assert_eq!(aps[0].vlans[0].id, 102);
+        assert!(aps[0].vlans[0].mode.is_splitmac());
+    }
+
+    #[test]
+    fn desired_vlans_collects_all_modes_sorted() {
+        let store = crate::StateStore::new("test");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            serde_json::json!({"mgmt_ip":"10.255.5.43","ap_ipsec":false}),
+            None,
+        );
+        for (vid, mode, vni) in [
+            (102, "gre", None),
+            (100, "vxlan", Some(5000)),
+            (101, "gre-plain", None),
+        ] {
+            store.set_local(
+                crate::StateKey::UserField {
+                    client: format!("vlan:{vid}"),
+                    field: "config".into(),
+                },
+                serde_json::json!({"vlan":vid,"tunnel_mode":mode,"vni":vni,"tagged":false}),
+                None,
+            );
+            store.set_local(
+                crate::StateKey::UserField {
+                    client: "ap:u6plus-01".into(),
+                    field: format!("profile:wifictl_5g_{vid}"),
+                },
+                serde_json::json!({"vlan":vid,"tunnel_mode":mode,"ifaces":format!("wifictl_5g_{vid}")}),
+                None,
+            );
+        }
+        let aps = desired_state_vlans(&store);
+        assert_eq!(aps.len(), 1);
+        let ids: Vec<u16> = aps[0].vlans.iter().map(|v| v.id).collect();
+        assert_eq!(ids, vec![100, 101, 102]);
+        assert_eq!(aps[0].vlans[0].mode, TunnelMode::Vxlan);
+        assert_eq!(aps[0].vlans[0].vni, Some(5000));
+        assert_eq!(aps[0].vlans[1].mode, TunnelMode::GrePlain);
+        assert!(aps[0].vlans[2].mode.is_splitmac());
+    }
+
+    #[test]
+    fn vlan_host_ip_uses_controller_last_octet() {
+        assert_eq!(
+            vlan_host_ip("10.255.102.0/24", 44),
+            Some(("10.255.102.44".to_string(), 24))
+        );
+        assert_eq!(vlan_host_ip("10.255.102.0/16", 44), None);
+        assert_eq!(vlan_host_ip("bad", 44), None);
     }
 
     #[test]

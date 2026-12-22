@@ -1,22 +1,17 @@
 # wifictl fleet configuration — single source of truth
 #
-# tunnel_mode on each profile controls how client data frames reach the network.
-# Four modes, from cheapest to most expensive on the AP:
-#   "local_breakout" (default) — AP bridges directly; no controller in data path
-#   "gre" — AP forwards the client's raw encrypted 802.11 frames in GRE;
-#           controller has the TK (derived from the PMK it already holds) and
-#           decrypts; AP CPU cost is just GRE encapsulation (~2μs)
+# VLANs are forwarding domains with per-VLAN tunnel settings. Each SSID
+# profile selects a default VLAN (profile.vlan); RADIUS dynamic VLAN may
+# override it later. The VXLAN VNI is explicit per VLAN (EVPN fabric id),
+# never derived from the VLAN id.
+#
+# Tunnel modes per VLAN:
+#   "local_breakout" — AP bridges directly; no controller in data path
+#   "gre" — AP forwards raw encrypted 802.11 frames in GRE (split-MAC)
 #   "gre-plain" — AP decrypts with hw CCMP; plaintext 802.3 frames in GRE
 #   "vxlan" — AP decrypts with hw CCMP; plaintext 802.3 frames in VXLAN
 #
-# ap_ipsec (per-AP, in the [[ap]] section) is a GLOBAL flag: when true,
-# ALL traffic between the AP and the controllers is encrypted via IPsec
-# transport mode (strongSwan), regardless of the tunnel mode.
-# This is the correct model: IPsec encrypts the UNDERLAY (the physical
-# link), tunnel_mode describes what the SSID does with client traffic.
-# A "vxlan" SSID on an AP with ap_ipsec=true = the old "ipsec+vxlan" mode.
-# A "local_breakout" SSID on an AP with ap_ipsec=true: client traffic
-# stays on the local LAN; IPsec only affects management/tunnel traffic.
+# ap_ipsec (per-AP) is a GLOBAL underlay flag, independent of VLAN mode.
 
 [site]
 name = "synnack-lab"
@@ -26,8 +21,90 @@ country = "NL"
 min_rate_2g = 24
 min_rate_5g = 24
 
-# --- Named profiles ---
+# --- VLANs: forwarding domains + per-VLAN tunnel settings ---
+[vlans.5]
+tunnel_mode = "local_breakout"
+tagged = false
 
+[vlans.100]
+tunnel_mode = "vxlan"
+vni = 100
+subnet = "10.255.100.0/24"
+
+[vlans.101]
+tunnel_mode = "gre-plain"
+subnet = "10.255.101.0/24"
+
+[vlans.102]
+tunnel_mode = "gre"
+subnet = "10.255.102.0/24"
+
+# --- Named profiles: 4 modes per radio (dev AP) ---
+[profiles.dev-local-2g]
+ssid = "wifictl-local-2g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 5
+htmode = "HE40"
+dtim_period = 5
+
+[profiles.dev-vxlan-2g]
+ssid = "wifictl-vxlan-2g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 100
+htmode = "HE40"
+dtim_period = 5
+
+[profiles.dev-gre-plain-2g]
+ssid = "wifictl-greplain-2g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 101
+htmode = "HE40"
+dtim_period = 5
+
+[profiles.dev-gre-2g]
+ssid = "wifictl-gre-2g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 102
+htmode = "HE40"
+dtim_period = 5
+
+[profiles.dev-local-5g]
+ssid = "wifictl-local-5g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 5
+htmode = "HE80"
+dtim_period = 5
+
+[profiles.dev-vxlan-5g]
+ssid = "wifictl-vxlan-5g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 100
+htmode = "HE80"
+dtim_period = 5
+
+[profiles.dev-gre-plain-5g]
+ssid = "wifictl-greplain-5g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 101
+htmode = "HE80"
+dtim_period = 5
+
+[profiles.dev-gre-5g]
+ssid = "wifictl-gre-5g"
+encryption = "psk2"
+key = "wifictl-lab-test-key"
+vlan = 102
+htmode = "HE80"
+dtim_period = 5
+
+# Legacy single-profile profiles (kept for the cudy test boxes)
 [profiles.lab-psk-2g]
 ssid = "wifictl-lab"
 encryption = "psk2"
@@ -52,8 +129,6 @@ radius_server = "radius.example.com"
 radius_secret = "radius-secret"
 
 # --- AP groups ---
-# Per-band profile assignment. ap_ipsec is a per-AP global flag.
-
 [groups.default]
 band_2g = "lab-psk-2g"
 band_5g = "lab-psk-5g"
@@ -62,11 +137,15 @@ band_5g = "lab-psk-5g"
 iface = "eap_radio1"
 profile = "lab-eap"
 
+[groups.dev-multimode]
+profiles_2g = ["dev-local-2g", "dev-vxlan-2g", "dev-gre-plain-2g", "dev-gre-2g"]
+profiles_5g = ["dev-local-5g", "dev-vxlan-5g", "dev-gre-plain-5g", "dev-gre-5g"]
+
 [[ap]]
 name = "u6plus-01"
 mgmt_ip = "10.255.5.43"
 mtu = 9000
-groups = ["default"]
+groups = ["dev-multimode"]
 ap_ipsec = false
 # AP-specific extras (generic uci relay — hardware knobs live here)
 [ap.uci]
@@ -77,10 +156,10 @@ ap_ipsec = false
 name = "cudy-00"
 mgmt_ip = "10.255.5.193"
 groups = ["default"]
-ap_ipsec = true
+ap_ipsec = false
 
 [[ap]]
 name = "cudy-01"
 mgmt_ip = "10.255.5.194"
 groups = ["default"]
-ap_ipsec = true
+ap_ipsec = false

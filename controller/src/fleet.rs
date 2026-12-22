@@ -12,9 +12,26 @@ pub struct FleetConfig {
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
     #[serde(default)]
+    pub vlans: HashMap<String, VlanConfig>,
+    #[serde(default)]
     pub groups: HashMap<String, GroupConfig>,
     #[serde(default, rename = "ap")]
     pub aps: Vec<ApConfig>,
+}
+
+/// A VLAN-scoped forwarding domain and its tunnel settings. The VNI is an
+/// explicit EVPN/VXLAN fabric identifier, never derived from the VLAN ID.
+#[derive(Debug, Deserialize, Clone)]
+pub struct VlanConfig {
+    #[serde(default)]
+    pub tunnel_mode: String,
+    #[serde(default)]
+    pub vni: Option<u32>,
+    #[serde(default)]
+    pub tagged: Option<bool>,
+    /// Optional controller/AP data subnet (e.g. "10.255.101.0/24").
+    #[serde(default)]
+    pub subnet: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +67,12 @@ pub struct ProfileConfig {
     pub radius_server: String,
     #[serde(default)]
     pub radius_secret: String,
+    /// Default VLAN for this SSID/profile.
+    #[serde(default)]
+    pub vlan: Option<u16>,
+    /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
+    #[serde(default)]
+    pub dynamic_vlan: bool,
 }
 
 /// AP group: per-band profile assignment + shared policy.
@@ -63,6 +86,14 @@ pub struct GroupConfig {
     pub band_5g: Option<String>,
     #[serde(default)]
     pub band_6g: Option<String>,
+    /// Multi-SSID per radio: ordered profiles per band (each profile selects
+    /// its VLAN; per-VLAN tunnel settings live in [vlans.<id>]).
+    #[serde(default)]
+    pub profiles_2g: Vec<String>,
+    #[serde(default)]
+    pub profiles_5g: Vec<String>,
+    #[serde(default)]
+    pub profiles_6g: Vec<String>,
     #[serde(default)]
     pub bindings: Vec<Binding>,
 }
@@ -98,6 +129,14 @@ pub struct ApConfig {
 pub struct Binding {
     pub iface: String,
     pub profile: String,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub ifname: Option<String>,
+    #[serde(default)]
+    pub band: Option<String>,
+    #[serde(default)]
+    pub bss_index: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,20 +166,70 @@ pub fn resolve_ap(
     let mut bindings: Vec<Binding> = Vec::new();
 
     for (phy, band) in discovered_radios {
+        let radio_idx = phy.strip_prefix("phy").unwrap_or(phy);
         for group_name in &ap.groups {
             if let Some(group) = fleet.groups.get(group_name) {
-                let band_profile = match band.as_str() {
-                    "2g" => group.band_2g.as_deref(),
-                    "5g" => group.band_5g.as_deref(),
-                    "6g" => group.band_6g.as_deref(),
-                    _ => None,
+                let multi: Vec<String> = match band.as_str() {
+                    "2g" => group.profiles_2g.clone(),
+                    "5g" => group.profiles_5g.clone(),
+                    "6g" => group.profiles_6g.clone(),
+                    _ => Vec::new(),
                 };
-                if let Some(profile_name) = band_profile {
-                    // phy index → OpenWrt uci wifi-iface section: phy0 → default_radio0
-                    let idx = phy.strip_prefix("phy").unwrap_or(phy);
-                    let iface = format!("default_radio{}", idx);
-                    if !ap.bindings.iter().any(|b| b.iface == iface) {
-                        bindings.push(Binding { iface, profile: profile_name.to_string() });
+                if !multi.is_empty() {
+                    let band_tag = match band.as_str() {
+                        "2g" => "2g",
+                        "5g" => "5g",
+                        "6g" => "6g",
+                        _ => "xx",
+                    };
+                    let band_short = match band.as_str() {
+                        "2g" => "2",
+                        "5g" => "5",
+                        "6g" => "6",
+                        _ => "x",
+                    };
+                    for (idx, profile_name) in multi.iter().enumerate() {
+                        let Some(profile_cfg) = fleet.profiles.get(profile_name) else {
+                            return Err(format!(
+                                "group '{group_name}': profiles_{band} references unknown profile '{profile_name}'"
+                            ));
+                        };
+                        let vlan = profile_cfg.vlan.ok_or_else(|| {
+                            format!("profile '{profile_name}': vlan is required for multi-SSID profiles")
+                        })?;
+                        let ifname = format!("w{}v{}", band_short, vlan);
+                        let iface = format!("wifictl_{}_{}", band_tag, vlan);
+                        if !bindings.iter().any(|b| b.iface == iface) {
+                            bindings.push(Binding {
+                                iface,
+                                profile: profile_name.clone(),
+                                device: Some(format!("radio{}", radio_idx)),
+                                ifname: Some(ifname),
+                                band: Some(band.clone()),
+                                bss_index: Some(idx as u32),
+                            });
+                        }
+                    }
+                } else {
+                    let band_profile = match band.as_str() {
+                        "2g" => group.band_2g.as_deref(),
+                        "5g" => group.band_5g.as_deref(),
+                        "6g" => group.band_6g.as_deref(),
+                        _ => None,
+                    };
+                    if let Some(profile_name) = band_profile {
+                        // phy index → OpenWrt uci wifi-iface section: phy0 → default_radio0
+                        let iface = format!("default_radio{}", radio_idx);
+                        if !ap.bindings.iter().any(|b| b.iface == iface) {
+                            bindings.push(Binding {
+                                iface,
+                                profile: profile_name.to_string(),
+                                device: None,
+                                ifname: None,
+                                band: None,
+                                bss_index: None,
+                            });
+                        }
                     }
                 }
             }
@@ -192,6 +281,21 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
 /// not touch the canonical active-config record; callers (config manager) own
 /// that. Hardware facts still come from `ap_info` in the store.
 pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize, String> {
+    for (vid, vc) in &fleet.vlans {
+        let _: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
+        let mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
+        store.set_local(
+            StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
+            serde_json::json!({
+                "vlan": vid.parse::<u16>().unwrap_or(0),
+                "tunnel_mode": mode,
+                "vni": vc.vni,
+                "tagged": vc.tagged.unwrap_or(false),
+                "subnet": vc.subnet,
+            }),
+            None,
+        );
+    }
     for ap in &fleet.aps {
         let client = format!("ap:{}", ap.name);
         let now = crate::now_ms();
@@ -253,9 +357,24 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             p.insert("profile_name".into(), serde_json::json!(binding.profile));
             p.insert("ssid".into(), serde_json::json!(profile_cfg.ssid));
             p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
-            p.insert("tunnel_mode".into(), serde_json::json!(
-                if profile_cfg.tunnel_mode.is_empty() { "local_breakout".to_string() } else { profile_cfg.tunnel_mode.clone() }
-            ));
+            let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local_breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
+            if let Some(vid) = profile_cfg.vlan {
+                let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
+                effective_mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
+                p.insert("vlan".into(), serde_json::json!(vid));
+                p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
+                if let Some(vni) = vc.vni { p.insert("vni".into(), serde_json::json!(vni)); }
+                p.insert("tagged".into(), serde_json::json!(vc.tagged.unwrap_or(false)));
+                if let Some(subnet) = &vc.subnet { p.insert("subnet".into(), serde_json::json!(subnet)); }
+                p.insert("splitmac".into(), serde_json::json!(effective_mode == "gre"));
+            } else {
+                p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
+            }
+            if profile_cfg.dynamic_vlan { p.insert("dynamic_vlan".into(), serde_json::json!(true)); }
+            if let Some(dev) = &binding.device { p.insert("device".into(), serde_json::json!(dev)); }
+            if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
+            if let Some(band) = &binding.band { p.insert("band".into(), serde_json::json!(band)); }
+            if let Some(idx) = binding.bss_index { p.insert("bss_index".into(), serde_json::json!(idx)); }
             if !profile_cfg.key.is_empty() {
                 p.insert("key".into(), serde_json::json!(profile_cfg.key));
             }
@@ -361,6 +480,157 @@ groups = ["default"]
         // eap_radio1 from group's explicit binding
         let eap = resolved.bindings.iter().find(|b| b.iface == "eap_radio1").unwrap();
         assert_eq!(eap.profile, "lab-eap");
+    }
+
+    const MULTI_SAMPLE: &str = r#"
+[site]
+name = "lab"
+country = "NL"
+
+[vlans.5]
+tunnel_mode = "local_breakout"
+tagged = false
+
+[vlans.100]
+tunnel_mode = "vxlan"
+vni = 5000
+subnet = "10.255.100.0/24"
+
+[vlans.102]
+tunnel_mode = "gre"
+subnet = "10.255.102.0/24"
+
+[profiles.local-2g]
+ssid = "local-2g"
+encryption = "psk2"
+key = "public-psk"
+vlan = 5
+
+[profiles.gre-2g]
+ssid = "gre-2g"
+encryption = "psk2"
+key = "public-psk"
+vlan = 102
+
+[profiles.vxlan-5g]
+ssid = "vxlan-5g"
+encryption = "psk2"
+key = "public-psk"
+vlan = 100
+
+[profiles.gre-5g]
+ssid = "gre-5g"
+encryption = "psk2"
+key = "public-psk"
+vlan = 102
+dynamic_vlan = true
+
+[groups.multi]
+profiles_2g = ["local-2g", "gre-2g"]
+profiles_5g = ["vxlan-5g", "gre-5g"]
+
+[[ap]]
+name = "test-ap"
+mgmt_ip = "10.0.0.1"
+groups = ["multi"]
+"#;
+
+    #[test]
+    fn multi_profile_resolution_uses_per_band_bss_names() {
+        let fleet: FleetConfig = toml::from_str(MULTI_SAMPLE).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let ap = fleet.aps.first().unwrap();
+        let discovered = vec![
+            ("phy0".to_string(), "2g".to_string()),
+            ("phy1".to_string(), "5g".to_string()),
+        ];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        assert_eq!(resolved.bindings.len(), 4);
+
+        let local2 = resolved
+            .bindings
+            .iter()
+            .find(|b| b.iface == "wifictl_2g_5")
+            .unwrap();
+        assert_eq!(local2.profile, "local-2g");
+        assert_eq!(local2.ifname.as_deref(), Some("w2v5"));
+        assert_eq!(local2.device.as_deref(), Some("radio0"));
+        assert_eq!(local2.band.as_deref(), Some("2g"));
+        assert_eq!(local2.bss_index, Some(0));
+
+        let gre5 = resolved
+            .bindings
+            .iter()
+            .find(|b| b.iface == "wifictl_5g_102")
+            .unwrap();
+        assert_eq!(gre5.profile, "gre-5g");
+        assert_eq!(gre5.ifname.as_deref(), Some("w5v102"));
+        assert_eq!(gre5.device.as_deref(), Some("radio1"));
+        assert_eq!(gre5.band.as_deref(), Some("5g"));
+        assert_eq!(gre5.bss_index, Some(1));
+    }
+
+    #[test]
+    fn apply_fleet_publishes_vlan_state_and_profile_vlan_fields() {
+        let fleet: FleetConfig = toml::from_str(MULTI_SAMPLE).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+
+        let v100 = store
+            .get(
+                &StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(v100["vlan"], 100);
+        assert_eq!(v100["vni"], 5000, "VNI must come from fleet.toml, not VLAN id");
+        assert_eq!(v100["tunnel_mode"], "vxlan");
+        assert_eq!(v100["subnet"], "10.255.100.0/24");
+
+        let gre5 = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:test-ap".into(),
+                    field: "profile:wifictl_5g_102".into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(gre5["ssid"], "gre-5g");
+        assert_eq!(gre5["vlan"], 102);
+        assert_eq!(gre5["tunnel_mode"], "gre");
+        assert_eq!(gre5["splitmac"], true);
+        assert_eq!(gre5["dynamic_vlan"], true);
+        assert_eq!(gre5["ifname"], "w5v102");
+        assert_eq!(gre5["device"], "radio1");
+        assert_eq!(gre5["band"], "5g");
+        assert_eq!(gre5["bss_index"], 1);
+    }
+
+    #[test]
+    fn dev_fleet_defines_four_modes_per_radio() {
+        let text = include_str!("../../ansible/files/fleet.toml");
+        let fleet: FleetConfig = toml::from_str(text).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let group = fleet.groups.get("dev-multimode").unwrap();
+        assert_eq!(group.profiles_2g.len(), 4);
+        assert_eq!(group.profiles_5g.len(), 4);
+        let modes: std::collections::HashSet<String> = group
+            .profiles_5g
+            .iter()
+            .map(|name| {
+                let p = fleet.profiles.get(name).unwrap();
+                let v = fleet.vlans.get(&p.vlan.unwrap().to_string()).unwrap();
+                v.tunnel_mode.clone()
+            })
+            .collect();
+        for mode in ["local_breakout", "vxlan", "gre-plain", "gre"] {
+            assert!(modes.contains(mode), "missing mode {mode}");
+        }
+        assert_eq!(fleet.vlans.get("100").unwrap().vni, Some(100));
     }
 
     #[tokio::test]
