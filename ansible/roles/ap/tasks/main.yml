@@ -23,11 +23,30 @@
 
 - name: Configure AP NTP
   ansible.builtin.raw: |
+    uci -q get system.ntp >/dev/null 2>&1 || uci set system.ntp=timeserver
     uci -q set system.ntp.enabled=1
     uci -q delete system.ntp.server
+    uci -q add_list system.ntp.server=10.255.5.44
+    uci -q add_list system.ntp.server=10.255.5.45
     uci -q add_list system.ntp.server=ntp0.nl.net
     uci -q commit system
     /etc/init.d/sysntpd restart 2>/dev/null || /etc/init.d/sysntpd start 2>/dev/null || true
+
+- name: Build AP tunnel-setup installer script
+  ansible.builtin.copy:
+    dest: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
+    content: |
+      #!/bin/sh
+      cat > /usr/sbin/tunnel-setup <<'WIFICTL_EOF'
+      {{ lookup('file', playbook_dir + '/../ap/tunnel-setup.sh') }}
+      WIFICTL_EOF
+      chmod 755 /usr/sbin/tunnel-setup
+    mode: "0755"
+  delegate_to: localhost
+  run_once: true
+
+- name: Install AP tunnel-setup runtime script
+  ansible.builtin.script: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
 
 - name: Install AP PKI material and telemetry config
   ansible.builtin.raw: |
@@ -134,3 +153,11 @@
   ansible.builtin.raw: /usr/local/bin/wifictl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
   delegate_to: "{{ groups['controllers'][0] }}"
   changed_when: true
+
+- name: Ensure AP LAN IPv6 prefix assignment
+  ansible.builtin.raw: |
+    uci -q get network.globals >/dev/null 2>&1 || uci set network.globals=globals
+    uci -q set network.globals.ula_prefix='fdf6:8bf9:4a1f::/48'
+    uci -q set network.lan.ip6assign='60'
+    uci -q commit network
+    /etc/init.d/network reload 2>/dev/null || true
