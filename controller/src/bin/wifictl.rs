@@ -85,6 +85,11 @@ fn split_args(line: &str) -> Vec<String> {
                     if let Some(n) = chars.next() {
                         cur.push(n);
                     }
+                } else if c == '|' {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    out.push("|".to_string());
                 } else if c.is_whitespace() {
                     if !cur.is_empty() {
                         out.push(std::mem::take(&mut cur));
@@ -1660,6 +1665,13 @@ ap "ap1" {
         assert_eq!(a, vec!["commit", "comment", "change ssid"]);
         let b = split_args("load override '/tmp/x y'");
         assert_eq!(b, vec!["load", "override", "/tmp/x y"]);
+        let c = split_args("show configuration|display set|grep foo");
+        assert_eq!(
+            c,
+            vec!["show", "configuration", "|", "display", "set", "|", "grep", "foo"]
+        );
+        let d = split_args("show configuration|grep 'foo|bar'");
+        assert_eq!(d, vec!["show", "configuration", "|", "grep", "foo|bar"]);
     }
 
     #[test]
