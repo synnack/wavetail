@@ -386,20 +386,6 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     }
 }
 
-fn set_kdl_property(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
-    let value = coerce_kdl_value(prop, raw)?;
-    let repr = value.to_string();
-    if let Some(entry) = node.entry_mut(prop) {
-        *entry.value_mut() = value;
-        if let Some(fmt) = entry.format_mut() {
-            fmt.value_repr = repr;
-        }
-    } else {
-        node.insert(prop, KdlEntry::new_prop(prop, value));
-    }
-    Ok(())
-}
-
 fn set_kdl_arg(node: &mut KdlNode, idx: usize, value: KdlValue) {
     let repr = value.to_string();
     let mut cur = 0usize;
@@ -418,13 +404,72 @@ fn set_kdl_arg(node: &mut KdlNode, idx: usize, value: KdlValue) {
     node.push(KdlEntry::new(value));
 }
 
+fn new_kdl_node(name: &str) -> KdlNode {
+    let mut n = KdlNode::new(name);
+    if let Some(fmt) = n.format_mut() {
+        fmt.before_children = " ".into();
+        fmt.trailing = "\n".into();
+    }
+    n
+}
+
+fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
+    let leading = children
+        .nodes()
+        .last()
+        .and_then(|n| n.format().map(|f| f.leading.clone()))
+        .filter(|l| !l.is_empty() && !l.contains('/') && !l.contains('*'))
+        .unwrap_or_else(|| "\n    ".to_string());
+    if let Some(fmt) = node.format_mut() {
+        fmt.leading = leading;
+        fmt.before_children = " ".into();
+        fmt.trailing = "\n".into();
+    }
+    children.nodes_mut().push(node);
+}
+
+fn set_kdl_field(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
+    let value = coerce_kdl_value(prop, raw)?;
+    let repr = value.to_string();
+    // Legacy inline property form.
+    if let Some(entry) = node.entry_mut(prop) {
+        *entry.value_mut() = value;
+        if let Some(fmt) = entry.format_mut() {
+            fmt.value_repr = repr;
+        }
+        return Ok(());
+    }
+    // New child-statement form: `prop <value>` inside braces.
+    if let Some(children) = node.children_mut().as_mut() {
+        if let Some(child) = children.nodes_mut().iter_mut().find(|n| n.name().value() == prop) {
+            set_kdl_arg(child, 0, value);
+            return Ok(());
+        }
+    }
+    let mut child = new_kdl_node(prop);
+    child.push(KdlEntry::new(value));
+    let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+    push_kdl_child(children, child);
+    Ok(())
+}
+
+fn set_kdl_property(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
+    set_kdl_field(node, prop, raw)
+}
+
 fn remove_kdl_property(node: &mut KdlNode, prop: &str) -> Result<(), String> {
-    let before = node.len();
+    let before_entries = node.len();
     node.entries_mut().retain(|e| {
         e.name().map(|n| n.value() != prop).unwrap_or(true)
     });
-    if node.len() == before {
-        return Err(format!("property '{prop}' not found"));
+    let mut removed_child = false;
+    if let Some(children) = node.children_mut().as_mut() {
+        let before = children.nodes().len();
+        children.nodes_mut().retain(|n| n.name().value() != prop);
+        removed_child = children.nodes().len() != before;
+    }
+    if node.len() == before_entries && !removed_child {
+        return Err(format!("field '{prop}' not found"));
     }
     Ok(())
 }
@@ -450,7 +495,10 @@ fn ensure_container_node<'a>(
     is_vlan: bool,
 ) -> Result<&'a mut KdlNode, String> {
     if doc.get(container).is_none() {
-        let mut c = KdlNode::new(container);
+        let mut c = new_kdl_node(container);
+        if let Some(fmt) = c.format_mut() {
+            fmt.leading = "\n".into();
+        }
         c.set_children(KdlDocument::new());
         doc.nodes_mut().push(c);
     }
@@ -460,14 +508,14 @@ fn ensure_container_node<'a>(
         if !children.nodes().iter().any(|n| {
             n.name().value() == child_name && kdl_node_ident(n).as_deref() == Some(ident)
         }) {
-            let mut n = KdlNode::new(child_name);
+            let mut n = new_kdl_node(child_name);
             if is_vlan {
                 let id: i128 = ident.parse().map_err(|_| format!("invalid vlan id '{ident}'"))?;
                 n.push(KdlEntry::new(KdlValue::from(id)));
             } else {
                 n.push(KdlEntry::new(KdlValue::from(ident)));
             }
-            children.nodes_mut().push(n);
+            push_kdl_child(children, n);
         }
     }
     Ok(find_container_node_mut(doc, container, child_name, ident).unwrap())
@@ -477,7 +525,10 @@ fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> Result<&'a mut Kd
     if !doc.nodes().iter().any(|n| {
         n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(name)
     }) {
-        let mut n = KdlNode::new("ap");
+        let mut n = new_kdl_node("ap");
+        if let Some(fmt) = n.format_mut() {
+            fmt.leading = "\n".into();
+        }
         n.push(KdlEntry::new(KdlValue::from(name)));
         doc.nodes_mut().push(n);
     }
@@ -490,15 +541,17 @@ fn ensure_binding<'a>(parent: &'a mut KdlNode, iface: &str) -> Result<&'a mut Kd
     let children = parent.children_mut().get_or_insert_with(KdlDocument::new);
     if !children.nodes().iter().any(|n| {
         n.name().value() == "binding"
-            && n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+            && (n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+                || n.get(0).and_then(|v| v.as_string()) == Some(iface))
     }) {
-        let mut b = KdlNode::new("binding");
-        b.insert("iface", KdlEntry::new_prop("iface", KdlValue::from(iface)));
-        children.nodes_mut().push(b);
+        let mut b = new_kdl_node("binding");
+        b.push(KdlEntry::new(KdlValue::from(iface)));
+        push_kdl_child(children, b);
     }
     Ok(children.nodes_mut().iter_mut().find(|n| {
         n.name().value() == "binding"
-            && n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+            && (n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+                || n.get(0).and_then(|v| v.as_string()) == Some(iface))
     }).unwrap())
 }
 
@@ -514,7 +567,22 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if doc.get("site").is_none() {
                 return Err("missing site node".into());
             }
-            set_kdl_property(doc.get_mut("site").unwrap(), &segs[1], raw)
+            let site = doc.get_mut("site").unwrap();
+            if segs[1] == "name" {
+                let value = KdlValue::String(raw.trim().trim_matches('"').trim_matches('\'').to_string());
+                if let Some(entry) = site.entry_mut("name") {
+                    let repr = value.to_string();
+                    *entry.value_mut() = value;
+                    if let Some(fmt) = entry.format_mut() {
+                        fmt.value_repr = repr;
+                    }
+                } else {
+                    set_kdl_arg(site, 0, value);
+                }
+                Ok(())
+            } else {
+                set_kdl_property(site, &segs[1], raw)
+            }
         }
         "profile" => {
             if segs.len() < 3 {
@@ -560,7 +628,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     c.entries_mut().clear();
                     c
                 } else {
-                    children.nodes_mut().push(KdlNode::new(prop.as_str()));
+                    push_kdl_child(children, new_kdl_node(prop.as_str()));
                     children.nodes_mut().last_mut().unwrap()
                 };
                 for v in values {
@@ -592,10 +660,10 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 }) {
                     set_kdl_arg(u, 1, KdlValue::from(value_str));
                 } else {
-                    let mut u = KdlNode::new("uci");
+                    let mut u = new_kdl_node("uci");
                     u.push(KdlEntry::new(KdlValue::from(key.as_str())));
                     u.push(KdlEntry::new(KdlValue::from(value_str)));
-                    children.nodes_mut().push(u);
+                    push_kdl_child(children, u);
                 }
                 let _ = &key;
                 return Ok(());
@@ -623,9 +691,9 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     n.name().value() == "group"
                         && n.get(0).and_then(|v| v.as_string()) == Some(group)
                 }) {
-                    let mut g = KdlNode::new("group");
+                    let mut g = new_kdl_node("group");
                     g.push(KdlEntry::new(KdlValue::from(group)));
-                    children.nodes_mut().push(g);
+                    push_kdl_child(children, g);
                 }
                 return Ok(());
             }
@@ -683,7 +751,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     let before = children.nodes().len();
                     children.nodes_mut().retain(|n| {
                         !(n.name().value() == "binding"
-                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str())))
                     });
                     if children.nodes().len() == before {
                         return Err(format!("binding '{}' not found", segs[3]));
@@ -693,7 +762,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 if segs.len() == 5 {
                     let b = children.nodes_mut().iter_mut().find(|n| {
                         n.name().value() == "binding"
-                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
                     }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
                     return remove_kdl_property(b, &segs[4]);
                 }
@@ -769,7 +839,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     let before = children.nodes().len();
                     children.nodes_mut().retain(|n| {
                         !(n.name().value() == "binding"
-                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str())))
                     });
                     if children.nodes().len() == before {
                         return Err(format!("binding '{}' not found", segs[3]));
@@ -779,7 +850,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 if segs.len() == 5 {
                     let b = children.nodes_mut().iter_mut().find(|n| {
                         n.name().value() == "binding"
-                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                            && (n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                                || n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
                     }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
                     return remove_kdl_property(b, &segs[4]);
                 }
@@ -1538,36 +1610,56 @@ ap "ap1" mgmt-ip="10.0.0.1" {
     #[test]
     fn set_delete_and_merge_preserve_comments_and_order() {
         let commented = r#"// top comment
-site name="lab" country="NL" // inline name
+site "lab" {
+    // country comment
+    country "NL" // inline name
+}
 
 profiles {
     // profile comment
-    profile "p" ssid="s" encryption="psk2" key="k"
+    profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
 }
 "#;
         let updated = set_config_path(commented, "site.name", "newlab").unwrap();
         assert!(updated.contains("// top comment"));
         assert!(updated.contains("// inline name"), "{updated}");
-        assert!(updated.contains("name=newlab"), "{updated}");
+        assert!(updated.contains("site newlab"), "{updated}");
         assert!(updated.find("site ").unwrap() < updated.find("profiles").unwrap());
 
         let added = set_config_path(&updated, "site.min-rate-2g", "12").unwrap();
-        assert!(added.contains("min-rate-2g=12"));
+        assert!(added.contains("min-rate-2g 12"), "{added}");
         let deleted = delete_config_path(&added, "site.min-rate-2g").unwrap();
         assert!(!deleted.contains("min-rate-2g"));
         assert!(deleted.contains("// inline name"));
 
         let ap_mtu = set_config_path(BASE, "ap.ap1.mtu", "1650").unwrap();
-        assert!(ap_mtu.contains("mtu=1650"), "{ap_mtu}");
+        assert!(ap_mtu.contains("mtu 1650"), "{ap_mtu}");
         let nested = set_config_path(BASE, "ap.ap1.uci.system.led_blue.default", "\"0\"").unwrap();
         assert!(nested.contains("system.led_blue.default"), "{nested}");
         assert!(nested.contains("\"0\""), "{nested}");
 
-        let merged = merge_config_text(commented, "profiles {\n    profile \"p\" key=\"k2\"\n}\n").unwrap();
+        let merged = merge_config_text(commented, "profiles {\n    profile \"p\" {\n        key \"k2\"\n    }\n}\n").unwrap();
         assert!(merged.contains("// top comment"));
         assert!(merged.contains("// profile comment"));
-        assert!(merged.contains("key=k2"), "{merged}");
-        assert!(merged.find("ssid=").unwrap() < merged.find("encryption=").unwrap());
+        assert!(merged.contains("key \"k2\"") || merged.contains("key=k2"), "{merged}");
+        assert!(merged.find("ssid").unwrap() < merged.find("encryption").unwrap());
+    }
+
+    #[test]
+    fn render_kdl_emits_juniper_style_with_spacing() {
+        let fleet = parse_fleet_text(BASE).unwrap();
+        let kdl = fleet::render_kdl(&fleet).unwrap();
+        assert!(kdl.contains("ap ap1 {"), "{kdl}");
+        assert!(kdl.contains("\n    mgmt-ip "), "{kdl}");
+        assert!(!kdl.contains("mgmt-ip="), "{kdl}");
+        assert!(kdl.contains("\n    group default\n"), "{kdl}");
+        // render is stable and parseable
+        let reparsed = parse_fleet_text(&kdl).unwrap();
+        assert_eq!(reparsed.aps[0].mgmt_ip, "10.0.0.1");
     }
 
     #[test]

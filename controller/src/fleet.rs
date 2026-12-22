@@ -273,23 +273,28 @@ fn kdl_value_string(v: &KdlValue) -> Option<String> {
     }
 }
 
-fn node_prop(node: &KdlNode, names: &[&str]) -> Option<String> {
+fn node_field_value<'a>(node: &'a KdlNode, names: &[&str]) -> Option<&'a KdlValue> {
     for name in names {
         if let Some(v) = node.get(*name) {
-            if let Some(s) = kdl_value_string(v) {
-                return Some(s);
+            return Some(v);
+        }
+        if let Some(children) = node.children() {
+            if let Some(child) = children.nodes().iter().find(|n| n.name().value() == *name) {
+                if let Some(v) = child.get(0) {
+                    return Some(v);
+                }
             }
         }
     }
     None
 }
 
-fn node_prop_opt(node: &KdlNode, names: &[&str]) -> Option<String> {
-    node_prop(node, names)
+fn node_field_string(node: &KdlNode, names: &[&str]) -> Option<String> {
+    node_field_value(node, names).and_then(kdl_value_string)
 }
 
-fn node_prop_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String> {
-    let Some(v) = names.iter().find_map(|n| node.get(*n)) else {
+fn node_field_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String> {
+    let Some(v) = node_field_value(node, names) else {
         return Ok(None);
     };
     match v {
@@ -302,8 +307,8 @@ fn node_prop_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String> 
     }
 }
 
-fn node_prop_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
-    let Some(v) = names.iter().find_map(|n| node.get(*n)) else {
+fn node_field_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
+    let Some(v) = node_field_value(node, names) else {
         return Ok(None);
     };
     match v {
@@ -348,34 +353,34 @@ fn node_arg_strings(node: &KdlNode) -> Vec<String> {
 }
 
 fn parse_binding_node(node: &KdlNode) -> Result<Binding, String> {
-    let iface = node_prop_opt(node, &["iface"])
-        .or_else(|| node_arg_string(node, 0))
+    let iface = node_arg_string(node, 0)
+        .or_else(|| node_field_string(node, &["iface"]))
         .ok_or("binding missing iface")?;
-    let profile = node_prop_opt(node, &["profile"])
+    let profile = node_field_string(node, &["profile"])
         .or_else(|| node_arg_string(node, 1))
         .ok_or("binding missing profile")?;
     Ok(Binding {
         iface,
         profile,
-        device: node_prop_opt(node, &["device"]),
-        ifname: node_prop_opt(node, &["ifname"]),
-        band: node_prop_opt(node, &["band"]),
-        bss_index: node_prop_u32(node, &["bss-index", "bss_index"])?,
+        device: node_field_string(node, &["device"]),
+        ifname: node_field_string(node, &["ifname"]),
+        band: node_field_string(node, &["band"]),
+        bss_index: node_field_u32(node, &["bss-index", "bss_index"])?,
     })
 }
 
 fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
-    let ssid = node_prop_opt(node, &["ssid"]).unwrap_or_default();
-    let encryption = node_prop_opt(node, &["encryption"]).unwrap_or_default();
-    let tunnel_mode = node_prop_opt(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
-    let htmode = node_prop_opt(node, &["htmode"]).unwrap_or_default();
-    let dtim_period = node_prop_u32(node, &["dtim-period", "dtim_period"])?;
-    let key = node_prop_opt(node, &["key"]).unwrap_or_default();
-    let radius_server = node_prop_opt(node, &["radius-server", "radius_server"]).unwrap_or_default();
-    let radius_secret = node_prop_opt(node, &["radius-secret", "radius_secret"]).unwrap_or_default();
-    let vlan = node_prop_u32(node, &["vlan"])?.map(|v| v as u16);
-    let dynamic_vlan = node_prop_bool(node, &["dynamic-vlan", "dynamic_vlan"])?.unwrap_or(false);
+    let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
+    let encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
+    let tunnel_mode = node_field_string(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let htmode = node_field_string(node, &["htmode"]).unwrap_or_default();
+    let dtim_period = node_field_u32(node, &["dtim-period", "dtim_period"])?;
+    let key = node_field_string(node, &["key"]).unwrap_or_default();
+    let radius_server = node_field_string(node, &["radius-server", "radius_server"]).unwrap_or_default();
+    let radius_secret = node_field_string(node, &["radius-secret", "radius_secret"]).unwrap_or_default();
+    let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
+    let dynamic_vlan = node_field_bool(node, &["dynamic-vlan", "dynamic_vlan"])?.unwrap_or(false);
     Ok((
         name,
         ProfileConfig {
@@ -395,10 +400,10 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String>
 
 fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
-    let tunnel_mode = node_prop_opt(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
-    let vni = node_prop_u32(node, &["vni"])?;
-    let tagged = node_prop_bool(node, &["tagged"])?;
-    let subnet = node_prop_opt(node, &["subnet"]);
+    let tunnel_mode = node_field_string(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let vni = node_field_u32(node, &["vni"])?;
+    let tagged = node_field_bool(node, &["tagged"])?;
+    let subnet = node_field_string(node, &["subnet"]);
     Ok((
         id.to_string(),
         VlanConfig { tunnel_mode, vni, tagged, subnet },
@@ -408,9 +413,9 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
 fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
     let name = node_arg_string(node, 0).ok_or("group missing name argument")?;
     let mut group = GroupConfig {
-        band_2g: node_prop_opt(node, &["band-2g", "band_2g"]),
-        band_5g: node_prop_opt(node, &["band-5g", "band_5g"]),
-        band_6g: node_prop_opt(node, &["band-6g", "band_6g"]),
+        band_2g: node_field_string(node, &["band-2g", "band_2g"]),
+        band_5g: node_field_string(node, &["band-5g", "band_5g"]),
+        band_6g: node_field_string(node, &["band-6g", "band_6g"]),
         profiles_2g: Vec::new(),
         profiles_5g: Vec::new(),
         profiles_6g: Vec::new(),
@@ -423,6 +428,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                 "profiles-5g" | "profiles_5g" => group.profiles_5g.extend(node_arg_strings(child)),
                 "profiles-6g" | "profiles_6g" => group.profiles_6g.extend(node_arg_strings(child)),
                 "binding" => group.bindings.push(parse_binding_node(child)?),
+                "band-2g" | "band_5g" | "band-5g" | "band-6g" => {}
                 other => return Err(format!("group '{name}': unknown child node '{other}'")),
             }
         }
@@ -432,11 +438,11 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
 
 fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let name = node_arg_string(node, 0).ok_or("ap missing name argument")?;
-    let mgmt_ip = node_prop_opt(node, &["mgmt-ip", "mgmt_ip"]).ok_or("ap missing mgmt-ip")?;
-    let ap_ipsec = node_prop_bool(node, &["ap-ipsec", "ap_ipsec"])?.unwrap_or(false);
-    let mtu = node_prop_u32(node, &["mtu"])?;
-    let floor = node_prop_opt(node, &["floor"]);
-    let position = node_prop_opt(node, &["position"]);
+    let mgmt_ip = node_field_string(node, &["mgmt-ip", "mgmt_ip"]).ok_or("ap missing mgmt-ip")?;
+    let ap_ipsec = node_field_bool(node, &["ap-ipsec", "ap_ipsec"])?.unwrap_or(false);
+    let mtu = node_field_u32(node, &["mtu"])?;
+    let floor = node_field_string(node, &["floor"]);
+    let position = node_field_string(node, &["position"]);
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
     let mut bindings = Vec::new();
@@ -454,6 +460,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     uci.insert(k, v);
                 }
                 "binding" => bindings.push(parse_binding_node(child)?),
+                "mgmt-ip" | "mgmt_ip" | "ap-ipsec" | "ap_ipsec" | "mtu" | "floor" | "position" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -471,7 +478,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     })
 }
 
-/// Parse the KDL fleet configuration format.
+/// Parse the KDL fleet configuration format. Both Juniper-style child
+/// statements and the earlier inline property form are accepted.
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut site: Option<Site> = None;
@@ -490,14 +498,14 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 if site.is_some() {
                     return Err("duplicate site node".into());
                 }
-                let name = node_prop_opt(node, &["name"])
-                    .or_else(|| node_arg_string(node, 0))
+                let name = node_arg_string(node, 0)
+                    .or_else(|| node_field_string(node, &["name"]))
                     .ok_or("site missing name")?;
-                let country = node_prop_opt(node, &["country"])
+                let country = node_field_string(node, &["country"])
                     .or_else(|| node_arg_string(node, 1))
                     .ok_or("site missing country")?;
-                let min_rate_2g = node_prop_u32(node, &["min-rate-2g", "min_rate_2g"])?;
-                let min_rate_5g = node_prop_u32(node, &["min-rate-5g", "min_rate_5g"])?;
+                let min_rate_2g = node_field_u32(node, &["min-rate-2g", "min_rate_2g"])?;
+                let min_rate_5g = node_field_u32(node, &["min-rate-5g", "min_rate_5g"])?;
                 site = Some(Site { name, country, min_rate_2g, min_rate_5g });
             }
             "profiles" => {
@@ -565,34 +573,44 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     Ok(FleetConfig { site, profiles, vlans, groups, aps })
 }
 
-fn kdl_string_prop(node: &mut KdlNode, key: &str, value: &str) {
-    node.insert(key, KdlEntry::new_prop(key, KdlValue::from(value)));
+fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
+    let mut n = KdlNode::new(name);
+    n.push(KdlEntry::new(value));
+    doc.nodes_mut().push(n);
 }
 
-fn kdl_opt_string_prop(node: &mut KdlNode, key: &str, value: &Option<String>) {
+fn push_stmt_str(doc: &mut KdlDocument, name: &str, value: &str) {
+    push_stmt(doc, name, KdlValue::from(value));
+}
+
+fn push_stmt_opt_str(doc: &mut KdlDocument, name: &str, value: &Option<String>) {
     if let Some(v) = value {
-        kdl_string_prop(node, key, v);
+        push_stmt_str(doc, name, v);
     }
 }
 
-fn kdl_opt_u32_prop(node: &mut KdlNode, key: &str, value: Option<u32>) {
+fn push_stmt_opt_u32(doc: &mut KdlDocument, name: &str, value: Option<u32>) {
     if let Some(v) = value {
-        node.insert(key, KdlEntry::new_prop(key, KdlValue::from(v as i128)));
+        push_stmt(doc, name, KdlValue::from(v as i128));
     }
 }
 
-fn kdl_bool_prop(node: &mut KdlNode, key: &str, value: bool) {
-    node.insert(key, KdlEntry::new_prop(key, KdlValue::from(value)));
+fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
+    push_stmt(doc, name, KdlValue::from(value));
 }
 
 fn render_binding_node(b: &Binding) -> KdlNode {
     let mut n = KdlNode::new("binding");
-    kdl_string_prop(&mut n, "iface", &b.iface);
-    kdl_string_prop(&mut n, "profile", &b.profile);
-    kdl_opt_string_prop(&mut n, "device", &b.device);
-    kdl_opt_string_prop(&mut n, "ifname", &b.ifname);
-    kdl_opt_string_prop(&mut n, "band", &b.band);
-    kdl_opt_u32_prop(&mut n, "bss-index", b.bss_index);
+    n.push(KdlEntry::new(KdlValue::from(b.iface.as_str())));
+    let mut children = KdlDocument::new();
+    push_stmt_str(&mut children, "profile", &b.profile);
+    push_stmt_opt_str(&mut children, "device", &b.device);
+    push_stmt_opt_str(&mut children, "ifname", &b.ifname);
+    push_stmt_opt_str(&mut children, "band", &b.band);
+    push_stmt_opt_u32(&mut children, "bss-index", b.bss_index);
+    if !children.nodes().is_empty() {
+        n.set_children(children);
+    }
     n
 }
 
@@ -600,10 +618,12 @@ fn render_binding_node(b: &Binding) -> KdlNode {
 pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
     let mut site = KdlNode::new("site");
-    kdl_string_prop(&mut site, "name", &fleet.site.name);
-    kdl_string_prop(&mut site, "country", &fleet.site.country);
-    kdl_opt_u32_prop(&mut site, "min-rate-2g", fleet.site.min_rate_2g);
-    kdl_opt_u32_prop(&mut site, "min-rate-5g", fleet.site.min_rate_5g);
+    site.push(KdlEntry::new(KdlValue::from(fleet.site.name.as_str())));
+    let mut sc = KdlDocument::new();
+    push_stmt_str(&mut sc, "country", &fleet.site.country);
+    push_stmt_opt_u32(&mut sc, "min-rate-2g", fleet.site.min_rate_2g);
+    push_stmt_opt_u32(&mut sc, "min-rate-5g", fleet.site.min_rate_5g);
+    site.set_children(sc);
     doc.nodes_mut().push(site);
 
     if !fleet.vlans.is_empty() {
@@ -619,14 +639,16 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let vc = &fleet.vlans[&id.to_string()];
             let mut n = KdlNode::new("vlan");
             n.push(KdlEntry::new(KdlValue::from(id as i128)));
+            let mut vc_children = KdlDocument::new();
             if !vc.tunnel_mode.is_empty() {
-                kdl_string_prop(&mut n, "tunnel-mode", &vc.tunnel_mode);
+                push_stmt_str(&mut vc_children, "tunnel-mode", &vc.tunnel_mode);
             }
-            kdl_opt_u32_prop(&mut n, "vni", vc.vni);
+            push_stmt_opt_u32(&mut vc_children, "vni", vc.vni);
             if let Some(t) = vc.tagged {
-                kdl_bool_prop(&mut n, "tagged", t);
+                push_stmt_bool(&mut vc_children, "tagged", t);
             }
-            kdl_opt_string_prop(&mut n, "subnet", &vc.subnet);
+            push_stmt_opt_str(&mut vc_children, "subnet", &vc.subnet);
+            n.set_children(vc_children);
             children.nodes_mut().push(n);
         }
         vlans.set_children(children);
@@ -642,26 +664,28 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let p = &fleet.profiles[name];
             let mut n = KdlNode::new("profile");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
-            kdl_string_prop(&mut n, "ssid", &p.ssid);
-            kdl_string_prop(&mut n, "encryption", &p.encryption);
+            let mut pc = KdlDocument::new();
+            push_stmt_str(&mut pc, "ssid", &p.ssid);
+            push_stmt_str(&mut pc, "encryption", &p.encryption);
             if !p.tunnel_mode.is_empty() {
-                kdl_string_prop(&mut n, "tunnel-mode", &p.tunnel_mode);
+                push_stmt_str(&mut pc, "tunnel-mode", &p.tunnel_mode);
             }
             if !p.htmode.is_empty() {
-                kdl_string_prop(&mut n, "htmode", &p.htmode);
+                push_stmt_str(&mut pc, "htmode", &p.htmode);
             }
-            kdl_opt_u32_prop(&mut n, "dtim-period", p.dtim_period);
+            push_stmt_opt_u32(&mut pc, "dtim-period", p.dtim_period);
             if !p.key.is_empty() {
-                kdl_string_prop(&mut n, "key", &p.key);
+                push_stmt_str(&mut pc, "key", &p.key);
             }
             if !p.radius_server.is_empty() {
-                kdl_string_prop(&mut n, "radius-server", &p.radius_server);
-                kdl_string_prop(&mut n, "radius-secret", &p.radius_secret);
+                push_stmt_str(&mut pc, "radius-server", &p.radius_server);
+                push_stmt_str(&mut pc, "radius-secret", &p.radius_secret);
             }
-            kdl_opt_u32_prop(&mut n, "vlan", p.vlan.map(|v| v as u32));
+            push_stmt_opt_u32(&mut pc, "vlan", p.vlan.map(|v| v as u32));
             if p.dynamic_vlan {
-                kdl_bool_prop(&mut n, "dynamic-vlan", true);
+                push_stmt_bool(&mut pc, "dynamic-vlan", true);
             }
+            n.set_children(pc);
             children.nodes_mut().push(n);
         }
         profiles.set_children(children);
@@ -677,10 +701,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let g = &fleet.groups[name];
             let mut n = KdlNode::new("group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
-            kdl_opt_string_prop(&mut n, "band-2g", &g.band_2g);
-            kdl_opt_string_prop(&mut n, "band-5g", &g.band_5g);
-            kdl_opt_string_prop(&mut n, "band-6g", &g.band_6g);
             let mut gc = KdlDocument::new();
+            push_stmt_opt_str(&mut gc, "band-2g", &g.band_2g);
+            push_stmt_opt_str(&mut gc, "band-5g", &g.band_5g);
+            push_stmt_opt_str(&mut gc, "band-6g", &g.band_6g);
             for (band, list) in [
                 ("profiles-2g", &g.profiles_2g),
                 ("profiles-5g", &g.profiles_5g),
@@ -709,16 +733,14 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     for ap in &fleet.aps {
         let mut n = KdlNode::new("ap");
         n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
-        kdl_string_prop(&mut n, "mgmt-ip", &ap.mgmt_ip);
-        kdl_bool_prop(&mut n, "ap-ipsec", ap.ap_ipsec);
-        kdl_opt_u32_prop(&mut n, "mtu", ap.mtu);
-        kdl_opt_string_prop(&mut n, "floor", &ap.floor);
-        kdl_opt_string_prop(&mut n, "position", &ap.position);
         let mut ac = KdlDocument::new();
+        push_stmt_str(&mut ac, "mgmt-ip", &ap.mgmt_ip);
+        push_stmt_bool(&mut ac, "ap-ipsec", ap.ap_ipsec);
+        push_stmt_opt_u32(&mut ac, "mtu", ap.mtu);
+        push_stmt_opt_str(&mut ac, "floor", &ap.floor);
+        push_stmt_opt_str(&mut ac, "position", &ap.position);
         for g in &ap.groups {
-            let mut gn = KdlNode::new("group");
-            gn.push(KdlEntry::new(KdlValue::from(g.as_str())));
-            ac.nodes_mut().push(gn);
+            push_stmt_str(&mut ac, "group", g);
         }
         let mut uci_keys: Vec<&String> = ap.uci.keys().collect();
         uci_keys.sort();
@@ -731,11 +753,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         for b in &ap.bindings {
             ac.nodes_mut().push(render_binding_node(b));
         }
-        if !ac.nodes().is_empty() {
-            n.set_children(ac);
-        }
+        n.set_children(ac);
         doc.nodes_mut().push(n);
     }
+    doc.autoformat();
     Ok(doc.to_string())
 }
 

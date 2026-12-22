@@ -13,38 +13,135 @@
 //
 // ap-ipsec (per-AP) is a GLOBAL underlay flag, independent of VLAN mode.
 
-site name="synnack-lab" country="NL" min-rate-2g=24 min-rate-5g=24
+site "synnack-lab" {
+    country "NL"
+    min-rate-2g 24
+    min-rate-5g 24
+}
 
 // --- VLANs: forwarding domains + per-VLAN tunnel settings ---
 vlans {
-    vlan 5 tunnel-mode="local_breakout" tagged=#false
-    vlan 100 tunnel-mode="vxlan" vni=100 subnet="10.255.100.0/24"
-    vlan 101 tunnel-mode="gre-plain" subnet="10.255.101.0/24"
-    vlan 102 tunnel-mode="gre" subnet="10.255.102.0/24"
+    vlan 5 {
+        tunnel-mode "local_breakout"
+        tagged #false
+    }
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 100
+        subnet "10.255.100.0/24"
+    }
+    vlan 101 {
+        tunnel-mode "gre-plain"
+        subnet "10.255.101.0/24"
+    }
+    vlan 102 {
+        tunnel-mode "gre"
+        subnet "10.255.102.0/24"
+    }
 }
 
 // --- Named profiles: 4 modes per radio (dev AP) ---
 profiles {
-    profile "dev-local-2g" ssid="wifictl-local-2g" encryption="psk2" key="wifictl-lab-test-key" vlan=5 htmode="HE40" dtim-period=5
-    profile "dev-vxlan-2g" ssid="wifictl-vxlan-2g" encryption="psk2" key="wifictl-lab-test-key" vlan=100 htmode="HE40" dtim-period=5
-    profile "dev-gre-plain-2g" ssid="wifictl-greplain-2g" encryption="psk2" key="wifictl-lab-test-key" vlan=101 htmode="HE40" dtim-period=5
-    profile "dev-gre-2g" ssid="wifictl-gre-2g" encryption="psk2" key="wifictl-lab-test-key" vlan=102 htmode="HE40" dtim-period=5
+    profile "dev-local-2g" {
+        ssid "wifictl-local-2g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 5
+        htmode "HE40"
+        dtim-period 5
+    }
+    profile "dev-vxlan-2g" {
+        ssid "wifictl-vxlan-2g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 100
+        htmode "HE40"
+        dtim-period 5
+    }
+    profile "dev-gre-plain-2g" {
+        ssid "wifictl-greplain-2g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 101
+        htmode "HE40"
+        dtim-period 5
+    }
+    profile "dev-gre-2g" {
+        ssid "wifictl-gre-2g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 102
+        htmode "HE40"
+        dtim-period 5
+    }
 
-    profile "dev-local-5g" ssid="wifictl-local-5g" encryption="psk2" key="wifictl-lab-test-key" vlan=5 htmode="HE80" dtim-period=5
-    profile "dev-vxlan-5g" ssid="wifictl-vxlan-5g" encryption="psk2" key="wifictl-lab-test-key" vlan=100 htmode="HE80" dtim-period=5
-    profile "dev-gre-plain-5g" ssid="wifictl-greplain-5g" encryption="psk2" key="wifictl-lab-test-key" vlan=101 htmode="HE80" dtim-period=5
-    profile "dev-gre-5g" ssid="wifictl-gre-5g" encryption="psk2" key="wifictl-lab-test-key" vlan=102 htmode="HE80" dtim-period=5
+    profile "dev-local-5g" {
+        ssid "wifictl-local-5g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 5
+        htmode "HE80"
+        dtim-period 5
+    }
+    profile "dev-vxlan-5g" {
+        ssid "wifictl-vxlan-5g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 100
+        htmode "HE80"
+        dtim-period 5
+    }
+    profile "dev-gre-plain-5g" {
+        ssid "wifictl-greplain-5g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 101
+        htmode "HE80"
+        dtim-period 5
+    }
+    profile "dev-gre-5g" {
+        ssid "wifictl-gre-5g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        vlan 102
+        htmode "HE80"
+        dtim-period 5
+    }
 
     // Legacy single-profile profiles (kept for the cudy test boxes)
-    profile "lab-psk-2g" ssid="wifictl-lab" encryption="psk2" key="wifictl-lab-test-key" tunnel-mode="gre" htmode="HE40" dtim-period=5
-    profile "lab-psk-5g" ssid="wifictl-lab-5g" encryption="psk2" key="wifictl-lab-test-key" tunnel-mode="gre" htmode="HE80" dtim-period=5
-    profile "lab-eap" ssid="wifictl-eap" encryption="wpa2" tunnel-mode="gre" radius-server="radius.example.com" radius-secret="radius-secret"
+    profile "lab-psk-2g" {
+        ssid "wifictl-lab"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        tunnel-mode "gre"
+        htmode "HE40"
+        dtim-period 5
+    }
+    profile "lab-psk-5g" {
+        ssid "wifictl-lab-5g"
+        encryption "psk2"
+        key "wifictl-lab-test-key"
+        tunnel-mode "gre"
+        htmode "HE80"
+        dtim-period 5
+    }
+    profile "lab-eap" {
+        ssid "wifictl-eap"
+        encryption "wpa2"
+        tunnel-mode "gre"
+        radius-server "radius.example.com"
+        radius-secret "radius-secret"
+    }
 }
 
 // --- AP groups ---
 groups {
-    group "default" band-2g="lab-psk-2g" band-5g="lab-psk-5g" {
-        binding iface="eap_radio1" profile="lab-eap"
+    group "default" {
+        band-2g "lab-psk-2g"
+        band-5g "lab-psk-5g"
+        binding "eap_radio1" {
+            profile "lab-eap"
+        }
     }
     group "dev-multimode" {
         profiles-2g "dev-local-2g" "dev-vxlan-2g" "dev-gre-plain-2g" "dev-gre-2g"
@@ -52,17 +149,24 @@ groups {
     }
 }
 
-ap "u6plus-01" mgmt-ip="10.255.5.43" mtu=9000 ap-ipsec=#false {
+ap "u6plus-01" {
+    mgmt-ip "10.255.5.43"
+    mtu 9000
+    ap-ipsec #false
     group "dev-multimode"
     // AP-specific extras (generic uci relay — hardware knobs live here)
     uci "system.led_blue.default" "0"
     uci "system.led_white.default" "1"
 }
 
-ap "cudy-00" mgmt-ip="10.255.5.193" ap-ipsec=#false {
+ap "cudy-00" {
+    mgmt-ip "10.255.5.193"
+    ap-ipsec #false
     group "default"
 }
 
-ap "cudy-01" mgmt-ip="10.255.5.194" ap-ipsec=#false {
+ap "cudy-01" {
+    mgmt-ip "10.255.5.194"
+    ap-ipsec #false
     group "default"
 }
