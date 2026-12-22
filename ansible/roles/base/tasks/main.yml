@@ -60,7 +60,7 @@
 
 - name: Enable RPS on controller eth0 RX queue
   ansible.builtin.shell: |
-    echo 2 > /sys/class/net/eth0/queues/rx-0/rps_cpus
+    echo 3 > /sys/class/net/eth0/queues/rx-0/rps_cpus
   changed_when: false
 
 - name: Persist split-MAC socket buffer limits

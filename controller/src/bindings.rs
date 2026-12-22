@@ -140,7 +140,10 @@ fn controller_underlay_mtu_comes_from_inventory() {
     let base = include_str!("../../ansible/roles/base/tasks/main.yml");
     assert!(base.contains("underlay_mtu"), "base role must consume underlay_mtu");
     assert!(base.contains("ip link set eth0 mtu"), "base role must apply eth0 MTU");
-    assert!(base.contains("rps_cpus"), "base role must spread eth0 RX processing");
+    assert!(
+        base.contains("echo 3 > /sys/class/net/eth0/queues/rx-0/rps_cpus"),
+        "base role must spread eth0 RX across both cores"
+    );
     assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
 }
 
@@ -171,7 +174,8 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
     assert!(tasks.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
     assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
     assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
-    assert!(tasks.contains("<metric_log><remove>1</remove></metric_log>"), "internal ClickHouse logs burn controller CPU");
+    assert!(tasks.contains("<metric_log remove=\"1\"/>"), "internal ClickHouse logs burn controller CPU");
+    assert!(tasks.contains("DROP TABLE IF EXISTS system.$t"), "stale ClickHouse log parts must be dropped");
     assert!(!tasks.contains("<ttl>"), "do not shorten ClickHouse TTLs");
     assert!(tasks.contains("ALTER TABLE system.query_log MODIFY TTL event_date + INTERVAL 30 DAY DELETE"));
 }
