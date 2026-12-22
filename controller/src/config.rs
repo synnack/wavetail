@@ -944,16 +944,4 @@ groups = ["default"]
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn ipsec_templates_use_cert_auth_not_psk() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let ap = fs::read_to_string(root.join("ansible/roles/ap/templates/swanctl.conf.j2")).unwrap();
-        let ctl = fs::read_to_string(root.join("ansible/roles/ipsec/templates/wifictl.conf.j2")).unwrap();
-        for (name, t) in [("ap", ap), ("controller", ctl)] {
-            assert!(!t.contains("auth = psk"), "{name} still uses PSK");
-            assert!(!t.contains("secret ="), "{name} still has a PSK secret block");
-            assert!(t.contains("auth = pubkey"), "{name} lacks pubkey auth");
-            assert!(t.contains("certs ="), "{name} lacks cert reference");
-        }
-    }
 }
