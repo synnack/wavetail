@@ -62,13 +62,57 @@
     mode: "0640"
     content: |
       <clickhouse>
-        <max_server_memory_usage>1100000000</max_server_memory_usage>
-        <max_concurrent_queries>64</max_concurrent_queries>
+        <max_server_memory_usage>536870912</max_server_memory_usage>
+        <max_concurrent_queries>16</max_concurrent_queries>
         <logger>
           <level>warning</level>
         </logger>
       </clickhouse>
   notify: Restart clickhouse-server
+
+- name: Tune ClickHouse system logs and merge memory
+  ansible.builtin.copy:
+    dest: /etc/clickhouse-server/config.d/tuning.xml
+    owner: clickhouse
+    group: clickhouse
+    mode: "0640"
+    content: |
+      <clickhouse>
+        <merge_tree>
+          <merge_max_block_size>1024</merge_max_block_size>
+          <merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>
+          <max_bytes_to_merge_at_max_space_in_pool>268435456</max_bytes_to_merge_at_max_space_in_pool>
+        </merge_tree>
+        <metric_log>
+          <collect_interval_milliseconds>10000</collect_interval_milliseconds>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </metric_log>
+        <asynchronous_metric_log>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </asynchronous_metric_log>
+        <trace_log>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </trace_log>
+        <text_log>
+          <level>warning</level>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </text_log>
+        <part_log>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </part_log>
+        <query_log>
+          <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        </query_log>
+        <query_thread_log>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </query_thread_log>
+        <instrumentation_trace_log>
+          <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        </instrumentation_trace_log>
+      </clickhouse>
+  notify:
+    - Restart clickhouse-server
+    - Trim ClickHouse system logs
 
 - name: Create ClickHouse systemd drop-in directory
   ansible.builtin.file:
@@ -86,8 +130,8 @@
     mode: "0644"
     content: |
       [Service]
-      MemoryHigh=1200M
-      MemoryMax=1500M
+      MemoryHigh=512M
+      MemoryMax=768M
   notify: Restart clickhouse-server
 
 - name: Enable and start ClickHouse

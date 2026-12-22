@@ -139,6 +139,20 @@ fn controller_underlay_mtu_comes_from_inventory() {
 }
 
 #[test]
+fn clickhouse_memory_is_tuned_for_small_fleet() {
+    // ClickHouse must stay small on the 4GB controller: 512MiB cap, capped
+    // merge block sizes and short retention for internal system logs.
+    let tasks = include_str!("../../ansible/roles/clickhouse/tasks/main.yml");
+    assert!(tasks.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
+    assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
+    assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
+    assert!(tasks.contains("<ttl>event_date + INTERVAL 1 DAY DELETE</ttl>"));
+    let handlers = include_str!("../../ansible/roles/clickhouse/handlers/main.yml");
+    assert!(handlers.contains("Trim ClickHouse system logs"));
+    assert!(handlers.contains("TRUNCATE TABLE IF EXISTS system.metric_log"));
+}
+
+#[test]
 fn agent_sniffs_eapol_on_multiple_radios() {
     // Split-MAC needs TKs for both 2G and 5G clients; the agent must parse a
     // comma-separated eapol_iface list and create one monitor per phy.
