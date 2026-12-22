@@ -4,7 +4,7 @@ connections {
     version = 2
     local_addrs = {{ ansible_facts.default_ipv4.address }}
     remote_addrs = {{ hostvars[ap].ansible_host }}
-    proposals = aes256-sha256-modp2048
+    proposals = aes128gcm16-prfsha256-modp2048
     local { auth = psk }
     remote { auth = psk }
     children {
@@ -12,7 +12,7 @@ connections {
         local_ts = {{ ansible_facts.default_ipv4.address }}/32
         remote_ts = {{ hostvars[ap].ansible_host }}/32
         mode = transport
-        esp_proposals = aes256-sha256
+        esp_proposals = aes128gcm16
         start_action = trap
         dpd_action = restart
       }

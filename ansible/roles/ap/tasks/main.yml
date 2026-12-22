@@ -95,9 +95,13 @@
 - name: Ensure AP strongSwan packages are installed
   ansible.builtin.raw: |
     set -e
-    for p in strongswan-default strongswan-swanctl strongswan-mod-kdf; do
+    for p in strongswan-default strongswan-swanctl strongswan-mod-kdf strongswan-mod-gcm; do
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
+    # Prefer the ARMv8 crypto-extension driver (rfc4106-gcm-aes-ce) for ESP
+    # GCM instead of the safexcel async engine. The safexcel module otherwise
+    # wins the equal-priority tie and adds async/IRQ overhead per packet.
+    rm -f /etc/modules.d/90-crypto-hw-safexcel
   when: (hostvars[inventory_hostname].ap_ipsec | default(false) | bool)
 
 - name: Install AP IPsec transport configuration when enabled for this AP
