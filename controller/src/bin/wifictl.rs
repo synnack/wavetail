@@ -29,7 +29,7 @@ fn usage() -> ! {
         "usage: wifictl [--config PATH] <command>\n\
          commands:\n\
            configure                       interactive CLI (tab/? completion)\n\
-           show configuration              show active fleet.toml (secrets unredacted)\n\
+           show configuration              show active fleet.kdl (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
            set <path> <value>              set candidate value, preserving comments/order\n\
@@ -41,7 +41,7 @@ fn usage() -> ! {
            rollback [N]                    load previous config into candidate\n\
            discard                         discard candidate\n\
            git log|history|push|pull       inspect/push/pull config git history\n\
-           reload                          import local fleet.toml + reconcile\n\
+           reload                          import local fleet.kdl + reconcile\n\
            health\n\
            snapshot\n\
            get-field <client> <field>\n\
@@ -149,8 +149,8 @@ fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
         ["show"] => "show configuration | show candidate | show diff".into(),
-        ["set"] => "set <path> <value>  (e.g. set profiles.lab-psk.ssid new-ssid, set ap[0].mtu 1650)".into(),
-        ["delete"] => "delete <path>  (e.g. delete ap[0].uci.system.led_blue.default)".into(),
+        ["set"] => "set <path> <value>  (e.g. set profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650)".into(),
+        ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
         ["git"] => "git status | git log | git history | git push | git pull".into(),
@@ -259,11 +259,11 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
             return Ok(());
         }
         "set" => {
-            let path = rest.first().ok_or("usage: set <path> <value>")?;
             if rest.len() < 2 {
-                return Err("usage: set <path> <value>".into());
+                return Err("usage: set <path...> <value>".into());
             }
-            let value = rest[1..].join(" ");
+            let path = rest[..rest.len() - 1].join(".");
+            let value = rest.last().cloned().unwrap_or_default();
             api_json(
                 cfg,
                 "POST",
@@ -275,7 +275,10 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
             return Ok(());
         }
         "delete" => {
-            let path = rest.first().ok_or("usage: delete <path>")?;
+            if rest.is_empty() {
+                return Err("usage: delete <path...>".into());
+            }
+            let path = rest.join(".");
             api_json(
                 cfg,
                 "POST",

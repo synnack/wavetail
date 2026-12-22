@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => "/etc/wifictl/controller.toml".to_string(),
     };
     let cfg = load_config(&config_path)?;
-    let fleet_path = cfg.fleet_path.clone().unwrap_or_else(|| "/etc/wifictl/fleet.toml".to_string());
+    let fleet_path = cfg.fleet_path.clone().unwrap_or_else(|| "/etc/wifictl/fleet.kdl".to_string());
 
     let listen: SocketAddr = cfg.listen.parse()?;
     let api_listen: SocketAddr = cfg.api_listen.parse()?;
@@ -182,7 +182,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Start from the synced active config if present; otherwise bootstrap from
-    // the local fleet.toml once. The file is rendered from active state after
+    // the local fleet.kdl once. The file is rendered from active state after
     // that, never read as authority on every start.
     match config.startup() {
         Ok(Some(_)) => eprintln!("config: active configuration loaded"),
@@ -200,7 +200,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Background config reconciler: applies peer updates, writes/commits the
-    // rendered fleet.toml, handles commit-confirmed expiry, and optionally
+    // rendered fleet.kdl, handles commit-confirmed expiry, and optionally
     // polls an upstream git branch.
     let tick_config = config.clone();
     let tick_store = store.clone();

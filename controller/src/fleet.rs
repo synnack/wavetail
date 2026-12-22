@@ -1,4 +1,5 @@
 use crate::{StateKey, StateStore};
+use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -263,7 +264,482 @@ pub fn resolve_ap(
     })
 }
 
-/// Load fleet.toml and populate the state store.
+fn kdl_value_string(v: &KdlValue) -> Option<String> {
+    match v {
+        KdlValue::String(s) => Some(s.clone()),
+        KdlValue::Integer(i) => Some(i.to_string()),
+        KdlValue::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn node_prop(node: &KdlNode, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(v) = node.get(*name) {
+            if let Some(s) = kdl_value_string(v) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn node_prop_opt(node: &KdlNode, names: &[&str]) -> Option<String> {
+    node_prop(node, names)
+}
+
+fn node_prop_u32(node: &KdlNode, names: &[&str]) -> Result<Option<u32>, String> {
+    let Some(v) = names.iter().find_map(|n| node.get(*n)) else {
+        return Ok(None);
+    };
+    match v {
+        KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => Ok(Some(*i as u32)),
+        KdlValue::String(s) => s
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("node '{}': invalid integer '{s}'", node.name().value())),
+        _ => Err(format!("node '{}': expected integer", node.name().value())),
+    }
+}
+
+fn node_prop_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
+    let Some(v) = names.iter().find_map(|n| node.get(*n)) else {
+        return Ok(None);
+    };
+    match v {
+        KdlValue::Bool(b) => Ok(Some(*b)),
+        KdlValue::String(s) => match s.as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(format!("node '{}': invalid boolean '{s}'", node.name().value())),
+        },
+        _ => Err(format!("node '{}': expected boolean", node.name().value())),
+    }
+}
+
+fn node_arg_string(node: &KdlNode, idx: usize) -> Option<String> {
+    node.get(idx).and_then(kdl_value_string)
+}
+
+fn node_arg_u32(node: &KdlNode, idx: usize) -> Result<Option<u32>, String> {
+    let Some(v) = node.get(idx) else {
+        return Ok(None);
+    };
+    match v {
+        KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => Ok(Some(*i as u32)),
+        KdlValue::String(s) => s
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("node '{}': invalid integer '{s}'", node.name().value())),
+        _ => Err(format!("node '{}': expected integer", node.name().value())),
+    }
+}
+
+fn node_arg_strings(node: &KdlNode) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(v) = node.get(idx) {
+        if let Some(s) = kdl_value_string(v) {
+            out.push(s);
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn parse_binding_node(node: &KdlNode) -> Result<Binding, String> {
+    let iface = node_prop_opt(node, &["iface"])
+        .or_else(|| node_arg_string(node, 0))
+        .ok_or("binding missing iface")?;
+    let profile = node_prop_opt(node, &["profile"])
+        .or_else(|| node_arg_string(node, 1))
+        .ok_or("binding missing profile")?;
+    Ok(Binding {
+        iface,
+        profile,
+        device: node_prop_opt(node, &["device"]),
+        ifname: node_prop_opt(node, &["ifname"]),
+        band: node_prop_opt(node, &["band"]),
+        bss_index: node_prop_u32(node, &["bss-index", "bss_index"])?,
+    })
+}
+
+fn parse_profile_node(node: &KdlNode) -> Result<(String, ProfileConfig), String> {
+    let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
+    let ssid = node_prop_opt(node, &["ssid"]).unwrap_or_default();
+    let encryption = node_prop_opt(node, &["encryption"]).unwrap_or_default();
+    let tunnel_mode = node_prop_opt(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let htmode = node_prop_opt(node, &["htmode"]).unwrap_or_default();
+    let dtim_period = node_prop_u32(node, &["dtim-period", "dtim_period"])?;
+    let key = node_prop_opt(node, &["key"]).unwrap_or_default();
+    let radius_server = node_prop_opt(node, &["radius-server", "radius_server"]).unwrap_or_default();
+    let radius_secret = node_prop_opt(node, &["radius-secret", "radius_secret"]).unwrap_or_default();
+    let vlan = node_prop_u32(node, &["vlan"])?.map(|v| v as u16);
+    let dynamic_vlan = node_prop_bool(node, &["dynamic-vlan", "dynamic_vlan"])?.unwrap_or(false);
+    Ok((
+        name,
+        ProfileConfig {
+            ssid,
+            encryption,
+            tunnel_mode,
+            htmode,
+            dtim_period,
+            key,
+            radius_server,
+            radius_secret,
+            vlan,
+            dynamic_vlan,
+        },
+    ))
+}
+
+fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
+    let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
+    let tunnel_mode = node_prop_opt(node, &["tunnel-mode", "tunnel_mode"]).unwrap_or_default();
+    let vni = node_prop_u32(node, &["vni"])?;
+    let tagged = node_prop_bool(node, &["tagged"])?;
+    let subnet = node_prop_opt(node, &["subnet"]);
+    Ok((
+        id.to_string(),
+        VlanConfig { tunnel_mode, vni, tagged, subnet },
+    ))
+}
+
+fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
+    let name = node_arg_string(node, 0).ok_or("group missing name argument")?;
+    let mut group = GroupConfig {
+        band_2g: node_prop_opt(node, &["band-2g", "band_2g"]),
+        band_5g: node_prop_opt(node, &["band-5g", "band_5g"]),
+        band_6g: node_prop_opt(node, &["band-6g", "band_6g"]),
+        profiles_2g: Vec::new(),
+        profiles_5g: Vec::new(),
+        profiles_6g: Vec::new(),
+        bindings: Vec::new(),
+    };
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "profiles-2g" | "profiles_2g" => group.profiles_2g.extend(node_arg_strings(child)),
+                "profiles-5g" | "profiles_5g" => group.profiles_5g.extend(node_arg_strings(child)),
+                "profiles-6g" | "profiles_6g" => group.profiles_6g.extend(node_arg_strings(child)),
+                "binding" => group.bindings.push(parse_binding_node(child)?),
+                other => return Err(format!("group '{name}': unknown child node '{other}'")),
+            }
+        }
+    }
+    Ok((name, group))
+}
+
+fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
+    let name = node_arg_string(node, 0).ok_or("ap missing name argument")?;
+    let mgmt_ip = node_prop_opt(node, &["mgmt-ip", "mgmt_ip"]).ok_or("ap missing mgmt-ip")?;
+    let ap_ipsec = node_prop_bool(node, &["ap-ipsec", "ap_ipsec"])?.unwrap_or(false);
+    let mtu = node_prop_u32(node, &["mtu"])?;
+    let floor = node_prop_opt(node, &["floor"]);
+    let position = node_prop_opt(node, &["position"]);
+    let mut groups = Vec::new();
+    let mut uci = HashMap::new();
+    let mut bindings = Vec::new();
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "group" => {
+                    if let Some(g) = node_arg_string(child, 0) {
+                        groups.push(g);
+                    }
+                }
+                "uci" => {
+                    let k = node_arg_string(child, 0).ok_or("uci node missing key")?;
+                    let v = node_arg_string(child, 1).unwrap_or_default();
+                    uci.insert(k, v);
+                }
+                "binding" => bindings.push(parse_binding_node(child)?),
+                other => return Err(format!("ap '{name}': unknown child node '{other}'")),
+            }
+        }
+    }
+    Ok(ApConfig {
+        name,
+        mgmt_ip,
+        groups,
+        ap_ipsec,
+        mtu,
+        uci,
+        floor,
+        position,
+        bindings,
+    })
+}
+
+/// Parse the KDL fleet configuration format.
+pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
+    let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
+    let mut site: Option<Site> = None;
+    let mut profiles = HashMap::new();
+    let mut vlans = HashMap::new();
+    let mut groups = HashMap::new();
+    let mut aps = Vec::new();
+    let mut root_ap_nodes = Vec::new();
+    let mut root_profile_nodes = Vec::new();
+    let mut root_group_nodes = Vec::new();
+    let mut root_vlan_nodes = Vec::new();
+
+    for node in doc.nodes() {
+        match node.name().value() {
+            "site" => {
+                if site.is_some() {
+                    return Err("duplicate site node".into());
+                }
+                let name = node_prop_opt(node, &["name"])
+                    .or_else(|| node_arg_string(node, 0))
+                    .ok_or("site missing name")?;
+                let country = node_prop_opt(node, &["country"])
+                    .or_else(|| node_arg_string(node, 1))
+                    .ok_or("site missing country")?;
+                let min_rate_2g = node_prop_u32(node, &["min-rate-2g", "min_rate_2g"])?;
+                let min_rate_5g = node_prop_u32(node, &["min-rate-5g", "min_rate_5g"])?;
+                site = Some(Site { name, country, min_rate_2g, min_rate_5g });
+            }
+            "profiles" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "profile" {
+                            root_profile_nodes.push(child);
+                        } else {
+                            return Err(format!("profiles: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
+            }
+            "vlans" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "vlan" {
+                            root_vlan_nodes.push(child);
+                        } else {
+                            return Err(format!("vlans: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
+            }
+            "groups" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "group" {
+                            root_group_nodes.push(child);
+                        } else {
+                            return Err(format!("groups: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
+            }
+            "ap" => root_ap_nodes.push(node),
+            "profile" => root_profile_nodes.push(node),
+            "vlan" => root_vlan_nodes.push(node),
+            "group" => root_group_nodes.push(node),
+            other => return Err(format!("unknown top-level node '{other}'")),
+        }
+    }
+    let site = site.ok_or("missing site node")?;
+    for node in root_profile_nodes {
+        let (name, p) = parse_profile_node(node)?;
+        if profiles.insert(name.clone(), p).is_some() {
+            return Err(format!("duplicate profile '{name}'"));
+        }
+    }
+    for node in root_vlan_nodes {
+        let (id, v) = parse_vlan_node(node)?;
+        if vlans.insert(id.clone(), v).is_some() {
+            return Err(format!("duplicate vlan '{id}'"));
+        }
+    }
+    for node in root_group_nodes {
+        let (name, g) = parse_group_node(node)?;
+        if groups.insert(name.clone(), g).is_some() {
+            return Err(format!("duplicate group '{name}'"));
+        }
+    }
+    for node in root_ap_nodes {
+        aps.push(parse_ap_node(node)?);
+    }
+    Ok(FleetConfig { site, profiles, vlans, groups, aps })
+}
+
+fn kdl_string_prop(node: &mut KdlNode, key: &str, value: &str) {
+    node.insert(key, KdlEntry::new_prop(key, KdlValue::from(value)));
+}
+
+fn kdl_opt_string_prop(node: &mut KdlNode, key: &str, value: &Option<String>) {
+    if let Some(v) = value {
+        kdl_string_prop(node, key, v);
+    }
+}
+
+fn kdl_opt_u32_prop(node: &mut KdlNode, key: &str, value: Option<u32>) {
+    if let Some(v) = value {
+        node.insert(key, KdlEntry::new_prop(key, KdlValue::from(v as i128)));
+    }
+}
+
+fn kdl_bool_prop(node: &mut KdlNode, key: &str, value: bool) {
+    node.insert(key, KdlEntry::new_prop(key, KdlValue::from(value)));
+}
+
+fn render_binding_node(b: &Binding) -> KdlNode {
+    let mut n = KdlNode::new("binding");
+    kdl_string_prop(&mut n, "iface", &b.iface);
+    kdl_string_prop(&mut n, "profile", &b.profile);
+    kdl_opt_string_prop(&mut n, "device", &b.device);
+    kdl_opt_string_prop(&mut n, "ifname", &b.ifname);
+    kdl_opt_string_prop(&mut n, "band", &b.band);
+    kdl_opt_u32_prop(&mut n, "bss-index", b.bss_index);
+    n
+}
+
+/// Render a FleetConfig to the KDL fleet configuration format.
+pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
+    let mut doc = KdlDocument::new();
+    let mut site = KdlNode::new("site");
+    kdl_string_prop(&mut site, "name", &fleet.site.name);
+    kdl_string_prop(&mut site, "country", &fleet.site.country);
+    kdl_opt_u32_prop(&mut site, "min-rate-2g", fleet.site.min_rate_2g);
+    kdl_opt_u32_prop(&mut site, "min-rate-5g", fleet.site.min_rate_5g);
+    doc.nodes_mut().push(site);
+
+    if !fleet.vlans.is_empty() {
+        let mut vlans = KdlNode::new("vlans");
+        let mut ids: Vec<u32> = fleet
+            .vlans
+            .keys()
+            .filter_map(|k| k.parse::<u32>().ok())
+            .collect();
+        ids.sort_unstable();
+        let mut children = KdlDocument::new();
+        for id in ids {
+            let vc = &fleet.vlans[&id.to_string()];
+            let mut n = KdlNode::new("vlan");
+            n.push(KdlEntry::new(KdlValue::from(id as i128)));
+            if !vc.tunnel_mode.is_empty() {
+                kdl_string_prop(&mut n, "tunnel-mode", &vc.tunnel_mode);
+            }
+            kdl_opt_u32_prop(&mut n, "vni", vc.vni);
+            if let Some(t) = vc.tagged {
+                kdl_bool_prop(&mut n, "tagged", t);
+            }
+            kdl_opt_string_prop(&mut n, "subnet", &vc.subnet);
+            children.nodes_mut().push(n);
+        }
+        vlans.set_children(children);
+        doc.nodes_mut().push(vlans);
+    }
+
+    if !fleet.profiles.is_empty() {
+        let mut profiles = KdlNode::new("profiles");
+        let mut names: Vec<&String> = fleet.profiles.keys().collect();
+        names.sort();
+        let mut children = KdlDocument::new();
+        for name in names {
+            let p = &fleet.profiles[name];
+            let mut n = KdlNode::new("profile");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            kdl_string_prop(&mut n, "ssid", &p.ssid);
+            kdl_string_prop(&mut n, "encryption", &p.encryption);
+            if !p.tunnel_mode.is_empty() {
+                kdl_string_prop(&mut n, "tunnel-mode", &p.tunnel_mode);
+            }
+            if !p.htmode.is_empty() {
+                kdl_string_prop(&mut n, "htmode", &p.htmode);
+            }
+            kdl_opt_u32_prop(&mut n, "dtim-period", p.dtim_period);
+            if !p.key.is_empty() {
+                kdl_string_prop(&mut n, "key", &p.key);
+            }
+            if !p.radius_server.is_empty() {
+                kdl_string_prop(&mut n, "radius-server", &p.radius_server);
+                kdl_string_prop(&mut n, "radius-secret", &p.radius_secret);
+            }
+            kdl_opt_u32_prop(&mut n, "vlan", p.vlan.map(|v| v as u32));
+            if p.dynamic_vlan {
+                kdl_bool_prop(&mut n, "dynamic-vlan", true);
+            }
+            children.nodes_mut().push(n);
+        }
+        profiles.set_children(children);
+        doc.nodes_mut().push(profiles);
+    }
+
+    if !fleet.groups.is_empty() {
+        let mut groups = KdlNode::new("groups");
+        let mut names: Vec<&String> = fleet.groups.keys().collect();
+        names.sort();
+        let mut children = KdlDocument::new();
+        for name in names {
+            let g = &fleet.groups[name];
+            let mut n = KdlNode::new("group");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            kdl_opt_string_prop(&mut n, "band-2g", &g.band_2g);
+            kdl_opt_string_prop(&mut n, "band-5g", &g.band_5g);
+            kdl_opt_string_prop(&mut n, "band-6g", &g.band_6g);
+            let mut gc = KdlDocument::new();
+            for (band, list) in [
+                ("profiles-2g", &g.profiles_2g),
+                ("profiles-5g", &g.profiles_5g),
+                ("profiles-6g", &g.profiles_6g),
+            ] {
+                if !list.is_empty() {
+                    let mut pn = KdlNode::new(band);
+                    for p in list {
+                        pn.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                    }
+                    gc.nodes_mut().push(pn);
+                }
+            }
+            for b in &g.bindings {
+                gc.nodes_mut().push(render_binding_node(b));
+            }
+            if !gc.nodes().is_empty() {
+                n.set_children(gc);
+            }
+            children.nodes_mut().push(n);
+        }
+        groups.set_children(children);
+        doc.nodes_mut().push(groups);
+    }
+
+    for ap in &fleet.aps {
+        let mut n = KdlNode::new("ap");
+        n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
+        kdl_string_prop(&mut n, "mgmt-ip", &ap.mgmt_ip);
+        kdl_bool_prop(&mut n, "ap-ipsec", ap.ap_ipsec);
+        kdl_opt_u32_prop(&mut n, "mtu", ap.mtu);
+        kdl_opt_string_prop(&mut n, "floor", &ap.floor);
+        kdl_opt_string_prop(&mut n, "position", &ap.position);
+        let mut ac = KdlDocument::new();
+        for g in &ap.groups {
+            let mut gn = KdlNode::new("group");
+            gn.push(KdlEntry::new(KdlValue::from(g.as_str())));
+            ac.nodes_mut().push(gn);
+        }
+        let mut uci_keys: Vec<&String> = ap.uci.keys().collect();
+        uci_keys.sort();
+        for k in uci_keys {
+            let mut un = KdlNode::new("uci");
+            un.push(KdlEntry::new(KdlValue::from(k.as_str())));
+            un.push(KdlEntry::new(KdlValue::from(ap.uci[k].as_str())));
+            ac.nodes_mut().push(un);
+        }
+        for b in &ap.bindings {
+            ac.nodes_mut().push(render_binding_node(b));
+        }
+        if !ac.nodes().is_empty() {
+            n.set_children(ac);
+        }
+        doc.nodes_mut().push(n);
+    }
+    Ok(doc.to_string())
+}
+
+/// Load fleet.kdl and populate the state store.
 /// Hardware state (radios, driver, channel) is NOT declared here —
 /// it comes from the AP's ap_info push. This function stores the
 /// fleet config and resolves profiles using any ap_info already
@@ -272,8 +748,7 @@ pub async fn load_fleet(path: &str, store: &Arc<StateStore>) -> Result<usize, St
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|e| format!("fleet file {}: {e}", path))?;
-    let fleet: FleetConfig = toml::from_str(&text)
-        .map_err(|e| format!("fleet parse: {e}"))?;
+    let fleet = parse_kdl(&text).map_err(|e| format!("fleet parse: {e}"))?;
     apply_fleet(&fleet, store)
 }
 
@@ -413,36 +888,23 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
 mod tests {
     use super::*;
 
-    // fleet.toml declares only identity + policy; radios come from ap_info state
-    const SAMPLE: &str = r#"
-[site]
-name = "lab"
-country = "NL"
+    // fleet.kdl declares only identity + policy; radios come from ap_info state
+    const SAMPLE: &str = r#"site name="lab" country="NL"
 
-[profiles.lab-psk]
-ssid = "lab-ssid"
-encryption = "psk2"
-key = "hunter2"
+profiles {
+    profile "lab-psk" ssid="lab-ssid" encryption="psk2" key="hunter2"
+    profile "lab-eap" ssid="eap-ssid" encryption="wpa2" tunnel-mode="ipsec" radius-server="10.0.0.99" radius-secret="s3cret"
+}
 
-[profiles.lab-eap]
-ssid = "eap-ssid"
-encryption = "wpa2"
-tunnel_mode = "ipsec"
-radius_server = "10.0.0.99"
-radius_secret = "s3cret"
+groups {
+    group "default" band-2g="lab-psk" band-5g="lab-psk" {
+        binding iface="eap_radio1" profile="lab-eap"
+    }
+}
 
-[groups.default]
-band_2g = "lab-psk"
-band_5g = "lab-psk"
-
-[[groups.default.bindings]]
-iface = "eap_radio1"
-profile = "lab-eap"
-
-[[ap]]
-name = "test-ap"
-mgmt_ip = "10.0.0.1"
-groups = ["default"]
+ap "test-ap" mgmt-ip="10.0.0.1" {
+    group "default"
+}
 "#;
 
     fn seed_ap_info(store: &Arc<StateStore>) {
@@ -466,7 +928,7 @@ groups = ["default"]
 
     #[test]
     fn resolution_uses_discovered_radios() {
-        let fleet: FleetConfig = toml::from_str(SAMPLE).unwrap();
+        let fleet: FleetConfig = parse_kdl(SAMPLE).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
             ("phy0".to_string(), "2g".to_string()),
@@ -482,62 +944,36 @@ groups = ["default"]
         assert_eq!(eap.profile, "lab-eap");
     }
 
-    const MULTI_SAMPLE: &str = r#"
-[site]
-name = "lab"
-country = "NL"
+    const MULTI_SAMPLE: &str = r#"site name="lab" country="NL"
 
-[vlans.5]
-tunnel_mode = "local_breakout"
-tagged = false
+vlans {
+    vlan 5 tunnel-mode="local_breakout" tagged=#false
+    vlan 100 tunnel-mode="vxlan" vni=5000 subnet="10.255.100.0/24"
+    vlan 102 tunnel-mode="gre" subnet="10.255.102.0/24"
+}
 
-[vlans.100]
-tunnel_mode = "vxlan"
-vni = 5000
-subnet = "10.255.100.0/24"
+profiles {
+    profile "local-2g" ssid="local-2g" encryption="psk2" key="public-psk" vlan=5
+    profile "gre-2g" ssid="gre-2g" encryption="psk2" key="public-psk" vlan=102
+    profile "vxlan-5g" ssid="vxlan-5g" encryption="psk2" key="public-psk" vlan=100
+    profile "gre-5g" ssid="gre-5g" encryption="psk2" key="public-psk" vlan=102 dynamic-vlan=#true
+}
 
-[vlans.102]
-tunnel_mode = "gre"
-subnet = "10.255.102.0/24"
+groups {
+    group "multi" {
+        profiles-2g "local-2g" "gre-2g"
+        profiles-5g "vxlan-5g" "gre-5g"
+    }
+}
 
-[profiles.local-2g]
-ssid = "local-2g"
-encryption = "psk2"
-key = "public-psk"
-vlan = 5
-
-[profiles.gre-2g]
-ssid = "gre-2g"
-encryption = "psk2"
-key = "public-psk"
-vlan = 102
-
-[profiles.vxlan-5g]
-ssid = "vxlan-5g"
-encryption = "psk2"
-key = "public-psk"
-vlan = 100
-
-[profiles.gre-5g]
-ssid = "gre-5g"
-encryption = "psk2"
-key = "public-psk"
-vlan = 102
-dynamic_vlan = true
-
-[groups.multi]
-profiles_2g = ["local-2g", "gre-2g"]
-profiles_5g = ["vxlan-5g", "gre-5g"]
-
-[[ap]]
-name = "test-ap"
-mgmt_ip = "10.0.0.1"
-groups = ["multi"]
+ap "test-ap" mgmt-ip="10.0.0.1" {
+    group "multi"
+}
 "#;
 
     #[test]
     fn multi_profile_resolution_uses_per_band_bss_names() {
-        let fleet: FleetConfig = toml::from_str(MULTI_SAMPLE).unwrap();
+        let fleet: FleetConfig = parse_kdl(MULTI_SAMPLE).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
@@ -572,7 +1008,7 @@ groups = ["multi"]
 
     #[test]
     fn apply_fleet_publishes_vlan_state_and_profile_vlan_fields() {
-        let fleet: FleetConfig = toml::from_str(MULTI_SAMPLE).unwrap();
+        let fleet: FleetConfig = parse_kdl(MULTI_SAMPLE).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let store = Arc::new(StateStore::new("test"));
         seed_ap_info(&store);
@@ -612,8 +1048,8 @@ groups = ["multi"]
 
     #[test]
     fn dev_fleet_defines_four_modes_per_radio() {
-        let text = include_str!("../../ansible/files/fleet.toml");
-        let fleet: FleetConfig = toml::from_str(text).unwrap();
+        let text = include_str!("../../ansible/files/fleet.kdl");
+        let fleet: FleetConfig = parse_kdl(text).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let group = fleet.groups.get("dev-multimode").unwrap();
         assert_eq!(group.profiles_2g.len(), 4);
@@ -637,7 +1073,7 @@ groups = ["multi"]
     async fn fleet_load_with_preexisting_ap_info() {
         let dir = std::env::temp_dir().join(format!("fleet-hw-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fleet.toml");
+        let path = dir.join("fleet.kdl");
         std::fs::write(&path, SAMPLE).unwrap();
 
         let store = Arc::new(StateStore::new("test"));
@@ -663,7 +1099,7 @@ groups = ["multi"]
     async fn fleet_load_without_ap_info_still_stores_identity() {
         let dir = std::env::temp_dir().join(format!("fleet-nohw-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fleet.toml");
+        let path = dir.join("fleet.kdl");
         std::fs::write(&path, SAMPLE).unwrap();
 
         let store = Arc::new(StateStore::new("test"));

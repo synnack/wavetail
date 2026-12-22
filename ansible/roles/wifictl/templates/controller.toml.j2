@@ -9,7 +9,7 @@ key = "/etc/wifictl/pki/controller.key"
 ca = "/etc/wifictl/pki/ca.crt"
 clickhouse_url = "http://[::1]:8123"
 state_flush_ms = 1000
-fleet_path = "/etc/wifictl/fleet.toml"
+fleet_path = "/etc/wifictl/fleet.kdl"
 git_dir = "/var/lib/wifictl/fleet"
 git_mode = "{{ wifictl_git_mode | default('local') }}"
 {% if wifictl_git_remote is defined and wifictl_git_remote %}

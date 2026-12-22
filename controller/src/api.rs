@@ -819,24 +819,19 @@ mod config_api_tests {
     use super::*;
     use crate::config::{ConfigManager, GitConfig, GitMode};
 
-    const CFG: &str = r#"
-[site]
-name = "lab"
-country = "NL"
+    const CFG: &str = r#"site name="lab" country="NL"
 
-[profiles.p]
-ssid = "ssid"
-encryption = "psk2"
-key = "psk-public"
-tunnel_mode = "vxlan"
+profiles {
+    profile "p" ssid="ssid" encryption="psk2" key="psk-public" tunnel-mode="vxlan"
+}
 
-[groups.g]
-band_2g = "p"
+groups {
+    group "g" band-2g="p"
+}
 
-[[ap]]
-name = "ap1"
-mgmt_ip = "10.0.0.1"
-groups = ["g"]
+ap "ap1" mgmt-ip="10.0.0.1" {
+    group "g"
+}
 "#;
 
     fn manager(tag: &str) -> (Arc<ConfigManager>, std::path::PathBuf) {
@@ -846,7 +841,7 @@ groups = ["g"]
         let store = Arc::new(StateStore::new("controller0"));
         let mgr = Arc::new(ConfigManager::new(
             store,
-            dir.join("fleet.toml"),
+            dir.join("fleet.kdl"),
             GitConfig {
                 dir: Some(dir.join("git")),
                 mode: GitMode::Local,
@@ -878,30 +873,30 @@ groups = ["g"]
         let conf = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&conf).contains("200"));
 
-        let changed = CFG.replace("ssid = \"ssid\"", "ssid = \"changed\"");
+        let changed = CFG.replace("ssid=\"ssid\"", "ssid=\"changed\"");
         let load = serde_json::json!({"mode": "override", "text": changed}).to_string();
         let r = route_config(&mgr, "POST", "/v1/config/load", load.as_bytes(), true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&r).contains("200"));
 
         let cmp = route_config(&mgr, "GET", "/v1/config/compare", b"", true, Some("controller0")).await;
-        assert!(json_body(&cmp)["diff"].as_str().unwrap().contains("+ssid = \"changed\""));
+        assert!(json_body(&cmp)["diff"].as_str().unwrap().contains("changed"));
 
         let check = route_config(&mgr, "POST", "/v1/config/commit", br#"{"check_only":true}"#, true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&check).contains("passed"));
         let active_before = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
-        assert!(json_body(&active_before)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
+        assert!(json_body(&active_before)["config"].as_str().unwrap().contains("ssid=\"ssid\""));
 
         let commit = route_config(&mgr, "POST", "/v1/config/commit", br#"{"comment":"api commit"}"#, true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&commit).contains("committed"));
         let active_after = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
-        assert!(json_body(&active_after)["config"].as_str().unwrap().contains("ssid = \"changed\""));
+        assert!(json_body(&active_after)["config"].as_str().unwrap().contains("ssid=\"changed\""));
         let history = route_config(&mgr, "GET", "/v1/config/git/history", b"", true, Some("controller0")).await;
         let history_text = json_body(&history)["history"].as_str().unwrap_or("").to_string();
         assert!(history_text.contains("api commit"));
-        assert!(history_text.contains("diff --git a/fleet.toml b/fleet.toml"));
+        assert!(history_text.contains("diff --git a/fleet.kdl b/fleet.kdl"));
 
         let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0")).await;
-        assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
+        assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid=\"ssid\""));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -909,12 +904,12 @@ groups = ["g"]
     async fn config_set_and_delete_routes_edit_candidate() {
         let (mgr, dir) = manager("set");
         let _ = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
-        let set = serde_json::json!({"path": "profiles.p.ssid", "value": "set-ssid"}).to_string();
+        let set = serde_json::json!({"path": "profile.p.ssid", "value": "set-ssid"}).to_string();
         let r = route_config(&mgr, "POST", "/v1/config/set", set.as_bytes(), true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&r).contains("200"));
         let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
-        assert!(json_body(&cand)["config"].as_str().unwrap().contains("ssid = \"set-ssid\""));
-        let del = br#"{"path":"profiles.p.key"}"#;
+        assert!(json_body(&cand)["config"].as_str().unwrap().contains("set-ssid"));
+        let del = br#"{"path":"profile.p.key"}"#;
         let r = route_config(&mgr, "POST", "/v1/config/delete", del, true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&r).contains("200"));
         let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;

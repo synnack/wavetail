@@ -201,6 +201,22 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
 }
 
 #[test]
+fn agent_enables_flow_offloading_by_default() {
+    // Fast/stable defaults belong in the AP agent, not in fleet.toml.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("static void apply_flow_offloading"), "flow offload helper missing");
+    assert!(src.contains("apply_flow_offloading();"), "flow offload not called at startup");
+    assert!(src.contains("firewall.@defaults[0].flow_offloading=1"));
+    assert!(src.contains("firewall.@defaults[0].flow_offloading_hw=1"));
+    assert!(src.contains("/etc/init.d/firewall restart"), "fw4 must reload after changing defaults");
+    let fleet = include_str!("../../ansible/files/fleet.kdl");
+    assert!(
+        !fleet.contains("flow_offloading"),
+        "flow offloading is an AP default, not fleet.toml user policy"
+    );
+}
+
+#[test]
 fn tunnel_setup_multi_is_vlan_aware() {
     let script = include_str!("../../ap/tunnel-setup.sh");
     let multi = script.split("\n    multi)").nth(1).unwrap_or("");

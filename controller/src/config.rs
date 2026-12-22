@@ -1,4 +1,4 @@
-//! Juniper-like configuration workflow for fleet.toml.
+//! Juniper-like configuration workflow for fleet.kdl.
 //!
 //! The active configuration is one document in the synced StateStore. There
 //! are no revision/hash fields inside the config; git (optional) is the
@@ -6,6 +6,7 @@
 //! where it was loaded.
 
 use crate::fleet::{self, FleetConfig};
+use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use crate::{now_ms, StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -93,7 +94,7 @@ fn confirmed_key() -> StateKey {
 }
 
 fn parse_fleet_text(text: &str) -> Result<FleetConfig, String> {
-    let fleet: FleetConfig = toml::from_str(text).map_err(|e| format!("config parse: {e}"))?;
+    let fleet = fleet::parse_kdl(text).map_err(|e| format!("config parse: {e}"))?;
     validate_fleet(&fleet)?;
     Ok(fleet)
 }
@@ -211,34 +212,62 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_toml_tables(base: &mut toml_edit::Table, overlay: &toml_edit::Table) {
-    for (key, item) in overlay.iter() {
-        if let (Some(base_item), Some(overlay_table)) = (base.get_mut(key), item.as_table()) {
-            if let Some(base_table) = base_item.as_table_mut() {
-                merge_toml_tables(base_table, overlay_table);
-                continue;
+fn kdl_node_ident(node: &KdlNode) -> Option<String> {
+    node.get(0).and_then(|v| match v {
+        KdlValue::String(s) => Some(s.clone()),
+        KdlValue::Integer(i) => Some(i.to_string()),
+        _ => None,
+    })
+}
+
+fn merge_kdl_node(base: &mut KdlNode, overlay: &KdlNode) {
+    for entry in overlay.entries() {
+        if let Some(name) = entry.name() {
+            let key = name.value().to_string();
+            if let Some(base_entry) = base.entry_mut(key.as_str()) {
+                let value = entry.value().clone();
+                let repr = value.to_string();
+                *base_entry.value_mut() = value;
+                if let Some(fmt) = base_entry.format_mut() {
+                    fmt.value_repr = repr;
+                }
+            } else {
+                base.push(entry.clone());
             }
         }
-        base.insert(key, item.clone());
+    }
+    if let Some(overlay_children) = overlay.children() {
+        let base_children = base.children_mut().get_or_insert_with(KdlDocument::new);
+        for overlay_child in overlay_children.nodes() {
+            let same = base_children.nodes_mut().iter_mut().find(|b| {
+                b.name() == overlay_child.name() && kdl_node_ident(b) == kdl_node_ident(overlay_child)
+            });
+            if let Some(base_child) = same {
+                merge_kdl_node(base_child, overlay_child);
+            } else {
+                base_children.nodes_mut().push(overlay_child.clone());
+            }
+        }
     }
 }
 
 pub fn merge_config_text(base: &str, overlay: &str) -> Result<String, String> {
-    let mut base_doc: toml_edit::DocumentMut =
-        base.parse().map_err(|e| format!("candidate parse: {e}"))?;
-    let overlay_doc: toml_edit::DocumentMut =
-        overlay.parse().map_err(|e| format!("load parse: {e}"))?;
-    merge_toml_tables(base_doc.as_table_mut(), overlay_doc.as_table());
+    let mut base_doc: KdlDocument = base.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let overlay_doc: KdlDocument = overlay.parse().map_err(|e| format!("load parse: {e}"))?;
+    for overlay_node in overlay_doc.nodes() {
+        let same = base_doc.nodes_mut().iter_mut().find(|b| {
+            b.name() == overlay_node.name() && kdl_node_ident(b) == kdl_node_ident(overlay_node)
+        });
+        if let Some(base_node) = same {
+            merge_kdl_node(base_node, overlay_node);
+        } else {
+            base_doc.nodes_mut().push(overlay_node.clone());
+        }
+    }
     Ok(base_doc.to_string())
 }
 
-#[derive(Debug, Clone)]
-enum ConfigPathSeg {
-    Key(String),
-    Index(usize),
-}
-
-fn parse_config_path(path: &str) -> Result<Vec<ConfigPathSeg>, String> {
+fn parse_kdl_path(path: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = path.chars().collect();
     let mut segs = Vec::new();
     let mut cur = String::new();
@@ -265,34 +294,12 @@ fn parse_config_path(path: &str) -> Result<Vec<ConfigPathSeg>, String> {
             }
             '.' => {
                 if cur.is_empty() {
-                    if matches!(segs.last(), Some(ConfigPathSeg::Index(_))) {
-                        i += 1;
-                        continue;
-                    }
                     return Err("empty path segment".into());
                 }
-                segs.push(ConfigPathSeg::Key(std::mem::take(&mut cur)));
+                segs.push(std::mem::take(&mut cur));
                 i += 1;
             }
-            '[' => {
-                if !cur.is_empty() {
-                    segs.push(ConfigPathSeg::Key(std::mem::take(&mut cur)));
-                }
-                i += 1;
-                let start = i;
-                while i < chars.len() && chars[i] != ']' {
-                    i += 1;
-                }
-                if i >= chars.len() {
-                    return Err("unterminated '[' in path".into());
-                }
-                let idx_s: String = chars[start..i].iter().collect();
-                let idx: usize = idx_s
-                    .parse()
-                    .map_err(|_| format!("invalid array index '{idx_s}'"))?;
-                segs.push(ConfigPathSeg::Index(idx));
-                i += 1;
-            }
+            '[' => return Err("KDL paths use node names/identifiers, not [index]".into()),
             _ => {
                 cur.push(c);
                 i += 1;
@@ -303,7 +310,7 @@ fn parse_config_path(path: &str) -> Result<Vec<ConfigPathSeg>, String> {
         return Err("unterminated quote in path".into());
     }
     if !cur.is_empty() {
-        segs.push(ConfigPathSeg::Key(cur));
+        segs.push(cur);
     }
     if segs.is_empty() {
         return Err("empty path".into());
@@ -311,165 +318,498 @@ fn parse_config_path(path: &str) -> Result<Vec<ConfigPathSeg>, String> {
     Ok(segs)
 }
 
-fn parse_config_value(raw: &str) -> Result<toml_edit::Value, String> {
+fn parse_kdl_value(raw: &str) -> KdlValue {
     let s = raw.trim();
-    if let Ok(v) = s.parse::<toml_edit::Value>() {
-        return Ok(v);
+    if s == "true" {
+        return KdlValue::Bool(true);
     }
-    Ok(toml_edit::Value::from(s.to_string()))
+    if s == "false" {
+        return KdlValue::Bool(false);
+    }
+    if s == "#null" || s == "null" {
+        return KdlValue::Null;
+    }
+    if let Ok(i) = s.parse::<i128>() {
+        return KdlValue::Integer(i);
+    }
+    if s.contains('.') {
+        if let Ok(f) = s.parse::<f64>() {
+            return KdlValue::Float(f);
+        }
+    }
+    if s.starts_with('"') || s.starts_with("'") {
+        if let Ok(doc) = format!("v {s}").parse::<KdlDocument>() {
+            if let Some(v) = doc.get("v").and_then(|n| n.get(0)) {
+                return v.clone();
+            }
+        }
+    }
+    KdlValue::String(s.to_string())
 }
 
-fn set_path_table(
-    table: &mut toml_edit::Table,
-    segs: &[ConfigPathSeg],
-    value: toml_edit::Value,
-) -> Result<(), String> {
-    let Some(first) = segs.first() else {
+fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
+    let value = parse_kdl_value(raw);
+    let string_props = [
+        "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
+        "radius-server", "radius-secret", "mgmt-ip", "floor", "position", "subnet",
+        "band-2g", "band-5g", "band-6g", "iface", "profile", "device", "ifname", "band",
+    ];
+    let int_props = [
+        "min-rate-2g", "min-rate-5g", "dtim-period", "vlan", "vni", "mtu", "bss-index",
+    ];
+    let bool_props = ["tagged", "dynamic-vlan", "ap-ipsec"];
+    if string_props.contains(&prop) {
+        match value {
+            KdlValue::String(_) => Ok(value),
+            KdlValue::Integer(i) => Ok(KdlValue::String(i.to_string())),
+            KdlValue::Bool(b) => Ok(KdlValue::String(b.to_string())),
+            _ => Ok(value),
+        }
+    } else if int_props.contains(&prop) {
+        match value {
+            KdlValue::Integer(_) => Ok(value),
+            KdlValue::String(s) => s
+                .parse::<i128>()
+                .map(KdlValue::Integer)
+                .map_err(|_| format!("property '{prop}': expected integer, got '{s}'")),
+            _ => Err(format!("property '{prop}': expected integer")),
+        }
+    } else if bool_props.contains(&prop) {
+        match value {
+            KdlValue::Bool(_) => Ok(value),
+            KdlValue::String(s) if s == "true" => Ok(KdlValue::Bool(true)),
+            KdlValue::String(s) if s == "false" => Ok(KdlValue::Bool(false)),
+            _ => Err(format!("property '{prop}': expected true/false")),
+        }
+    } else {
+        Ok(value)
+    }
+}
+
+fn set_kdl_property(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
+    let value = coerce_kdl_value(prop, raw)?;
+    let repr = value.to_string();
+    if let Some(entry) = node.entry_mut(prop) {
+        *entry.value_mut() = value;
+        if let Some(fmt) = entry.format_mut() {
+            fmt.value_repr = repr;
+        }
+    } else {
+        node.insert(prop, KdlEntry::new_prop(prop, value));
+    }
+    Ok(())
+}
+
+fn set_kdl_arg(node: &mut KdlNode, idx: usize, value: KdlValue) {
+    let repr = value.to_string();
+    let mut cur = 0usize;
+    for entry in node.entries_mut() {
+        if entry.name().is_none() {
+            if cur == idx {
+                *entry.value_mut() = value;
+                if let Some(fmt) = entry.format_mut() {
+                    fmt.value_repr = repr;
+                }
+                return;
+            }
+            cur += 1;
+        }
+    }
+    node.push(KdlEntry::new(value));
+}
+
+fn remove_kdl_property(node: &mut KdlNode, prop: &str) -> Result<(), String> {
+    let before = node.len();
+    node.entries_mut().retain(|e| {
+        e.name().map(|n| n.value() != prop).unwrap_or(true)
+    });
+    if node.len() == before {
+        return Err(format!("property '{prop}' not found"));
+    }
+    Ok(())
+}
+
+fn find_container_node_mut<'a>(
+    doc: &'a mut KdlDocument,
+    container: &str,
+    child_name: &str,
+    ident: &str,
+) -> Option<&'a mut KdlNode> {
+    let cont = doc.get_mut(container)?;
+    let children = cont.children_mut().get_or_insert_with(KdlDocument::new);
+    children.nodes_mut().iter_mut().find(|n| {
+        n.name().value() == child_name && kdl_node_ident(n).as_deref() == Some(ident)
+    })
+}
+
+fn ensure_container_node<'a>(
+    doc: &'a mut KdlDocument,
+    container: &str,
+    child_name: &str,
+    ident: &str,
+    is_vlan: bool,
+) -> Result<&'a mut KdlNode, String> {
+    if doc.get(container).is_none() {
+        let mut c = KdlNode::new(container);
+        c.set_children(KdlDocument::new());
+        doc.nodes_mut().push(c);
+    }
+    {
+        let cont = doc.get_mut(container).unwrap();
+        let children = cont.children_mut().get_or_insert_with(KdlDocument::new);
+        if !children.nodes().iter().any(|n| {
+            n.name().value() == child_name && kdl_node_ident(n).as_deref() == Some(ident)
+        }) {
+            let mut n = KdlNode::new(child_name);
+            if is_vlan {
+                let id: i128 = ident.parse().map_err(|_| format!("invalid vlan id '{ident}'"))?;
+                n.push(KdlEntry::new(KdlValue::from(id)));
+            } else {
+                n.push(KdlEntry::new(KdlValue::from(ident)));
+            }
+            children.nodes_mut().push(n);
+        }
+    }
+    Ok(find_container_node_mut(doc, container, child_name, ident).unwrap())
+}
+
+fn ensure_root_ap<'a>(doc: &'a mut KdlDocument, name: &str) -> Result<&'a mut KdlNode, String> {
+    if !doc.nodes().iter().any(|n| {
+        n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(name)
+    }) {
+        let mut n = KdlNode::new("ap");
+        n.push(KdlEntry::new(KdlValue::from(name)));
+        doc.nodes_mut().push(n);
+    }
+    Ok(doc.nodes_mut().iter_mut().find(|n| {
+        n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(name)
+    }).unwrap())
+}
+
+fn ensure_binding<'a>(parent: &'a mut KdlNode, iface: &str) -> Result<&'a mut KdlNode, String> {
+    let children = parent.children_mut().get_or_insert_with(KdlDocument::new);
+    if !children.nodes().iter().any(|n| {
+        n.name().value() == "binding"
+            && n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+    }) {
+        let mut b = KdlNode::new("binding");
+        b.insert("iface", KdlEntry::new_prop("iface", KdlValue::from(iface)));
+        children.nodes_mut().push(b);
+    }
+    Ok(children.nodes_mut().iter_mut().find(|n| {
+        n.name().value() == "binding"
+            && n.get("iface").and_then(|v| v.as_string()) == Some(iface)
+    }).unwrap())
+}
+
+fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Result<(), String> {
+    let Some(first) = segs.first().map(|s| s.as_str()) else {
         return Err("empty path".into());
     };
     match first {
-        ConfigPathSeg::Key(key) => {
-            if segs.len() == 1 {
-                if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
-                    let decor = existing.decor().clone();
-                    let mut value = value;
-                    *value.decor_mut() = decor;
-                    *existing = value;
+        "site" => {
+            if segs.len() != 2 {
+                return Err("usage: set site.<property> <value>".into());
+            }
+            if doc.get("site").is_none() {
+                return Err("missing site node".into());
+            }
+            set_kdl_property(doc.get_mut("site").unwrap(), &segs[1], raw)
+        }
+        "profile" => {
+            if segs.len() < 3 {
+                return Err("usage: set profile.<name>.<property> <value>".into());
+            }
+            let node = ensure_container_node(doc, "profiles", "profile", &segs[1], false)?;
+            set_kdl_property(node, &segs[2], raw)
+        }
+        "vlan" => {
+            if segs.len() < 3 {
+                return Err("usage: set vlan.<id>.<property> <value>".into());
+            }
+            let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
+            set_kdl_property(node, &segs[2], raw)
+        }
+        "group" => {
+            if segs.len() < 3 {
+                return Err("usage: set group.<name>.<property> <value>".into());
+            }
+            if segs.len() >= 4 && segs[2] == "binding" {
+                let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
+                if segs.len() == 4 {
+                    ensure_binding(node, &segs[3])?;
+                    return Ok(());
+                }
+                if segs.len() == 5 {
+                    let b = ensure_binding(node, &segs[3])?;
+                    return set_kdl_property(b, &segs[4], raw);
+                }
+                return Err("usage: set group.<name>.binding.<iface>.<property> <value>".into());
+            }
+            let node = ensure_container_node(doc, "groups", "group", &segs[1], false)?;
+            let prop = &segs[2];
+            if matches!(prop.as_str(), "profiles-2g" | "profiles-5g" | "profiles-6g") {
+                let values: Vec<String> = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+                let existing = children.nodes_mut().iter_mut().find(|n| n.name().value() == prop);
+                let child = if let Some(c) = existing {
+                    c.entries_mut().clear();
+                    c
                 } else {
-                    table.insert(key, toml_edit::Item::Value(value));
+                    children.nodes_mut().push(KdlNode::new(prop.as_str()));
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                for v in values {
+                    child.push(KdlEntry::new(KdlValue::from(v)));
+                }
+                Ok(())
+            } else {
+                set_kdl_property(node, prop, raw)
+            }
+        }
+        "ap" => {
+            if segs.len() < 3 {
+                return Err("usage: set ap.<name>.<property> <value>".into());
+            }
+            if segs[2] == "uci" {
+                if segs.len() < 4 {
+                    return Err("usage: set ap.<name>.uci.<key> <value>".into());
+                }
+                let ap = ensure_root_ap(doc, &segs[1])?;
+                let key = segs[3..].join(".");
+                let value = parse_kdl_value(raw);
+                let value_str = match &value {
+                    KdlValue::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                if let Some(u) = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "uci" && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str())
+                }) {
+                    set_kdl_arg(u, 1, KdlValue::from(value_str));
+                } else {
+                    let mut u = KdlNode::new("uci");
+                    u.push(KdlEntry::new(KdlValue::from(key.as_str())));
+                    u.push(KdlEntry::new(KdlValue::from(value_str)));
+                    children.nodes_mut().push(u);
+                }
+                let _ = &key;
+                return Ok(());
+            }
+            if segs.len() >= 4 && segs[2] == "binding" {
+                let ap = ensure_root_ap(doc, &segs[1])?;
+                if segs.len() == 4 {
+                    ensure_binding(ap, &segs[3])?;
+                    return Ok(());
+                }
+                if segs.len() == 5 {
+                    let b = ensure_binding(ap, &segs[3])?;
+                    return set_kdl_property(b, &segs[4], raw);
+                }
+                return Err("usage: set ap.<name>.binding.<iface>.<property> <value>".into());
+            }
+            let ap = ensure_root_ap(doc, &segs[1])?;
+            if segs[2] == "group" {
+                if segs.len() != 3 {
+                    return Err("usage: set ap.<name>.group <group>".into());
+                }
+                let group = raw.trim().trim_matches('"').trim_matches('\'');
+                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                if !children.nodes().iter().any(|n| {
+                    n.name().value() == "group"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(group)
+                }) {
+                    let mut g = KdlNode::new("group");
+                    g.push(KdlEntry::new(KdlValue::from(group)));
+                    children.nodes_mut().push(g);
                 }
                 return Ok(());
             }
-            if !table.contains_key(key) {
-                table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
-            }
-            let item = table.get_mut(key).ok_or_else(|| format!("missing path key '{key}'"))?;
-            set_path_item(item, &segs[1..], value, key)
+            set_kdl_property(ap, &segs[2], raw)
         }
-        ConfigPathSeg::Index(_) => Err("array index must follow a key".into()),
-    }
-}
-
-fn set_path_item(
-    item: &mut toml_edit::Item,
-    segs: &[ConfigPathSeg],
-    value: toml_edit::Value,
-    parent: &str,
-) -> Result<(), String> {
-    let Some(first) = segs.first() else {
-        return Err(format!("cannot replace '{parent}' with a value without a key"));
-    };
-    match first {
-        ConfigPathSeg::Key(_) => {
-            if let Some(table) = item.as_table_mut() {
-                set_path_table(table, segs, value)
-            } else {
-                Err(format!("'{parent}' is not a table"))
-            }
-        }
-        ConfigPathSeg::Index(idx) => {
-            if let Some(aot) = item.as_array_of_tables_mut() {
-                if *idx > aot.len() {
-                    return Err(format!(
-                        "index {idx} out of range for array of tables (len {})",
-                        aot.len()
-                    ));
-                }
-                if *idx == aot.len() {
-                    if segs.len() == 1 {
-                        return Err("cannot set an array-of-tables entry directly".into());
-                    }
-                    aot.push(toml_edit::Table::new());
-                }
-                let table = aot
-                    .get_mut(*idx)
-                    .ok_or_else(|| format!("missing array-of-tables index {idx}"))?;
-                if segs.len() == 1 {
-                    return Err("cannot set an array-of-tables entry directly".into());
-                }
-                set_path_table(table, &segs[1..], value)
-            } else if let Some(inline) = item.as_inline_table_mut() {
-                let _ = inline;
-                Err(format!("'{parent}' is an inline table, cannot index with {idx}"))
-            } else {
-                Err(format!("'{parent}' is not an array of tables"))
-            }
-        }
+        other => Err(format!("unknown config root '{other}'")),
     }
 }
 
 pub fn set_config_path(text: &str, path: &str, raw_value: &str) -> Result<String, String> {
-    let mut doc: toml_edit::DocumentMut =
-        text.parse().map_err(|e| format!("candidate parse: {e}"))?;
-    let segs = parse_config_path(path)?;
-    let value = parse_config_value(raw_value)?;
-    set_path_table(doc.as_table_mut(), &segs, value)?;
+    let mut doc: KdlDocument = text.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let segs = parse_kdl_path(path)?;
+    set_kdl_path_inner(&mut doc, &segs, raw_value)?;
     Ok(doc.to_string())
 }
 
-fn delete_path_table(table: &mut toml_edit::Table, segs: &[ConfigPathSeg]) -> Result<(), String> {
-    let Some(first) = segs.first() else {
+fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), String> {
+    let Some(first) = segs.first().map(|s| s.as_str()) else {
         return Err("empty path".into());
     };
     match first {
-        ConfigPathSeg::Key(key) => {
-            if segs.len() == 1 {
-                table
-                    .remove(key)
-                    .map(|_| ())
-                    .ok_or_else(|| format!("path not found: '{key}'"))
-            } else {
-                let item = table.get_mut(key).ok_or_else(|| format!("path not found: '{key}'"))?;
-                delete_path_item(item, &segs[1..], key)
+        "site" => {
+            if segs.len() != 2 {
+                return Err("usage: delete site.<property>".into());
             }
+            let site = doc.get_mut("site").ok_or("missing site node")?;
+            remove_kdl_property(site, &segs[1])
         }
-        ConfigPathSeg::Index(_) => Err("array index must follow a key".into()),
-    }
-}
-
-fn delete_path_item(
-    item: &mut toml_edit::Item,
-    segs: &[ConfigPathSeg],
-    parent: &str,
-) -> Result<(), String> {
-    let Some(first) = segs.first() else {
-        return Err(format!("cannot delete '{parent}' directly"));
-    };
-    match first {
-        ConfigPathSeg::Key(_) => {
-            if let Some(table) = item.as_table_mut() {
-                delete_path_table(table, segs)
-            } else {
-                Err(format!("'{parent}' is not a table"))
+        "profile" | "vlan" | "group" => {
+            let (container, child) = match first {
+                "profile" => ("profiles", "profile"),
+                "vlan" => ("vlans", "vlan"),
+                _ => ("groups", "group"),
+            };
+            if segs.len() < 2 {
+                return Err(format!("usage: delete {first}.<name>[.<property>]"));
             }
-        }
-        ConfigPathSeg::Index(idx) => {
-            if let Some(aot) = item.as_array_of_tables_mut() {
-                if segs.len() == 1 {
-                    if *idx >= aot.len() {
-                        return Err(format!("index {idx} out of range"));
-                    }
-                    aot.remove(*idx);
-                    Ok(())
-                } else {
-                    let table = aot
-                        .get_mut(*idx)
-                        .ok_or_else(|| format!("index {idx} out of range"))?;
-                    delete_path_table(table, &segs[1..])
+            if segs.len() == 2 {
+                let cont = doc.get_mut(container).ok_or_else(|| format!("missing {container} node"))?;
+                let children = cont.children_mut().as_mut().ok_or_else(|| format!("missing {container} children"))?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == child && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("{first} '{}' not found", segs[1]));
                 }
-            } else {
-                Err(format!("'{parent}' is not an array of tables"))
+                return Ok(());
             }
+            if segs.len() >= 4 && segs[2] == "binding" {
+                let node = find_container_node_mut(doc, container, child, &segs[1])
+                    .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
+                let children = node.children_mut().as_mut().ok_or("no bindings")?;
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "binding"
+                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("binding '{}' not found", segs[3]));
+                    }
+                    return Ok(());
+                }
+                if segs.len() == 5 {
+                    let b = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "binding"
+                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                    }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
+                    return remove_kdl_property(b, &segs[4]);
+                }
+            }
+            let node = find_container_node_mut(doc, container, child, &segs[1])
+                .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
+            if segs.len() == 3 && matches!(segs[2].as_str(), "profiles-2g" | "profiles-5g" | "profiles-6g") {
+                let children = node.children_mut().as_mut().ok_or("no children")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| n.name().value() != segs[2]);
+                if children.nodes().len() == before {
+                    return Err(format!("{} not found", segs[2]));
+                }
+                return Ok(());
+            }
+            remove_kdl_property(node, &segs[2])
         }
+        "ap" => {
+            if segs.len() < 2 {
+                return Err("usage: delete ap.<name>[.<property>]".into());
+            }
+            if segs.len() == 2 {
+                let before = doc.nodes().len();
+                doc.nodes_mut().retain(|n| {
+                    !(n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                });
+                if doc.nodes().len() == before {
+                    return Err(format!("ap '{}' not found", segs[1]));
+                }
+                return Ok(());
+            }
+            let ap = doc.nodes_mut().iter_mut().find(|n| {
+                n.name().value() == "ap" && kdl_node_ident(n).as_deref() == Some(segs[1].as_str())
+            }).ok_or_else(|| format!("ap '{}' not found", segs[1]))?;
+            if segs[2] == "uci" {
+                if segs.len() < 4 {
+                    return Err("usage: delete ap.<name>.uci.<key>".into());
+                }
+                let key = segs[3..].join(".");
+                let children = ap.children_mut().as_mut().ok_or("no uci entries")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == "uci"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str()))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("uci '{key}' not found"));
+                }
+                return Ok(());
+            }
+            if segs[2] == "group" {
+                let children = ap.children_mut().as_mut().ok_or("no groups")?;
+                if segs.len() == 3 {
+                    children.nodes_mut().retain(|n| n.name().value() != "group");
+                    return Ok(());
+                }
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "group"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("group '{}' not found", segs[3]));
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete ap.<name>.group[.<group>]".into());
+            }
+            if segs[2] == "binding" {
+                let children = ap.children_mut().as_mut().ok_or("no bindings")?;
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "binding"
+                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("binding '{}' not found", segs[3]));
+                    }
+                    return Ok(());
+                }
+                if segs.len() == 5 {
+                    let b = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "binding"
+                            && n.get("iface").and_then(|v| v.as_string()) == Some(segs[3].as_str())
+                    }).ok_or_else(|| format!("binding '{}' not found", segs[3]))?;
+                    return remove_kdl_property(b, &segs[4]);
+                }
+            }
+            if segs.len() != 3 {
+                return Err("usage: delete ap.<name>.<property>".into());
+            }
+            remove_kdl_property(ap, &segs[2])
+        }
+        other => Err(format!("unknown config root '{other}'")),
     }
 }
 
 pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
-    let mut doc: toml_edit::DocumentMut =
-        text.parse().map_err(|e| format!("candidate parse: {e}"))?;
-    let segs = parse_config_path(path)?;
-    delete_path_table(doc.as_table_mut(), &segs)?;
+    let mut doc: KdlDocument = text.parse().map_err(|e| format!("candidate parse: {e}"))?;
+    let segs = parse_kdl_path(path)?;
+    delete_kdl_path_inner(&mut doc, &segs)?;
     Ok(doc.to_string())
+}
+
+/// Convert legacy TOML fleet text to KDL. Returns Ok(None) when already KDL.
+pub fn migrate_legacy_text(text: &str) -> Result<Option<String>, String> {
+    if fleet::parse_kdl(text).is_ok() {
+        return Ok(None);
+    }
+    let legacy: FleetConfig = toml::from_str(text)
+        .map_err(|e| format!("not KDL and not legacy TOML: {e}"))?;
+    validate_fleet(&legacy)?;
+    let kdl = fleet::render_kdl(&legacy)?;
+    Ok(Some(kdl))
 }
 
 pub fn unified_diff(old: &str, new: &str) -> String {
@@ -629,7 +969,7 @@ impl ConfigManager {
     }
 
     pub fn load_override(&self, text: &str) -> Result<(), String> {
-        let _: FleetConfig = toml::from_str(text).map_err(|e| format!("load parse: {e}"))?;
+        let _: KdlDocument = text.parse().map_err(|e| format!("load parse: {e}"))?;
         *self.candidate.lock().unwrap() = Some(text.to_string());
         Ok(())
     }
@@ -643,7 +983,7 @@ impl ConfigManager {
             c.clone().ok_or("no active configuration and no candidate")?
         };
         let merged = merge_config_text(&base, overlay)?;
-        let _: FleetConfig = toml::from_str(&merged).map_err(|e| format!("load merge parse: {e}"))?;
+        let _ = parse_fleet_text(&merged)?;
         *self.candidate.lock().unwrap() = Some(merged);
         Ok(())
     }
@@ -689,7 +1029,7 @@ impl ConfigManager {
         }
         let tmp = path.with_file_name(format!(
             ".{}.tmp.{}",
-            path.file_name().and_then(|s| s.to_str()).unwrap_or("fleet.toml"),
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("fleet.kdl"),
             std::process::id()
         ));
         fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -703,7 +1043,7 @@ impl ConfigManager {
         }
         if let Some(dir) = &self.git.dir {
             self.ensure_git_repo()?;
-            let repo_file = dir.join("fleet.toml");
+            let repo_file = dir.join("fleet.kdl");
             if repo_file != self.fleet_path {
                 self.write_file_atomic(&repo_file, text)?;
             }
@@ -731,7 +1071,7 @@ impl ConfigManager {
         };
         self.ensure_git_repo()?;
         self.render_files(text)?;
-        run_git(dir, &["add", "--", "fleet.toml"])?;
+        run_git(dir, &["add", "--", "fleet.kdl"])?;
         let status = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -858,7 +1198,7 @@ impl ConfigManager {
         let Some(dir) = &self.git.dir else {
             return Err("rollback requires git_dir configured".into());
         };
-        let spec = format!("HEAD~{n}:fleet.toml");
+        let spec = format!("HEAD~{n}:fleet.kdl");
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -884,7 +1224,7 @@ impl ConfigManager {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["log", "--format=%h %s", "--", "fleet.toml"])
+            .args(["log", "--format=%h %s", "--", "fleet.kdl"])
             .output()
             .map_err(|e| format!("git log: {e}"))?;
         if !out.status.success() {
@@ -916,7 +1256,7 @@ impl ConfigManager {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["log", "-p", "--", "fleet.toml"])
+            .args(["log", "-p", "--", "fleet.kdl"])
             .output()
             .map_err(|e| format!("git history: {e}"))?;
         if !out.status.success() {
@@ -944,12 +1284,12 @@ impl ConfigManager {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["show", "FETCH_HEAD:fleet.toml"])
+            .args(["show", "FETCH_HEAD:fleet.kdl"])
             .output()
             .map_err(|e| format!("git show FETCH_HEAD: {e}"))?;
         if !out.status.success() {
             return Err(format!(
-                "upstream has no fleet.toml: {}",
+                "upstream has no fleet.kdl: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
@@ -966,28 +1306,46 @@ impl ConfigManager {
 
     pub fn startup(&self) -> Result<Option<String>, String> {
         if let Some(text) = self.active_text() {
+            if let Some(kdl) = migrate_legacy_text(&text)? {
+                self.commit_with_deadline(
+                    &kdl,
+                    "migration",
+                    Some("migrate legacy TOML to KDL"),
+                    None,
+                )?;
+                return Ok(Some(kdl));
+            }
             self.apply_active_text(&text)?;
             return Ok(Some(text));
         }
-        if !self.fleet_path.as_os_str().is_empty() && self.fleet_path.exists() {
-            let text = fs::read_to_string(&self.fleet_path)
-                .map_err(|e| format!("read {}: {e}", self.fleet_path.display()))?;
+        let mut source_path = self.fleet_path.clone();
+        if !source_path.as_os_str().is_empty() && !source_path.exists() {
+            let legacy = source_path.with_extension("toml");
+            if legacy.exists() {
+                source_path = legacy;
+            }
+        }
+        if !source_path.as_os_str().is_empty() && source_path.exists() {
+            let raw = fs::read_to_string(&source_path)
+                .map_err(|e| format!("read {}: {e}", source_path.display()))?;
+            let text = migrate_legacy_text(&raw)?.unwrap_or(raw);
             let _ = parse_fleet_text(&text)?;
-            self.commit_with_deadline(&text, "bootstrap", Some("bootstrap from fleet.toml"), None)?;
+            self.commit_with_deadline(&text, "bootstrap", Some("bootstrap from fleet.kdl"), None)?;
             return Ok(Some(text));
         }
         Ok(None)
     }
 
     pub fn reload_from_file(&self, actor: &str) -> Result<CommitOutcome, String> {
-        let text = fs::read_to_string(&self.fleet_path)
+        let raw = fs::read_to_string(&self.fleet_path)
             .map_err(|e| format!("read {}: {e}", self.fleet_path.display()))?;
+        let text = migrate_legacy_text(&raw)?.unwrap_or(raw);
         let _ = parse_fleet_text(&text)?;
         if self.active_text().as_deref() == Some(text.as_str()) {
             self.apply_active_text(&text)?;
             return Ok(CommitOutcome { committed: false, pushed: false, warning: None });
         }
-        self.commit_with_deadline(&text, actor, Some("reload from fleet.toml"), None)
+        self.commit_with_deadline(&text, actor, Some("reload from fleet.kdl"), None)
     }
 
     pub fn tick(&self) -> Result<TickResult, String> {
@@ -996,15 +1354,26 @@ impl ConfigManager {
             if let Some(text) = update.value.as_str() {
                 let changed = self.last_applied.lock().unwrap().as_deref() != Some(text);
                 if changed {
-                    if self.git.dir.is_some() {
-                        let msg = self.commit_message(
-                            "apply active",
-                            &update.version.controller_id,
-                            Some("synced from peer"),
-                        );
-                        let _ = self.git_commit(text, &msg);
+                    let (text, migrated) = match migrate_legacy_text(text)? {
+                        Some(kdl) => (kdl, true),
+                        None => (text.to_string(), false),
+                    };
+                    if migrated {
+                        self.store.set_local(active_key(), serde_json::json!(text), None);
                     }
-                    self.apply_active_text(text)?;
+                    if self.git.dir.is_some() {
+                        let msg = if migrated {
+                            self.commit_message("migration", &update.version.controller_id, Some("migrate legacy TOML to KDL"))
+                        } else {
+                            self.commit_message(
+                                "apply active",
+                                &update.version.controller_id,
+                                Some("synced from peer"),
+                            )
+                        };
+                        let _ = self.git_commit(&text, &msg);
+                    }
+                    self.apply_active_text(&text)?;
                     res.active_changed = true;
                 }
             }
@@ -1065,32 +1434,20 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(1);
 
-    const BASE: &str = r#"
-[site]
-name = "lab"
-country = "NL"
+    const BASE: &str = r#"site name="lab" country="NL"
 
-[profiles.lab-psk]
-ssid = "lab-ssid"
-encryption = "psk2"
-key = "public-psk"
-tunnel_mode = "vxlan"
+profiles {
+    profile "lab-psk" ssid="lab-ssid" encryption="psk2" key="public-psk" tunnel-mode="vxlan"
+    profile "lab-eap" ssid="eap-ssid" encryption="wpa2" tunnel-mode="vxlan" radius-server="radius.example.com" radius-secret="radius-secret"
+}
 
-[profiles.lab-eap]
-ssid = "eap-ssid"
-encryption = "wpa2"
-tunnel_mode = "vxlan"
-radius_server = "radius.example.com"
-radius_secret = "radius-secret"
+groups {
+    group "default" band-2g="lab-psk" band-5g="lab-psk"
+}
 
-[groups.default]
-band_2g = "lab-psk"
-band_5g = "lab-psk"
-
-[[ap]]
-name = "ap1"
-mgmt_ip = "10.0.0.1"
-groups = ["default"]
+ap "ap1" mgmt-ip="10.0.0.1" {
+    group "default"
+}
 "#;
 
     fn tempdir(tag: &str) -> PathBuf {
@@ -1103,7 +1460,7 @@ groups = ["default"]
 
     fn manager(tag: &str, with_git: bool) -> (Arc<ConfigManager>, PathBuf) {
         let dir = tempdir(tag);
-        let fleet_path = dir.join("fleet.toml");
+        let fleet_path = dir.join("fleet.kdl");
         let git_dir = if with_git { Some(dir.join("git")) } else { None };
         let store = Arc::new(StateStore::new("controller0"));
         let mgr = Arc::new(ConfigManager::new(
@@ -1124,62 +1481,55 @@ groups = ["default"]
 
     #[test]
     fn validation_rejects_bad_references_and_duplicates() {
-        let bad_ref = BASE.replace("band_2g = \"lab-psk\"", "band_2g = \"missing\"");
+        let bad_ref = BASE.replace("band-2g=\"lab-psk\"", "band-2g=\"missing\"");
         assert!(parse_fleet_text(&bad_ref).unwrap_err().contains("unknown profile"));
-        let dup = format!("{BASE}\n[[ap]]\nname = \"ap1\"\nmgmt_ip = \"10.0.0.2\"\n");
+        let dup = format!("{BASE}\nap \"ap1\" mgmt-ip=\"10.0.0.2\"\n");
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
-        let bad_mode = BASE.replace("tunnel_mode = \"vxlan\"", "tunnel_mode = \"wat\"");
+        let bad_mode = BASE.replace("tunnel-mode=\"vxlan\"", "tunnel-mode=\"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
     }
 
     #[test]
     fn validation_rejects_bad_vlan_and_multi_profile_config() {
-        let multi = r#"
-[site]
-name = "lab"
-country = "NL"
+        let multi = r#"site name="lab" country="NL"
 
-[vlans.100]
-tunnel_mode = "vxlan"
-vni = 5000
-subnet = "10.255.100.0/24"
+vlans {
+    vlan 100 tunnel-mode="vxlan" vni=5000 subnet="10.255.100.0/24"
+}
 
-[profiles.p]
-ssid = "multi-ssid"
-encryption = "psk2"
-key = "public-psk"
-vlan = 100
+profiles {
+    profile "p" ssid="multi-ssid" encryption="psk2" key="public-psk" vlan=100
+}
 
-[groups.g]
-profiles_5g = ["p"]
+groups {
+    group "g" {
+        profiles-5g "p"
+    }
+}
 
-[[ap]]
-name = "ap1"
-mgmt_ip = "10.0.0.1"
-groups = ["g"]
+ap "ap1" mgmt-ip="10.0.0.1" {
+    group "g"
+}
 "#;
         assert!(parse_fleet_text(multi).is_ok());
 
-        let no_vni = multi.replace("vni = 5000\n", "");
+        let no_vni = multi.replace(" vni=5000", "");
         assert!(parse_fleet_text(&no_vni).unwrap_err().contains("explicit vni"));
-        let zero_vni = multi.replace("vni = 5000", "vni = 0");
+        let zero_vni = multi.replace("vni=5000", "vni=0");
         assert!(parse_fleet_text(&zero_vni).unwrap_err().contains("out of range"));
-        let vni_on_gre = multi.replace("tunnel_mode = \"vxlan\"", "tunnel_mode = \"gre\"");
+        let vni_on_gre = multi.replace("tunnel-mode=\"vxlan\"", "tunnel-mode=\"gre\"");
         assert!(parse_fleet_text(&vni_on_gre).unwrap_err().contains("only valid for vxlan"));
         let bad_id = multi
-            .replace("[vlans.100]", "[vlans.4095]")
-            .replace("vlan = 100", "vlan = 4095");
+            .replace("vlan 100", "vlan 4095")
+            .replace("vlan=100", "vlan=4095");
         assert!(parse_fleet_text(&bad_id).unwrap_err().contains("out of range"));
-        let unknown_vlan = multi.replace("vlan = 100", "vlan = 999");
+        let unknown_vlan = multi.replace("vlan=100", "vlan=999");
         assert!(parse_fleet_text(&unknown_vlan).unwrap_err().contains("unknown vlan"));
-        let bad_subnet = multi.replace(
-            "subnet = \"10.255.100.0/24\"",
-            "subnet = \"not-a-subnet\"",
-        );
+        let bad_subnet = multi.replace("subnet=\"10.255.100.0/24\"", "subnet=\"not-a-subnet\"");
         assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
-        let missing_vlan = multi.replace("vlan = 100\n", "");
+        let missing_vlan = multi.replace(" vlan=100", "");
         assert!(parse_fleet_text(&missing_vlan).unwrap_err().contains("needs vlan"));
-        let unknown_profile = multi.replace("profiles_5g = [\"p\"]", "profiles_5g = [\"missing\"]");
+        let unknown_profile = multi.replace("profiles-5g \"p\"", "profiles-5g \"missing\"");
         assert!(parse_fleet_text(&unknown_profile)
             .unwrap_err()
             .contains("unknown profile"));
@@ -1187,48 +1537,77 @@ groups = ["g"]
 
     #[test]
     fn set_delete_and_merge_preserve_comments_and_order() {
-        let commented = r#"# top comment
+        let commented = r#"// top comment
+site name="lab" country="NL" // inline name
+
+profiles {
+    // profile comment
+    profile "p" ssid="s" encryption="psk2" key="k"
+}
+"#;
+        let updated = set_config_path(commented, "site.name", "newlab").unwrap();
+        assert!(updated.contains("// top comment"));
+        assert!(updated.contains("// inline name"), "{updated}");
+        assert!(updated.contains("name=newlab"), "{updated}");
+        assert!(updated.find("site ").unwrap() < updated.find("profiles").unwrap());
+
+        let added = set_config_path(&updated, "site.min-rate-2g", "12").unwrap();
+        assert!(added.contains("min-rate-2g=12"));
+        let deleted = delete_config_path(&added, "site.min-rate-2g").unwrap();
+        assert!(!deleted.contains("min-rate-2g"));
+        assert!(deleted.contains("// inline name"));
+
+        let ap_mtu = set_config_path(BASE, "ap.ap1.mtu", "1650").unwrap();
+        assert!(ap_mtu.contains("mtu=1650"), "{ap_mtu}");
+        let nested = set_config_path(BASE, "ap.ap1.uci.system.led_blue.default", "\"0\"").unwrap();
+        assert!(nested.contains("system.led_blue.default"), "{nested}");
+        assert!(nested.contains("\"0\""), "{nested}");
+
+        let merged = merge_config_text(commented, "profiles {\n    profile \"p\" key=\"k2\"\n}\n").unwrap();
+        assert!(merged.contains("// top comment"));
+        assert!(merged.contains("// profile comment"));
+        assert!(merged.contains("key=k2"), "{merged}");
+        assert!(merged.find("ssid=").unwrap() < merged.find("encryption=").unwrap());
+    }
+
+    #[test]
+    fn migrates_legacy_toml_to_kdl() {
+        let legacy = r#"
 [site]
-# country comment
-name = "lab" # inline name
+name = "lab"
 country = "NL"
 
 [profiles.p]
-ssid = "s"
+ssid = "ssid"
 encryption = "psk2"
-key = "k"
+key = "psk-public"
+
+[groups.g]
+band_2g = "p"
+
+[[ap]]
+name = "ap1"
+mgmt_ip = "10.0.0.1"
+groups = ["g"]
 "#;
-        let updated = set_config_path(commented, "site.name", "newlab").unwrap();
-        assert!(updated.contains("# top comment"));
-        assert!(updated.contains("# country comment"));
-        assert!(updated.contains("name = \"newlab\" # inline name"), "{updated}");
-        assert!(updated.find("name =").unwrap() < updated.find("country =").unwrap());
-
-        let added = set_config_path(&updated, "site.min_rate_2g", "12").unwrap();
-        assert!(added.contains("min_rate_2g = 12"));
-        let deleted = delete_config_path(&added, "site.min_rate_2g").unwrap();
-        assert!(!deleted.contains("min_rate_2g"));
-        assert!(deleted.contains("# country comment"));
-
-        let ap_mtu = set_config_path(BASE, "ap[0].mtu", "1650").unwrap();
-        assert!(ap_mtu.contains("mtu = 1650"));
-        let nested = set_config_path(BASE, "ap[0].uci.system.led_blue.default", "\"0\"").unwrap();
-        assert!(nested.contains("default = \"0\""), "{nested}");
-
-        let merged = merge_config_text(commented, "[profiles.p]\nkey = \"k2\"\n").unwrap();
-        assert!(merged.contains("# top comment"));
-        assert!(merged.contains("key = \"k2\""));
-        assert!(merged.find("ssid =").unwrap() < merged.find("encryption =").unwrap());
+        let kdl = migrate_legacy_text(legacy).unwrap().expect("legacy TOML should migrate");
+        assert!(kdl.contains("site "));
+        assert!(kdl.contains("profiles"));
+        assert!(kdl.contains("ap "));
+        let parsed = parse_fleet_text(&kdl).unwrap();
+        assert_eq!(parsed.profiles.get("p").unwrap().ssid, "ssid");
+        assert_eq!(parsed.aps[0].name, "ap1");
+        assert!(migrate_legacy_text(&kdl).unwrap().is_none());
     }
 
     #[test]
     fn diff_only_shows_changed_hunks() {
-        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"new-ssid\"");
+        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"new-ssid\"");
         let d = unified_diff(BASE, &changed);
-        assert!(d.contains("-ssid = \"lab-ssid\""));
-        assert!(d.contains("+ssid = \"new-ssid\""));
+        assert!(d.contains("-") && d.contains("ssid=\"lab-ssid\""));
+        assert!(d.contains("+") && d.contains("ssid=\"new-ssid\""));
         assert!(d.lines().count() < BASE.lines().count(), "diff should not dump full config: {d}");
-        assert!(!d.contains("mgmt_ip = \"10.0.0.1\""));
+        assert!(!d.contains("mgmt-ip=\"10.0.0.1\""));
     }
 
     #[test]
@@ -1240,12 +1619,12 @@ key = "k"
         assert!(mgr.active_text().unwrap().contains("public-psk"));
         assert!(mgr.active_text().unwrap().contains("radius-secret"));
 
-        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"new-ssid\"");
+        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"new-ssid\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         let diff = mgr.compare().unwrap();
-        assert!(diff.contains("-ssid = \"lab-ssid\""));
-        assert!(diff.contains("+ssid = \"new-ssid\""));
+        assert!(diff.contains("-") && diff.contains("ssid=\"lab-ssid\""));
+        assert!(diff.contains("+") && diff.contains("ssid=\"new-ssid\""));
         // commit check does not activate
         let _ = mgr.check_candidate().unwrap();
         assert_eq!(mgr.active_text().unwrap(), BASE);
@@ -1267,8 +1646,8 @@ key = "k"
         assert!(log.contains("controller0"));
         let history = mgr.git_history().unwrap();
         assert!(history.contains("change ssid"));
-        assert!(history.contains("diff --git a/fleet.toml b/fleet.toml"));
-        assert!(history.contains("+ssid = \"new-ssid\""));
+        assert!(history.contains("diff --git a/fleet.kdl b/fleet.kdl"));
+        assert!(history.contains("new-ssid"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1277,11 +1656,11 @@ key = "k"
         let (mgr, dir) = manager("merge", true);
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let first = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"first\"");
+        let first = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"first\"");
         mgr.configure().unwrap();
         mgr.load_override(&first).unwrap();
         mgr.commit("controller0", Some("first"), None).unwrap();
-        let second = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"second\"");
+        let second = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"second\"");
         mgr.configure().unwrap();
         mgr.load_override(&second).unwrap();
         mgr.commit("controller0", Some("second"), None).unwrap();
@@ -1290,11 +1669,11 @@ key = "k"
         assert!(rb.contains("first"));
         assert_eq!(mgr.candidate_text().unwrap(), rb);
 
-        let overlay = "[profiles.lab-psk]\nkey = \"merged-psk\"\n";
+        let overlay = "profiles {\n    profile \"lab-psk\" key=\"merged-psk\"\n}\n";
         mgr.load_merge(overlay).unwrap();
         let cand = mgr.candidate_text().unwrap();
         assert!(cand.contains("merged-psk"));
-        assert!(cand.contains("ssid = \"first\""));
+        assert!(cand.contains("ssid=\"first\""));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1303,7 +1682,7 @@ key = "k"
         let (mgr, dir) = manager("confirmed", true);
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"confirmed\"");
+        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"confirmed\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         mgr.commit_with_deadline(&changed, "controller0", Some("confirmed"), Some(now_ms() + 10))
@@ -1330,7 +1709,7 @@ key = "k"
         let (a, dir) = manager("peer-a", true);
         fs::write(&a.fleet_path, BASE).unwrap();
         a.startup().unwrap();
-        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"from-peer\"");
+        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"from-peer\"");
         a.configure().unwrap();
         a.load_override(&changed).unwrap();
         let update = a.store.set_local(active_key(), serde_json::json!(changed), None);
@@ -1339,7 +1718,7 @@ key = "k"
         store_b.apply_remote(update);
         let b = Arc::new(ConfigManager::new(
             store_b,
-            dir.join("peer-fleet.toml"),
+            dir.join("peer-fleet.kdl"),
             GitConfig { dir: Some(dir.join("peer-git")), ..Default::default() },
         ));
         let t = b.tick().unwrap();
@@ -1358,7 +1737,7 @@ key = "k"
         let store = Arc::new(StateStore::new("controller0"));
         let mgr = ConfigManager::new(
             store,
-            dir.join("fleet.toml"),
+            dir.join("fleet.kdl"),
             GitConfig {
                 dir: Some(dir.join("git")),
                 mode: GitMode::Local,
@@ -1370,7 +1749,7 @@ key = "k"
         );
         fs::write(&mgr.fleet_path, BASE).unwrap();
         mgr.startup().unwrap();
-        let changed = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"pushed\"");
+        let changed = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"pushed\"");
         mgr.configure().unwrap();
         mgr.load_override(&changed).unwrap();
         let out = mgr.commit("controller0", Some("push me"), None).unwrap();
@@ -1397,16 +1776,16 @@ key = "k"
         run_git(&dir, &["clone", "-q", &bare.to_string_lossy(), &work.to_string_lossy()]).unwrap();
         run_git(&work, &["config", "user.name", "test"]).unwrap();
         run_git(&work, &["config", "user.email", "test@example.com"]).unwrap();
-        let remote_cfg = BASE.replace("ssid = \"lab-ssid\"", "ssid = \"upstream-ssid\"");
-        fs::write(work.join("fleet.toml"), &remote_cfg).unwrap();
-        run_git(&work, &["add", "--", "fleet.toml"]).unwrap();
+        let remote_cfg = BASE.replace("ssid=\"lab-ssid\"", "ssid=\"upstream-ssid\"");
+        fs::write(work.join("fleet.kdl"), &remote_cfg).unwrap();
+        run_git(&work, &["add", "--", "fleet.kdl"]).unwrap();
         run_git(&work, &["commit", "-q", "-m", "upstream change"]).unwrap();
         run_git(&work, &["push", "-q", "origin", "HEAD:main"]).unwrap();
 
         let store = Arc::new(StateStore::new("controller0"));
         let mgr = ConfigManager::new(
             store,
-            dir.join("fleet.toml"),
+            dir.join("fleet.kdl"),
             GitConfig {
                 dir: Some(dir.join("controller-git")),
                 mode: GitMode::Upstream,
