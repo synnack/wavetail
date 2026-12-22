@@ -560,11 +560,11 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 set_kdl_property(site, &segs[1], raw)
             }
         }
-        "profile" => {
+        "ssid-profile" => {
             if segs.len() < 3 {
-                return Err("usage: set profile <name> <property> <value>".into());
+                return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "profiles", "profile", &segs[1], false)?;
+            let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
         "vlan" => {
@@ -578,6 +578,30 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() < 3 {
                 return Err("usage: set ap-group <name> <property> <value>".into());
             }
+            if segs[2] == "uci" {
+                if segs.len() < 4 {
+                    return Err("usage: set ap-group <name> uci <key> <value>".into());
+                }
+                let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
+                let key = segs[3..].join(".");
+                let value = parse_kdl_value(raw);
+                let value_str = match &value {
+                    KdlValue::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+                if let Some(u) = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "uci" && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str())
+                }) {
+                    set_kdl_arg(u, 1, KdlValue::from(value_str));
+                } else {
+                    let mut u = new_kdl_node("uci");
+                    u.push(KdlEntry::new(KdlValue::from(key.as_str())));
+                    u.push(KdlEntry::new(KdlValue::from(value_str)));
+                    push_kdl_child(children, u);
+                }
+                return Ok(());
+            }
             if segs.len() >= 4 && segs[2] == "binding" {
                 let node = ensure_container_node(doc, "ap-groups", "ap-group", &segs[1], false)?;
                 if segs.len() == 4 {
@@ -586,6 +610,11 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 }
                 if segs.len() == 5 {
                     let b = ensure_binding(node, &segs[3])?;
+                    if segs[4] == "profile" {
+                        let v = coerce_kdl_value("profile", raw)?;
+                        set_kdl_arg(b, 1, v);
+                        return Ok(());
+                    }
                     return set_kdl_property(b, &segs[4], raw);
                 }
                 return Err("usage: set ap-group <name> binding <iface> <property> <value>".into());
@@ -681,6 +710,11 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 }
                 if segs.len() == 5 {
                     let b = ensure_binding(ap, &segs[3])?;
+                    if segs[4] == "profile" {
+                        let v = coerce_kdl_value("profile", raw)?;
+                        set_kdl_arg(b, 1, v);
+                        return Ok(());
+                    }
                     return set_kdl_property(b, &segs[4], raw);
                 }
                 return Err("usage: set ap <name> binding <iface> <property> <value>".into());
@@ -727,9 +761,9 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
         }
-        "profile" | "vlan" | "ap-group" => {
+        "ssid-profile" | "vlan" | "ap-group" => {
             let (container, child) = match first {
-                "profile" => ("profiles", "profile"),
+                "ssid-profile" => ("ssid-profiles", "ssid-profile"),
                 "vlan" => ("vlans", "vlan"),
                 _ => ("ap-groups", "ap-group"),
             };
@@ -745,6 +779,24 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 });
                 if children.nodes().len() == before {
                     return Err(format!("{first} '{}' not found", segs[1]));
+                }
+                return Ok(());
+            }
+            if first == "ap-group" && segs[2] == "uci" {
+                if segs.len() < 4 {
+                    return Err("usage: delete ap-group <name> uci <key>".into());
+                }
+                let key = segs[3..].join(".");
+                let node = find_container_node_mut(doc, container, child, &segs[1])
+                    .ok_or_else(|| format!("ap-group '{}' not found", segs[1]))?;
+                let children = node.children_mut().as_mut().ok_or("no uci entries")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == "uci"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str()))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("uci '{key}' not found"));
                 }
                 return Ok(());
             }
@@ -1501,14 +1553,14 @@ mod tests {
     country "NL"
 }
 
-profiles {
-    profile "lab-psk" {
+ssid-profiles {
+    ssid-profile "lab-psk" {
         ssid "lab-ssid"
         encryption "psk2"
         key "public-psk"
         tunnel-mode "vxlan"
     }
-    profile "lab-eap" {
+    ssid-profile "lab-eap" {
         ssid "eap-ssid"
         encryption "wpa2"
         tunnel-mode "vxlan"
@@ -1583,8 +1635,8 @@ vlans {
     }
 }
 
-profiles {
-    profile "p" {
+ssid-profiles {
+    ssid-profile "p" {
         ssid "multi-ssid"
         encryption "psk2"
         key "public-psk"
@@ -1637,9 +1689,9 @@ site "lab" {
     country "NL" // inline name
 }
 
-profiles {
+ssid-profiles {
     // profile comment
-    profile "p" {
+    ssid-profile "p" {
         ssid "s"
         encryption "psk2"
         key "k"
@@ -1650,7 +1702,7 @@ profiles {
         assert!(updated.contains("// top comment"));
         assert!(updated.contains("// inline name"), "{updated}");
         assert!(updated.contains("site newlab"), "{updated}");
-        assert!(updated.find("site ").unwrap() < updated.find("profiles").unwrap());
+        assert!(updated.find("site ").unwrap() < updated.find("ssid-profiles").unwrap());
 
         let added = set_config_path(&updated, "site.min-rate-2g", "12").unwrap();
         assert!(added.contains("min-rate-2g 12"), "{added}");
@@ -1664,7 +1716,7 @@ profiles {
         assert!(nested.contains("system.led_blue.default"), "{nested}");
         assert!(nested.contains("\"0\""), "{nested}");
 
-        let merged = merge_config_text(commented, "profiles {\n    profile \"p\" {\n        key \"k2\"\n    }\n}\n").unwrap();
+        let merged = merge_config_text(commented, "ssid-profiles {\n    ssid-profile \"p\" {\n        key \"k2\"\n    }\n}\n").unwrap();
         assert!(merged.contains("// top comment"));
         assert!(merged.contains("// profile comment"));
         assert!(merged.contains("key \"k2\"") || merged.contains("key=k2"), "{merged}");
@@ -1753,7 +1805,7 @@ profiles {
         assert!(rb.contains("first"));
         assert_eq!(mgr.candidate_text().unwrap(), rb);
 
-        let overlay = "profiles {\n    profile \"lab-psk\" {\n        key \"merged-psk\"\n    }\n}\n";
+        let overlay = "ssid-profiles {\n    ssid-profile \"lab-psk\" {\n        key \"merged-psk\"\n    }\n}\n";
         mgr.load_merge(overlay).unwrap();
         let cand = mgr.candidate_text().unwrap();
         assert!(cand.contains("merged-psk"));

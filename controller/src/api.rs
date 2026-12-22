@@ -823,8 +823,8 @@ mod config_api_tests {
     country "NL"
 }
 
-profiles {
-    profile "p" {
+ssid-profiles {
+    ssid-profile "p" {
         ssid "ssid"
         encryption "psk2"
         key "psk-public"
@@ -914,12 +914,12 @@ ap "ap1" {
     async fn config_set_and_delete_routes_edit_candidate() {
         let (mgr, dir) = manager("set");
         let _ = route_config(&mgr, "POST", "/v1/config/configure", b"{}", true, Some("controller0")).await;
-        let set = serde_json::json!({"path": "profile.p.ssid", "value": "set-ssid"}).to_string();
+        let set = serde_json::json!({"path": "ssid-profile.p.ssid", "value": "set-ssid"}).to_string();
         let r = route_config(&mgr, "POST", "/v1/config/set", set.as_bytes(), true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&r).contains("200"));
         let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;
         assert!(json_body(&cand)["config"].as_str().unwrap().contains("set-ssid"));
-        let del = br#"{"path":"profile.p.key"}"#;
+        let del = br#"{"path":"ssid-profile.p.key"}"#;
         let r = route_config(&mgr, "POST", "/v1/config/delete", del, true, Some("controller0")).await;
         assert!(String::from_utf8_lossy(&r).contains("200"));
         let cand = route_config(&mgr, "GET", "/v1/config/candidate", b"", true, Some("controller0")).await;

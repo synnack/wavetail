@@ -149,7 +149,7 @@ fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
         ["show"] => "show configuration | show candidate | show diff".into(),
-        ["set"] => "set <path> <value>  (e.g. set profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650)".into(),
+        ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650)".into(),
         ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),

@@ -41,8 +41,8 @@ vlans {
 }
 
 // --- Named profiles: 4 modes per radio (dev AP) ---
-profiles {
-    profile "dev-local-2g" {
+ssid-profiles {
+    ssid-profile "dev-local-2g" {
         ssid "wifictl-local-2g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -50,7 +50,7 @@ profiles {
         htmode "HE40"
         dtim-period 5
     }
-    profile "dev-vxlan-2g" {
+    ssid-profile "dev-vxlan-2g" {
         ssid "wifictl-vxlan-2g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -58,7 +58,7 @@ profiles {
         htmode "HE40"
         dtim-period 5
     }
-    profile "dev-gre-plain-2g" {
+    ssid-profile "dev-gre-plain-2g" {
         ssid "wifictl-greplain-2g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -66,7 +66,7 @@ profiles {
         htmode "HE40"
         dtim-period 5
     }
-    profile "dev-gre-2g" {
+    ssid-profile "dev-gre-2g" {
         ssid "wifictl-gre-2g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -75,7 +75,7 @@ profiles {
         dtim-period 5
     }
 
-    profile "dev-local-5g" {
+    ssid-profile "dev-local-5g" {
         ssid "wifictl-local-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -83,7 +83,7 @@ profiles {
         htmode "HE80"
         dtim-period 5
     }
-    profile "dev-vxlan-5g" {
+    ssid-profile "dev-vxlan-5g" {
         ssid "wifictl-vxlan-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -91,7 +91,7 @@ profiles {
         htmode "HE80"
         dtim-period 5
     }
-    profile "dev-gre-plain-5g" {
+    ssid-profile "dev-gre-plain-5g" {
         ssid "wifictl-greplain-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -99,7 +99,7 @@ profiles {
         htmode "HE80"
         dtim-period 5
     }
-    profile "dev-gre-5g" {
+    ssid-profile "dev-gre-5g" {
         ssid "wifictl-gre-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -109,7 +109,7 @@ profiles {
     }
 
     // Legacy single-profile profiles (kept for the cudy test boxes)
-    profile "lab-psk-2g" {
+    ssid-profile "lab-psk-2g" {
         ssid "wifictl-lab"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -117,7 +117,7 @@ profiles {
         htmode "HE40"
         dtim-period 5
     }
-    profile "lab-psk-5g" {
+    ssid-profile "lab-psk-5g" {
         ssid "wifictl-lab-5g"
         encryption "psk2"
         key "wifictl-lab-test-key"
@@ -125,7 +125,7 @@ profiles {
         htmode "HE80"
         dtim-period 5
     }
-    profile "lab-eap" {
+    ssid-profile "lab-eap" {
         ssid "wifictl-eap"
         encryption "wpa2"
         tunnel-mode "gre"
@@ -139,9 +139,7 @@ ap-groups {
     ap-group "default" {
         band-2g "lab-psk-2g"
         band-5g "lab-psk-5g"
-        binding "eap_radio1" {
-            profile "lab-eap"
-        }
+        binding "eap_radio1" "lab-eap"
     }
     ap-group "dev-multimode" {
         radio "2g" {
