@@ -1404,6 +1404,105 @@ fn terminal_rows() -> Option<usize> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagerKey {
+    Quit,
+    NextPage,
+    PrevPage,
+    NextLine,
+    PrevLine,
+    Home,
+    End,
+    Other,
+}
+
+fn pager_key_from_escape(code: u8, params: &str) -> PagerKey {
+    match code {
+        b'A' => PagerKey::PrevLine,
+        b'B' => PagerKey::NextLine,
+        b'H' => PagerKey::Home,
+        b'F' => PagerKey::End,
+        b'~' => match params {
+            "5" => PagerKey::PrevPage,
+            "6" => PagerKey::NextPage,
+            "1" | "7" => PagerKey::Home,
+            "4" | "8" => PagerKey::End,
+            _ => PagerKey::Other,
+        },
+        _ => PagerKey::Other,
+    }
+}
+
+fn pager_apply_key(top: usize, page: usize, total: usize, key: PagerKey) -> Option<usize> {
+    let max_top = total.saturating_sub(page);
+    match key {
+        PagerKey::Quit => None,
+        PagerKey::NextPage => {
+            if top >= max_top {
+                None
+            } else {
+                Some((top + page).min(max_top))
+            }
+        }
+        PagerKey::PrevPage => Some(top.saturating_sub(page)),
+        PagerKey::NextLine => {
+            if top >= max_top {
+                None
+            } else {
+                Some((top + 1).min(max_top))
+            }
+        }
+        PagerKey::PrevLine => Some(top.saturating_sub(1)),
+        PagerKey::Home => Some(0),
+        PagerKey::End => Some(max_top),
+        PagerKey::Other => Some(top),
+    }
+}
+
+fn read_pager_key() -> std::io::Result<PagerKey> {
+    let _raw = RawMode::enter();
+    let Some(b) = read_byte()? else {
+        return Ok(PagerKey::Quit);
+    };
+    Ok(match b {
+        b'q' | 3 => PagerKey::Quit,
+        b' ' | b'f' => PagerKey::NextPage,
+        b'b' => PagerKey::PrevPage,
+        b'\r' | b'\n' | b'j' => PagerKey::NextLine,
+        b'k' => PagerKey::PrevLine,
+        b'g' => PagerKey::Home,
+        b'G' => PagerKey::End,
+        27 => {
+            let mut code = None;
+            let mut params = String::new();
+            if let Some(kind) = read_byte()? {
+                if kind == b'[' || kind == b'O' {
+                    loop {
+                        match read_byte()? {
+                            Some(c) if (0x40..=0x7e).contains(&c) => {
+                                code = Some(c);
+                                break;
+                            }
+                            Some(c) => {
+                                params.push(c as char);
+                                if params.len() > 8 {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            match code {
+                Some(code) => pager_key_from_escape(code, &params),
+                None => PagerKey::Other,
+            }
+        }
+        _ => PagerKey::Other,
+    })
+}
+
 fn page_output(text: &str, no_pager: bool) -> std::io::Result<()> {
     let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     if no_pager || !is_tty || text.is_empty() {
@@ -1419,40 +1518,24 @@ fn page_output(text: &str, no_pager: bool) -> std::io::Result<()> {
         return Ok(());
     }
     let page = rows.unwrap_or(24).saturating_sub(1).max(1);
+    let total = lines.len();
     let mut top = 0usize;
     loop {
         print!("\x1b[2J\x1b[H");
-        let end = (top + page).min(lines.len());
+        let end = (top + page).min(total);
         for line in &lines[top..end] {
             print!("{line}\n");
         }
-        let pct = (end * 100) / lines.len();
-        print!("--More-- ({pct}%, Space next, b back, q quit)");
+        let pct = (end * 100) / total;
+        print!("--More-- ({pct}%, Space/PgDn next, PgUp/b back, Up/Down line, q quit)");
         let _ = std::io::stdout().flush();
-        let _raw = RawMode::enter();
-        let key = read_byte()?.unwrap_or(b'q');
-        drop(_raw);
-        match key {
-            b'q' | 3 => {
+        let key = read_pager_key()?;
+        match pager_apply_key(top, page, total, key) {
+            Some(new_top) => top = new_top,
+            None => {
                 println!();
                 break;
             }
-            b' ' | b'f' => {
-                if end >= lines.len() {
-                    break;
-                }
-                top = end;
-            }
-            b'\r' | b'\n' | b'j' => {
-                if end >= lines.len() {
-                    break;
-                }
-                top = (top + 1).min(lines.len());
-            }
-            b'b' | b'k' => {
-                top = top.saturating_sub(page);
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -1686,6 +1769,25 @@ ap "ap1" {
         assert!(!pager_needed(23, Some(24)));
         assert!(pager_needed(24, Some(24)));
         assert!(!pager_needed(100, None));
+    }
+
+    #[test]
+    fn pager_supports_line_page_and_home_end_navigation() {
+        assert_eq!(pager_apply_key(0, 10, 30, PagerKey::NextLine), Some(1));
+        assert_eq!(pager_apply_key(1, 10, 30, PagerKey::PrevLine), Some(0));
+        assert_eq!(pager_apply_key(0, 10, 30, PagerKey::NextPage), Some(10));
+        assert_eq!(pager_apply_key(10, 10, 30, PagerKey::PrevPage), Some(0));
+        assert_eq!(pager_apply_key(5, 10, 30, PagerKey::Home), Some(0));
+        assert_eq!(pager_apply_key(0, 10, 30, PagerKey::End), Some(20));
+        assert_eq!(pager_apply_key(20, 10, 30, PagerKey::NextLine), None);
+        assert_eq!(pager_apply_key(20, 10, 30, PagerKey::NextPage), None);
+        assert_eq!(pager_apply_key(0, 10, 30, PagerKey::Quit), None);
+        assert_eq!(pager_key_from_escape(b'A', ""), PagerKey::PrevLine);
+        assert_eq!(pager_key_from_escape(b'B', ""), PagerKey::NextLine);
+        assert_eq!(pager_key_from_escape(b'~', "5"), PagerKey::PrevPage);
+        assert_eq!(pager_key_from_escape(b'~', "6"), PagerKey::NextPage);
+        assert_eq!(pager_key_from_escape(b'H', ""), PagerKey::Home);
+        assert_eq!(pager_key_from_escape(b'F', ""), PagerKey::End);
     }
 
     #[test]
