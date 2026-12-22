@@ -38,7 +38,7 @@ fn usage() -> ! {
            confirm                         confirm a commit confirmed\n\
            rollback [N]                    load previous config into candidate\n\
            discard                         discard candidate\n\
-           git log|push|pull               inspect/push/pull config git history\n\
+           git log|history|push|pull       inspect/push/pull config git history\n\
            reload                          import local fleet.toml + reconcile\n\
            health\n\
            snapshot\n\
@@ -106,7 +106,7 @@ fn complete_tokens(tokens: &[&str]) -> &'static [&'static str] {
         ["show", "|"] => &["compare"],
         ["load"] => &["override", "merge"],
         ["commit"] => &["check", "comment", "confirmed"],
-        ["git"] => &["status", "log", "push", "pull"],
+        ["git"] => &["status", "log", "history", "push", "pull"],
         ["rollback"] => &[],
         _ => &[],
     }
@@ -149,7 +149,7 @@ fn help_text(line: &str) -> String {
         ["show"] => "show configuration | show candidate | show diff".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
-        ["git"] => "git status | git log | git push | git pull".into(),
+        ["git"] => "git status | git log | git history | git push | git pull".into(),
         ["rollback"] => "rollback [N]  (load previous committed config into candidate)".into(),
         _ => "commands: configure, show, load, commit, confirm, rollback, discard, git, reload, health, snapshot, ap, bindings, users, presence, pmk, exit\nUse TAB to complete, ? for context help.".into(),
     }
@@ -338,6 +338,10 @@ async fn dispatch(cfg: &CliConfig, args: &[String]) -> Result<(), Box<dyn Error>
                 Some("status") => {
                     let v = api_json(cfg, "GET", "/v1/config/git/status", None).await?;
                     print!("{}", v["status"].as_str().unwrap_or(""));
+                }
+                Some("history") => {
+                    let v = api_json(cfg, "GET", "/v1/config/git/history", None).await?;
+                    print!("{}", v["history"].as_str().unwrap_or(""));
                 }
                 Some("push") => {
                     let v = api_json(cfg, "POST", "/v1/config/git/push", Some(serde_json::json!({}))).await?;
@@ -883,6 +887,8 @@ mod tests {
         assert!(cands.contains(&"push".to_string()) && cands.contains(&"pull".to_string()));
         let (line, _) = complete_line("git pus");
         assert_eq!(line, "git push");
+        let (line, _) = complete_line("git hist");
+        assert_eq!(line, "git history");
     }
 
     #[test]

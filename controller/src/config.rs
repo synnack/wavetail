@@ -603,6 +603,22 @@ impl ConfigManager {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    pub fn git_history(&self) -> Result<String, String> {
+        let Some(dir) = &self.git.dir else {
+            return Err("no git_dir configured".into());
+        };
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["log", "-p", "--", "fleet.toml"])
+            .output()
+            .map_err(|e| format!("git history: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
     pub fn git_push_explicit(&self) -> Result<(), String> {
         self.git_push()
     }
@@ -854,6 +870,10 @@ groups = ["default"]
         let log = mgr.git_log().unwrap();
         assert!(log.contains("change ssid"));
         assert!(log.contains("controller0"));
+        let history = mgr.git_history().unwrap();
+        assert!(history.contains("change ssid"));
+        assert!(history.contains("diff --git a/fleet.toml b/fleet.toml"));
+        assert!(history.contains("+ssid = \"new-ssid\""));
         let _ = fs::remove_dir_all(dir);
     }
 

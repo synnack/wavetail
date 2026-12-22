@@ -464,6 +464,10 @@ async fn route_config(
             Ok(status) => response("200 OK", &serde_json::json!({"status": status})),
             Err(e) => error_response("400 Bad Request", e),
         },
+        ("GET", "/v1/config/git/history") => match cfg.git_history() {
+            Ok(history) => response("200 OK", &serde_json::json!({"history": history})),
+            Err(e) => error_response("400 Bad Request", e),
+        },
         ("POST", "/v1/config/git/push") => match cfg.git_push_explicit() {
             Ok(()) => response("200 OK", &serde_json::json!({"status": "pushed"})),
             Err(e) => error_response("400 Bad Request", e),
@@ -821,6 +825,10 @@ groups = ["g"]
         assert!(String::from_utf8_lossy(&commit).contains("committed"));
         let active_after = route_config(&mgr, "GET", "/v1/config/active", b"", true, Some("controller0")).await;
         assert!(json_body(&active_after)["config"].as_str().unwrap().contains("ssid = \"changed\""));
+        let history = route_config(&mgr, "GET", "/v1/config/git/history", b"", true, Some("controller0")).await;
+        let history_text = json_body(&history)["history"].as_str().unwrap_or("").to_string();
+        assert!(history_text.contains("api commit"));
+        assert!(history_text.contains("diff --git a/fleet.toml b/fleet.toml"));
 
         let rb = route_config(&mgr, "POST", "/v1/config/rollback", br#"{"n":1}"#, true, Some("controller0")).await;
         assert!(json_body(&rb)["config"].as_str().unwrap().contains("ssid = \"ssid\""));
