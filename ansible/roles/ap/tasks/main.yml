@@ -144,6 +144,18 @@
       /etc/init.d/swanctl disable 2>/dev/null || true
     fi
 
+- name: Enable bridge netfilter so hardware flow offload sees bridged local-breakout flows
+  ansible.builtin.raw: |
+    apk info -e kmod-br-netfilter >/dev/null 2>&1 || apk add --no-cache kmod-br-netfilter
+    echo br_netfilter > /etc/modules.d/99-wifictl-br-netfilter
+    modprobe br_netfilter 2>/dev/null || true
+    cat > /etc/sysctl.d/99-wifictl-brnetfilter.conf <<'EOF'
+    net.bridge.bridge-nf-call-iptables=1
+    net.bridge.bridge-nf-call-ip6tables=1
+    EOF
+    sysctl -e -p /etc/sysctl.d/99-wifictl-brnetfilter.conf >/dev/null 2>&1 || true
+    nft flush flowtable inet fw4 ft 2>/dev/null || true
+
 - name: Collect ap_info JSON from AP (hardware/radio inventory)
   ansible.builtin.script: "{{ playbook_dir }}/../ap/ap-info.sh {{ hostvars[inventory_hostname].ansible_host }}"
   register: ap_info_json

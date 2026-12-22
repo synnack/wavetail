@@ -38,6 +38,9 @@
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
 static volatile int g_bindings_dirty;
+static void eapol_activate_iface(const char *iface);
+static void eapol_deactivate_if_idle(const char *iface);
+static void eapol_idle_cb(struct uloop_timeout *timer);
 
 #define MAX_CLIENTS 512
 #define MAX_IFACES 32
@@ -265,7 +268,26 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	if (!msg || !method)
 		return 0;
-	if (!strcmp(method, "sta_authorized")) {
+	{
+		enum { EV_IFNAME, __EV_MAX };
+		static const struct blobmsg_policy evp[__EV_MAX] = {
+			[EV_IFNAME] = { .name = "ifname", .type = BLOBMSG_TYPE_STRING },
+		};
+		struct blob_attr *tb[__EV_MAX] = {0};
+		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
+		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
+			       !strcmp(method, "assoc"))) {
+			eapol_activate_iface(ifname);
+		} else if (ifname && (!strcmp(method, "sta-disassoc") ||
+				      !strcmp(method, "sta-disassoc") ||
+				      !strcmp(method, "sta-deauth") ||
+				      !strcmp(method, "sta_disassoc") ||
+				      !strcmp(method, "sta_deauth"))) {
+			eapol_deactivate_if_idle(ifname);
+		}
+	}
+	if (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized")) {
 		// A client just associated+authorized: the ARP snooper will
 		// pick up its IP the moment it ARPs for anything. Ask the
 		// main loop to flush bindings immediately rather than on
@@ -1494,6 +1516,7 @@ static void eapol_sniff_read(int fd)
 #define MAX_EAPOL 4
 struct eapol_mon {
 	int fd;
+	time_t active_until;
 	struct uloop_fd ufd;
 	char iface[IFNAMSIZ];
 	char phy[IFNAMSIZ];
@@ -1554,6 +1577,14 @@ static void eapol_attach_filter(int fd)
 	};
 	if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0)
 		fprintf(stderr, "eapol filter attach failed: %s\n", strerror(errno));
+}
+
+static bool iface_has_station(const char *iface)
+{
+	char cmd[256];
+	snprintf(cmd, sizeof(cmd),
+		"iw dev %s station dump 2>/dev/null | grep -q '^Station'", iface);
+	return system(cmd) == 0;
 }
 
 static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
@@ -1621,6 +1652,20 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 	return 0;
 }
 
+static bool eapol_mon_name_for(const char *iface, char *mon, size_t monlen)
+{
+	char phypath[160], link[256];
+	snprintf(phypath, sizeof(phypath), "/sys/class/net/%s/phy80211", iface);
+	ssize_t ln = readlink(phypath, link, sizeof(link) - 1);
+	if (ln <= 0) return false;
+	link[ln] = 0;
+	char *base = strrchr(link, '/');
+	base = base ? base + 1 : link;
+	if (strncmp(base, "phy", 3) != 0) return false;
+	snprintf(mon, monlen, "mon%s", base + 3);
+	return true;
+}
+
 static void poll_eapol(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !*g_cfg.eapol_iface)
@@ -1640,9 +1685,31 @@ static void poll_eapol(void)
 		while (e > tok && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
 		if (!*tok) continue;
 		struct eapol_mon *m = &g_eapol[idx];
+		if (!m->iface[0])
+			snprintf(m->iface, sizeof(m->iface), "%s", tok);
 		if (m->fd < 0) {
+			if (!iface_has_station(tok)) {
+				char mon[IFNAMSIZ], cmd[128];
+				if (eapol_mon_name_for(tok, mon, sizeof(mon))) {
+					snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", mon);
+					(void)system(cmd);
+				}
+				continue;
+			}
 			if (eapol_open_monitor(m, tok) < 0) continue;
 		} else {
+			if (time(NULL) >= m->active_until && !iface_has_station(tok)) {
+				uloop_fd_delete(&m->ufd);
+				close(m->fd);
+				m->fd = -1;
+				if (m->mon[0]) {
+					char cmd[128];
+					snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+					(void)system(cmd);
+					m->mon[0] = 0;
+				}
+				continue;
+			}
 			/* Keep the monitor on the AP's current channel. */
 			char cmd[384];
 			snprintf(cmd, sizeof(cmd),
@@ -1652,6 +1719,71 @@ static void poll_eapol(void)
 			(void)system(cmd);
 		}
 	}
+}
+
+static void eapol_activate_iface(const char *iface)
+{
+	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !iface || !*iface)
+		return;
+	if (!g_eapol_init) {
+		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
+		g_eapol_init = true;
+	}
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		struct eapol_mon *m = &g_eapol[i];
+		if (!m->iface[0] || strcmp(m->iface, iface) != 0)
+			continue;
+		m->active_until = time(NULL) + 15;
+		if (m->fd < 0) {
+			if (eapol_open_monitor(m, iface) < 0)
+				fprintf(stderr, "eapol monitor open failed for %s\n", iface);
+		}
+		return;
+	}
+}
+
+static void eapol_deactivate_if_idle(const char *iface)
+{
+	if (!iface || !*iface)
+		return;
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		struct eapol_mon *m = &g_eapol[i];
+		if (!m->iface[0] || strcmp(m->iface, iface) != 0)
+			continue;
+		if (m->fd >= 0 && !iface_has_station(iface)) {
+			uloop_fd_delete(&m->ufd);
+			close(m->fd);
+			m->fd = -1;
+			if (m->mon[0]) {
+				char cmd[128];
+				snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+				(void)system(cmd);
+				m->mon[0] = 0;
+			}
+		}
+		return;
+	}
+}
+
+static struct uloop_timeout eapol_idle_timer;
+static void eapol_idle_cb(struct uloop_timeout *timer)
+{
+	for (int i = 0; i < MAX_EAPOL; i++) {
+		struct eapol_mon *m = &g_eapol[i];
+		if (m->fd >= 0 && m->iface[0] && time(NULL) >= m->active_until &&
+		    !iface_has_station(m->iface)) {
+			uloop_fd_delete(&m->ufd);
+			close(m->fd);
+			m->fd = -1;
+			if (m->mon[0]) {
+				char cmd[128];
+				snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+				(void)system(cmd);
+				m->mon[0] = 0;
+			}
+		}
+	}
+	uloop_timeout_set(timer, 1000);
 }
 
 static void poll_bindings(void)
@@ -1809,6 +1941,11 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (all) break;
 		usleep(200000);
 	}
+	/* fw4 resolves flowtable devices at load time; BSS netdevs created
+	 * after boot (custom mt76 modules loaded late) must be in the flowtable.
+	 * Give netifd/ubus a moment to register the new devices first. */
+	sleep(1);
+	(void)system("/etc/init.d/firewall reload 2>/dev/null");
 	char raw[256] = "";
 	for (int j = 0; j < ngre; j++) {
 		char mac[32];
@@ -2136,7 +2273,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 
 	bfd_init();
-	poll_eapol(); /* bind the monitor sniffer before the first handshake can occur */
+	poll_eapol(); /* bind monitors only for raw BSSes with stations */
+	eapol_idle_timer.cb = eapol_idle_cb;
+	uloop_timeout_set(&eapol_idle_timer, 1000);
 	uloop_timeout_set(&eapol_drain_timer, 200);
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;

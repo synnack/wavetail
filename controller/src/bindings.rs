@@ -187,6 +187,19 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     assert!(src.contains("eapol_attach_filter"), "monitor socket filter missing");
     assert!(src.contains("SO_ATTACH_FILTER"), "monitor socket must filter in kernel");
     assert!(src.contains("0x888e"), "EAPoL ethertype filter missing");
+    assert!(src.contains("eapol_activate_iface"), "dynamic monitor activation missing");
+    assert!(src.contains("eapol_deactivate_if_idle"), "idle monitor teardown missing");
+    assert!(src.contains("eapol_idle_cb"), "monitor idle timer missing");
+    assert!(src.contains("iface_has_station"), "monitor idle check missing");
+    assert!(src.contains("/etc/init.d/firewall reload"), "flowtable refresh after BSS create missing");
+}
+
+#[test]
+fn ap_enables_bridge_netfilter_for_flow_offload() {
+    let ap = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(ap.contains("kmod-br-netfilter"), "bridge netfilter package missing");
+    assert!(ap.contains("net.bridge.bridge-nf-call-iptables=1"), "IPv4 bridge netfilter missing");
+    assert!(ap.contains("net.bridge.bridge-nf-call-ip6tables=1"), "IPv6 bridge netfilter missing");
 }
 
 #[test]
