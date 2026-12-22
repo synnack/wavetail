@@ -28,6 +28,9 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const PACKET_OUTGOING: u8 = 4;
+const SOL_PACKET: libc::c_int = 263;
+const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+const PACKET_QDISC_BYPASS: libc::c_int = 20;
 
 #[repr(C)]
 struct IfReq {
@@ -135,6 +138,7 @@ fn open_packet_socket() -> std::io::Result<RawFd> {
         return Err(std::io::Error::last_os_error());
     }
     let rcvbuf: libc::c_int = 8 * 1024 * 1024;
+    let one: libc::c_int = 1;
     unsafe {
         libc::setsockopt(
             fd,
@@ -142,6 +146,22 @@ fn open_packet_socket() -> std::io::Result<RawFd> {
             libc::SO_RCVBUF,
             &rcvbuf as *const _ as *const libc::c_void,
             std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+        );
+        // Do not clone outgoing frames back into this socket; downlink
+        // transmits 0x88B5 frames on the same gre-* interfaces.
+        libc::setsockopt(
+            fd,
+            SOL_PACKET,
+            PACKET_IGNORE_OUTGOING,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            SOL_PACKET,
+            PACKET_QDISC_BYPASS,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
         );
     }
     Ok(fd)
@@ -193,6 +213,125 @@ fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
     let n = shared.log_count.fetch_add(1, Ordering::Relaxed);
     if n < 50 || n % 1000 == 0 {
         eprintln!("dataplane: {msg}");
+    }
+}
+
+/// Maximum plaintext size for a downlink A-MSDU MPDU. The raw MPDU adds a
+/// 26-byte 802.11 header, 8-byte CCMP/GCMP header and 8/16-byte MIC, and the
+/// AP's underlay MTU (2030 on MT7981) must fit the gretap IP packet without
+/// fragmentation: 20 IP + 4 GRE + 14 Ethernet + 1900 raw <= 2030.
+const MAX_DOWNLINK_RAW: usize = 1900;
+const MAX_AMSDU_PLAIN: usize = 1800;
+
+fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
+    if eth.len() < 14 {
+        return 0;
+    }
+    // A-MSDU subframe: 14-byte header + LLC/SNAP (6) + body (eth[12..]),
+    // padded to a 4-byte boundary (the last subframe's padding is optional;
+    // over-estimating here is harmless).
+    let raw = 14 + 6 + (eth.len() - 12);
+    (raw + 3) & !3
+}
+
+fn send_wire_for_client(
+    shared: &Shared,
+    tx_fd: RawFd,
+    client: &str,
+    entry: &splitmac::TkEntry,
+    raw: &[u8],
+) {
+    let active = match shared.active_ifaces.read() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    if active.is_empty() {
+        return;
+    }
+    let client_ifaces = match shared.client_ifaces.read() {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let wire = splitmac::wrap_raw_80211(raw, &entry.aa);
+    for idx in target_ifindices(client, &client_ifaces, &active) {
+        send_wire(tx_fd, idx, &wire);
+    }
+}
+
+fn send_downlink_single(
+    shared: &Shared,
+    tx_fd: RawFd,
+    tx_state: &mut HashMap<String, ClientTx>,
+    client: &str,
+    entry: &splitmac::TkEntry,
+    eth: &[u8],
+) {
+    let now = crate::now_ms();
+    let st = tx_state.entry(client.to_string()).or_default();
+    let (sc, pn) = st.next(&entry.tk_hex, now);
+    match splitmac::encrypt_downlink_for_entry(entry, eth, pn, sc, 0) {
+        Ok(raw) => send_wire_for_client(shared, tx_fd, client, entry, &raw),
+        Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
+    }
+}
+
+fn send_downlink_amsdu(
+    shared: &Shared,
+    tx_fd: RawFd,
+    tx_state: &mut HashMap<String, ClientTx>,
+    client: &str,
+    entry: &splitmac::TkEntry,
+    eths: &[Vec<u8>],
+) {
+    if eths.len() < 2 {
+        if let Some(eth) = eths.first() {
+            send_downlink_single(shared, tx_fd, tx_state, client, entry, eth);
+        }
+        return;
+    }
+    let now = crate::now_ms();
+    let st = tx_state.entry(client.to_string()).or_default();
+    let (sc, pn) = st.next(&entry.tk_hex, now);
+    let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
+    match splitmac::encrypt_downlink_amsdu_for_entry(entry, &refs, pn, sc, 0) {
+        Ok(raw) if raw.len() <= MAX_DOWNLINK_RAW => {
+            send_wire_for_client(shared, tx_fd, client, entry, &raw)
+        }
+        Ok(_) => {
+            for eth in eths {
+                send_downlink_single(shared, tx_fd, tx_state, client, entry, eth);
+            }
+        }
+        Err(e) => log_err(shared, format_args!("downlink A-MSDU encrypt failed: {e}")),
+    }
+}
+
+fn is_amsdu_candidate(eth: &[u8]) -> bool {
+    if eth.len() < 14 || eth.len() > 256 {
+        return false;
+    }
+    if eth[0] & 0x01 != 0 {
+        return false; // multicast/broadcast
+    }
+    let et = u16::from_be_bytes([eth[12], eth[13]]);
+    matches!(et, 0x0800 | 0x86dd)
+}
+
+struct DownlinkAgg {
+    client: String,
+    entry: splitmac::TkEntry,
+    frames: Vec<Vec<u8>>,
+    plain: usize,
+}
+
+fn flush_downlink_agg(
+    shared: &Shared,
+    tx_fd: RawFd,
+    tx_state: &mut HashMap<String, ClientTx>,
+    agg: &mut Option<DownlinkAgg>,
+) {
+    if let Some(a) = agg.take() {
+        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.entry, &a.frames);
     }
 }
 
@@ -302,6 +441,8 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut buf = vec![0u8; 4096];
                 let mut last_pn: HashMap<(String, u8, String), u64> = HashMap::new();
                 let mut reasm = splitmac::ChunkReassembler::new();
+                let mut ifnames: HashMap<i32, String> = HashMap::new();
+                let mut last_expire = 0u64;
                 loop {
                     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
                     let mut slen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
@@ -321,16 +462,29 @@ pub fn spawn(store: Arc<StateStore>) {
                     if sll.sll_pkttype == PACKET_OUTGOING {
                         continue;
                     }
-                    let ifname = match ifname_for_index(sll.sll_ifindex) {
-                        Some(n) if n.starts_with("gre-") => n,
-                        _ => continue,
+                    let ifname = if let Some(name) = ifnames.get(&sll.sll_ifindex) {
+                        name.clone()
+                    } else {
+                        match ifname_for_index(sll.sll_ifindex) {
+                            Some(name) => {
+                                ifnames.insert(sll.sll_ifindex, name.clone());
+                                name
+                            }
+                            None => continue,
+                        }
                     };
+                    if !ifname.starts_with("gre-") {
+                        continue;
+                    }
                     let frame = &buf[..n as usize];
                     let Some(raw) = splitmac::unwrap_raw_80211(frame) else {
                         continue;
                     };
                     let now = crate::now_ms();
-                    reasm.expire(now, 2000);
+                    if now.saturating_sub(last_expire) >= 250 {
+                        reasm.expire(now, 2000);
+                        last_expire = now;
+                    }
                     let was_chunked = splitmac::is_chunked(raw);
                     let full_buf;
                     let full: &[u8] = if was_chunked {
@@ -357,8 +511,15 @@ pub fn spawn(store: Arc<StateStore>) {
                                 continue; // replay
                             }
                             *last = pn;
-                            if let Ok(mut map) = shared.client_ifaces.write() {
-                                map.insert(cmac, ifname);
+                            let needs_update = shared
+                                .client_ifaces
+                                .read()
+                                .map(|m| m.get(&cmac).map(|n| n != &ifname).unwrap_or(true))
+                                .unwrap_or(false);
+                            if needs_update {
+                                if let Ok(mut map) = shared.client_ifaces.write() {
+                                    map.insert(cmac, ifname);
+                                }
                             }
                             for eth in eths {
                                 let w = unsafe {
@@ -402,6 +563,7 @@ pub fn spawn(store: Arc<StateStore>) {
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
                 let mut tx_state: HashMap<String, ClientTx> = HashMap::new();
+                let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
                 loop {
                     let n = unsafe {
                         libc::read(
@@ -413,45 +575,101 @@ pub fn spawn(store: Arc<StateStore>) {
                     if n <= 0 {
                         continue;
                     }
-                    let frame = &buf[..n as usize];
-                    if frame.len() < 14 {
-                        continue;
-                    }
-                    let mut dst = [0u8; 6];
-                    dst.copy_from_slice(&frame[0..6]);
-                    let now = crate::now_ms();
-                    let recipients = downlink_recipients(&shared.store, &dst, now);
-                    if recipients.is_empty() {
-                        continue;
-                    }
-                    let active = match shared.active_ifaces.read() {
-                        Ok(a) => a,
-                        Err(_) => continue,
-                    };
-                    if active.is_empty() {
-                        continue;
-                    }
-                    let client_ifaces = match shared.client_ifaces.read() {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    for (client, entry) in recipients {
-                        let st = tx_state.entry(client.clone()).or_default();
-                        let (sc, pn) = st.next(&entry.tk_hex, now);
-                        let raw = match splitmac::encrypt_downlink_for_entry(
-                            &entry, frame, pn, sc, 0,
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                log_err(&shared, format_args!("downlink encrypt failed: {e}"));
-                                continue;
+                    batch.clear();
+                    batch.push(buf[..n as usize].to_vec());
+                    // Small unicast frames (TCP ACKs etc.) are coalesced into
+                    // A-MSDU MPDUs. Give a short window to collect a burst so
+                    // the downlink does not encrypt/transmit one tiny frame at
+                    // a time; large data frames are sent immediately.
+                    if is_amsdu_candidate(&batch[0]) {
+                        let deadline = std::time::Instant::now() + Duration::from_micros(300);
+                        loop {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() || batch.len() >= 64 {
+                                break;
                             }
-                        };
-                        let wire = splitmac::wrap_raw_80211(&raw, &entry.aa);
-                        for idx in target_ifindices(&client, &client_ifaces, &active) {
-                            send_wire(tx_fd, idx, &wire);
+                            let ts = libc::timespec {
+                                tv_sec: rem.as_secs() as libc::time_t,
+                                tv_nsec: rem.subsec_nanos() as libc::c_long,
+                            };
+                            let mut pfd = libc::pollfd {
+                                fd: tap_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let r = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+                            if r <= 0 {
+                                break;
+                            }
+                            let n = unsafe {
+                                libc::read(
+                                    tap_fd,
+                                    buf.as_mut_ptr() as *mut libc::c_void,
+                                    buf.len(),
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
+                            batch.push(buf[..n as usize].to_vec());
                         }
                     }
+                    let mut agg: Option<DownlinkAgg> = None;
+                    for frame in batch.drain(..) {
+                        if frame.len() < 14 {
+                            continue;
+                        }
+                        let mut dst = [0u8; 6];
+                        dst.copy_from_slice(&frame[0..6]);
+                        let now = crate::now_ms();
+                        let recipients = downlink_recipients(&shared.store, &dst, now);
+                        if recipients.is_empty() {
+                            continue;
+                        }
+                        let candidate = is_amsdu_candidate(&frame) && recipients.len() == 1;
+                        if !candidate {
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            for (client, entry) in recipients {
+                                send_downlink_single(
+                                    &shared, tx_fd, &mut tx_state, &client, &entry, &frame,
+                                );
+                            }
+                            continue;
+                        }
+                        let (client, entry) = recipients.into_iter().next().unwrap();
+                        let need_new = agg
+                            .as_ref()
+                            .map(|a| a.client != client)
+                            .unwrap_or(true);
+                        if need_new {
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            agg = Some(DownlinkAgg {
+                                client: client.clone(),
+                                entry: entry.clone(),
+                                frames: Vec::new(),
+                                plain: 0,
+                            });
+                        }
+                        let sub = amsdu_subframe_plain_len(&frame);
+                        let full = agg
+                            .as_ref()
+                            .map(|a| !a.frames.is_empty() && a.plain + sub > MAX_AMSDU_PLAIN)
+                            .unwrap_or(false);
+                        if full {
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            agg = Some(DownlinkAgg {
+                                client,
+                                entry,
+                                frames: Vec::new(),
+                                plain: 0,
+                            });
+                        }
+                        if let Some(a) = agg.as_mut() {
+                            a.plain += sub;
+                            a.frames.push(frame);
+                        }
+                    }
+                    flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                 }
             })
             .expect("spawn downlink thread");
@@ -524,5 +742,24 @@ mod tests {
         assert_eq!(target_ifindices("aa", &clients, &active), vec![30]);
         assert_eq!(target_ifindices("bb", &clients, &active), vec![27, 30]);
         assert_eq!(target_ifindices("cc", &clients, &active), vec![27, 30]);
+    }
+
+    #[test]
+    fn amsdu_candidate_and_subframe_sizes() {
+        let mut ack = vec![0u8; 54];
+        ack[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x11]);
+        ack[6..12].copy_from_slice(&[0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0]);
+        ack[12..14].copy_from_slice(&[0x08, 0x00]);
+        assert!(is_amsdu_candidate(&ack));
+        // 14-byte header + 6-byte LLC + 42-byte body = 62 -> padded to 64.
+        assert_eq!(amsdu_subframe_plain_len(&ack), 64);
+        let mut bcast = ack.clone();
+        bcast[0] = 0xff;
+        assert!(!is_amsdu_candidate(&bcast));
+        let mut eapol = ack.clone();
+        eapol[12..14].copy_from_slice(&[0x88, 0x8e]);
+        assert!(!is_amsdu_candidate(&eapol));
+        let big = vec![0u8; 300];
+        assert!(!is_amsdu_candidate(&big));
     }
 }

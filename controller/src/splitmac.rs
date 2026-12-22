@@ -338,6 +338,56 @@ pub fn encrypt_downlink_for_entry(
     }
 }
 
+/// Encrypt several Ethernet frames for the same client into one A-MSDU
+/// MPDU. Returns the raw 802.11 MPDU.
+pub fn encrypt_downlink_amsdu_for_entry(
+    entry: &TkEntry,
+    eths: &[&[u8]],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    if eths.len() < 2 {
+        return Err("A-MSDU needs at least two subframes".into());
+    }
+    let first = eths[0];
+    if first.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
+    let dst: [u8; 6] = first[0..6].try_into().unwrap();
+    let src: [u8; 6] = first[6..12].try_into().unwrap();
+    let mut plain = Vec::new();
+    for (idx, eth) in eths.iter().enumerate() {
+        if eth.len() < 14 {
+            return Err("short ethernet frame".into());
+        }
+        let body = &eth[12..];
+        let sub_len = 6 + body.len();
+        if sub_len > u16::MAX as usize {
+            return Err("subframe too long".into());
+        }
+        plain.extend_from_slice(&eth[0..6]);
+        plain.extend_from_slice(&eth[6..12]);
+        plain.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        plain.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        plain.extend_from_slice(body);
+        if idx + 1 != eths.len() {
+            while plain.len() % 4 != 0 {
+                plain.push(0);
+            }
+        }
+    }
+    match entry.suite.as_str() {
+        "ccmp" => Ok(ptk::build_downlink_frame_amsdu_qos(
+            &entry.tk, pn, &entry.aa, &dst, &src, sc, tid, &plain,
+        )),
+        "gcmp" => Ok(ptk::build_downlink_frame_gcmp_amsdu_qos(
+            &entry.tk, pn, &entry.aa, &dst, &src, sc, tid, &plain,
+        )),
+        other => Err(format!("unsupported suite {other}")),
+    }
+}
+
 /// Encrypt an Ethernet frame for downlink to a client. Returns the raw
 /// 802.11 MPDU (the caller wraps it with `wrap_raw_80211`).
 pub fn encrypt_downlink_frame(
@@ -559,6 +609,47 @@ mod tests {
         let tks = list_tks(&store, now);
         assert_eq!(tks.len(), 1);
         assert_eq!(tks[0].0, mac_str(&client));
+    }
+
+    #[test]
+    fn encrypt_downlink_amsdu_roundtrip() {
+        let tk = [0x42u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let entry = TkEntry {
+            tk,
+            aa: bssid,
+            suite: "ccmp".into(),
+            tk_hex: "42".repeat(16),
+        };
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&client);
+        f1.extend_from_slice(&src);
+        f1.extend_from_slice(&[0x08, 0x00]);
+        f1.extend_from_slice(b"ack-one");
+        let mut f2 = Vec::new();
+        f2.extend_from_slice(&client);
+        f2.extend_from_slice(&src);
+        f2.extend_from_slice(&[0x08, 0x00]);
+        f2.extend_from_slice(b"ack-two");
+        let raw = encrypt_downlink_amsdu_for_entry(&entry, &[&f1, &f2], 9, 0x120, 0).unwrap();
+        let qos_ctl = u16::from_le_bytes([raw[24], raw[25]]);
+        assert_eq!(qos_ctl & 0x0080, 0x0080);
+        let pt = ptk::ccmp_decrypt(&tk, &raw).unwrap();
+        let mut off = 0usize;
+        let mut got = Vec::new();
+        while off + 14 <= pt.len() {
+            let len = u16::from_be_bytes([pt[off + 12], pt[off + 13]]) as usize;
+            let sub = &pt[off + 14..off + 14 + len];
+            assert_eq!(&sub[..6], &[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+            got.push(sub[6..].to_vec());
+            off += (14 + len + 3) & !3;
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(&got[0][..2], &[0x08, 0x00]);
+        assert_eq!(&got[0][2..], b"ack-one");
+        assert_eq!(&got[1][2..], b"ack-two");
     }
 }
 
