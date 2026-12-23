@@ -56,6 +56,8 @@ fn check_uplink_health() -> bool {
     if let Some(gw) = wifictl_core::ha::parse_default_gateway_v4(&v4) {
         let ok = std::process::Command::new("ping")
             .args(["-4", "-c", "1", "-W", "1", "-I", "eth0", &gw.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -66,6 +68,8 @@ fn check_uplink_health() -> bool {
         let ip6 = std::net::Ipv6Addr::from(gw).to_string();
         let ok = std::process::Command::new("ping")
             .args(["-6", "-c", "1", "-W", "1", "-I", "eth0", &ip6])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
