@@ -12,6 +12,7 @@ pub mod config;
 pub mod dataplane;
 pub mod fleet;
 pub mod ha;
+pub mod proxy;
 pub mod ptk;
 pub mod peer;
 pub mod persist;

@@ -1,0 +1,339 @@
+//! Controller-side proxy/ownership engine for the locked HA design.
+//!
+//! Pure packet/decision engine used by the controller dataplane:
+//! - per-client owner lookup (AP source-MAC hash)
+//! - ProxyARP / ProxyND replies only from the active owner or healthy upstream proxy
+//! - genuine RA cache + exact-copy per-client unicast RA scheduling
+//! - DHCPv4/DHCPv6 proxy classification for owned clients
+//! - unknown-unicast / BUM drop policy
+
+use crate::ha::{
+    self, build_arp_reply, build_nd_na, parse_arp_request, parse_dhcpv4, parse_dhcpv6,
+    parse_nd_ns, parse_ra_frame, RaCache, RaCacheEntry, RaRelayScheduler, UpstreamDecision,
+};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientBinding {
+    pub mac: [u8; 6],
+    pub ip: IpAddr,
+    pub ap: String,
+    pub owner: String,
+}
+
+#[derive(Debug)]
+pub struct ProxyEngine {
+    pub local_controller: String,
+    pub controllers: Vec<String>,
+    by_ip: HashMap<IpAddr, ClientBinding>,
+    by_mac: HashMap<[u8; 6], ClientBinding>,
+    known_macs: HashSet<[u8; 6]>,
+    upstream_healthy: HashMap<String, bool>,
+    pub ra_cache: RaCache,
+    pub ra_scheduler: RaRelayScheduler,
+}
+
+impl ProxyEngine {
+    pub fn new(local_controller: impl Into<String>, controllers: Vec<String>, ra_interval_ms: u64) -> Self {
+        Self {
+            local_controller: local_controller.into(),
+            controllers,
+            by_ip: HashMap::new(),
+            by_mac: HashMap::new(),
+            known_macs: HashSet::new(),
+            upstream_healthy: HashMap::new(),
+            ra_cache: RaCache::default(),
+            ra_scheduler: RaRelayScheduler::new(ra_interval_ms),
+        }
+    }
+
+    pub fn set_upstream_health(&mut self, controller: &str, healthy: bool) {
+        self.upstream_healthy.insert(controller.to_string(), healthy);
+    }
+
+    pub fn register_client(&mut self, binding: ClientBinding) {
+        self.known_macs.insert(binding.mac);
+        self.by_mac.insert(binding.mac, binding.clone());
+        self.by_ip.insert(binding.ip, binding);
+    }
+
+    pub fn remove_client(&mut self, mac: &[u8; 6]) {
+        if let Some(b) = self.by_mac.remove(mac) {
+            self.by_ip.remove(&b.ip);
+        }
+        self.known_macs.remove(mac);
+        self.ra_scheduler.remove(mac);
+    }
+
+    pub fn client_for_ip(&self, ip: IpAddr) -> Option<&ClientBinding> {
+        self.by_ip.get(&ip)
+    }
+
+    pub fn client_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientBinding> {
+        self.by_mac.get(mac)
+    }
+
+    pub fn is_known_unicast(&self, dst: [u8; 6]) -> bool {
+        ha::should_deliver_l2(dst, &self.known_macs)
+    }
+
+    pub fn upstream_decision(&self, owner: &str) -> UpstreamDecision {
+        ha::choose_upstream_proxy(owner, &self.controllers, &self.upstream_healthy)
+    }
+
+    /// True when this controller is responsible for answering wired
+    /// ProxyARP/ND requests for the client: either the client owner with a
+    /// healthy uplink, or the healthy upstream proxy taking over during an
+    /// owner-uplink outage.
+    pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
+        match self.upstream_decision(&client.owner) {
+            UpstreamDecision::Local => client.owner == self.local_controller,
+            UpstreamDecision::ForwardVia(c) => c == self.local_controller,
+            UpstreamDecision::Unavailable => false,
+        }
+    }
+
+    /// Handle an incoming Ethernet ARP request and optionally return a
+    /// unicast ProxyARP reply.
+    pub fn handle_arp(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        let req = parse_arp_request(frame)?;
+        let target = IpAddr::from(req.target_ip);
+        let client = self.client_for_ip(target)?;
+        if !self.should_proxy_client(client) {
+            return None;
+        }
+        // Preserve the target's real MAC in the reply.
+        Some(build_arp_reply(&req, client.mac))
+    }
+
+    /// Handle an incoming IPv6 Neighbor Solicitation and optionally return a
+    /// unicast ProxyNA preserving the target's real MAC/IPv6.
+    pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        let ns = parse_nd_ns(frame)?;
+        let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
+        let client = self.client_for_ip(target)?;
+        if !self.should_proxy_client(client) {
+            return None;
+        }
+        let requester_mac = ns.src_mac.unwrap_or_else(|| {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&frame[6..12]);
+            m
+        });
+        Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac))
+    }
+
+    /// Snoop a genuine RA from the upstream side; returns true if cached.
+    pub fn observe_ra(&mut self, frame: &[u8], vlan: u16, now_ms: u64) -> bool {
+        if let Some(entry) = parse_ra_frame(frame, vlan, now_ms) {
+            self.ra_cache.update(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Register a wireless client for exact-copy unicast RA delivery on its
+    /// per-client timer.
+    pub fn schedule_ra_for_client(&mut self, mac: [u8; 6], vlan: u16, now_ms: u64) {
+        self.ra_scheduler.register(mac, vlan, now_ms);
+    }
+
+    /// Emit due exact-copy unicast RA frames (client MAC, Ethernet frame).
+    pub fn poll_ra(&mut self, now_ms: u64) -> Vec<([u8; 6], Vec<u8>)> {
+        self.ra_cache.prune(now_ms);
+        self.ra_scheduler.poll(now_ms, &self.ra_cache)
+    }
+
+    /// True if a DHCPv4 DISCOVER/REQUEST or DHCPv6 Solicit is from a known
+    /// client that this controller owns/should proxy.
+    pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
+        let Some(msg) = parse_dhcpv4(frame) else { return false };
+        if !matches!(msg.msg_type, Some(1) | Some(3)) {
+            return false;
+        }
+        self.client_for_mac(&msg.client_mac)
+            .map(|c| self.should_proxy_client(c))
+            .unwrap_or(false)
+    }
+
+    pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
+        let Some(msg) = parse_dhcpv6(frame) else { return false };
+        if msg.msg_type != 1 && msg.msg_type != 3 {
+            return false;
+        }
+        let Some(cid) = msg.client_id else { return false };
+        // DUID-LL (type 3) embeds the 6-byte MAC after type+hardware type.
+        if cid.len() >= 10 && u16::from_be_bytes([cid[0], cid[1]]) == 3 && u16::from_be_bytes([cid[2], cid[3]]) == 1 {
+            let mut mac = [0u8; 6];
+            mac.copy_from_slice(&cid[4..10]);
+            return self
+                .client_for_mac(&mac)
+                .map(|c| self.should_proxy_client(c))
+                .unwrap_or(false);
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ha::parse_mac;
+
+    fn binding(mac: &str, ip: &str, ap: &str, owner: &str) -> ClientBinding {
+        ClientBinding {
+            mac: parse_mac(mac).unwrap(),
+            ip: ip.parse().unwrap(),
+            ap: ap.into(),
+            owner: owner.into(),
+        }
+    }
+
+    fn arp_req(sender_mac: [u8; 6], sender_ip: [u8; 4], target_ip: [u8; 4]) -> Vec<u8> {
+        let mut req = vec![0u8; 42];
+        req[0..6].copy_from_slice(&[0xff; 6]);
+        req[6..12].copy_from_slice(&sender_mac);
+        req[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        req[14..16].copy_from_slice(&1u16.to_be_bytes());
+        req[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        req[18] = 6;
+        req[19] = 4;
+        req[20..22].copy_from_slice(&1u16.to_be_bytes());
+        req[22..28].copy_from_slice(&sender_mac);
+        req[28..32].copy_from_slice(&sender_ip);
+        req[38..42].copy_from_slice(&target_ip);
+        req
+    }
+
+    fn make_ra(router_lifetime: u16) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 40 + 16];
+        f[0..6].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+        f[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xbb]);
+        f[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip = &mut f[14..];
+        ip[0] = 0x60;
+        ip[4..6].copy_from_slice(&16u16.to_be_bytes());
+        ip[6] = 58;
+        ip[7] = 255;
+        ip[8..24].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        ip[24..40].copy_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let icmp = &mut ip[40..];
+        icmp[0] = 134;
+        icmp[4] = 64;
+        icmp[6..8].copy_from_slice(&router_lifetime.to_be_bytes());
+        f
+    }
+
+    fn make_ns(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&0x86ddu16.to_be_bytes());
+        f.extend_from_slice(&[0x60, 0, 0, 0]);
+        f.extend_from_slice(&32u16.to_be_bytes());
+        f.push(58);
+        f.push(255);
+        f.extend_from_slice(&src_ip);
+        f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target[13], target[14], target[15]]);
+        f.push(135);
+        f.push(0);
+        f.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        f.extend_from_slice(&target);
+        f.extend_from_slice(&[1, 1]);
+        f.extend_from_slice(&src_mac);
+        f
+    }
+
+    #[test]
+    fn proxyarp_only_owner_or_healthy_proxy_answers() {
+        let mut e = ProxyEngine::new("controller0", vec!["controller0".into(), "controller1".into()], 1000);
+        e.register_client(binding("02:00:00:00:00:01", "10.0.0.10", "ap1", "controller0"));
+        e.set_upstream_health("controller0", true);
+        e.set_upstream_health("controller1", true);
+        let wired = [0x02, 0, 0, 0, 0, 0xaa];
+        let req = arp_req(wired, [10, 0, 0, 1], [10, 0, 0, 10]);
+        let reply = e.handle_arp(&req).expect("owner should answer");
+        assert_eq!(&reply[6..12], &[0x02, 0, 0, 0, 0, 1]);
+        // Unknown target: no proxy reply.
+        let req_unknown = arp_req(wired, [10, 0, 0, 1], [10, 0, 0, 99]);
+        assert!(e.handle_arp(&req_unknown).is_none());
+        // Owner uplink down: healthy peer takes proxy ownership.
+        e.set_upstream_health("controller0", false);
+        assert!(e.handle_arp(&req).is_none());
+        let mut peer = ProxyEngine::new("controller1", vec!["controller0".into(), "controller1".into()], 1000);
+        peer.register_client(binding("02:00:00:00:00:01", "10.0.0.10", "ap1", "controller0"));
+        peer.set_upstream_health("controller0", false);
+        peer.set_upstream_health("controller1", true);
+        assert!(peer.handle_arp(&req).is_some());
+    }
+
+    #[test]
+    fn proxynd_only_for_known_ipv6_client() {
+        let mut e = ProxyEngine::new("controller0", vec!["controller0".into(), "controller1".into()], 1000);
+        let ip6 = "2001:db8::99".parse().unwrap();
+        e.register_client(ClientBinding {
+            mac: [0x02, 0, 0, 0, 0, 0x99],
+            ip: ip6,
+            ap: "ap1".into(),
+            owner: "controller0".into(),
+        });
+        e.set_upstream_health("controller0", true);
+        let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let req_mac = [0x02, 0, 0, 0, 0, 1];
+        let ns = make_ns(req_mac, src, target);
+        let na = e.handle_nd_ns(&ns).expect("owner should answer NS");
+        assert_eq!(&na[0..6], &req_mac);
+        assert_eq!(&na[6..12], &[0x02, 0, 0, 0, 0, 0x99]);
+        let target_unknown = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x98];
+        assert!(e.handle_nd_ns(&make_ns(req_mac, src, target_unknown)).is_none());
+    }
+
+    #[test]
+    fn ra_relay_is_exact_unicast_copy_and_expires() {
+        let mut e = ProxyEngine::new("controller0", vec!["controller0".into()], 1000);
+        let ra = make_ra(1800);
+        assert!(e.observe_ra(&ra, 100, 1000));
+        e.schedule_ra_for_client([0x02, 0, 0, 0, 0, 1], 100, 1000);
+        let due = e.poll_ra(1000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(&due[0].1[0..6], &[0x02, 0, 0, 0, 0, 1]);
+        assert_eq!(&due[0].1[6..14], &ra[6..14]);
+        assert_eq!(&due[0].1[14..], &ra[14..]);
+        // Not due again immediately; expired cache emits no frame.
+        assert!(e.poll_ra(1001).is_empty());
+        assert!(e.poll_ra(1000 + 1800 * 1000 + 1).is_empty());
+    }
+
+    #[test]
+    fn unknown_unicast_and_dhcp_ownership_policy() {
+        let mut e = ProxyEngine::new("controller0", vec!["controller0".into(), "controller1".into()], 1000);
+        e.register_client(binding("02:00:00:00:00:01", "10.0.0.10", "ap1", "controller0"));
+        assert!(e.is_known_unicast([0x02, 0, 0, 0, 0, 1]));
+        assert!(!e.is_known_unicast([0x02, 0, 0, 0, 0, 2]));
+        assert!(!e.is_known_unicast([0xff; 6]));
+        assert!(!e.is_known_unicast([0x33, 0x33, 0, 0, 0, 1]));
+        // Minimal DHCPv4 DISCOVER for owned client MAC.
+        let mut f = vec![0u8; 14 + 20 + 8 + 240 + 4];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x45;
+        f[14 + 9] = 17;
+        let udp = &mut f[14 + 20..];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 1;
+        bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 1;
+        bootp[243] = 255;
+        let mut f2 = f.clone();
+        f2[14 + 20 + 8 + 28..14 + 20 + 8 + 34].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        assert!(e.is_owned_dhcpv4(&f));
+        assert!(!e.is_owned_dhcpv4(&f2));
+    }
+}
