@@ -376,7 +376,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
     let mut spawned: HashSet<String> = HashSet::new();
     let mut last_seq = u64::MAX;
     loop {
-        let seq = store.mutation_seq();
+        let seq = store.client_mutation_seq();
         if seq != last_seq {
             engine.lock().unwrap().sync_from_store(&store);
             last_seq = seq;

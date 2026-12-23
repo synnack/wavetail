@@ -60,6 +60,28 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn client_relevant_key(key: &StateKey) -> bool {
+    match key {
+        StateKey::UserField { client, field } => {
+            if client == "ha" || client.starts_with("controller:") {
+                return true;
+            }
+            if let Some(ap) = client.strip_prefix("ap:") {
+                let _ = ap;
+                return matches!(field.as_str(), "endpoint" | "fleet" | "pair") || field.starts_with("profile:");
+            }
+            let is_mac = client.split(':').count() == 6
+                && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
+            is_mac
+                && matches!(
+                    field.as_str(),
+                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
+                )
+        }
+        StateKey::Pmk { .. } => false,
+    }
+}
+
 /// In-memory live state. Updates are LWW per key (timestamp, controller id,
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 pub struct StateStore {
@@ -69,6 +91,7 @@ pub struct StateStore {
     pending: Mutex<VecDeque<StateUpdate>>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
+    client_mutation_seq: AtomicU64,
 }
 
 impl StateStore {
@@ -80,6 +103,7 @@ impl StateStore {
             pending: Mutex::new(VecDeque::new()),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
+            client_mutation_seq: AtomicU64::new(0),
         }
     }
 
@@ -132,6 +156,9 @@ impl StateStore {
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
+            if client_relevant_key(&update.key) {
+                self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
         }
         should_apply
     }
@@ -139,6 +166,12 @@ impl StateStore {
     /// Monotonic counter incremented whenever a state entry changes.
     pub fn mutation_seq(&self) -> u64 {
         self.mutation_seq.load(Ordering::SeqCst)
+    }
+
+    /// Counter for proxy/client-table relevant updates only (excludes PMKs,
+    /// RADIUS accounting chatter, telemetry, etc.).
+    pub fn client_mutation_seq(&self) -> u64 {
+        self.client_mutation_seq.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {
