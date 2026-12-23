@@ -3201,7 +3201,7 @@ pub fn handle_eapol(
             serde_json::json!(ap_cn),
             Some(now + 24 * 3600 * 1000),
         );
-        let band = store
+        let profile_meta = store
             .snapshot(now)
             .into_iter()
             .find_map(|u| match u.key {
@@ -3209,19 +3209,31 @@ pub fn handle_eapol(
                     if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") =>
                 {
                     if u.value.get("ssid").and_then(|v| v.as_str()) == Some(ssid.as_str()) {
-                        u.value.get("band").and_then(|v| v.as_str()).map(String::from)
+                        Some((
+                            u.value.get("band").and_then(|v| v.as_str()).map(String::from),
+                            u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16),
+                        ))
                     } else {
                         None
                     }
                 }
                 _ => None,
             });
-        if let Some(band) = band {
-            store.set_local(
-                StateKey::UserField { client, field: "band".into() },
-                serde_json::json!(band),
-                Some(now + 24 * 3600 * 1000),
-            );
+        if let Some((band, vlan)) = profile_meta {
+            if let Some(band) = band {
+                store.set_local(
+                    StateKey::UserField { client: client.clone(), field: "band".into() },
+                    serde_json::json!(band),
+                    Some(now + 24 * 3600 * 1000),
+                );
+            }
+            if let Some(vlan) = vlan {
+                store.set_local(
+                    StateKey::UserField { client, field: "vlan".into() },
+                    serde_json::json!(vlan),
+                    Some(now + 24 * 3600 * 1000),
+                );
+            }
         }
         return Ok(report(true, "ptk derived and tk stored"));
     }

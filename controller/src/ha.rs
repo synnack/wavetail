@@ -541,6 +541,10 @@ impl RaRelayScheduler {
         self.clients.insert(client_mac, (vlan, now_ms));
     }
 
+    pub fn ensure_registered(&mut self, client_mac: [u8; 6], vlan: u16, now_ms: u64) {
+        self.clients.entry(client_mac).or_insert((vlan, now_ms));
+    }
+
     pub fn remove(&mut self, client_mac: &[u8; 6]) {
         self.clients.remove(client_mac);
     }

@@ -24,8 +24,6 @@ struct Config {
     state_flush_ms: Option<u64>,
     expire_interval_s: Option<u64>,
     binding_max_age_s: Option<u64>,
-    proxy_interfaces: Option<Vec<String>>,
-    ra_interval_ms: Option<u64>,
     radius_listen: Option<String>,
     radius_acct_listen: Option<String>,
     radius_radsec_listen: Option<String>,
@@ -88,14 +86,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         git_cfg,
     ));
     wifictl_core::dataplane::spawn(store.clone());
-    if let Some(ifaces) = cfg.proxy_interfaces.clone() {
-        wifictl_core::proxy_io::spawn(
-            store.clone(),
-            ifaces,
-            cfg.controller_id.clone(),
-            cfg.ra_interval_ms.unwrap_or(200_000).max(1000),
-        );
-    }
+    wifictl_core::proxy_io::spawn(store.clone(), cfg.controller_id.clone(), 200_000);
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);

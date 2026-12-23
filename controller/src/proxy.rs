@@ -20,6 +20,7 @@ pub struct ClientBinding {
     pub ip: IpAddr,
     pub ap: String,
     pub owner: String,
+    pub vlan: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -80,7 +81,7 @@ impl ProxyEngine {
                             pairs.insert(ap.to_string(), p);
                         }
                     }
-                } else if matches!(field.as_str(), "ipv4" | "ipv6" | "ap" | "owner") {
+                } else if matches!(field.as_str(), "ipv4" | "ipv6" | "ap" | "owner" | "vlan") {
                     clients
                         .entry(client.clone())
                         .or_default()
@@ -113,7 +114,11 @@ impl ProxyEngine {
                         .and_then(|p| ha::select_owner(p, &mac_s).ok().map(|s| s.to_string()))
                 });
             let (Some(ip), Some(owner)) = (ip, owner) else { continue };
-            self.register_client(ClientBinding { mac, ip, ap, owner });
+            let vlan = fields.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok());
+            self.register_client(ClientBinding { mac, ip, ap, owner, vlan });
+            if let Some(vlan) = vlan {
+                self.ra_scheduler.ensure_registered(mac, vlan, now);
+            }
         }
     }
 
@@ -257,6 +262,7 @@ mod tests {
             ip: ip.parse().unwrap(),
             ap: ap.into(),
             owner: owner.into(),
+            vlan: None,
         }
     }
 
@@ -347,6 +353,7 @@ mod tests {
             ip: ip6,
             ap: "ap1".into(),
             owner: "controller0".into(),
+            vlan: None,
         });
         e.set_upstream_health("controller0", true);
         let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];

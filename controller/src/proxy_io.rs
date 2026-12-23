@@ -10,7 +10,8 @@ use crate::proxy::ProxyEngine;
 use crate::StateStore;
 use std::ffi::CString;
 use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ETH_P_ALL: u16 = 0x0003;
@@ -239,87 +240,170 @@ fn send_frame(fd: RawFd, ifindex: i32, frame: &[u8]) {
     }
 }
 
+fn icmpv6_type(frame: &[u8]) -> Option<u8> {
+    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
+        18
+    } else {
+        14
+    };
+    if frame.len() < base + 41 {
+        return None;
+    }
+    if u16::from_be_bytes([frame[base - 2], frame[base - 1]]) != ETH_P_IPV6 && base == 14 {
+        return None;
+    }
+    if base == 18 && u16::from_be_bytes([frame[16], frame[17]]) != ETH_P_IPV6 {
+        return None;
+    }
+    if frame[base] >> 4 != 6 || frame[base + 6] != 58 {
+        return None;
+    }
+    Some(frame[base + 40])
+}
+
 fn worker(
     store: Arc<StateStore>,
     iface: String,
-    controller_id: String,
-    ra_interval_ms: u64,
+    engine: Arc<Mutex<ProxyEngine>>,
 ) {
     let Some(idx) = ifindex(&iface) else {
-        eprintln!("proxy: interface '{iface}' not found");
         return;
     };
     let Some(fd) = open_packet_socket(idx) else {
         eprintln!("proxy: cannot open AF_PACKET on '{iface}'");
         return;
     };
-    let mut engine = ProxyEngine::new(controller_id, Vec::new(), ra_interval_ms);
     let mut buf = vec![0u8; 4096];
-    let mut last_seq = u64::MAX;
     loop {
-        let seq = store.mutation_seq();
-        if seq != last_seq {
-            engine.sync_from_store(&store);
-            last_seq = seq;
-        }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-            let mut slen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-            let n = unsafe {
-                libc::recvfrom(
-                    fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    0,
-                    &mut sll as *mut libc::sockaddr_ll as *mut libc::sockaddr,
-                    &mut slen,
-                )
-            };
-            if n > 0 {
-                let frame = &buf[..n as usize];
-                let is_outgoing = sll.sll_pkttype == libc::PACKET_OUTGOING;
-                if !is_outgoing {
-                    let ethertype = if frame.len() >= 14 {
-                        u16::from_be_bytes([frame[12], frame[13]])
+        if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            continue;
+        }
+        let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        let mut slen = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                &mut sll as *mut libc::sockaddr_ll as *mut libc::sockaddr,
+                &mut slen,
+            )
+        };
+        if n <= 0 || sll.sll_pkttype == libc::PACKET_OUTGOING {
+            continue;
+        }
+        let frame = &buf[..n as usize];
+        let ethertype = if frame.len() >= 14 {
+            u16::from_be_bytes([frame[12], frame[13]])
+        } else {
+            0
+        };
+        let now = crate::now_ms();
+        if ethertype == ETH_P_ARP {
+            let reply = engine.lock().unwrap().handle_arp(frame);
+            if let Some(reply) = reply {
+                send_frame(fd, idx, &reply);
+            }
+        } else if ethertype == ETH_P_IPV6 {
+            let (ns_reply, rs_reply) = {
+                let mut eng = engine.lock().unwrap();
+                let ns = eng.handle_nd_ns(frame);
+                let mut rs = None;
+                if ns.is_none() {
+                    if icmpv6_type(frame) == Some(133) && frame.len() >= 20 {
+                        let vlan = vlan_from_frame(frame);
+                        if let Some(entry) = eng.ra_cache.for_vlan(vlan, now).into_iter().next() {
+                            let mut client_mac = [0u8; 6];
+                            client_mac.copy_from_slice(&frame[6..12]);
+                            rs = Some(entry.unicast_frame_for(client_mac));
+                        }
                     } else {
-                        0
-                    };
-                    if ethertype == ETH_P_ARP {
-                        if let Some(reply) = engine.handle_arp(frame) {
-                            send_frame(fd, idx, &reply);
-                        }
-                    } else if ethertype == ETH_P_IPV6 {
-                        if let Some(reply) = engine.handle_nd_ns(frame) {
-                            send_frame(fd, idx, &reply);
-                        } else {
-                            let vlan = vlan_from_frame(frame);
-                            engine.observe_ra(frame, vlan, crate::now_ms());
-                        }
+                        let vlan = vlan_from_frame(frame);
+                        eng.observe_ra(frame, vlan, now);
                     }
                 }
+                (ns, rs)
+            };
+            if let Some(reply) = ns_reply {
+                send_frame(fd, idx, &reply);
+            } else if let Some(reply) = rs_reply {
+                send_frame(fd, idx, &reply);
             }
         }
-        let now = crate::now_ms();
-        for (_client, frame) in engine.poll_ra(now) {
-            send_frame(fd, idx, &frame);
+        let _ = &store;
+    }
+}
+
+/// Emit due exact-copy RAs toward wireless clients via br100.
+fn ra_sender(engine: Arc<Mutex<ProxyEngine>>) {
+    loop {
+        let Some(idx) = ifindex("br100") else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let Some(fd) = open_packet_socket(idx) else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        loop {
+            let due = {
+                let mut eng = engine.lock().unwrap();
+                eng.poll_ra(crate::now_ms())
+            };
+            for (_client, frame) in due {
+                send_frame(fd, idx, &frame);
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
-/// Spawn one proxy worker per configured interface. No-op when empty.
-pub fn spawn(store: Arc<StateStore>, interfaces: Vec<String>, controller_id: String, ra_interval_ms: u64) {
-    for iface in interfaces {
-        if iface.trim().is_empty() {
-            continue;
-        }
-        let store = store.clone();
-        let controller_id = controller_id.clone();
+fn supervisor(store: Arc<StateStore>, controller_id: String) {
+    let engine = Arc::new(Mutex::new(ProxyEngine::new(
+        controller_id,
+        Vec::new(),
+        200_000,
+    )));
+    {
+        let e = engine.clone();
         let _ = std::thread::Builder::new()
-            .name(format!("proxy-{iface}"))
-            .spawn(move || worker(store, iface, controller_id, ra_interval_ms));
+            .name("proxy-ra-sender".into())
+            .spawn(move || ra_sender(e));
     }
+    let mut spawned: HashSet<String> = HashSet::new();
+    let mut last_seq = u64::MAX;
+    loop {
+        let seq = store.mutation_seq();
+        if seq != last_seq {
+            engine.lock().unwrap().sync_from_store(&store);
+            last_seq = seq;
+        }
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net/br100/brif") {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.is_empty() || !spawned.insert(name.clone()) {
+                    continue;
+                }
+                let store = store.clone();
+                let engine = engine.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("proxy-{name}"))
+                    .spawn(move || worker(store, name, engine));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Auto-discover the controller bridge ports (br100/brif) and spawn proxy
+/// workers. This is internal wiring; no user configuration is required.
+pub fn spawn(store: Arc<StateStore>, controller_id: String, _ra_interval_ms: u64) {
+    let _ = std::thread::Builder::new()
+        .name("proxy-supervisor".into())
+        .spawn(move || supervisor(store, controller_id));
 }
 
 #[cfg(test)]
@@ -405,6 +489,28 @@ mod tests {
         tagged[16..18].copy_from_slice(&0x0806u16.to_be_bytes());
         assert!(accepted(&tagged));
         assert!(!accepted(&eth(0x88b5)));
+    }
+
+    #[test]
+    fn icmpv6_type_recognizes_rs_and_ra_with_vlan() {
+        let mut f = vec![0u8; 64];
+        f[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        f[14] = 0x60;
+        f[20] = 58;
+        f[54] = 133;
+        assert_eq!(icmpv6_type(&f), Some(133));
+        let mut tagged = vec![0u8; 68];
+        tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        tagged[16..18].copy_from_slice(&0x86ddu16.to_be_bytes());
+        tagged[18] = 0x60;
+        tagged[24] = 58;
+        tagged[58] = 134;
+        assert_eq!(icmpv6_type(&tagged), Some(134));
+        let mut tcp = vec![0u8; 64];
+        tcp[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        tcp[14] = 0x60;
+        tcp[20] = 6;
+        assert_eq!(icmpv6_type(&tcp), None);
     }
 
     #[test]
