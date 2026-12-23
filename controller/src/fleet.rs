@@ -1187,6 +1187,28 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
         // Resolve and store per-interface profiles
         let resolved = resolve_ap(&fleet, ap, &discovered_radios)
             .map_err(|e| format!("ap {}: {e}", ap.name))?;
+        let keep_ifaces: std::collections::HashSet<&str> =
+            resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
+        let stale_profiles: Vec<StateKey> = store
+            .snapshot(now)
+            .into_iter()
+            .filter_map(|u| match u.key {
+                StateKey::UserField { client: c, field }
+                    if c == client && field.starts_with("profile:") =>
+                {
+                    let iface = field.strip_prefix("profile:").unwrap_or("");
+                    if !keep_ifaces.contains(iface) {
+                        Some(StateKey::UserField { client: c, field })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        for key in stale_profiles {
+            store.set_local(key, serde_json::Value::Null, Some(now));
+        }
         for binding in &resolved.bindings {
             let Some(profile_cfg) = fleet.ssid_profiles.get(&binding.profile) else {
                 return Err(format!(
@@ -1992,6 +2014,34 @@ ap "test-ap" {
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(fleet_entry["groups"], serde_json::json!(["default"]));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_load_expires_stale_profiles() {
+        let dir = std::env::temp_dir().join(format!("fleet-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.kdl");
+        std::fs::write(&path, SAMPLE).unwrap();
+
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        let stale = StateKey::UserField {
+            client: "ap:test-ap".into(),
+            field: "profile:stale_radio".into(),
+        };
+        store.set_local(stale.clone(), serde_json::json!({"ssid": "stale"}), None);
+
+        let n = load_fleet(path.to_str().unwrap(), &store).await.unwrap();
+        assert_eq!(n, 1);
+        let now = crate::now_ms() + 10;
+        assert!(store.get(&stale, now).is_none(), "stale profile must be expired");
+        assert!(store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() },
+                now,
+            )
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
