@@ -693,10 +693,10 @@ pub(crate) fn handle_tunnel_frame(
     if icmpv6_type(&clean).is_none() {
         return;
     }
-    let (ns_reply, rs_reply, ra_entry) = {
+    let (ns_reply, rs_replies, ra_entry) = {
         let mut eng = engine.lock().unwrap();
         let ns = eng.handle_nd_ns(&clean);
-        let mut rs = None;
+        let mut rs = Vec::new();
         let mut ra_entry = None;
         if ns.is_none() {
             if icmpv6_type(&clean) == Some(133) && clean.len() >= 20 {
@@ -707,8 +707,8 @@ pub(crate) fn handle_tunnel_frame(
                     if entries.is_empty() {
                         entries = eng.ra_cache.for_vlan(0, now);
                     }
-                    if let Some(entry) = entries.into_iter().next() {
-                        rs = Some(entry.unicast_frame_for(client_mac));
+                    for entry in entries {
+                        rs.push(entry.unicast_frame_for(client_mac));
                     }
                     eng.ensure_ra_for_client(client_mac, vlan, now);
                 }
@@ -723,8 +723,10 @@ pub(crate) fn handle_tunnel_frame(
     }
     if let Some(reply) = ns_reply {
         shared.lock().unwrap().send_to_iface(iface, &reply);
-    } else if let Some(reply) = rs_reply {
-        shared.lock().unwrap().send_to_iface(iface, &reply);
+    } else {
+        for reply in rs_replies {
+            shared.lock().unwrap().send_to_iface(iface, &reply);
+        }
     }
     // Track client interface for periodic RA delivery.
     if clean.len() >= 12 {

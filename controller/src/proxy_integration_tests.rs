@@ -455,6 +455,43 @@ fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
 }
 
 #[test]
+fn fake_router_relays_all_cached_real_routers_exactly() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100);
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let r1_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let r2_mac = [0x02, 0, 0, 0, 0, 0xfd];
+    let ra1 = ra_frame(r1_mac, true);
+    let mut ra2 = ra1.clone();
+    ra2[6..12].copy_from_slice(&r2_mac);
+    ra2[14 + 8 + 15] = 0x02; // second router link-local source
+    assert!(sim.router(100, &ra1).is_empty());
+    assert!(sim.router(100, &ra2).is_empty());
+    let rs = rs_frame(mac, client_ll(1));
+    let caps = sim.client("tun100", 100, &rs);
+    let ras: Vec<&Vec<u8>> = caps.iter().filter(|(i, _)| i == "tun100").map(|(_, f)| f).collect();
+    assert_eq!(ras.len(), 2, "RS must receive one exact copy per cached real router");
+    for f in &ras {
+        assert_eq!(&f[0..6], &mac);
+        let src = &f[6..12];
+        assert!(src == r1_mac || src == r2_mac);
+        if src == r1_mac {
+            assert_eq!(&f[14..], &ra1[14..]);
+        } else {
+            assert_eq!(&f[14..], &ra2[14..]);
+        }
+    }
+    // Timer relay also delivers both routers' exact copies.
+    sim.engine.lock().unwrap().schedule_ra_for_client(mac, 100, sim.now);
+    let due = sim.engine.lock().unwrap().poll_ra(sim.now + 1000);
+    assert_eq!(due.len(), 2);
+    assert_ne!(due[0].1, due[1].1);
+}
+
+#[test]
 fn fake_roaming_failover_uplink_and_tunnel_down() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

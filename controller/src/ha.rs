@@ -668,8 +668,7 @@ impl RaRelayScheduler {
         let mut next = Vec::new();
         for (mac, (vlan, next_due)) in self.clients.iter() {
             if *next_due <= now_ms {
-                let entries = cache.for_vlan(*vlan, now_ms);
-                if let Some(entry) = entries.first() {
+                for entry in cache.for_vlan(*vlan, now_ms) {
                     due.push((*mac, entry.unicast_frame_for(*mac)));
                 }
                 next.push((*mac, (*vlan, now_ms.saturating_add(self.interval_ms))));
@@ -1024,6 +1023,10 @@ mod tests {
         sched.register([0x02, 0, 0, 0, 0, 1], 999, 1000);
         assert!(sched.poll(2000, &cache).is_empty());
         assert!(sched.poll(2001, &cache).is_empty());
+        sched.register([0x02, 0, 0, 0, 0, 1], 100, 2001);
+        let due = sched.poll(3001, &cache);
+        assert_eq!(due.len(), 2, "every cached real router RA must be relayed");
+        assert_ne!(due[0].1, due[1].1);
     }
 
     #[test]
