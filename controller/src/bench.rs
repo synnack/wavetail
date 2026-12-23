@@ -10,6 +10,23 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn rdtsc() -> u64 {
+    unsafe {
+        std::arch::x86_64::_mm_lfence();
+        let t = std::arch::x86_64::_rdtsc();
+        std::arch::x86_64::_mm_lfence();
+        t
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn rdtsc() -> u64 {
+    0
+}
+
 const FLEET_KDL: &str = include_str!("../../ansible/files/fleet.kdl");
 
 fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
@@ -23,18 +40,39 @@ fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
             f();
         }
         elapsed = t.elapsed();
-        if elapsed >= Duration::from_millis(30) || iters >= 2_000_000 {
+        if elapsed >= Duration::from_millis(8) || iters >= 2_000_000 {
             break;
         }
         iters = (iters * 2).min(2_000_000);
     }
-    let ns_per_op = elapsed.as_secs_f64() * 1e9 / iters as f64;
+    // Best of several short trials: the host CPU frequency is not fixed
+    // (powersave governor / P-core vs E-core), so min reflects capability.
+    let mut best_ns = f64::INFINITY;
+    let mut best_cycles = u64::MAX;
+    for _ in 0..15 {
+        let t = Instant::now();
+        let c0 = rdtsc();
+        for _ in 0..iters {
+            f();
+        }
+        let c1 = rdtsc();
+        let e = t.elapsed();
+        let ns = e.as_secs_f64() * 1e9 / iters as f64;
+        if ns < best_ns {
+            best_ns = ns;
+            best_cycles = c1.saturating_sub(c0);
+        }
+    }
+    let elapsed = Duration::from_secs_f64(best_ns * iters as f64 / 1e9);
+    let tsc_cycles = best_cycles;
+    let ns_per_op = best_ns;
     if bytes_per_op > 0 {
         let mb_s = (bytes_per_op as f64 * iters as f64) / elapsed.as_secs_f64() / 1_000_000.0;
         let mbps = mb_s * 8.0;
+        let cpb = tsc_cycles as f64 / (bytes_per_op as f64 * iters as f64);
         println!(
-            "{name:<44} {:>10.1} ns/op {:>9.1} MB/s {:>9.1} Mbps ({iters} iters)",
-            ns_per_op, mb_s, mbps
+            "{name:<44} {:>10.1} ns/op {:>9.1} MB/s {:>9.1} Mbps {:>6.3} cyc/B (TSC) ({iters} iters)",
+            ns_per_op, mb_s, mbps, cpb
         );
     } else {
         println!("{name:<44} {:>10.1} ns/op ({iters} iters)", ns_per_op);
@@ -81,6 +119,13 @@ fn fixture_store() -> Arc<StateStore> {
 
 /// Run all local controller benchmarks.
 pub fn run() {
+    // Ramp the CPU out of idle before the first measurement.
+    let spin_until = Instant::now() + Duration::from_millis(300);
+    let mut spin = 0u64;
+    while Instant::now() < spin_until {
+        spin = spin.wrapping_add(1);
+        black_box(spin);
+    }
     println!("wifictl-core local benchmarks (ns/op, lower is better)\n");
 
     let tk = [0x11u8; 16];
@@ -148,6 +193,22 @@ pub fn run() {
             &tk, 1, &bssid, 0, &sta, &src, 0x10, body1500,
         ));
     });
+    let mut batch_bufs = [
+        body1500.to_vec(),
+        body1500.to_vec(),
+        body1500.to_vec(),
+        body1500.to_vec(),
+    ];
+    let [b0, b1, b2, b3] = &mut batch_bufs;
+    measure("ptk::bench_ccmp_batch4 4x1500B", 4 * body1500.len(), || {
+        let mut refs: [&mut [u8]; 4] = [
+            b0.as_mut_slice(),
+            b1.as_mut_slice(),
+            b2.as_mut_slice(),
+            b3.as_mut_slice(),
+        ];
+        black_box(ptk::bench_ccmp_batch4(&tk, &[0x22; 13], &[0x33; 26], &mut refs));
+    });
     measure("ptk::ccmp_decrypt 1500B frame", ccmp_raw.len(), || {
         black_box(ptk::ccmp_decrypt(&tk, &ccmp_raw).unwrap());
     });
@@ -177,6 +238,14 @@ pub fn run() {
             &tk, 1, &bssid, &sta, &src, &dst, 0x10, 0, body1500,
         ));
     });
+    let mut ctr_buf = body1500.to_vec();
+    measure("ptk::bench_gcm_ctr 1500B", body1500.len(), || {
+        ptk::bench_gcm_ctr(&tk, &[0x22; 12], &mut ctr_buf);
+        black_box(&ctr_buf);
+    });
+    measure("ptk::bench_gcm_ghash 1500B", body1500.len(), || {
+        black_box(ptk::bench_gcm_ghash(&tk, &[0x33; 26], body1500));
+    });
     measure("ptk::build_downlink_frame_gcmp_amsdu 240B", 240, || {
         black_box(ptk::build_downlink_frame_gcmp_amsdu_qos(
             &tk, 1, &bssid, &sta, &src, 0x10, 0, &amsdu_plain,
@@ -199,7 +268,7 @@ pub fn run() {
             splitmac::encrypt_downlink_for_entry(&entry_ccmp, &eth1500, 1, 0x10, 0).unwrap(),
         );
     });
-    measure("splitmac::encrypt_downlink_amsdu 4x66B", 4 * 66, || {
+    measure("splitmac::encrypt_downlink_amsdu 4x66B (344B MPDU)", 344, || {
         black_box(
             splitmac::encrypt_downlink_amsdu_for_entry(
                 &entry_ccmp,

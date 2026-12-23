@@ -24,7 +24,7 @@ pub fn is_chunked(payload: &[u8]) -> bool {
 struct PartialFrame {
     total: usize,
     data: Vec<u8>,
-    got: Vec<bool>,
+    got: Vec<u64>,
     received: usize,
     last_ms: u64,
 }
@@ -61,7 +61,7 @@ impl ChunkReassembler {
             let keep = self
                 .partial
                 .get(&id)
-                .map(|p| p.total == total && !p.got[0])
+                .map(|p| p.total == total && (p.got[0] & 1) == 0)
                 .unwrap_or(false);
             if !keep {
                 self.partial.insert(
@@ -69,7 +69,7 @@ impl ChunkReassembler {
                     PartialFrame {
                         total,
                         data: vec![0u8; total],
-                        got: vec![false; total],
+                        got: vec![0u64; (total + 63) / 64],
                         received: 0,
                         last_ms: now_ms,
                     },
@@ -79,7 +79,7 @@ impl ChunkReassembler {
         let p = self.partial.entry(id).or_insert_with(|| PartialFrame {
             total,
             data: vec![0u8; total],
-            got: vec![false; total],
+            got: vec![0u64; (total + 63) / 64],
             received: 0,
             last_ms: now_ms,
         });
@@ -87,18 +87,28 @@ impl ChunkReassembler {
             *p = PartialFrame {
                 total,
                 data: vec![0u8; total],
-                got: vec![false; total],
+                got: vec![0u64; (total + 63) / 64],
                 received: 0,
                 last_ms: now_ms,
             };
         }
-        for (i, &b) in chunk.iter().enumerate() {
-            let idx = off + i;
-            if !p.got[idx] {
-                p.got[idx] = true;
-                p.received += 1;
-            }
-            p.data[idx] = b;
+        let end = off + chunk.len();
+        p.data[off..end].copy_from_slice(chunk);
+        let mut w = off / 64;
+        let last_w = (end.saturating_sub(1)) / 64;
+        while w <= last_w {
+            let base = w * 64;
+            let lo = off.saturating_sub(base);
+            let hi = (end - base).min(64);
+            let mask = if hi == 64 {
+                !0u64 << lo
+            } else {
+                ((1u64 << hi) - 1) & (!0u64 << lo)
+            };
+            let new_bits = mask & !p.got[w];
+            p.received += new_bits.count_ones() as usize;
+            p.got[w] |= mask;
+            w += 1;
         }
         p.last_ms = now_ms;
         if p.received == p.total {
@@ -275,19 +285,46 @@ pub fn decrypt_uplink_frames_with_entry(
     };
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
 
-    let (plaintext, pn) = match entry.suite.as_str() {
-        "ccmp" => ptk::ccmp_decrypt_pn(&entry.tk, raw).map_err(|e| e.to_string())?,
-        "gcmp" => return Err("gcmp decrypt not implemented".into()),
-        other => return Err(format!("unsupported suite {other}")),
-    };
-
-    let mut frames = Vec::new();
     let amsdu = qos && (qos_ctl & 0x0080) != 0;
+    if entry.suite == "ccmp" && !amsdu {
+        let ct_len = raw.len().checked_sub(hdr_len + 8 + 8).ok_or("short ccmp frame")?;
+        let mut eth = vec![0u8; 6 + ct_len];
+        let pn = ptk::ccmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..])
+            .map_err(|e| e.to_string())?;
+        if eth[6..9] != [0xAA, 0xAA, 0x03] {
+            return Err("not LLC/SNAP".into());
+        }
+        if to_ds {
+            eth[0..6].copy_from_slice(a3);
+            eth[6..12].copy_from_slice(a2);
+        } else {
+            eth[0..6].copy_from_slice(a1);
+            eth[6..12].copy_from_slice(a3);
+        }
+        return Ok((vec![eth], client, tid, pn));
+    }
+    if entry.suite != "ccmp" {
+        return match entry.suite.as_str() {
+            "gcmp" => Err("gcmp decrypt not implemented".into()),
+            other => Err(format!("unsupported suite {other}")),
+        };
+    }
+    let ct_len = raw.len().checked_sub(hdr_len + 8 + 8).ok_or("short ccmp frame")?;
+    let mut stack_buf = [0u8; 2048];
+    let mut heap_buf;
+    let plaintext: &mut [u8] = if ct_len <= stack_buf.len() {
+        &mut stack_buf[..ct_len]
+    } else {
+        heap_buf = vec![0u8; ct_len];
+        &mut heap_buf[..]
+    };
+    let pn = ptk::ccmp_decrypt_pn_into(&entry.tk, raw, plaintext)
+        .map_err(|e| e.to_string())?;
+
+    let mut frames = Vec::with_capacity(4);
     if amsdu {
         let mut off = 0usize;
         while off + 14 <= plaintext.len() {
-            let da = &plaintext[off..off + 6];
-            let sa = &plaintext[off + 6..off + 12];
             let len = u16::from_be_bytes([plaintext[off + 12], plaintext[off + 13]]) as usize;
             if off + 14 + len > plaintext.len() {
                 return Err("bad A-MSDU subframe".into());
@@ -296,11 +333,16 @@ pub fn decrypt_uplink_frames_with_entry(
             if sub.len() < 8 {
                 return Err("short A-MSDU payload".into());
             }
-            let mut eth = Vec::with_capacity(14 + sub.len() - 8);
-            eth.extend_from_slice(da);
-            eth.extend_from_slice(sa);
-            eth.extend_from_slice(&sub[6..8]);
-            eth.extend_from_slice(&sub[8..]);
+            let eth_len = 6 + sub.len();
+            let mut eth = Vec::with_capacity(eth_len);
+            unsafe {
+                let p = eth.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(plaintext.as_ptr().add(off), p, 6);
+                std::ptr::copy_nonoverlapping(plaintext.as_ptr().add(off + 6), p.add(6), 6);
+                std::ptr::copy_nonoverlapping(sub.as_ptr().add(6), p.add(12), 2);
+                std::ptr::copy_nonoverlapping(sub.as_ptr().add(8), p.add(14), sub.len() - 8);
+                eth.set_len(eth_len);
+            }
             frames.push(eth);
             off += (14 + len + 3) & !3;
         }
@@ -385,38 +427,18 @@ pub fn encrypt_downlink_amsdu_for_entry(
     }
     let dst: [u8; 6] = first[0..6].try_into().unwrap();
     let src: [u8; 6] = first[6..12].try_into().unwrap();
-    let mut plain = Vec::new();
-    for (idx, eth) in eths.iter().enumerate() {
-        if eth.len() < 14 {
-            return Err("short ethernet frame".into());
-        }
-        let body = &eth[12..];
-        let sub_len = 6 + body.len();
-        if sub_len > u16::MAX as usize {
-            return Err("subframe too long".into());
-        }
-        plain.extend_from_slice(&eth[0..6]);
-        plain.extend_from_slice(&eth[6..12]);
-        plain.extend_from_slice(&(sub_len as u16).to_be_bytes());
-        plain.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-        plain.extend_from_slice(body);
-        if idx + 1 != eths.len() {
-            while plain.len() % 4 != 0 {
-                plain.push(0);
-            }
-        }
-    }
-    match entry.suite.as_str() {
-        "ccmp" => Ok(ptk::build_downlink_frame_amsdu_qos(
-            &entry.tk, pn, &entry.aa, &dst, &src, sc, tid, &plain,
-        )),
-        "gcmp" => Ok(ptk::build_downlink_frame_gcmp_amsdu_qos(
-            &entry.tk, pn, &entry.aa, &dst, &src, sc, tid, &plain,
-        )),
-        other => Err(format!("unsupported suite {other}")),
-    }
+    ptk::build_downlink_frame_amsdu_eths_qos(
+        &entry.tk,
+        pn,
+        &entry.aa,
+        &dst,
+        &src,
+        sc,
+        tid,
+        eths,
+        &entry.suite,
+    )
 }
-
 /// Encrypt an Ethernet frame for downlink to a client. Returns the raw
 /// 802.11 MPDU (the caller wraps it with `wrap_raw_80211`).
 pub fn encrypt_downlink_frame(

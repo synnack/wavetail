@@ -10,6 +10,7 @@ use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Block;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -151,8 +152,10 @@ pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) 
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_arch = "x86_64")]
 mod aesni {
+    use core::arch::asm;
     use core::arch::x86_64::*;
 
+    #[derive(Clone, Copy)]
     pub(super) struct Key([__m128i; 11]);
 
     macro_rules! expand_round {
@@ -324,12 +327,1167 @@ mod aesni {
         _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, x);
         out
     }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn aes_encrypt_block(key: &Key, block: [u8; 16]) -> [u8; 16] {
+        let keys = &key.0;
+        let x = _mm_loadu_si128(block.as_ptr() as *const __m128i);
+        let y = enc_block!(keys, x);
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, y);
+        out
+    }
+
+    /// Fused AES-CCM CBC-MAC + CTR. `src` and `dst` may alias (in-place).
+    /// CBC-MAC is serial, so interleaving the independent CTR chain lets the
+    /// out-of-order core hide the CTR AES work in the CBC-MAC latency slots.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ccmp_crypt_raw(
+        key: &Key,
+        nonce: &[u8; 13],
+        aad: &[u8],
+        len: usize,
+        src: *const u8,
+        dst: *mut u8,
+        decrypt: bool,
+    ) -> [u8; 8] {
+        let keys = &key.0;
+        let mut b0 = [0u8; 16];
+        b0[0] = 0x59;
+        b0[1..14].copy_from_slice(nonce);
+        b0[14..16].copy_from_slice(&(len as u16).to_be_bytes());
+        let mut a0 = [0u8; 16];
+        a0[0] = 0x01;
+        a0[1..14].copy_from_slice(nonce);
+        let s0 = enc_block!(keys, _mm_loadu_si128(a0.as_ptr() as *const __m128i));
+        let mut cbc = enc_block!(keys, _mm_loadu_si128(b0.as_ptr() as *const __m128i));
+        // AAD is 26 bytes (QoS) or 24 bytes (non-QoS); avoid a memcpy call
+        // for these fixed shapes.
+        if aad.len() == 26 {
+            let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+            cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
+            let mut blk = [0u8; 16];
+            for i in 0..10 {
+                blk[i] = aad[16 + i];
+            }
+            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
+        } else if aad.len() == 24 {
+            let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+            cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
+            let mut blk = [0u8; 16];
+            for i in 0..8 {
+                blk[i] = aad[16 + i];
+            }
+            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
+        } else {
+            let mut aoff = 0usize;
+            while aoff < aad.len() {
+                let mut blk = [0u8; 16];
+                let n = (aad.len() - aoff).min(16);
+                for i in 0..n {
+                    blk[i] = aad[aoff + i];
+                }
+                let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
+                aoff += n;
+            }
+        }
+        let mut ctr_block = [0u8; 16];
+        ctr_block[0] = 0x01;
+        ctr_block[1..14].copy_from_slice(nonce);
+        ctr_block[15] = 1;
+        let mut ctr_vec = _mm_loadu_si128(ctr_block.as_ptr() as *const __m128i);
+        // Big-endian 16-bit counter at bytes 14..16: adding 0x0100 in the
+        // little-endian 16-bit lane increments byte 15 and carries into 14.
+        let inc = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0x0100u16 as i16);
+        let mut off = 0usize;
+        if !decrypt {
+            while off + 16 <= len {
+                let ks = enc_block!(keys, ctr_vec);
+                let p = _mm_loadu_si128(src.add(off) as *const __m128i);
+                _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, ks));
+                cbc = enc_block!(keys, _mm_xor_si128(cbc, p));
+                ctr_vec = _mm_add_epi16(ctr_vec, inc);
+                off += 16;
+            }
+        } else {
+            while off + 16 <= len {
+                let ks = enc_block!(keys, ctr_vec);
+                let c = _mm_loadu_si128(src.add(off) as *const __m128i);
+                let p = _mm_xor_si128(c, ks);
+                _mm_storeu_si128(dst.add(off) as *mut __m128i, p);
+                cbc = enc_block!(keys, _mm_xor_si128(cbc, p));
+                ctr_vec = _mm_add_epi16(ctr_vec, inc);
+                off += 16;
+            }
+        }
+        if off < len {
+            let rem = len - off;
+            let mut inblock = [0u8; 16];
+            for i in 0..rem {
+                inblock[i] = *src.add(off + i);
+            }
+            let ks = enc_block!(keys, ctr_vec);
+            let mut kb = [0u8; 16];
+            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, ks);
+            if decrypt {
+                let mut pt = [0u8; 16];
+                for i in 0..rem {
+                    pt[i] = inblock[i] ^ kb[i];
+                }
+                for i in 0..rem {
+                    *dst.add(off + i) = pt[i];
+                }
+                let pb = _mm_loadu_si128(pt.as_ptr() as *const __m128i);
+                cbc = enc_block!(keys, _mm_xor_si128(cbc, pb));
+            } else {
+                let mut ct = [0u8; 16];
+                for i in 0..rem {
+                    ct[i] = inblock[i] ^ kb[i];
+                }
+                for i in 0..rem {
+                    *dst.add(off + i) = ct[i];
+                }
+                let pb = _mm_loadu_si128(inblock.as_ptr() as *const __m128i);
+                cbc = enc_block!(keys, _mm_xor_si128(cbc, pb));
+            }
+        }
+        let mut tag = [0u8; 16];
+        _mm_storeu_si128(tag.as_mut_ptr() as *mut __m128i, cbc);
+        let mut s0b = [0u8; 16];
+        _mm_storeu_si128(s0b.as_mut_ptr() as *mut __m128i, s0);
+        let mut mic = [0u8; 8];
+        for i in 0..8 {
+            mic[i] = tag[i] ^ s0b[i];
+        }
+        mic
+    }
+
+    /// Encrypt 4 equal-length CCMP payloads in place, interleaving their
+    /// independent CBC-MAC/CTR chains to hide AES-NI latency. `len` must be
+    /// a multiple of 16; returns the four 8-byte MICs.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ccmp_encrypt_batch4_in_place(
+        keys: &[Key; 4],
+        nonces: &[[u8; 13]; 4],
+        aads: &[&[u8]; 4],
+        bufs: &mut [&mut [u8]; 4],
+    ) -> [[u8; 8]; 4] {
+        let len = bufs[0].len();
+        assert!(bufs.iter().all(|b| b.len() == len));
+        assert!(len % 16 == 0);
+        let mut cbc = [_mm_setzero_si128(); 4];
+        let mut ctr = [_mm_setzero_si128(); 4];
+        let mut s0 = [_mm_setzero_si128(); 4];
+        let inc = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0x0100u16 as i16);
+        for j in 0..4 {
+            let keys_j = &keys[j].0;
+            let nonce = &nonces[j];
+            let mut b0 = [0u8; 16];
+            b0[0] = 0x59;
+            b0[1..14].copy_from_slice(nonce);
+            b0[14..16].copy_from_slice(&(len as u16).to_be_bytes());
+            let mut a0 = [0u8; 16];
+            a0[0] = 0x01;
+            a0[1..14].copy_from_slice(nonce);
+            s0[j] = enc_block!(keys_j, _mm_loadu_si128(a0.as_ptr() as *const __m128i));
+            let mut c = enc_block!(keys_j, _mm_loadu_si128(b0.as_ptr() as *const __m128i));
+            let aad = aads[j];
+            if aad.len() == 26 {
+                let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+                c = enc_block!(keys_j, _mm_xor_si128(c, b));
+                let mut blk = [0u8; 16];
+                for i in 0..10 {
+                    blk[i] = aad[16 + i];
+                }
+                let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                c = enc_block!(keys_j, _mm_xor_si128(c, b));
+            } else {
+                let mut aoff = 0usize;
+                while aoff < aad.len() {
+                    let mut blk = [0u8; 16];
+                    let n = (aad.len() - aoff).min(16);
+                    for i in 0..n {
+                        blk[i] = aad[aoff + i];
+                    }
+                    let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                    c = enc_block!(keys_j, _mm_xor_si128(c, b));
+                    aoff += n;
+                }
+            }
+            cbc[j] = c;
+            let mut ctr_block = [0u8; 16];
+            ctr_block[0] = 0x01;
+            ctr_block[1..14].copy_from_slice(nonce);
+            ctr_block[15] = 1;
+            ctr[j] = _mm_loadu_si128(ctr_block.as_ptr() as *const __m128i);
+        }
+        let mut off = 0usize;
+        while off + 16 <= len {
+            let (p0, p1, p2, p3);
+            {
+                let k = &keys[0].0;
+                let ks = enc_block!(k, ctr[0]);
+                let p = _mm_loadu_si128(bufs[0].as_ptr().add(off) as *const __m128i);
+                p0 = p;
+                _mm_storeu_si128(
+                    bufs[0].as_mut_ptr().add(off) as *mut __m128i,
+                    _mm_xor_si128(p, ks),
+                );
+                cbc[0] = enc_block!(k, _mm_xor_si128(cbc[0], p));
+                ctr[0] = _mm_add_epi16(ctr[0], inc);
+            }
+            {
+                let k = &keys[1].0;
+                let ks = enc_block!(k, ctr[1]);
+                let p = _mm_loadu_si128(bufs[1].as_ptr().add(off) as *const __m128i);
+                p1 = p;
+                _mm_storeu_si128(
+                    bufs[1].as_mut_ptr().add(off) as *mut __m128i,
+                    _mm_xor_si128(p, ks),
+                );
+                cbc[1] = enc_block!(k, _mm_xor_si128(cbc[1], p));
+                ctr[1] = _mm_add_epi16(ctr[1], inc);
+            }
+            {
+                let k = &keys[2].0;
+                let ks = enc_block!(k, ctr[2]);
+                let p = _mm_loadu_si128(bufs[2].as_ptr().add(off) as *const __m128i);
+                p2 = p;
+                _mm_storeu_si128(
+                    bufs[2].as_mut_ptr().add(off) as *mut __m128i,
+                    _mm_xor_si128(p, ks),
+                );
+                cbc[2] = enc_block!(k, _mm_xor_si128(cbc[2], p));
+                ctr[2] = _mm_add_epi16(ctr[2], inc);
+            }
+            {
+                let k = &keys[3].0;
+                let ks = enc_block!(k, ctr[3]);
+                let p = _mm_loadu_si128(bufs[3].as_ptr().add(off) as *const __m128i);
+                p3 = p;
+                _mm_storeu_si128(
+                    bufs[3].as_mut_ptr().add(off) as *mut __m128i,
+                    _mm_xor_si128(p, ks),
+                );
+                cbc[3] = enc_block!(k, _mm_xor_si128(cbc[3], p));
+                ctr[3] = _mm_add_epi16(ctr[3], inc);
+            }
+            let _ = (p0, p1, p2, p3);
+            off += 16;
+        }
+        let mut out = [[0u8; 8]; 4];
+        for j in 0..4 {
+            let mut tag = [0u8; 16];
+            _mm_storeu_si128(tag.as_mut_ptr() as *mut __m128i, cbc[j]);
+            let mut s0b = [0u8; 16];
+            _mm_storeu_si128(s0b.as_mut_ptr() as *mut __m128i, s0[j]);
+            for i in 0..8 {
+                out[j][i] = tag[i] ^ s0b[i];
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn poly_reduce(v0: __m128i, v1: __m128i, v2: __m128i, v3: __m128i) -> __m128i {
+        let v2 = _mm_xor_si128(
+            _mm_xor_si128(v2, v0),
+            _mm_xor_si128(
+                _mm_xor_si128(_mm_srli_epi64(v0, 1), _mm_srli_epi64(v0, 2)),
+                _mm_srli_epi64(v0, 7),
+            ),
+        );
+        let v1 = _mm_xor_si128(
+            _mm_xor_si128(v1, _mm_slli_epi64(v0, 63)),
+            _mm_xor_si128(_mm_slli_epi64(v0, 62), _mm_slli_epi64(v0, 57)),
+        );
+        let v3 = _mm_xor_si128(
+            _mm_xor_si128(v3, v1),
+            _mm_xor_si128(
+                _mm_xor_si128(_mm_srli_epi64(v1, 1), _mm_srli_epi64(v1, 2)),
+                _mm_srli_epi64(v1, 7),
+            ),
+        );
+        let v2 = _mm_xor_si128(
+            _mm_xor_si128(v2, _mm_slli_epi64(v1, 63)),
+            _mm_xor_si128(_mm_slli_epi64(v1, 62), _mm_slli_epi64(v1, 57)),
+        );
+        _mm_unpacklo_epi64(v2, v3)
+    }
+
+    #[inline(always)]
+    unsafe fn poly_mul(x: __m128i, h: __m128i) -> __m128i {
+        let h0 = h;
+        let h1 = _mm_shuffle_epi32(h, 0x0E);
+        let h2 = _mm_xor_si128(h0, h1);
+        let x0 = x;
+        let x1 = _mm_shuffle_epi32(x, 0x0E);
+        let x2 = _mm_xor_si128(x0, x1);
+        let t0 = _mm_clmulepi64_si128(x0, h0, 0x00);
+        let t1 = _mm_clmulepi64_si128(x0, h0, 0x11);
+        let t2 = _mm_xor_si128(
+            _mm_clmulepi64_si128(x2, h2, 0x00),
+            _mm_xor_si128(t0, t1),
+        );
+        let v0 = t0;
+        let v1 = _mm_xor_si128(_mm_shuffle_epi32(t0, 0x0E), t2);
+        let v2 = _mm_xor_si128(t1, _mm_shuffle_epi32(t2, 0x0E));
+        let v3 = _mm_shuffle_epi32(t1, 0x0E);
+        poly_reduce(v0, v1, v2, v3)
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct GcmPowers {
+        pub(super) h0: [[u8; 16]; 8],
+        pub(super) h1: [[u8; 16]; 8],
+        pub(super) h2: [[u8; 16]; 8],
+        pub(super) h0p: [[u8; 32]; 4],
+        pub(super) h1p: [[u8; 32]; 4],
+        pub(super) h2p: [[u8; 32]; 4],
+    }
+
+    /// Precompute POLYVAL powers H^1..H^8 from the AES-GCM H = E_K(0).
+    #[target_feature(enable = "aes,pclmulqdq,ssse3")]
+    pub(super) unsafe fn gcm_powers(key: &Key) -> GcmPowers {
+        let h_ghash = aes_encrypt_block(key, [0u8; 16]);
+        let mut h_rev = [0u8; 16];
+        for i in 0..16 {
+            h_rev[i] = h_ghash[15 - i];
+        }
+        // GHASH -> POLYVAL key conversion is mulX_POLYVAL(reverse(H)).
+        let v = u128::from_le_bytes(h_rev);
+        let v_hi = v >> 127;
+        let v = (v << 1) ^ v_hi ^ (v_hi << 127) ^ (v_hi << 126) ^ (v_hi << 121);
+        let h_poly = v.to_le_bytes();
+        let h = _mm_loadu_si128(h_poly.as_ptr() as *const __m128i);
+        let mut out = GcmPowers {
+            h0: [[0u8; 16]; 8],
+            h1: [[0u8; 16]; 8],
+            h2: [[0u8; 16]; 8],
+            h0p: [[0u8; 32]; 4],
+            h1p: [[0u8; 32]; 4],
+            h2p: [[0u8; 32]; 4],
+        };
+        let mut cur = h;
+        for i in 0..8 {
+            _mm_storeu_si128(out.h0[i].as_mut_ptr() as *mut __m128i, cur);
+            let cur1 = _mm_shuffle_epi32(cur, 0x0E);
+            let cur2 = _mm_xor_si128(cur, cur1);
+            _mm_storeu_si128(out.h1[i].as_mut_ptr() as *mut __m128i, cur1);
+            _mm_storeu_si128(out.h2[i].as_mut_ptr() as *mut __m128i, cur2);
+            cur = poly_mul(cur, h);
+        }
+        for p in 0..4 {
+            let lo = 7 - 2 * p;
+            let hi = 6 - 2 * p;
+            out.h0p[p][..16].copy_from_slice(&out.h0[lo]);
+            out.h0p[p][16..].copy_from_slice(&out.h0[hi]);
+            out.h1p[p][..16].copy_from_slice(&out.h1[lo]);
+            out.h1p[p][16..].copy_from_slice(&out.h1[hi]);
+            out.h2p[p][..16].copy_from_slice(&out.h2[lo]);
+            out.h2p[p][16..].copy_from_slice(&out.h2[hi]);
+        }
+        out
+    }
+
+    macro_rules! ghash_acc_block {
+        ($acc0:expr, $acc1:expr, $acc2:expr, $x:expr, $h0:expr, $h1:expr, $h2:expr) => {{
+            let x = $x;
+            let h0 = _mm_loadu_si128($h0.as_ptr() as *const __m128i);
+            let h1 = _mm_loadu_si128($h1.as_ptr() as *const __m128i);
+            let h2 = _mm_loadu_si128($h2.as_ptr() as *const __m128i);
+            let x0 = x;
+            let x1 = _mm_shuffle_epi32(x, 0x0E);
+            let x2 = _mm_xor_si128(x0, x1);
+            $acc0 = _mm_xor_si128($acc0, _mm_clmulepi64_si128(x0, h0, 0x00));
+            $acc1 = _mm_xor_si128($acc1, _mm_clmulepi64_si128(x0, h0, 0x11));
+            $acc2 = _mm_xor_si128($acc2, _mm_clmulepi64_si128(x2, h2, 0x00));
+        }};
+    }
+
+    #[target_feature(enable = "pclmulqdq,ssse3")]
+    unsafe fn ghash_update_blocks(
+        mut state: __m128i,
+        blocks: *const u8,
+        nblocks: usize,
+        powers: &GcmPowers,
+        rev: __m128i,
+    ) -> __m128i {
+        let h = _mm_loadu_si128(powers.h0[0].as_ptr() as *const __m128i);
+        let mut i = 0usize;
+        while i + 8 <= nblocks {
+            let mut acc0 = _mm_setzero_si128();
+            let mut acc1 = _mm_setzero_si128();
+            let mut acc2 = _mm_setzero_si128();
+            let b = blocks.add(i * 16);
+            let x0 = _mm_shuffle_epi8(
+                _mm_loadu_si128(b as *const __m128i),
+                rev,
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_xor_si128(x0, state),
+                powers.h0[7], powers.h1[7], powers.h2[7]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(16) as *const __m128i), rev),
+                powers.h0[6], powers.h1[6], powers.h2[6]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(32) as *const __m128i), rev),
+                powers.h0[5], powers.h1[5], powers.h2[5]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(48) as *const __m128i), rev),
+                powers.h0[4], powers.h1[4], powers.h2[4]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(64) as *const __m128i), rev),
+                powers.h0[3], powers.h1[3], powers.h2[3]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(80) as *const __m128i), rev),
+                powers.h0[2], powers.h1[2], powers.h2[2]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(96) as *const __m128i), rev),
+                powers.h0[1], powers.h1[1], powers.h2[1]
+            );
+            ghash_acc_block!(
+                acc0, acc1, acc2,
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(112) as *const __m128i), rev),
+                powers.h0[0], powers.h1[0], powers.h2[0]
+            );
+            let t2 = _mm_xor_si128(acc2, _mm_xor_si128(acc0, acc1));
+            let v0 = acc0;
+            let v1 = _mm_xor_si128(_mm_shuffle_epi32(acc0, 0x0E), t2);
+            let v2 = _mm_xor_si128(acc1, _mm_shuffle_epi32(t2, 0x0E));
+            let v3 = _mm_shuffle_epi32(acc1, 0x0E);
+            state = poly_reduce(v0, v1, v2, v3);
+            i += 8;
+        }
+        while i < nblocks {
+            let n = (nblocks - i).min(8);
+            if n == 1 {
+                let x = _mm_loadu_si128(blocks.add(i * 16) as *const __m128i);
+                let x = _mm_xor_si128(_mm_shuffle_epi8(x, rev), state);
+                state = poly_mul(x, h);
+                i += 1;
+                continue;
+            }
+            let mut acc0 = _mm_setzero_si128();
+            let mut acc1 = _mm_setzero_si128();
+            let mut acc2 = _mm_setzero_si128();
+            for j in 0..n {
+                let x = _mm_shuffle_epi8(
+                    _mm_loadu_si128(blocks.add((i + j) * 16) as *const __m128i),
+                    rev,
+                );
+                let x = if j == 0 { _mm_xor_si128(x, state) } else { x };
+                let p = n - 1 - j;
+                let h0 = _mm_loadu_si128(powers.h0[p].as_ptr() as *const __m128i);
+                let h1 = _mm_loadu_si128(powers.h1[p].as_ptr() as *const __m128i);
+                let h2 = _mm_loadu_si128(powers.h2[p].as_ptr() as *const __m128i);
+                let x0 = x;
+                let x1 = _mm_shuffle_epi32(x, 0x0E);
+                let x2 = _mm_xor_si128(x0, x1);
+                acc0 = _mm_xor_si128(acc0, _mm_clmulepi64_si128(x0, h0, 0x00));
+                acc1 = _mm_xor_si128(acc1, _mm_clmulepi64_si128(x0, h0, 0x11));
+                acc2 = _mm_xor_si128(acc2, _mm_clmulepi64_si128(x2, h2, 0x00));
+            }
+            let t2 = _mm_xor_si128(acc2, _mm_xor_si128(acc0, acc1));
+            let v0 = acc0;
+            let v1 = _mm_xor_si128(_mm_shuffle_epi32(acc0, 0x0E), t2);
+            let v2 = _mm_xor_si128(acc1, _mm_shuffle_epi32(t2, 0x0E));
+            let v3 = _mm_shuffle_epi32(acc1, 0x0E);
+            state = poly_reduce(v0, v1, v2, v3);
+            i += n;
+        }
+        state
+    }
+
+    #[target_feature(enable = "pclmulqdq,ssse3")]
+    pub(super) unsafe fn ghash_pclmul(
+        powers: &GcmPowers,
+        aad: &[u8],
+        ct: &[u8],
+    ) -> [u8; 16] {
+        let rev = _mm_setr_epi8(
+            15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        );
+        let mut state = _mm_setzero_si128();
+        for data in [aad, ct] {
+            let full = data.len() / 16;
+            if full > 0 {
+                state = ghash_update_blocks(state, data.as_ptr(), full, powers, rev);
+            }
+            let rem = data.len() % 16;
+            if rem > 0 {
+                let mut tail = [0u8; 16];
+                tail[..rem].copy_from_slice(&data[full * 16..]);
+                state = ghash_update_blocks(state, tail.as_ptr(), 1, powers, rev);
+            }
+        }
+        let mut lens = [0u8; 16];
+        lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+        state = ghash_update_blocks(state, lens.as_ptr(), 1, powers, rev);
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, state);
+        out.reverse();
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,avx2")]
+    unsafe fn vaesenc256(a: __m256i, k: __m256i) -> __m256i {
+        let out: __m256i;
+        asm!(
+            "vaesenc {0}, {0}, {1}",
+            inout(ymm_reg) a => out,
+            in(ymm_reg) k,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,avx2")]
+    unsafe fn vaesenclast256(a: __m256i, k: __m256i) -> __m256i {
+        let out: __m256i;
+        asm!(
+            "vaesenclast {0}, {0}, {1}",
+            inout(ymm_reg) a => out,
+            in(ymm_reg) k,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,avx2")]
+    unsafe fn vpclmul256_00(a: __m256i, b: __m256i) -> __m256i {
+        let out: __m256i;
+        asm!(
+            "vpclmulqdq {0}, {1}, {2}, 0",
+            out(ymm_reg) out,
+            in(ymm_reg) a,
+            in(ymm_reg) b,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx,avx2")]
+    unsafe fn vpclmul256_11(a: __m256i, b: __m256i) -> __m256i {
+        let out: __m256i;
+        asm!(
+            "vpclmulqdq {0}, {1}, {2}, 17",
+            out(ymm_reg) out,
+            in(ymm_reg) a,
+            in(ymm_reg) b,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn xor_lanes(v: __m256i) -> __m128i {
+        _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))
+    }
+
+    /// AES-GCM CTR using 256-bit VAES (two blocks per instruction).
+    #[target_feature(enable = "aes,avx,avx2")]
+    pub(super) unsafe fn gcm_ctr_xor_vaes(
+        key: &Key,
+        nonce: &[u8; 12],
+        len: usize,
+        src: *const u8,
+        dst: *mut u8,
+    ) {
+        let keys = &key.0;
+        let n0 = i32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+        let n1 = i32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+        let n2 = i32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+        macro_rules! k256 {
+            ($i:expr) => {
+                _mm256_set_m128i(keys[$i], keys[$i])
+            };
+        }
+        macro_rules! ctr256 {
+            ($c:expr) => {
+                _mm256_set_m128i(
+                    _mm_set_epi32(
+                        ($c + 1).swap_bytes() as i32,
+                        n2,
+                        n1,
+                        n0,
+                    ),
+                    _mm_set_epi32(($c).swap_bytes() as i32, n2, n1, n0),
+                )
+            };
+        }
+        macro_rules! round8 {
+            ($r:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr, $b5:expr, $b6:expr, $b7:expr) => {{
+                let k = k256!($r);
+                $b0 = vaesenc256($b0, k);
+                $b1 = vaesenc256($b1, k);
+                $b2 = vaesenc256($b2, k);
+                $b3 = vaesenc256($b3, k);
+                $b4 = vaesenc256($b4, k);
+                $b5 = vaesenc256($b5, k);
+                $b6 = vaesenc256($b6, k);
+                $b7 = vaesenc256($b7, k);
+            }};
+        }
+        let mut off = 0usize;
+        let mut ctr: u32 = 2;
+        while off + 256 <= len {
+            let k0 = k256!(0);
+            let mut b0 = _mm256_xor_si256(ctr256!(ctr), k0);
+            let mut b1 = _mm256_xor_si256(ctr256!(ctr + 2), k0);
+            let mut b2 = _mm256_xor_si256(ctr256!(ctr + 4), k0);
+            let mut b3 = _mm256_xor_si256(ctr256!(ctr + 6), k0);
+            let mut b4 = _mm256_xor_si256(ctr256!(ctr + 8), k0);
+            let mut b5 = _mm256_xor_si256(ctr256!(ctr + 10), k0);
+            let mut b6 = _mm256_xor_si256(ctr256!(ctr + 12), k0);
+            let mut b7 = _mm256_xor_si256(ctr256!(ctr + 14), k0);
+            round8!(1, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(2, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(3, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(4, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(5, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(6, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(7, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(8, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(9, b0, b1, b2, b3, b4, b5, b6, b7);
+            let k10 = k256!(10);
+            b0 = vaesenclast256(b0, k10);
+            b1 = vaesenclast256(b1, k10);
+            b2 = vaesenclast256(b2, k10);
+            b3 = vaesenclast256(b3, k10);
+            b4 = vaesenclast256(b4, k10);
+            b5 = vaesenclast256(b5, k10);
+            b6 = vaesenclast256(b6, k10);
+            b7 = vaesenclast256(b7, k10);
+            for j in 0..8 {
+                let p = _mm256_loadu_si256(src.add(off + j * 32) as *const __m256i);
+                let b = match j {
+                    0 => b0, 1 => b1, 2 => b2, 3 => b3,
+                    4 => b4, 5 => b5, 6 => b6, _ => b7,
+                };
+                _mm256_storeu_si256(
+                    dst.add(off + j * 32) as *mut __m256i,
+                    _mm256_xor_si256(p, b),
+                );
+            }
+            ctr = ctr.wrapping_add(16);
+            off += 256;
+        }
+        macro_rules! round4 {
+            ($r:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr) => {{
+                let k = k256!($r);
+                $b0 = vaesenc256($b0, k);
+                $b1 = vaesenc256($b1, k);
+                $b2 = vaesenc256($b2, k);
+                $b3 = vaesenc256($b3, k);
+            }};
+        }
+        while off + 128 <= len {
+            let k0 = k256!(0);
+            let mut b0 = _mm256_xor_si256(ctr256!(ctr), k0);
+            let mut b1 = _mm256_xor_si256(ctr256!(ctr + 2), k0);
+            let mut b2 = _mm256_xor_si256(ctr256!(ctr + 4), k0);
+            let mut b3 = _mm256_xor_si256(ctr256!(ctr + 6), k0);
+            round4!(1, b0, b1, b2, b3);
+            round4!(2, b0, b1, b2, b3);
+            round4!(3, b0, b1, b2, b3);
+            round4!(4, b0, b1, b2, b3);
+            round4!(5, b0, b1, b2, b3);
+            round4!(6, b0, b1, b2, b3);
+            round4!(7, b0, b1, b2, b3);
+            round4!(8, b0, b1, b2, b3);
+            round4!(9, b0, b1, b2, b3);
+            let k10 = k256!(10);
+            b0 = vaesenclast256(b0, k10);
+            b1 = vaesenclast256(b1, k10);
+            b2 = vaesenclast256(b2, k10);
+            b3 = vaesenclast256(b3, k10);
+            let p0 = _mm256_loadu_si256(src.add(off) as *const __m256i);
+            let p1 = _mm256_loadu_si256(src.add(off + 32) as *const __m256i);
+            let p2 = _mm256_loadu_si256(src.add(off + 64) as *const __m256i);
+            let p3 = _mm256_loadu_si256(src.add(off + 96) as *const __m256i);
+            _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_xor_si256(p0, b0));
+            _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, _mm256_xor_si256(p1, b1));
+            _mm256_storeu_si256(dst.add(off + 64) as *mut __m256i, _mm256_xor_si256(p2, b2));
+            _mm256_storeu_si256(dst.add(off + 96) as *mut __m256i, _mm256_xor_si256(p3, b3));
+            ctr = ctr.wrapping_add(8);
+            off += 128;
+        }
+        while off + 64 <= len {
+            let k0 = keys[0];
+            let mut b0 = _mm_xor_si128(_mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b1 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(1).swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b2 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(2).swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b3 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(3).swap_bytes() as i32, n2, n1, n0), k0);
+            for r in 1..10 {
+                let k = keys[r];
+                b0 = _mm_aesenc_si128(b0, k);
+                b1 = _mm_aesenc_si128(b1, k);
+                b2 = _mm_aesenc_si128(b2, k);
+                b3 = _mm_aesenc_si128(b3, k);
+            }
+            let k10 = keys[10];
+            b0 = _mm_aesenclast_si128(b0, k10);
+            b1 = _mm_aesenclast_si128(b1, k10);
+            b2 = _mm_aesenclast_si128(b2, k10);
+            b3 = _mm_aesenclast_si128(b3, k10);
+            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
+            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
+            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
+            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
+            ctr = ctr.wrapping_add(4);
+            off += 64;
+        }
+        while off + 16 <= len {
+            let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
+            let x = enc_block!(keys, b);
+            let p = _mm_loadu_si128(src.add(off) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, x));
+            ctr = ctr.wrapping_add(1);
+            off += 16;
+        }
+        if off < len {
+            let n = len - off;
+            let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
+            let x = enc_block!(keys, b);
+            let mut kb = [0u8; 16];
+            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, x);
+            for i in 0..n {
+                *dst.add(off + i) = *src.add(off + i) ^ kb[i];
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx,avx2")]
+    unsafe fn ghash_tail_vpclmul(
+        mut state: __m128i,
+        blocks: *const u8,
+        nblocks: usize,
+        powers: &GcmPowers,
+        rev: __m256i,
+    ) -> __m128i {
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let pairs = nblocks / 2;
+        for p in 0..pairs {
+            let lo_idx = nblocks - 2 * p - 1; // exponent H^(n-2p) -> index -1
+            let hi_idx = nblocks - 2 * p - 2; // exponent H^(n-2p-1)
+            let mut x = _mm256_shuffle_epi8(
+                _mm256_loadu_si256(blocks.add(p * 32) as *const __m256i),
+                rev,
+            );
+            if p == 0 {
+                x = _mm256_xor_si256(
+                    x,
+                    _mm256_set_m128i(_mm_setzero_si128(), state),
+                );
+            }
+            let h0 = _mm256_set_m128i(
+                _mm_loadu_si128(powers.h0[hi_idx].as_ptr() as *const __m128i),
+                _mm_loadu_si128(powers.h0[lo_idx].as_ptr() as *const __m128i),
+            );
+            let h2 = _mm256_set_m128i(
+                _mm_loadu_si128(powers.h2[hi_idx].as_ptr() as *const __m128i),
+                _mm_loadu_si128(powers.h2[lo_idx].as_ptr() as *const __m128i),
+            );
+            let x1 = _mm256_shuffle_epi32(x, 0x0E);
+            let x2 = _mm256_xor_si256(x, x1);
+            acc0 = _mm256_xor_si256(acc0, vpclmul256_00(x, h0));
+            acc1 = _mm256_xor_si256(acc1, vpclmul256_11(x, h0));
+            acc2 = _mm256_xor_si256(acc2, vpclmul256_00(x2, h2));
+        }
+        if pairs > 0 {
+            let a0 = xor_lanes(acc0);
+            let a1 = xor_lanes(acc1);
+            let a2 = xor_lanes(acc2);
+            let t2 = _mm_xor_si128(a2, _mm_xor_si128(a0, a1));
+            let v0 = a0;
+            let v1 = _mm_xor_si128(_mm_shuffle_epi32(a0, 0x0E), t2);
+            let v2 = _mm_xor_si128(a1, _mm_shuffle_epi32(t2, 0x0E));
+            let v3 = _mm_shuffle_epi32(a1, 0x0E);
+            state = poly_reduce(v0, v1, v2, v3);
+        }
+        if nblocks % 2 == 1 {
+            let x = _mm_shuffle_epi8(
+                _mm_loadu_si128(blocks.add((nblocks - 1) * 16) as *const __m128i),
+                _mm256_castsi256_si128(rev),
+            );
+            let h = _mm_loadu_si128(powers.h0[0].as_ptr() as *const __m128i);
+            if pairs == 0 {
+                state = poly_mul(_mm_xor_si128(x, state), h);
+            } else {
+                // Pairs already include the final H factor for prior terms;
+                // the remaining odd block contributes X_last * H.
+                state = _mm_xor_si128(state, poly_mul(x, h));
+            }
+        }
+        state
+    }
+
+    /// GHASH using 256-bit VPCLMULQDQ (two block products per instruction).
+    #[target_feature(enable = "avx,avx2")]
+    pub(super) unsafe fn ghash_vpclmul(
+        powers: &GcmPowers,
+        aad: &[u8],
+        ct: &[u8],
+    ) -> [u8; 16] {
+        let rev128 = _mm_setr_epi8(
+            15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        );
+        let rev = _mm256_set_m128i(rev128, rev128);
+        let mut state = _mm_setzero_si128();
+        for (di, data) in [aad, ct].into_iter().enumerate() {
+            // AAD is 24/26 bytes: zero-pad it to 32 and process as one pair.
+            if di == 0 && data.len() <= 32 {
+                let mut padded = [0u8; 32];
+                for k in 0..data.len() {
+                    padded[k] = data[k];
+                }
+                let blocks = if data.len() > 16 { 2 } else if data.is_empty() { 0 } else { 1 };
+                if blocks > 0 {
+                    state = ghash_tail_vpclmul(state, padded.as_ptr(), blocks, powers, rev);
+                }
+                continue;
+            }
+            let full = data.len() / 16;
+            let mut i = 0usize;
+            while i + 8 <= full {
+                let b = data.as_ptr().add(i * 16);
+                let mut acc0 = _mm256_setzero_si256();
+                let mut acc1 = _mm256_setzero_si256();
+                let mut acc2 = _mm256_setzero_si256();
+                macro_rules! pair {
+                    ($p:expr, $state_xor:expr) => {{
+                        let mut x = _mm256_shuffle_epi8(
+                            _mm256_loadu_si256(b.add($p * 32) as *const __m256i),
+                            rev,
+                        );
+                        if $state_xor {
+                            x = _mm256_xor_si256(
+                                x,
+                                _mm256_set_m128i(_mm_setzero_si128(), state),
+                            );
+                        }
+                        let h0 = _mm256_loadu_si256(
+                            powers.h0p[$p].as_ptr() as *const __m256i
+                        );
+                        let h2 = _mm256_loadu_si256(
+                            powers.h2p[$p].as_ptr() as *const __m256i
+                        );
+                        let x1 = _mm256_shuffle_epi32(x, 0x0E);
+                        let x2 = _mm256_xor_si256(x, x1);
+                        acc0 = _mm256_xor_si256(acc0, vpclmul256_00(x, h0));
+                        acc1 = _mm256_xor_si256(acc1, vpclmul256_11(x, h0));
+                        acc2 = _mm256_xor_si256(acc2, vpclmul256_00(x2, h2));
+                    }};
+                }
+                pair!(0, true);
+                pair!(1, false);
+                pair!(2, false);
+                pair!(3, false);
+                let a0 = xor_lanes(acc0);
+                let a1 = xor_lanes(acc1);
+                let a2 = xor_lanes(acc2);
+                let t2 = _mm_xor_si128(a2, _mm_xor_si128(a0, a1));
+                let v0 = a0;
+                let v1 = _mm_xor_si128(_mm_shuffle_epi32(a0, 0x0E), t2);
+                let v2 = _mm_xor_si128(a1, _mm_shuffle_epi32(t2, 0x0E));
+                let v3 = _mm_shuffle_epi32(a1, 0x0E);
+                state = poly_reduce(v0, v1, v2, v3);
+                i += 8;
+            }
+            if i < full {
+                let rem = full - i;
+                if rem >= 2 {
+                    state = ghash_tail_vpclmul(
+                        state,
+                        data.as_ptr().add(i * 16),
+                        rem,
+                        powers,
+                        rev,
+                    );
+                } else {
+                    state = ghash_update_blocks(
+                        state,
+                        data.as_ptr().add(i * 16),
+                        rem,
+                        powers,
+                        rev128,
+                    );
+                }
+            }
+            let rem = data.len() % 16;
+            if rem > 0 {
+                let mut tail = [0u8; 16];
+                for k in 0..rem {
+                    tail[k] = data[full * 16 + k];
+                }
+                state = ghash_update_blocks(state, tail.as_ptr(), 1, powers, rev128);
+            }
+        }
+        let mut lens = [0u8; 16];
+        lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+        state = ghash_update_blocks(state, lens.as_ptr(), 1, powers, rev128);
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, state);
+        out.reverse();
+        out
+    }
+
+    /// AES-GCM CTR keystream (counter starts at 2), `src`/`dst` may alias.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn gcm_ctr_xor_raw(
+        key: &Key,
+        nonce: &[u8; 12],
+        len: usize,
+        src: *const u8,
+        dst: *mut u8,
+    ) {
+        let keys = &key.0;
+        let n0 = i32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+        let n1 = i32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+        let n2 = i32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+        let mut off = 0usize;
+        let mut ctr: u32 = 2;
+        macro_rules! round8 {
+            ($r:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr, $b5:expr, $b6:expr, $b7:expr) => {{
+                let k = keys[$r];
+                $b0 = _mm_aesenc_si128($b0, k);
+                $b1 = _mm_aesenc_si128($b1, k);
+                $b2 = _mm_aesenc_si128($b2, k);
+                $b3 = _mm_aesenc_si128($b3, k);
+                $b4 = _mm_aesenc_si128($b4, k);
+                $b5 = _mm_aesenc_si128($b5, k);
+                $b6 = _mm_aesenc_si128($b6, k);
+                $b7 = _mm_aesenc_si128($b7, k);
+            }};
+        }
+        while off + 128 <= len {
+            let k0 = keys[0];
+            let mut b0 = _mm_xor_si128(
+                _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b1 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(1).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b2 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(2).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b3 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(3).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b4 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(4).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b5 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(5).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b6 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(6).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            let mut b7 = _mm_xor_si128(
+                _mm_set_epi32(ctr.wrapping_add(7).swap_bytes() as i32, n2, n1, n0),
+                k0,
+            );
+            round8!(1, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(2, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(3, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(4, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(5, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(6, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(7, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(8, b0, b1, b2, b3, b4, b5, b6, b7);
+            round8!(9, b0, b1, b2, b3, b4, b5, b6, b7);
+            let k10 = keys[10];
+            b0 = _mm_aesenclast_si128(b0, k10);
+            b1 = _mm_aesenclast_si128(b1, k10);
+            b2 = _mm_aesenclast_si128(b2, k10);
+            b3 = _mm_aesenclast_si128(b3, k10);
+            b4 = _mm_aesenclast_si128(b4, k10);
+            b5 = _mm_aesenclast_si128(b5, k10);
+            b6 = _mm_aesenclast_si128(b6, k10);
+            b7 = _mm_aesenclast_si128(b7, k10);
+            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
+            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
+            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
+            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
+            let p4 = _mm_loadu_si128(src.add(off + 64) as *const __m128i);
+            let p5 = _mm_loadu_si128(src.add(off + 80) as *const __m128i);
+            let p6 = _mm_loadu_si128(src.add(off + 96) as *const __m128i);
+            let p7 = _mm_loadu_si128(src.add(112 + off) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
+            _mm_storeu_si128(dst.add(off + 64) as *mut __m128i, _mm_xor_si128(p4, b4));
+            _mm_storeu_si128(dst.add(off + 80) as *mut __m128i, _mm_xor_si128(p5, b5));
+            _mm_storeu_si128(dst.add(off + 96) as *mut __m128i, _mm_xor_si128(p6, b6));
+            _mm_storeu_si128(dst.add(off + 112) as *mut __m128i, _mm_xor_si128(p7, b7));
+            ctr = ctr.wrapping_add(8);
+            off += 128;
+        }
+        while off + 64 <= len {
+            let k0 = keys[0];
+            let mut b0 = _mm_xor_si128(_mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b1 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(1).swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b2 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(2).swap_bytes() as i32, n2, n1, n0), k0);
+            let mut b3 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(3).swap_bytes() as i32, n2, n1, n0), k0);
+            for r in 1..10 {
+                let k = keys[r];
+                b0 = _mm_aesenc_si128(b0, k);
+                b1 = _mm_aesenc_si128(b1, k);
+                b2 = _mm_aesenc_si128(b2, k);
+                b3 = _mm_aesenc_si128(b3, k);
+            }
+            let k10 = keys[10];
+            b0 = _mm_aesenclast_si128(b0, k10);
+            b1 = _mm_aesenclast_si128(b1, k10);
+            b2 = _mm_aesenclast_si128(b2, k10);
+            b3 = _mm_aesenclast_si128(b3, k10);
+            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
+            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
+            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
+            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
+            ctr = ctr.wrapping_add(4);
+            off += 64;
+        }
+        while off + 16 <= len {
+            let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
+            let x = enc_block!(keys, b);
+            let p = _mm_loadu_si128(src.add(off) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, x));
+            ctr = ctr.wrapping_add(1);
+            off += 16;
+        }
+        if off < len {
+            let n = len - off;
+            let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
+            let x = enc_block!(keys, b);
+            let mut kb = [0u8; 16];
+            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, x);
+            for i in 0..n {
+                *dst.add(off + i) = *src.add(off + i) ^ kb[i];
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn aesni_available() -> bool {
     is_x86_feature_detected!("aes")
+}
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static AES_KEY_CACHE: RefCell<Vec<([u8; 16], aesni::Key)>> = RefCell::new(Vec::new());
+}
+
+/// Return a cached AES-NI key schedule for TK. Frames from the same client
+/// hit the cache; key expansion was a significant per-frame cost.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn with_aesni_key<R>(tk: &[u8; 16], f: impl FnOnce(&aesni::Key) -> R) -> R {
+    AES_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = match cache.iter().position(|(bytes, _)| bytes == tk) {
+            Some(i) => i,
+            None => {
+                let key = unsafe { aesni::expand_key(tk) };
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                cache.push((*tk, key));
+                cache.len() - 1
+            }
+        };
+        f(&cache[idx].1)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+struct GcmCtx {
+    key: aesni::Key,
+    powers: aesni::GcmPowers,
+}
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static GCM_CTX_CACHE: RefCell<Vec<([u8; 16], GcmCtx)>> = RefCell::new(Vec::new());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn with_gcm_ctx<R>(
+    tk: &[u8; 16],
+    f: impl FnOnce(&aesni::Key, &aesni::GcmPowers) -> R,
+) -> R {
+    GCM_CTX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = match cache.iter().position(|(bytes, _)| bytes == tk) {
+            Some(i) => i,
+            None => {
+                let key = unsafe { aesni::expand_key(tk) };
+                let powers = unsafe { aesni::gcm_powers(&key) };
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                cache.push((*tk, GcmCtx { key, powers }));
+                cache.len() - 1
+            }
+        };
+        f(&cache[idx].1.key, &cache[idx].1.powers)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn have_pclmul() -> bool {
+    is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("ssse3")
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn have_vaes_vpclmul() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("vaes")
+        && is_x86_feature_detected!("vpclmulqdq")
 }
 
 fn ccmp_aad_encrypt(
@@ -378,19 +1536,44 @@ fn ccmp_encrypt_crypto(
 ) -> [u8; 8] {
     #[cfg(target_arch = "x86_64")]
     if aesni_available() {
-        unsafe {
-            let key = aesni::expand_key(tk);
-            let tag = aesni::cbc_mac(&key, nonce, aad, plaintext);
-            let s0 = aesni::s0(&key, nonce);
-            let mut mic = [0u8; 8];
-            for i in 0..8 {
-                mic[i] = tag[i] ^ s0[i];
-            }
-            aesni::ctr_xor(&key, nonce, plaintext, out);
-            return mic;
-        }
+        return with_aesni_key(tk, |key| unsafe {
+            aesni::ccmp_crypt_raw(
+                key,
+                nonce,
+                aad,
+                plaintext.len(),
+                plaintext.as_ptr(),
+                out.as_mut_ptr(),
+                false,
+            )
+        });
     }
     ccmp_encrypt_crypto_generic(tk, nonce, aad, plaintext, out)
+}
+
+/// Encrypt `buf` in place (plaintext -> ciphertext), returning the 8-byte MIC.
+fn ccmp_encrypt_in_place(
+    tk: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> [u8; 8] {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        return with_aesni_key(tk, |key| unsafe {
+            aesni::ccmp_crypt_raw(
+                key,
+                nonce,
+                aad,
+                buf.len(),
+                buf.as_ptr(),
+                buf.as_mut_ptr(),
+                false,
+            )
+        });
+    }
+    let plain = buf.to_vec();
+    ccmp_encrypt_crypto_generic(tk, nonce, aad, &plain, buf)
 }
 
 fn ccmp_encrypt_crypto_generic(
@@ -476,8 +1659,8 @@ pub fn ccmp_encrypt_fc(
     let be = pn.to_be_bytes();
     out.extend_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
     let start = out.len();
-    out.resize(start + plaintext.len(), 0);
-    let mic = ccmp_encrypt_crypto(tk, &nonce, &aad, plaintext, &mut out[start..]);
+    out.extend_from_slice(plaintext);
+    let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, &mut out[start..]);
     out.extend_from_slice(&mic);
     out
 }
@@ -590,21 +1773,22 @@ fn parse_ccmp_frame(frame: &[u8]) -> Result<CcmpFrame<'_>, &'static str> {
 fn ccmp_decrypt_crypto(tk: &[u8; 16], p: &CcmpFrame<'_>) -> Result<Vec<u8>, &'static str> {
     #[cfg(target_arch = "x86_64")]
     if aesni_available() {
-        unsafe {
-            let key = aesni::expand_key(tk);
-            let mut plaintext = vec![0u8; p.ct.len()];
-            aesni::ctr_xor(&key, &p.nonce, p.ct, &mut plaintext);
-            let tag = aesni::cbc_mac(&key, &p.nonce, &p.aad[..p.aad_len], &plaintext);
-            let s0 = aesni::s0(&key, &p.nonce);
-            let mut expected = [0u8; 8];
-            for i in 0..8 {
-                expected[i] = tag[i] ^ s0[i];
-            }
-            if expected != p.mic {
-                return Err("mic mismatch");
-            }
-            return Ok(plaintext);
+        let mut plaintext = vec![0u8; p.ct.len()];
+        let mic = with_aesni_key(tk, |key| unsafe {
+            aesni::ccmp_crypt_raw(
+                key,
+                &p.nonce,
+                &p.aad[..p.aad_len],
+                p.ct.len(),
+                p.ct.as_ptr(),
+                plaintext.as_mut_ptr(),
+                true,
+            )
+        });
+        if mic != p.mic[..8] {
+            return Err("mic mismatch");
         }
+        return Ok(plaintext);
     }
     ccmp_decrypt_crypto_generic(tk, p)
 }
@@ -683,6 +1867,40 @@ pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'
     Ok((pt, p.pn))
 }
 
+/// Decrypt a protected CCMP frame directly into `out` (must hold at least the
+/// ciphertext length). Returns the 48-bit PN after MIC verification.
+pub fn ccmp_decrypt_pn_into(
+    tk: &[u8; 16],
+    frame: &[u8],
+    out: &mut [u8],
+) -> Result<u64, &'static str> {
+    let p = parse_ccmp_frame(frame)?;
+    if out.len() < p.ct.len() {
+        return Err("short output buffer");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        let mic = with_aesni_key(tk, |key| unsafe {
+            aesni::ccmp_crypt_raw(
+                key,
+                &p.nonce,
+                &p.aad[..p.aad_len],
+                p.ct.len(),
+                p.ct.as_ptr(),
+                out.as_mut_ptr(),
+                true,
+            )
+        });
+        if mic != p.mic[..8] {
+            return Err("mic mismatch");
+        }
+        return Ok(p.pn);
+    }
+    let pt = ccmp_decrypt_crypto_generic(tk, &p)?;
+    out[..pt.len()].copy_from_slice(&pt);
+    Ok(p.pn)
+}
+
 /// Build a complete encrypted QoS data frame (downlink AP → client).
 pub fn build_downlink_frame(
     tk: &[u8; 16],
@@ -712,30 +1930,26 @@ pub fn build_downlink_frame_qos(
     payload: &[u8],
 ) -> Vec<u8> {
     let fc: u16 = 0x4288;
-    let mut hdr = Vec::with_capacity(26);
-    hdr.extend_from_slice(&fc.to_le_bytes());
-    hdr.extend_from_slice(&[0x00, 0x00]); // duration
-    hdr.extend_from_slice(sta); // A1
-    hdr.extend_from_slice(bssid); // A2
-    hdr.extend_from_slice(src); // A3
-    hdr.extend_from_slice(&sc.to_le_bytes()); // seq ctl
-    hdr.extend_from_slice(&[(tid & 0x0f), 0x00]); // QoS control
-
-    // LLC/SNAP for the payload
-    let mut body = Vec::with_capacity(8 + payload.len());
-    body.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-    body.extend_from_slice(&payload[..2]); // ethertype from caller payload
-    body.extend_from_slice(&payload[2..]);
-
-    let mut a3 = [0u8; 6];
-    a3.copy_from_slice(src);
-
-    let enc = ccmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, &body);
-    let mut frame = hdr;
-    frame.extend_from_slice(&enc);
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(sta);
+    hdr[10..16].copy_from_slice(bssid);
+    hdr[16..22].copy_from_slice(src);
+    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
+    hdr[24] = tid & 0x0f;
+    let be = pn.to_be_bytes();
+    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let body_len = 6 + payload.len();
+    let mut frame = Vec::with_capacity(34 + body_len + 8);
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+    frame.extend_from_slice(payload);
+    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let nonce = ccmp_nonce(tid, bssid, pn);
+    let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
+    frame.extend_from_slice(&mic);
     frame
 }
-
 /// Build a downlink QoS frame carrying an A-MSDU (QoS Control A-MSDU Present
 /// bit set). `amsdu_plaintext` is the concatenated A-MSDU subframe stream.
 #[allow(clippy::too_many_arguments)]
@@ -750,25 +1964,250 @@ pub fn build_downlink_frame_amsdu_qos(
     amsdu_plaintext: &[u8],
 ) -> Vec<u8> {
     let fc: u16 = 0x4288;
-    let mut hdr = Vec::with_capacity(26);
-    hdr.extend_from_slice(&fc.to_le_bytes());
-    hdr.extend_from_slice(&[0x00, 0x00]);
-    hdr.extend_from_slice(sta);
-    hdr.extend_from_slice(bssid);
-    hdr.extend_from_slice(src);
-    hdr.extend_from_slice(&sc.to_le_bytes());
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(sta);
+    hdr[10..16].copy_from_slice(bssid);
+    hdr[16..22].copy_from_slice(src);
+    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
     let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
-    hdr.extend_from_slice(&qos_ctl.to_le_bytes());
-    let mut a3 = [0u8; 6];
-    a3.copy_from_slice(src);
-    let enc = ccmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, amsdu_plaintext);
-    let mut frame = hdr;
-    frame.extend_from_slice(&enc);
+    hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
+    let be = pn.to_be_bytes();
+    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let mut frame = Vec::with_capacity(34 + amsdu_plaintext.len() + 8);
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(amsdu_plaintext);
+    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let nonce = ccmp_nonce(tid, bssid, pn);
+    let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
+    frame.extend_from_slice(&mic);
     frame
+}
+/// Build an A-MSDU downlink frame directly from Ethernet frames, writing the
+/// subframes straight into the final frame buffer (no intermediate plaintext
+/// Vec/copy).
+#[allow(clippy::too_many_arguments)]
+pub fn build_downlink_frame_amsdu_eths_qos(
+    tk: &[u8; 16],
+    pn: u64,
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    src: &[u8; 6],
+    sc: u16,
+    tid: u8,
+    eths: &[&[u8]],
+    suite: &str,
+) -> Result<Vec<u8>, String> {
+    if eths.len() < 2 {
+        return Err("A-MSDU needs at least two subframes".into());
+    }
+    let mut plain_len = 0usize;
+    for (idx, eth) in eths.iter().enumerate() {
+        if eth.len() < 14 {
+            return Err("short ethernet frame".into());
+        }
+        let sub_len = 6 + (eth.len() - 12);
+        if sub_len > u16::MAX as usize {
+            return Err("subframe too long".into());
+        }
+        let raw = 14 + sub_len;
+        plain_len += if idx + 1 != eths.len() {
+            (raw + 3) & !3
+        } else {
+            raw
+        };
+    }
+    let tag_len = if suite == "gcmp" { 16 } else { 8 };
+    let fc: u16 = 0x4288;
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(sta);
+    hdr[10..16].copy_from_slice(bssid);
+    hdr[16..22].copy_from_slice(src);
+    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
+    let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
+    hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
+    let be = pn.to_be_bytes();
+    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let total = 34 + plain_len + tag_len;
+    let mut frame = Vec::with_capacity(total);
+    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let llc = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
+    unsafe {
+        let base = frame.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), base, 34);
+        let mut off = 34usize;
+        let body_start = 34usize;
+        for (idx, eth) in eths.iter().enumerate() {
+            let sub_len = 6 + (eth.len() - 12);
+            std::ptr::copy_nonoverlapping(eth.as_ptr(), base.add(off), 12);
+            let sl = (sub_len as u16).to_be_bytes();
+            let mut len_llc = [0u8; 8];
+            len_llc[0] = sl[0];
+            len_llc[1] = sl[1];
+            len_llc[2..8].copy_from_slice(&llc);
+            std::ptr::copy_nonoverlapping(len_llc.as_ptr(), base.add(off + 12), 8);
+            std::ptr::copy_nonoverlapping(
+                eth.as_ptr().add(12),
+                base.add(off + 20),
+                eth.len() - 12,
+            );
+            off += 14 + sub_len;
+            if idx + 1 != eths.len() {
+                let target = body_start + ((off - body_start + 3) & !3);
+                if target > off {
+                    std::ptr::write_bytes(base.add(off), 0, target - off);
+                }
+                off = target;
+            }
+        }
+        let body_end = 34 + plain_len;
+        let body = std::slice::from_raw_parts_mut(base.add(34), plain_len);
+        match suite {
+            "ccmp" => {
+                let nonce = ccmp_nonce(tid, bssid, pn);
+                let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, body);
+                std::ptr::copy_nonoverlapping(mic.as_ptr(), base.add(body_end), 8);
+            }
+            "gcmp" => {
+                let nonce = gcmp_nonce(bssid, pn);
+                let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, body);
+                std::ptr::copy_nonoverlapping(tag.as_ptr(), base.add(body_end), 16);
+            }
+            other => return Err(format!("unsupported suite {other}")),
+        }
+        frame.set_len(total);
+    }
+    Ok(frame)
+}
+/// GCMP nonce: A2 (6) || PN (6), 96 bits, as used by AES-GCM.
+fn gcmp_nonce(a2: &[u8; 6], pn: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..6].copy_from_slice(a2);
+    nonce[6..12].copy_from_slice(&pn.to_be_bytes()[2..8]);
+    nonce
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gcmp_encrypt_in_place_aesni(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> [u8; 16] {
+    unsafe {
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[12..16].copy_from_slice(&1u32.to_be_bytes());
+        if have_vaes_vpclmul() {
+            with_gcm_ctx(tk, |key, powers| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                aesni::gcm_ctr_xor_vaes(key, nonce, buf.len(), buf.as_ptr(), buf.as_mut_ptr());
+                let tag = aesni::ghash_vpclmul(powers, aad, buf);
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = tag[i] ^ s_tag[i];
+                }
+                out
+            })
+        } else if have_pclmul() {
+            with_gcm_ctx(tk, |key, powers| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                aesni::gcm_ctr_xor_raw(key, nonce, buf.len(), buf.as_ptr(), buf.as_mut_ptr());
+                let tag = aesni::ghash_pclmul(powers, aad, buf);
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = tag[i] ^ s_tag[i];
+                }
+                out
+            })
+        } else {
+            with_aesni_key(tk, |key| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                aesni::gcm_ctr_xor_raw(key, nonce, buf.len(), buf.as_ptr(), buf.as_mut_ptr());
+                use ghash::universal_hash::UniversalHash;
+                let h = aesni::aes_encrypt_block(key, [0u8; 16]);
+                let h_key = ghash::Key::clone_from_slice(&h);
+                let mut g = ghash::GHash::new(&h_key);
+                g.update_padded(aad);
+                g.update_padded(buf);
+                let mut lens = [0u8; 16];
+                lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+                lens[8..].copy_from_slice(&((buf.len() as u64) * 8).to_be_bytes());
+                g.update_padded(&lens);
+                let t = g.finalize();
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = t[i] ^ s_tag[i];
+                }
+                out
+            })
+        }
+    }
+}
+fn gcmp_encrypt_in_place_generic(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> [u8; 16] {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::{Aes128, Block};
+    use ghash::universal_hash::UniversalHash;
+
+    let cipher = Aes128::new_from_slice(tk).expect("tk len");
+    let enc_block = |mut b: [u8; 16]| -> [u8; 16] {
+        let mut blk = Block::from(b);
+        cipher.encrypt_block(&mut blk);
+        b.copy_from_slice(&blk);
+        b
+    };
+    let h = enc_block([0u8; 16]);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let s_tag = enc_block(j0);
+    let mut ctr: u32 = 2;
+    for chunk in buf.chunks_mut(16) {
+        let mut ctr_block = [0u8; 16];
+        ctr_block[..12].copy_from_slice(nonce);
+        ctr_block[12..16].copy_from_slice(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        let ks = enc_block(ctr_block);
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b ^= ks[i];
+        }
+    }
+    let h_key = ghash::Key::clone_from_slice(&h);
+    let mut g = ghash::GHash::new(&h_key);
+    g.update_padded(aad);
+    g.update_padded(buf);
+    let mut lens = [0u8; 16];
+    lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    lens[8..].copy_from_slice(&((buf.len() as u64) * 8).to_be_bytes());
+    g.update_padded(&lens);
+    let tag = g.finalize();
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = tag[i] ^ s_tag[i];
+    }
+    out
+}
+
+fn gcmp_encrypt_in_place(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> [u8; 16] {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        return gcmp_encrypt_in_place_aesni(tk, nonce, aad, buf);
+    }
+    gcmp_encrypt_in_place_generic(tk, nonce, aad, buf)
 }
 
 /// GCMP header: PN (6) + key id byte; MIC 16 bytes appended after the payload.
-/// AAD layout identical to CCMP (the masked 802.11 header).
 #[allow(clippy::too_many_arguments)]
 pub fn gcmp_encrypt(
     tk: &[u8; 16],
@@ -780,109 +2219,15 @@ pub fn gcmp_encrypt(
     sc: u16,
     plaintext: &[u8],
 ) -> Vec<u8> {
-    use aes::Aes128;
-    use aes::cipher::{BlockEncrypt, KeyInit};
-    use aes::Block;
-    use ghash::GHash;
-    use ghash::universal_hash::UniversalHash;
-
-    let fc: u16 = 0x4288;
-    let len_a: u16 = 24;
-    let mut aad = Vec::with_capacity(26);
-    aad.extend_from_slice(&len_a.to_be_bytes());
-    aad.extend_from_slice(&fc.to_le_bytes());
-    aad.extend_from_slice(a1);
-    aad.extend_from_slice(a2);
-    aad.extend_from_slice(a3);
-    aad.extend_from_slice(&sc.to_le_bytes());
-    aad.push(qos_tid);
-    aad.push(0);
-
-    // J0 = 0x01 || nonce(12) || 0x00000002 (first payload counter)
-    let mut nonce = [0u8; 12];
-    nonce[0] = qos_tid;
-    nonce[1..7].copy_from_slice(a2);
-    nonce[6..12].copy_from_slice(&pn.to_be_bytes()[2..8]);
-
-    let cipher = Aes128::new_from_slice(tk).expect("tk len");
-
-    // GHASH over aad || ciphertext, then E(K, J0) for the tag.
-    // Simple GHASH: process 16-byte blocks of (aad || pad || ct || pad ||
-    // len(aad)_64 || len(ct)_64), all XORed, multiplied by H in GF(2^128).
-    // For the prototype we use the AES-based GHASH via repeated encryption
-    // as the multiply — this is NOT constant-time GF mult; a production
-    // version would use ghash crate. Here we verify via the decrypt path
-    // instead. For the downlink encryption path the MIC just has to match
-    // what the CLIENT's GCMP implementation computes — which requires real
-    // GHASH. We use the ghash crate below when available; for now we use
-    // NIST SP 800-38D GHASH via the ghash crate.
-    let mut g = GHash::new(tk.into());
-    // ghash input: aad || pad to 16 || ct || pad to 16 || len blocks
-    let mut buf = Vec::with_capacity(aad.len() + plaintext.len() + 64);
-    buf.extend_from_slice(&aad);
-    while buf.len() % 16 != 0 {
-        buf.push(0);
-    }
-    let aad_blocks = buf.len() / 16;
-    buf.extend_from_slice(plaintext);
-    while buf.len() % 16 != 0 {
-        buf.push(0);
-    }
-    let ct_blocks = (buf.len() - aad_blocks * 16) / 16;
-    // lengths in bits as u64 BE
-    let aad_bits = (aad.len() as u64) * 8;
-    let ct_bits = (plaintext.len() as u64) * 8;
-    buf.extend_from_slice(&aad_bits.to_be_bytes());
-    buf.extend_from_slice(&ct_bits.to_be_bytes());
-
-    // Feed as 16-byte blocks (the universal-hash trait wants &[Block])
-    type GBlock = ghash::universal_hash::Block<ghash::GHash>;
-    let blocks: Vec<GBlock> = buf
-        .chunks_exact(16)
-        .map(|c| GBlock::clone_from_slice(c))
-        .collect();
-    g.update(&blocks);
-    let tag_full = g.finalize();
-    let tag: [u8; 16] = tag_full.as_slice().try_into().unwrap();
-
-    // tag = GHASH_result XOR E(K, J0)
-    let mut j0 = [0u8; 16];
-    j0[0] = 0x01;
-    j0[1..13].copy_from_slice(&nonce);
-    let mut blk = Block::from(j0);
-    cipher.encrypt_block(&mut blk);
-    let mut mic = [0u8; 16];
-    for i in 0..16 {
-        mic[i] = tag[i] ^ blk[i];
-    }
-
-    // Encrypt: counter blocks J1.. = J0 with the last 4 bytes = counter (BE), starting at 2
+    let nonce = gcmp_nonce(a2, pn);
+    let aad = ccmp_aad_encrypt(0x4288, a2, qos_tid, a1, a3, sc);
     let mut out = Vec::with_capacity(8 + plaintext.len() + 16);
     let be = pn.to_be_bytes();
-    out.push(be[7]);
-    out.push(be[6]);
-    out.push(0);
-    out.push(0x20);
-    out.push(be[5]);
-    out.push(be[4]);
-    out.push(be[3]);
-    out.push(be[2]);
-    for (i, chunk) in plaintext.chunks(16).enumerate() {
-        let mut ctr = [0u8; 16];
-        ctr[0] = 0x01;
-        ctr[1..13].copy_from_slice(&nonce);
-        let c = ((i as u32) + 2).to_be_bytes();
-        ctr[12] = c[0];
-        ctr[13] = c[1];
-        ctr[14] = c[2];
-        ctr[15] = c[3];
-        let mut b = Block::from(ctr);
-        cipher.encrypt_block(&mut b);
-        for (j, byte) in chunk.iter().enumerate() {
-            out.push(byte ^ b[j]);
-        }
-    }
-    out.extend_from_slice(&mic);
+    out.extend_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let start = out.len();
+    out.extend_from_slice(plaintext);
+    let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut out[start..]);
+    out.extend_from_slice(&tag);
     out
 }
 
@@ -913,29 +2258,27 @@ pub fn build_downlink_frame_gcmp_qos(
     tid: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut hdr = Vec::with_capacity(26);
-    hdr.extend_from_slice(&0x4288u16.to_le_bytes());
-    hdr.extend_from_slice(&[0x00, 0x00]);
-    hdr.extend_from_slice(sta);
-    hdr.extend_from_slice(bssid);
-    hdr.extend_from_slice(src);
-    hdr.extend_from_slice(&sc.to_le_bytes());
-    hdr.extend_from_slice(&[(tid & 0x0f), 0x00]);
-
-    let mut body = Vec::with_capacity(8 + payload.len());
-    body.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
-    body.extend_from_slice(&payload[..2]);
-    body.extend_from_slice(&payload[2..]);
-
-    let mut a3 = [0u8; 6];
-    a3.copy_from_slice(src);
-
-    let enc = gcmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, &body);
-    let mut frame = hdr;
-    frame.extend_from_slice(&enc);
+    let fc: u16 = 0x4288;
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(sta);
+    hdr[10..16].copy_from_slice(bssid);
+    hdr[16..22].copy_from_slice(src);
+    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
+    hdr[24] = tid & 0x0f;
+    let be = pn.to_be_bytes();
+    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let body_len = 6 + payload.len();
+    let mut frame = Vec::with_capacity(34 + body_len + 16);
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+    frame.extend_from_slice(payload);
+    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let nonce = gcmp_nonce(bssid, pn);
+    let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
+    frame.extend_from_slice(&tag);
     frame
 }
-
 /// Build a downlink QoS GCMP frame carrying an A-MSDU.
 #[allow(clippy::too_many_arguments)]
 pub fn build_downlink_frame_gcmp_amsdu_qos(
@@ -948,23 +2291,78 @@ pub fn build_downlink_frame_gcmp_amsdu_qos(
     tid: u8,
     amsdu_plaintext: &[u8],
 ) -> Vec<u8> {
-    let mut hdr = Vec::with_capacity(26);
-    hdr.extend_from_slice(&0x4288u16.to_le_bytes());
-    hdr.extend_from_slice(&[0x00, 0x00]);
-    hdr.extend_from_slice(sta);
-    hdr.extend_from_slice(bssid);
-    hdr.extend_from_slice(src);
-    hdr.extend_from_slice(&sc.to_le_bytes());
+    let fc: u16 = 0x4288;
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(sta);
+    hdr[10..16].copy_from_slice(bssid);
+    hdr[16..22].copy_from_slice(src);
+    hdr[22..24].copy_from_slice(&sc.to_le_bytes());
     let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
-    hdr.extend_from_slice(&qos_ctl.to_le_bytes());
-    let mut a3 = [0u8; 6];
-    a3.copy_from_slice(src);
-    let enc = gcmp_encrypt(tk, pn, bssid, tid, sta, &a3, sc, amsdu_plaintext);
-    let mut frame = hdr;
-    frame.extend_from_slice(&enc);
+    hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
+    let be = pn.to_be_bytes();
+    hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+    let mut frame = Vec::with_capacity(34 + amsdu_plaintext.len() + 16);
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(amsdu_plaintext);
+    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let nonce = gcmp_nonce(bssid, pn);
+    let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
+    frame.extend_from_slice(&tag);
     frame
 }
+#[doc(hidden)]
+pub(crate) fn bench_ccmp_batch4(
+    tk: &[u8; 16],
+    nonce: &[u8; 13],
+    aad: &[u8],
+    bufs: &mut [&mut [u8]; 4],
+) -> [[u8; 8]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        return with_aesni_key(tk, |key| unsafe {
+            let keys = [*key; 4];
+            let nonces = [*nonce; 4];
+            let aads = [aad, aad, aad, aad];
+            aesni::ccmp_encrypt_batch4_in_place(&keys, &nonces, &aads, bufs)
+        });
+    }
+    for j in 0..4 {
+        let mic = ccmp_encrypt_in_place(tk, nonce, aad, bufs[j]);
+        // Caller benchmark uses x86; fallback just fills mic below.
+        let _ = mic;
+    }
+    [[0u8; 8]; 4]
+}
 
+#[doc(hidden)]
+pub(crate) fn bench_gcm_ctr(tk: &[u8; 16], nonce: &[u8; 12], buf: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        with_aesni_key(tk, |key| unsafe {
+            if have_vaes_vpclmul() {
+                aesni::gcm_ctr_xor_vaes(key, nonce, buf.len(), buf.as_ptr(), buf.as_mut_ptr());
+            } else {
+                aesni::gcm_ctr_xor_raw(key, nonce, buf.len(), buf.as_ptr(), buf.as_mut_ptr());
+            }
+        });
+    }
+}
+
+#[doc(hidden)]
+pub(crate) fn bench_gcm_ghash(tk: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() && have_pclmul() {
+        return with_gcm_ctx(tk, |_, powers| unsafe {
+            if have_vaes_vpclmul() {
+                aesni::ghash_vpclmul(powers, aad, ct)
+            } else {
+                aesni::ghash_pclmul(powers, aad, ct)
+            }
+        });
+    }
+    [0u8; 16]
+}
 
 /// Store the derived TK in live state so the peer controller and future
 /// consumers (XDP key manager, test injection CLI) can find it.
@@ -1416,6 +2814,53 @@ mod gcmp_tests {
         assert_eq!(e1.len(), 8 + pt.len() + 16);
         assert_eq!(e1[2], 0x00); // ext IV byte 0
         assert_eq!(e1[3], 0x20); // ext IV byte with key id 0
+    }
+
+    #[test]
+    fn gcmp_fast_path_matches_generic() {
+        let tk = [0x5au8; 16];
+        let a2 = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let a1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x21];
+        let a3 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 127, 128, 302, 1488] {
+            let pt: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let pn = 0x123456789abu64;
+            let sc = 0x120u16;
+            let tid = 3u8;
+            let nonce = gcmp_nonce(&a2, pn);
+            let aad = ccmp_aad_encrypt(0x4288, &a2, tid, &a1, &a3, sc);
+            let fast = gcmp_encrypt(&tk, pn, &a2, tid, &a1, &a3, sc, &pt);
+            let mut slow = vec![0u8; 8 + pt.len() + 16];
+            let be = pn.to_be_bytes();
+            slow[..8].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
+            slow[8..8 + pt.len()].copy_from_slice(&pt);
+            let tag = gcmp_encrypt_in_place_generic(&tk, &nonce, &aad, &mut slow[8..8 + pt.len()]);
+            slow[8 + pt.len()..].copy_from_slice(&tag);
+            assert_eq!(fast, slow, "gcmp mismatch at len {len}");
+        }
+    }
+
+    #[test]
+    fn ccmp_batch4_matches_sequential() {
+        let tk = [0x11u8; 16];
+        let nonce = [0x22u8; 13];
+        let aad = [0x33u8; 26];
+        let input: Vec<u8> = (0..160).map(|i| (i * 13) as u8).collect();
+        let mut seq = [input.clone(), input.clone(), input.clone(), input.clone()];
+        let mut batch = [input.clone(), input.clone(), input.clone(), input.clone()];
+        let [b0, b1, b2, b3] = &mut batch;
+        let mut refs: [&mut [u8]; 4] = [
+            b0.as_mut_slice(),
+            b1.as_mut_slice(),
+            b2.as_mut_slice(),
+            b3.as_mut_slice(),
+        ];
+        let mics = bench_ccmp_batch4(&tk, &nonce, &aad, &mut refs);
+        for j in 0..4 {
+            let mic = ccmp_encrypt_in_place(&tk, &nonce, &aad, &mut seq[j]);
+            assert_eq!(batch[j], seq[j]);
+            assert_eq!(mics[j], mic);
+        }
     }
 
     #[test]
