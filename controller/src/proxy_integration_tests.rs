@@ -584,6 +584,41 @@ fn ownership_takeover_emits_garp_and_unsolicited_na_on_wired_side() {
 }
 
 #[test]
+fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac_s = "02:00:00:00:00:01";
+    set_client_ip(&store, mac_s, "ap1", 100, Some("10.255.100.201"), None);
+    let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let first = c0.clear();
+    assert_eq!(first.len(), 1, "initial IPv4 binding announces one GARP");
+    assert_eq!(&first[0].1[12..14], &[0x08, 0x06]);
+    c0.sync();
+    assert!(c0.clear().is_empty(), "unchanged ownership must not re-announce");
+
+    // A newly learned IPv6 binding is announced with unsolicited NA only.
+    store.set_local(
+        StateKey::UserField { client: mac_s.into(), field: "ipv6".into() },
+        serde_json::json!("2a10:3781:3ec7:5:0:ff:fe00:1"),
+        None,
+    );
+    c0.sync();
+    let v6only = c0.clear();
+    assert_eq!(v6only.len(), 1, "new IPv6 binding announces one NA");
+    assert_eq!(&v6only[0].1[12..14], &[0x86, 0xdd]);
+    c0.sync();
+    assert!(c0.clear().is_empty(), "IPv6 binding must not re-announce");
+
+    // No wired port for the VLAN means no announcement frame is emitted.
+    let mut no_wired = Sim::new("controller0", &["controller0", "controller1"], &[], store.clone());
+    let _ = no_wired.clear();
+    set_client_ip(&store, mac_s, "ap1", 101, Some("10.255.101.201"), None);
+    no_wired.sync();
+    assert!(no_wired.clear().is_empty(), "missing wired VLAN port must skip announcement");
+}
+
+#[test]
 fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
