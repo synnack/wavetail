@@ -11,6 +11,7 @@ pub mod bindings;
 pub mod config;
 pub mod dataplane;
 pub mod fleet;
+pub mod ha;
 pub mod ptk;
 pub mod peer;
 pub mod persist;

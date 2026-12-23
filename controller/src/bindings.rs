@@ -312,6 +312,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
     assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
     assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
+    assert!(src.contains("l2tun_update_peer_active"), "BFD must gate l2tun peer active state");
+    assert!(src.contains("strstr(line, \"dstip=\")"), "l2tun peer IP matching missing");
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
     assert!(src.contains("hostport[0] == '['"), "bracketed IPv6 URL parse missing");

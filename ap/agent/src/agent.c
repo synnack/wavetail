@@ -527,6 +527,46 @@ static void bfd_send(struct bfd_session *s, bool final)
 	s->next_tx_ms = now_ms() + 300;
 }
 
+static void l2tun_update_peer_active(const char *ip, bool active)
+{
+	DIR *d = opendir("/sys/class/net");
+	if (!d) return;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strncmp(ent->d_name, "l2tun", 5) != 0)
+			continue;
+		for (int idx = 0; idx < 2; idx++) {
+			char path[160], line[512];
+			snprintf(path, sizeof(path), "/sys/class/net/%s/peer%d", ent->d_name, idx);
+			FILE *f = fopen(path, "r");
+			if (!f) continue;
+			if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
+			fclose(f);
+			char *dst = strstr(line, "dstip=");
+			if (!dst) continue;
+			dst += 6;
+			char peer[128];
+			size_t n = 0;
+			while (dst[n] && dst[n] != ' ' && dst[n] != '\n' && n + 1 < sizeof(peer)) {
+				peer[n] = dst[n];
+				n++;
+			}
+			peer[n] = 0;
+			if (strcmp(peer, ip) != 0)
+				continue;
+			char *act = strstr(line, "active=");
+			if (!act) continue;
+			act[7] = active ? '1' : '0';
+			f = fopen(path, "w");
+			if (f) {
+				fputs(line, f);
+				fclose(f);
+			}
+		}
+	}
+	closedir(d);
+}
+
 static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 {
 	if (s->local_state == new_state)
@@ -536,6 +576,8 @@ static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 	fprintf(stderr, "bfd peer %s state %s -> %s\n", ip,
 		bfd_state_name(s->local_state), bfd_state_name(new_state));
 	s->local_state = new_state;
+	/* Gate the l2tun dual-peer source-MAC hash on BFD liveness. */
+	l2tun_update_peer_active(ip, new_state == BFD_STATE_UP);
 }
 
 static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
