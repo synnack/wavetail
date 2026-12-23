@@ -27,7 +27,7 @@ fn rdtsc() -> u64 {
     0
 }
 
-const FLEET_KDL: &str = include_str!("../../ansible/files/fleet.kdl");
+const FLEET_KDL: &str = include_str!("../../tests/fixtures/fleet.kdl");
 
 fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
     // Warm up caches / branch predictors and calibrate iteration count.

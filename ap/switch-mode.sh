@@ -1,17 +1,16 @@
 #!/bin/sh
-# switch-mode.sh <mode> — set tunnel-mode on all profiles in fleet.kdl,
-# push to both controllers, reload ctl0 (reconcile + agent desired-state
-# update). Waits for the agent to apply.
+# switch-mode.sh <mode> — set tunnel-mode on all profiles through wifictl,
+# commit via the controller API (peer sync + tunnel reconcile + agent
+# desired-state update). Waits for the agent to apply.
 MODE="$1"
-F=/home/wilco/src/wificontroller/ansible/files/fleet.kdl
-SED="s/tunnel-mode=\"[^\"]*\"/tunnel-mode=\"$MODE\"/g"
-sed -i "$SED" "$F"
-for ctl in 10.255.5.44; do
-  cat "$F" | timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new root@$ctl "cat > /etc/wifictl/fleet.kdl && echo fleet-pushed" 2>&1 | tail -1
-done
-# reload ctl0: re-reads fleet, updates the store, reconciles tunnels, and
-# the AP's agent picks up the new desired state on its next poll (~30s)
-timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new root@10.255.5.44 "wifictl reload 2>&1 | head -1" 2>&1 | head -2
+CTL="${CTL:-10.255.5.44}"
+timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new root@$CTL "
+  tmp=\$(mktemp);
+  wifictl show configuration > \$tmp;
+  sed -i 's/tunnel-mode \"[^\"]*\"/tunnel-mode \"$MODE\"/g' \$tmp;
+  wifictl load override \$tmp && wifictl commit;
+  rm -f \$tmp
+" 2>&1 | tail -2
 echo "waiting 45s for agent to apply $MODE..."
 sleep 90
 timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/opencode/known_hosts root@10.255.5.36 "logread | grep 'tunnel mode set' | tail -1; ip -br addr show br100" 2>&1 | head -3

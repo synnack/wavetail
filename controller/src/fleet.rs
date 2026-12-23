@@ -1667,7 +1667,7 @@ ap "a2" {
 
     #[test]
     fn dev_fleet_defines_modes_and_enterprise_per_radio() {
-        let text = include_str!("../../ansible/files/fleet.kdl");
+        let text = include_str!("../../tests/fixtures/fleet.kdl");
         let fleet: FleetConfig = parse_kdl(text).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let group = fleet.groups.get("dev-multimode").unwrap();

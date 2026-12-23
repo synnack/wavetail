@@ -275,7 +275,7 @@ fn agent_enables_flow_offloading_by_default() {
     assert!(src.contains("firewall.@defaults[0].flow_offloading=1"));
     assert!(src.contains("firewall.@defaults[0].flow_offloading_hw=1"));
     assert!(src.contains("/etc/init.d/firewall restart"), "fw4 must reload after changing defaults");
-    let fleet = include_str!("../../ansible/files/fleet.kdl");
+    let fleet = include_str!("../../tests/fixtures/fleet.kdl");
     assert!(
         !fleet.contains("flow_offloading"),
         "flow offloading is an AP default, not fleet.toml user policy"
