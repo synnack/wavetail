@@ -198,6 +198,9 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
         ("GET", "/v1/state/users") => {
             response("200 OK", &crate::users::users_json(store, now_ms()))
         }
+        ("GET", "/v1/state/aps") => {
+            response("200 OK", &crate::users::aps_json(store, now_ms()))
+        }
         ("GET", "/v1/state/snapshot") => {
             let updates = store.snapshot(now_ms());
             response("200 OK", &serde_json::json!({"updates": updates}))

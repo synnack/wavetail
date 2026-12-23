@@ -3194,6 +3194,35 @@ pub fn handle_eapol(
             }
         });
         store_tk(store, &client, &bssid, &ssid, true, &tk, suite);
+        // Attach AP identity and band so central user/AP tables can attribute
+        // this client even before an IP binding is reported.
+        store.set_local(
+            StateKey::UserField { client: client.clone(), field: "ap".into() },
+            serde_json::json!(ap_cn),
+            Some(now + 24 * 3600 * 1000),
+        );
+        let band = store
+            .snapshot(now)
+            .into_iter()
+            .find_map(|u| match u.key {
+                StateKey::UserField { client: ref c, ref field }
+                    if c == &format!("ap:{ap_cn}") && field.starts_with("profile:") =>
+                {
+                    if u.value.get("ssid").and_then(|v| v.as_str()) == Some(ssid.as_str()) {
+                        u.value.get("band").and_then(|v| v.as_str()).map(String::from)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+        if let Some(band) = band {
+            store.set_local(
+                StateKey::UserField { client, field: "band".into() },
+                serde_json::json!(band),
+                Some(now + 24 * 3600 * 1000),
+            );
+        }
         return Ok(report(true, "ptk derived and tk stored"));
     }
 

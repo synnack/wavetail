@@ -17,6 +17,7 @@ pub struct UserRow {
     pub mac: String,
     pub user: Option<String>,
     pub ssid: Option<String>,
+    pub band: Option<String>,
     pub vlan: Option<u32>,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -40,15 +41,22 @@ fn is_mac(s: &str) -> bool {
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
     let mut fields: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
-    let mut profiles: HashMap<String, Vec<(String, Option<u32>)>> = HashMap::new();
+    let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>)>> = HashMap::new();
+    let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(ap) = client.strip_prefix("ap:") {
+                if field == "pair" {
+                    if let Ok(p) = serde_json::from_value::<Vec<String>>(u.value.clone()) {
+                        pairs.insert(ap.to_string(), p);
+                    }
+                }
                 if field.starts_with("profile:") {
                     let ssid = u.value.get("ssid").and_then(|v| v.as_str()).map(String::from);
                     let vlan = u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u32);
+                    let band = u.value.get("band").and_then(|v| v.as_str()).map(String::from);
                     if let Some(ssid) = ssid {
-                        profiles.entry(ap.to_string()).or_default().push((ssid, vlan));
+                        profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band));
                     }
                 }
                 continue;
@@ -79,12 +87,26 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let assoc_ms = tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
         let radius = f.get("radius_session");
         let user = radius.and_then(|v| v.get("user")).and_then(|v| v.as_str()).map(String::from);
-        let ap = str_field("ap");
+        let mut ap = str_field("ap");
+        if ap.is_none() {
+            if let Some(ssid) = &tk_ssid {
+                let matches: Vec<&String> = profiles
+                    .iter()
+                    .filter(|(_, list)| list.iter().any(|(s, _, _)| s == ssid))
+                    .map(|(ap, _)| ap)
+                    .collect();
+                if matches.len() == 1 {
+                    ap = Some(matches[0].clone());
+                }
+            }
+        }
+        let mut band = str_field("band");
         let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(|v| v.as_u64()).map(|v| v as u32);
-        if vlan.is_none() {
-            if let (Some(ap), Some(ssid)) = (&ap, &tk_ssid) {
-                if let Some(list) = profiles.get(ap) {
-                    vlan = list.iter().find(|(s, _)| s == ssid).and_then(|(_, v)| *v);
+        if let (Some(ap), Some(ssid)) = (&ap, &tk_ssid) {
+            if let Some(list) = profiles.get(ap) {
+                if let Some((_, v, b)) = list.iter().find(|(s, _, _)| s == ssid) {
+                    if vlan.is_none() { vlan = *v; }
+                    if band.is_none() { band = b.clone(); }
                 }
             }
         }
@@ -98,15 +120,21 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             (Some(a), Some(t)) if t >= a => Some(t - a),
             _ => None,
         };
+        let owner = str_field("owner").or_else(|| {
+            let ap = ap.as_ref()?;
+            let pair = pairs.get(ap)?;
+            crate::ha::select_owner(pair, &mac).ok().map(|s| s.to_string())
+        });
         rows.push(UserRow {
             mac,
             user,
             ssid: tk_ssid,
+            band,
             vlan,
             ipv4: str_field("ipv4"),
             ipv6: str_field("ipv6"),
             ap,
-            owner: str_field("owner"),
+            owner,
             suite,
             tk: tk_hex,
             assoc_ms,
@@ -123,6 +151,79 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
 
 pub fn users_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
     serde_json::json!({ "users": build_users(store, at_ms) })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApRow {
+    pub name: String,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub clients_2g: u32,
+    pub clients_5g: u32,
+    pub clients_6g: u32,
+    pub total_clients: u32,
+}
+
+pub fn build_aps(store: &StateStore, at_ms: u64) -> Vec<ApRow> {
+    let snap = store.snapshot(at_ms);
+    let mut info: HashMap<String, (Option<String>, Option<String>, bool, bool)> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            let Some(name) = client.strip_prefix("ap:") else { continue };
+            let ent = info.entry(name.to_string()).or_insert((None, None, false, false));
+            match field.as_str() {
+                "endpoint" => ent.1 = u.value.as_str().map(String::from),
+                "fleet" => ent.2 = true,
+                "ap_info" => {
+                    if let Some(m) = u.value.get("model").and_then(|v| v.as_str()) {
+                        ent.0 = Some(m.to_string());
+                    }
+                    if u.value.get("radios").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+                        ent.3 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let users = build_users(store, at_ms);
+    let mut out = Vec::new();
+    for (name, (model, endpoint, has_fleet, has_radios)) in info {
+        if !(has_fleet || endpoint.is_some() || has_radios) {
+            continue;
+        }
+        let mut c2 = 0;
+        let mut c5 = 0;
+        let mut c6 = 0;
+        let mut total = 0;
+        for u in &users {
+            if u.tk.is_none() || u.ap.as_deref() != Some(name.as_str()) {
+                continue;
+            }
+            total += 1;
+            match u.band.as_deref() {
+                Some("2g") => c2 += 1,
+                Some("5g") => c5 += 1,
+                Some("6g") => c6 += 1,
+                _ => {}
+            }
+        }
+        out.push(ApRow {
+            name,
+            model,
+            endpoint,
+            clients_2g: c2,
+            clients_5g: c5,
+            clients_6g: c6,
+            total_clients: total,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn aps_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
+    serde_json::json!({ "aps": build_aps(store, at_ms) })
 }
 
 #[cfg(test)]
@@ -182,5 +283,30 @@ mod tests {
         assert_eq!(rows[0].ipv4_ms, None);
         assert_eq!(rows[0].ipv6_ms, None);
         assert!(rows[0].user.is_none());
+    }
+
+    #[test]
+    fn aps_table_lists_ap_model_endpoint_and_per_radio_clients() {
+        let store = StateStore::new("controller0");
+        put(&store, "ap:u6plus-01", "endpoint", json!("10.255.5.43"));
+        put(&store, "ap:u6plus-01", "pair", json!(["controller0", "controller1"]));
+        put(&store, "ap:u6plus-01", "fleet", json!({"groups": ["dev-multimode"]}));
+        put(&store, "ap:u6plus-01", "ap_info", json!({"model": "Ubiquiti UniFi 6 Plus", "radios": [{"phy": "phy0"}]}));
+        put(&store, "ap:u6plus-01", "profile:wifictl_2g_102", json!({"ssid": "wifictl-gre-2g", "band": "2g", "vlan": 102}));
+        put(&store, "ap:u6plus-01", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "band": "5g", "vlan": 102}));
+        let m1 = "02:00:00:00:00:01";
+        put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wifictl-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
+        let m2 = "02:00:00:00:00:02";
+        put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wifictl-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
+        let rows = build_aps(&store, 10_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "u6plus-01");
+        assert_eq!(rows[0].model.as_deref(), Some("Ubiquiti UniFi 6 Plus"));
+        assert_eq!(rows[0].endpoint.as_deref(), Some("10.255.5.43"));
+        assert_eq!(rows[0].clients_2g, 1);
+        assert_eq!(rows[0].clients_5g, 1);
+        assert_eq!(rows[0].total_clients, 2);
+        let users = build_users(&store, 10_000);
+        assert!(users.iter().all(|u| u.owner.is_some()));
     }
 }

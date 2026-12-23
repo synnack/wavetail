@@ -33,6 +33,7 @@ fn usage() -> ! {
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
            show users [prefix] [--tk]      central STA/user table (TK hidden by default)\n\
+           show aps [prefix]               AP model, endpoint and clients per radio\n\
            set <path> <value>              set candidate value, preserving comments/order\n\
            delete <path>                   delete candidate path, preserving comments/order\n\
            load override <file>            replace candidate from file\n\
@@ -121,7 +122,7 @@ const AP_PROPS: &[&str] = &[
 ];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps"];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
@@ -439,7 +440,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
-        ["show"] => "show configuration | show candidate | show diff | show users [prefix] [--tk]  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
+        ["show"] => "show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix]  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
         ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650, set radio-profile 5g-default channel 36)".into(),
         ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
@@ -550,6 +551,76 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
         out.push('\n');
     }
     out
+}
+
+fn render_aps_table(aps: &[serde_json::Value]) -> String {
+    let headers: Vec<String> = ["AP", "MODEL", "ENDPOINT", "2G", "5G", "6G", "TOTAL"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for a in aps {
+        let s = |k: &str| a.get(k).and_then(|v| v.as_str()).map(String::from);
+        let n = |k: &str| a.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        rows.push(vec![
+            s("name").unwrap_or_default(),
+            s("model").unwrap_or_else(|| "-".into()),
+            s("endpoint").unwrap_or_else(|| "-".into()),
+            n("clients_2g").unwrap_or_else(|| "0".into()),
+            n("clients_5g").unwrap_or_else(|| "0".into()),
+            n("clients_6g").unwrap_or_else(|| "0".into()),
+            n("total_clients").unwrap_or_else(|| "0".into()),
+        ]);
+    }
+    if rows.is_empty() {
+        return "(none)\n".into();
+    }
+    let cols = headers.len();
+    let mut widths = vec![0usize; cols];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        let mut out = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 { out.push_str(" │ "); }
+            out.push_str(c);
+            for _ in 0..widths[i].saturating_sub(c.chars().count()) { out.push(' '); }
+        }
+        out
+    };
+    let mut out = String::new();
+    out.push_str(&fmt_row(&headers));
+    out.push('\n');
+    for i in 0..cols {
+        if i > 0 { out.push_str("─┼─"); }
+        for _ in 0..widths[i] { out.push('─'); }
+    }
+    out.push('\n');
+    for row in &rows {
+        out.push_str(&fmt_row(row));
+        out.push('\n');
+    }
+    out
+}
+
+async fn aps_table(cfg: &CliConfig, prefix: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/aps", None).await?;
+    let mut aps: Vec<serde_json::Value> = v["aps"].as_array().cloned().unwrap_or_default();
+    if let Some(prefix) = prefix {
+        aps.retain(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.starts_with(prefix))
+                .unwrap_or(false)
+        });
+    }
+    Ok(render_aps_table(&aps))
 }
 
 async fn users_table(
@@ -919,7 +990,13 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     let (prefix, include_tk) = parse_users_args(tail)?;
                     Ok(CommandOutput::plain(users_table(cfg, prefix, include_tk).await?))
                 }
-                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk]".into()),
+                [a, tail @ ..] if a == "aps" => {
+                    if tail.len() > 1 {
+                        return Err("usage: show aps [name-prefix]".into());
+                    }
+                    Ok(CommandOutput::plain(aps_table(cfg, tail.first().map(|s| s.as_str())).await?))
+                }
+                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix]".into()),
             }
         }
         "configure" => {
@@ -1902,6 +1979,28 @@ ap "ap1" {
         assert!(shown.contains("aabbccddeeff00112233445566778899"), "{shown}");
         assert_eq!(render_users_table(&[], false), "(none)\n");
         assert_eq!(parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(), (Some("02:00"), true));
+    }
+
+    #[test]
+    fn renders_aps_table_with_per_radio_counts() {
+        let aps = vec![serde_json::json!({
+            "name": "u6plus-01",
+            "model": "Ubiquiti UniFi 6 Plus",
+            "endpoint": "10.255.5.43",
+            "clients_2g": 1,
+            "clients_5g": 2,
+            "clients_6g": 0,
+            "total_clients": 3
+        })];
+        let out = render_aps_table(&aps);
+        assert!(out.contains("AP"), "{out}");
+        assert!(out.contains("MODEL"), "{out}");
+        assert!(out.contains("ENDPOINT"), "{out}");
+        assert!(out.contains("u6plus-01"), "{out}");
+        assert!(out.contains("Ubiquiti UniFi 6 Plus"), "{out}");
+        assert!(out.contains("10.255.5.43"), "{out}");
+        assert!(out.contains("TOTAL"), "{out}");
+        assert_eq!(render_aps_table(&[]), "(none)\n");
     }
 
     #[test]
