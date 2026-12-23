@@ -295,6 +295,26 @@ fn arp_request(sender_mac: [u8; 6], sender_ip: [u8; 4], target_ip: [u8; 4]) -> V
     f
 }
 
+fn mdns_frame(src_mac: [u8; 6], dst_mac: [u8; 6], dport: u16) -> Vec<u8> {
+    let mut f = vec![0u8; 14 + 20 + 8 + 12];
+    f[0..6].copy_from_slice(&dst_mac);
+    f[6..12].copy_from_slice(&src_mac);
+    f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut f[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&((20 + 8 + 12) as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&[10, 255, 100, 10]);
+    ip[16..20].copy_from_slice(&[224, 0, 0, 251]);
+    let udp = &mut ip[20..];
+    udp[0..2].copy_from_slice(&dport.to_be_bytes());
+    udp[2..4].copy_from_slice(&dport.to_be_bytes());
+    udp[4..6].copy_from_slice(&((8 + 12) as u16).to_be_bytes());
+    udp[8..].copy_from_slice(b"mdns-payload");
+    f
+}
+
 fn ns_frame(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
     let mut f = Vec::new();
     f.extend_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
@@ -653,6 +673,75 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     set_client_ip(&store, mac_s, "ap1", 101, Some("10.255.101.201"), None);
     no_wired.sync();
     assert!(no_wired.clear().is_empty(), "missing wired VLAN port must skip announcement");
+}
+
+#[test]
+fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac1_s = "02:00:00:00:00:01";
+    let mac2_s = "02:00:00:00:00:02";
+    set_client_ip(&store, mac1_s, "ap1", 100, Some("10.255.100.201"), None);
+    set_client_ip(&store, mac2_s, "ap1", 100, Some("10.255.100.202"), None);
+    for mac in [mac1_s, mac2_s] {
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "owner".into() },
+            serde_json::json!("controller0"),
+            None,
+        );
+    }
+    store.set_local(
+        StateKey::UserField { client: mac1_s.into(), field: "band".into() },
+        serde_json::json!("5g"),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac2_s.into(), field: "band".into() },
+        serde_json::json!("2g"),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+        serde_json::json!({
+            "mdns_wireless_to_wired": true,
+            "mdns_wired_to_wireless": {"2g": false, "5g": true, "6g": false},
+            "mdns_wireless_to_wireless": {"2g": false, "5g": true, "6g": false},
+        }),
+        None,
+    );
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mac1 = mac_bytes(mac1_s);
+    let mac2 = mac_bytes(mac2_s);
+    // Populate client_ifaces for mac2.
+    let arp = arp_request(mac2, [10, 255, 100, 202], [10, 255, 100, 1]);
+    let _ = sim.client("tun2", 100, &arp);
+    let mdns_dst = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
+    // Wireless (5g) -> wired + wireless peer on same AP/VLAN.
+    let m = mdns_frame(mac1, mdns_dst, 5353);
+    let caps = sim.client("tun1", 100, &m);
+    assert!(caps.iter().any(|(i, f)| i == "router0" && &f[6..12] == &mac1));
+    assert!(caps.iter().any(|(i, f)| i == "tun2" && &f[0..6] == &mac2));
+    // Wired -> wireless only for 5g target (mac1), not 2g target (mac2).
+    let wired_m = mdns_frame([0x02, 0, 0, 0, 0, 0xfe], mdns_dst, 5353);
+    let caps = sim.router(100, &wired_m);
+    assert!(caps.iter().any(|(i, f)| i == "tun1" && &f[0..6] == &mac1));
+    assert!(!caps.iter().any(|(i, _)| i == "tun2"));
+    // SSDP (port 1900) is never relayed.
+    let ssdp = mdns_frame(mac1, [0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa], 1900);
+    assert!(sim.client("tun1", 100, &ssdp).is_empty());
+    // Policy off by default: no relay without the fleet whitelist.
+    let store2 = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store2, &["controller0", "controller1"]);
+    set_pair(&store2, "ap1", &["controller0", "controller1"]);
+    set_client_ip(&store2, mac1_s, "ap1", 100, Some("10.255.100.201"), None);
+    store2.set_local(
+        StateKey::UserField { client: mac1_s.into(), field: "owner".into() },
+        serde_json::json!("controller0"),
+        None,
+    );
+    let mut sim2 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store2.clone());
+    assert!(sim2.client("tun1", 100, &mdns_frame(mac1, mdns_dst, 5353)).is_empty());
 }
 
 #[test]

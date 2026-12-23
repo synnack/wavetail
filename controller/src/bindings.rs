@@ -163,6 +163,7 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("l2tun_available"), "tunnel-setup must probe l2tun");
     assert!(script.contains("l2tun_dev"), "tunnel-setup must configure l2tun");
+    assert!(script.contains("l2tun_peer_matches"), "tunnel-setup must preserve live BFD peer active state");
     assert!(script.contains("l2tun${vid}"), "per-VLAN l2tun device missing");
     assert!(script.contains("decap"), "decap netdev wiring missing");
     assert!(script.contains("echo wifictl0 > \"/sys/class/net/l2tun${vid}/inject\""),
@@ -188,6 +189,10 @@ fn controller_retries_tunnel_reconcile_after_boot() {
     let bin = include_str!("bin/wifictl-controller.rs");
     assert!(bin.contains("tunnel_reconciled"), "boot-time tunnel reconcile retry missing");
     assert!(bin.contains("!tick_reconciled.load"), "reconcile must retry until LAN IP is ready");
+    assert!(bin.contains("check_uplink_health"),
+            "controller uplink health monitor missing");
+    assert!(include_str!("../src/api.rs").contains("controller_uplinks"),
+            "desired state must propagate controller uplink health");
 }
 
 #[test]
@@ -385,10 +390,36 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("/v1/agent/client"), "client association endpoint missing");
     assert!(src.contains("/v1/agent/bfd"), "BFD health endpoint missing");
     assert!(src.contains("bfd_open(AF_INET6)"), "IPv6 BFD socket missing");
+    assert!(src.contains("BFD_STABILITY_MS") && src.contains("bfd_recompute_peers") &&
+            src.contains("controller_uplink_healthy") && src.contains("bfd_force_rebalance"),
+            "BFD failover sticky stability/upstream health gating missing");
+    assert!(src.contains("apply_controller_uplinks") && src.contains("controller_uplinks"),
+            "AP must consume controller uplink health map from desired state");
     assert!(src.contains("IPV6_V6ONLY"), "dual-stack BFD v6 socket must be v6only");
     assert!(src.contains("IPV6_UNICAST_HOPS"), "IPv6 BFD hop limit missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
     assert!(src.contains("hostport[0] == '['"), "bracketed IPv6 URL parse missing");
+}
+
+#[test]
+fn controller_keyed_uci_layer_is_wired() {
+    // The uci layer: desired-state `controller_keyed` -> UCI option -> mt76
+    // keyed param list -> authorize channel. All pieces must stay connected.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("controller_keyed"), "desired-state controller_keyed flag not read");
+    assert!(src.contains("wifictl_controller_keyed="),
+            "UCI option for the patched hostapd not written");
+    assert!(src.contains("wifictl_keyed_bssids"),
+            "mt76 keyed BSSID module param not written");
+    assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");
+    assert!(src.contains("run_authorize"), "authorize executor missing");
+    assert!(src.contains("wifictl_authorize"),
+            "ubus call for the patched hostapd authorize method missing");
+    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+    assert!(patch.contains("wifictl_controller_keyed"), "hostapd config option missing");
+    assert!(patch.contains("wifictl_authorize"), "hostapd ubus authorize method missing");
+    assert!(patch.contains("ap_sta_set_authorized(hapd, sta, 1)"),
+            "authorize must use the same call wpa_auth uses post-handshake");
 }
 
 #[test]

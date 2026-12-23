@@ -22,6 +22,7 @@ pub struct ClientBinding {
     pub ap: String,
     pub owner: String,
     pub vlan: Option<u16>,
+    pub band: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,31 @@ pub struct ClientOwnership {
     pub ap: String,
     pub owner: String,
     pub vlan: Option<u16>,
+    pub band: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MdnsPolicy {
+    pub wireless_to_wired: bool,
+    pub wired_to_wireless: [bool; 3],
+    pub wireless_to_wireless: [bool; 3],
+}
+
+impl MdnsPolicy {
+    fn band_idx(band: Option<&str>) -> Option<usize> {
+        match band {
+            Some("2g") => Some(0),
+            Some("5g") => Some(1),
+            Some("6g") => Some(2),
+            _ => None,
+        }
+    }
+    pub fn wired_allows(&self, band: Option<&str>) -> bool {
+        Self::band_idx(band).map(|i| self.wired_to_wireless[i]).unwrap_or(false)
+    }
+    pub fn wireless_allows(&self, band: Option<&str>) -> bool {
+        Self::band_idx(band).map(|i| self.wireless_to_wireless[i]).unwrap_or(false)
+    }
 }
 
 /// Wired-side announcement to emit when this controller becomes the active
@@ -53,6 +79,7 @@ pub struct ProxyEngine {
     tunnel_healthy: HashMap<(String, String), bool>,
     pub ra_cache: RaCache,
     pub ra_scheduler: RaRelayScheduler,
+    mdns_policies: HashMap<String, MdnsPolicy>,
     pending_announcements: Vec<OwnershipAnnouncement>,
 }
 
@@ -69,6 +96,7 @@ impl ProxyEngine {
             tunnel_healthy: HashMap::new(),
             ra_cache: RaCache::default(),
             ra_scheduler: RaRelayScheduler::new(ra_interval_ms),
+            mdns_policies: HashMap::new(),
             pending_announcements: Vec::new(),
         }
     }
@@ -92,6 +120,7 @@ impl ProxyEngine {
         let mut tunnel = HashMap::new();
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
         let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
+        let mut mdns_policies: HashMap<String, MdnsPolicy> = HashMap::new();
         let mut synced_ra: Vec<RaCacheEntry> = Vec::new();
         for u in &snap {
             if let crate::StateKey::UserField { client, field } = &u.key {
@@ -118,10 +147,25 @@ impl ProxyEngine {
                         if let Some(h) = u.value.as_bool() {
                             tunnel.insert((ap.to_string(), ctl.to_string()), h);
                         }
+                    } else if field == "fleet" {
+                        let mut pol = MdnsPolicy::default();
+                        pol.wireless_to_wired = u.value.get("mdns_wireless_to_wired")
+                            .and_then(|v| v.as_bool()).unwrap_or(false);
+                        for (i, b) in ["2g", "5g", "6g"].iter().enumerate() {
+                            pol.wired_to_wireless[i] = u.value
+                                .get("mdns_wired_to_wireless")
+                                .and_then(|v| v.get(*b))
+                                .and_then(|v| v.as_bool()).unwrap_or(false);
+                            pol.wireless_to_wireless[i] = u.value
+                                .get("mdns_wireless_to_wireless")
+                                .and_then(|v| v.get(*b))
+                                .and_then(|v| v.as_bool()).unwrap_or(false);
+                        }
+                        mdns_policies.insert(ap.to_string(), pol);
                     }
                 } else if matches!(
                     field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan"
+                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band"
                 ) {
                     clients
                         .entry(client.clone())
@@ -137,6 +181,7 @@ impl ProxyEngine {
         }
         self.upstream_healthy = upstream;
         self.tunnel_healthy = tunnel;
+        self.mdns_policies = mdns_policies;
 
         let mut new_by_ip = HashMap::new();
         let mut new_by_mac = HashMap::new();
@@ -160,7 +205,8 @@ impl ProxyEngine {
                 .get("vlan")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u16::try_from(v).ok());
-            let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan };
+            let band = fields.get("band").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
             new_owners.insert(mac, own);
             new_known.insert(mac);
             let mut ips = Vec::new();
@@ -170,7 +216,7 @@ impl ProxyEngine {
                 }
             }
             for ip in ips {
-                let b = ClientBinding { mac, ip, ap: ap.clone(), owner: owner.clone(), vlan };
+                let b = ClientBinding { mac, ip, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
                 new_by_ip.insert(ip, b.clone());
                 new_by_mac.insert(mac, b);
             }
@@ -236,6 +282,7 @@ impl ProxyEngine {
             ap: binding.ap.clone(),
             owner: binding.owner.clone(),
             vlan: binding.vlan,
+            band: binding.band.clone(),
         };
         self.known_macs.insert(binding.mac);
         self.owners.insert(binding.mac, own);
@@ -345,6 +392,37 @@ impl ProxyEngine {
         self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
 
+    /// mDNS policy: wireless client -> wired uplink allowed for its AP/group.
+    pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6]) -> bool {
+        let Some(b) = self.by_mac.get(mac) else { return false };
+        if !self.should_proxy_client(b) { return false; }
+        self.mdns_policies.get(&b.ap).map(|p| p.wireless_to_wired).unwrap_or(false)
+    }
+
+    /// mDNS policy: wireless -> wireless targets on the same AP/VLAN for the
+    /// source client's radio whitelist.
+    pub fn mdns_wireless_to_wireless_targets(&self, src_mac: &[u8; 6]) -> Vec<[u8; 6]> {
+        let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
+        if !self.should_proxy_client(src) { return Vec::new(); }
+        let Some(pol) = self.mdns_policies.get(&src.ap) else { return Vec::new() };
+        if !pol.wireless_allows(src.band.as_deref()) { return Vec::new(); }
+        self.by_mac.values()
+            .filter(|b| b.mac != src.mac && b.ap == src.ap && b.vlan == src.vlan &&
+                    self.should_proxy_client(b))
+            .map(|b| b.mac)
+            .collect()
+    }
+
+    /// mDNS policy: wired -> wireless targets on a VLAN, per target radio.
+    pub fn mdns_wired_to_wireless_targets(&self, vlan: u16) -> Vec<[u8; 6]> {
+        self.by_mac.values()
+            .filter(|b| b.vlan == Some(vlan) && self.should_proxy_client(b))
+            .filter(|b| self.mdns_policies.get(&b.ap)
+                .map(|p| p.wired_allows(b.band.as_deref())).unwrap_or(false))
+            .map(|b| b.mac)
+            .collect()
+    }
+
     /// Handle an incoming Ethernet ARP request and optionally return a
     /// unicast ProxyARP reply.
     pub fn handle_arp(&self, frame: &[u8]) -> Option<Vec<u8>> {
@@ -447,6 +525,7 @@ mod tests {
             ap: ap.into(),
             owner: owner.into(),
             vlan: None,
+            band: None,
         }
     }
 
@@ -538,6 +617,7 @@ mod tests {
             ap: "ap1".into(),
             owner: "controller0".into(),
             vlan: None,
+            band: None,
         });
         e.set_upstream_health("controller0", true);
         let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];

@@ -385,6 +385,16 @@ neigh_mac() {
 # Configure a lean L2 fast-path tunnel netdev.  peer0 is the active
 # controller; peer1 is configured as standby (set active=1 for L2-hash
 # active/active dual-tunnel operation).
+l2tun_peer_matches() {
+    local path="$1" expected="$2" old old_n exp_n
+    [ -r "$path" ] || return 1
+    old=$(cat "$path" 2>/dev/null) || return 1
+    [ "$old" = "$expected" ] && return 0
+    old_n=$(printf '%s\n' "$old" | sed 's/ active=[01]//')
+    exp_n=$(printf '%s\n' "$expected" | sed 's/ active=[01]//')
+    [ "$old_n" = "$exp_n" ]
+}
+
 l2tun_dev() {
     local dev="$1" mode="$2" key="$3" vni="$4" ctl1="$5" ctl2="$6"
     local srcmac mac1 mac2 line
@@ -398,7 +408,8 @@ l2tun_dev() {
     else
         line="mode=gre active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 key=$key"
     fi
-    echo "$line" > "/sys/class/net/$dev/peer0" || return 1
+    l2tun_peer_matches "/sys/class/net/$dev/peer0" "$line" || \
+        echo "$line" > "/sys/class/net/$dev/peer0" || return 1
     if [ -n "$ctl2" ]; then
         mac2=$(neigh_mac "$ctl2")
         if [ -n "$mac2" ]; then
@@ -407,7 +418,8 @@ l2tun_dev() {
             else
                 line="mode=gre active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 key=$key"
             fi
-            echo "$line" > "/sys/class/net/$dev/peer1" 2>/dev/null || true
+            l2tun_peer_matches "/sys/class/net/$dev/peer1" "$line" || \
+                echo "$line" > "/sys/class/net/$dev/peer1" 2>/dev/null || true
         fi
     fi
     ip link set "$dev" up

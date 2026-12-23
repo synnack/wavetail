@@ -57,6 +57,15 @@ struct ClientAssocRequest {
     band: Option<String>,
     #[serde(default)]
     ssid: Option<String>,
+    /// BSS netdev the client associated on (keyed-M1 trigger + attribution).
+    #[serde(default)]
+    iface: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyedBssReport {
+    ifname: String,
+    mac: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,11 +281,25 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let mut profiles: Vec<serde_json::Value> = Vec::new();
             let mut ap_info = serde_json::Value::Null;
             let mut all_vlans: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+            let mut controller_ips: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut controller_health: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
                     if let Some(vid) = c.strip_prefix("vlan:") {
                         if field == "config" {
                             all_vlans.insert(vid.to_string(), update.value.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(cid) = c.strip_prefix("controller:") {
+                        if field == "local_ip" {
+                            if let Some(ip) = update.value.as_str() {
+                                controller_ips.insert(cid.to_string(), ip.to_string());
+                            }
+                        } else if field == "uplink" {
+                            if let Some(h) = update.value.as_bool() {
+                                controller_health.insert(cid.to_string(), h);
+                            }
                         }
                         continue;
                     }
@@ -310,6 +333,27 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     at,
                 )
                 .unwrap_or(serde_json::Value::Null);
+            // Clients with a KCK-verified TK: the agent authorizes these on
+            // its controller-keyed BSSes (MAC→BSS mapping is agent-side).
+            let authorize: Vec<serde_json::Value> = store
+                .snapshot(at)
+                .into_iter()
+                .filter(|u| {
+                    matches!(&u.key, StateKey::UserField { field, .. } if field == "tk")
+                        && u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false)
+                })
+                .map(|u| {
+                    let StateKey::UserField { client, .. } = u.key else {
+                        unreachable!()
+                    };
+                    serde_json::json!({ "mac": client })
+                })
+                .collect();
+            let mut controller_uplinks = serde_json::Map::new();
+            for (cid, ip) in &controller_ips {
+                let healthy = controller_health.get(cid).copied().unwrap_or(true);
+                controller_uplinks.insert(ip.clone(), serde_json::json!(healthy));
+            }
             let mut used_vlans = serde_json::Map::new();
             for p in &profiles {
                 if let Some(vid) = p.get("vlan").and_then(|v| v.as_u64()) {
@@ -362,6 +406,12 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "basic_rate_5g": basic_rate_5g,
                     "mtu": mtu,
                     "uci": extra_uci,
+                    // Controller-keyed BSSes: clients whose PTK was verified
+                    // (KCK MIC) and whose TK is live. The agent filters these
+                    // to its own keyed BSSes and sets the mac80211 authorized
+                    // flag via the patched hostapd's ubus method.
+                    "authorize": authorize,
+                    "controller_uplinks": controller_uplinks,
                 }),
             )
         }
@@ -558,7 +608,53 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     expires,
                 );
             }
-            response("200 OK", &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner}))
+            // Controller-keyed BSS: the controller is the authenticator.
+            // Association is the trigger to start the 4-way handshake with
+            // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
+            let mut m1_sent = false;
+            if let (Some(iface), Ok(client_mac)) = (&req.iface, crate::ha::parse_mac(&req.mac)) {
+                m1_sent = crate::ptk::handle_assoc_keyed(
+                    &store,
+                    cn,
+                    &client_mac,
+                    iface,
+                    now_ms(),
+                )
+                .map(|f| {
+                    crate::dataplane::send_raw_client_frame(f);
+                    true
+                })
+                .unwrap_or(false);
+            }
+            response(
+                "200 OK",
+                &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "m1_sent": m1_sent}),
+            )
+        }
+        ("POST", "/v1/agent/keyed") => {
+            // Agent reports its controller-keyed BSSes (ifname → BSS MAC)
+            // after each desired-state apply. Drives the M1/M3 triggers.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: Vec<KeyedBssReport> = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let mut map = serde_json::Map::new();
+            for b in req {
+                if crate::ha::parse_mac(&b.mac).is_err() {
+                    continue;
+                }
+                map.insert(b.ifname, serde_json::json!(b.mac));
+            }
+            let keyed_len = map.len();
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+                serde_json::Value::Object(map),
+                Some(now_ms().saturating_add(24 * 3600 * 1000)),
+            );
+            response("200 OK", &serde_json::json!({"ok": true, "keyed": keyed_len}))
         }
         ("POST", "/v1/agent/bfd") => {
             let Some(cn) = client_cn else {
@@ -1118,8 +1214,70 @@ mod desired_state_tests {
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
         let body = String::from_utf8_lossy(&resp);
         for needle in ["net1", "psk2", "hunter2", "default_radio0", "enabled"] {
-            assert!(body.contains(needle), "missing {needle} in {body}");
-        }
+            assert!(body.contains(needle), "missing {needle} in {body}");        }
+    }
+
+    #[tokio::test]
+    async fn desired_state_lists_kck_verified_clients_for_authorize() {
+        let store = StateStore::new("ctl");
+        // Verified TK for one client, unverified for another.
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": true, "suite": "ccmp"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:09".into(), field: "tk".into() },
+            serde_json::json!({"tk": "11".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": false, "suite": "ccmp"}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let authorize = json["authorize"].as_array().expect("authorize array");
+        let macs: Vec<&str> = authorize
+            .iter()
+            .filter_map(|m| m.get("mac").and_then(|m| m.as_str()))
+            .collect();
+        assert_eq!(macs, vec!["02:00:00:00:00:01"], "only KCK-verified clients authorize");
+    }
+
+    #[tokio::test]
+    async fn keyed_registry_stores_and_drives_m1() {
+        let store = StateStore::new("keyed-api");
+        // Register a keyed BSS.
+        let body = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", body, false, Some("cudy-00"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"), "keyed registry: {}", String::from_utf8_lossy(&resp));
+        // Associate: keyed BSS + PSK profile -> M1 injected (channel not
+        // initialized in tests: send_raw_client_frame no-ops) and reported.
+        store.set_local(
+            StateKey::UserField { client: "ap:cudy-00".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-keyed", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "keyed assoc must trigger M1: {json}");
+        // The M1 state is recorded for the M2 path.
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                crate::now_ms(),
+            )
+            .expect("m1 recorded");
+        assert_eq!(m1["bssid"], "02:00:00:00:00:02");
+        // Unkeyed AP: no M1.
+        let body = br#"{"mac":"02:00:00:00:00:09","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("u6plus-01"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false);
     }
 
     #[tokio::test]
@@ -1149,6 +1307,31 @@ mod desired_state_tests {
         assert!(body["vlans"].get("102").is_some());
         assert!(body["vlans"].get("999").is_none(), "unused VLANs must not leak to AP");
         assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn desired_includes_controller_uplink_health_by_ip() {
+        let store = StateStore::new("ctl");
+        for (cid, ip, healthy) in [
+            ("controller0", "10.255.5.44", false),
+            ("controller1", "10.255.5.45", true),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: format!("controller:{cid}"), field: "local_ip".into() },
+                serde_json::json!(ip),
+                None,
+            );
+            store.set_local(
+                StateKey::UserField { client: format!("controller:{cid}"), field: "uplink".into() },
+                serde_json::json!(healthy),
+                None,
+            );
+        }
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(body["controller_uplinks"]["10.255.5.44"], serde_json::json!(false));
+        assert_eq!(body["controller_uplinks"]["10.255.5.45"], serde_json::json!(true));
     }
 
     #[tokio::test]

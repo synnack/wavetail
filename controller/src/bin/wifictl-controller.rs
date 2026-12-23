@@ -45,6 +45,35 @@ fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
     Ok(toml::from_str(&text)?)
 }
 
+fn check_uplink_health() -> bool {
+    let carrier = std::fs::read_to_string("/sys/class/net/eth0/carrier")
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    if !carrier {
+        return false;
+    }
+    let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    if let Some(gw) = wifictl_core::ha::parse_default_gateway_v4(&v4) {
+        let ok = std::process::Command::new("ping")
+            .args(["-4", "-c", "1", "-W", "1", "-I", "eth0", &gw.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        return wifictl_core::ha::evaluate_uplink_health(carrier, true, ok);
+    }
+    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    if let Some(gw) = wifictl_core::ha::parse_default_gateway_v6(&v6) {
+        let ip6 = std::net::Ipv6Addr::from(gw).to_string();
+        let ok = std::process::Command::new("ping")
+            .args(["-6", "-c", "1", "-W", "1", "-I", "eth0", &ip6])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        return wifictl_core::ha::evaluate_uplink_health(carrier, true, ok);
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
@@ -71,6 +100,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         serde_json::json!(controllers),
         None,
     );
+    if let Some(local_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
+        store.set_local(
+            wifictl_core::StateKey::UserField {
+                client: format!("controller:{}", cfg.controller_id),
+                field: "local_ip".into(),
+            },
+            serde_json::json!(local_ip),
+            None,
+        );
+    }
     let git_mode = wifictl_core::config::GitMode::parse(cfg.git_mode.as_deref().unwrap_or("local"))?;
     let git_cfg = wifictl_core::config::GitConfig {
         dir: cfg.git_dir.clone(),
@@ -87,6 +126,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ));
     wifictl_core::dataplane::spawn(store.clone());
     wifictl_core::proxy_io::spawn(store.clone(), cfg.controller_id.clone(), 200_000);
+    {
+        let uplink_store = store.clone();
+        let cid = cfg.controller_id.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut consecutive_fail = 0u32;
+            let mut healthy = true;
+            loop {
+                tick.tick().await;
+                let ok = tokio::task::spawn_blocking(check_uplink_health)
+                    .await
+                    .unwrap_or(false);
+                if ok {
+                    consecutive_fail = 0;
+                    healthy = true;
+                } else {
+                    consecutive_fail = consecutive_fail.saturating_add(1);
+                    if consecutive_fail >= 3 {
+                        healthy = false;
+                    }
+                }
+                let key = wifictl_core::StateKey::UserField {
+                    client: format!("controller:{cid}"),
+                    field: "uplink".into(),
+                };
+                if uplink_store.get(&key, wifictl_core::now_ms()) != Some(serde_json::json!(healthy)) {
+                    uplink_store.set_local(key, serde_json::json!(healthy), None);
+                }
+            }
+        });
+    }
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);

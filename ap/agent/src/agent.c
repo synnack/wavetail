@@ -42,6 +42,80 @@ static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
 static void post_assoc(const char *ifname, const char *mac);
+static const char *json_get_string(json_object *obj, const char *key);
+/* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
+ * desired-state apply, used by the authorize path below. gtk[] holds the
+* group key delivered by the controller (M2 response) for the driver
+* install — pending the firmware test for whether it is needed at all. */
+static struct { char mac[18]; char ifname[32]; char gtk[33]; int gtk_kid; } g_keyed_map[16];
+static int g_keyed_n;
+
+/// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
+/// set the mac80211 authorized flag for controller-keyed STAs via the
+/// patched hostapd's ubus method (same call wpa_auth makes post-handshake).
+static void run_authorize(const char *resp)
+{
+	json_object *root, *arr;
+	if (!resp || !*resp)
+		return;
+	root = json_tokener_parse(resp);
+	if (!root)
+		return;
+	/* Group key delivery (rides the M2 response for keyed BSSes): store
+	 * in the keyed map; the actual nl80211 NEW_KEY install is pending the
+	 * mt7915 firmware test (does it pass up GTK-encrypted frames?). */
+	json_object *gtkobj;
+	if (json_object_object_get_ex(root, "gtk", &gtkobj) &&
+	    json_object_get_type(gtkobj) == json_type_object) {
+		const char *gmac = json_get_string(gtkobj, "bssid");
+		const char *gtk = json_get_string(gtkobj, "gtk");
+		json_object *kido = NULL;
+		int kid = 0;
+		if (json_object_object_get_ex(gtkobj, "key_index", &kido) && kido)
+			kid = json_object_get_int(kido);
+		if (gmac && gtk) {
+			for (int j = 0; j < g_keyed_n; j++) {
+				if (!strcasecmp(g_keyed_map[j].mac, gmac)) {
+					snprintf(g_keyed_map[j].gtk,
+						 sizeof(g_keyed_map[j].gtk), "%s", gtk);
+					g_keyed_map[j].gtk_kid = kid;
+					fprintf(stderr, "gtk stored for %s idx=%d (driver install pending)\n",
+						gmac, kid);
+					break;
+				}
+			}
+		}
+	}
+	if (json_object_object_get_ex(root, "authorize", &arr) &&
+	    json_object_get_type(arr) == json_type_array) {
+		size_t n = json_object_array_length(arr);
+		for (size_t i = 0; i < n; i++) {
+			json_object *e = json_object_array_get_idx(arr, i);
+			const char *mac = json_get_string(e, "mac");
+			if (!mac || !*mac)
+				continue;
+			for (int j = 0; j < g_keyed_n; j++) {
+				if (!strcasecmp(g_keyed_map[j].mac, mac)) {
+					char cmd[256];
+					/* Use the local canonical MAC (matched by
+					 * strcasecmp against the sysfs value), never
+					 * the controller-supplied string, in the
+					 * command line. */
+					snprintf(cmd, sizeof(cmd),
+						 "ubus call hostapd.%s wifictl_authorize '{\"addr\":\"%s\"}' 2>/dev/null",
+						 g_keyed_map[j].ifname, g_keyed_map[j].mac);
+					(void)system(cmd);
+					fprintf(stderr, "authorize %s on %s\n",
+						mac, g_keyed_map[j].ifname);
+					break;
+				}
+			}
+		}
+	}
+	json_object_put(root);
+}
+
+
 static void post_bfd_state(const char *ip, bool up);
 
 #define MAX_CLIENTS 512
@@ -495,6 +569,9 @@ struct bfd_session {
 	uint64_t last_rx_ms;
 	uint64_t next_tx_ms;
 	uint64_t last_report_ms;
+	bool effective_active;
+	bool ever_active;
+	uint64_t stable_since_ms;
 };
 
 static struct bfd_session g_bfd[BFD_MAX_SESSIONS];
@@ -504,6 +581,22 @@ static int g_bfd_fd6 = -1;
 static struct uloop_fd g_bfd_ufd4;
 static struct uloop_fd g_bfd_ufd6;
 static uint32_t g_bfd_disc_seq;
+#define BFD_STABILITY_MS 30000
+struct ctrl_uplink_health {
+	char ip[128];
+	bool healthy;
+};
+static struct ctrl_uplink_health g_ctrl_health[8];
+static int g_ctrl_health_n;
+
+static bool controller_uplink_healthy(const char *ip)
+{
+	for (int i = 0; i < g_ctrl_health_n; i++) {
+		if (!strcmp(g_ctrl_health[i].ip, ip))
+			return g_ctrl_health[i].healthy;
+	}
+	return true;
+}
 
 static uint32_t get_be32(const uint8_t *p)
 {
@@ -596,6 +689,77 @@ static void l2tun_update_peer_active(const char *ip, bool active)
 	closedir(d);
 }
 
+static void bfd_recompute_peers(void)
+{
+	uint64_t now = now_ms();
+	for (int i = 0; i < g_bfd_count; i++) {
+		struct bfd_session *s = &g_bfd[i];
+		char ip[INET6_ADDRSTRLEN];
+		bfd_peer_string(s, ip, sizeof(ip));
+		bool desired = s->local_state == BFD_STATE_UP &&
+			       controller_uplink_healthy(ip);
+		if (!desired) {
+			s->stable_since_ms = 0;
+			if (s->effective_active) {
+				s->effective_active = false;
+				l2tun_update_peer_active(ip, false);
+				post_bfd_state(ip, false);
+				s->last_report_ms = now;
+			}
+			continue;
+		}
+		if (s->effective_active)
+			continue;
+		if (!s->ever_active) {
+			s->effective_active = true;
+			s->ever_active = true;
+			s->stable_since_ms = 0;
+			l2tun_update_peer_active(ip, true);
+			post_bfd_state(ip, true);
+			s->last_report_ms = now;
+		} else if (s->stable_since_ms == 0) {
+			/* Recovered peer: hold sticky on the survivor for a
+			 * stability window before rehashing clients back. */
+			s->stable_since_ms = now;
+		} else if (now - s->stable_since_ms >= BFD_STABILITY_MS) {
+			s->effective_active = true;
+			s->stable_since_ms = 0;
+			l2tun_update_peer_active(ip, true);
+			post_bfd_state(ip, true);
+			s->last_report_ms = now;
+		}
+	}
+}
+
+static void bfd_force_rebalance(void)
+{
+	uint64_t now = now_ms();
+	for (int i = 0; i < g_bfd_count; i++) {
+		struct bfd_session *s = &g_bfd[i];
+		char ip[INET6_ADDRSTRLEN];
+		bfd_peer_string(s, ip, sizeof(ip));
+		bool desired = s->local_state == BFD_STATE_UP &&
+			       controller_uplink_healthy(ip);
+		if (desired) {
+			bool changed = !s->effective_active;
+			s->effective_active = true;
+			s->ever_active = true;
+			s->stable_since_ms = 0;
+			l2tun_update_peer_active(ip, true);
+			if (changed) {
+				post_bfd_state(ip, true);
+				s->last_report_ms = now;
+			}
+		} else if (s->effective_active) {
+			s->effective_active = false;
+			s->stable_since_ms = 0;
+			l2tun_update_peer_active(ip, false);
+			post_bfd_state(ip, false);
+			s->last_report_ms = now;
+		}
+	}
+}
+
 static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 {
 	if (s->local_state == new_state)
@@ -605,10 +769,9 @@ static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 	fprintf(stderr, "bfd peer %s state %s -> %s\n", ip,
 		bfd_state_name(s->local_state), bfd_state_name(new_state));
 	s->local_state = new_state;
-	/* Gate the l2tun dual-peer source-MAC hash on BFD liveness. */
-	l2tun_update_peer_active(ip, new_state == BFD_STATE_UP);
-	post_bfd_state(ip, new_state == BFD_STATE_UP);
-	s->last_report_ms = now_ms();
+	/* Gate l2tun peer active state on effective health (BFD + controller
+	 * uplink health + recovery stability hysteresis). */
+	bfd_recompute_peers();
 }
 
 static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
@@ -698,6 +861,7 @@ static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 static void bfd_tick(void)
 {
 	uint64_t now = now_ms();
+	bfd_recompute_peers();
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
 		uint32_t max_tx_usec = s->remote_tx_usec > 300000 ? s->remote_tx_usec : 300000;
@@ -714,7 +878,7 @@ static void bfd_tick(void)
 		if (s->last_report_ms == 0 || now - s->last_report_ms >= 10000) {
 			char ip[INET6_ADDRSTRLEN];
 			bfd_peer_string(s, ip, sizeof(ip));
-			post_bfd_state(ip, s->local_state == BFD_STATE_UP);
+			post_bfd_state(ip, s->effective_active);
 			s->last_report_ms = now;
 		}
 	}
@@ -779,6 +943,38 @@ static void bfd_init(void)
 
 static uint64_t g_last_profile_hash;
 static bool g_profile_checked;
+
+static void apply_controller_uplinks(json_object *root)
+{
+	json_object *obj = NULL;
+	if (!root || !json_object_object_get_ex(root, "controller_uplinks", &obj) ||
+	    !obj || json_object_get_type(obj) != json_type_object)
+		return;
+	struct ctrl_uplink_health next[8];
+	int nn = 0;
+	json_object_object_foreach(obj, key, val) {
+		if (!key || !val || nn >= (int)(sizeof(next) / sizeof(next[0])))
+			continue;
+		snprintf(next[nn].ip, sizeof(next[nn].ip), "%s", key);
+		next[nn].healthy = json_object_get_boolean(val);
+		nn++;
+	}
+	bool changed = nn != g_ctrl_health_n;
+	if (!changed) {
+		for (int i = 0; i < nn; i++) {
+			if (strcmp(next[i].ip, g_ctrl_health[i].ip) ||
+			    next[i].healthy != g_ctrl_health[i].healthy) {
+				changed = true;
+				break;
+			}
+		}
+	}
+	if (!changed)
+		return;
+	g_ctrl_health_n = nn;
+	memcpy(g_ctrl_health, next, sizeof(next[0]) * nn);
+	bfd_recompute_peers();
+}
 
 static uint64_t fnv1a(const char *s)
 {
@@ -1250,9 +1446,10 @@ static void post_assoc(const char *ifname, const char *mac)
 	if (vlan < 0)
 		return;
 	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
-	char body[256];
+	char body[320];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\"}", mac, vlan, band);
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\"}",
+			 mac, vlan, band, ifname);
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
@@ -1260,6 +1457,10 @@ static void post_assoc(const char *ifname, const char *mac)
 		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/client",
 					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
 		if (resp) {
+			/* The controller may piggyback authorize actions on
+			 * the association response (keyed BSSes: the agent
+			 * sets the port-authorized bit on its behalf). */
+			run_authorize(resp);
 			free(resp);
 			return;
 		}
@@ -1342,6 +1543,7 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
 	if (teardown_first) {
+		bfd_force_rebalance();
 		fprintf(stderr, "tunnel mode set to %s\n", mode);
 		// BSS/tunnel devices now exist: refresh fw4's flowtable device list,
 		// then flush cached flows so traffic re-learns through the new devices.
@@ -1755,6 +1957,10 @@ static void eapol_drain_cb(struct uloop_timeout *timer)
 					fprintf(stderr, "eapol reported %s->%s resp=%.*s\n",
 						e->src, e->dst,
 						(int)(rlen > 200 ? 200 : rlen), resp);
+					/* Controller-keyed BSSes: M2 verification
+					 * completes the handshake controller-side;
+					 * the authorize action rides the response. */
+					run_authorize(resp);
 					free(resp);
 					break;
 				}
@@ -2147,6 +2353,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	int ndes = 0;
 	char gre_ifnames[32][32];
 	int ngre = 0;
+	char keyed_ifnames[16][32];
+	int nkeyed = 0;
 	char wait_ifnames[32][32];
 	int nwait = 0;
 
@@ -2196,6 +2404,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		int vlan = -1;
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
+		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
 		if (!sec || !safe_ifaces(sec) || !ifname || !safe_ifaces(ifname) ||
 		    !device || !safe_ifaces(device) || !ssid || !safe_value(ssid) ||
 		    !enc || !safe_value(enc) || !key || !safe_value(key))
@@ -2208,9 +2417,17 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), "%s", ifname);
 			ngre++;
 		}
+		/* Controller-keyed BSSes always ride the raw split-MAC path
+		 * (keyed ⊆ raw); they are tracked separately so the agent can
+		 * authorize stations on the controller's behalf. */
+		if (controller_keyed && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
+			snprintf(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), "%s", ifname);
+			nkeyed++;
+		}
 		if (fb && tm && safe_value(tm))
-			fprintf(fb, "%s %d %s %s %d\n", ifname, vlan, tm, sec,
-				json_get_bool_or(pf, "splitmac", false) ? 1 : 0);
+			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
+				json_get_bool_or(pf, "splitmac", false) ? 1 : 0,
+				controller_keyed ? 1 : 0);
 		if (fs) fprintf(fs, "%s\n", sec);
 		bool enabled = json_get_bool_or(pf, "enabled", true);
 		char cmd[1024];
@@ -2236,6 +2453,17 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
+		/* wifictl controller-keyed BSS: the central controller is the
+		 * authenticator (patched hostapd skips its own 4WH; the agent
+		 * authorizes stations on the controller's behalf). */
+		if (controller_keyed) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wifictl_controller_keyed='1'", sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wifictl_controller_keyed", sec);
+		}
+		(void)system(cmd);
 		/* Local breakout uses the agent's local-breakout proxy daemon for
 		 * ARP/ND suppression and exact-copy per-client RA + DHCPv4
 		 * broadcast-reply relay. Do not enable hostapd proxy_arp/DGAF
@@ -2344,7 +2572,9 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * Give netifd/ubus a moment to register the new devices first. */
 	sleep(1);
 	(void)system("/etc/init.d/firewall reload 2>/dev/null");
-	char raw[256] = "";
+	/* 48 MACs max (32 GRE + 16 keyed) * 18 chars = 864 — size for the
+	 * worst case so the strncat chains cannot overflow. */
+	char raw[1024] = "";
 	for (int j = 0; j < ngre; j++) {
 		char mac[32];
 		if (read_iface_mac(gre_ifnames[j], mac, sizeof(mac)) == 0) {
@@ -2352,13 +2582,77 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
 		}
 	}
+	/* Controller-keyed BSSes: their MACs are a subset of the raw list
+	 * (the agent enforces keyed ⊆ raw) and feed both the mt76 keyed
+	 * param and the static MAC→ifname map used by the authorize path. */
+	char keyed[512] = "";
+	g_keyed_n = 0;
+	for (int j = 0; j < nkeyed; j++) {
+		char mac[32];
+		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) == 0) {
+			/* keyed ⊆ raw: append to the raw list if not present
+			 * (17-char MACs joined by commas: strstr == exact) */
+			if (!strstr(raw, mac)) {
+				if (raw[0]) strncat(raw, ",", sizeof(raw) - strlen(raw) - 1);
+				strncat(raw, mac, sizeof(raw) - strlen(raw) - 1);
+			}
+			if (keyed[0]) strncat(keyed, ",", sizeof(keyed) - strlen(keyed) - 1);
+			strncat(keyed, mac, sizeof(keyed) - strlen(keyed) - 1);
+			/* Validate syntax before the MAC reaches a command line
+			 * (defense in depth: read_iface_mac output is kernel-
+			 * generated, but never trust blindly). */
+			unsigned int m[6];
+			char extra[2];
+			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6) {
+				fprintf(stderr, "ERROR: malformed BSS MAC '%s' skipped\n", mac);
+			} else if (g_keyed_n < (int)(sizeof(g_keyed_map) / sizeof(g_keyed_map[0]))) {
+				snprintf(g_keyed_map[g_keyed_n].mac,
+					 sizeof(g_keyed_map[g_keyed_n].mac), "%s", mac);
+				snprintf(g_keyed_map[g_keyed_n].ifname,
+					 sizeof(g_keyed_map[g_keyed_n].ifname), "%s",
+					 keyed_ifnames[j]);
+				g_keyed_n++;
+			}
+		}
+	}
 	FILE *fr = fopen("/sys/module/mt76/parameters/wifictl_raw_bssids", "w");
 	if (fr) {
-		fputs(raw, fr);
-		fputc('\n', fr);
-		fclose(fr);
+		if (fputs(raw, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
+			fprintf(stderr, "ERROR: wifictl_raw_bssids param write rejected (%s) - raw split-MAC path stale\n", raw);
+	} else {
+		fprintf(stderr, "ERROR: cannot open wifictl_raw_bssids param\n");
 	}
-	fprintf(stderr, "multi profile applied: %d BSS, raw_bssids=%s\n", ndes, raw);
+	fr = fopen("/sys/module/mt76/parameters/wifictl_keyed_bssids", "w");
+	if (fr) {
+		if (fputs(keyed, fr) == EOF || fputc('\n', fr) == EOF || fclose(fr) != 0)
+			fprintf(stderr, "ERROR: wifictl_keyed_bssids param write rejected (%s) - keyed BSSes stay shadow-mode\n", keyed);
+	} else {
+		fprintf(stderr, "ERROR: cannot open wifictl_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
+	}
+	/* Tell the controller which BSSes are controller-keyed (ifname -> BSS
+	 * MAC): it triggers M1 on association and builds M3 on verified M2. */
+	for (int j = 0; j < nkeyed; j++) {
+		char mac[32], body[160];
+		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
+			continue;
+		int n = snprintf(body, sizeof(body), "[{\"ifname\":\"%s\",\"mac\":\"%s\"}]",
+				 keyed_ifnames[j], mac);
+		if (n <= 0 || n >= (int)sizeof(body))
+			continue;
+		for (int c = 0; c < g_cfg.controller_count; c++) {
+			size_t rlen = 0;
+			char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/keyed",
+						   body, (size_t)n, g_cfg.cert, g_cfg.key,
+						   g_cfg.ca, &rlen);
+			if (resp) {
+				free(resp);
+				break;
+			}
+		}
+	}
+	fprintf(stderr, "multi profile applied: %d BSS, raw_bssids=%s keyed=%s\n",
+		ndes, raw, keyed);
 	return 0;
 }
 
@@ -2376,13 +2670,24 @@ static void poll_desired(void)
 		}
 		uint64_t hash = fnv1a(body);
 		if (g_profile_checked && hash == g_last_profile_hash) {
+			/* Authorize actions ride every desired poll so a
+			 * controller-side M3 completion reaches the AP fast
+			 * even when nothing else in the desired state changed. */
+			run_authorize(body);
+			json_object *root = json_tokener_parse(body);
+			if (root) {
+				apply_controller_uplinks(root);
+				json_object_put(root);
+			}
 			free(body);
 			return;
 		}
+		run_authorize(body);
 		json_object *root = json_tokener_parse(body);
 		free(body);
 		if (!root)
 			return;
+		apply_controller_uplinks(root);
 		/* Preferred: "profiles" array of per-interface resolved profiles.
 		 * Fallback: legacy single "profile" object. The tunnel mode is
 		 * taken from the first profile that declares one (per-AP tunnel;

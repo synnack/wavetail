@@ -695,6 +695,53 @@ pub enum UpstreamDecision {
     Unavailable,
 }
 
+/// Parse the IPv4 default gateway from `/proc/net/route`.
+pub fn parse_default_gateway_v4(table: &str) -> Option<std::net::Ipv4Addr> {
+    for line in table.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 8 {
+            continue;
+        }
+        if f[1] != "00000000" || f[7] != "00000000" {
+            continue;
+        }
+        let raw = u32::from_str_radix(f[2], 16).ok()?;
+        return Some(std::net::Ipv4Addr::from(raw.swap_bytes()));
+    }
+    None
+}
+
+/// Parse the IPv6 default gateway from `/proc/net/ipv6_route`.
+pub fn parse_default_gateway_v6(table: &str) -> Option<[u8; 16]> {
+    for line in table.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 {
+            continue;
+        }
+        if f[0] != "00000000000000000000000000000000" || f[1] != "00" {
+            continue;
+        }
+        let gw = f[4];
+        if gw.len() != 32 || gw.bytes().all(|b| b == b'0') {
+            continue;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = u8::from_str_radix(&gw[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        return Some(out);
+    }
+    None
+}
+
+pub fn evaluate_uplink_health(
+    carrier_up: bool,
+    has_gateway: bool,
+    gateway_reachable: bool,
+) -> bool {
+    carrier_up && has_gateway && gateway_reachable
+}
+
 pub fn choose_upstream_proxy(
     owner: &str,
     controllers: &[String],
@@ -1027,6 +1074,19 @@ mod tests {
         let due = sched.poll(3001, &cache);
         assert_eq!(due.len(), 2, "every cached real router RA must be relayed");
         assert_ne!(due[0].1, due[1].1);
+    }
+
+    #[test]
+    fn default_gateway_and_uplink_health_parsing() {
+        let v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0105FF0A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert_eq!(parse_default_gateway_v4(v4), Some(std::net::Ipv4Addr::new(10, 255, 5, 1)));
+        assert_eq!(parse_default_gateway_v4("Iface\tDestination\n"), None);
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000001 00000400 00000000 00000000 00000003 eth0\n";
+        assert_eq!(parse_default_gateway_v6(v6), Some([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]));
+        assert!(evaluate_uplink_health(true, true, true));
+        assert!(!evaluate_uplink_health(false, true, true));
+        assert!(!evaluate_uplink_health(true, false, true));
+        assert!(!evaluate_uplink_health(true, true, false));
     }
 
     #[test]

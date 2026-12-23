@@ -60,6 +60,12 @@ pub struct SsidProfileConfig {
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
     pub dynamic_vlan: bool,
+    /// Controller-keyed BSS: the central controller is the authenticator
+    /// (PMK/PTK never reach the AP; requires the patched hostapd + mt76
+    /// keyed lists and the M1/M3 builders in ptk.rs). Only valid for
+    /// tunnel-mode gre (raw split-MAC path) PSK profiles today; enterprise
+    /// profiles additionally need the EAP relay.
+    pub controller_keyed: bool,
 }
 
 /// AP group: per-band SSID profile assignment + shared AP policy.
@@ -78,6 +84,13 @@ pub struct GroupConfig {
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
+    pub mdns_wireless_to_wired: Option<bool>,
+    pub mdns_wired_2g: Option<bool>,
+    pub mdns_wired_5g: Option<bool>,
+    pub mdns_wired_6g: Option<bool>,
+    pub mdns_wireless_2g: Option<bool>,
+    pub mdns_wireless_5g: Option<bool>,
+    pub mdns_wireless_6g: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -97,6 +110,13 @@ pub struct ApConfig {
     pub uci: std::collections::HashMap<String, String>,
     pub floor: Option<String>,
     pub position: Option<String>,
+    pub mdns_wireless_to_wired: Option<bool>,
+    pub mdns_wired_2g: Option<bool>,
+    pub mdns_wired_5g: Option<bool>,
+    pub mdns_wired_6g: Option<bool>,
+    pub mdns_wireless_2g: Option<bool>,
+    pub mdns_wireless_5g: Option<bool>,
+    pub mdns_wireless_6g: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +413,21 @@ fn node_field_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, Strin
     }
 }
 
+fn node_arg_bool(node: &KdlNode, idx: usize) -> Result<Option<bool>, String> {
+    let Some(v) = node.get(idx) else {
+        return Ok(None);
+    };
+    match v {
+        KdlValue::Bool(b) => Ok(Some(*b)),
+        KdlValue::String(s) => match s.as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(format!("node '{}': invalid boolean '{s}'", node.name().value())),
+        },
+        _ => Err(format!("node '{}': expected boolean", node.name().value())),
+    }
+}
+
 fn node_arg_string(node: &KdlNode, idx: usize) -> Option<String> {
     node.get(idx).and_then(kdl_value_string)
 }
@@ -434,11 +469,13 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
+    let controller_keyed = node_field_bool(node, &["controller-keyed"])?.unwrap_or(false);
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
-                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan" => {}
+                | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
+                | "controller-keyed" => {}
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -459,6 +496,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
             radius_secret,
             vlan,
             dynamic_vlan,
+            controller_keyed,
         },
     ))
 }
@@ -482,6 +520,12 @@ struct ParsedRadios {
     radio_profile_2g: Option<String>,
     radio_profile_5g: Option<String>,
     radio_profile_6g: Option<String>,
+    mdns_wired_2g: Option<bool>,
+    mdns_wired_5g: Option<bool>,
+    mdns_wired_6g: Option<bool>,
+    mdns_wireless_2g: Option<bool>,
+    mdns_wireless_5g: Option<bool>,
+    mdns_wireless_6g: Option<bool>,
 }
 
 fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String> {
@@ -492,6 +536,12 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
         radio_profile_2g: None,
         radio_profile_5g: None,
         radio_profile_6g: None,
+        mdns_wired_2g: None,
+        mdns_wired_5g: None,
+        mdns_wired_6g: None,
+        mdns_wireless_2g: None,
+        mdns_wireless_5g: None,
+        mdns_wireless_6g: None,
     };
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -503,6 +553,8 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
             let mut list = Vec::new();
             let mut saw_ssid = false;
             let mut radio_profile = None;
+            let mut mdns_wired = None;
+            let mut mdns_wireless = None;
             if let Some(rchildren) = child.children() {
                 for snode in rchildren.nodes() {
                     match snode.name().value() {
@@ -518,6 +570,12 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                             })?;
                             radio_profile = Some(rp);
                         }
+                        "mdns-wired-to-wireless" => {
+                            mdns_wired = node_arg_bool(snode, 0)?;
+                        }
+                        "mdns-wireless-to-wireless" => {
+                            mdns_wireless = node_arg_bool(snode, 0)?;
+                        }
                         other => {
                             return Err(format!(
                                 "{owner}: radio '{band}': unknown child '{other}'"
@@ -528,22 +586,22 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
             }
             match band.as_str() {
                 "2g" => {
-                    if saw_ssid {
-                        out.profiles_2g = Some(list);
-                    }
+                    if saw_ssid { out.profiles_2g = Some(list); }
                     out.radio_profile_2g = radio_profile;
+                    out.mdns_wired_2g = mdns_wired;
+                    out.mdns_wireless_2g = mdns_wireless;
                 }
                 "5g" => {
-                    if saw_ssid {
-                        out.profiles_5g = Some(list);
-                    }
+                    if saw_ssid { out.profiles_5g = Some(list); }
                     out.radio_profile_5g = radio_profile;
+                    out.mdns_wired_5g = mdns_wired;
+                    out.mdns_wireless_5g = mdns_wireless;
                 }
                 "6g" => {
-                    if saw_ssid {
-                        out.profiles_6g = Some(list);
-                    }
+                    if saw_ssid { out.profiles_6g = Some(list); }
                     out.radio_profile_6g = radio_profile;
+                    out.mdns_wired_6g = mdns_wired;
+                    out.mdns_wireless_6g = mdns_wireless;
                 }
                 other => return Err(format!("{owner}: unknown radio band '{other}'")),
             }
@@ -567,6 +625,13 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
         mtu: node_field_u32(node, &["mtu"])?,
         uci: HashMap::new(),
+        mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
+        mdns_wired_2g: radios.mdns_wired_2g,
+        mdns_wired_5g: radios.mdns_wired_5g,
+        mdns_wired_6g: radios.mdns_wired_6g,
+        mdns_wireless_2g: radios.mdns_wireless_2g,
+        mdns_wireless_5g: radios.mdns_wireless_5g,
+        mdns_wireless_6g: radios.mdns_wireless_6g,
     };
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -576,7 +641,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" | "country" => {}
+                "radio" | "ap-ipsec" | "mtu" | "country" | "mdns-wireless-to-wired" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
@@ -609,7 +674,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // mgmt-ip is legacy: AP endpoints now come from the
                 // authenticated agent connection, but old active configs
                 // (and rolling upgrades) still carry the node.
-                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
+                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country"
+                | "mdns-wireless-to-wired" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -629,6 +695,13 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         uci,
         floor,
         position,
+        mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
+        mdns_wired_2g: radios.mdns_wired_2g,
+        mdns_wired_5g: radios.mdns_wired_5g,
+        mdns_wired_6g: radios.mdns_wired_6g,
+        mdns_wireless_2g: radios.mdns_wireless_2g,
+        mdns_wireless_5g: radios.mdns_wireless_5g,
+        mdns_wireless_6g: radios.mdns_wireless_6g,
     })
 }
 
@@ -1163,6 +1236,27 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
         let basic_rate_5g = effective_radio_profile_name(fleet, ap, "5g")?
             .and_then(|n| fleet.radio_profiles.get(&n))
             .and_then(|r| r.basic_rate);
+        let mut eff_mdns_w2wired = None;
+        let mut eff_mdns_wired = [None, None, None];
+        let mut eff_mdns_wireless = [None, None, None];
+        for group_name in &ap.groups {
+            if let Some(g) = fleet.groups.get(group_name) {
+                if let Some(v) = g.mdns_wireless_to_wired { eff_mdns_w2wired = Some(v); }
+                if let Some(v) = g.mdns_wired_2g { eff_mdns_wired[0] = Some(v); }
+                if let Some(v) = g.mdns_wired_5g { eff_mdns_wired[1] = Some(v); }
+                if let Some(v) = g.mdns_wired_6g { eff_mdns_wired[2] = Some(v); }
+                if let Some(v) = g.mdns_wireless_2g { eff_mdns_wireless[0] = Some(v); }
+                if let Some(v) = g.mdns_wireless_5g { eff_mdns_wireless[1] = Some(v); }
+                if let Some(v) = g.mdns_wireless_6g { eff_mdns_wireless[2] = Some(v); }
+            }
+        }
+        if let Some(v) = ap.mdns_wireless_to_wired { eff_mdns_w2wired = Some(v); }
+        if let Some(v) = ap.mdns_wired_2g { eff_mdns_wired[0] = Some(v); }
+        if let Some(v) = ap.mdns_wired_5g { eff_mdns_wired[1] = Some(v); }
+        if let Some(v) = ap.mdns_wired_6g { eff_mdns_wired[2] = Some(v); }
+        if let Some(v) = ap.mdns_wireless_2g { eff_mdns_wireless[0] = Some(v); }
+        if let Some(v) = ap.mdns_wireless_5g { eff_mdns_wireless[1] = Some(v); }
+        if let Some(v) = ap.mdns_wireless_6g { eff_mdns_wireless[2] = Some(v); }
         // Store the fleet-level AP record (identity + effective policy, not hardware)
         let ap_entry = serde_json::json!({
             "groups": ap.groups,
@@ -1174,6 +1268,17 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             "basic_rate_2g": basic_rate_2g,
             "basic_rate_5g": basic_rate_5g,
             "uci": eff_uci,
+            "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
+            "mdns_wired_to_wireless": {
+                "2g": eff_mdns_wired[0].unwrap_or(false),
+                "5g": eff_mdns_wired[1].unwrap_or(false),
+                "6g": eff_mdns_wired[2].unwrap_or(false),
+            },
+            "mdns_wireless_to_wireless": {
+                "2g": eff_mdns_wireless[0].unwrap_or(false),
+                "5g": eff_mdns_wireless[1].unwrap_or(false),
+                "6g": eff_mdns_wireless[2].unwrap_or(false),
+            },
             "floor": ap.floor,
             "position": ap.position,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
@@ -1235,6 +1340,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
             if profile_cfg.dynamic_vlan { p.insert("dynamic_vlan".into(), serde_json::json!(true)); }
+            if profile_cfg.controller_keyed {
+                p.insert("controller_keyed".into(), serde_json::json!(true));
+            }
             if let Some(dev) = &binding.device { p.insert("device".into(), serde_json::json!(dev)); }
             if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
             if let Some(band) = &binding.band { p.insert("band".into(), serde_json::json!(band)); }
@@ -2042,6 +2150,55 @@ ap "test-ap" {
                 now,
             )
             .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_load_parses_mdns_whitelist_policy() {
+        let dir = std::env::temp_dir().join(format!("fleet-mdns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.kdl");
+        let text = r#"site "lab" {
+}
+ssid-profiles {
+    ssid-profile "lab-psk" {
+        ssid "lab-ssid"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        mdns-wireless-to-wired #true
+        radio "2g" {
+            ssid "lab-psk"
+        }
+        radio "5g" {
+            ssid "lab-psk"
+            mdns-wired-to-wireless #true
+            mdns-wireless-to-wireless #true
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        std::fs::write(&path, text).unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        let n = load_fleet(path.to_str().unwrap(), &store).await.unwrap();
+        assert_eq!(n, 1);
+        let now = crate::now_ms();
+        let fleet = store.get(
+            &StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() },
+            now,
+        ).unwrap();
+        assert_eq!(fleet["mdns_wireless_to_wired"], serde_json::json!(true));
+        assert_eq!(fleet["mdns_wired_to_wireless"]["2g"], serde_json::json!(false));
+        assert_eq!(fleet["mdns_wired_to_wireless"]["5g"], serde_json::json!(true));
+        assert_eq!(fleet["mdns_wireless_to_wireless"]["5g"], serde_json::json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -529,6 +529,44 @@ fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
     Some((&udp[8..], sport, dport, src))
 }
 
+fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let et = u16::from_be_bytes([frame[12], frame[13]]);
+    if et == 0x0800 {
+        let ip = &frame[14..];
+        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 17 {
+            return None;
+        }
+        let ihl = (ip[0] & 0x0f) as usize * 4;
+        if ihl < 20 || ip.len() < ihl + 8 {
+            return None;
+        }
+        let udp = &ip[ihl..];
+        Some((u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]])))
+    } else if et == 0x86dd {
+        let ip = &frame[14..];
+        if ip.len() < 40 + 8 || ip[0] >> 4 != 6 || ip[6] != 17 {
+            return None;
+        }
+        let udp = &ip[40..];
+        Some((u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]])))
+    } else {
+        None
+    }
+}
+
+fn is_mdns_frame(frame: &[u8]) -> bool {
+    if frame.len() < 14 || (frame[0] & 1) == 0 {
+        return false;
+    }
+    match udp_ports(frame) {
+        Some((s, d)) => s == 5353 || d == 5353,
+        None => false,
+    }
+}
+
 fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in [src.as_slice(), dst.as_slice()].iter() {
@@ -617,6 +655,36 @@ pub(crate) fn handle_tunnel_frame(
     } else {
         0
     };
+    if clean.len() >= 12 {
+        let mut src_mac = [0u8; 6];
+        src_mac.copy_from_slice(&clean[6..12]);
+        shared.lock().unwrap().client_ifaces.insert(src_mac, iface.to_string());
+    }
+    if is_mdns_frame(&clean) {
+        let mut src_mac = [0u8; 6];
+        src_mac.copy_from_slice(&clean[6..12]);
+        let (to_wired, targets) = {
+            let eng = engine.lock().unwrap();
+            (eng.mdns_wireless_to_wired(&src_mac), eng.mdns_wireless_to_wireless_targets(&src_mac))
+        };
+        if to_wired {
+            let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+            if let Some(wired) = wired {
+                shared.lock().unwrap().send_to_iface(&wired, &clean);
+            }
+        }
+        if !targets.is_empty() {
+            let sh = shared.lock().unwrap();
+            for t in targets {
+                if let Some(tif) = sh.client_ifaces.get(&t) {
+                    let mut out = clean.clone();
+                    out[0..6].copy_from_slice(&t);
+                    sh.send_to_iface(tif, &out);
+                }
+            }
+        }
+        return;
+    }
     if ethertype == ETH_P_ARP {
         let reply = engine.lock().unwrap().handle_arp(&clean);
         if let Some(reply) = reply {
@@ -751,6 +819,18 @@ pub(crate) fn handle_wired_frame(
     } else {
         0
     };
+    if is_mdns_frame(&clean) {
+        let targets = engine.lock().unwrap().mdns_wired_to_wireless_targets(vlan);
+        let sh = shared.lock().unwrap();
+        for t in targets {
+            if let Some(iface) = sh.client_ifaces.get(&t) {
+                let mut out = clean.clone();
+                out[0..6].copy_from_slice(&t);
+                sh.send_to_iface(iface, &out);
+            }
+        }
+        return;
+    }
     if ethertype == ETH_P_ARP {
         let reply = engine.lock().unwrap().handle_arp(&clean);
         if let Some(reply) = reply {
