@@ -3083,12 +3083,20 @@ pub fn handle_eapol(
     };
     let now = crate::now_ms();
 
-    // M1 has a zero MIC; M2 has a non-zero MIC, ACK clear and a non-zero
-    // SNonce. M3 has ACK set; M4 has an all-zero nonce.
+    // Only the pairwise 4-way handshake M1/M2 carry the PTK nonces we need.
+    // Group-key rekey M1/M2 also have zero/nonzero MICs but clear key-type
+    // bit 3; ignore them so a group rekey cannot overwrite the PTK M1 state.
+    // M1: ACK set, MIC clear, MIC field zero. M2: ACK clear, MIC set,
+    // nonzero SNonce. M3 has ACK+MIC set; M4 has an all-zero nonce.
+    let pairwise = ek.key_info & 0x0008 != 0;
+    let ack_bit = ek.key_info & 0x0080 != 0;
+    let mic_bit = ek.key_info & 0x0100 != 0;
     let mic_is_zero = ek.mic.iter().all(|&b| b == 0);
-    let is_m1 = mic_is_zero;
-    let is_m2 = !mic_is_zero
-        && (ek.key_info & 0x0080) == 0
+    let is_m1 = pairwise && ack_bit && !mic_bit && mic_is_zero;
+    let is_m2 = pairwise
+        && !ack_bit
+        && mic_bit
+        && !mic_is_zero
         && ek.nonce.iter().any(|&b| b != 0);
 
     if is_m1 {
@@ -3147,14 +3155,20 @@ pub fn handle_eapol(
             .as_ref()
             .map(|(_, _, e)| e.clone())
             .unwrap_or_default();
-        let sha256_akm = enc.contains("wpa3") || enc.contains("sae") || enc.contains("sha256");
+        let ver = ek.key_info & 7;
+        // Key descriptor version 3 (AES-128-CMAC / KDF-SHA256) is used by
+        // WPA3 and WPA2-SHA256 AKMs; WPA2 enterprise uses version 2
+        // (HMAC-SHA1). Prefer the per-frame descriptor version over the
+        // profile string so mixed WPA2/WPA3 BSSes work for both clients.
+        let sha256_akm = ver == 3
+            || enc.contains("sae")
+            || (ver != 2 && (enc.contains("wpa3") || enc.contains("sha256")));
         let ptk = if sha256_akm {
             derive_ptk_sha256(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
         } else {
             derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
         };
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let ver = ek.key_info & 7;
         let mic_verified = if ver == 3 {
             verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
         } else if sha256_akm {
@@ -3484,5 +3498,184 @@ mod eap_pmk_tests {
         let mut mic = [0u8; 16];
         mic.copy_from_slice(&tag.as_ref()[..16]);
         assert!(verify_mic_sha256(&kck, &frame, &mic));
+    }
+}
+
+
+#[cfg(test)]
+mod enterprise_eap_tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    const BSSID: [u8; 6] = [0x66, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+    const CLIENT: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+
+    fn mac_str(m: &[u8; 6]) -> String {
+        format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0], m[1], m[2], m[3], m[4], m[5])
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
+        vec![
+            0x30, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04,             // group cipher CCMP
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, pairwise,         // pairwise cipher
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, akm,              // AKM
+            0x00, 0x00,
+        ]
+    }
+
+    fn eapol_key(key_info: u16, nonce: &[u8; 32], key_data: &[u8]) -> Vec<u8> {
+        let mut f = vec![0u8; 99];
+        f[0] = 2; // 802.1X version
+        f[1] = 3; // EAPOL-Key
+        let body_len = (f.len() - 4 + key_data.len()) as u16;
+        f[2..4].copy_from_slice(&body_len.to_be_bytes());
+        f[4] = 2; // RSN key descriptor
+        f[5..7].copy_from_slice(&key_info.to_be_bytes());
+        f[17..49].copy_from_slice(nonce);
+        f[97..99].copy_from_slice(&(key_data.len() as u16).to_le_bytes());
+        f.extend_from_slice(key_data);
+        f
+    }
+
+    fn hmac_sha1_16(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
+        let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(kck).unwrap();
+        mac.update(frame);
+        let tag = mac.finalize().into_bytes();
+        tag[..16].try_into().unwrap()
+    }
+
+    fn setup_store(encryption: &str, ssid: &str, pmk: &[u8; 32]) -> StateStore {
+        let store = StateStore::new("test");
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField {
+                client: "ap:u6plus-01".into(),
+                field: "profile:wifictl_5g_102_1".into(),
+            },
+            serde_json::json!({
+                "ifaces": "wifictl_5g_102_1",
+                "ifname": "w5v102_1",
+                "ssid": ssid,
+                "key": "",
+                "encryption": encryption,
+            }),
+            None,
+        );
+        store.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: ssid.into() },
+            serde_json::json!({"pmk": hex(pmk)}),
+            Some(now + 60_000),
+        );
+        store
+    }
+
+    fn run_handshake(profile_enc: &str, descriptor_ver: u16, pairwise: u8,
+                     akm: u8, expect_suite: &str) {
+        let pmk = [0x33u8; 32];
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let ssid = "wifictl-eap-gre-5g";
+        let store = setup_store(profile_enc, ssid, &pmk);
+        let m1 = eapol_key(0x0088 | descriptor_ver, &anonce, &[]);
+        let r1 = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+                              Some("w5v102_1")).unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r1["detail"], "m1 recorded");
+
+        let ptk = if descriptor_ver == 3 {
+            derive_ptk_sha256(&pmk, &BSSID, &CLIENT, &anonce, &snonce)
+        } else {
+            derive_ptk(&pmk, &BSSID, &CLIENT, &anonce, &snonce)
+        };
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let mut m2 = eapol_key(0x0108 | descriptor_ver, &snonce, &rsn_ie(pairwise, akm));
+        let mic = if descriptor_ver == 3 {
+            aes_cmac(&kck, &m2)
+        } else {
+            hmac_sha1_16(&kck, &m2)
+        };
+        m2[81..97].copy_from_slice(&mic);
+        let r2 = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+                              Some("w5v102_1")).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(r2["detail"], "ptk derived and tk stored");
+        let tk = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms())
+            .expect("TK stored");
+        assert_eq!(tk.tk, ptk[32..48]);
+        assert_eq!(tk.suite, expect_suite);
+    }
+
+    #[test]
+    fn wpa2_enterprise_hmac_sha1_ptk_and_tk_store() {
+        // WPA2 enterprise: AKM 00-0F-AC:1, descriptor v2, HMAC-SHA1 MIC.
+        run_handshake("wpa2", 2, 4, 1, "ccmp");
+    }
+
+    #[test]
+    fn wpa3_enterprise_cmac_sha256_ptk_and_gcmp_tk_store() {
+        // WPA3 enterprise: AKM 00-0F-AC:5, descriptor v3, AES-128-CMAC.
+        run_handshake("wpa3", 3, 8, 5, "gcmp");
+        run_handshake("wpa3", 3, 4, 5, "ccmp");
+    }
+
+    #[test]
+    fn mixed_wpa2_wpa3_bss_selects_kdf_from_descriptor_version() {
+        // Mixed eap-eap2 profile: a WPA2 client uses descriptor v2/SHA1.
+        run_handshake("wpa3-mixed", 2, 4, 1, "ccmp");
+    }
+
+    #[test]
+    fn group_key_handshake_does_not_overwrite_ptk_m1_or_store_tk() {
+        let pmk = [0x33u8; 32];
+        let store = setup_store("wpa3", "wifictl-eap-gre-5g", &pmk);
+        let now = crate::now_ms();
+        // Group M1: key type bit 3 clear, ACK set, MIC clear.
+        let gm1 = eapol_key(0x0080 | 3, &[0u8; 32], &[]);
+        let r = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &gm1,
+                             Some("w5v102_1")).unwrap();
+        assert_eq!(r["detail"], "eapol noted (not M1/M2)");
+        let m1_key = StateKey::UserField {
+            client: format!("eapol:{}", mac_str(&CLIENT)),
+            field: "m1".into(),
+        };
+        assert!(store.get(&m1_key, now).is_none(),
+                "group M1 must not be recorded as PTK M1");
+
+        // Group M2: key type bit 3 clear, ACK clear, MIC set.
+        let mut gm2 = eapol_key(0x0100 | 3, &[0x22u8; 32], &rsn_ie(4, 5));
+        gm2[81..97].fill(0x55);
+        let r = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &gm2,
+                             Some("w5v102_1")).unwrap();
+        assert_eq!(r["detail"], "eapol noted (not M1/M2)");
+        assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), now).is_none());
+    }
+
+    #[test]
+    fn wpa2_enterprise_wrong_mic_is_rejected() {
+        let pmk = [0x33u8; 32];
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let store = setup_store("wpa2", "wifictl-eap-gre-5g", &pmk);
+        let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
+        let _ = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+                             Some("w5v102_1")).unwrap();
+        let mut m2 = eapol_key(0x0108 | 2, &snonce, &rsn_ie(4, 1));
+        m2[81..97].fill(0x5a);
+        let r = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+                             Some("w5v102_1")).unwrap();
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)");
+        assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).is_none());
     }
 }

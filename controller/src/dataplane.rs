@@ -269,7 +269,7 @@ fn send_downlink_single(
     let now = crate::now_ms();
     let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(&entry.tk_hex, now);
-    match splitmac::encrypt_downlink_for_entry(entry, eth, pn, sc, 0) {
+    match splitmac::encrypt_downlink_for_client(entry, client, eth, pn, sc, 0) {
         Ok(raw) => send_wire_for_client(shared, tx_fd, client, entry, &raw),
         Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
     }

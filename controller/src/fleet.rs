@@ -1666,6 +1666,127 @@ ap "a2" {
     }
 
     #[test]
+    fn enterprise_profiles_cover_wpa2_wpa3_all_tunnel_modes() {
+        let kdl = r#"site "lab" {
+}
+
+vlans {
+    vlan 5 {
+        tunnel-mode "local_breakout"
+        tagged #false
+    }
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 100
+        subnet "10.255.100.0/24"
+    }
+    vlan 101 {
+        tunnel-mode "gre-plain"
+        subnet "10.255.101.0/24"
+    }
+    vlan 102 {
+        tunnel-mode "gre"
+        subnet "10.255.102.0/24"
+    }
+}
+
+ssid-profiles {
+    ssid-profile "eap2-local" {
+        ssid "eap2-local"
+        encryption "wpa2"
+        vlan 5
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "eap3-vxlan" {
+        ssid "eap3-vxlan"
+        encryption "wpa3"
+        vlan 100
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "eap2-greplain" {
+        ssid "eap2-greplain"
+        encryption "wpa2"
+        vlan 101
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "eap3-gre" {
+        ssid "eap3-gre"
+        encryption "wpa3"
+        vlan 102
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "psk-2g" {
+        ssid "psk-2g"
+        encryption "psk2"
+        key "k"
+        vlan 5
+    }
+}
+
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "psk-2g"
+        }
+        radio "5g" {
+            ssid "eap2-local"
+            ssid "eap3-vxlan"
+            ssid "eap2-greplain"
+            ssid "eap3-gre"
+        }
+    }
+}
+
+ap "test-ap" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:test-ap".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[
+                {"phy":"phy0","band":"2g"},
+                {"phy":"phy1","band":"5g"}
+            ]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        for (ifname, enc, mode, splitmac) in [
+            ("w5v5", "wpa2", "local_breakout", false),
+            ("w5v100", "wpa3", "vxlan", false),
+            ("w5v101", "wpa2", "gre-plain", false),
+            ("w5v102", "wpa3", "gre", true),
+        ] {
+            let p = store
+                .get(
+                    &StateKey::UserField {
+                        client: "ap:test-ap".into(),
+                        field: format!("profile:wifictl_5g_{}", ifname.trim_start_matches("w5v")),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(p["ifname"], ifname);
+            assert_eq!(p["encryption"], enc);
+            assert_eq!(p["tunnel_mode"], mode);
+            assert_eq!(p["splitmac"], splitmac);
+            assert_eq!(p["key"], "");
+            assert_eq!(p["auth_server"], "10.255.5.44");
+            assert_eq!(p["auth_secret"], "wifictl-ap-secret");
+            assert_eq!(p["acct_server"], "10.255.5.44");
+            assert_eq!(p["dae_client"], "10.255.5.44");
+        }
+    }
+
+    #[test]
     fn dev_fleet_defines_modes_and_enterprise_per_radio() {
         let text = include_str!("../../tests/fixtures/fleet.kdl");
         let fleet: FleetConfig = parse_kdl(text).unwrap();

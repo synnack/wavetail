@@ -370,6 +370,10 @@ fn mt76_raw_bssids_filters_per_bss() {
         patch.contains("vif && wifictl_bssid_is_raw(vif->addr)"),
         "keyless set_key override must be scoped to raw BSS"
     );
+    assert!(
+        patch.contains("IEEE80211_KEY_FLAG_PAIRWISE"),
+        "keyless override must leave GTK/IGTK install enabled"
+    );
 }
 
 #[test]
@@ -416,6 +420,8 @@ fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
     assert!(src.contains("strstr(encryption, \"wpa3\")"), "WPA3 pairwise selection missing");
     assert!(src.contains("uci set wireless.%s.wpa_pairwise='%s'"), "agent must set wpa_pairwise");
     assert!(src.contains("return \"CCMP\""), "WPA2 must stay CCMP-only");
+    assert!(src.contains("(strstr(encryption, \"sae\") || strstr(encryption, \"wpa3\")) ? \"2\" : \"0\""),
+            "WPA3 enterprise must require PMF on the legacy profile path");
     assert!(src.contains("wifi reconf"), "agent must reconfigure wifi to apply pairwise changes");
     let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(ap_tasks.contains("CCMP GCMP"), "wifi-scripts WPA3 enterprise pairwise patch missing");

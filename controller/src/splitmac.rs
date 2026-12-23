@@ -405,14 +405,33 @@ pub fn encrypt_downlink_for_entry(
         return Err("short ethernet frame".into());
     }
     let dst: [u8; 6] = eth[0..6].try_into().unwrap();
+    encrypt_downlink_for_client(entry, &dst, eth, pn, sc, tid)
+}
+
+/// Encrypt a downlink Ethernet frame with the client's pairwise TK, forcing
+/// the 802.11 receiver address (addr1) to the client MAC. This is used for
+/// broadcast/multicast replication: each client gets a unicast MPDU with its
+/// own PTK instead of a group-addressed GTK frame (the raw split-MAC AP TX
+/// path looks up the station by addr1).
+pub fn encrypt_downlink_for_client(
+    entry: &TkEntry,
+    client: &[u8; 6],
+    eth: &[u8],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    if eth.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
     let src: [u8; 6] = eth[6..12].try_into().unwrap();
     let body = &eth[12..]; // ethertype + payload
     match entry.suite.as_str() {
         "ccmp" => Ok(ptk::build_downlink_frame_qos(
-            &entry.tk, pn, &entry.aa, &dst, &src, &dst, sc, tid, body,
+            &entry.tk, pn, &entry.aa, client, &src, client, sc, tid, body,
         )),
         "gcmp" => Ok(ptk::build_downlink_frame_gcmp_qos(
-            &entry.tk, pn, &entry.aa, &dst, &src, &dst, sc, tid, body,
+            &entry.tk, pn, &entry.aa, client, &src, client, sc, tid, body,
         )),
         other => Err(format!("unsupported suite {other}")),
     }
@@ -759,6 +778,33 @@ mod tests {
         assert_eq!(&got[0][..2], &[0x08, 0x00]);
         assert_eq!(&got[0][2..], b"ack-one");
         assert_eq!(&got[1][2..], b"ack-two");
+    }
+
+    #[test]
+    fn multicast_replication_forces_unicast_addr1_with_client_tk() {
+        let tk = [0x43u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let entry = TkEntry {
+            tk,
+            aa: bssid,
+            suite: "ccmp".into(),
+            tk_hex: "43".repeat(16),
+        };
+        // Original Ethernet frame is broadcast; replication must still build
+        // a unicast 802.11 MPDU addressed to the client and encrypted with
+        // that client's pairwise TK.
+        let mut bcast = Vec::new();
+        bcast.extend_from_slice(&[0xff; 6]);
+        bcast.extend_from_slice(&src);
+        bcast.extend_from_slice(&[0x08, 0x00]);
+        bcast.extend_from_slice(b"broadcast-payload");
+        let raw = encrypt_downlink_for_client(&entry, &client, &bcast, 17, 0x210, 0).unwrap();
+        assert_eq!(&raw[4..10], &client, "addr1 must be the unicast client");
+        assert_eq!(&raw[10..16], &bssid);
+        let pt = ptk::ccmp_decrypt(&tk, &raw).unwrap();
+        assert!(pt.ends_with(b"broadcast-payload"));
     }
 }
 

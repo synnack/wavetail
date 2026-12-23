@@ -1018,7 +1018,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	 * compatibility (ieee80211w=0). The TK install policy follows: with
 	 * 11w off the AP needs no IGTK; the data TK handling depends on
 	 * tunnel_mode (see apply_tunnel_mode). */
-	const char *pmf = strstr(encryption, "sae") ? "2" : "0";
+	const char *pmf = (strstr(encryption, "sae") || strstr(encryption, "wpa3")) ? "2" : "0";
 	snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
 	if (system(cmd) != 0)
 		goto rollback;
