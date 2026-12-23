@@ -48,6 +48,75 @@ impl ProxyEngine {
         }
     }
 
+    /// Refresh bindings, controller topology, client ownership, and upstream
+    /// health from the shared StateStore.
+    pub fn sync_from_store(&mut self, store: &crate::StateStore) {
+        let now = crate::now_ms();
+        if let Some(v) = store.get(
+            &crate::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            now,
+        ) {
+            if let Ok(list) = serde_json::from_value::<Vec<String>>(v) {
+                if !list.is_empty() {
+                    self.controllers = list;
+                }
+            }
+        }
+        let snap = store.snapshot(now);
+        self.upstream_healthy.clear();
+        let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
+        for u in &snap {
+            if let crate::StateKey::UserField { client, field } = &u.key {
+                if field == "uplink" {
+                    if let Some(id) = client.strip_prefix("controller:") {
+                        if let Some(h) = u.value.as_bool() {
+                            self.upstream_healthy.insert(id.to_string(), h);
+                        }
+                    }
+                } else if field == "pair" {
+                    if let Some(ap) = client.strip_prefix("ap:") {
+                        if let Ok(p) = serde_json::from_value::<Vec<String>>(u.value.clone()) {
+                            pairs.insert(ap.to_string(), p);
+                        }
+                    }
+                } else if matches!(field.as_str(), "ipv4" | "ipv6" | "ap" | "owner") {
+                    clients
+                        .entry(client.clone())
+                        .or_default()
+                        .insert(field.clone(), u.value.clone());
+                }
+            }
+        }
+        let old_macs: Vec<[u8; 6]> = self.by_mac.keys().copied().collect();
+        self.by_ip.clear();
+        self.by_mac.clear();
+        self.known_macs.clear();
+        for mac_s in old_macs {
+            self.ra_scheduler.remove(&mac_s);
+        }
+        for (mac_s, fields) in clients {
+            let Ok(mac) = ha::parse_mac(&mac_s) else { continue };
+            let ip = fields
+                .get("ipv4")
+                .or_else(|| fields.get("ipv6"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            let ap = fields.get("ap").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let owner = fields
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    pairs
+                        .get(&ap)
+                        .and_then(|p| ha::select_owner(p, &mac_s).ok().map(|s| s.to_string()))
+                });
+            let (Some(ip), Some(owner)) = (ip, owner) else { continue };
+            self.register_client(ClientBinding { mac, ip, ap, owner });
+        }
+    }
+
     pub fn set_upstream_health(&mut self, controller: &str, healthy: bool) {
         self.upstream_healthy.insert(controller.to_string(), healthy);
     }
@@ -335,5 +404,47 @@ mod tests {
         f2[14 + 20 + 8 + 28..14 + 20 + 8 + 34].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
         assert!(e.is_owned_dhcpv4(&f));
         assert!(!e.is_owned_dhcpv4(&f2));
+    }
+
+    #[test]
+    fn sync_from_store_loads_bindings_owners_and_uplink_health() {
+        let store = crate::StateStore::new("controller0");
+        store.set_local(
+            crate::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() },
+            serde_json::json!(false),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "controller:controller1".into(), field: "uplink".into() },
+            serde_json::json!(true),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ipv4".into() },
+            serde_json::json!("10.0.0.20"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        let mut e = ProxyEngine::new("controller1", vec![], 1000);
+        e.sync_from_store(&store);
+        let b = e.client_for_ip("10.0.0.20".parse().unwrap()).unwrap();
+        assert_eq!(b.owner, "controller1");
+        assert!(e.should_proxy_client(b));
+        assert!(e.handle_arp(&arp_req([0x02, 0, 0, 0, 0, 0xaa], [10, 0, 0, 1], [10, 0, 0, 20])).is_some());
+        assert_eq!(e.upstream_decision("controller0"), UpstreamDecision::ForwardVia("controller1".into()));
     }
 }

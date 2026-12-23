@@ -22,6 +22,10 @@ git_push = {{ wifictl_git_push | lower }}
 {% endif %}
 git_poll_s = 30
 expire_interval_s = 30
+{% if proxy_interfaces is defined and proxy_interfaces %}
+proxy_interfaces = {{ proxy_interfaces | to_json }}
+{% endif %}
+ra_interval_ms = 200000
 binding_max_age_s = 1800
 radius_listen = "[::]:1812"
 radius_acct_upstream = "[::1]:18201"
