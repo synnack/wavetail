@@ -1,4 +1,5 @@
 controller_id = "{{ inventory_hostname }}"
+controllers = [{% for ctl in groups["controllers"] | default([]) %}"{{ ctl }}"{% if not loop.last %}, {% endif %}{% endfor %}]
 listen = "[::]:7443"
 api_listen = "[::]:7444"
 api_url = "https://{% if ':' in wifictl_ip %}[{{ wifictl_ip }}]{% else %}{{ wifictl_ip }}{% endif %}:7444"

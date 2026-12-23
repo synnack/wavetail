@@ -258,6 +258,12 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 }
             }
             let assigned = !profile.is_null();
+            let controller_pair = store
+                .get(
+                    &StateKey::UserField { client: client.clone(), field: "pair".into() },
+                    at,
+                )
+                .unwrap_or(serde_json::Value::Null);
             let mut used_vlans = serde_json::Map::new();
             for p in &profiles {
                 if let Some(vid) = p.get("vlan").and_then(|v| v.as_u64()) {
@@ -302,6 +308,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "profiles": profiles,
                     "vlans": used_vlans,
                     "profile_state": if assigned { "assigned" } else { "unassigned" },
+                    "controller_pair": controller_pair,
                     "ap_ipsec": ap_ipsec,
                     "min_rate_2g": min_rate_2g,
                     "min_rate_5g": min_rate_5g,
@@ -369,10 +376,34 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 serde_json::json!(ap_id),
                 expires,
             );
-            // The binding lives in the user table only: MAC → {ipv4, ap}.
+            // Deterministic per-client owner: AP's controller pair + source-MAC hash.
+            let pair: Option<Vec<String>> = store
+                .get(
+                    &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
+                    now_ms(),
+                )
+                .and_then(|v| serde_json::from_value(v).ok());
+            let owner = pair
+                .as_ref()
+                .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+            if let Some(owner) = &owner {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "owner".into() },
+                    serde_json::json!(owner),
+                    expires,
+                );
+            }
+            // The binding lives in the user table only: MAC → {ipv4, ap, owner}.
             response(
                 "200 OK",
-                &serde_json::json!({"ok": true, "programmed": false, "mac": req.mac, "ip": ip.to_string(), "ap_ip": ap_ip.to_string()}),
+                &serde_json::json!({
+                    "ok": true,
+                    "programmed": false,
+                    "mac": req.mac,
+                    "ip": ip.to_string(),
+                    "ap_ip": ap_ip.to_string(),
+                    "owner": owner,
+                }),
             )
         }
         ("POST", "/v1/agent/eapol") => {
@@ -846,6 +877,29 @@ mod http_tests {
 mod desired_state_tests {
     use super::*;
     use crate::StateKey;
+
+    #[tokio::test]
+    async fn binding_assigns_deterministic_client_owner() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:02","ipv4":"10.255.100.50"}"#;
+        let peer: std::net::IpAddr = "10.255.5.43".parse().unwrap();
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("u6plus-01"), Some(peer)).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["owner"], "controller1");
+        let owner = store
+            .get(
+                &StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "owner".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(owner, "controller1");
+    }
 
     #[tokio::test]
     async fn desired_profile_includes_all_fields() {

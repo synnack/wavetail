@@ -11,6 +11,7 @@ use wifictl_core::StateStore;
 #[derive(Debug, Deserialize)]
 struct Config {
     controller_id: String,
+    controllers: Option<Vec<String>>,
     listen: String,
     api_listen: String,
     peer: String,
@@ -59,7 +60,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listen: SocketAddr = cfg.listen.parse()?;
     let api_listen: SocketAddr = cfg.api_listen.parse()?;
-    let store = Arc::new(StateStore::new(cfg.controller_id));
+    let store = Arc::new(StateStore::new(cfg.controller_id.clone()));
+    let controllers = cfg
+        .controllers
+        .clone()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| vec![cfg.controller_id.clone()]);
+    store.set_local(
+        wifictl_core::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+        serde_json::json!(controllers),
+        None,
+    );
     let git_mode = wifictl_core::config::GitMode::parse(cfg.git_mode.as_deref().unwrap_or("local"))?;
     let git_cfg = wifictl_core::config::GitConfig {
         dir: cfg.git_dir.clone(),

@@ -1081,6 +1081,33 @@ fn effective_ap_settings(
 /// not touch the canonical active-config record; callers (config manager) own
 /// that. Hardware facts still come from `ap_info` in the store.
 pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize, String> {
+    // Compute deterministic AP -> controller-pair assignment when the
+    // controller topology is known. Each AP gets at most two tunnels,
+    // balanced across up to 10 controllers.
+    let controllers: Vec<String> = store
+        .get(
+            &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            crate::now_ms(),
+        )
+        .and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if !controllers.is_empty() {
+        let ap_names: Vec<String> = fleet.aps.iter().map(|a| a.name.clone()).collect();
+        let pairs = crate::ha::assign_controller_pairs(&controllers, &ap_names)?;
+        for (ap, pair) in pairs {
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
+                serde_json::json!(pair),
+                None,
+            );
+        }
+    }
     for (vid, vc) in &fleet.vlans {
         let _: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
         let mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
@@ -1452,6 +1479,25 @@ ap "a2" {
         assert_eq!(a2["mtu"], 9000);
         assert_eq!(a2["ap_ipsec"], false);
         assert_eq!(a2["uci"]["system.led_blue.default"], "1");
+    }
+
+    #[test]
+    fn apply_fleet_assigns_balanced_controller_pairs() {
+        let fleet = parse_kdl(SAMPLE).unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let pair = store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "pair".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(pair, serde_json::json!(["controller0", "controller1"]));
     }
 
     #[test]
