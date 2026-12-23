@@ -110,7 +110,7 @@ fn run_cmd(cmd: &str) -> (bool, String) {
 pub fn discover_lan_ip() -> Option<String> {
     let output = Command::new("sh")
         .arg("-c")
-        .arg("ip -4 addr show eth0 | grep -oE '10..255.5.[0-9]+' | head -1")
+        .arg("ip -4 addr show eth0 | grep -oE '10\\.255\\.5\\.[0-9]+' | head -1")
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&output.stdout).trim().to_string();

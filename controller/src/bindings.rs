@@ -134,6 +134,12 @@ fn mt76_splitmac_chunks_large_raw_frames() {
 }
 
 #[test]
+fn controller_lan_ip_discovery_regex_matches_lab_subnet() {
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains(r"10\\.255\\.5\\.[0-9]+"), "discover_lan_ip regex must match 10.255.5.x");
+}
+
+#[test]
 fn controller_underlay_mtu_comes_from_inventory() {
     // Controller eth0 MTU is OS provisioning from inventory underlay_mtu
     // (jumbo for split-MAC A-MSDU frames), not a hand-run ip link.
@@ -145,6 +151,7 @@ fn controller_underlay_mtu_comes_from_inventory() {
         "base role must spread eth0 RX across both cores"
     );
     assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
+    assert!(base.contains("wifictl-underlay.service"), "base role must persist MTU/RPS across boots");
 }
 
 #[test]

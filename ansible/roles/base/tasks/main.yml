@@ -63,6 +63,36 @@
     echo 3 > /sys/class/net/eth0/queues/rx-0/rps_cpus
   changed_when: false
 
+- name: Persist controller underlay MTU and RPS across boots
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wifictl-underlay.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wifictl controller underlay MTU and RPS
+      After=network-online.target
+      Wants=network-online.target
+      Before=wifictl-controller.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/bin/sh -c 'ip link set eth0 mtu {{ underlay_mtu | default(9000) }}; echo 3 > /sys/class/net/eth0/queues/rx-0/rps_cpus'
+
+      [Install]
+      WantedBy=multi-user.target
+  when: underlay_mtu is defined
+
+- name: Enable controller underlay persistence service
+  ansible.builtin.systemd_service:
+    name: wifictl-underlay.service
+    daemon_reload: true
+    enabled: true
+    state: started
+  when: underlay_mtu is defined
+
 - name: Persist split-MAC socket buffer limits
   ansible.builtin.copy:
     dest: /etc/sysctl.d/99-wifictl-splitmac.conf
