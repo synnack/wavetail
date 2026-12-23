@@ -102,7 +102,10 @@ fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
     // HTTPS socket MSS so the handshake survives a 1500-MTU underlay
     // before the desired-state MTU has been applied.
     let src = include_str!("../../ap/agent/src/agent.c");
-    assert!(src.contains("uci set network.eth0.mtu=%d"), "apply_mtu must set eth0 MTU");
+    assert!(src.contains("network.eth0.mtu=$ETH"), "apply_mtu must set clamped eth0 MTU");
+    assert!(src.contains("maxmtu"), "apply_mtu must clamp to the port maxmtu");
+    assert!(src.contains("/sys/class/net/br-lan/mtu"), "apply_mtu must verify live br-lan MTU");
+    assert!(src.contains("ip link set br-lan mtu"), "apply_mtu must re-assert br-lan MTU");
     assert!(src.contains("TCP_MAXSEG"), "HTTPS socket must bound TCP MSS");
 }
 
@@ -131,6 +134,13 @@ fn mt76_splitmac_chunks_large_raw_frames() {
     assert!(patch.contains("WIFICTL_FRAG_SIZE\t1900"), "chunk size must be 1900");
     assert!(patch.contains("WIFICTL_FRAG_HDR_LEN"), "chunk header missing");
     assert!(patch.contains("wifictl_frag_id"), "fragment id missing");
+}
+
+#[test]
+fn controller_retries_tunnel_reconcile_after_boot() {
+    let bin = include_str!("bin/wifictl-controller.rs");
+    assert!(bin.contains("tunnel_reconciled"), "boot-time tunnel reconcile retry missing");
+    assert!(bin.contains("!tick_reconciled.load"), "reconcile must retry until LAN IP is ready");
 }
 
 #[test]

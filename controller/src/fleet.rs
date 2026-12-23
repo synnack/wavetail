@@ -606,7 +606,10 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
+                // mgmt-ip is legacy: AP endpoints now come from the
+                // authenticated agent connection, but old active configs
+                // (and rolling upgrades) still carry the node.
+                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -1299,6 +1302,16 @@ ap "test-ap" {
             }),
             None,
         );
+    }
+
+    #[test]
+    fn legacy_mgmt_ip_node_is_accepted() {
+        let legacy = SAMPLE.replace(
+            "ap \"test-ap\" {\n    ap-group \"default\"",
+            "ap \"test-ap\" {\n    mgmt-ip \"10.0.0.1\"\n    ap-group \"default\"",
+        );
+        let fleet = parse_kdl(&legacy).unwrap();
+        assert_eq!(fleet.aps[0].name, "test-ap");
     }
 
     #[test]

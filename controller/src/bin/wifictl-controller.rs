@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wifictl_core::transport;
@@ -193,9 +193,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Reconcile tunnels once at startup: dataplane::spawn() attaches split0
     // before the active fleet config is loaded, so the per-VLAN state must be
     // re-applied here even when the active config did not change.
+    let tunnel_reconciled = Arc::new(AtomicBool::new(false));
     if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
         if let Err(e) = wifictl_core::tunnel_state::reconcile(&store, &lan_ip).await {
             eprintln!("startup tunnel reconcile failed: {e}");
+        } else {
+            tunnel_reconciled.store(true, Ordering::Relaxed);
         }
     }
 
@@ -204,15 +207,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // polls an upstream git branch.
     let tick_config = config.clone();
     let tick_store = store.clone();
+    let tick_reconciled = tunnel_reconciled.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
             tick.tick().await;
             match tick_config.tick() {
                 Ok(res) => {
-                    if res.active_changed {
+                    let need_tunnel = res.active_changed
+                        || !tick_reconciled.load(Ordering::Relaxed);
+                    if need_tunnel {
                         if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
-                            let _ = wifictl_core::tunnel_state::reconcile(&tick_store, &lan_ip).await;
+                            match wifictl_core::tunnel_state::reconcile(&tick_store, &lan_ip).await {
+                                Ok(()) => tick_reconciled.store(true, Ordering::Relaxed),
+                                Err(e) => eprintln!("tunnel reconcile failed: {e}"),
+                            }
                         }
                     }
                 }

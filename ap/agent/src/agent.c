@@ -1166,27 +1166,40 @@ static void apply_ipsec(bool enabled)
 /// tunnels) carry plain 1500.
 static void apply_mtu(int mtu)
 {
-	char cmd[1024];
+	char cmd[2048];
 	if (mtu < 1500 || mtu > 9000)
 		return;
-	/* netifd owns interfaces: underlay device section (br-lan, holds eth0)
-	 * gets the tunnel-overhead headroom; br100 (client side) stays 1500.
-	 * The bridge's MTU does not propagate to its port eth0, so the port
-	 * needs its own device section — otherwise frames >1500 (e.g. a TLS
-	 * ClientHello + ESP) are dropped on eth0 after a reboot. */
+	/* netifd owns interfaces: the underlay bridge (br-lan) gets the
+	 * tunnel-overhead headroom; br100 (client side) stays 1500. The
+	 * bridge MTU does not propagate to its port eth0, and the mt7981 GMAC
+	 * caps at 2030, so clamp the eth0 device MTU to the port's maxmtu.
+	 * A plain reload does not always update an existing device (notably
+	 * after boot), so verify the live MTU and re-assert it if netifd left
+	 * the old value. */
 	snprintf(cmd, sizeof(cmd),
-		"uci set network.@device[0].mtu=%d; "
-		"uci set network.eth0=device; "
-		"uci set network.eth0.name=eth0; "
-		"uci set network.eth0.mtu=%d; "
-		"uci set network.br100.mtu=1500 2>/dev/null; "
-		"uci commit network; "
-		"/sbin/service network reload 2>/dev/null",
-		mtu, mtu);
+		"MAX=$(ip -d link show eth0 2>/dev/null | sed -n 's/.*maxmtu \\([0-9][0-9]*\\).*/\\1/p'); "
+		"ETH=%d; [ -n \"$MAX\" ] && [ \"$ETH\" -gt \"$MAX\" ] && ETH=$MAX; "
+		"BR=$(uci -q get 'network.@device[0].mtu' 2>/dev/null); "
+		"EC=$(uci -q get network.eth0.mtu 2>/dev/null); "
+		"if [ \"$BR\" != \"%d\" ] || [ \"$EC\" != \"$ETH\" ]; then "
+		"  uci set 'network.@device[0].mtu=%d'; "
+		"  uci set network.eth0=device; "
+		"  uci set network.eth0.name=eth0; "
+		"  uci set network.eth0.mtu=$ETH; "
+		"  uci set network.br100.mtu=1500 2>/dev/null; "
+		"  uci commit network; "
+		"  /sbin/service network reload 2>/dev/null; "
+		"fi; "
+		"for i in 1 2 3 4 5; do "
+		"  [ \"$(cat /sys/class/net/br-lan/mtu 2>/dev/null)\" = \"%d\" ] && break; "
+		"  ip link set br-lan mtu %d 2>/dev/null; sleep 1; "
+		"done; "
+		"[ \"$(cat /sys/class/net/eth0/mtu 2>/dev/null)\" = \"$ETH\" ] || "
+		"  ip link set eth0 mtu \"$ETH\" 2>/dev/null",
+		mtu, mtu, mtu, mtu, mtu);
 	int rc = system(cmd);
 	fprintf(stderr, "mtu=%d apply rc=%d\n", mtu, rc);
 }
-
 static void apply_min_rate(const char *band, int mbps)
 {
 	char cmd[1024];
