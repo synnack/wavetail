@@ -152,12 +152,22 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(src.contains("src_mac"), "L2 source-MAC key missing");
     assert!(src.contains("h & 1"), "dual-peer L2 hash selection missing");
     assert!(src.contains("l2tun_rx_handler"), "decap reinjection missing");
+    assert!(src.contains("l2tun_nf4_hook") && src.contains("l2tun_nf6_hook"),
+            "direct IPv4/IPv6 decap hooks missing");
+    assert!(src.contains("nf_register_net_hook"), "netfilter decap hooks not registered");
+    assert!(src.contains("NF_STOLEN"), "direct decap must consume outer packet");
+    assert!(src.contains("l2tun_deliver"), "decapsulated frame delivery missing");
+    assert!(src.contains("dev_attr_inject"), "raw direct inject attribute missing");
     assert!(!src.contains("mtk_hnat"), "fast path must stay mainline-friendly");
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("l2tun_available"), "tunnel-setup must probe l2tun");
     assert!(script.contains("l2tun_dev"), "tunnel-setup must configure l2tun");
     assert!(script.contains("l2tun${vid}"), "per-VLAN l2tun device missing");
     assert!(script.contains("decap"), "decap netdev wiring missing");
+    assert!(script.contains("echo wifictl0 > \"/sys/class/net/l2tun${vid}/inject\""),
+            "raw downlink direct inject wiring missing");
+    assert!(!script.contains("rmmod ip_gre"),
+            "direct netfilter decap must not unload stock ip_gre");
 }
 
 #[test]

@@ -19,15 +19,24 @@ Key properties:
   - One active: failover/standby uses the active peer.
 - Supports IPv4 and IPv6 outer headers and both GRE (raw `0x88B5` and plain
   `802.3`) and VXLAN (VNI, UDP/4789) encapsulations.
+- Decapsulation is handled directly in `l2tun` via IPv4/IPv6 netfilter
+  pre-routing hooks.  GRE TEB frames and UDP/4789 VXLAN frames are matched
+  by GRE key/VNI and delivered before the stock `ip_gre`/`vxlan` tunnel
+  netdevs and `gro_cells` NAPI path.  The hooks do not register the GRE
+  protocol slot or bind UDP port 4789, so stock modules may stay loaded.
+- Plain (`gre-plain`/`vxlan`) decapsulated frames enter the bridge through
+  the `l2tun` netdev.  For raw split-MAC (`gre`), the `inject` attribute
+  points at `wifictl0` and inner 0x88B5 Ethernet frames are queued directly
+  to the mt76 raw downlink netdev with `dev_queue_xmit()`, bypassing the
+  bridge.
 - Optional `decap` netdev: registers an `rx_handler` on an existing
   gretap/vxlan netdev and reinjects decapsulated frames as RX on the l2tun
-  netdev (so the l2tun netdev can be the bridge port for gre-plain/vxlan
-  while the existing kernel tunnel handles decapsulation).
+  netdev (kept as a fallback for older tunnel setups).
 
-The lab configuration is via per-netdev sysfs attributes (`lower`, `decap`,
-`peer0`, `peer1`). This is deliberately small for prototyping; the netdev
-and template logic is isolated so the configuration ABI can be moved to
-rtnetlink attributes before upstreaming.
+The lab configuration is via per-netdev sysfs attributes (`lower`, `inject`,
+`decap`, `peer0`, `peer1`). This is deliberately small for prototyping; the
+netdev and template logic is isolated so the configuration ABI can be moved
+to rtnetlink attributes before upstreaming.
 
 Build with the OpenWrt SDK kernel build dir:
 

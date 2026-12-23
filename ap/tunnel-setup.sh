@@ -374,26 +374,44 @@ case "$1" in
             [ "$TARGET" = "$(cat /sys/class/net/eth0/mtu)" ] || ip link set eth0 mtu "$TARGET" 2>/dev/null
         fi
 
+        # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
+        # straight into wifictl0.  Drop the stock tunnel netdevs (and ip_gre,
+        # which owns GRE protocol 0) before configuring l2tun peers.
+        L2TUN=0
+        if l2tun_available; then
+            L2TUN=1
+            for d in /sys/class/net/l2tun*; do
+                [ -e "$d" ] || continue
+                [ "$(cat "$d/decap" 2>/dev/null)" = "none" ] || \
+                    echo none > "$d/decap" 2>/dev/null || true
+            done
+            [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ] && \
+                echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
+            for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
+                [ -e "$d" ] || continue
+                name=$(basename "$d")
+                [ "$name" = "gre0" ] && continue
+                ip link del "$name" 2>/dev/null || true
+            done
+        fi
+
         # Per-VLAN tunnel devices and controller-side gateway addresses.
         while read -r vid mode vni tagged subnet; do
             [ -n "$vid" ] || continue
             case "$mode" in
                 vxlan)
                     dev="vxlan${vid}"
-                    ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
-                    ip link set "$dev" up
-                    if l2tun_available && l2tun_dev "l2tun${vid}" vxlan 0 "$vni" "$CTL1" "$CTL2"; then
-                        ip link set "$dev" nomaster 2>/dev/null || true
-                        echo "$dev" > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                    if [ "$L2TUN" = "1" ] && l2tun_dev "l2tun${vid}" vxlan 0 "$vni" "$CTL1" "$CTL2"; then
+                        echo none > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
+                        echo none > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                        ip link set "l2tun${vid}" mtu 1500 2>/dev/null || true
                         ip link set "l2tun${vid}" master br100 2>/dev/null || true
+                        ip link set "l2tun${vid}" up
                         bridge_port_vlan "l2tun${vid}" "$vid"
-                        for ctl in "$CTL1" "$CTL2"; do
-                            [ -n "$ctl" ] || continue
-                            bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $ctl" || \
-                                bridge fdb append 00:00:00:00:00:00 dst "$ctl" dev "$dev" self permanent 2>/dev/null || true
-                        done
                     else
+                        ip link show "$dev" >/dev/null 2>&1 || \
+                            ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
+                        ip link set "$dev" up
                         ip link set "$dev" master br100 2>/dev/null || true
                         bridge_port_vlan "$dev" "$vid"
                         bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $CTL1" || \
@@ -403,16 +421,18 @@ case "$1" in
                     ;;
                 gre-plain)
                     dev="gre${vid}"
-                    ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
-                    ip link set "$dev" mtu 1500 2>/dev/null || true
-                    ip link set "$dev" up
-                    if l2tun_available && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
-                        ip link set "$dev" nomaster 2>/dev/null || true
-                        echo "$dev" > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                    if [ "$L2TUN" = "1" ] && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
+                        echo none > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
+                        echo none > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                        ip link set "l2tun${vid}" mtu 1500 2>/dev/null || true
                         ip link set "l2tun${vid}" master br100 2>/dev/null || true
+                        ip link set "l2tun${vid}" up
                         bridge_port_vlan "l2tun${vid}" "$vid"
                     else
+                        ip link show "$dev" >/dev/null 2>&1 || \
+                            ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
+                        ip link set "$dev" mtu 1500 2>/dev/null || true
+                        ip link set "$dev" up
                         ip link set "$dev" master br100 2>/dev/null || true
                         bridge_port_vlan "$dev" "$vid"
                     fi
@@ -420,27 +440,35 @@ case "$1" in
                     ;;
                 gre)
                     dev="gre${vid}"
-                    ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
-                    ip link set "$dev" mtu 9000 2>/dev/null || true
-                    ip link set "$dev" up
-                    if [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ]; then
-                        ip link set "$dev" nomaster 2>/dev/null || true
-                        echo "$dev" > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
-                    else
-                        ip link set "$dev" master br100 2>/dev/null || true
-                        bridge_port_vlan "$dev" "$vid"
-                    fi
-                    bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                    if l2tun_available && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
+                    if [ "$L2TUN" = "1" ] && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
+                        echo none > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                        ip link set "l2tun${vid}" mtu 9000 2>/dev/null || true
                         ip link set "l2tun${vid}" nomaster 2>/dev/null || true
+                        ip link set "l2tun${vid}" up
+                        [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ] && \
+                            echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
                         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
                             echo "l2tun${vid}" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
                     else
+                        ip link show "$dev" >/dev/null 2>&1 || \
+                            ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
+                        ip link set "$dev" mtu 9000 2>/dev/null || true
+                        ip link set "$dev" up
+                        if [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ]; then
+                            ip link set "$dev" nomaster 2>/dev/null || true
+                            echo "$dev" > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
+                        else
+                            ip link set "$dev" master br100 2>/dev/null || true
+                            bridge_port_vlan "$dev" "$vid"
+                        fi
                         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
                             echo "$dev" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
                     fi
+                    bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                     if ip link show wifictl0 >/dev/null 2>&1; then
+                        if [ "$L2TUN" = "1" ]; then
+                            echo wifictl0 > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
+                        fi
                         ip link set wifictl0 mtu 9000 2>/dev/null || true
                         ip link set wifictl0 master br100 2>/dev/null || true
                         ip link set wifictl0 up 2>/dev/null || true
