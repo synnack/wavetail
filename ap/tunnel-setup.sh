@@ -402,26 +402,44 @@ l2tun_dev() {
     echo eth0 > "/sys/class/net/$dev/lower" 2>/dev/null || return 1
     srcmac=$(cat /sys/class/net/eth0/address)
     mac1=$(neigh_mac "$ctl1")
-    [ -n "$mac1" ] || return 1
-    if [ "$mode" = "vxlan" ]; then
-        line="mode=vxlan active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 vni=$vni"
-    else
-        line="mode=gre active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 key=$key"
+    if [ -z "$mac1" ]; then
+        ping -c 1 -W 1 "$ctl1" >/dev/null 2>&1 || true
+        mac1=$(neigh_mac "$ctl1")
     fi
-    l2tun_peer_matches "/sys/class/net/$dev/peer0" "$line" || \
-        echo "$line" > "/sys/class/net/$dev/peer0" || return 1
+    [ -n "$mac1" ] || return 1
+    local p0_new p1_new old0 old1
+    if [ "$mode" = "vxlan" ]; then
+        p0_new="mode=vxlan active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 vni=$vni"
+    else
+        p0_new="mode=gre active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 key=$key"
+    fi
+    p1_new=""
     if [ -n "$ctl2" ]; then
         mac2=$(neigh_mac "$ctl2")
+        if [ -z "$mac2" ]; then
+            ping -c 1 -W 1 "$ctl2" >/dev/null 2>&1 || true
+            mac2=$(neigh_mac "$ctl2")
+        fi
         if [ -n "$mac2" ]; then
             if [ "$mode" = "vxlan" ]; then
-                line="mode=vxlan active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 vni=$vni"
+                p1_new="mode=vxlan active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 vni=$vni"
             else
-                line="mode=gre active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 key=$key"
+                p1_new="mode=gre active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 key=$key"
             fi
-            l2tun_peer_matches "/sys/class/net/$dev/peer1" "$line" || \
-                echo "$line" > "/sys/class/net/$dev/peer1" 2>/dev/null || true
         fi
     fi
+    old0=$(cat "/sys/class/net/$dev/peer0" 2>/dev/null || true)
+    old1=$(cat "/sys/class/net/$dev/peer1" 2>/dev/null || true)
+    # Rolling peer-slot update (make-before-break within the two-peer limit):
+    # configure the standby slot first, then the primary slot, preserving
+    # live BFD active flags when the peer configuration is unchanged.
+    if [ -n "$p1_new" ] && ! l2tun_peer_matches "/sys/class/net/$dev/peer1" "$p1_new"; then
+        echo "$p1_new" > "/sys/class/net/$dev/peer1" 2>/dev/null || true
+    fi
+    if ! l2tun_peer_matches "/sys/class/net/$dev/peer0" "$p0_new"; then
+        echo "$p0_new" > "/sys/class/net/$dev/peer0" || return 1
+    fi
+    : "$old0" "$old1"
     ip link set "$dev" up
     return 0
 }
