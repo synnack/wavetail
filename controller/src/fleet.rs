@@ -264,23 +264,39 @@ pub fn resolve_ap(
             let vlan = profile_cfg.vlan.ok_or_else(|| {
                 format!("ssid-profile '{profile_name}': vlan is required when multiple SSIDs share a radio")
             })?;
-            let ifname = format!("w{}v{}", band_short, vlan);
-            let iface = format!("wifictl_{}_{}", band_tag, vlan);
-            if !bindings.iter().any(|b| b.iface == iface) {
-                bindings.push(Binding {
-                    iface,
-                    profile: profile_name.clone(),
-                    device: Some(format!("radio{}", radio_idx)),
-                    ifname: Some(ifname),
-                    band: Some(band.clone()),
-                    bss_index: Some(idx as u32),
-                    htmode: htmode.clone(),
-                    txpower,
-                    channel,
-                    min_rate,
-                    basic_rate,
-                });
-            }
+            let base_ifname = format!("w{}v{}", band_short, vlan);
+            let base_iface = format!("wifictl_{}_{}", band_tag, vlan);
+            let mut suffix = 0u32;
+            let (ifname, iface) = loop {
+                let (candidate_ifname, candidate_iface) = if suffix == 0 {
+                    (base_ifname.clone(), base_iface.clone())
+                } else {
+                    (
+                        format!("{base_ifname}_{suffix}"),
+                        format!("{base_iface}_{suffix}"),
+                    )
+                };
+                if !bindings
+                    .iter()
+                    .any(|b| b.iface == candidate_iface || b.ifname.as_deref() == Some(candidate_ifname.as_str()))
+                {
+                    break (candidate_ifname, candidate_iface);
+                }
+                suffix += 1;
+            };
+            bindings.push(Binding {
+                iface,
+                profile: profile_name.clone(),
+                device: Some(format!("radio{}", radio_idx)),
+                ifname: Some(ifname),
+                band: Some(band.clone()),
+                bss_index: Some(idx as u32),
+                htmode: htmode.clone(),
+                txpower,
+                channel,
+                min_rate,
+                basic_rate,
+            });
         }
     }
 
@@ -1178,9 +1194,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
             if let Some(band) = &binding.band { p.insert("band".into(), serde_json::json!(band)); }
             if let Some(idx) = binding.bss_index { p.insert("bss_index".into(), serde_json::json!(idx)); }
-            if !profile_cfg.key.is_empty() {
-                p.insert("key".into(), serde_json::json!(profile_cfg.key));
-            }
+            // Always emit key (empty string for enterprise profiles) so
+            // consumers that require the field do not skip the profile.
+            p.insert("key".into(), serde_json::json!(profile_cfg.key));
             if !profile_cfg.radius_server.is_empty() {
                 p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
                 p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
@@ -1641,13 +1657,13 @@ ap "a2" {
     }
 
     #[test]
-    fn dev_fleet_defines_four_modes_per_radio() {
+    fn dev_fleet_defines_modes_and_enterprise_per_radio() {
         let text = include_str!("../../ansible/files/fleet.kdl");
         let fleet: FleetConfig = parse_kdl(text).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let group = fleet.groups.get("dev-multimode").unwrap();
-        assert_eq!(group.profiles_2g.len(), 4);
-        assert_eq!(group.profiles_5g.len(), 4);
+        assert_eq!(group.profiles_2g.len(), 6);
+        assert_eq!(group.profiles_5g.len(), 6);
         let modes: std::collections::HashSet<String> = group
             .profiles_5g
             .iter()
@@ -1661,6 +1677,87 @@ ap "a2" {
             assert!(modes.contains(mode), "missing mode {mode}");
         }
         assert_eq!(fleet.vlans.get("100").unwrap().vni, Some(100));
+        for (name, vlan, ssid) in [
+            ("dev-eap-local-2g", 5, "wifictl-eap-local-2g"),
+            ("dev-eap-gre-2g", 102, "wifictl-eap-gre-2g"),
+            ("dev-eap-local-5g", 5, "wifictl-eap-local-5g"),
+            ("dev-eap-gre-5g", 102, "wifictl-eap-gre-5g"),
+        ] {
+            let p = fleet.ssid_profiles.get(name).unwrap();
+            assert_eq!(p.ssid, ssid);
+            assert_eq!(p.encryption, "wpa3");
+            assert_eq!(p.vlan, Some(vlan));
+            assert_eq!(p.radius_server, "::1");
+            assert_eq!(p.radius_secret, "wifictl-upstream-secret");
+        }
+        assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
+        let default = fleet.groups.get("default").unwrap();
+        assert_eq!(default.profiles_2g.len(), 1);
+        assert_eq!(default.profiles_5g.len(), 1);
+
+        let ap = fleet.aps.iter().find(|a| a.name == "u6plus-01").unwrap();
+        let discovered = vec![
+            ("phy0".to_string(), "2g".to_string()),
+            ("phy1".to_string(), "5g".to_string()),
+        ];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        assert_eq!(resolved.bindings.len(), 12);
+        let local_eap = resolved
+            .bindings
+            .iter()
+            .find(|b| b.profile == "dev-eap-local-2g")
+            .unwrap();
+        assert_eq!(local_eap.iface, "wifictl_2g_5_1");
+        assert_eq!(local_eap.ifname.as_deref(), Some("w2v5_1"));
+        let gre_eap = resolved
+            .bindings
+            .iter()
+            .find(|b| b.profile == "dev-eap-gre-2g")
+            .unwrap();
+        assert_eq!(gre_eap.iface, "wifictl_2g_102_1");
+        assert_eq!(gre_eap.ifname.as_deref(), Some("w2v102_1"));
+        let unique_ifaces: std::collections::HashSet<&str> =
+            resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
+        assert_eq!(unique_ifaces.len(), 12);
+
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[
+                {"phy":"phy0","band":"2g"},
+                {"phy":"phy1","band":"5g"}
+            ]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let eap = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:u6plus-01".into(),
+                    field: "profile:wifictl_2g_5_1".into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(eap["ssid"], "wifictl-eap-local-2g");
+        assert_eq!(eap["encryption"], "wpa3");
+        assert_eq!(eap["key"], "");
+        assert_eq!(eap["radius_server"], "::1");
+        assert_eq!(eap["radius_secret"], "wifictl-upstream-secret");
+        assert_eq!(eap["ifname"], "w2v5_1");
+        assert_eq!(eap["tunnel_mode"], "local_breakout");
+        let eap_gre = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:u6plus-01".into(),
+                    field: "profile:wifictl_2g_102_1".into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(eap_gre["tunnel_mode"], "gre");
+        assert_eq!(eap_gre["splitmac"], true);
     }
 
     #[tokio::test]

@@ -79,6 +79,22 @@ ssid-profiles {
         vlan 102
         dtim-period 5
     }
+    ssid-profile "dev-eap-local-2g" {
+        ssid "wifictl-eap-local-2g"
+        encryption "wpa3"
+        vlan 5
+        dtim-period 5
+        radius-server "::1"
+        radius-secret "wifictl-upstream-secret"
+    }
+    ssid-profile "dev-eap-gre-2g" {
+        ssid "wifictl-eap-gre-2g"
+        encryption "wpa3"
+        vlan 102
+        dtim-period 5
+        radius-server "::1"
+        radius-secret "wifictl-upstream-secret"
+    }
 
     ssid-profile "dev-local-5g" {
         ssid "wifictl-local-5g"
@@ -108,6 +124,22 @@ ssid-profiles {
         vlan 102
         dtim-period 5
     }
+    ssid-profile "dev-eap-local-5g" {
+        ssid "wifictl-eap-local-5g"
+        encryption "wpa3"
+        vlan 5
+        dtim-period 5
+        radius-server "::1"
+        radius-secret "wifictl-upstream-secret"
+    }
+    ssid-profile "dev-eap-gre-5g" {
+        ssid "wifictl-eap-gre-5g"
+        encryption "wpa3"
+        vlan 102
+        dtim-period 5
+        radius-server "::1"
+        radius-secret "wifictl-upstream-secret"
+    }
 
     ssid-profile "lab-psk-2g" {
         ssid "wifictl-lab"
@@ -123,13 +155,6 @@ ssid-profiles {
         vlan 5
         dtim-period 5
     }
-    ssid-profile "lab-eap" {
-        ssid "wifictl-eap"
-        encryption "wpa2"
-        vlan 102
-        radius-server "radius.example.com"
-        radius-secret "radius-secret"
-    }
 }
 
 // --- AP groups ---
@@ -138,12 +163,10 @@ ap-groups {
         country "NL"
         radio "2g" {
             ssid "lab-psk-2g"
-            ssid "lab-eap"
             radio-profile "2g-default"
         }
         radio "5g" {
             ssid "lab-psk-5g"
-            ssid "lab-eap"
             radio-profile "5g-default"
         }
     }
@@ -154,6 +177,8 @@ ap-groups {
             ssid "dev-vxlan-2g"
             ssid "dev-gre-plain-2g"
             ssid "dev-gre-2g"
+            ssid "dev-eap-local-2g"
+            ssid "dev-eap-gre-2g"
             radio-profile "2g-default"
         }
         radio "5g" {
@@ -161,6 +186,8 @@ ap-groups {
             ssid "dev-vxlan-5g"
             ssid "dev-gre-plain-5g"
             ssid "dev-gre-5g"
+            ssid "dev-eap-local-5g"
+            ssid "dev-eap-gre-5g"
             radio-profile "5g-default"
         }
     }
