@@ -350,6 +350,20 @@ fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
     44
 }
 
+/// Disable unknown-unicast flooding on all controller br100 ports. Known
+/// unicast uses FDB/EVPN/proxy paths; unknown unicast must not flood to APs
+/// or upstream. Broadcast/multicast proxy policy remains separate.
+fn disable_bridge_unknown_unicast_flood() {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net/br100/brif") else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let port = ent.file_name().to_string_lossy().to_string();
+        let path = format!("/sys/class/net/br100/brif/{port}/unicast_flood");
+        let _ = std::fs::write(path, "0\n");
+    }
+}
+
 fn bridge_port_vlan(port: &str, vid: u16) {
     run_cmd(&format!("bridge vlan del dev {port} vid 1 2>/dev/null"));
     run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
@@ -495,6 +509,7 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
             }
         }
     }
+    disable_bridge_unknown_unicast_flood();
     Ok(())
 }
 
@@ -639,6 +654,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             run_cmd(&format!("ip link set {} nomaster 2>/dev/null; ip link del {}", dev.name, dev.name));
         }
     }
+    disable_bridge_unknown_unicast_flood();
     Ok(())
 }
 
