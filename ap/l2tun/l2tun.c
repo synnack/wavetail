@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * l2tun - lean L2 tunnel fast path for GRE (TEB) and VXLAN.
+ *
+ * A small net_device that prepends a preconfigured outer Ethernet/IP/GRE or
+ * Ethernet/IP/UDP/VXLAN header to an inner Ethernet frame and transmits it on
+ * a lower net_device, bypassing the bridge/gretap/vxlan/IP output stack.
+ * Flows are selected only by the inner L2 source MAC, so one client always
+ * maps to the same peer (stable across flows, no MAC moves between
+ * controllers).  Up to two peers are supported; both active means hash by
+ * source MAC, one active means failover to that peer.
+ *
+ * Configuration is exposed as per-netdev sysfs attributes for the lab
+ * prototype (lower, decap, peer0, peer1).  The netdev/rtnetlink part is kept
+ * deliberately small so the ABI can be moved to rtnetlink attributes before
+ * upstreaming.
+ */
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/module.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/udp.h>
+#include <linux/inet.h>
+#include <linux/hex.h>
+#include <linux/skbuff.h>
+#include <linux/rtnetlink.h>
+#include <linux/device.h>
+#include <linux/string.h>
+#include <linux/spinlock.h>
+#include <net/rtnetlink.h>
+#include <net/net_namespace.h>
+#include <net/checksum.h>
+
+#define L2TUN_MODE_GRE   1
+#define L2TUN_MODE_VXLAN 2
+#define L2TUN_GRE_PROTO  htons(ETH_P_TEB)
+#define L2TUN_GRE_KEY    htons(0x2000)
+
+struct l2tun_peer {
+	u8 active;
+	u8 mode;
+	u8 ip_ver;
+	u8 src_mac[ETH_ALEN];
+	u8 dst_mac[ETH_ALEN];
+	u8 src_ip[16];
+	u8 dst_ip[16];
+	u32 key;
+	u32 vni;
+};
+
+struct l2tun_priv {
+	spinlock_t lock;
+	struct net_device *lower;
+	struct net_device *decap;
+	struct l2tun_peer peer[2];
+};
+
+static struct net_device *l2tun_dev_from_attr(struct device *d)
+{
+	return container_of(d, struct net_device, dev);
+}
+
+/* Caller holds RTNL. */
+static void l2tun_clear_decap_locked(struct net_device *dev)
+{
+	struct l2tun_priv *priv = netdev_priv(dev);
+
+	if (!priv->decap)
+		return;
+	netdev_rx_handler_unregister(priv->decap);
+	dev_put(priv->decap);
+	priv->decap = NULL;
+}
+
+static rx_handler_result_t l2tun_rx_handler(struct sk_buff **pskb)
+{
+	struct sk_buff *skb = *pskb;
+	struct net_device *l2tun = rcu_dereference(skb->dev->rx_handler_data);
+
+	if (!l2tun || !netif_running(l2tun))
+		return RX_HANDLER_PASS;
+
+	skb->dev = l2tun;
+	dev_sw_netstats_rx_add(l2tun, skb->len);
+	netif_receive_skb(skb);
+	return RX_HANDLER_CONSUMED;
+}
+
+static ssize_t lower_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
+	return sysfs_emit(buf, "%s\n", priv->lower ? priv->lower->name : "");
+}
+
+static ssize_t lower_store(struct device *d, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	struct net_device *dev = l2tun_dev_from_attr(d);
+	struct l2tun_priv *priv = netdev_priv(dev);
+	char name[IFNAMSIZ];
+	struct net_device *new;
+	unsigned long flags;
+
+	if (sscanf(buf, "%15s", name) != 1)
+		return -EINVAL;
+	new = dev_get_by_name(&init_net, name);
+	if (!new)
+		return -ENODEV;
+	if (new == dev) {
+		dev_put(new);
+		return -EINVAL;
+	}
+	spin_lock_irqsave(&priv->lock, flags);
+	swap(priv->lower, new);
+	spin_unlock_irqrestore(&priv->lock, flags);
+	if (new)
+		dev_put(new);
+	return len;
+}
+static DEVICE_ATTR_RW(lower);
+
+static ssize_t decap_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
+	return sysfs_emit(buf, "%s\n", priv->decap ? priv->decap->name : "");
+}
+
+static ssize_t decap_store(struct device *d, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	struct net_device *dev = l2tun_dev_from_attr(d);
+	struct l2tun_priv *priv = netdev_priv(dev);
+	char name[IFNAMSIZ];
+	struct net_device *new = NULL;
+	int ret;
+
+	if (sscanf(buf, "%15s", name) != 1)
+		return -EINVAL;
+	if (strcmp(name, "none") != 0) {
+		new = dev_get_by_name(&init_net, name);
+		if (!new)
+			return -ENODEV;
+		if (new == dev) {
+			dev_put(new);
+			return -EINVAL;
+		}
+		if (priv->decap == new) {
+			dev_put(new);
+			return len;
+		}
+	}
+	rtnl_lock();
+	if (new) {
+		ret = netdev_rx_handler_register(new, l2tun_rx_handler, dev);
+		if (ret) {
+			rtnl_unlock();
+			dev_put(new);
+			return ret;
+		}
+	}
+	l2tun_clear_decap_locked(dev);
+	priv->decap = new;
+	rtnl_unlock();
+	return len;
+}
+static DEVICE_ATTR_RW(decap);
+
+static int l2tun_parse_peer(struct l2tun_peer *p, char *buf)
+{
+	char *tok;
+	u8 mac[ETH_ALEN];
+	int rc = 0;
+
+	memset(p, 0, sizeof(*p));
+	p->active = 1;
+	while ((tok = strsep(&buf, " \t\r\n")) != NULL) {
+		char *eq;
+		if (!*tok)
+			continue;
+		eq = strchr(tok, '=');
+		if (!eq)
+			continue;
+		*eq++ = 0;
+		if (!strcmp(tok, "active")) {
+			u32 v;
+			if (kstrtou32(eq, 0, &v))
+				rc = -EINVAL;
+			else
+				p->active = !!v;
+		} else if (!strcmp(tok, "mode")) {
+			if (!strcmp(eq, "gre"))
+				p->mode = L2TUN_MODE_GRE;
+			else if (!strcmp(eq, "vxlan"))
+				p->mode = L2TUN_MODE_VXLAN;
+			else
+				rc = -EINVAL;
+		} else if (!strcmp(tok, "srcmac")) {
+			if (!mac_pton(eq, mac))
+				rc = -EINVAL;
+			else
+				ether_addr_copy(p->src_mac, mac);
+		} else if (!strcmp(tok, "dstmac")) {
+			if (!mac_pton(eq, mac))
+				rc = -EINVAL;
+			else
+				ether_addr_copy(p->dst_mac, mac);
+		} else if (!strcmp(tok, "srcip")) {
+			if (in4_pton(eq, -1, p->src_ip, -1, NULL)) {
+				p->ip_ver = 4;
+			} else if (in6_pton(eq, -1, p->src_ip, -1, NULL)) {
+				p->ip_ver = 6;
+			} else {
+				rc = -EINVAL;
+			}
+		} else if (!strcmp(tok, "dstip")) {
+			if (in4_pton(eq, -1, p->dst_ip, -1, NULL)) {
+				if (p->ip_ver && p->ip_ver != 4)
+					rc = -EINVAL;
+				p->ip_ver = 4;
+			} else if (in6_pton(eq, -1, p->dst_ip, -1, NULL)) {
+				if (p->ip_ver && p->ip_ver != 6)
+					rc = -EINVAL;
+				p->ip_ver = 6;
+			} else {
+				rc = -EINVAL;
+			}
+		} else if (!strcmp(tok, "key")) {
+			if (kstrtou32(eq, 0, &p->key))
+				rc = -EINVAL;
+		} else if (!strcmp(tok, "vni")) {
+			if (kstrtou32(eq, 0, &p->vni) || p->vni > 0xffffff)
+				rc = -EINVAL;
+		} else {
+			rc = -EINVAL;
+		}
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+static ssize_t peer_store_common(struct device *d, int idx,
+				 const char *buf, size_t len)
+{
+	struct net_device *dev = l2tun_dev_from_attr(d);
+	struct l2tun_priv *priv = netdev_priv(dev);
+	struct l2tun_peer p;
+	char *copy;
+	unsigned long flags;
+	int ret;
+
+	copy = kstrndup(buf, len, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	ret = l2tun_parse_peer(&p, copy);
+	kfree(copy);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&priv->lock, flags);
+	priv->peer[idx] = p;
+	spin_unlock_irqrestore(&priv->lock, flags);
+	return len;
+}
+
+static ssize_t peer0_store(struct device *d, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	return peer_store_common(d, 0, buf, len);
+}
+static ssize_t peer1_store(struct device *d, struct device_attribute *attr,
+			   const char *buf, size_t len)
+{
+	return peer_store_common(d, 1, buf, len);
+}
+static ssize_t peer_show_common(struct device *d, int idx, char *buf)
+{
+	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
+	struct l2tun_peer p;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	p = priv->peer[idx];
+	spin_unlock_irqrestore(&priv->lock, flags);
+	return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u\n",
+			  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
+			  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
+			  p.ip_ver, p.key, p.vni);
+}
+static ssize_t peer0_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	return peer_show_common(d, 0, buf);
+}
+static ssize_t peer1_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	return peer_show_common(d, 1, buf);
+}
+static DEVICE_ATTR(peer0, 0644, peer0_show, peer0_store);
+static DEVICE_ATTR(peer1, 0644, peer1_show, peer1_store);
+
+static struct attribute *l2tun_attrs[] = {
+	&dev_attr_lower.attr,
+	&dev_attr_decap.attr,
+	&dev_attr_peer0.attr,
+	&dev_attr_peer1.attr,
+	NULL,
+};
+static const struct attribute_group l2tun_attr_group = {
+	.attrs = l2tun_attrs,
+};
+
+static bool l2tun_select_peer(struct l2tun_priv *priv, const u8 *src_mac,
+			      struct l2tun_peer *out)
+{
+	unsigned long flags;
+	struct l2tun_peer p0, p1;
+	u32 h = 2166136261u;
+	int i, idx = -1;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	p0 = priv->peer[0];
+	p1 = priv->peer[1];
+	spin_unlock_irqrestore(&priv->lock, flags);
+
+	if (p0.active && p1.active) {
+		for (i = 0; i < ETH_ALEN; i++)
+			h = (h ^ src_mac[i]) * 16777619u;
+		idx = h & 1;
+	} else if (p0.active) {
+		idx = 0;
+	} else if (p1.active) {
+		idx = 1;
+	}
+	if (idx < 0)
+		return false;
+	*out = idx ? p1 : p0;
+	return out->mode && out->ip_ver && is_valid_ether_addr(out->dst_mac);
+}
+
+static netdev_tx_t l2tun_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct l2tun_priv *priv = netdev_priv(dev);
+	struct l2tun_peer p;
+	struct net_device *lower;
+	unsigned int inner_len, outer_len, l3_len, l4_len = 0;
+	u8 *buf;
+	struct ethhdr *eth;
+	unsigned long flags;
+
+	if (skb->len < ETH_HLEN)
+		goto drop;
+	if (!l2tun_select_peer(priv, skb->data + ETH_ALEN, &p))
+		goto drop;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	lower = priv->lower;
+	if (lower)
+		dev_hold(lower);
+	spin_unlock_irqrestore(&priv->lock, flags);
+	if (!lower)
+		goto drop;
+
+	inner_len = skb->len;
+	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+		goto drop_lower;
+
+	if (p.mode == L2TUN_MODE_GRE) {
+		l4_len = p.key ? 8 : 4;
+	} else {
+		l4_len = sizeof(struct udphdr) + 8; /* VXLAN header */
+	}
+	l3_len = p.ip_ver == 6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+	outer_len = ETH_HLEN + l3_len + l4_len;
+
+	if (skb_cow_head(skb, outer_len))
+		goto drop_lower;
+	buf = skb_push(skb, outer_len);
+
+	eth = (struct ethhdr *)buf;
+	ether_addr_copy(eth->h_source, is_valid_ether_addr(p.src_mac) ?
+			p.src_mac : lower->dev_addr);
+	ether_addr_copy(eth->h_dest, p.dst_mac);
+	eth->h_proto = htons(p.ip_ver == 6 ? ETH_P_IPV6 : ETH_P_IP);
+
+	if (p.ip_ver == 6) {
+		struct ipv6hdr *ip6 = (struct ipv6hdr *)(buf + ETH_HLEN);
+		memset(ip6, 0, sizeof(*ip6));
+		ip6->version = 6;
+		ip6->payload_len = htons(l4_len + inner_len);
+		ip6->nexthdr = p.mode == L2TUN_MODE_GRE ? IPPROTO_GRE : IPPROTO_UDP;
+		ip6->hop_limit = 64;
+		memcpy(&ip6->saddr, p.src_ip, 16);
+		memcpy(&ip6->daddr, p.dst_ip, 16);
+	} else {
+		struct iphdr *iph = (struct iphdr *)(buf + ETH_HLEN);
+		memset(iph, 0, sizeof(*iph));
+		iph->version = 4;
+		iph->ihl = 5;
+		iph->tot_len = htons(sizeof(*iph) + l4_len + inner_len);
+		iph->frag_off = htons(0x4000);
+		iph->ttl = 64;
+		iph->protocol = p.mode == L2TUN_MODE_GRE ? IPPROTO_GRE : IPPROTO_UDP;
+		memcpy(&iph->saddr, p.src_ip, 4);
+		memcpy(&iph->daddr, p.dst_ip, 4);
+		iph->check = 0;
+		iph->check = csum_fold(csum_partial(iph, sizeof(*iph), 0));
+	}
+
+	if (p.mode == L2TUN_MODE_GRE) {
+		u8 *g = buf + ETH_HLEN + l3_len;
+		if (p.key) {
+			put_unaligned_be16(0x2000, g);
+			put_unaligned_be16(ETH_P_TEB, g + 2);
+			put_unaligned_be32(p.key, g + 4);
+		} else {
+			put_unaligned_be16(0, g);
+			put_unaligned_be16(ETH_P_TEB, g + 2);
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(buf + ETH_HLEN + l3_len);
+		u8 *vx = (u8 *)(uh + 1);
+		__wsum sum;
+
+		memset(uh, 0, sizeof(*uh));
+		uh->source = htons(4789);
+		uh->dest = htons(4789);
+		uh->len = htons(8 + 8 + inner_len);
+		memset(vx, 0, 8);
+		vx[0] = 0x08;
+		vx[4] = (p.vni >> 16) & 0xff;
+		vx[5] = (p.vni >> 8) & 0xff;
+		vx[6] = p.vni & 0xff;
+
+		if (p.ip_ver == 6) {
+			struct {
+				struct in6_addr s, d;
+				__be32 len;
+				u8 zero[3];
+				u8 proto;
+			} __packed ph6;
+			memcpy(&ph6.s, p.src_ip, 16);
+			memcpy(&ph6.d, p.dst_ip, 16);
+			ph6.len = htonl(8 + 8 + inner_len);
+			memset(ph6.zero, 0, 3);
+			ph6.proto = IPPROTO_UDP;
+			sum = csum_partial(&ph6, sizeof(ph6), 0);
+		} else {
+			struct {
+				__be32 s, d;
+				u8 zero;
+				u8 proto;
+				__be16 len;
+			} __packed ph4;
+			memcpy(&ph4.s, p.src_ip, 4);
+			memcpy(&ph4.d, p.dst_ip, 4);
+			ph4.zero = 0;
+			ph4.proto = IPPROTO_UDP;
+			ph4.len = htons(8 + 8 + inner_len);
+			sum = csum_partial(&ph4, sizeof(ph4), 0);
+		}
+		sum = csum_partial(uh, 8 + 8 + inner_len, sum);
+		sum = csum_fold(sum);
+		if (!sum)
+			sum = 0xffff;
+		uh->check = sum;
+	}
+
+	skb->dev = lower;
+	skb->protocol = eth->h_proto;
+	skb->ip_summed = CHECKSUM_NONE;
+	skb->queue_mapping = 0;
+	skb_reset_mac_header(skb);
+	skb_set_network_header(skb, ETH_HLEN);
+	dev_sw_netstats_tx_add(dev, 1, skb->len);
+	dev_queue_xmit(skb);
+	dev_put(lower);
+	return NETDEV_TX_OK;
+
+drop_lower:
+	dev_put(lower);
+drop:
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops l2tun_netdev_ops = {
+	.ndo_start_xmit = l2tun_xmit,
+};
+
+static void l2tun_setup(struct net_device *dev)
+{
+	ether_setup(dev);
+	dev->netdev_ops = &l2tun_netdev_ops;
+	dev->flags |= IFF_NOARP;
+	dev->lltx = 1;
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	dev->hard_header_len = ETH_HLEN;
+	dev->mtu = 9000;
+	dev->max_mtu = 9000;
+	eth_hw_addr_random(dev);
+}
+
+static int l2tun_newlink(struct net *src_net, struct net_device *dev,
+			 struct nlattr *tb[], struct nlattr *data[],
+			 struct netlink_ext_ack *extack)
+{
+	int ret;
+
+	ret = register_netdevice(dev);
+	if (ret)
+		return ret;
+	ret = sysfs_create_group(&dev->dev.kobj, &l2tun_attr_group);
+	if (ret)
+		unregister_netdevice(dev);
+	return ret;
+}
+
+static void l2tun_dellink(struct net_device *dev, struct list_head *head)
+{
+	struct l2tun_priv *priv = netdev_priv(dev);
+	unsigned long flags;
+	struct net_device *lower;
+
+	sysfs_remove_group(&dev->dev.kobj, &l2tun_attr_group);
+	l2tun_clear_decap_locked(dev);
+	spin_lock_irqsave(&priv->lock, flags);
+	lower = priv->lower;
+	priv->lower = NULL;
+	spin_unlock_irqrestore(&priv->lock, flags);
+	if (lower)
+		dev_put(lower);
+	unregister_netdevice_queue(dev, head);
+}
+
+static struct rtnl_link_ops l2tun_link_ops = {
+	.kind = "l2tun",
+	.priv_size = sizeof(struct l2tun_priv),
+	.setup = l2tun_setup,
+	.newlink = l2tun_newlink,
+	.dellink = l2tun_dellink,
+};
+
+static int __init l2tun_init(void)
+{
+	return rtnl_link_register(&l2tun_link_ops);
+}
+
+static void __exit l2tun_exit(void)
+{
+	rtnl_link_unregister(&l2tun_link_ops);
+}
+
+module_init(l2tun_init);
+module_exit(l2tun_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Lean L2 GRE/VXLAN tunnel fast path with source-MAC peer hash");

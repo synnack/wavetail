@@ -143,6 +143,24 @@ fn ap_raw_splitmac_bypasses_bridge() {
 }
 
 #[test]
+fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
+    let src = include_str!("../../ap/l2tun/l2tun.c");
+    assert!(src.contains("L2TUN_MODE_GRE"), "GRE tunnel mode missing");
+    assert!(src.contains("L2TUN_MODE_VXLAN"), "VXLAN tunnel mode missing");
+    assert!(src.contains("ETH_P_TEB"), "GRE TEB (raw/gre-plain) missing");
+    assert!(src.contains("vxlan"), "VXLAN template missing");
+    assert!(src.contains("src_mac"), "L2 source-MAC key missing");
+    assert!(src.contains("h & 1"), "dual-peer L2 hash selection missing");
+    assert!(src.contains("l2tun_rx_handler"), "decap reinjection missing");
+    assert!(!src.contains("mtk_hnat"), "fast path must stay mainline-friendly");
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("l2tun_available"), "tunnel-setup must probe l2tun");
+    assert!(script.contains("l2tun_dev"), "tunnel-setup must configure l2tun");
+    assert!(script.contains("l2tun${vid}"), "per-VLAN l2tun device missing");
+    assert!(script.contains("decap"), "decap netdev wiring missing");
+}
+
+#[test]
 fn mt76_splitmac_chunks_large_raw_frames() {
     // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
     // must chunk them over 0x88B5 instead of relying on IP fragmentation.

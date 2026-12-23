@@ -295,6 +295,47 @@ restore_brlan_mtu() {
         ip link set br-lan mtu "$WANT" 2>/dev/null || true
 }
 
+l2tun_available() {
+    [ -d /sys/module/l2tun ] || grep -q '^l2tun ' /proc/modules 2>/dev/null
+}
+
+neigh_mac() {
+    ip neigh show "$1" 2>/dev/null | \
+        awk '{for (i = 1; i <= NF; i++) if ($i == "lladdr") { print $(i+1); exit }}'
+}
+
+# Configure a lean L2 fast-path tunnel netdev.  peer0 is the active
+# controller; peer1 is configured as standby (set active=1 for L2-hash
+# active/active dual-tunnel operation).
+l2tun_dev() {
+    local dev="$1" mode="$2" key="$3" vni="$4" ctl1="$5" ctl2="$6"
+    local srcmac mac1 mac2 line
+    ip link show "$dev" >/dev/null 2>&1 || ip link add "$dev" type l2tun || return 1
+    echo eth0 > "/sys/class/net/$dev/lower" 2>/dev/null || return 1
+    srcmac=$(cat /sys/class/net/eth0/address)
+    mac1=$(neigh_mac "$ctl1")
+    [ -n "$mac1" ] || return 1
+    if [ "$mode" = "vxlan" ]; then
+        line="mode=vxlan active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 vni=$vni"
+    else
+        line="mode=gre active=1 srcmac=$srcmac dstmac=$mac1 srcip=$UNDERLAY_IP dstip=$ctl1 key=$key"
+    fi
+    echo "$line" > "/sys/class/net/$dev/peer0" || return 1
+    if [ -n "$ctl2" ]; then
+        mac2=$(neigh_mac "$ctl2")
+        if [ -n "$mac2" ]; then
+            if [ "$mode" = "vxlan" ]; then
+                line="mode=vxlan active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 vni=$vni"
+            else
+                line="mode=gre active=0 srcmac=$srcmac dstmac=$mac2 srcip=$UNDERLAY_IP dstip=$ctl2 key=$key"
+            fi
+            echo "$line" > "/sys/class/net/$dev/peer1" 2>/dev/null || true
+        fi
+    fi
+    ip link set "$dev" up
+    return 0
+}
+
 MYIP=$(detect_ip)
 [ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
@@ -304,7 +345,7 @@ case "$1" in
             echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
             echo none > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
-        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
+        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
             [ -e "$d" ] || continue
             ip link del "$(basename "$d")" 2>/dev/null || true
         done
@@ -341,21 +382,40 @@ case "$1" in
                     dev="vxlan${vid}"
                     ip link show "$dev" >/dev/null 2>&1 || \
                         ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
-                    ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
-                    bridge_port_vlan "$dev" "$vid"
+                    if l2tun_available && l2tun_dev "l2tun${vid}" vxlan 0 "$vni" "$CTL1" "$CTL2"; then
+                        ip link set "$dev" nomaster 2>/dev/null || true
+                        echo "$dev" > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                        ip link set "l2tun${vid}" master br100 2>/dev/null || true
+                        bridge_port_vlan "l2tun${vid}" "$vid"
+                        for ctl in "$CTL1" "$CTL2"; do
+                            [ -n "$ctl" ] || continue
+                            bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $ctl" || \
+                                bridge fdb append 00:00:00:00:00:00 dst "$ctl" dev "$dev" self permanent 2>/dev/null || true
+                        done
+                    else
+                        ip link set "$dev" master br100 2>/dev/null || true
+                        bridge_port_vlan "$dev" "$vid"
+                        bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $CTL1" || \
+                            bridge fdb append 00:00:00:00:00:00 dst "$CTL1" dev "$dev" self permanent 2>/dev/null || true
+                    fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                    bridge fdb show dev "$dev" 2>/dev/null | grep -q "dst $CTL1" || \
-                        bridge fdb append 00:00:00:00:00:00 dst "$CTL1" dev "$dev" self permanent 2>/dev/null || true
                     ;;
                 gre-plain)
                     dev="gre${vid}"
                     ip link show "$dev" >/dev/null 2>&1 || \
                         ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                     ip link set "$dev" mtu 1500 2>/dev/null || true
-                    ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
-                    bridge_port_vlan "$dev" "$vid"
+                    if l2tun_available && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
+                        ip link set "$dev" nomaster 2>/dev/null || true
+                        echo "$dev" > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
+                        ip link set "l2tun${vid}" master br100 2>/dev/null || true
+                        bridge_port_vlan "l2tun${vid}" "$vid"
+                    else
+                        ip link set "$dev" master br100 2>/dev/null || true
+                        bridge_port_vlan "$dev" "$vid"
+                    fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                     ;;
                 gre)
@@ -372,8 +432,14 @@ case "$1" in
                         bridge_port_vlan "$dev" "$vid"
                     fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
-                    [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
-                        echo "$dev" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+                    if l2tun_available && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
+                        ip link set "l2tun${vid}" nomaster 2>/dev/null || true
+                        [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
+                            echo "l2tun${vid}" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+                    else
+                        [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
+                            echo "$dev" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+                    fi
                     if ip link show wifictl0 >/dev/null 2>&1; then
                         ip link set wifictl0 mtu 9000 2>/dev/null || true
                         ip link set wifictl0 master br100 2>/dev/null || true
@@ -428,14 +494,14 @@ case "$1" in
         done < /etc/wifictl/bss.runtime
 
         # Remove stale tunnel devices not in the current VLAN table.
-        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
+        for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
             [ -e "$d" ] || continue
             name=$(basename "$d")
             keep=0
             while read -r vid mode vni tagged subnet; do
                 case "$mode" in
-                    vxlan) [ "$name" = "vxlan${vid}" ] && keep=1 ;;
-                    gre|gre-plain) [ "$name" = "gre${vid}" ] && keep=1 ;;
+                    vxlan) { [ "$name" = "vxlan${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
+                    gre|gre-plain) { [ "$name" = "gre${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
                 esac
             done < /etc/wifictl/vlans.runtime
             [ "$keep" = "1" ] || ip link del "$name" 2>/dev/null || true
