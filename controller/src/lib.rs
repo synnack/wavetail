@@ -14,6 +14,8 @@ pub mod fleet;
 pub mod ha;
 pub mod proxy;
 pub mod proxy_io;
+#[cfg(test)]
+mod proxy_integration_tests;
 pub mod ptk;
 pub mod peer;
 pub mod persist;
@@ -63,7 +65,7 @@ pub fn now_ms() -> u64 {
 fn client_relevant_key(key: &StateKey) -> bool {
     match key {
         StateKey::UserField { client, field } => {
-            if client == "ha" || client.starts_with("controller:") {
+            if client == "ha" || client == "ra" || client.starts_with("controller:") {
                 return true;
             }
             if client.starts_with("ap:") {

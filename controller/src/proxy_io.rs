@@ -342,34 +342,78 @@ fn open_send_socket() -> Option<RawFd> {
 }
 
 #[derive(Clone, Debug)]
-struct PendingClient {
+pub(crate) struct PendingClient {
     iface: String,
     client_link_local: Option<[u8; 16]>,
 }
 
-#[derive(Debug)]
-struct ProxyShared {
-    send_fd: RawFd,
-    wired_by_vlan: HashMap<u16, String>,
-    pending_v4: HashMap<[u8; 6], PendingClient>,
-    pending_v6: HashMap<Vec<u8>, PendingClient>,
-    client_ifaces: HashMap<[u8; 6], String>,
+pub(crate) struct ProxyShared {
+    pub(crate) send_fd: RawFd,
+    pub(crate) wired_by_vlan: HashMap<u16, String>,
+    pub(crate) pending_v4: HashMap<[u8; 6], PendingClient>,
+    pub(crate) pending_v6: HashMap<Vec<u8>, PendingClient>,
+    pub(crate) client_ifaces: HashMap<[u8; 6], String>,
+    pub(crate) captured: Option<Mutex<Vec<(String, Vec<u8>)>>>,
+    pub(crate) store: Option<Arc<StateStore>>,
 }
 
 impl ProxyShared {
-    fn new(send_fd: RawFd) -> Self {
+    fn new(send_fd: RawFd, store: Option<Arc<StateStore>>) -> Self {
         Self {
             send_fd,
             wired_by_vlan: build_wired_map(),
             pending_v4: HashMap::new(),
             pending_v6: HashMap::new(),
             client_ifaces: HashMap::new(),
+            captured: None,
+            store,
         }
     }
-    fn send_to_iface(&self, iface: &str, frame: &[u8]) {
-        if let Some(idx) = ifindex(iface) {
-            send_frame(self.send_fd, idx, frame);
+    pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
+        Self {
+            send_fd: -1,
+            wired_by_vlan,
+            pending_v4: HashMap::new(),
+            pending_v6: HashMap::new(),
+            client_ifaces: HashMap::new(),
+            captured: Some(Mutex::new(Vec::new())),
+            store: None,
         }
+    }
+    pub(crate) fn send_to_iface(&self, iface: &str, frame: &[u8]) {
+        if let Some(cap) = &self.captured {
+            cap.lock().unwrap().push((iface.to_string(), frame.to_vec()));
+            return;
+        }
+        if self.send_fd >= 0 {
+            if let Some(idx) = ifindex(iface) {
+                send_frame(self.send_fd, idx, frame);
+            }
+        }
+    }
+    pub(crate) fn take_captured(&mut self) -> Vec<(String, Vec<u8>)> {
+        match &self.captured {
+            Some(cap) => std::mem::take(&mut *cap.lock().unwrap()),
+            None => Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn persist_ra(shared: &Arc<Mutex<ProxyShared>>, entry: &ha::RaCacheEntry) {
+    let store = shared.lock().unwrap().store.clone();
+    let Some(store) = store else { return };
+    let hex: String = entry.router_ipv6.iter().map(|b| format!("{b:02x}")).collect();
+    let key = crate::StateKey::UserField {
+        client: "ra".into(),
+        field: format!("{}:{}", entry.vlan, hex),
+    };
+    let expires = if entry.router_lifetime_s > 0 {
+        Some(entry.received_ms.saturating_add(entry.router_lifetime_s as u64 * 1000))
+    } else {
+        None
+    };
+    if let Ok(v) = serde_json::to_value(entry) {
+        store.set_local(key, v, expires);
     }
 }
 
@@ -491,14 +535,13 @@ fn is_client_dhcpv6_type(t: u8) -> bool {
     matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
 }
 
-fn handle_tunnel_frame(
+pub(crate) fn handle_tunnel_frame(
     iface: &str,
     vlan: u16,
     frame: &[u8],
     now: u64,
     engine: &Arc<Mutex<ProxyEngine>>,
     shared: &Arc<Mutex<ProxyShared>>,
-    reply_fd: RawFd,
 ) {
     let clean = strip_outer_vlan(frame);
     let ethertype = if clean.len() >= 14 {
@@ -509,7 +552,7 @@ fn handle_tunnel_frame(
     if ethertype == ETH_P_ARP {
         let reply = engine.lock().unwrap().handle_arp(&clean);
         if let Some(reply) = reply {
-            send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+            shared.lock().unwrap().send_to_iface(iface, &reply);
         }
         return;
     }
@@ -582,32 +625,38 @@ fn handle_tunnel_frame(
     if icmpv6_type(&clean).is_none() {
         return;
     }
-    let (ns_reply, rs_reply) = {
+    let (ns_reply, rs_reply, ra_entry) = {
         let mut eng = engine.lock().unwrap();
         let ns = eng.handle_nd_ns(&clean);
         let mut rs = None;
+        let mut ra_entry = None;
         if ns.is_none() {
             if icmpv6_type(&clean) == Some(133) && clean.len() >= 20 {
                 let mut client_mac = [0u8; 6];
                 client_mac.copy_from_slice(&clean[6..12]);
-                let mut entries = eng.ra_cache.for_vlan(vlan, now);
-                if entries.is_empty() {
-                    entries = eng.ra_cache.for_vlan(0, now);
+                if eng.should_proxy_mac(&client_mac) != Some(false) {
+                    let mut entries = eng.ra_cache.for_vlan(vlan, now);
+                    if entries.is_empty() {
+                        entries = eng.ra_cache.for_vlan(0, now);
+                    }
+                    if let Some(entry) = entries.into_iter().next() {
+                        rs = Some(entry.unicast_frame_for(client_mac));
+                    }
+                    eng.ensure_ra_for_client(client_mac, vlan, now);
                 }
-                if let Some(entry) = entries.into_iter().next() {
-                    rs = Some(entry.unicast_frame_for(client_mac));
-                }
-                eng.ensure_ra_for_client(client_mac, vlan, now);
             } else if icmpv6_type(&clean) == Some(134) {
-                eng.observe_ra(&clean, vlan, now);
+                ra_entry = eng.observe_ra_entry(&clean, vlan, now);
             }
         }
-        (ns, rs)
+        (ns, rs, ra_entry)
     };
+    if let Some(entry) = ra_entry {
+        persist_ra(shared, &entry);
+    }
     if let Some(reply) = ns_reply {
-        send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+        shared.lock().unwrap().send_to_iface(iface, &reply);
     } else if let Some(reply) = rs_reply {
-        send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+        shared.lock().unwrap().send_to_iface(iface, &reply);
     }
     // Track client interface for periodic RA delivery.
     if clean.len() >= 12 {
@@ -619,7 +668,7 @@ fn handle_tunnel_frame(
     }
 }
 
-fn handle_wired_frame(
+pub(crate) fn handle_wired_frame(
     vlan: u16,
     frame: &[u8],
     now: u64,
@@ -671,7 +720,10 @@ fn handle_wired_frame(
             return;
         }
         if icmpv6_type(&clean) == Some(134) {
-            engine.lock().unwrap().observe_ra(&clean, vlan, now);
+            let entry = engine.lock().unwrap().observe_ra_entry(&clean, vlan, now);
+            if let Some(entry) = entry {
+                persist_ra(shared, &entry);
+            }
         }
     }
 }
@@ -719,7 +771,7 @@ fn worker(
         if is_wired {
             handle_wired_frame(vlan, frame, now, &engine, &shared);
         } else {
-            handle_tunnel_frame(&iface, vlan, frame, now, &engine, &shared, fd);
+            handle_tunnel_frame(&iface, vlan, frame, now, &engine, &shared);
         }
     }
 }
@@ -753,7 +805,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         eprintln!("proxy: cannot open raw send socket");
         return;
     };
-    let shared = Arc::new(Mutex::new(ProxyShared::new(send_fd)));
+    let shared = Arc::new(Mutex::new(ProxyShared::new(send_fd, Some(store.clone()))));
     {
         let e = engine.clone();
         let sh = shared.clone();

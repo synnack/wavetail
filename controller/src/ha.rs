@@ -7,6 +7,7 @@
 //! - exact-copy Router Advertisement cache/unicast relay helpers;
 //! - L2 destination classification for unknown-unicast drop policy.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_CONTROLLERS: usize = 10;
@@ -143,7 +144,7 @@ pub fn should_deliver_l2(
 }
 
 /// Cached genuine Router Advertisement for one VLAN/router.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaCacheEntry {
     pub vlan: u16,
     pub router_mac: [u8; 6],

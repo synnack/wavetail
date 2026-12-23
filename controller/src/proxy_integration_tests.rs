@@ -1,0 +1,462 @@
+//! Local integration tests for the controller proxy slow path.
+//!
+//! These tests simulate a fake wired router and fake wireless clients using
+//! real Ethernet/IPv4/IPv6/ICMPv6/DHCP frames. They exercise the same packet
+//! handlers used by the AF_PACKET workers, including ownership gating,
+//! DHCPv4/DHCPv6 relay, exact-copy RA relay with OtherConfig, peer RA cache
+//! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
+
+use crate::proxy::ProxyEngine;
+use crate::proxy_io::{handle_tunnel_frame, handle_wired_frame, ProxyShared};
+use crate::{StateKey, StateStore};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+struct Sim {
+    store: Arc<StateStore>,
+    engine: Arc<Mutex<ProxyEngine>>,
+    shared: Arc<Mutex<ProxyShared>>,
+    now: u64,
+}
+
+impl Sim {
+    fn new(
+        local: &str,
+        controllers: &[&str],
+        wired: &[(u16, &str)],
+        store: Arc<StateStore>,
+    ) -> Self {
+        let mut map = HashMap::new();
+        for (vlan, port) in wired {
+            map.insert(*vlan, (*port).to_string());
+        }
+        let mut shared = ProxyShared::new_sim(map);
+        shared.store = Some(store.clone());
+        let shared = Arc::new(Mutex::new(shared));
+        let engine = Arc::new(Mutex::new(ProxyEngine::new(
+            local,
+            controllers.iter().map(|s| (*s).to_string()).collect(),
+            1000,
+        )));
+        let mut sim = Self { store, engine, shared, now: crate::now_ms() };
+        sim.sync();
+        sim
+    }
+
+    fn sync(&mut self) {
+        self.engine.lock().unwrap().sync_from_store(&self.store);
+    }
+
+    fn clear(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.shared.lock().unwrap().take_captured()
+    }
+
+    fn client(&mut self, iface: &str, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let _ = self.clear();
+        handle_tunnel_frame(iface, vlan, frame, self.now, &self.engine, &self.shared);
+        self.clear()
+    }
+
+    fn router(&mut self, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let _ = self.clear();
+        handle_wired_frame(vlan, frame, self.now, &self.engine, &self.shared);
+        self.clear()
+    }
+}
+
+fn set_store_base(store: &StateStore, controllers: &[&str]) {
+    store.set_local(
+        StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+        serde_json::json!(controllers),
+        None,
+    );
+}
+
+fn set_pair(store: &StateStore, ap: &str, pair: &[&str]) {
+    store.set_local(
+        StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
+        serde_json::json!(pair),
+        None,
+    );
+}
+
+fn set_client(store: &StateStore, mac: &str, ap: &str, vlan: u16) {
+    store.set_local(
+        StateKey::UserField { client: mac.into(), field: "ap".into() },
+        serde_json::json!(ap),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.into(), field: "vlan".into() },
+        serde_json::json!(vlan),
+        None,
+    );
+}
+
+fn set_uplink(store: &StateStore, controller: &str, healthy: bool) {
+    store.set_local(
+        StateKey::UserField { client: format!("controller:{controller}"), field: "uplink".into() },
+        serde_json::json!(healthy),
+        None,
+    );
+}
+
+fn set_bfd(store: &StateStore, ap: &str, controller: &str, healthy: bool) {
+    store.set_local(
+        StateKey::UserField {
+            client: format!("ap:{ap}"),
+            field: format!("bfd:{controller}"),
+        },
+        serde_json::json!(healthy),
+        None,
+    );
+}
+
+fn mac_bytes(mac: &str) -> [u8; 6] {
+    let mut out = [0u8; 6];
+    for (i, p) in mac.split(':').enumerate() {
+        out[i] = u8::from_str_radix(p, 16).unwrap();
+    }
+    out
+}
+
+fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> {
+    let mut f = vec![0u8; 14 + 20 + 8 + 240 + 4];
+    if op == 1 {
+        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[6..12].copy_from_slice(&client_mac);
+    } else {
+        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xfe]);
+    }
+    f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut f[14..];
+    ip[0] = 0x45;
+    let total = 20 + 8 + 240 + 4;
+    ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    if op == 1 {
+        ip[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
+    } else {
+        ip[12..16].copy_from_slice(&[10, 255, 100, 1]);
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let udp = &mut ip[20..];
+    if op == 1 {
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+    } else {
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+    }
+    let udp_len = (8 + 240 + 4) as u16;
+    udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    let bootp = &mut udp[8..];
+    bootp[0] = op;
+    bootp[1] = 1;
+    bootp[2] = 6;
+    bootp[4..8].copy_from_slice(&xid.to_be_bytes());
+    bootp[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+    bootp[28..34].copy_from_slice(&client_mac);
+    bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    bootp[240..244].copy_from_slice(&[53, 1, msg_type, 255]);
+    f
+}
+
+fn dhcpv6_frame(
+    msg_type: u8,
+    client_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: [u8; 16],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 16],
+    sport: u16,
+    dport: u16,
+) -> Vec<u8> {
+    let mut duid = vec![0u8, 3, 0, 1];
+    duid.extend_from_slice(&client_mac);
+    let mut msg = vec![msg_type, 0x12, 0x34, 0x56];
+    msg.extend_from_slice(&1u16.to_be_bytes()); // client-id option
+    msg.extend_from_slice(&(duid.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&duid);
+    let mut f = Vec::new();
+    f.extend_from_slice(&dst_mac);
+    f.extend_from_slice(&src_mac);
+    f.extend_from_slice(&0x86ddu16.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&((8 + msg.len()) as u16).to_be_bytes());
+    f.push(17);
+    f.push(64);
+    f.extend_from_slice(&src_ip);
+    f.extend_from_slice(&dst_ip);
+    f.extend_from_slice(&sport.to_be_bytes());
+    f.extend_from_slice(&dport.to_be_bytes());
+    f.extend_from_slice(&((8 + msg.len()) as u16).to_be_bytes());
+    f.extend_from_slice(&[0, 0]); // checksum (rewrite recomputes for replies)
+    f.extend_from_slice(&msg);
+    f
+}
+
+fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
+    let mut icmp = vec![0u8; 24];
+    icmp[0] = 134;
+    icmp[4] = 64;
+    icmp[5] = if other_config { 0x40 } else { 0 };
+    icmp[6..8].copy_from_slice(&1800u16.to_be_bytes());
+    icmp[16..18].copy_from_slice(&[3, 1]); // 8-byte option, preserved verbatim
+    icmp[18..24].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    f.extend_from_slice(&router_mac);
+    f.extend_from_slice(&0x86ddu16.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    f.push(58);
+    f.push(255);
+    f.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    f.extend_from_slice(&icmp);
+    f
+}
+
+fn rs_frame(client_mac: [u8; 6], client_ll: [u8; 16]) -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 2]);
+    f.extend_from_slice(&client_mac);
+    f.extend_from_slice(&0x86ddu16.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&8u16.to_be_bytes());
+    f.push(58);
+    f.push(255);
+    f.extend_from_slice(&client_ll);
+    f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    f.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    f
+}
+
+fn client_ll(last: u8) -> [u8; 16] {
+    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]
+}
+
+fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in [src.as_slice(), dst.as_slice()] {
+        for w in chunk.chunks_exact(2) {
+            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+        }
+    }
+    let len = udp.len() as u32;
+    sum += (len >> 16) + (len & 0xffff) + 17;
+    let mut i = 0;
+    while i + 1 < udp.len() {
+        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
+        i += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn one(caps: &[(String, Vec<u8>)], iface: &str) -> Vec<u8> {
+    let matching: Vec<&(String, Vec<u8>)> = caps.iter().filter(|(i, _)| i == iface).collect();
+    assert_eq!(matching.len(), 1, "expected exactly one frame on {iface}, got {caps:?}");
+    matching[0].1.clone()
+}
+
+#[test]
+fn fake_router_dhcpv4_proxy_success_and_failures() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac1 = mac_bytes("02:00:00:00:00:01"); // hash owner controller0
+    let mac2 = mac_bytes("02:00:00:00:00:02"); // hash owner controller1
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100);
+    set_client(&store, "02:00:00:00:00:02", "ap1", 100);
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+
+    let discover = dhcpv4_frame(1, 1, mac1, 0x11223344);
+    let caps = sim.client("tun100", 100, &discover);
+    assert_eq!(one(&caps, "router0"), discover, "Discover must be relayed to wired port");
+
+    let offer = dhcpv4_frame(2, 2, mac1, 0x11223344);
+    let caps = sim.router(100, &offer);
+    let reply = one(&caps, "tun100");
+    assert_eq!(&reply[0..6], &mac1, "offer must be unicast to client MAC");
+    assert_eq!(reply[14 + 20 + 8], 2, "DHCP offer op must be BOOTREPLY");
+
+    let request = dhcpv4_frame(1, 3, mac1, 0x11223344);
+    assert_eq!(one(&sim.client("tun100", 100, &request), "router0"), request);
+    let ack = dhcpv4_frame(2, 5, mac1, 0x11223344);
+    assert_eq!(&one(&sim.router(100, &ack), "tun100")[0..6], &mac1);
+
+    // Failure: client owned by controller1 must not be proxied by controller0.
+    let discover2 = dhcpv4_frame(1, 1, mac2, 0x55667788);
+    assert!(sim.client("tun100", 100, &discover2).is_empty(), "non-owner must not relay DHCP");
+
+    // Failure: server reply with no pending client request is dropped.
+    let unknown = dhcpv4_frame(2, 2, [0x02, 0, 0, 0, 0, 0x99], 0x99);
+    assert!(sim.router(100, &unknown).is_empty());
+}
+
+#[test]
+fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac1 = mac_bytes("02:00:00:00:00:01");
+    let mac2 = mac_bytes("02:00:00:00:00:02");
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100);
+    set_client(&store, "02:00:00:00:00:02", "ap1", 100);
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let ll1 = client_ll(1);
+    let rs = rs_frame(mac1, ll1);
+
+    // Failure: RS before any genuine RA is cached gets no RA (no synthetic RA).
+    assert!(sim.client("tun100", 100, &rs).is_empty());
+
+    // Fake router advertises prefix + OtherConfig; proxy caches exact RA.
+    let ra = ra_frame(router_mac, true);
+    assert!(sim.router(100, &ra).is_empty(), "RA snooping must not broadcast");
+    let caps = sim.client("tun100", 100, &rs);
+    let ra_reply = one(&caps, "tun100");
+    assert_eq!(&ra_reply[0..6], &mac1);
+    assert_eq!(&ra_reply[6..12], &router_mac);
+    assert_eq!(&ra_reply[14..], &ra[14..], "RA payload/options must be byte-exact");
+    assert_ne!(ra_reply[14 + 40 + 5] & 0x40, 0, "OtherConfig flag must be preserved");
+    assert_eq!(ra_reply.len(), 14 + (ra.len() - 14), "no MTU/RA synthesis");
+
+    // DHCPv6 Solicit -> wired router, Advertise -> unicast client link-local.
+    let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
+    let sol = dhcpv6_frame(
+        1,
+        mac1,
+        mac1,
+        ll1,
+        [0x33, 0x33, 0, 1, 0, 2],
+        ff_all_dhcp,
+        546,
+        547,
+    );
+    assert_eq!(one(&sim.client("tun100", 100, &sol), "router0"), sol);
+
+    let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+    let adv = dhcpv6_frame(
+        2,
+        mac1,
+        router_mac,
+        server_ll,
+        [0x02, 0, 0, 0, 0, 0xc0],
+        ctl_ll,
+        547,
+        546,
+    );
+    let caps = sim.router(100, &adv);
+    let reply = one(&caps, "tun100");
+    assert_eq!(&reply[0..6], &mac1, "DHCPv6 reply must be unicast to client");
+    assert_eq!(&reply[14 + 24..14 + 40], &ll1, "dest IPv6 must be client link-local");
+    let udp = &reply[14 + 40..];
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    let mut zero = udp[..udp_len].to_vec();
+    zero[6] = 0;
+    zero[7] = 0;
+    assert_eq!(
+        u16::from_be_bytes([udp[6], udp[7]]),
+        udp6_checksum(&server_ll, &ll1, &zero),
+        "DHCPv6 UDP checksum must be valid after dest rewrite"
+    );
+
+    // OtherConfig/stateless DHCPv6: Information-Request (type 11) is relayed
+    // to the router and the DNS-bearing Reply (type 7) is unicast back.
+    let info_req = dhcpv6_frame(11, mac1, mac1, ll1, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
+    assert_eq!(one(&sim.client("tun100", 100, &info_req), "router0"), info_req);
+    let reply6 = dhcpv6_frame(7, mac1, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546);
+    let caps = sim.router(100, &reply6);
+    let r = one(&caps, "tun100");
+    assert_eq!(&r[0..6], &mac1);
+    assert_eq!(&r[14 + 24..14 + 40], &ll1);
+    assert_eq!(r[14 + 40 + 8], 7, "DHCPv6 Reply must be relayed with payload intact");
+
+    // Failure: non-owner controller0 must not relay DHCPv6 or RA for mac2.
+    let sol2 = dhcpv6_frame(1, mac2, mac2, ll1, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
+    assert!(sim.client("tun100", 100, &sol2).is_empty());
+    // Failure: server reply with no pending request is dropped.
+    let unknown_adv = dhcpv6_frame(
+        2,
+        [0x02, 0, 0, 0, 0, 0x99],
+        router_mac,
+        server_ll,
+        [0x02, 0, 0, 0, 0, 0xc0],
+        ctl_ll,
+        547,
+        546,
+    );
+    assert!(sim.router(100, &unknown_adv).is_empty());
+}
+
+#[test]
+fn fake_roaming_failover_uplink_and_tunnel_down() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    set_pair(&store, "ap2", &["controller1", "controller0"]);
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100); // owner controller0 on ap1
+    set_uplink(&store, "controller0", true);
+    set_uplink(&store, "controller1", true);
+    let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mut c1 = Sim::new("controller1", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+
+    let mac1 = mac_bytes("02:00:00:00:00:01");
+    let ll1 = client_ll(1);
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let ra = ra_frame(router_mac, true);
+    let _ = c0.router(100, &ra);
+    c1.sync(); // RA cache synchronized from state (peer sync)
+    let rs = rs_frame(mac1, ll1);
+    assert_eq!(one(&c0.client("tun100", 100, &rs), "tun100")[0..6], mac1);
+    assert!(c1.client("tun100", 100, &rs).is_empty(), "non-owner does not answer RS");
+
+    // Controller uplink down: owner stops proxying; healthy peer takes over
+    // using the synchronized RA cache.
+    set_uplink(&store, "controller0", false);
+    c0.sync();
+    c1.sync();
+    let discover = dhcpv4_frame(1, 1, mac1, 0x1001);
+    assert!(c0.client("tun100", 100, &discover).is_empty(), "owner uplink down drops DHCP");
+    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "healthy peer relays DHCP");
+    assert!(c0.client("tun100", 100, &rs).is_empty(), "owner uplink down drops RA");
+    assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "healthy peer answers RA");
+
+    // Uplink recovered, but AP tunnel/BFD to controller0 is down: AP hashes
+    // affected clients to controller1, which takes over.
+    set_uplink(&store, "controller0", true);
+    set_bfd(&store, "ap1", "controller0", false);
+    set_bfd(&store, "ap1", "controller1", true);
+    c0.sync();
+    c1.sync();
+    assert!(c0.client("tun100", 100, &discover).is_empty(), "BFD down drops owner proxy");
+    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "BFD survivor proxies");
+
+    // Both controller0 tunnel and controller1 uplink down: fail closed.
+    set_uplink(&store, "controller1", false);
+    c0.sync();
+    c1.sync();
+    assert!(c0.client("tun100", 100, &discover).is_empty());
+    assert!(c1.client("tun100", 100, &discover).is_empty());
+
+    // Restore health, then fake roaming to ap2 (pair order makes controller1
+    // owner for this MAC): old owner stops immediately, new owner proxies.
+    set_uplink(&store, "controller1", true);
+    set_bfd(&store, "ap1", "controller0", true);
+    set_client(&store, "02:00:00:00:00:01", "ap2", 100);
+    c0.sync();
+    c1.sync();
+    assert!(c0.client("tun100", 100, &discover).is_empty(), "old owner must stop after roam");
+    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "new owner proxies after roam");
+    assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
+}

@@ -81,8 +81,17 @@ impl ProxyEngine {
         let mut tunnel = HashMap::new();
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
         let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
+        let mut synced_ra: Vec<RaCacheEntry> = Vec::new();
         for u in &snap {
             if let crate::StateKey::UserField { client, field } = &u.key {
+                if client == "ra" {
+                    if let Ok(entry) = serde_json::from_value::<RaCacheEntry>(u.value.clone()) {
+                        if !entry.is_expired(now) {
+                            synced_ra.push(entry);
+                        }
+                    }
+                    continue;
+                }
                 if field == "uplink" {
                     if let Some(id) = client.strip_prefix("controller:") {
                         if let Some(h) = u.value.as_bool() {
@@ -165,6 +174,9 @@ impl ProxyEngine {
         self.by_mac = new_by_mac;
         self.owners = new_owners;
         self.known_macs = new_known;
+        for entry in synced_ra {
+            self.ra_cache.update(entry);
+        }
         for (mac, vlan) in ra_regs {
             self.ra_scheduler.ensure_registered(mac, vlan, now);
         }
@@ -319,14 +331,17 @@ impl ProxyEngine {
         Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac))
     }
 
+    /// Snoop a genuine RA from the upstream side; returns the cached entry
+    /// so the caller can synchronize it to peer controllers.
+    pub fn observe_ra_entry(&mut self, frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEntry> {
+        let entry = parse_ra_frame(frame, vlan, now_ms)?;
+        self.ra_cache.update(entry.clone());
+        Some(entry)
+    }
+
     /// Snoop a genuine RA from the upstream side; returns true if cached.
     pub fn observe_ra(&mut self, frame: &[u8], vlan: u16, now_ms: u64) -> bool {
-        if let Some(entry) = parse_ra_frame(frame, vlan, now_ms) {
-            self.ra_cache.update(entry);
-            true
-        } else {
-            false
-        }
+        self.observe_ra_entry(frame, vlan, now_ms).is_some()
     }
 
     /// Register a wireless client for exact-copy unicast RA delivery on its
