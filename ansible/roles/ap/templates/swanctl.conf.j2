@@ -1,16 +1,18 @@
 connections {
 {% for ctl in groups['controllers'] | default([]) if (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) %}
+{% set ap_addr = hostvars[inventory_hostname].ansible_host %}
+{% set ctl_addr = hostvars[ctl].wifictl_ip6 | default(hostvars[ctl].wifictl_ip) %}
   ctl-{{ loop.index0 }} {
     version = 2
-    local_addrs = {{ hostvars[inventory_hostname].ansible_host }}
-    remote_addrs = {{ hostvars[ctl].wifictl_ip }}
+    local_addrs = {{ ap_addr }}
+    remote_addrs = {{ ctl_addr }}
     proposals = aes128gcm16-prfsha256-modp2048
     local { auth = psk }
     remote { auth = psk }
     children {
       vxlan-{{ loop.index0 }} {
-        local_ts = {{ hostvars[inventory_hostname].ansible_host }}/32
-        remote_ts = {{ hostvars[ctl].wifictl_ip }}/32
+        local_ts = {{ ap_addr }}/{{ '128' if ':' in ap_addr else '32' }}
+        remote_ts = {{ ctl_addr }}/{{ '128' if ':' in ctl_addr else '32' }}
         mode = transport
         esp_proposals = aes128gcm16
         start_action = start

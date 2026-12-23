@@ -690,11 +690,24 @@ static char *https_request(const char *url, const char *method, const char *path
 		snprintf(hostport, sizeof(hostport), "%s", p);
 	}
 	char host[256], port[16] = "443";
-	snprintf(host, sizeof(host), "%s", hostport);
-	char *colon = strchr(host, ':');
-	if (colon) {
-		snprintf(port, sizeof(port), "%s", colon + 1);
-		*colon = 0;
+	if (hostport[0] == '[') {
+		char *end = strchr(hostport, ']');
+		if (!end) return NULL;
+		size_t hn = (size_t)(end - (hostport + 1));
+		if (hn >= sizeof(host)) return NULL;
+		memcpy(host, hostport + 1, hn);
+		host[hn] = 0;
+		if (end[1] == ':')
+			snprintf(port, sizeof(port), "%s", end + 2);
+		else if (end[1] != 0)
+			return NULL;
+	} else {
+		snprintf(host, sizeof(host), "%s", hostport);
+		char *colon = strrchr(host, ':');
+		if (colon) {
+			snprintf(port, sizeof(port), "%s", colon + 1);
+			*colon = 0;
+		}
 	}
 	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
 	if (!ctx) return NULL;
@@ -766,7 +779,8 @@ static char *https_request(const char *url, const char *method, const char *path
 	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 	SSL_set_tlsext_host_name(ssl, host);
 	struct in_addr v4;
-	if (inet_pton(AF_INET, host, &v4) == 1) {
+	struct in6_addr v6;
+	if (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1) {
 		X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
 		X509_VERIFY_PARAM_set1_ip_asc(param, host);
 	} else {
@@ -782,7 +796,7 @@ static char *https_request(const char *url, const char *method, const char *path
 	char req[1024];
 	int rlen = snprintf(req, sizeof(req),
 		"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-		method, path, host, body_len);
+		method, path, hostport, body_len);
 	if (rlen < 0 || rlen >= (int)sizeof(req) ||
 	    SSL_write(ssl, req, rlen) != rlen ||
 	    (body_len && SSL_write(ssl, req_body, (int)body_len) != (int)body_len)) {
@@ -1069,6 +1083,29 @@ static void reassert_tunnel_mode(void)
 		     "nft flush flowtable 2>/dev/null");
 }
 
+/// Extract the controller host from an https://[v6]:port/... or
+/// https://host:port/... URL. IPv6 literals are returned without brackets.
+static void controller_host_from_url(const char *url, char *out, size_t outlen)
+{
+	out[0] = 0;
+	if (!url) return;
+	const char *h = strstr(url, "://");
+	h = h ? h + 3 : url;
+	if (h[0] == '[') {
+		const char *end = strchr(h, ']');
+		if (!end) return;
+		size_t n = (size_t)(end - (h + 1));
+		if (n >= outlen) n = outlen - 1;
+		memcpy(out, h + 1, n);
+		out[n] = 0;
+		return;
+	}
+	size_t n = strcspn(h, ":/");
+	if (n >= outlen) n = outlen - 1;
+	memcpy(out, h, n);
+	out[n] = 0;
+}
+
 /// Build the controller IP list and run tunnel-setup for the mode.
 /// teardown_first: only on a real mode change (destroys existing tunnels).
 static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
@@ -1076,24 +1113,11 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	char cmd[512];
 
 	// Determine controller IPs from agent config. URLs look like
-	// "https://10.255.5.44:7444" — strip scheme and port. DNS names are
-	// fine too: the kernel resolver handles them.
+	// "https://10.255.5.44:7444" or "https://[2001:db8::44]:7444" —
+	// strip scheme, brackets and port. DNS names are fine too.
 	static char ip1[128], ip2[128];
-	ip1[0] = ip2[0] = 0;
-	if (g_cfg.controllers[0]) {
-		const char *h = strstr(g_cfg.controllers[0], "://");
-		h = h ? h + 3 : g_cfg.controllers[0];
-		size_t n = strcspn(h, ":/");
-		if (n >= sizeof(ip1)) n = sizeof(ip1) - 1;
-		memcpy(ip1, h, n); ip1[n] = 0;
-	}
-	if (g_cfg.controllers[1]) {
-		const char *h = strstr(g_cfg.controllers[1], "://");
-		h = h ? h + 3 : g_cfg.controllers[1];
-		size_t n = strcspn(h, ":/");
-		if (n >= sizeof(ip2)) n = sizeof(ip2) - 1;
-		memcpy(ip2, h, n); ip2[n] = 0;
-	}
+	controller_host_from_url(g_cfg.controllers[0], ip1, sizeof(ip1));
+	controller_host_from_url(g_cfg.controllers[1], ip2, sizeof(ip2));
 
 	// Teardown only on a real mode change (destroys any existing tunnels);
 	// a periodic re-assert must be non-destructive.
@@ -1173,9 +1197,10 @@ static void apply_mtu(int mtu)
 	 * tunnel-overhead headroom; br100 (client side) stays 1500. The
 	 * bridge MTU does not propagate to its port eth0, and the mt7981 GMAC
 	 * caps at 2030, so clamp the eth0 device MTU to the port's maxmtu.
-	 * A plain reload does not always update an existing device (notably
-	 * after boot), so verify the live MTU and re-assert it if netifd left
-	 * the old value. */
+	 * A reload tears down and recreates br-lan (including DHCP), so wait
+	 * for IPv4 to come back before returning; otherwise the immediately
+	 * following tunnel-setup fails with "cannot detect IP". Also verify
+	 * the live MTU and re-assert it if netifd left the old value. */
 	snprintf(cmd, sizeof(cmd),
 		"MAX=$(ip -d link show eth0 2>/dev/null | sed -n 's/.*maxmtu \\([0-9][0-9]*\\).*/\\1/p'); "
 		"ETH=%d; [ -n \"$MAX\" ] && [ \"$ETH\" -gt \"$MAX\" ] && ETH=$MAX; "
@@ -1189,11 +1214,13 @@ static void apply_mtu(int mtu)
 		"  uci set network.br100.mtu=1500 2>/dev/null; "
 		"  uci commit network; "
 		"  /sbin/service network reload 2>/dev/null; "
+		"  for i in 1 2 3 4 5 6 7 8 9 10; do "
+		"    [ -r /sys/class/net/br-lan/mtu ] && ip -4 route get 1.1.1.1 >/dev/null 2>&1 && break; "
+		"    sleep 1; "
+		"  done; "
 		"fi; "
-		"for i in 1 2 3 4 5; do "
-		"  [ \"$(cat /sys/class/net/br-lan/mtu 2>/dev/null)\" = \"%d\" ] && break; "
-		"  ip link set br-lan mtu %d 2>/dev/null; sleep 1; "
-		"done; "
+		"[ \"$(cat /sys/class/net/br-lan/mtu 2>/dev/null)\" = \"%d\" ] || "
+		"  ip link set br-lan mtu %d 2>/dev/null; "
 		"[ \"$(cat /sys/class/net/eth0/mtu 2>/dev/null)\" = \"$ETH\" ] || "
 		"  ip link set eth0 mtu \"$ETH\" 2>/dev/null",
 		mtu, mtu, mtu, mtu, mtu);
@@ -2222,10 +2249,15 @@ static void poll_desired(void)
 		    json_object_get_type(jmtu) == json_type_int)
 			apply_mtu(json_object_get_int(jmtu));
 
-		if (rc == 0 && mode[0])
-			apply_tunnel_mode(mode);
+		bool tunnel_ok = true;
+		if (rc == 0 && mode[0]) {
+			if (apply_tunnel_mode(mode) != 0) {
+				tunnel_ok = false;
+				fprintf(stderr, "tunnel setup failed for %s; will retry\n", mode);
+			}
+		}
 		json_object_put(root);
-		if (rc == 0) {
+		if (rc == 0 && tunnel_ok) {
 			g_last_profile_hash = hash;
 			g_profile_checked = true;
 		}

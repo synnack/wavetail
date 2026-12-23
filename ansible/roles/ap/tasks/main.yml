@@ -123,7 +123,7 @@
           changed=1
         fi
       }
-      set_opt dae_client "{{ hostvars[groups['controllers'][0]].wifictl_ip }}"
+      set_opt dae_client "{{ hostvars[groups['controllers'][0]].wifictl_ip6 | default(hostvars[groups['controllers'][0]].wifictl_ip) }}"
       set_opt dae_secret "wifictl-ap-secret"
       set_opt dae_port "3799"
       if [ "$changed" = "1" ]; then

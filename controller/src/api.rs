@@ -80,31 +80,56 @@ fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
     response(status, &serde_json::json!({"error": msg.into()}))
 }
 
-/// Record the AP's last-seen data-plane endpoint from its authenticated
-/// agent connection. Returns true when the endpoint changed.
-fn record_ap_endpoint(store: &StateStore, cn: &str, ip: IpAddr) -> bool {
-    let key = StateKey::UserField {
-        client: format!("ap:{cn}"),
-        field: "endpoint".into(),
-    };
+fn normalize_endpoint_ip(ip: IpAddr) -> String {
     // The API listener is dual-stack ([::]), so IPv4 peers appear as
     // IPv4-mapped IPv6 addresses; normalize them back to plain IPv4.
-    let ip_s = match ip {
+    match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
             .map(|v4| IpAddr::V4(v4))
             .unwrap_or(ip)
             .to_string(),
         _ => ip.to_string(),
-    };
-    let prev = store
-        .get(&key, now_ms())
-        .and_then(|v| v.as_str().map(|s| s.to_string()));
-    if prev.as_deref() == Some(ip_s.as_str()) {
-        return false;
     }
-    store.set_local(key, serde_json::json!(ip_s), None);
-    true
+}
+
+/// Record the AP's last-seen remote endpoint and the controller's local
+/// address for that authenticated agent connection. Returns true when either
+/// value changed.
+fn record_ap_endpoint(
+    store: &StateStore,
+    cn: &str,
+    remote_ip: IpAddr,
+    local_ip: Option<IpAddr>,
+) -> bool {
+    let mut changed = false;
+    let remote_s = normalize_endpoint_ip(remote_ip);
+    let remote_key = StateKey::UserField {
+        client: format!("ap:{cn}"),
+        field: "endpoint".into(),
+    };
+    let prev_remote = store
+        .get(&remote_key, now_ms())
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
+    if prev_remote.as_deref() != Some(remote_s.as_str()) {
+        store.set_local(remote_key, serde_json::json!(remote_s), None);
+        changed = true;
+    }
+    if let Some(local_ip) = local_ip {
+        let local_s = normalize_endpoint_ip(local_ip);
+        let local_key = StateKey::UserField {
+            client: format!("ap:{cn}"),
+            field: "local_endpoint".into(),
+        };
+        let prev_local = store
+            .get(&local_key, now_ms())
+            .and_then(|v| v.as_str().map(|s| s.to_string()));
+        if prev_local.as_deref() != Some(local_s.as_str()) {
+            store.set_local(local_key, serde_json::json!(local_s), None);
+            changed = true;
+        }
+    }
+    changed
 }
 
 async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>), String> {
@@ -575,8 +600,9 @@ async fn handle_conn(
         .and_then(|cert| cert_cn(cert.as_ref()));
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
+    let local_ip = tls.get_ref().0.local_addr().ok().map(|a| a.ip());
     let endpoint_changed = match (cn.as_deref(), peer_ip) {
-        (Some(cn), Some(ip)) if !is_admin => record_ap_endpoint(&store, cn, ip),
+        (Some(cn), Some(ip)) if !is_admin => record_ap_endpoint(&store, cn, ip, local_ip),
         _ => false,
     };
     let (response, config_changed) = match read_request(&mut tls).await {
@@ -611,7 +637,7 @@ async fn handle_conn(
         ),
         Err(e) => (error_response("400 Bad Request", e), false),
     };
-    if (config_changed || endpoint_changed) && !lan_ip.is_empty() {
+    if config_changed || endpoint_changed {
         let _ = crate::tunnel_state::reconcile(&store, &lan_ip).await;
     }
     let _ = tls.write_all(&response).await;
@@ -758,8 +784,9 @@ mod http_tests {
     fn agent_connection_records_endpoint() {
         let store = StateStore::new("ctl");
         let ip: IpAddr = "10.255.5.43".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", ip));
-        assert!(!record_ap_endpoint(&store, "u6plus-01", ip));
+        let local: IpAddr = "10.255.5.44".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "u6plus-01", ip, Some(local)));
+        assert!(!record_ap_endpoint(&store, "u6plus-01", ip, Some(local)));
         let v = store
             .get(
                 &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
@@ -767,8 +794,16 @@ mod http_tests {
             )
             .unwrap();
         assert_eq!(v, "10.255.5.43");
+        let v = store
+            .get(
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v, "10.255.5.44");
         let ip6: IpAddr = "2001:db8::43".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", ip6));
+        let local6: IpAddr = "2001:db8::44".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "u6plus-01", ip6, Some(local6)));
         let v = store
             .get(
                 &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
@@ -776,8 +811,15 @@ mod http_tests {
             )
             .unwrap();
         assert_eq!(v, "2001:db8::43");
+        let v = store
+            .get(
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v, "2001:db8::44");
         let mapped: IpAddr = "::ffff:10.255.5.44".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", mapped));
+        assert!(record_ap_endpoint(&store, "u6plus-01", mapped, None));
         let v = store
             .get(
                 &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },

@@ -1,7 +1,7 @@
 controller_id = "{{ inventory_hostname }}"
 listen = "[::]:7443"
 api_listen = "[::]:7444"
-api_url = "https://{{ wifictl_ip }}:7444"
+api_url = "https://{% if ':' in wifictl_ip %}[{{ wifictl_ip }}]{% else %}{{ wifictl_ip }}{% endif %}:7444"
 peer = "{{ wifictl_peer }}"
 peer_name = "{{ wifictl_peer_name }}"
 cert = "/etc/wifictl/pki/controller.crt"

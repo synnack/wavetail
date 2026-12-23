@@ -106,6 +106,8 @@ fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
     assert!(src.contains("maxmtu"), "apply_mtu must clamp to the port maxmtu");
     assert!(src.contains("/sys/class/net/br-lan/mtu"), "apply_mtu must verify live br-lan MTU");
     assert!(src.contains("ip link set br-lan mtu"), "apply_mtu must re-assert br-lan MTU");
+    assert!(src.contains("ip -4 route get 1.1.1.1"), "apply_mtu must wait for IPv4 after reload");
+    assert!(src.contains("tunnel setup failed"), "failed tunnel setup must be retried");
     assert!(src.contains("TCP_MAXSEG"), "HTTPS socket must bound TCP MSS");
 }
 
@@ -120,6 +122,8 @@ fn tunnel_setup_gre_is_splitmac_layout() {
     assert!(script.contains("ip link set gre100 mtu 9000"), "split-MAC gre MTU missing");
     assert!(script.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");
     assert!(script.contains("ip link set eth0 mtu"), "underlay port MTU sync missing");
+    assert!(script.contains("restore_brlan_mtu"), "br-lan MTU must be restored after port attach");
+    assert!(script.contains("ip link set br-lan mtu"), "underlay bridge MTU restore missing");
     assert!(script.contains("wifictl0/queues/rx-0/rps_cpus"), "split-MAC RPS steering missing");
     assert!(script.contains("taskset -p -c 0"), "split-MAC NAPI pinning missing");
 }
@@ -264,6 +268,9 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
     assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
     assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
+    assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
+    assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
+    assert!(src.contains("hostport[0] == '['"), "bracketed IPv6 URL parse missing");
 }
 
 #[test]
@@ -298,9 +305,12 @@ fn tunnel_setup_multi_is_vlan_aware() {
         "per-VLAN gateway interface missing"
     );
     assert!(
-        multi.contains(r#"ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid""#),
+        multi.contains(r#"ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid""#),
         "per-VLAN gretap missing"
     );
+    assert!(script.contains("detect_underlay_ip()"), "underlay source address detection missing");
+    assert!(script.contains("ip -6 route get"), "IPv6 underlay route detection missing");
+    assert!(script.contains("link_has_remote()"), "IPv6-safe remote matching missing");
     assert!(multi.contains("bridge_port_vlan wifictl0 \"$vid\""), "split-MAC wifictl0 VLAN binding missing");
     assert!(script.contains("set_rps_cpu1()"), "RPS helper missing");
     assert!(multi.contains("set_rps_cpu1 \"$ifname\""), "BSS RX must be steered off the NAPI core");

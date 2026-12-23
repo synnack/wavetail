@@ -449,18 +449,38 @@ fn help_text(line: &str) -> String {
     }
 }
 
+fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
+    let url = api_url
+        .strip_prefix("https://")
+        .ok_or_else(|| "api_url must start with https://".to_string())?;
+    let (hostport, _) = url.split_once('/').unwrap_or((url, ""));
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']').ok_or_else(|| "bad IPv6 api_url".to_string())?;
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| "bad port in api_url".to_string())?
+        } else {
+            443u16
+        };
+        return Ok((h, port));
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) => Ok((
+            h,
+            p.parse::<u16>()
+                .map_err(|_| "bad port in api_url".to_string())?,
+        )),
+        None => Ok((hostport, 443u16)),
+    }
+}
+
 async fn http_request(
     cfg: &CliConfig,
     method: &str,
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<(u16, String), Box<dyn Error>> {
-    let url = cfg.api_url.strip_prefix("https://").ok_or("api_url must start with https://")?;
-    let (hostport, _) = url.split_once('/').unwrap_or((url, ""));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>()?),
-        None => (hostport, 443u16),
-    };
+    let (host, port) = parse_https_hostport(&cfg.api_url)?;
     let tcp = TcpStream::connect((host, port)).await?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("server name: {e}"))?;
@@ -1739,6 +1759,23 @@ ap "ap1" {
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[0], vec!["display", "set"]);
         assert_eq!(stages[1], vec!["grep", "ap"]);
+    }
+
+    #[test]
+    fn parses_ipv4_and_bracketed_ipv6_api_urls() {
+        assert_eq!(
+            parse_https_hostport("https://10.255.5.44:7444").unwrap(),
+            ("10.255.5.44", 7444)
+        );
+        assert_eq!(
+            parse_https_hostport("https://[2001:db8::44]:7444").unwrap(),
+            ("2001:db8::44", 7444)
+        );
+        assert_eq!(
+            parse_https_hostport("https://[2001:db8::44]").unwrap(),
+            ("2001:db8::44", 443)
+        );
+        assert!(parse_https_hostport("http://10.0.0.1:7444").is_err());
     }
 
     #[test]

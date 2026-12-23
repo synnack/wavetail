@@ -19,7 +19,60 @@ PATH=/usr/sbin:/sbin:/usr/bin:/bin
 export PATH
 
 detect_ip() {
-    ip -4 route get 1.1.1.1 2>/dev/null | grep -o 'src [0-9.]*' | awk '{print $2}'
+    local ip=""
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
+    [ -n "$ip" ] || ip=$(ip -4 addr show dev br-lan 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1)
+    [ -n "$ip" ] || ip=$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1)
+    if [ -z "$ip" ]; then
+        # IPv6-only underlay: derive the overlay host octet from the last
+        # byte of a global IPv6 address so VLAN gateway addressing still has
+        # a unique host id.
+        local v6
+        v6=$(ip -6 addr show dev eth0 scope global 2>/dev/null | awk '/inet6/ {print $2; exit}' | cut -d/ -f1)
+        [ -n "$v6" ] || v6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ {print $2; exit}' | cut -d/ -f1)
+        if [ -n "$v6" ]; then
+            local last
+            last=$(echo "$v6" | awk -F: '{print $NF}')
+            if [ -n "$last" ]; then
+                ip="0.0.0.$((0x$last & 255))"
+            fi
+        fi
+    fi
+    echo "$ip"
+}
+
+detect_underlay_ip() {
+    local remote="$1"
+    local src=""
+    case "$remote" in
+        *:*)
+            src=$(ip -6 route get "$remote" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
+            if [ -z "$src" ]; then
+                src=$(ip -6 addr show dev eth0 scope global 2>/dev/null | awk '/inet6/ {print $2; exit}' | cut -d/ -f1)
+            fi
+            ;;
+        *)
+            src=$(ip -4 route get "$remote" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
+            if [ -z "$src" ]; then
+                src=$(detect_ip)
+            fi
+            ;;
+    esac
+    echo "$src"
+}
+
+link_has_remote() {
+    local dev="$1" remote="$2"
+    ip -d link show "$dev" 2>/dev/null | grep -Fq "remote $remote " && return 0
+    ip -d link show "$dev" 2>/dev/null | grep -Fq "remote [$remote] " && return 0
+    return 1
+}
+
+link_has_local() {
+    local dev="$1" local_ip="$2"
+    ip -d link show "$dev" 2>/dev/null | grep -Fq "local $local_ip " && return 0
+    ip -d link show "$dev" 2>/dev/null | grep -Fq "local [$local_ip] " && return 0
+    return 1
 }
 
 ensure_bridge() {
@@ -158,10 +211,10 @@ ensure_vxlan_fdb() {
     local vni="$1"; shift
     local primary="$1"
     [ -n "$primary" ] || return 0
-    bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $primary" || \
+    bridge fdb show dev vxlan100 2>/dev/null | grep -Fq "dst $primary" || \
         bridge fdb append 00:00:00:00:00:00 dst "$primary" dev vxlan100 2>/dev/null
     # Remove any other permanent entries (stale/loop-forming)
-    for dst in $(bridge fdb show dev vxlan100 2>/dev/null | grep "dst " | grep "00:00:00:00:00:00" | awk '{print $NF}'); do
+    for dst in $(bridge fdb show dev vxlan100 2>/dev/null | grep -F "dst " | grep -F "00:00:00:00:00:00" | awk '{for(i=1;i<=NF;i++) if($i=="dst") {print $(i+1); exit}}'); do
         [ "$dst" = "$primary" ] || bridge fdb del 00:00:00:00:00:00 dev vxlan100 dst "$dst" self 2>/dev/null
     done
 }
@@ -176,7 +229,7 @@ vxlan_matches() {
     ip link show vxlan100 >/dev/null 2>&1 || return 1
     ip -d link show vxlan100 2>/dev/null | grep -q "vxlan id $vni " || return 1
     [ -d /sys/class/net/vxlan100/brport ] || return 1
-    bridge fdb show dev vxlan100 2>/dev/null | grep -q "dst $primary" || return 1
+    bridge fdb show dev vxlan100 2>/dev/null | grep -Fq "dst $primary" || return 1
     return 0
 }
 
@@ -185,7 +238,7 @@ vxlan_matches() {
 gre_matches() {
     local ctl1="$1"
     ip link show gre100 >/dev/null 2>&1 || return 1
-    ip -d link show gre100 2>/dev/null | grep -q "remote $ctl1 " || return 1
+    link_has_remote gre100 "$ctl1" || return 1
     [ -d /sys/class/net/gre100/brport ] || return 1
     return 0
 }
@@ -233,6 +286,15 @@ set_rps_cpu1() {
         echo 2 > "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null || true
 }
 
+restore_brlan_mtu() {
+    WANT=$(uci -q get 'network.@device[0].mtu' 2>/dev/null)
+    case "$WANT" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$WANT" -ge 1500 ] && [ "$WANT" -le 9000 ] || return 0
+    [ -r /sys/class/net/br-lan/mtu ] || return 0
+    [ "$(cat /sys/class/net/br-lan/mtu 2>/dev/null)" = "$WANT" ] || \
+        ip link set br-lan mtu "$WANT" 2>/dev/null || true
+}
+
 MYIP=$(detect_ip)
 [ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
@@ -246,6 +308,8 @@ case "$1" in
     multi)
         CTL1="${2:-}"; CTL2="${3:-}"
         [ -n "$CTL1" ] || { echo "tunnel-setup: multi requires controller IP" >&2; exit 1; }
+        UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
+        [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         [ -r /etc/wifictl/vlans.runtime ] || { echo "tunnel-setup: no vlans.runtime" >&2; exit 1; }
         [ -r /etc/wifictl/bss.runtime ] || { echo "tunnel-setup: no bss.runtime" >&2; exit 1; }
         # VLAN-aware bridge. Local breakout stays on untagged br-lan.
@@ -272,7 +336,7 @@ case "$1" in
                 vxlan)
                     dev="vxlan${vid}"
                     ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$MYIP" dstport 4789 nolearning
+                        ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
                     ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
                     bridge_port_vlan "$dev" "$vid"
@@ -283,7 +347,7 @@ case "$1" in
                 gre-plain)
                     dev="gre${vid}"
                     ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid"
+                        ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                     ip link set "$dev" mtu 1500 2>/dev/null || true
                     ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
@@ -293,7 +357,7 @@ case "$1" in
                 gre)
                     dev="gre${vid}"
                     ip link show "$dev" >/dev/null 2>&1 || \
-                        ip link add "$dev" type gretap local "$MYIP" remote "$CTL1" ikey "$vid" okey "$vid"
+                        ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                     ip link set "$dev" mtu 9000 2>/dev/null || true
                     ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
@@ -380,6 +444,8 @@ case "$1" in
         # $2=vni $3=ctl1 $4=ctl2
         VNI="${2:-100}"
         CTL1="${3:-}"; CTL2="${4:-}"
+        UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
+        [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         ensure_bridge
         attach_wifi_bridge
         ip link set wifictl0 nomaster 2>/dev/null
@@ -391,7 +457,7 @@ case "$1" in
             OLD_MAC=$(get_mac vxlan100)
             [ -n "$OLD_MAC" ] || OLD_MAC=$(persistent_mac vxlan100)
             ip link del vxlan100 2>/dev/null
-            create_vxlan "$VNI" "$MYIP" "$OLD_MAC"
+            create_vxlan "$VNI" "$UNDERLAY_IP" "$OLD_MAC"
         fi
         ensure_vxlan_fdb "$VNI" "$CTL1" "$CTL2"
 
@@ -403,6 +469,8 @@ case "$1" in
     gre)
         cleanup_extras gre
         CTL1="${2:-}"; CTL2="${3:-}"
+        UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
+        [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         ensure_bridge
         # WED (Wireless Ethernet Dispatch) on mt7915/mt7981 interacts badly with
         # gretap bridges — causes kernel WARNINGs and eventually a watchdog
@@ -419,7 +487,7 @@ case "$1" in
             OLD_MAC_101=$(get_mac gre101)
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
-            create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
+            create_gre "$UNDERLAY_IP" "$CTL1" "gre100" "$OLD_MAC_100"
         fi
         # Split-MAC raw 802.11 frames are larger than plain 802.3 (CCMP
         # header + MIC + 802.11 header), so the tunnel/bridge MTU needs room.
@@ -436,6 +504,8 @@ case "$1" in
         # Same datapath as vxlan (AP decrypts, plaintext in tunnel) but with
         # GRE encapsulation (~24 bytes overhead vs ~50 for VXLAN).
         CTL1="${2:-}"; CTL2="${3:-}"
+        UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
+        [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
         ensure_bridge
         attach_wifi_bridge
         ip link set wifictl0 nomaster 2>/dev/null
@@ -446,7 +516,7 @@ case "$1" in
             OLD_MAC_101=$(get_mac gre101)
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
-            create_gre "$MYIP" "$CTL1" "gre100" "$OLD_MAC_100"
+            create_gre "$UNDERLAY_IP" "$CTL1" "gre100" "$OLD_MAC_100"
         fi
         ip link set gre100 mtu 1500 2>/dev/null
         ip link del vxlan100 2>/dev/null
@@ -456,4 +526,5 @@ case "$1" in
         exit 1
         ;;
 esac
+restore_brlan_mtu
 echo "tunnel-setup: $1 done"

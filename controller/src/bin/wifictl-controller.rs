@@ -94,7 +94,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let api_config = config.clone();
     tokio::spawn(async move {
         let lan_ip_for_api = wifictl_core::tunnel_state::discover_lan_ip()
-            .unwrap_or_else(|| "10.255.5.44".to_string());
+            .unwrap_or_default();
         if let Err(e) = wifictl_core::api::run_api_server(api_listen, api_acceptor, api_store, api_config, lan_ip_for_api).await {
             eprintln!("api server error: {e}");
         }
@@ -194,12 +194,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // before the active fleet config is loaded, so the per-VLAN state must be
     // re-applied here even when the active config did not change.
     let tunnel_reconciled = Arc::new(AtomicBool::new(false));
-    if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
-        if let Err(e) = wifictl_core::tunnel_state::reconcile(&store, &lan_ip).await {
-            eprintln!("startup tunnel reconcile failed: {e}");
-        } else {
-            tunnel_reconciled.store(true, Ordering::Relaxed);
-        }
+    let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
+    if let Err(e) = wifictl_core::tunnel_state::reconcile(&store, &lan_ip).await {
+        eprintln!("startup tunnel reconcile failed: {e}");
+    } else {
+        tunnel_reconciled.store(true, Ordering::Relaxed);
     }
 
     // Background config reconciler: applies peer updates, writes/commits the
@@ -217,11 +216,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let need_tunnel = res.active_changed
                         || !tick_reconciled.load(Ordering::Relaxed);
                     if need_tunnel {
-                        if let Some(lan_ip) = wifictl_core::tunnel_state::discover_lan_ip() {
-                            match wifictl_core::tunnel_state::reconcile(&tick_store, &lan_ip).await {
-                                Ok(()) => tick_reconciled.store(true, Ordering::Relaxed),
-                                Err(e) => eprintln!("tunnel reconcile failed: {e}"),
-                            }
+                        let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
+                        match wifictl_core::tunnel_state::reconcile(&tick_store, &lan_ip).await {
+                            Ok(()) => tick_reconciled.store(true, Ordering::Relaxed),
+                            Err(e) => eprintln!("tunnel reconcile failed: {e}"),
                         }
                     }
                 }

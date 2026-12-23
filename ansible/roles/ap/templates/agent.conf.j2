@@ -1,5 +1,5 @@
 # wifictl-agent configuration (TOML)
-controllers = [{% for ctl in groups["controllers"] | default([]) %}"https://{{ hostvars[ctl].wifictl_ip }}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
+controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ip = hostvars[ctl].wifictl_ip6 | default(hostvars[ctl].wifictl_ip) %}"https://{% if ':' in ip %}[{{ ip }}]{% else %}{{ ip }}{% endif %}:7444"{% if not loop.last %}, {% endif %}{% endfor %}]
 cert = "/etc/wifictl/pki/ap.crt"
 key = "/etc/wifictl/pki/ap.key"
 ca = "/etc/wifictl/pki/ca.crt"

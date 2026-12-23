@@ -11,7 +11,8 @@ start_service() {
 	ip link set {{ ap_vxlan_if | default("vxlan100") }} master {{ ap_bridge | default("br100") }}
 	ip link set {{ ap_vxlan_if | default("vxlan100") }} up
 {% for ctl in groups["controllers"] | default([]) %}
-	bridge fdb show dev {{ ap_vxlan_if | default("vxlan100") }} | grep -q "dst {{ hostvars[ctl].wifictl_ip }}" || bridge fdb append 00:00:00:00:00:00 dst {{ hostvars[ctl].wifictl_ip }} dev {{ ap_vxlan_if | default("vxlan100") }}
+	{% set ctl_ip = hostvars[ctl].wifictl_ip6 | default(hostvars[ctl].wifictl_ip) %}
+	bridge fdb show dev {{ ap_vxlan_if | default("vxlan100") }} | grep -Fq "dst {{ ctl_ip }}" || bridge fdb append 00:00:00:00:00:00 dst {{ ctl_ip }} dev {{ ap_vxlan_if | default("vxlan100") }}
 {% endfor %}
 }
 

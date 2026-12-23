@@ -5,6 +5,7 @@
 
 use rustici::client::Client;
 use rustici::wire::Message;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -60,7 +61,7 @@ pub fn discover_devices() -> Vec<TunnelDevice> {
     devices
 }
 
-type DesiredAp = (String, TunnelMode, bool, String, Option<u32>);
+type DesiredAp = (String, TunnelMode, bool, String, Option<u32>, String);
 
 fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     // Per-AP desired tunnel mode: the AP record carries ap_ipsec/mtu; the
@@ -69,6 +70,7 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     // If several profiles disagree, the first non-empty wins.
     let mut aps: std::collections::HashMap<String, (bool, Option<u32>)> = std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
     for update in store.snapshot(0) {
         match &update.key {
@@ -82,6 +84,11 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
             crate::StateKey::UserField { client, field } if field == "endpoint" => {
                 if let Some(ip) = update.value.as_str() {
                     endpoints.insert(client.clone(), ip.to_string());
+                }
+            }
+            crate::StateKey::UserField { client, field } if field == "local_endpoint" => {
+                if let Some(ip) = update.value.as_str() {
+                    local_endpoints.insert(client.clone(), ip.to_string());
                 }
             }
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
@@ -99,9 +106,10 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     for (client, (ipsec, mtu)) in aps {
         let Some(ap_ip) = endpoints.get(&client).cloned() else { continue };
         if ap_ip.is_empty() { continue; }
+        let local_ip = local_endpoints.get(&client).cloned().unwrap_or_default();
         // Default when no profile specifies a mode: local_breakout
         let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
-        result.push((client, mode, ipsec, ap_ip, mtu));
+        result.push((client, mode, ipsec, ap_ip, mtu, local_ip));
     }
     result
 }
@@ -222,6 +230,7 @@ struct VlanDesired {
 struct ApVlans {
     name: String,
     endpoint: String,
+    local_endpoint: String,
     ipsec: bool,
     vlans: Vec<VlanDesired>,
 }
@@ -230,6 +239,7 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     let snap = store.snapshot(0);
     let mut aps: std::collections::HashMap<String, (bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut vlans: std::collections::HashMap<u16, VlanDesired> = std::collections::HashMap::new();
     for update in snap {
         if let crate::StateKey::UserField { client, field } = &update.key {
@@ -245,6 +255,10 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
             } else if field == "endpoint" {
                 if let Some(ip) = update.value.as_str() {
                     endpoints.insert(client.clone(), ip.to_string());
+                }
+            } else if field == "local_endpoint" {
+                if let Some(ip) = update.value.as_str() {
+                    local_endpoints.insert(client.clone(), ip.to_string());
                 }
             } else if field == "fleet" {
                 let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -265,10 +279,11 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     for (client, (ipsec, vids)) in aps {
         let endpoint = endpoints.get(&client).cloned().unwrap_or_default();
         if vids.is_empty() || endpoint.is_empty() { continue; }
+        let local_endpoint = local_endpoints.get(&client).cloned().unwrap_or_default();
         let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|id| vlans.get(&id).cloned()).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
-            out.push(ApVlans { name: client, endpoint, ipsec, vlans: list });
+            out.push(ApVlans { name: client, endpoint, local_endpoint, ipsec, vlans: list });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -289,13 +304,59 @@ fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
     Some((std::net::Ipv4Addr::from(o).to_string(), prefix))
 }
 
+fn endpoint_tag(endpoint: &str) -> String {
+    if let Ok(v4) = endpoint.parse::<Ipv4Addr>() {
+        return v4.octets()[3].to_string();
+    }
+    if let Ok(v6) = endpoint.parse::<Ipv6Addr>() {
+        return format!("{:04x}", v6.segments()[7]);
+    }
+    let mut h: u32 = 2166136261;
+    for b in endpoint.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    format!("h{:03x}", h & 0x0fff)
+}
+
+fn remote_present(out: &str, endpoint: &str) -> bool {
+    out.contains(&format!("remote {endpoint} "))
+        || out.contains(&format!("remote {endpoint}@"))
+        || out.ends_with(&format!("remote {endpoint}"))
+        || out.contains(&format!("remote [{endpoint}] "))
+        || out.contains(&format!("remote [{endpoint}]@"))
+        || out.ends_with(&format!("remote [{endpoint}]"))
+}
+
+fn local_present(out: &str, local: &str) -> bool {
+    out.contains(&format!("local {local} "))
+        || out.contains(&format!("local [{local}] "))
+        || out.ends_with(&format!("local {local}"))
+        || out.ends_with(&format!("local [{local}]"))
+}
+
+fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
+    if let Ok(v4) = my_lan_ip.parse::<Ipv4Addr>() {
+        return v4.octets()[3];
+    }
+    let digits: String = controller_id
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if let Ok(n) = digits.parse::<u8>() {
+        return 44u8.saturating_add(n);
+    }
+    44
+}
+
 fn bridge_port_vlan(port: &str, vid: u16) {
     run_cmd(&format!("bridge vlan del dev {port} vid 1 2>/dev/null"));
     run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
 }
 
 fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], charon: bool) -> Result<(), String> {
-    let last_octet: u8 = my_lan_ip.rsplit('.').next().and_then(|s| s.parse().ok()).unwrap_or(44);
+    let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
     // Any IPsec is per-AP global; provision/terminate via vici.
     let any_ipsec = aps.iter().any(|a| a.ipsec);
     match (any_ipsec, charon) {
@@ -331,18 +392,27 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
             TunnelMode::Vxlan => {
                 let Some(vni) = v.vni else { continue; };
                 let dev = format!("vxlan{vid}");
+                let local_ip = aps
+                    .iter()
+                    .find(|ap| ap.vlans.iter().any(|x| x.id == *vid))
+                    .map(|ap| ap.local_endpoint.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(my_lan_ip);
                 want_devices.insert(dev.clone());
                 let exists = std::path::Path::new(&format!("/sys/class/net/{dev}")).exists();
                 let mut ok = false;
                 if exists {
                     let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
-                    ok = good && out.contains(&format!("vxlan id {vni} ")) && std::path::Path::new(&format!("/sys/class/net/{dev}/brport")).exists();
+                    ok = good
+                        && out.contains(&format!("vxlan id {vni} "))
+                        && local_present(&out, local_ip)
+                        && std::path::Path::new(&format!("/sys/class/net/{dev}/brport")).exists();
                 }
                 if !ok {
                     let old_mac = std::fs::read_to_string(format!("/sys/class/net/{dev}/address")).ok().map(|s| s.trim().to_string());
                     run_cmd(&format!("ip link del {dev} 2>/dev/null"));
                     let mac_arg = old_mac.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" address {m}")).unwrap_or_default();
-                    run_cmd(&format!("ip link add {dev} mtu 1500 type vxlan id {vni} local {my_lan_ip} dstport 4789 nolearning{mac_arg}"));
+                    run_cmd(&format!("ip link add {dev} mtu 1500 type vxlan id {vni} local {local_ip} dstport 4789 nolearning{mac_arg}"));
                     run_cmd(&format!("ip link set {dev} master br100"));
                 }
                 run_cmd(&format!("ip link set {dev} up"));
@@ -359,18 +429,19 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
                 let splitmac = v.mode.is_splitmac();
                 for ap in aps {
                     if !ap.vlans.iter().any(|x| x.id == *vid) { continue; }
-                    let octet = ap.endpoint.rsplit('.').next().unwrap_or("0");
-                    let dev = format!("gre-{octet}-{vid}");
+                    let tag = endpoint_tag(&ap.endpoint);
+                    let dev = format!("gre-{tag}-{vid}");
+                    let local_ip = if ap.local_endpoint.is_empty() { my_lan_ip } else { ap.local_endpoint.as_str() };
                     want_devices.insert(dev.clone());
                     let exists = std::path::Path::new(&format!("/sys/class/net/{dev}")).exists();
                     let mut ok = false;
                     if exists {
                         let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
-                        ok = good && out.contains(&format!("remote {} ", ap.endpoint));
+                        ok = good && remote_present(&out, &ap.endpoint);
                     }
                     if !ok {
                         run_cmd(&format!("ip link del {dev} 2>/dev/null"));
-                        run_cmd(&format!("ip link add {dev} type gretap local {my_lan_ip} remote {} ikey {vid} okey {vid}", ap.endpoint));
+                        run_cmd(&format!("ip link add {dev} type gretap local {local_ip} remote {} ikey {vid} okey {vid}", ap.endpoint));
                     }
                     if splitmac {
                         run_cmd(&format!("ip link set {dev} nomaster 2>/dev/null"));
@@ -437,18 +508,24 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
 
     // Distinct modes across APs (devices are per-mode, not per-AP)
     let mut modes: Vec<TunnelMode> = Vec::new();
-    for (_, m, _, _, _) in &desired {
+    for (_, m, _, _, _, _) in &desired {
         if !modes.contains(m) { modes.push(m.clone()); }
     }
     // All AP tunnel IPs the tunnels must reach
-    let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip, _)| ip.clone()).collect();
-    // One gre device per AP in a gre mode: gre-<last octet of the AP's IP>,
-    // remote = that AP. (A point-to-point tunnel has exactly one peer.)
-    // The third field marks split-MAC mode (userspace raw 802.11).
-    let gre_aps: Vec<(String, String, bool)> = desired.iter()
-        .filter(|(_, m, _, _, _)| m.uses_gre())
-        .map(|(_, m, _, ip, _)| (
-            format!("gre-{}", ip.rsplit('.').next().unwrap_or("0")),
+    let ap_ips: Vec<String> = desired.iter().map(|(_, _, _, ip, _, _)| ip.clone()).collect();
+    let vxlan_local = desired
+        .iter()
+        .map(|(_, _, _, _, _, local)| local.as_str())
+        .find(|s| !s.is_empty())
+        .unwrap_or(my_lan_ip);
+    // One gre device per AP in a gre mode: gre-<endpoint tag>,
+    // remote = that AP, local = the controller address seen by that AP.
+    // The fourth field marks split-MAC mode (userspace raw 802.11).
+    let gre_aps: Vec<(String, String, String, bool)> = desired.iter()
+        .filter(|(_, m, _, _, _, _)| m.uses_gre())
+        .map(|(_, m, _, ip, _, local)| (
+            format!("gre-{}", endpoint_tag(ip)),
+            if local.is_empty() { my_lan_ip.to_string() } else { local.clone() },
             ip.clone(),
             m.is_splitmac(),
         ))
@@ -478,7 +555,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
                 .map(|m| format!(" address {m}"))
                 .unwrap_or_default();
             let cmd = format!(
-                "ip link add vxlan100 mtu 1500 type vxlan id 100 local {my_lan_ip} dstport 4789 nolearning{mac_arg} && \
+                "ip link add vxlan100 mtu 1500 type vxlan id 100 local {vxlan_local} dstport 4789 nolearning{mac_arg} && \
                  ip link set vxlan100 master br100 && ip link set vxlan100 up"
             );
             run_cmd(&cmd);
@@ -495,7 +572,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         // Phase 2: IPsec — provision or terminate via vici.
         // Per-AP ipsec: provision if ANY AP wants it (SAs are per-controller-
         // pair, shared by all APs behind the same tunnels).
-        let any_ipsec = desired.iter().any(|(_, _, i, _, _)| *i);
+        let any_ipsec = desired.iter().any(|(_, _, i, _, _, _)| *i);
         match (any_ipsec, charon) {
             (true, true) => {
                 if let Err(e) = vici_provision() {
@@ -532,8 +609,8 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     // br100 (allowed: the AP tears down vxlan100 in gre mode and tunnels
     // to exactly one controller — no loop), remove stale gre-* devices
     // for APs no longer in gre mode.
-    let want: Vec<String> = gre_aps.iter().map(|(name, _, _)| name.clone()).collect();
-    for (name, ap_ip, splitmac) in &gre_aps {
+    let want: Vec<String> = gre_aps.iter().map(|(name, _, _, _)| name.clone()).collect();
+    for (name, local_ip, ap_ip, splitmac) in &gre_aps {
         let exists = std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
         let apply = if *splitmac {
             format!("ip link set {name} nomaster 2>/dev/null; ip link set {name} mtu 9000 2>/dev/null; ip link set {name} up 2>/dev/null")
@@ -544,16 +621,16 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             // Exists but with the wrong remote (e.g. created from a
             // different AP's IP) → recreate with the right peer.
             let (ok, out) = run_cmd(&format!("ip -d link show {name} 2>/dev/null"));
-            if ok && out.contains(&format!("remote {ap_ip} ")) {
+            if ok && remote_present(&out, ap_ip) && local_present(&out, local_ip) {
                 let _ = run_cmd(&apply);
                 continue;
             }
             run_cmd(&format!("ip link del {name} 2>/dev/null"));
         }
         let cmd = if *splitmac {
-            format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} mtu 9000 && ip link set {name} up")
+            format!("ip link add {name} type gretap local {local_ip} remote {ap_ip} && ip link set {name} mtu 9000 && ip link set {name} up")
         } else {
-            format!("ip link add {name} type gretap local {my_lan_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up")
+            format!("ip link add {name} type gretap local {local_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up")
         };
         run_cmd(&cmd);
     }
@@ -594,6 +671,11 @@ mod tests {
             None,
         );
         store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+            serde_json::json!("10.255.5.44"),
+            None,
+        );
+        store.set_local(
             crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
             serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false,"subnet":"10.255.102.0/24"}),
             None,
@@ -622,6 +704,11 @@ mod tests {
         store.set_local(
             crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
             serde_json::json!("10.255.5.43"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+            serde_json::json!("10.255.5.44"),
             None,
         );
         for (vid, mode, vni) in [
@@ -664,6 +751,53 @@ mod tests {
         );
         assert_eq!(vlan_host_ip("10.255.102.0/16", 44), None);
         assert_eq!(vlan_host_ip("bad", 44), None);
+    }
+
+    #[test]
+    fn ipv6_endpoint_tags_and_underlay_addresses() {
+        assert_eq!(endpoint_tag("10.255.5.43"), "43");
+        assert_eq!(endpoint_tag("2001:db8::43"), "0043");
+        assert_eq!(endpoint_tag("2001:db8::1:2:3:4"), "0004");
+        assert_ne!(endpoint_tag("10.255.5.43"), endpoint_tag("2001:db8::43"));
+        assert!(remote_present("gretap remote 2001:db8::43 local 2001:db8::44", "2001:db8::43"));
+        assert!(remote_present("gretap remote [2001:db8::43] local [2001:db8::44]", "2001:db8::43"));
+        assert!(local_present("gretap remote 2001:db8::43 local 2001:db8::44", "2001:db8::44"));
+        assert_eq!(overlay_octet("10.255.5.44", "controller0"), 44);
+        assert_eq!(overlay_octet("2001:db8::44", "controller1"), 45);
+    }
+
+    #[test]
+    fn desired_vlans_use_ipv6_endpoint_and_local_endpoint() {
+        let store = crate::StateStore::new("test");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            serde_json::json!({"ap_ipsec":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+            serde_json::json!("2001:db8::43"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+            serde_json::json!("2001:db8::44"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:wifictl_2g_102".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_2g_102"}),
+            None,
+        );
+        let aps = desired_state_vlans(&store);
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].endpoint, "2001:db8::43");
+        assert_eq!(aps[0].local_endpoint, "2001:db8::44");
     }
 
     #[test]
