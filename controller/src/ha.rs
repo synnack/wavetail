@@ -247,6 +247,357 @@ impl RaCache {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// ProxyARP / ProxyND packet helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpRequest {
+    pub sender_mac: [u8; 6],
+    pub sender_ip: [u8; 4],
+    pub target_ip: [u8; 4],
+}
+
+pub fn parse_arp_request(frame: &[u8]) -> Option<ArpRequest> {
+    if frame.len() < 42 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0806 {
+        return None;
+    }
+    let arp = &frame[14..];
+    if u16::from_be_bytes([arp[0], arp[1]]) != 1
+        || u16::from_be_bytes([arp[2], arp[3]]) != 0x0800
+        || arp[4] != 6
+        || arp[5] != 4
+        || u16::from_be_bytes([arp[6], arp[7]]) != 1
+    {
+        return None;
+    }
+    let mut sender_mac = [0u8; 6];
+    sender_mac.copy_from_slice(&arp[8..14]);
+    let mut sender_ip = [0u8; 4];
+    sender_ip.copy_from_slice(&arp[14..18]);
+    let mut target_ip = [0u8; 4];
+    target_ip.copy_from_slice(&arp[24..28]);
+    Some(ArpRequest { sender_mac, sender_ip, target_ip })
+}
+
+/// Build a unicast ARP reply. For transparent ProxyARP, `reply_mac` is the
+/// real client/target MAC (preserving wired ARP caches across controller
+/// failover).
+pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(42);
+    out.extend_from_slice(&req.sender_mac);
+    out.extend_from_slice(&reply_mac);
+    out.extend_from_slice(&0x0806u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0x0800u16.to_be_bytes());
+    out.push(6);
+    out.push(4);
+    out.extend_from_slice(&2u16.to_be_bytes()); // reply
+    out.extend_from_slice(&reply_mac);
+    out.extend_from_slice(&req.target_ip);
+    out.extend_from_slice(&req.sender_mac);
+    out.extend_from_slice(&req.sender_ip);
+    out
+}
+
+fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in [src.as_slice(), dst.as_slice()].iter() {
+        for w in chunk.chunks_exact(2) {
+            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+        }
+    }
+    let len = payload.len() as u32;
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    sum += 58; // next header ICMPv6
+    let mut i = 0;
+    while i + 1 < payload.len() {
+        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < payload.len() {
+        sum += (payload[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NdNeighborSolicitation {
+    pub src_mac: Option<[u8; 6]>,
+    pub src_ipv6: [u8; 16],
+    pub target_ipv6: [u8; 16],
+}
+
+pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
+    if frame.len() < 14 + 40 + 24 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 6 || ip[6] != 58 || ip[7] != 255 {
+        return None;
+    }
+    let plen = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    if plen < 24 || ip.len() < 40 + plen {
+        return None;
+    }
+    let icmp = &ip[40..40 + plen];
+    if icmp[0] != 135 || icmp[1] != 0 {
+        return None;
+    }
+    let mut src_ipv6 = [0u8; 16];
+    src_ipv6.copy_from_slice(&ip[8..24]);
+    let mut target_ipv6 = [0u8; 16];
+    target_ipv6.copy_from_slice(&icmp[8..24]);
+    let mut src_mac = None;
+    let mut off = 24;
+    while off + 2 <= icmp.len() {
+        let typ = icmp[off];
+        let units = icmp[off + 1] as usize;
+        if units == 0 || off + units * 8 > icmp.len() {
+            break;
+        }
+        if typ == 1 && units >= 1 {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&icmp[off + 2..off + 8]);
+            src_mac = Some(m);
+        }
+        off += units * 8;
+    }
+    Some(NdNeighborSolicitation { src_mac, src_ipv6, target_ipv6 })
+}
+
+/// Build a unicast ProxyND Neighbor Advertisement preserving the target's
+/// real MAC/IPv6 identity.
+pub fn build_nd_na(
+    target_ipv6: &[u8; 16],
+    target_mac: [u8; 6],
+    requester_ipv6: &[u8; 16],
+    requester_mac: [u8; 6],
+) -> Vec<u8> {
+    let mut icmp = vec![0u8; 24 + 8];
+    icmp[0] = 136; // Neighbor Advertisement
+    icmp[1] = 0;
+    icmp[4] = 0x60; // Solicited + Override
+    icmp[8..24].copy_from_slice(target_ipv6);
+    icmp[24] = 2; // target link-layer address
+    icmp[25] = 1;
+    icmp[26..32].copy_from_slice(&target_mac);
+    let csum = icmpv6_checksum(target_ipv6, requester_ipv6, &icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let mut out = Vec::with_capacity(14 + 40 + icmp.len());
+    out.extend_from_slice(&requester_mac);
+    out.extend_from_slice(&target_mac);
+    out.extend_from_slice(&0x86ddu16.to_be_bytes());
+    out.extend_from_slice(&[0x60, 0, 0, 0]);
+    out.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    out.push(58);
+    out.push(255);
+    out.extend_from_slice(target_ipv6);
+    out.extend_from_slice(requester_ipv6);
+    out.extend_from_slice(&icmp);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DHCPv4 / DHCPv6 inspection helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhcpV4Message {
+    pub op: u8,
+    pub xid: u32,
+    pub client_mac: [u8; 6],
+    pub ciaddr: [u8; 4],
+    pub yiaddr: [u8; 4],
+    pub msg_type: Option<u8>,
+}
+
+pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
+    if frame.len() < 14 + 20 + 8 + 240 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 4 || ip[9] != 17 {
+        return None;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 + 240 {
+        return None;
+    }
+    let udp = &ip[ihl..];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if !((sport == 68 && dport == 67) || (sport == 67 && dport == 68)) {
+        return None;
+    }
+    let bootp = &udp[8..];
+    if bootp.len() < 240 || bootp[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let mut client_mac = [0u8; 6];
+    client_mac.copy_from_slice(&bootp[28..34]);
+    let mut ciaddr = [0u8; 4];
+    ciaddr.copy_from_slice(&bootp[12..16]);
+    let mut yiaddr = [0u8; 4];
+    yiaddr.copy_from_slice(&bootp[16..20]);
+    let mut msg_type = None;
+    let mut off = 240;
+    while off < bootp.len() {
+        let code = bootp[off];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            off += 1;
+            continue;
+        }
+        if off + 2 > bootp.len() {
+            break;
+        }
+        let len = bootp[off + 1] as usize;
+        if off + 2 + len > bootp.len() {
+            break;
+        }
+        if code == 53 && len == 1 {
+            msg_type = Some(bootp[off + 2]);
+        }
+        off += 2 + len;
+    }
+    Some(DhcpV4Message {
+        op: bootp[0],
+        xid: u32::from_be_bytes([bootp[4], bootp[5], bootp[6], bootp[7]]),
+        client_mac,
+        ciaddr,
+        yiaddr,
+        msg_type,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhcpV6Message {
+    pub msg_type: u8,
+    pub xid: [u8; 3],
+    pub client_id: Option<Vec<u8>>,
+}
+
+pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
+    if frame.len() < 14 + 40 + 8 + 4 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 6 || ip[6] != 17 {
+        return None;
+    }
+    let udp = &ip[40..];
+    if udp.len() < 8 + 4 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if !((sport == 546 && dport == 547) || (sport == 547 && dport == 546)) {
+        return None;
+    }
+    let msg = &udp[8..];
+    let msg_type = msg[0];
+    let xid = [msg[1], msg[2], msg[3]];
+    let mut client_id = None;
+    let mut off = 4;
+    while off + 4 <= msg.len() {
+        let code = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let len = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+        if off + 4 + len > msg.len() {
+            break;
+        }
+        if code == 1 {
+            client_id = Some(msg[off + 4..off + 4 + len].to_vec());
+        }
+        off += 4 + len;
+    }
+    Some(DhcpV6Message { msg_type, xid, client_id })
+}
+
+// ---------------------------------------------------------------------------
+// Per-client RA relay scheduling
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct RaRelayScheduler {
+    clients: HashMap<[u8; 6], (u16, u64)>,
+    interval_ms: u64,
+}
+
+impl RaRelayScheduler {
+    pub fn new(interval_ms: u64) -> Self {
+        Self { clients: HashMap::new(), interval_ms: interval_ms.max(1) }
+    }
+
+    pub fn register(&mut self, client_mac: [u8; 6], vlan: u16, now_ms: u64) {
+        self.clients.insert(client_mac, (vlan, now_ms));
+    }
+
+    pub fn remove(&mut self, client_mac: &[u8; 6]) {
+        self.clients.remove(client_mac);
+    }
+
+    /// Return due (client_mac, exact unicast RA frame) pairs and reschedule.
+    pub fn poll(&mut self, now_ms: u64, cache: &RaCache) -> Vec<([u8; 6], Vec<u8>)> {
+        let mut due = Vec::new();
+        let mut next = Vec::new();
+        for (mac, (vlan, next_due)) in self.clients.iter() {
+            if *next_due <= now_ms {
+                let entries = cache.for_vlan(*vlan, now_ms);
+                if let Some(entry) = entries.first() {
+                    due.push((*mac, entry.unicast_frame_for(*mac)));
+                }
+                next.push((*mac, (*vlan, now_ms.saturating_add(self.interval_ms))));
+            }
+        }
+        for (mac, v) in next {
+            self.clients.insert(mac, v);
+        }
+        due
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream health / graceful upstream takeover
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamDecision {
+    /// Client owner has healthy upstream: proxy/forward locally.
+    Local,
+    /// Client owner upstream is unhealthy: use this healthy controller over EVPN.
+    ForwardVia(String),
+    /// No healthy upstream controller exists.
+    Unavailable,
+}
+
+pub fn choose_upstream_proxy(
+    owner: &str,
+    controllers: &[String],
+    upstream_healthy: &HashMap<String, bool>,
+) -> UpstreamDecision {
+    if upstream_healthy.get(owner).copied().unwrap_or(true) {
+        return UpstreamDecision::Local;
+    }
+    let mut candidates: Vec<&String> = controllers
+        .iter()
+        .filter(|c| c.as_str() != owner && upstream_healthy.get(*c).copied().unwrap_or(false))
+        .collect();
+    candidates.sort();
+    match candidates.first() {
+        Some(c) => UpstreamDecision::ForwardVia((*c).clone()),
+        None => UpstreamDecision::Unavailable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +679,153 @@ mod tests {
         assert!(cache.for_vlan(100, 1000 + 1800 * 1000 + 1).is_empty());
         cache.prune(1000 + 1800 * 1000 + 1);
         assert!(cache.for_vlan(100, 1000 + 1800 * 1000 + 1).is_empty());
+    }
+
+    #[test]
+    fn proxyarp_reply_is_unicast_and_preserves_target_mac() {
+        let mut req = vec![0u8; 42];
+        req[0..6].copy_from_slice(&[0xff; 6]);
+        req[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        req[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        req[14..16].copy_from_slice(&1u16.to_be_bytes());
+        req[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        req[18] = 6;
+        req[19] = 4;
+        req[20..22].copy_from_slice(&1u16.to_be_bytes());
+        req[22..28].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        req[28..32].copy_from_slice(&[10, 0, 0, 1]);
+        req[38..42].copy_from_slice(&[10, 0, 0, 99]);
+        let parsed = parse_arp_request(&req).unwrap();
+        assert_eq!(parsed.target_ip, [10, 0, 0, 99]);
+        let client_mac = [0x02, 0, 0, 0, 0, 0x99];
+        let reply = build_arp_reply(&parsed, client_mac);
+        assert_eq!(&reply[0..6], &parsed.sender_mac);
+        assert_eq!(&reply[6..12], &client_mac);
+        assert_eq!(&reply[22..28], &client_mac);
+        assert_eq!(&reply[28..32], &[10, 0, 0, 99]);
+        assert_eq!(&reply[38..42], &[10, 0, 0, 1]);
+    }
+
+    #[test]
+    fn proxynd_ns_parse_and_na_checksum() {
+        let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let requester = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let req_mac = [0x02, 0, 0, 0, 0, 1];
+        let mut ns = Vec::new();
+        ns.extend_from_slice(&[0x33, 0x33, 0xff, 0, 0, 0x99]);
+        ns.extend_from_slice(&req_mac);
+        ns.extend_from_slice(&0x86ddu16.to_be_bytes());
+        ns.extend_from_slice(&[0x60, 0, 0, 0]);
+        ns.extend_from_slice(&32u16.to_be_bytes());
+        ns.push(58);
+        ns.push(255);
+        ns.extend_from_slice(&requester);
+        ns.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0, 0x99]);
+        ns.push(135);
+        ns.push(0);
+        ns.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        ns.extend_from_slice(&target);
+        ns.extend_from_slice(&[1, 1]);
+        ns.extend_from_slice(&req_mac);
+        let parsed = parse_nd_ns(&ns).unwrap();
+        assert_eq!(parsed.target_ipv6, target);
+        assert_eq!(parsed.src_mac, Some(req_mac));
+        let target_mac = [0x02, 0, 0, 0, 0, 0x99];
+        let na = build_nd_na(&target, target_mac, &requester, req_mac);
+        assert_eq!(&na[0..6], &req_mac);
+        assert_eq!(&na[6..12], &target_mac);
+        assert_eq!(na[54], 136);
+        assert_eq!(&na[62..78], &target);
+        // Verify checksum over pseudo-header + ICMPv6.
+        let ip = &na[14..];
+        let mut zero = ip[40..].to_vec();
+        zero[2] = 0;
+        zero[3] = 0;
+        let csum = icmpv6_checksum(&target, &requester, &zero);
+        assert_eq!(csum, u16::from_be_bytes([ip[42], ip[43]]));
+    }
+
+    #[test]
+    fn dhcpv4_and_dhcpv6_parsing() {
+        let mut f = vec![0u8; 14 + 20 + 8 + 240 + 4];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut f[14..];
+        ip[0] = 0x45;
+        ip[9] = 17;
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 1;
+        bootp[4..8].copy_from_slice(&0x12345678u32.to_be_bytes());
+        bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 1; // DISCOVER
+        bootp[243] = 255;
+        let d = parse_dhcpv4(&f).unwrap();
+        assert_eq!(d.msg_type, Some(1));
+        assert_eq!(d.xid, 0x12345678);
+        assert_eq!(d.client_mac, [0x02, 0, 0, 0, 0, 2]);
+
+        let mut f6 = vec![0u8; 14 + 40 + 8 + 4 + 4 + 4];
+        f6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip6 = &mut f6[14..];
+        ip6[0] = 0x60;
+        ip6[6] = 17;
+        let udp6 = &mut ip6[40..];
+        udp6[0..2].copy_from_slice(&546u16.to_be_bytes());
+        udp6[2..4].copy_from_slice(&547u16.to_be_bytes());
+        let msg = &mut udp6[8..];
+        msg[0] = 1; // Solicit
+        msg[1..4].copy_from_slice(&[1, 2, 3]);
+        msg[4..6].copy_from_slice(&1u16.to_be_bytes()); // client-id
+        msg[6..8].copy_from_slice(&2u16.to_be_bytes());
+        msg[8..10].copy_from_slice(&[0xaa, 0xbb]);
+        let d6 = parse_dhcpv6(&f6).unwrap();
+        assert_eq!(d6.msg_type, 1);
+        assert_eq!(d6.xid, [1, 2, 3]);
+        assert_eq!(d6.client_id, Some(vec![0xaa, 0xbb]));
+    }
+
+    #[test]
+    fn ra_relay_scheduler_uses_cached_exact_copy_per_client() {
+        let frame = make_ra(1800);
+        let entry = parse_ra_frame(&frame, 100, 1000).unwrap();
+        let mut cache = RaCache::default();
+        cache.update(entry);
+        let mut sched = RaRelayScheduler::new(5000);
+        sched.register([0x02, 0, 0, 0, 0, 1], 100, 1000);
+        assert!(sched.poll(1000, &cache).len() == 1);
+        assert!(sched.poll(1001, &cache).is_empty());
+        let due = sched.poll(6000, &cache);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, [0x02, 0, 0, 0, 0, 1]);
+        assert_eq!(&due[0].1[14..], &frame[14..]);
+        sched.remove(&[0x02, 0, 0, 0, 0, 1]);
+        assert!(sched.poll(20000, &cache).is_empty());
+    }
+
+    #[test]
+    fn upstream_takeover_selects_healthy_controller() {
+        let ctrls = vec!["controller0".to_string(), "controller1".to_string()];
+        let mut health = HashMap::new();
+        health.insert("controller0".to_string(), true);
+        health.insert("controller1".to_string(), true);
+        assert_eq!(
+            choose_upstream_proxy("controller0", &ctrls, &health),
+            UpstreamDecision::Local
+        );
+        health.insert("controller0".to_string(), false);
+        assert_eq!(
+            choose_upstream_proxy("controller0", &ctrls, &health),
+            UpstreamDecision::ForwardVia("controller1".to_string())
+        );
+        health.insert("controller1".to_string(), false);
+        assert_eq!(
+            choose_upstream_proxy("controller0", &ctrls, &health),
+            UpstreamDecision::Unavailable
+        );
     }
 }

@@ -35,6 +35,11 @@ struct EapolReport {
 }
 
 #[derive(Debug, Deserialize)]
+struct UplinkHealthRequest {
+    healthy: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct BindingRequest {
     mac: String,
     ipv4: Option<String>,
@@ -216,6 +221,24 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let expired = store.expire(now_ms());
             response("200 OK", &serde_json::json!({"expired": expired}))
         }
+        ("POST", "/v1/ha/uplink") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let req: UplinkHealthRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            store.set_local(
+                StateKey::UserField {
+                    client: format!("controller:{}", store.controller_id()),
+                    field: "uplink".into(),
+                },
+                serde_json::json!(req.healthy),
+                None,
+            );
+            response("200 OK", &serde_json::json!({"ok": true, "healthy": req.healthy}))
+        }
         ("GET", "/v1/agent/desired") => {
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
@@ -393,6 +416,38 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     expires,
                 );
             }
+            let upstream = if let Some(owner) = &owner {
+                let controllers: Vec<String> = store
+                    .get(
+                        &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+                        now_ms(),
+                    )
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut health = std::collections::HashMap::new();
+                for u in store.snapshot(now_ms()) {
+                    if let StateKey::UserField { client, field } = &u.key {
+                        if field == "uplink" {
+                            if let Some(id) = client.strip_prefix("controller:") {
+                                if let Some(h) = u.value.as_bool() {
+                                    health.insert(id.to_string(), h);
+                                }
+                            }
+                        }
+                    }
+                }
+                match crate::ha::choose_upstream_proxy(owner, &controllers, &health) {
+                    crate::ha::UpstreamDecision::Local => serde_json::json!("local"),
+                    crate::ha::UpstreamDecision::ForwardVia(c) => {
+                        serde_json::json!({"forward_via": c})
+                    }
+                    crate::ha::UpstreamDecision::Unavailable => {
+                        serde_json::json!("unavailable")
+                    }
+                }
+            } else {
+                serde_json::Value::Null
+            };
             // The binding lives in the user table only: MAC → {ipv4, ap, owner}.
             response(
                 "200 OK",
@@ -403,6 +458,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ip": ip.to_string(),
                     "ap_ip": ap_ip.to_string(),
                     "owner": owner,
+                    "upstream": upstream,
                 }),
             )
         }
@@ -899,6 +955,27 @@ mod desired_state_tests {
             )
             .unwrap();
         assert_eq!(owner, "controller1");
+        // Owner uplink failure -> healthy peer takes upstream/proxy via EVPN.
+        store.set_local(
+            StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() },
+            serde_json::json!(true),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "controller:controller1".into(), field: "uplink".into() },
+            serde_json::json!(false),
+            None,
+        );
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("u6plus-01"), Some(peer)).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["owner"], "controller1");
+        assert_eq!(json["upstream"]["forward_via"], "controller0");
     }
 
     #[tokio::test]

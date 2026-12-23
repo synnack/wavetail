@@ -281,6 +281,15 @@ bridge_port_vlan() {
     bridge vlan add dev "$port" vid "$vid" pvid untagged 2>/dev/null || true
 }
 
+disable_unknown_unicast_flood() {
+    # Unknown unicast must be dropped before the radio; never let the bridge
+    # flood it to wireless BSS netdevs and waste airtime.
+    for w in /sys/class/net/phy[0-9]*-ap /sys/class/net/wifictl0; do
+        [ -e "$w" ] || continue
+        [ -w "$w/brport/unicast_flood" ] && echo 0 > "$w/brport/unicast_flood" 2>/dev/null || true
+    done
+}
+
 set_rps_cpu1() {
     [ -w "/sys/class/net/$1/queues/rx-0/rps_cpus" ] && \
         echo 2 > "/sys/class/net/$1/queues/rx-0/rps_cpus" 2>/dev/null || true
@@ -520,6 +529,7 @@ case "$1" in
                 set_rps_cpu1 "$ifname"
             fi
         done < /etc/wifictl/bss.runtime
+        disable_unknown_unicast_flood
 
         # Remove stale tunnel devices not in the current VLAN table.
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
@@ -570,6 +580,7 @@ case "$1" in
         if [ "$1" = "ipsec" ]; then
             /etc/init.d/swanctl start 2>/dev/null || true
         fi
+        disable_unknown_unicast_flood
         ;;
     gre)
         cleanup_extras gre
@@ -609,6 +620,7 @@ case "$1" in
             echo gre100 > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
+        disable_unknown_unicast_flood
         ;;
     gre-plain)
         cleanup_extras gre
@@ -631,6 +643,7 @@ case "$1" in
         fi
         ip link set gre100 mtu 1500 2>/dev/null
         ip link del vxlan100 2>/dev/null
+        disable_unknown_unicast_flood
         ;;
     *)
         echo "usage: $0 {teardown|vxlan|ipsec|gre|gre-plain} ..." >&2
