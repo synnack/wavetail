@@ -32,6 +32,7 @@ fn usage() -> ! {
            show configuration              show active fleet.kdl (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
+           show users [prefix] [--tk]      central STA/user table (TK hidden by default)\n\
            set <path> <value>              set candidate value, preserving comments/order\n\
            delete <path>                   delete candidate path, preserving comments/order\n\
            load override <file>            replace candidate from file\n\
@@ -120,7 +121,7 @@ const AP_PROPS: &[&str] = &[
 ];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users"];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
@@ -438,7 +439,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
-        ["show"] => "show configuration | show candidate | show diff  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
+        ["show"] => "show configuration | show candidate | show diff | show users [prefix] [--tk]  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
         ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650, set radio-profile 5g-default channel 36)".into(),
         ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
@@ -472,6 +473,116 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
         )),
         None => Ok((hostport, 443u16)),
     }
+}
+
+fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
+    let mut headers: Vec<String> = vec![
+        "STA", "USER", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if include_tk {
+        headers.push("TK".into());
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for u in users {
+        let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
+        let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        let mut row = vec![
+            s("mac").unwrap_or_default(),
+            s("user").unwrap_or_else(|| "-".into()),
+            s("ssid").unwrap_or_else(|| "-".into()),
+            u.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            s("ipv4").unwrap_or_else(|| "-".into()),
+            s("ipv6").unwrap_or_else(|| "-".into()),
+            s("ap").unwrap_or_else(|| "-".into()),
+            s("owner").unwrap_or_else(|| "-".into()),
+            n("ipv4_ms").unwrap_or_else(|| "-".into()),
+            n("ipv6_ms").unwrap_or_else(|| "-".into()),
+        ];
+        if include_tk {
+            row.push(s("tk").unwrap_or_else(|| "-".into()));
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return "(none)\n".into();
+    }
+    let cols = headers.len();
+    let mut widths = vec![0usize; cols];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        let mut out = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" │ ");
+            }
+            out.push_str(c);
+            let pad = widths[i].saturating_sub(c.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+        out
+    };
+    let mut out = String::new();
+    out.push_str(&fmt_row(&headers));
+    out.push('\n');
+    for i in 0..cols {
+        if i > 0 {
+            out.push_str("─┼─");
+        }
+        for _ in 0..widths[i] {
+            out.push('─');
+        }
+    }
+    out.push('\n');
+    for row in &rows {
+        out.push_str(&fmt_row(row));
+        out.push('\n');
+    }
+    out
+}
+
+async fn users_table(
+    cfg: &CliConfig,
+    prefix: Option<&str>,
+    include_tk: bool,
+) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
+    let mut users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
+    if let Some(prefix) = prefix {
+        users.retain(|u| {
+            u.get("mac")
+                .and_then(|m| m.as_str())
+                .map(|m| m.starts_with(prefix))
+                .unwrap_or(false)
+        });
+    }
+    Ok(render_users_table(&users, include_tk))
+}
+
+fn parse_users_args(rest: &[String]) -> Result<(Option<&str>, bool), String> {
+    let mut prefix = None;
+    let mut include_tk = false;
+    for a in rest {
+        if a == "--tk" {
+            include_tk = true;
+        } else if prefix.is_none() {
+            prefix = Some(a.as_str());
+        } else {
+            return Err("usage: show users [mac-prefix] [--tk]".into());
+        }
+    }
+    Ok((prefix, include_tk))
 }
 
 async fn http_request(
@@ -804,7 +915,11 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
                     Ok(CommandOutput::plain(v["diff"].as_str().unwrap_or("").to_string()))
                 }
-                _ => Err("usage: show configuration | show candidate | show diff".into()),
+                [a, tail @ ..] if a == "users" => {
+                    let (prefix, include_tk) = parse_users_args(tail)?;
+                    Ok(CommandOutput::plain(users_table(cfg, prefix, include_tk).await?))
+                }
+                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk]".into()),
             }
         }
         "configure" => {
@@ -1003,7 +1118,11 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             }
             Ok(CommandOutput::plain(format!("{body}\n")))
         }
-        "ap" | "profiles" | "bindings" | "users" | "presence" | "pmk" => {
+        "users" => {
+            let (prefix, include_tk) = parse_users_args(rest)?;
+            Ok(CommandOutput::plain(users_table(cfg, prefix, include_tk).await?))
+        }
+        "ap" | "profiles" | "bindings" | "presence" | "pmk" => {
             let (status, body) = http_request(cfg, "GET", "/v1/state/snapshot", None).await?;
             if !(200..300).contains(&status) {
                 return Err(format!("snapshot failed: HTTP {status}: {body}").into());
@@ -1028,14 +1147,6 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                         }
                     }
                     "bindings" => field == "ipv4" || field == "ipv6",
-                    "users" => {
-                        let is_mac = client.split(':').count() == 6
-                            && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
-                        match rest.first() {
-                            None => is_mac,
-                            Some(prefix) => is_mac && client.starts_with(prefix.as_str()),
-                        }
-                    }
                     "presence" => field == "radius_session",
                     "pmk" => match rest.first() {
                         None => kind == "pmk",
@@ -1759,6 +1870,38 @@ ap "ap1" {
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[0], vec!["display", "set"]);
         assert_eq!(stages[1], vec!["grep", "ap"]);
+    }
+
+    #[test]
+    fn renders_users_table_and_optional_tk() {
+        let users = vec![serde_json::json!({
+            "mac": "02:00:00:00:00:11",
+            "user": "alice",
+            "ssid": "wifictl-gre-5g",
+            "vlan": 102,
+            "ipv4": "10.255.100.10",
+            "ipv6": "2001:db8::10",
+            "ap": "u6plus-01",
+            "owner": "controller0",
+            "ipv4_ms": 250,
+            "ipv6_ms": 600,
+            "tk": "aabbccddeeff00112233445566778899"
+        })];
+        let hidden = render_users_table(&users, false);
+        assert!(hidden.contains("STA"), "{hidden}");
+        assert!(hidden.contains("USER"), "{hidden}");
+        assert!(hidden.contains("SSID"), "{hidden}");
+        assert!(hidden.contains("alice"), "{hidden}");
+        assert!(hidden.contains("wifictl-gre-5g"), "{hidden}");
+        assert!(hidden.contains("102"), "{hidden}");
+        assert!(hidden.contains("10.255.100.10"), "{hidden}");
+        assert!(hidden.contains("250"), "{hidden}");
+        assert!(!hidden.contains("aabbccddeeff"), "{hidden}");
+        let shown = render_users_table(&users, true);
+        assert!(shown.contains("TK"), "{shown}");
+        assert!(shown.contains("aabbccddeeff00112233445566778899"), "{shown}");
+        assert_eq!(render_users_table(&[], false), "(none)\n");
+        assert_eq!(parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(), (Some("02:00"), true));
     }
 
     #[test]

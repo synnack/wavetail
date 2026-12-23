@@ -2775,6 +2775,7 @@ pub fn store_tk(
         "ssid": ssid,
         "kck_verified": kck_verified,
         "suite": suite,
+        "at_ms": crate::now_ms(),
     });
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },

@@ -195,6 +195,9 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 "now_ms": now_ms(),
             }),
         ),
+        ("GET", "/v1/state/users") => {
+            response("200 OK", &crate::users::users_json(store, now_ms()))
+        }
         ("GET", "/v1/state/snapshot") => {
             let updates = store.snapshot(now_ms());
             response("200 OK", &serde_json::json!({"updates": updates}))
@@ -370,6 +373,10 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     serde_json::json!(ip.to_string()),
                     expires,
                 );
+                let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv4".into() };
+                if store.get(&first_key, now_ms()).is_none() {
+                    store.set_local(first_key, serde_json::json!(now_ms()), expires);
+                }
                 stored_ip = Some(ip);
             }
             if let Some(v6) = req.ipv6.as_deref() {
@@ -381,6 +388,10 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     serde_json::json!(ip.to_string()),
                     expires,
                 );
+                let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv6".into() };
+                if store.get(&first_key, now_ms()).is_none() {
+                    store.set_local(first_key, serde_json::json!(now_ms()), expires);
+                }
                 if stored_ip.is_none() {
                     stored_ip = Some(ip);
                 }
@@ -397,6 +408,11 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             store.set_local(
                 StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
                 serde_json::json!(ap_id),
+                expires,
+            );
+            store.set_local(
+                StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
+                serde_json::json!(now_ms()),
                 expires,
             );
             // Deterministic per-client owner: AP's controller pair + source-MAC hash.

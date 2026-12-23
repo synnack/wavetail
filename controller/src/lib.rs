@@ -22,6 +22,7 @@ pub mod radius_proxy;
 pub mod splitmac;
 pub mod transport;
 pub mod tunnel_state;
+pub mod users;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
