@@ -808,6 +808,44 @@ mod tests {
     }
 
     #[test]
+    fn ha_edge_cases_are_deterministic_and_strict() {
+        let ctrls: Vec<String> = vec!["controller1".into(), "controller0".into()];
+        let aps: Vec<String> = vec!["ap2".into(), "ap1".into()];
+        let a = assign_controller_pairs(&ctrls, &aps).unwrap();
+        let b = assign_controller_pairs(&ctrls, &aps).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a["ap1"], vec!["controller0", "controller1"]);
+        assert_eq!(
+            select_owner(&["controller0".to_string()], "02:00:00:00:00:02").unwrap(),
+            "controller0"
+        );
+        assert!(select_owner(&[], "02:00:00:00:00:02").is_err());
+        assert!(parse_mac("not-a-mac").is_err());
+        assert!(parse_arp_request(&[0u8; 10]).is_none());
+        assert!(parse_nd_ns(&[0u8; 10]).is_none());
+        assert!(parse_dhcpv4(&[0u8; 10]).is_none());
+        assert!(parse_dhcpv6(&[0u8; 10]).is_none());
+    }
+
+    #[test]
+    fn ra_cache_keeps_multiple_real_routers_and_scheduler_handles_missing_cache() {
+        let mut cache = RaCache::default();
+        let f1 = make_ra(1800);
+        let mut f2 = f1.clone();
+        f2[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xcc]);
+        f2[14 + 8 + 15] = 0x43;
+        let e1 = parse_ra_frame(&f1, 100, 1000).unwrap();
+        let e2 = parse_ra_frame(&f2, 100, 1000).unwrap();
+        cache.update(e1);
+        cache.update(e2);
+        assert_eq!(cache.for_vlan(100, 1000).len(), 2);
+        let mut sched = RaRelayScheduler::new(1000);
+        sched.register([0x02, 0, 0, 0, 0, 1], 999, 1000);
+        assert!(sched.poll(2000, &cache).is_empty());
+        assert!(sched.poll(2001, &cache).is_empty());
+    }
+
+    #[test]
     fn upstream_takeover_selects_healthy_controller() {
         let ctrls = vec!["controller0".to_string(), "controller1".to_string()];
         let mut health = HashMap::new();
