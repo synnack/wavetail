@@ -355,6 +355,11 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
             "binding learning must be restricted to local-breakout wifi MACs");
     assert!(lbpkt.contains("lb_learn_v4_dhcp"), "trusted DHCP rebind path missing");
     assert!(lbpkt.contains("LB_MAX_V6_PER_MAC"), "per-MAC IPv6 binding cap missing");
+    assert!(lbpkt.contains("ipv6_iid_is_eui64") && lbpkt.contains("ipv6_eui64_matches_mac"),
+            "IPv6 EUI-64 source-MAC binding check missing");
+    assert!(lbpkt.contains("log_v6_conflict") &&
+            lbpkt.contains("EUI-64 mismatch") && lbpkt.contains("binding conflict"),
+            "IPv6 EUI-64/binding conflict logging missing");
     assert!(lbpkt.contains("ip6[7] != 255"), "ND hop limit validation missing");
     assert!(lbpkt.contains("lb_icmp6_checksum(ip6 + 8"), "ND checksum validation missing");
     assert!(lbpkt.contains("memcmp(sha, buf + 6, 6)"), "ARP Ethernet-source/SHA check missing");

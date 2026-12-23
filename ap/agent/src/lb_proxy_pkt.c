@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdio.h>
 #include <string.h>
 
 #define ETH_HLEN 14
@@ -106,6 +107,51 @@ static struct lb_binding *find_or_alloc(struct lb_table *t, int family,
 
 #define LB_MAX_V6_PER_MAC 8
 
+static bool ipv6_iid_is_eui64(const uint8_t ip6[16])
+{
+	const uint8_t *iid = ip6 + 8;
+	return iid[3] == 0xff && iid[4] == 0xfe;
+}
+
+static bool ipv6_eui64_matches_mac(const uint8_t ip6[16], const uint8_t mac[6])
+{
+	const uint8_t *iid = ip6 + 8;
+	uint8_t eui[8] = {
+		(uint8_t)(mac[0] ^ 0x02), mac[1], mac[2],
+		0xff, 0xfe,
+		mac[3], mac[4], mac[5]
+	};
+	return !memcmp(iid, eui, 8);
+}
+
+static void log_v6_conflict(const char *kind, const uint8_t ip6[16],
+			    const uint8_t *owner, const uint8_t contender[6])
+{
+	static time_t last_mismatch, last_conflict;
+	time_t now = time(NULL);
+	time_t *last = owner ? &last_conflict : &last_mismatch;
+	if (*last && now - *last < 5)
+		return;
+	*last = now;
+	char addr[INET6_ADDRSTRLEN];
+	if (!inet_ntop(AF_INET6, ip6, addr, sizeof(addr)))
+		snprintf(addr, sizeof(addr), "<invalid>");
+	if (owner) {
+		fprintf(stderr,
+			"lb_proxy: IPv6 %s: %s owned by %02x:%02x:%02x:%02x:%02x:%02x, contender %02x:%02x:%02x:%02x:%02x:%02x\n",
+			kind, addr,
+			owner[0], owner[1], owner[2], owner[3], owner[4], owner[5],
+			contender[0], contender[1], contender[2],
+			contender[3], contender[4], contender[5]);
+	} else {
+		fprintf(stderr,
+			"lb_proxy: IPv6 %s: %s source MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+			kind, addr,
+			contender[0], contender[1], contender[2],
+			contender[3], contender[4], contender[5]);
+	}
+}
+
 static void learn_v4_impl(struct lb_table *t, const uint8_t ip4[4],
 			  const uint8_t mac[6], time_t now, bool allow_rebind)
 {
@@ -151,12 +197,18 @@ void lb_learn_v6(struct lb_table *t, const uint8_t ip6[16], const uint8_t mac[6]
 	if (!lb_mac_valid_unicast(mac) || !lb_ipv6_valid_unicast(ip6) ||
 	    !lb_mac_is_local_wifi(t, mac))
 		return;
+	if (ipv6_iid_is_eui64(ip6) && !ipv6_eui64_matches_mac(ip6, mac)) {
+		log_v6_conflict("EUI-64 mismatch", ip6, NULL, mac);
+		return; /* EUI-64 address belongs to a different MAC */
+	}
 	remove_expired(t, now);
 	for (int i = 0; i < t->count; i++) {
 		const struct lb_binding *b = &t->entries[i];
 		if (b->family == AF_INET6 && !memcmp(b->addr, ip6, 16) &&
-		    memcmp(b->mac, mac, 6))
+		    memcmp(b->mac, mac, 6)) {
+			log_v6_conflict("binding conflict", ip6, b->mac, mac);
 			return; /* reject unauthenticated IP->MAC conflict */
+		}
 	}
 	/* Cap IPv6 addresses per MAC so one client cannot exhaust the table. */
 	int mac_v6 = 0, oldest_i = -1;

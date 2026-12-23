@@ -214,10 +214,10 @@ int main(void)
 	assert(lb_lookup_v4(&t, nonlocal_ip, now) == NULL);
 
 	/* IPv6: client DAD NS learns target -> MAC. */
-	const uint8_t client_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0x96};
+	const uint8_t client_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x00,0x00,0x00,0xff,0xfe,0x00,0x00,0x96};
 	const uint8_t client_global[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0xff,0xfe,0x00,0x00,0x00,0x96};
-	const uint8_t wired_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0xaa};
-	const uint8_t client2_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0x97};
+	const uint8_t wired_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x00,0x00,0x00,0xff,0xfe,0x00,0x00,0xaa};
+	const uint8_t client2_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x00,0x00,0x00,0xff,0xfe,0x00,0x00,0x97};
 	uint8_t unspec[16] = {0};
 	uint8_t sn_dst[16];
 	fill_v6_solicited_dst(client_global, sn_dst);
@@ -417,6 +417,43 @@ int main(void)
 	na_buf[19] = 16;
 	assert(lb_nd_multicast_relay_targets(&t, na_buf, 54 + 16, dsts,
 					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+
+	/* EUI-64 address for client_mac cannot be claimed by client2_mac,
+	 * even before it is bound. */
+	struct lb_table t2;
+	lb_table_init(&t2);
+	lb_add_local_mac(&t2, client_mac);
+	lb_add_local_mac(&t2, client2_mac);
+	uint8_t eui_new[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,6,
+			       0x00,0x00,0x00,0xff,0xfe,0x00,0x00,0x96};
+	uint8_t some_dst[16];
+	fill_v6_solicited_dst(ap_global, some_dst);
+	n = build_nd(buf, 135, client2_mac, eui_new, some_dst,
+		     ap_global, 1, client2_mac);
+	assert(lb_handle_nd_frame(&t2, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t2, eui_new, now) == NULL);
+	n = build_nd(buf, 135, client_mac, eui_new, some_dst,
+		     ap_global, 1, client_mac);
+	assert(lb_handle_nd_frame(&t2, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t2, eui_new, now) != NULL);
+	assert(!memcmp(lb_lookup_v6(&t2, eui_new, now)->mac, client_mac, 6));
+	/* Privacy-style address conflict is rejected, then relearned after TTL. */
+	uint8_t priv6[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,
+			     0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0};
+	n = build_nd(buf, 135, client_mac, priv6, some_dst,
+		     ap_global, 1, client_mac);
+	assert(lb_handle_nd_frame(&t2, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t2, priv6, now) != NULL);
+	n = build_nd(buf, 135, client2_mac, priv6, some_dst,
+		     ap_global, 1, client2_mac);
+	assert(lb_handle_nd_frame(&t2, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(!memcmp(lb_lookup_v6(&t2, priv6, now)->mac, client_mac, 6));
+	time_t later = now + LB_BINDING_TTL_S + 1;
+	n = build_nd(buf, 135, client2_mac, priv6, some_dst,
+		     ap_global, 1, client2_mac);
+	assert(lb_handle_nd_frame(&t2, buf, n, out, sizeof(out), &olen, later) == 0);
+	assert(lb_lookup_v6(&t2, priv6, later) != NULL);
+	assert(!memcmp(lb_lookup_v6(&t2, priv6, later)->mac, client2_mac, 6));
 
 	/* Per-MAC IPv6 cap: one client cannot fill the binding table. */
 	uint8_t v6tmp[16];
