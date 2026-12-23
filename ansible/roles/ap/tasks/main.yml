@@ -45,6 +45,27 @@
   delegate_to: localhost
   run_once: true
 
+- name: Allow wpa_pairwise override in wifi-iface UCI schema
+  ansible.builtin.raw: |
+    f=/usr/share/schema/wireless.wifi-iface.json
+    [ -f "$f" ] || exit 0
+    if ! grep -q '"wpa_pairwise"' "$f"; then
+      sed -i '/"encryption": {/,/},/ s/},/},\n\t\t"wpa_pairwise": { "type": "string" },/' "$f"
+    fi
+
+- name: Offer CCMP and GCMP for WPA3 enterprise in wifi-scripts
+  ansible.builtin.raw: |
+    f=/usr/share/ucode/wifi/iface.uc
+    [ -f "$f" ] || exit 0
+    if ! grep -q 'config.rsn_pairwise = config.wpa_pairwise' "$f"; then
+      sed -i "s|config\.wpa_pairwise ??= 'CCMP';|config.wpa_pairwise ??= (config.auth_type == 'eap2' ? 'CCMP GCMP' : 'CCMP'); config.rsn_pairwise = config.wpa_pairwise;|" "$f"
+      sed -i "s|config\.wpa_pairwise ??= (config.auth_type == 'eap2' ? 'CCMP GCMP' : 'CCMP');|& config.rsn_pairwise = config.wpa_pairwise;|" "$f"
+    fi
+    g=/usr/share/ucode/wifi/ap.uc
+    if [ -f "$g" ] && ! grep -q "'rsn_pairwise'" "$g"; then
+      sed -i "s|'wpa', 'wpa_pairwise',|'wpa', 'wpa_pairwise', 'rsn_pairwise',|" "$g"
+    fi
+
 - name: Install AP tunnel-setup runtime script
   ansible.builtin.script: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
 

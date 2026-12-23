@@ -883,6 +883,18 @@ static void apply_radio_opts(const char *ifaces, const char *htmode, const char 
 	(void)system("uci -q commit wireless");
 }
 
+static const char *pairwise_for_encryption(const char *encryption)
+{
+	/* WPA3 (enterprise and SAE) must offer both CCMP and GCMP so clients
+	 * can choose GCMP where supported; WPA2/WPA-PSK stay CCMP-only. */
+	if (strstr(encryption, "wpa3") || strstr(encryption, "sae"))
+		return "CCMP GCMP";
+	if (strstr(encryption, "wpa2") || strstr(encryption, "psk") ||
+	    strstr(encryption, "wpa"))
+		return "CCMP";
+	return NULL;
+}
+
 static int apply_profile(const char *ifaces, const char *ssid, const char *encryption,
 			 const char *key, const char *auth_server, const char *auth_port,
 			 const char *auth_secret, const char *acct_server,
@@ -902,7 +914,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		return -1;
 	char copy[256];
 	snprintf(copy, sizeof(copy), "%s", ifaces);
-	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16];
+	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32];
 	int count = 0;
 	int requested = 0;
 	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
@@ -918,11 +930,12 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			continue;
 		}
 		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
-		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = 0;
+		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = old_pairwise[count][0] = 0;
 		uci_get(tok, "ssid", old_ssid[count], sizeof(old_ssid[count]));
 		uci_get(tok, "encryption", old_enc[count], sizeof(old_enc[count]));
 		uci_get(tok, "key", old_key[count], sizeof(old_key[count]));
 		uci_get(tok, "disabled", old_disabled[count], sizeof(old_disabled[count]));
+		uci_get(tok, "wpa_pairwise", old_pairwise[count], sizeof(old_pairwise[count]));
 		count++;
 	}
 	if (!count) {
@@ -934,6 +947,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		}
 		return -1;
 	}
+	const char *pairwise = pairwise_for_encryption(encryption);
 	char cmd[1024];
 	for (int i = 0; i < count; i++) {
 		snprintf(cmd, sizeof(cmd),
@@ -941,6 +955,16 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
 			old_iface[i], ssid, old_iface[i], encryption,
 			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
+		if (system(cmd) != 0)
+			goto rollback;
+		if (pairwise) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_pairwise='%s'",
+				old_iface[i], pairwise);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
+		}
 		if (system(cmd) != 0)
 			goto rollback;
 		if (auth_server && *auth_server) {
@@ -984,7 +1008,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
 	if (system(cmd) != 0)
 		goto rollback;
-	if (system("uci commit wireless && wifi reload") != 0)
+	if (system("uci commit wireless && wifi reconf") != 0)
 		goto rollback;
 	fprintf(stderr, "profile applied to %s ssid=%s encryption=%s enabled=%d\n",
 		ifaces, ssid, encryption, enabled);
@@ -999,11 +1023,20 @@ rollback:
 			old_iface[i], old_ssid[i], old_iface[i], old_enc[i],
 			old_iface[i], old_key[i], old_iface[i], old_disabled[i][0] ? old_disabled[i] : "1");
 		(void)system(cmd);
+		if (old_pairwise[i][0]) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_pairwise='%s'",
+				old_iface[i], old_pairwise[i]);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
+		}
+		(void)system(cmd);
 		/* Roll back RADIUS/DAS by clearing what may have been set */
 		if (auth_server && *auth_server)
 			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
 	}
-	(void)system("uci commit wireless && wifi reload");
+	(void)system("uci commit wireless && wifi reconf");
 	return -1;
 }
 
@@ -1911,6 +1944,16 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
 		}
+		const char *pairwise = pairwise_for_encryption(enc);
+		if (pairwise) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_pairwise='%s'", sec, pairwise);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wpa_pairwise", sec);
+		}
+		if (system(cmd) != 0)
+			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
 		if (auth_server && *auth_server && safe_value(auth_server) &&
 		    (!auth_port || safe_value(auth_port)) &&
 		    (!auth_secret || safe_value(auth_secret))) {
@@ -1972,7 +2015,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *dp = json_get_string(pf, "dtim_period");
 		if (device && safe_ifaces(device)) apply_radio_opts(device, hm, dp);
 	}
-	if (system("uci commit wireless && wifi reload") != 0) {
+	if (system("uci commit wireless && wifi reconf") != 0) {
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
 	}

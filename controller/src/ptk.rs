@@ -105,7 +105,7 @@ impl EapolKey {
         if desc != 2 {
             return None; // RSN EAPoL-Key only (v2)
         }
-        let key_info = u16::from_le_bytes([eapol[5], eapol[6]]);
+        let key_info = u16::from_be_bytes([eapol[5], eapol[6]]);
         let replay: [u8; 8] = eapol[9..17].try_into().ok()?;
         let nonce: [u8; 32] = eapol[17..49].try_into().ok()?;
         let mic: [u8; 16] = eapol[81..97].try_into().ok()?;
@@ -132,6 +132,179 @@ impl EapolKey {
         self.from_ap = from_ap;
         self
     }
+}
+
+/// Return the pairwise cipher indicated by the RSN IE in an EAPoL-Key frame.
+/// Hostapd includes the client's RSN IE in M2 key data; a client offering a
+/// single suite (e.g. GCMP-only) lets the controller pick the right split-MAC
+/// cipher, while a dual-suite client defaults to CCMP to match hostapd's order.
+pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
+    if eapol.len() < 99 || eapol[1] != 3 || eapol[4] != 2 {
+        return None;
+    }
+    let kd_len = u16::from_le_bytes([eapol[97], eapol[98]]) as usize;
+    let end = (99 + kd_len).min(eapol.len());
+    let kd = &eapol[99..end];
+    let mut i = 0usize;
+    while i + 2 <= kd.len() {
+        let tag = kd[i];
+        let len = kd[i + 1] as usize;
+        if i + 2 + len > kd.len() {
+            break;
+        }
+        if tag == 48 && len >= 8 {
+            let ie = &kd[i + 2..i + 2 + len];
+            let count = u16::from_le_bytes([ie[6], ie[7]]) as usize;
+            let mut ccmp = false;
+            let mut gcmp = false;
+            for j in 0..count {
+                let off = 8 + j * 4;
+                if off + 4 > ie.len() {
+                    break;
+                }
+                if ie[off..off + 3] == [0x00, 0x0f, 0xac] {
+                    match ie[off + 3] {
+                        4 => ccmp = true,
+                        8 => gcmp = true,
+                        _ => {}
+                    }
+                }
+            }
+            if gcmp && !ccmp {
+                return Some("gcmp");
+            }
+            if ccmp {
+                return Some("ccmp");
+            }
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// 802.11 KDF-SHA256 (hostapd sha256_prf_bits): HMAC-SHA256 over
+/// counter_le16 || label || data || length_bits_le16.
+pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pmk);
+    let length_le = ((out.len() as u16) * 8).to_le_bytes();
+    let mut pos = 0usize;
+    let mut counter = 1u16;
+    while pos < out.len() {
+        let mut msg = Vec::with_capacity(2 + label.len() + data.len() + 2);
+        msg.extend_from_slice(&counter.to_le_bytes());
+        msg.extend_from_slice(label.as_bytes());
+        msg.extend_from_slice(data);
+        msg.extend_from_slice(&length_le);
+        let tag = ring::hmac::sign(&key, &msg);
+        let take = (out.len() - pos).min(tag.as_ref().len());
+        out[pos..pos + take].copy_from_slice(&tag.as_ref()[..take]);
+        pos += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// PTK derivation using HMAC-SHA-256 for WPA3/WPA2-SHA256 AKMs.
+pub fn derive_ptk_sha256(
+    pmk: &[u8],
+    aa: &[u8; 6],
+    spa: &[u8; 6],
+    anonce: &[u8; 32],
+    snonce: &[u8; 32],
+) -> [u8; 64] {
+    let (a1, a2) = if aa.as_slice() <= spa.as_slice() {
+        (aa.as_slice(), spa.as_slice())
+    } else {
+        (spa.as_slice(), aa.as_slice())
+    };
+    let (n1, n2) = if anonce.as_slice() <= snonce.as_slice() {
+        (anonce.as_slice(), snonce.as_slice())
+    } else {
+        (snonce.as_slice(), anonce.as_slice())
+    };
+    let mut b = Vec::with_capacity(12 + 64);
+    b.extend_from_slice(a1);
+    b.extend_from_slice(a2);
+    b.extend_from_slice(n1);
+    b.extend_from_slice(n2);
+    let mut ptk = [0u8; 64];
+    kdf_sha256(pmk, "Pairwise key expansion", &b, &mut ptk[..48]);
+    ptk
+}
+
+fn aes_cmac_dbl(b: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let msb = b[0] >> 7;
+    for i in 0..16 {
+        out[i] = (b[i] << 1) | if i + 1 < 16 { b[i + 1] >> 7 } else { 0 };
+    }
+    if msb != 0 {
+        out[15] ^= 0x87;
+    }
+    out
+}
+
+fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = a[i] ^ b[i];
+    }
+    out
+}
+
+/// AES-128-CMAC (RFC 4493), used by WPA2/WPA3-SHA256 EAPOL-Key MICs.
+pub fn aes_cmac(kck: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::{Aes128, Block};
+    let cipher = Aes128::new_from_slice(kck).expect("kck len");
+    let enc = |b: [u8; 16]| -> [u8; 16] {
+        let mut blk = Block::from(b);
+        cipher.encrypt_block(&mut blk);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&blk);
+        out
+    };
+    let l = enc([0u8; 16]);
+    let k1 = aes_cmac_dbl(l);
+    let k2 = aes_cmac_dbl(k1);
+    let n = if msg.is_empty() { 1 } else { (msg.len() + 15) / 16 };
+    let complete = !msg.is_empty() && msg.len() % 16 == 0;
+    let last: [u8; 16] = if complete {
+        let off = (n - 1) * 16;
+        aes_cmac_xor(k1, &msg[off..off + 16])
+    } else {
+        let off = (n - 1) * 16;
+        let mut blk = [0u8; 16];
+        let rem = msg.len() - off;
+        blk[..rem].copy_from_slice(&msg[off..]);
+        blk[rem] = 0x80;
+        aes_cmac_xor(k2, &blk)
+    };
+    let mut x = [0u8; 16];
+    for i in 0..n.saturating_sub(1) {
+        let blk = &msg[i * 16..i * 16 + 16];
+        x = enc(aes_cmac_xor(x, blk));
+    }
+    enc(aes_cmac_xor(x, &last))
+}
+
+pub fn verify_mic_cmac(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
+    let tag = aes_cmac(kck, frame_mic_zeroed);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= tag[i] ^ expected[i];
+    }
+    diff == 0
+}
+
+/// Verify an EAPoL-Key MIC using HMAC-SHA-256-128.
+pub fn verify_mic_sha256(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, kck);
+    let tag = ring::hmac::sign(&key, frame_mic_zeroed);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= tag.as_ref()[i] ^ expected[i];
+    }
+    diff == 0
 }
 
 /// Verify the KCK MIC of an EAPoL-Key frame (MIC field must be zeroed).
@@ -1519,6 +1692,33 @@ fn ccmp_aad_encrypt(
     aad
 }
 
+fn gcmp_aad_encrypt(
+    fc: u16,
+    a2: &[u8; 6],
+    qos_tid: u8,
+    a1: &[u8; 6],
+    a3: &[u8; 6],
+    sc: u16,
+) -> [u8; 24] {
+    // GCMP AAD is the masked 802.11 header without CCMP's 2-byte length
+    // prefix: FC || A1 || A2 || A3 || masked SC || QoS control (if QoS).
+    let mut mask_fc = fc & !0x3800;
+    if (fc & 0x000c) != 0 {
+        mask_fc &= !0x0070;
+    }
+    mask_fc &= !0x8000;
+    mask_fc |= 0x4000;
+    let mut aad = [0u8; 24];
+    aad[0..2].copy_from_slice(&mask_fc.to_le_bytes());
+    aad[2..8].copy_from_slice(a1);
+    aad[8..14].copy_from_slice(a2);
+    aad[14..20].copy_from_slice(a3);
+    aad[20..22].copy_from_slice(&(sc & 0x000f).to_le_bytes());
+    aad[22] = qos_tid & 0x0f;
+    aad[23] = 0;
+    aad
+}
+
 fn ccmp_nonce(qos_tid: u8, a2: &[u8; 6], pn: u64) -> [u8; 13] {
     let mut nonce = [0u8; 13];
     nonce[0] = qos_tid;
@@ -2071,7 +2271,8 @@ pub fn build_downlink_frame_amsdu_eths_qos(
             }
             "gcmp" => {
                 let nonce = gcmp_nonce(bssid, pn);
-                let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, body);
+                let aad_g = gcmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+                let tag = gcmp_encrypt_in_place(tk, &nonce, &aad_g, body);
                 std::ptr::copy_nonoverlapping(tag.as_ptr(), base.add(body_end), 16);
             }
             other => return Err(format!("unsupported suite {other}")),
@@ -2194,6 +2395,199 @@ fn gcmp_encrypt_in_place_generic(
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+fn gcmp_decrypt_raw_aesni(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    out: &mut [u8],
+) -> [u8; 16] {
+    unsafe {
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mut tag = [0u8; 16];
+        if have_vaes_vpclmul() {
+            with_gcm_ctx(tk, |key, powers| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                let gh = aesni::ghash_vpclmul(powers, aad, ct);
+                for i in 0..16 {
+                    tag[i] = gh[i] ^ s_tag[i];
+                }
+                aesni::gcm_ctr_xor_vaes(key, nonce, ct.len(), ct.as_ptr(), out.as_mut_ptr());
+            });
+        } else if have_pclmul() {
+            with_gcm_ctx(tk, |key, powers| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                let gh = aesni::ghash_pclmul(powers, aad, ct);
+                for i in 0..16 {
+                    tag[i] = gh[i] ^ s_tag[i];
+                }
+                aesni::gcm_ctr_xor_raw(key, nonce, ct.len(), ct.as_ptr(), out.as_mut_ptr());
+            });
+        } else {
+            with_aesni_key(tk, |key| {
+                let s_tag = aesni::aes_encrypt_block(key, j0);
+                use ghash::universal_hash::UniversalHash;
+                let h = aesni::aes_encrypt_block(key, [0u8; 16]);
+                let h_key = ghash::Key::clone_from_slice(&h);
+                let mut g = ghash::GHash::new(&h_key);
+                g.update_padded(aad);
+                g.update_padded(ct);
+                let mut lens = [0u8; 16];
+                lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+                lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+                g.update_padded(&lens);
+                let t = g.finalize();
+                for i in 0..16 {
+                    tag[i] = t[i] ^ s_tag[i];
+                }
+                aesni::gcm_ctr_xor_raw(key, nonce, ct.len(), ct.as_ptr(), out.as_mut_ptr());
+            });
+        }
+        tag
+    }
+}
+
+fn gcmp_decrypt_raw_generic(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    out: &mut [u8],
+) -> [u8; 16] {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::{Aes128, Block};
+    use ghash::universal_hash::UniversalHash;
+    let cipher = Aes128::new_from_slice(tk).expect("tk len");
+    let enc_block = |mut b: [u8; 16]| -> [u8; 16] {
+        let mut blk = Block::from(b);
+        cipher.encrypt_block(&mut blk);
+        b.copy_from_slice(&blk);
+        b
+    };
+    let h = enc_block([0u8; 16]);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let s_tag = enc_block(j0);
+    let h_key = ghash::Key::clone_from_slice(&h);
+    let mut g = ghash::GHash::new(&h_key);
+    g.update_padded(aad);
+    g.update_padded(ct);
+    let mut lens = [0u8; 16];
+    lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+    g.update_padded(&lens);
+    let t = g.finalize();
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = t[i] ^ s_tag[i];
+    }
+    let mut ctr: u32 = 2;
+    for (chunk_i, chunk) in out.chunks_mut(16).enumerate() {
+        let mut ctr_block = [0u8; 16];
+        ctr_block[..12].copy_from_slice(nonce);
+        ctr_block[12..16].copy_from_slice(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        let ks = enc_block(ctr_block);
+        let base = chunk_i * 16;
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b = ct[base + i] ^ ks[i];
+        }
+    }
+    tag
+}
+
+fn gcmp_decrypt_raw(
+    tk: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    out: &mut [u8],
+) -> [u8; 16] {
+    #[cfg(target_arch = "x86_64")]
+    if aesni_available() {
+        return gcmp_decrypt_raw_aesni(tk, nonce, aad, ct, out);
+    }
+    gcmp_decrypt_raw_generic(tk, nonce, aad, ct, out)
+}
+
+struct GcmpFrame<'a> {
+    pn: u64,
+    nonce: [u8; 12],
+    aad: [u8; 24],
+    aad_len: usize,
+    ct: &'a [u8],
+    mic: &'a [u8],
+}
+
+fn parse_gcmp_frame(frame: &[u8]) -> Result<GcmpFrame<'_>, &'static str> {
+    if frame.len() < 24 + 8 + 16 {
+        return Err("short frame");
+    }
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    if fc & 0x4000 == 0 {
+        return Err("not protected");
+    }
+    let to_ds = fc & 0x0100 != 0;
+    let from_ds = fc & 0x0200 != 0;
+    if to_ds && from_ds {
+        return Err("4-address not supported");
+    }
+    let qos = (fc & 0x00f0) == 0x0080;
+    let hdr_len = if qos { 26 } else { 24 };
+    if frame.len() < hdr_len + 8 + 16 {
+        return Err("short frame");
+    }
+    let a1: [u8; 6] = frame[4..10].try_into().unwrap();
+    let a2: [u8; 6] = frame[10..16].try_into().unwrap();
+    let a3: [u8; 6] = frame[16..22].try_into().unwrap();
+    let sc = u16::from_le_bytes([frame[22], frame[23]]);
+    let qos_ctl = if qos { u16::from_le_bytes([frame[24], frame[25]]) } else { 0 };
+    let gcmp = &frame[hdr_len..hdr_len + 8];
+    if gcmp[3] & 0x20 == 0 {
+        return Err("no ext IV");
+    }
+    let pn0 = gcmp[0];
+    let pn1 = gcmp[1];
+    let pn2 = gcmp[4];
+    let pn3 = gcmp[5];
+    let pn4 = gcmp[6];
+    let pn5 = gcmp[7];
+    let pn: u64 = ((pn5 as u64) << 40)
+        | ((pn4 as u64) << 32)
+        | ((pn3 as u64) << 24)
+        | ((pn2 as u64) << 16)
+        | ((pn1 as u64) << 8)
+        | (pn0 as u64);
+    let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
+    let nonce = gcmp_nonce(&a2, pn);
+    let aad_full = gcmp_aad_encrypt(fc, &a2, tid, &a1, &a3, sc);
+    let aad_len = if qos { 24 } else { 22 };
+    let ct = &frame[hdr_len + 8..frame.len() - 16];
+    let mic = &frame[frame.len() - 16..];
+    Ok(GcmpFrame { pn, nonce, aad: aad_full, aad_len, ct, mic })
+}
+
+/// Decrypt a GCMP frame directly into `out` (>= ciphertext length). Returns PN.
+pub fn gcmp_decrypt_pn_into(
+    tk: &[u8; 16],
+    frame: &[u8],
+    out: &mut [u8],
+) -> Result<u64, &'static str> {
+    let p = parse_gcmp_frame(frame)?;
+    if out.len() < p.ct.len() {
+        return Err("short output buffer");
+    }
+    let tag = gcmp_decrypt_raw(tk, &p.nonce, &p.aad[..p.aad_len], p.ct, &mut out[..p.ct.len()]);
+    if tag != p.mic {
+        return Err("mic mismatch");
+    }
+    Ok(p.pn)
+}
+
 fn gcmp_encrypt_in_place(
     tk: &[u8; 16],
     nonce: &[u8; 12],
@@ -2220,7 +2614,7 @@ pub fn gcmp_encrypt(
     plaintext: &[u8],
 ) -> Vec<u8> {
     let nonce = gcmp_nonce(a2, pn);
-    let aad = ccmp_aad_encrypt(0x4288, a2, qos_tid, a1, a3, sc);
+    let aad = gcmp_aad_encrypt(0x4288, a2, qos_tid, a1, a3, sc);
     let mut out = Vec::with_capacity(8 + plaintext.len() + 16);
     let be = pn.to_be_bytes();
     out.extend_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
@@ -2273,7 +2667,7 @@ pub fn build_downlink_frame_gcmp_qos(
     frame.extend_from_slice(&hdr);
     frame.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
     frame.extend_from_slice(payload);
-    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let aad = gcmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
     let nonce = gcmp_nonce(bssid, pn);
     let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
     frame.extend_from_slice(&tag);
@@ -2305,7 +2699,7 @@ pub fn build_downlink_frame_gcmp_amsdu_qos(
     let mut frame = Vec::with_capacity(34 + amsdu_plaintext.len() + 16);
     frame.extend_from_slice(&hdr);
     frame.extend_from_slice(amsdu_plaintext);
-    let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
+    let aad = gcmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
     let nonce = gcmp_nonce(bssid, pn);
     let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, &mut frame[34..]);
     frame.extend_from_slice(&tag);
@@ -2612,6 +3006,60 @@ mod tests {
     }
 }
 
+fn parse_pmk_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() < 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Resolve a RADIUS-captured PMK for an EAP client. Hostapd's
+/// Called-Station-ID may omit the SSID (stored under pmkid=""), so try the
+/// exact SSID, then the empty-SSID record, then any live PMK for the client.
+fn lookup_radius_pmk(
+    store: &StateStore,
+    client: &str,
+    ssid: &str,
+    at_ms: u64,
+) -> Option<[u8; 32]> {
+    let exact = StateKey::Pmk { client: client.to_string(), pmkid: ssid.to_string() };
+    let empty = StateKey::Pmk { client: client.to_string(), pmkid: String::new() };
+    for key in [exact, empty] {
+        if let Some(v) = store.get(&key, at_ms) {
+            if let Some(pmk) = v.get("pmk").and_then(|p| p.as_str()).and_then(parse_pmk_hex) {
+                return Some(pmk);
+            }
+        }
+    }
+    let mut best: Option<(crate::Version, [u8; 32])> = None;
+    for update in store.snapshot(at_ms) {
+        if let StateKey::Pmk { client: c, .. } = &update.key {
+            if c != client {
+                continue;
+            }
+            if let Some(pmk) = update
+                .value
+                .get("pmk")
+                .and_then(|p| p.as_str())
+                .and_then(parse_pmk_hex)
+            {
+                let newer = best
+                    .as_ref()
+                    .map(|(v, _)| update.version > *v)
+                    .unwrap_or(true);
+                if newer {
+                    best = Some((update.version.clone(), pmk));
+                }
+            }
+        }
+    }
+    best.map(|(_, pmk)| pmk)
+}
+
 /// Result payload for the eapol endpoint.
 fn report(ok: bool, detail: &str) -> serde_json::Value {
     serde_json::json!({ "ok": ok, "detail": detail })
@@ -2671,20 +3119,10 @@ pub fn handle_eapol(
         let ssid_and_psk = find_ap_profile(store, ap_cn, iface, now);
 
         let pmk: [u8; 32] = if let Some((ssid, psk, _enc)) = &ssid_and_psk {
-            // PSK profile: PMK = PBKDF2(psk, ssid) — only valid if this M2 is
-            // for that SSID, which we check via the RADIUS PMK record first.
-            let radius_pmk = store
-                .get(&StateKey::Pmk { client: client.clone(), pmkid: ssid.clone() }, now)
-                .and_then(|v| v.get("pmk").and_then(|p| p.as_str()).map(|s| s.to_string()));
-            match radius_pmk {
-                Some(hex) => {
-                    let mut out = [0u8; 32];
-                    for i in 0..32 {
-                        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                            .map_err(|_| "bad pmk hex")?;
-                    }
-                    out
-                }
+            // PSK profile: PMK = PBKDF2(psk, ssid). For EAP profiles the
+            // controller RADIUS proxy captured the PMK from MS-MPPE keys.
+            match lookup_radius_pmk(store, &client, ssid, now) {
+                Some(pmk) => pmk,
                 None => pmk_from_psk(psk, ssid),
             }
         } else {
@@ -2705,24 +3143,41 @@ pub fn handle_eapol(
 
         // Verify the KCK MIC against M2 — this proves the derived PTK matches
         // the client's, since the client computed the MIC with its own KCK.
-        let ptk = derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce);
+        let enc = ssid_and_psk
+            .as_ref()
+            .map(|(_, _, e)| e.clone())
+            .unwrap_or_default();
+        let sha256_akm = enc.contains("wpa3") || enc.contains("sae") || enc.contains("sha256");
+        let ptk = if sha256_akm {
+            derive_ptk_sha256(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+        } else {
+            derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+        };
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let mic_verified = verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic);
+        let ver = ek.key_info & 7;
+        let mic_verified = if ver == 3 {
+            verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
+        } else if sha256_akm {
+            verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+        } else {
+            verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic)
+        };
         if !mic_verified {
             return Ok(report(false, "kck mic mismatch (wrong pmk or nonces)"));
         }
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
         let ssid = ssid_and_psk.as_ref().map(|(s, _, _)| s.clone()).unwrap_or_default();
-        // Suite from the AP's selected profile: sae/wpa3 → GCMP, else CCMP
-        let suite = if ssid_and_psk
-            .as_ref()
-            .map(|(_, _, enc)| enc.contains("sae"))
-            .unwrap_or(false)
-        {
-            "gcmp"
-        } else {
-            "ccmp"
-        };
+        let suite = eapol_pairwise_suite(frame).unwrap_or_else(|| {
+            if ssid_and_psk
+                .as_ref()
+                .map(|(_, _, enc)| enc.contains("sae"))
+                .unwrap_or(false)
+            {
+                "gcmp"
+            } else {
+                "ccmp"
+            }
+        });
         store_tk(store, &client, &bssid, &ssid, true, &tk, suite);
         return Ok(report(true, "ptk derived and tk stored"));
     }
@@ -2828,7 +3283,7 @@ mod gcmp_tests {
             let sc = 0x120u16;
             let tid = 3u8;
             let nonce = gcmp_nonce(&a2, pn);
-            let aad = ccmp_aad_encrypt(0x4288, &a2, tid, &a1, &a3, sc);
+            let aad = gcmp_aad_encrypt(0x4288, &a2, tid, &a1, &a3, sc);
             let fast = gcmp_encrypt(&tk, pn, &a2, tid, &a1, &a3, sc, &pt);
             let mut slow = vec![0u8; 8 + pt.len() + 16];
             let be = pn.to_be_bytes();
@@ -2861,6 +3316,45 @@ mod gcmp_tests {
             assert_eq!(batch[j], seq[j]);
             assert_eq!(mics[j], mic);
         }
+    }
+
+    #[test]
+    fn gcmp_decrypt_roundtrip_and_mic_check() {
+        let tk = [0x5au8; 16];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let sta = [0x02, 0x00, 0x00, 0x00, 0x00, 0x21];
+        let src = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let payload = b"\x08\x00hello-gcmp-decrypt";
+        let frame = build_downlink_frame_gcmp_qos(
+            &tk, 42, &bssid, &sta, &src, &sta, 0x120, 0, payload,
+        );
+        let mut out = vec![0u8; frame.len()];
+        let pn = gcmp_decrypt_pn_into(&tk, &frame, &mut out).unwrap();
+        assert_eq!(pn, 42);
+        let pt_len = frame.len() - 26 - 8 - 16;
+        assert_eq!(&out[..6], &[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        assert_eq!(&out[6..pt_len], payload);
+        let mut bad = frame.clone();
+        bad[26 + 8] ^= 1;
+        assert!(gcmp_decrypt_pn_into(&tk, &bad, &mut out).is_err());
+    }
+
+    #[test]
+    fn eapol_pairwise_suite_reads_rsn_ie() {
+        let make = |suite_type: u8| {
+            let mut f = vec![0u8; 99];
+            f[1] = 3;
+            f[4] = 2;
+            let rsn = [
+                0x30, 20, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
+                0xac, suite_type, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0x00, 0x00,
+            ];
+            f[97..99].copy_from_slice(&(rsn.len() as u16).to_le_bytes());
+            f.extend_from_slice(&rsn);
+            f
+        };
+        assert_eq!(eapol_pairwise_suite(&make(4)), Some("ccmp"));
+        assert_eq!(eapol_pairwise_suite(&make(8)), Some("gcmp"));
     }
 
     #[test]
@@ -2925,3 +3419,70 @@ mod gcmp_tests {
 
 
 
+
+
+#[cfg(test)]
+mod eap_pmk_tests {
+    use super::*;
+
+    #[test]
+    fn radius_pmk_falls_back_to_empty_ssid_and_client_lookup() {
+        let store = StateStore::new("t");
+        let now = crate::now_ms();
+        let pmk_hex = "11".repeat(32);
+        store.set_local(
+            StateKey::Pmk { client: "02:00:00:00:00:11".into(), pmkid: String::new() },
+            serde_json::json!({"pmk": pmk_hex}),
+            Some(now + 60_000),
+        );
+        let got = lookup_radius_pmk(&store, "02:00:00:00:00:11", "wifictl-eap-gre-5g", now)
+            .expect("empty-ssid fallback");
+        assert_eq!(got, [0x11u8; 32]);
+        // Also works when only an arbitrary per-SSID record exists for client.
+        let store2 = StateStore::new("t");
+        store2.set_local(
+            StateKey::Pmk { client: "02:00:00:00:00:11".into(), pmkid: "some-ssid".into() },
+            serde_json::json!({"pmk": "22".repeat(32)}),
+            Some(now + 60_000),
+        );
+        let got2 = lookup_radius_pmk(&store2, "02:00:00:00:00:11", "wifictl-eap-gre-5g", now)
+            .expect("client fallback");
+        assert_eq!(got2, [0x22u8; 32]);
+    }
+
+    #[test]
+    fn aes_cmac_rfc4493_vectors() {
+        let key = [0x2bu8, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                   0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c];
+        let empty = aes_cmac(&key, &[]);
+        let exp_empty = [0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28,
+                         0x7f, 0xa3, 0x7d, 0x12, 0x9b, 0x75, 0x67, 0x46];
+        assert_eq!(empty, exp_empty);
+        let msg = [0x6bu8, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+                   0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a];
+        let tag = aes_cmac(&key, &msg);
+        let exp = [0x07, 0x0a, 0x16, 0xb4, 0x6b, 0x4d, 0x41, 0x44,
+                   0xf7, 0x9b, 0xdd, 0x9d, 0xd0, 0x4a, 0x28, 0x7c];
+        assert_eq!(tag, exp);
+    }
+
+    #[test]
+    fn sha256_ptk_matches_reference_and_mic_roundtrip() {
+        let pmk = [0x33u8; 32];
+        let aa = [0x02u8, 0, 0, 0, 0, 1];
+        let spa = [0x02u8, 0, 0, 0, 0, 2];
+        let an = [5u8; 32];
+        let sn = [6u8; 32];
+        let ptk = derive_ptk_sha256(&pmk, &aa, &spa, &an, &sn);
+        let expected = "8069ee0e717f1fc539b9200cb34fc6a3f3fcd40571adb5e47f8a003006149bb41930af690a983bfa188c30aef159d423";
+        let got: String = ptk[..48].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got, expected);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let frame = vec![0x44u8; 117];
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &kck);
+        let tag = ring::hmac::sign(&key, &frame);
+        let mut mic = [0u8; 16];
+        mic.copy_from_slice(&tag.as_ref()[..16]);
+        assert!(verify_mic_sha256(&kck, &frame, &mic));
+    }
+}

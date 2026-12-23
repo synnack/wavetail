@@ -286,11 +286,23 @@ pub fn decrypt_uplink_frames_with_entry(
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
 
     let amsdu = qos && (qos_ctl & 0x0080) != 0;
-    if entry.suite == "ccmp" && !amsdu {
-        let ct_len = raw.len().checked_sub(hdr_len + 8 + 8).ok_or("short ccmp frame")?;
+    let mic_len = match entry.suite.as_str() {
+        "ccmp" => 8usize,
+        "gcmp" => 16usize,
+        other => return Err(format!("unsupported suite {other}")),
+    };
+    let ct_len = raw
+        .len()
+        .checked_sub(hdr_len + 8 + mic_len)
+        .ok_or("short protected frame")?;
+    if !amsdu {
         let mut eth = vec![0u8; 6 + ct_len];
-        let pn = ptk::ccmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..])
-            .map_err(|e| e.to_string())?;
+        let pn = match entry.suite.as_str() {
+            "ccmp" => ptk::ccmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..]),
+            "gcmp" => ptk::gcmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..]),
+            _ => unreachable!(),
+        }
+        .map_err(|e| e.to_string())?;
         if eth[6..9] != [0xAA, 0xAA, 0x03] {
             return Err("not LLC/SNAP".into());
         }
@@ -303,13 +315,6 @@ pub fn decrypt_uplink_frames_with_entry(
         }
         return Ok((vec![eth], client, tid, pn));
     }
-    if entry.suite != "ccmp" {
-        return match entry.suite.as_str() {
-            "gcmp" => Err("gcmp decrypt not implemented".into()),
-            other => Err(format!("unsupported suite {other}")),
-        };
-    }
-    let ct_len = raw.len().checked_sub(hdr_len + 8 + 8).ok_or("short ccmp frame")?;
     let mut stack_buf = [0u8; 2048];
     let mut heap_buf;
     let plaintext: &mut [u8] = if ct_len <= stack_buf.len() {
@@ -318,8 +323,12 @@ pub fn decrypt_uplink_frames_with_entry(
         heap_buf = vec![0u8; ct_len];
         &mut heap_buf[..]
     };
-    let pn = ptk::ccmp_decrypt_pn_into(&entry.tk, raw, plaintext)
-        .map_err(|e| e.to_string())?;
+    let pn = match entry.suite.as_str() {
+        "ccmp" => ptk::ccmp_decrypt_pn_into(&entry.tk, raw, plaintext),
+        "gcmp" => ptk::gcmp_decrypt_pn_into(&entry.tk, raw, plaintext),
+        _ => unreachable!(),
+    }
+    .map_err(|e| e.to_string())?;
 
     let mut frames = Vec::with_capacity(4);
     if amsdu {
@@ -689,6 +698,26 @@ mod tests {
         assert_eq!(tid, 0);
         assert_eq!(pn, 3);
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn gcmp_splitmac_downlink_uplink_roundtrip() {
+        let tk = [0x42u8; 16];
+        let client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let entry = TkEntry { tk, aa: bssid, suite: "gcmp".into(), tk_hex: "42".repeat(16) };
+        let mut eth = Vec::new();
+        eth.extend_from_slice(&client);
+        eth.extend_from_slice(&src);
+        eth.extend_from_slice(&[0x08, 0x00]);
+        eth.extend_from_slice(b"gcmp-payload");
+        let raw = encrypt_downlink_for_entry(&entry, &eth, 7, 0x20, 0).unwrap();
+        let (frames, c, tid, pn) = decrypt_uplink_frames_with_entry(&raw, &entry).unwrap();
+        assert_eq!(frames, vec![eth]);
+        assert_eq!(c, client);
+        assert_eq!(tid, 0);
+        assert_eq!(pn, 7);
     }
 
     #[test]
