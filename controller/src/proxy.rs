@@ -32,6 +32,15 @@ pub struct ClientOwnership {
     pub vlan: Option<u16>,
 }
 
+/// Wired-side announcement to emit when this controller becomes the active
+/// owner for a client binding (GARP for IPv4, unsolicited NA for IPv6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnershipAnnouncement {
+    pub mac: [u8; 6],
+    pub ip: IpAddr,
+    pub vlan: Option<u16>,
+}
+
 #[derive(Debug)]
 pub struct ProxyEngine {
     pub local_controller: String,
@@ -44,6 +53,7 @@ pub struct ProxyEngine {
     tunnel_healthy: HashMap<(String, String), bool>,
     pub ra_cache: RaCache,
     pub ra_scheduler: RaRelayScheduler,
+    pending_announcements: Vec<OwnershipAnnouncement>,
 }
 
 impl ProxyEngine {
@@ -59,6 +69,7 @@ impl ProxyEngine {
             tunnel_healthy: HashMap::new(),
             ra_cache: RaCache::default(),
             ra_scheduler: RaRelayScheduler::new(ra_interval_ms),
+            pending_announcements: Vec::new(),
         }
     }
 
@@ -119,6 +130,11 @@ impl ProxyEngine {
                 }
             }
         }
+        let old_by_ip_snapshot = self.by_ip.clone();
+        let mut old_effective: HashMap<([u8; 6], IpAddr), bool> = HashMap::new();
+        for (ip, b) in &old_by_ip_snapshot {
+            old_effective.insert((b.mac, *ip), self.should_proxy_client(b));
+        }
         self.upstream_healthy = upstream;
         self.tunnel_healthy = tunnel;
 
@@ -160,6 +176,30 @@ impl ProxyEngine {
             }
             if let Some(vlan) = vlan {
                 ra_regs.push((mac, vlan));
+            }
+        }
+        // Detect ownership takeovers, failover proxy acquisition, and new
+        // client bindings for which this controller is now the active proxy;
+        // emit GARP/unsolicited NA on the wired side so upstream switches and
+        // hosts relearn the client's MAC on this controller port.
+        for (ip, b) in &new_by_ip {
+            if !self.should_proxy_client(b) {
+                continue;
+            }
+            let old_eff = old_effective
+                .get(&(b.mac, *ip))
+                .copied()
+                .unwrap_or(false);
+            let identity_changed = old_by_ip_snapshot
+                .get(ip)
+                .map(|old| old.owner != b.owner || old.mac != b.mac)
+                .unwrap_or(true);
+            if !old_eff || identity_changed {
+                self.pending_announcements.push(OwnershipAnnouncement {
+                    mac: b.mac,
+                    ip: *ip,
+                    vlan: b.vlan,
+                });
             }
         }
         // Remove RA scheduler entries for clients that disappeared, and
@@ -222,6 +262,10 @@ impl ProxyEngine {
 
     pub fn owner_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientOwnership> {
         self.owners.get(mac)
+    }
+
+    pub fn take_ownership_announcements(&mut self) -> Vec<OwnershipAnnouncement> {
+        std::mem::take(&mut self.pending_announcements)
     }
 
     pub fn is_known_unicast(&self, dst: [u8; 6]) -> bool {

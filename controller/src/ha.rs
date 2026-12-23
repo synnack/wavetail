@@ -171,6 +171,59 @@ pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
     out
 }
 
+/// Gratuitous ARP announcement for an owned IPv4 client, sent on the wired
+/// side on ownership takeover so upstream switches/hosts relearn the client's
+/// MAC on the new controller port. Sender and target protocol address are the
+/// client IP; Ethernet destination is broadcast.
+pub fn build_garp(client_mac: [u8; 6], client_ipv4: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + 28);
+    out.extend_from_slice(&[0xff; 6]);
+    out.extend_from_slice(&client_mac);
+    out.extend_from_slice(&0x0806u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+    out.extend_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+    out.push(6);
+    out.push(4);
+    out.extend_from_slice(&1u16.to_be_bytes()); // ARP request (gratuitous)
+    out.extend_from_slice(&client_mac); // sender MAC
+    out.extend_from_slice(&client_ipv4); // sender IP == target IP
+    out.extend_from_slice(&[0u8; 6]); // target MAC unspecified
+    out.extend_from_slice(&client_ipv4);
+    out
+}
+
+/// Unsolicited Neighbor Advertisement for an owned IPv6 client, sent to the
+/// all-nodes multicast group on the wired side on ownership takeover.
+/// Exact client MAC/IPv6 identity is preserved; solicited=0, override=1.
+pub fn build_unsolicited_na(client_mac: [u8; 6], client_ipv6: [u8; 16]) -> Vec<u8> {
+    let mut dst_ip = [0u8; 16];
+    dst_ip[0] = 0xff;
+    dst_ip[1] = 0x02;
+    dst_ip[15] = 0x01;
+    let mut icmp = vec![0u8; 24 + 8];
+    icmp[0] = 136; // Neighbor Advertisement
+    icmp[1] = 0;
+    icmp[4] = 0x20; // Override=1, Solicited=0, Router=0
+    icmp[8..24].copy_from_slice(&client_ipv6);
+    icmp[24] = 2; // target link-layer address
+    icmp[25] = 1;
+    icmp[26..32].copy_from_slice(&client_mac);
+    let csum = icmpv6_checksum(&client_ipv6, &dst_ip, &icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    let mut out = Vec::with_capacity(14 + 40 + icmp.len());
+    out.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    out.extend_from_slice(&client_mac);
+    out.extend_from_slice(&0x86ddu16.to_be_bytes());
+    out.extend_from_slice(&[0x60, 0, 0, 0]);
+    out.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    out.push(58);
+    out.push(255);
+    out.extend_from_slice(&client_ipv6);
+    out.extend_from_slice(&dst_ip);
+    out.extend_from_slice(&icmp);
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaCacheEntry {
     pub vlan: u16,
@@ -851,6 +904,44 @@ mod tests {
         assert_eq!(d6.msg_type, 1);
         assert_eq!(d6.xid, [1, 2, 3]);
         assert_eq!(d6.client_id, Some(vec![0xaa, 0xbb]));
+    }
+
+    #[test]
+    fn takeover_announcements_preserve_client_identity_and_checksum() {
+        let mac = [0x02, 0, 0, 0, 0, 0x11];
+        let ip4 = [10, 255, 5, 42];
+        let g = build_garp(mac, ip4);
+        assert_eq!(g.len(), 42);
+        assert_eq!(&g[0..6], &[0xff; 6]);
+        assert_eq!(&g[6..12], &mac);
+        assert_eq!(&g[12..14], &0x0806u16.to_be_bytes());
+        assert_eq!(u16::from_be_bytes([g[14 + 6], g[14 + 7]]), 1);
+        assert_eq!(&g[14 + 8..14 + 14], &mac);
+        assert_eq!(&g[14 + 14..14 + 18], &ip4);
+        assert_eq!(&g[14 + 24..14 + 28], &ip4);
+
+        let ip6 = [0x2a, 0x10, 0x37, 0x81, 0x3e, 0xc7, 0, 5,
+                   0, 0, 0, 0xff, 0xfe, 0, 0, 0x11];
+        let na = build_unsolicited_na(mac, ip6);
+        assert_eq!(&na[0..6], &[0x33, 0x33, 0, 0, 0, 1]);
+        assert_eq!(&na[6..12], &mac);
+        assert_eq!(&na[12..14], &0x86ddu16.to_be_bytes());
+        let ip = &na[14..];
+        assert_eq!(&ip[8..24], &ip6);
+        assert_eq!(&ip[24..40], &[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ip[6], 58);
+        assert_eq!(ip[7], 255);
+        let icmp = &ip[40..];
+        assert_eq!(icmp[0], 136);
+        assert_eq!(icmp[4], 0x20);
+        assert_eq!(&icmp[8..24], &ip6);
+        assert_eq!(&icmp[26..32], &mac);
+        // Recompute checksum over the finished payload: complement is zero.
+        let mut copy = icmp.to_vec();
+        let stored = u16::from_be_bytes([copy[2], copy[3]]);
+        copy[2] = 0;
+        copy[3] = 0;
+        assert_eq!(icmpv6_checksum(&ip6, &[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], &copy), stored);
     }
 
     #[test]

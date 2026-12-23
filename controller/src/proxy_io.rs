@@ -462,6 +462,29 @@ pub(crate) fn solicit_missing_vlans(
     count
 }
 
+/// Send GARP/unsolicited NA announcements for newly acquired client ownership
+/// on the wired VLAN port. Returns the number of announcements emitted.
+pub(crate) fn emit_ownership_announcements(
+    engine: &Arc<Mutex<ProxyEngine>>,
+    shared: &Arc<Mutex<ProxyShared>>,
+) -> usize {
+    let announcements = engine.lock().unwrap().take_ownership_announcements();
+    let sh = shared.lock().unwrap();
+    let mut sent = 0;
+    for ann in announcements {
+        let Some(iface) = sh.wired_by_vlan.get(&ann.vlan.unwrap_or(0)).cloned() else {
+            continue;
+        };
+        let frame = match ann.ip {
+            std::net::IpAddr::V4(v4) => ha::build_garp(ann.mac, v4.octets()),
+            std::net::IpAddr::V6(v6) => ha::build_unsolicited_na(ann.mac, v6.octets()),
+        };
+        sh.send_to_iface(&iface, &frame);
+        sent += 1;
+    }
+    sent
+}
+
 fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
     let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
         18
@@ -882,13 +905,14 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
     let mut solicited_vlans: HashSet<u16> = HashSet::new();
     let mut last_seq = u64::MAX;
     loop {
+        let wired = build_wired_map();
+        shared.lock().unwrap().wired_by_vlan = wired;
         let seq = store.client_mutation_seq();
         if seq != last_seq {
             engine.lock().unwrap().sync_from_store(&store);
             last_seq = seq;
+            emit_ownership_announcements(&engine, &shared);
         }
-        let wired = build_wired_map();
-        shared.lock().unwrap().wired_by_vlan = wired;
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
             if !spawned.insert(name.clone()) {

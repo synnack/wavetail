@@ -7,7 +7,7 @@
 //! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
 
 use crate::proxy::ProxyEngine;
-use crate::proxy_io::{handle_tunnel_frame, handle_wired_frame, solicit_missing_vlans, ProxyShared};
+use crate::proxy_io::{emit_ownership_announcements, handle_tunnel_frame, handle_wired_frame, solicit_missing_vlans, ProxyShared};
 use crate::{StateKey, StateStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,7 @@ impl Sim {
 
     fn sync(&mut self) {
         self.engine.lock().unwrap().sync_from_store(&self.store);
+        let _ = emit_ownership_announcements(&self.engine, &self.shared);
     }
 
     fn clear(&mut self) -> Vec<(String, Vec<u8>)> {
@@ -515,6 +516,72 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
 }
 
+
+#[test]
+fn ownership_takeover_emits_garp_and_unsolicited_na_on_wired_side() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    set_pair(&store, "ap2", &["controller1", "controller0"]);
+    let mac_s = "02:00:00:00:00:01";
+    let mac = mac_bytes(mac_s);
+    let ip4 = [10, 255, 100, 201];
+    let ip6 = [0x2a, 0x10, 0x37, 0x81, 0x3e, 0xc7, 0, 5,
+               0, 0, 0, 0xff, 0xfe, 0, 0, 1];
+    set_client_ip(&store, mac_s, "ap1", 100, Some("10.255.100.201"), Some("2a10:3781:3ec7:5:0:ff:fe00:1"));
+    let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mut c1 = Sim::new("controller1", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let _ = c0.clear();
+    let _ = c1.clear();
+
+    // BFD/tunnel loss to the owner makes controller1 the effective proxy; it
+    // must announce both IPv4 and IPv6 client bindings on the wired VLAN.
+    set_bfd(&store, "ap1", "controller0", false);
+    set_bfd(&store, "ap1", "controller1", true);
+    c0.sync();
+    c1.sync();
+    assert!(c0.clear().is_empty(), "old owner must not announce when losing proxy role");
+    let caps = c1.clear();
+    assert_eq!(caps.len(), 2, "new proxy must emit GARP and unsolicited NA");
+    let garp = caps.iter().find(|(_, f)| f.len() >= 14 && f[12..14] == [0x08, 0x06]).expect("GARP");
+    assert_eq!(garp.0, "router0");
+    let g = &garp.1;
+    assert_eq!(g.len(), 42);
+    assert_eq!(&g[0..6], &[0xff; 6]);
+    assert_eq!(&g[6..12], &mac);
+    assert_eq!(u16::from_be_bytes([g[20], g[21]]), 1);
+    assert_eq!(&g[22..28], &mac);
+    assert_eq!(&g[28..32], &ip4);
+    assert_eq!(&g[38..42], &ip4);
+    let na = caps.iter().find(|(_, f)| f.len() >= 14 && f[12..14] == [0x86, 0xdd]).expect("unsolicited NA");
+    assert_eq!(na.0, "router0");
+    let n = &na.1;
+    assert_eq!(&n[0..6], &[0x33, 0x33, 0, 0, 0, 1]);
+    assert_eq!(&n[6..12], &mac);
+    let ip = &n[14..];
+    assert_eq!(&ip[8..24], &ip6);
+    assert_eq!(&ip[24..40], &[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let icmp = &ip[40..];
+    assert_eq!(icmp[0], 136);
+    assert_eq!(icmp[4], 0x20);
+    assert_eq!(&icmp[8..24], &ip6);
+    assert_eq!(&icmp[26..32], &mac);
+
+    // Owner recovers: controller0 announces again; controller1 stops.
+    set_bfd(&store, "ap1", "controller0", true);
+    c0.sync();
+    c1.sync();
+    let caps0 = c0.clear();
+    assert_eq!(caps0.len(), 2, "recovered owner must re-announce client bindings");
+    assert!(c1.clear().is_empty(), "old proxy must not announce after recovery");
+
+    // Roaming changes owner to controller1; controller1 announces.
+    set_client_ip(&store, mac_s, "ap2", 100, Some("10.255.100.201"), Some("2a10:3781:3ec7:5:0:ff:fe00:1"));
+    c0.sync();
+    c1.sync();
+    let caps1 = c1.clear();
+    assert_eq!(caps1.len(), 2, "new owner must announce after roaming");
+}
 
 #[test]
 fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
