@@ -313,8 +313,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
     assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
     assert!(src.contains("l2tun_update_peer_active"), "BFD must gate l2tun peer active state");
-    assert!(src.contains("proxy_arp='1'"), "local breakout hostapd proxy_arp missing");
-    assert!(src.contains("na_mcast_to_ucast='1'"), "local breakout proxy ND multicast-to-unicast missing");
+    assert!(src.contains("delete wireless.%s.proxy_arp"), "stale hostapd proxy_arp cleanup missing");
     assert!(src.contains("strstr(line, \"dstip=\")"), "l2tun peer IP matching missing");
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
