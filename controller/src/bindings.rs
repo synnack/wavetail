@@ -129,6 +129,20 @@ fn tunnel_setup_gre_is_splitmac_layout() {
 }
 
 #[test]
+fn ap_raw_splitmac_bypasses_bridge() {
+    let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    assert!(patch.contains("wifictl_uplink_iface"), "uplink tunnel iface param missing");
+    assert!(patch.contains("dev_queue_xmit"), "raw uplink must bypass bridge");
+    assert!(patch.contains("mt7915_wifictl_rx_handler"), "raw downlink rx_handler missing");
+    assert!(patch.contains("netdev_rx_handler_register"), "downlink rx_handler registration missing");
+    assert!(patch.contains("rtnl_lock"), "rx_handler registration must hold RTNL");
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("wifictl_tunnel_iface"), "downlink tunnel param not wired");
+    assert!(script.contains("wifictl_uplink_iface"), "uplink tunnel param not wired");
+    assert!(script.contains("nomaster"), "raw tunnel must leave the bridge");
+}
+
+#[test]
 fn mt76_splitmac_chunks_large_raw_frames() {
     // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
     // must chunk them over 0x88B5 instead of relying on IP fragmentation.

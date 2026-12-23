@@ -194,7 +194,7 @@ ap-groups {
 }
 
 ap "u6plus-01" {
-    mtu 9000
+    mtu 2030
     ap-ipsec #false
     ap-group "dev-multimode"
     // AP-specific extras (generic uci relay — hardware knobs live here)

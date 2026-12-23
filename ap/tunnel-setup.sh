@@ -300,6 +300,10 @@ MYIP=$(detect_ip)
 
 case "$1" in
     teardown)
+        [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ] && \
+            echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
+        [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
+            echo none > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]*; do
             [ -e "$d" ] || continue
             ip link del "$(basename "$d")" 2>/dev/null || true
@@ -359,10 +363,17 @@ case "$1" in
                     ip link show "$dev" >/dev/null 2>&1 || \
                         ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                     ip link set "$dev" mtu 9000 2>/dev/null || true
-                    ip link set "$dev" master br100 2>/dev/null || true
                     ip link set "$dev" up
-                    bridge_port_vlan "$dev" "$vid"
+                    if [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ]; then
+                        ip link set "$dev" nomaster 2>/dev/null || true
+                        echo "$dev" > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
+                    else
+                        ip link set "$dev" master br100 2>/dev/null || true
+                        bridge_port_vlan "$dev" "$vid"
+                    fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
+                    [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
+                        echo "$dev" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
                     if ip link show wifictl0 >/dev/null 2>&1; then
                         ip link set wifictl0 mtu 9000 2>/dev/null || true
                         ip link set wifictl0 master br100 2>/dev/null || true
@@ -496,6 +507,12 @@ case "$1" in
         # Wifi netdevs stay out of br100; wifictl0 + gre100 are the only ports.
         detach_wifi_bridge
         ensure_wifictl_bridge
+        if [ -w /sys/module/mt7915e/parameters/wifictl_tunnel_iface ]; then
+            ip link set gre100 nomaster 2>/dev/null || true
+            echo gre100 > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
+        fi
+        [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
+            echo gre100 > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
         ;;
