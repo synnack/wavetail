@@ -2,8 +2,9 @@
 
 - `tests/unit.sh` — local Rust unit/integration tests (`cargo test`) covering
   live state/LWW, peer sync, RADIUS packet/crypto, proxy key re-encryption,
-  API routing/roles, and persistence helpers. With `--with-sdk <sdk>` it also
-  cross-builds both AP apks via `ap/build-package.sh`.
+  API routing/roles, and persistence helpers, plus host-compiled agent
+  local-breakout ARP/ND/DHCP proxy packet tests. With `--with-sdk <sdk>` it
+  also cross-builds both AP apks via `ap/build-package.sh`.
 - `tests/proxy-integration.sh` — local fake-router/fake-client integration
   tests for DHCPv4, DHCPv6/OtherConfig DNS, exact-copy RA relay, ownership
   failures, roaming, controller uplink-down, and AP tunnel/BFD-down.

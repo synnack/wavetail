@@ -25,7 +25,9 @@ endef
 
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-agent \
-		$(PKG_BUILD_DIR)/agent.c -lubus -lubox -lssl -lcrypto -ljson-c
+		$(PKG_BUILD_DIR)/agent.c $(PKG_BUILD_DIR)/lb_proxy_agent.c \
+		$(PKG_BUILD_DIR)/lb_proxy_pkt.c \
+		-lubus -lubox -lssl -lcrypto -ljson-c
 endef
 
 define Package/wifictl-agent/install

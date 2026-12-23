@@ -1,0 +1,91 @@
+#ifndef WIFICTL_LB_PROXY_PKT_H
+#define WIFICTL_LB_PROXY_PKT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+#define LB_MAX_BINDINGS 512
+#define LB_MAX_LOCAL_MACS 1024
+#define LB_MAX_LOCAL_ADDRS 64
+#define LB_BINDING_TTL_S 3600
+
+struct lb_binding {
+	int family; /* AF_INET or AF_INET6 */
+	uint8_t addr[16];
+	uint8_t mac[6];
+	time_t seen;
+};
+
+struct lb_table {
+	struct lb_binding entries[LB_MAX_BINDINGS];
+	int count;
+
+	/* MACs currently learned on local-breakout wireless bridge ports. */
+	uint8_t local_macs[LB_MAX_LOCAL_MACS][6];
+	int local_mac_count;
+
+	/* Addresses configured on br-lan (the AP itself). */
+	uint8_t local_v4[LB_MAX_LOCAL_ADDRS][4];
+	int local_v4_count;
+	uint8_t local_v6[LB_MAX_LOCAL_ADDRS][16];
+	int local_v6_count;
+};
+
+void lb_table_init(struct lb_table *t);
+void lb_prune_bindings(struct lb_table *t, time_t now);
+void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now);
+void lb_learn_v6(struct lb_table *t, const uint8_t ip6[16], const uint8_t mac[6], time_t now);
+const struct lb_binding *lb_lookup_v4(const struct lb_table *t, const uint8_t ip4[4], time_t now);
+const struct lb_binding *lb_lookup_v6(const struct lb_table *t, const uint8_t ip6[16], time_t now);
+
+void lb_clear_local_macs(struct lb_table *t);
+void lb_add_local_mac(struct lb_table *t, const uint8_t mac[6]);
+bool lb_mac_is_local_wifi(const struct lb_table *t, const uint8_t mac[6]);
+
+void lb_clear_local_addrs(struct lb_table *t);
+void lb_add_local_v4(struct lb_table *t, const uint8_t ip4[4]);
+void lb_add_local_v6(struct lb_table *t, const uint8_t ip6[16]);
+bool lb_ip_is_local(const struct lb_table *t, int family, const uint8_t *addr);
+
+bool lb_mac_valid_unicast(const uint8_t mac[6]);
+bool lb_ipv4_valid_unicast(const uint8_t ip4[4]);
+bool lb_ipv6_valid_unicast(const uint8_t ip6[16]);
+
+bool lb_parse_arp(const uint8_t *buf, size_t len, uint16_t *op,
+		  uint8_t sha[6], uint8_t spa[4], uint8_t tha[6], uint8_t tpa[4]);
+size_t lb_build_arp_reply(uint8_t *out, size_t outlen,
+			  const uint8_t dst_mac[6], const uint8_t src_mac[6],
+			  const uint8_t sender_ip[4], const uint8_t target_mac[6],
+			  const uint8_t target_ip[4]);
+
+bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
+			 uint8_t yiaddr[4], uint8_t chaddr[6]);
+bool lb_parse_dhcp_ack(const uint8_t *buf, size_t len, uint8_t yiaddr[4], uint8_t chaddr[6]);
+
+bool lb_parse_nd(const uint8_t *buf, size_t len, uint8_t *type,
+		 uint8_t eth_src[6], uint8_t src_ip6[16], uint8_t dst_ip6[16],
+		 uint8_t target_ip6[16], uint8_t lladdr[6], bool *has_lladdr);
+uint16_t lb_icmp6_checksum(const uint8_t src6[16], const uint8_t dst6[16],
+			   const uint8_t *icmp, size_t len);
+size_t lb_build_na(uint8_t *out, size_t outlen,
+		   const uint8_t dst_mac[6], const uint8_t src_mac[6],
+		   const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+		   const uint8_t target_ip6[16]);
+
+/* Return the number of local wireless clients that should receive an exact
+ * L2 unicast copy of a multicast RA/NA frame; dsts receives their MACs. */
+int lb_nd_multicast_relay_targets(const struct lb_table *t, const uint8_t *buf,
+				  size_t len, uint8_t dsts[][6], int max_dsts,
+				  bool *is_ra);
+
+/* Return 1 and fill out/out_len when a proxy reply should be sent. */
+int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
+			uint8_t *out, size_t outlen, size_t *out_len, time_t now);
+int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
+		       uint8_t *out, size_t outlen, size_t *out_len, time_t now);
+/* Return 1 when a DHCPv4 ACK binding was learned. */
+int lb_handle_dhcp_frame(struct lb_table *t, const uint8_t *buf, size_t len, time_t now);
+
+#endif

@@ -3,6 +3,12 @@
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
+echo "== Agent local breakout proxy packet tests =="
+lb_tmp="/tmp/opencode/wifictl-lb-proxy-test.$$"
+trap 'rm -f "$lb_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
+  ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
+"$lb_tmp"
 echo "== Rust tests =="
 cargo test --manifest-path controller/Cargo.toml
 if [ "${1:-}" = "--with-clickhouse" ]; then

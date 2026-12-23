@@ -281,6 +281,57 @@ bridge_port_vlan() {
     bridge vlan add dev "$port" vid "$vid" pvid untagged 2>/dev/null || true
 }
 
+configure_local_breakout_ports() {
+    # Local-breakout SSIDs share br-lan with the upstream wired port. The AP
+    # agent's local-breakout proxy answers ARP/ND with unicast proxy replies,
+    # relays exact-copy per-client RAs, and relays DHCPv4 broadcast replies
+    # only to the target client. Kernel bridge proxy flags are cleared so only
+    # the agent answers ARP/ND. Wireless ports have generic unicast/broadcast/
+    # multicast flooding off; the uplink port keeps flooding on so unknown
+    # wireless requests still reach the wired LAN once (never other wireless).
+    local have=0
+    [ -r /etc/wifictl/bss.runtime ] || return 0
+    while read -r ifname vid mode sec splitmac; do
+        [ -n "$ifname" ] || continue
+        [ "$mode" = "local_breakout" ] || continue
+        [ -e "/sys/class/net/$ifname" ] || continue
+        have=1
+        ip link set "$ifname" master br-lan 2>/dev/null || true
+        ip link set "$ifname" up 2>/dev/null || true
+        set_rps_cpu1 "$ifname"
+        [ -w "/sys/class/net/$ifname/brport/learning" ] && \
+            echo 1 > "/sys/class/net/$ifname/brport/learning" 2>/dev/null || true
+        [ -w "/sys/class/net/$ifname/brport/hairpin_mode" ] && \
+            echo 1 > "/sys/class/net/$ifname/brport/hairpin_mode" 2>/dev/null || true
+        for f in proxyarp proxyarp_wifi neigh_suppress; do
+            [ -w "/sys/class/net/$ifname/brport/$f" ] && \
+                echo 0 > "/sys/class/net/$ifname/brport/$f" 2>/dev/null || true
+        done
+        for f in unicast_flood broadcast_flood multicast_flood; do
+            [ -w "/sys/class/net/$ifname/brport/$f" ] && \
+                echo 0 > "/sys/class/net/$ifname/brport/$f" 2>/dev/null || true
+        done
+    done < /etc/wifictl/bss.runtime
+    [ "$have" = "1" ] || return 0
+    for p in /sys/class/net/br-lan/brif/*; do
+        [ -e "$p" ] || continue
+        name=$(basename "$p")
+        is_local=0
+        while read -r ifname vid mode sec splitmac; do
+            [ "$mode" = "local_breakout" ] && [ "$ifname" = "$name" ] && is_local=1
+        done < /etc/wifictl/bss.runtime
+        [ "$is_local" = "1" ] && continue
+        [ -w "$p/learning" ] && echo 1 > "$p/learning" 2>/dev/null || true
+        [ -w "$p/hairpin_mode" ] && echo 0 > "$p/hairpin_mode" 2>/dev/null || true
+        for f in proxyarp proxyarp_wifi neigh_suppress; do
+            [ -w "$p/$f" ] && echo 0 > "$p/$f" 2>/dev/null || true
+        done
+        for f in unicast_flood broadcast_flood multicast_flood; do
+            [ -w "$p/$f" ] && echo 1 > "$p/$f" 2>/dev/null || true
+        done
+    done
+}
+
 disable_tunnel_learning() {
     # Controller ProxyARP/ProxyND replies preserve the wireless client's real
     # MAC. If the tunnel bridge port learns that source MAC, it overwrites the
@@ -549,6 +600,7 @@ case "$1" in
         done < /etc/wifictl/bss.runtime
         disable_unknown_unicast_flood
         disable_tunnel_learning
+        configure_local_breakout_ports
 
         # Remove stale tunnel devices not in the current VLAN table.
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
@@ -569,11 +621,7 @@ case "$1" in
         # Local breakout: client frames egress the AP's local LAN (VLAN 5).
         # The wifi ifaces belong to br-lan, not the tunnel bridge.
         ip link set wifictl0 nomaster 2>/dev/null
-        for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
-            ip link set "$w" master br-lan 2>/dev/null
-            [ -w "/sys/class/net/$w/brport/proxyarp" ] && \
-                echo 1 > "/sys/class/net/$w/brport/proxyarp" 2>/dev/null || true
-        done
+        configure_local_breakout_ports
         disable_unknown_unicast_flood
         ;;
     vxlan|ipsec)

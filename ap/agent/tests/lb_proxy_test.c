@@ -1,0 +1,301 @@
+#include "lb_proxy_pkt.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void put16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)(v & 0xff);
+}
+
+static size_t build_arp_req(uint8_t *b, const uint8_t sha[6],
+			    const uint8_t spa[4], const uint8_t tpa[4])
+{
+	memset(b, 0, 42);
+	memset(b, 0xff, 6);
+	memcpy(b + 6, sha, 6);
+	b[12] = 0x08;
+	b[13] = 0x06;
+	uint8_t *a = b + 14;
+	put16(a, 1);
+	put16(a + 2, 0x0800);
+	a[4] = 6;
+	a[5] = 4;
+	put16(a + 6, 1);
+	memcpy(a + 8, sha, 6);
+	memcpy(a + 14, spa, 4);
+	memcpy(a + 24, tpa, 4);
+	return 42;
+}
+
+static size_t build_dhcp(uint8_t *b, uint8_t msgtype,
+			 const uint8_t yiaddr[4], const uint8_t chaddr[6])
+{
+	memset(b, 0, 400);
+	memset(b, 0xff, 6);
+	b[6] = 0x9c; b[7] = 0x6b; b[8] = 0x00; b[9] = 0xcf; b[10] = 0x6e; b[11] = 0x06;
+	b[12] = 0x08; b[13] = 0x00;
+	uint8_t *ip = b + 14;
+	ip[0] = 0x45;
+	put16(ip + 2, 20 + 8 + 240 + 3);
+	ip[8] = 64;
+	ip[9] = 17;
+	ip[12] = 10; ip[13] = 255; ip[14] = 5; ip[15] = 1;
+	ip[16] = 255; ip[17] = 255; ip[18] = 255; ip[19] = 255;
+	uint8_t *udp = ip + 20;
+	put16(udp, 67);
+	put16(udp + 2, 68);
+	put16(udp + 4, 8 + 240 + 3);
+	uint8_t *bootp = udp + 8;
+	bootp[0] = 2;
+	bootp[1] = 1;
+	bootp[2] = 6;
+	memcpy(bootp + 16, yiaddr, 4);
+	memcpy(bootp + 28, chaddr, 6);
+	bootp[236] = 0x63; bootp[237] = 0x82; bootp[238] = 0x53; bootp[239] = 0x63;
+	bootp[240] = 53; bootp[241] = 1; bootp[242] = msgtype;
+	bootp[243] = 255;
+	return 14 + 20 + 8 + 243;
+}
+
+static size_t build_nd(uint8_t *b, uint8_t type, const uint8_t eth_src[6],
+		       const uint8_t src6[16], const uint8_t dst6[16],
+		       const uint8_t target6[16], uint8_t opt_type, const uint8_t opt_mac[6])
+{
+	memset(b, 0, 256);
+	memset(b, 0x33, 6);
+	memset(b + 6, 0, 6);
+	memcpy(b + 6, eth_src, 6);
+	b[12] = 0x86;
+	b[13] = 0xdd;
+	uint8_t *ip6 = b + 14;
+	ip6[0] = 0x60;
+	ip6[6] = 58;
+	ip6[7] = 255;
+	memcpy(ip6 + 8, src6, 16);
+	memcpy(ip6 + 24, dst6, 16);
+	uint8_t *icmp = ip6 + 40;
+	icmp[0] = type;
+	size_t icmp_len;
+	if (type == 135 || type == 136) {
+		memcpy(icmp + 8, target6, 16);
+		icmp_len = 24;
+	} else {
+		icmp_len = 8;
+	}
+	if (opt_mac) {
+		icmp[icmp_len] = opt_type;
+		icmp[icmp_len + 1] = 1;
+		memcpy(icmp + icmp_len + 2, opt_mac, 6);
+		icmp_len += 8;
+	}
+	put16(ip6 + 4, (uint16_t)icmp_len);
+	return 14 + 40 + icmp_len;
+}
+
+static void fill_v6_solicited_dst(const uint8_t target[16], uint8_t out[16])
+{
+	memset(out, 0, 16);
+	out[0] = 0xff; out[1] = 0x02;
+	out[11] = 0x01; out[12] = 0xff;
+	out[13] = target[13];
+	out[14] = target[14];
+	out[15] = target[15];
+}
+
+int main(void)
+{
+	struct lb_table t;
+	lb_table_init(&t);
+
+	const uint8_t client_mac[6] = {0x02,0x00,0x00,0x00,0x00,0x96};
+	const uint8_t client2_mac[6] = {0x02,0x00,0x00,0x00,0x00,0x97};
+	const uint8_t wired_mac[6] = {0x02,0x00,0x00,0x00,0x00,0xaa};
+	const uint8_t wired2_mac[6] = {0x02,0x00,0x00,0x00,0x00,0xbb};
+	const uint8_t client_ip[4] = {10,255,5,179};
+	const uint8_t client2_ip[4] = {10,255,5,210};
+	const uint8_t gw_ip[4] = {10,255,5,1};
+	const uint8_t ap_ip[4] = {10,255,5,43};
+	const uint8_t wired_ip[4] = {10,255,5,91};
+	const uint8_t unknown_ip[4] = {10,255,5,250};
+
+	lb_add_local_mac(&t, client_mac);
+	lb_add_local_mac(&t, client2_mac);
+	lb_add_local_v4(&t, ap_ip);
+	const uint8_t ap_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0x43};
+	const uint8_t ap_global[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0,0,0,0,0,0x43};
+	lb_add_local_v6(&t, ap_ll);
+	lb_add_local_v6(&t, ap_global);
+
+	uint8_t buf[512], out[256];
+	size_t olen = 0;
+	time_t now = 1000;
+
+	/* Client ARP request for gateway learns sender, no proxy reply. */
+	assert(build_arp_req(buf, client_mac, client_ip, gw_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v4(&t, client_ip, now) != NULL);
+
+	/* Wired ARP request for known wireless client gets unicast proxy reply. */
+	assert(build_arp_req(buf, wired_mac, wired_ip, client_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 1);
+	assert(olen == 42);
+	assert(!memcmp(out, wired_mac, 6));
+	assert(!memcmp(out + 6, client_mac, 6));
+	uint16_t op = 0;
+	uint8_t sha[6], spa[4], tha[6], tpa[4];
+	assert(lb_parse_arp(out, olen, &op, sha, spa, tha, tpa));
+	assert(op == 2);
+	assert(!memcmp(sha, client_mac, 6));
+	assert(!memcmp(spa, client_ip, 4));
+	assert(!memcmp(tha, wired_mac, 6));
+	assert(!memcmp(tpa, wired_ip, 4));
+
+	/* Unknown target, AP local IP, non-local target, probe: no reply. */
+	assert(build_arp_req(buf, wired_mac, wired_ip, unknown_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+	lb_learn_v4(&t, ap_ip, client_mac, now);
+	assert(build_arp_req(buf, wired_mac, wired_ip, ap_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+	lb_learn_v4(&t, unknown_ip, wired2_mac, now);
+	assert(build_arp_req(buf, wired_mac, wired_ip, unknown_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+	uint8_t zero_ip[4] = {0,0,0,0};
+	assert(build_arp_req(buf, wired_mac, zero_ip, client_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+
+	/* DHCP ACK learns IPv4; OFFER does not. */
+	size_t dn = build_dhcp(buf, 5, client2_ip, client2_mac);
+	assert(lb_handle_dhcp_frame(&t, buf, dn, now) == 1);
+	assert(lb_lookup_v4(&t, client2_ip, now) != NULL);
+	const uint8_t tmp_ip[4] = {10,255,5,211};
+	dn = build_dhcp(buf, 2, tmp_ip, client2_mac);
+	assert(lb_handle_dhcp_frame(&t, buf, dn, now) == 0);
+	assert(lb_lookup_v4(&t, tmp_ip, now) == NULL);
+	/* Truncated DHCP ACK ignored. */
+	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
+	assert(lb_handle_dhcp_frame(&t, buf, dn - 50, now) == 0);
+
+	/* IPv6: client DAD NS learns target -> MAC. */
+	const uint8_t client_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0x96};
+	const uint8_t client_global[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0xff,0xfe,0x00,0x00,0x00,0x96};
+	const uint8_t wired_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0xaa};
+	const uint8_t client2_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0x97};
+	uint8_t unspec[16] = {0};
+	uint8_t sn_dst[16];
+	fill_v6_solicited_dst(client_global, sn_dst);
+	size_t n = build_nd(buf, 135, client_mac, unspec, sn_dst,
+			    client_global, 1, client_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t, client_global, now) != NULL);
+
+	/* Client RS learns link-local binding. */
+	n = build_nd(buf, 133, client_mac, client_ll, sn_dst, NULL, 1, client_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t, client_ll, now) != NULL);
+
+	/* Wired NS for known wireless client gets unicast NA with valid checksum. */
+	fill_v6_solicited_dst(client_global, sn_dst);
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 1);
+	assert(olen == 14 + 40 + 32);
+	assert(!memcmp(out, wired_mac, 6));
+	assert(!memcmp(out + 6, client_mac, 6));
+	uint8_t type = 0, eth_src[6], src6[16], dst6[16], target6[16], lladdr[6];
+	bool has_ll = false;
+	assert(lb_parse_nd(out, olen, &type, eth_src, src6, dst6, target6, lladdr, &has_ll));
+	assert(type == 136);
+	assert(!memcmp(src6, client_global, 16));
+	assert(!memcmp(dst6, wired_ll, 16));
+	assert(!memcmp(target6, client_global, 16));
+	assert(has_ll && !memcmp(lladdr, client_mac, 6));
+	const uint8_t *icmp = out + 14 + 40;
+	assert(icmp[0] == 136 && icmp[1] == 0);
+	assert(icmp[4] == 0x60 && icmp[5] == 0 && icmp[6] == 0 && icmp[7] == 0);
+	assert(lb_icmp6_checksum(src6, dst6, icmp, 32) == 0);
+
+	/* Wireless NS for another wireless client is also proxied. */
+	n = build_nd(buf, 135, client2_mac, client2_ll, sn_dst,
+		     client_global, 1, client2_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 1);
+	assert(!memcmp(out, client2_mac, 6));
+	assert(!memcmp(out + 6, client_mac, 6));
+
+	/* NS for local AP IPv6 address and unknown target: no reply. */
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     ap_global, 1, wired_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	uint8_t unknown6[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0,0,0,0,0,0xfe};
+	fill_v6_solicited_dst(unknown6, sn_dst);
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     unknown6, 1, wired_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+
+	/* NA learns target -> TLLAO MAC. */
+	const uint8_t client2_global[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0xff,0xfe,0x00,0x00,0x00,0x97};
+	uint8_t dst_all[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+	n = build_nd(buf, 136, client2_mac, client2_global, dst_all,
+		     client2_global, 2, client2_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v6(&t, client2_global, now) != NULL);
+
+	/* Multicast RA relay targets: only genuine upstream RAs go to local
+	 * wireless clients; NA multicast is relayed to all except the sender. */
+	uint8_t dsts[LB_MAX_LOCAL_MACS][6];
+	bool is_ra = false;
+	uint8_t ra_buf[128];
+	memset(ra_buf, 0, sizeof(ra_buf));
+	memset(ra_buf, 0x33, 6);
+	ra_buf[6] = 0x9c; ra_buf[7] = 0x6b; ra_buf[8] = 0x00;
+	ra_buf[9] = 0xcf; ra_buf[10] = 0x6e; ra_buf[11] = 0x06;
+	ra_buf[12] = 0x86; ra_buf[13] = 0xdd;
+	ra_buf[14] = 0x60; ra_buf[20] = 58; ra_buf[21] = 255;
+	ra_buf[54] = 134;
+	int nrel = lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 16, dsts,
+						 LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 2 && is_ra);
+	/* RA from a local wireless client is not an upstream RA. */
+	memcpy(ra_buf + 6, client_mac, 6);
+	nrel = lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 0);
+	/* Unicast RA is forwarded by the bridge normally, not relayed. */
+	memcpy(ra_buf, client_mac, 6);
+	nrel = lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 0);
+	/* Multicast NA from client2 excludes client2 itself. */
+	uint8_t na_buf[128];
+	memset(na_buf, 0, sizeof(na_buf));
+	memset(na_buf, 0x33, 6);
+	memcpy(na_buf + 6, client2_mac, 6);
+	na_buf[12] = 0x86; na_buf[13] = 0xdd;
+	na_buf[14] = 0x60; na_buf[20] = 58; na_buf[21] = 255;
+	na_buf[54] = 136;
+	nrel = lb_nd_multicast_relay_targets(&t, na_buf, 54 + 24, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 1 && !is_ra && !memcmp(dsts[0], client_mac, 6));
+
+	/* DHCP broadcast replies: parse OFFER/ACK/NAK for targeted relay. */
+	uint8_t mtype = 0, yi[4], ch[6];
+	dn = build_dhcp(buf, 2, tmp_ip, client2_mac);
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch));
+	assert(mtype == 2 && !memcmp(yi, tmp_ip, 4) && !memcmp(ch, client2_mac, 6));
+	dn = build_dhcp(buf, 5, client2_ip, client2_mac);
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch));
+	assert(mtype == 5);
+	dn = build_dhcp(buf, 6, tmp_ip, client2_mac);
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch));
+	assert(mtype == 6);
+
+	/* Binding expiry. */
+	lb_prune_bindings(&t, now + LB_BINDING_TTL_S + 1);
+	assert(lb_lookup_v4(&t, client_ip, now + LB_BINDING_TTL_S + 1) == NULL);
+
+	printf("lb_proxy packet tests OK\n");
+	return 0;
+}

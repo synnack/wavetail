@@ -1189,8 +1189,7 @@ static int apply_tunnel_mode(const char *mode)
 /// without disrupting a healthy tunnel.
 static void reassert_tunnel_mode(void)
 {
-	if (!g_active_tunnel_mode[0] ||
-	    strcmp(g_active_tunnel_mode, "local_breakout") == 0)
+	if (!g_active_tunnel_mode[0])
 		return;
 	tunnel_setup_for_mode(g_active_tunnel_mode, false);
 	// fw4's hardware flowtable caches UDP flows by (src,dst,port); if a
@@ -2237,13 +2236,30 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
-		/* Remove stale hostapd proxy_arp options from earlier experiments;
-		 * local-breakout proxy handling is done on the bridge ports by
-		 * tunnel-setup (brport/proxyarp + unicast_flood=0). */
-		snprintf(cmd, sizeof(cmd),
-			"uci -q delete wireless.%s.proxy_arp; "
-			"uci -q delete wireless.%s.na_mcast_to_ucast",
-			sec, sec);
+		/* Local breakout uses the agent's local-breakout proxy daemon for
+		 * ARP/ND suppression and exact-copy per-client RA + DHCPv4
+		 * broadcast-reply relay. Do not enable hostapd proxy_arp/DGAF
+		 * conversion (it converts DHCP/NA to all stations). Tunneled SSIDs
+		 * keep normal bridge/manual wiring. */
+		if (tm && !strcmp(tm, "local_breakout")) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.network='lan'; "
+				"uci set wireless.%s.isolate='1'; "
+				"uci -q delete wireless.%s.proxy_arp; "
+				"uci -q delete wireless.%s.na_mcast_to_ucast; "
+				"uci -q delete wireless.%s.hs20; "
+				"uci -q delete wireless.%s.disable_dgaf",
+				sec, sec, sec, sec, sec, sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.network; "
+				"uci -q delete wireless.%s.isolate; "
+				"uci -q delete wireless.%s.proxy_arp; "
+				"uci -q delete wireless.%s.na_mcast_to_ucast; "
+				"uci -q delete wireless.%s.hs20; "
+				"uci -q delete wireless.%s.disable_dgaf",
+				sec, sec, sec, sec, sec, sec);
+		}
 		(void)system(cmd);
 		if (auth_server && *auth_server && safe_value(auth_server) &&
 		    (!auth_port || safe_value(auth_port)) &&
@@ -2555,6 +2571,14 @@ static void bfd_timer_cb(struct uloop_timeout *timer)
 	uloop_timeout_set(timer, 100);
 }
 
+void lb_proxy_tick(void);
+
+static void lb_timer_cb(struct uloop_timeout *timer)
+{
+	lb_proxy_tick();
+	uloop_timeout_set(timer, 1000);
+}
+
 static void desired_timer_cb(struct uloop_timeout *timer)
 {
 	static int reassert_counter;
@@ -2675,6 +2699,9 @@ int main(int argc, char **argv)
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;
 	uloop_timeout_set(&desired_timer, 5000);
+	static struct uloop_timeout lb_timer;
+	lb_timer.cb = lb_timer_cb;
+	uloop_timeout_set(&lb_timer, 1000);
 	static struct uloop_timeout bfd_timer;
 	bfd_timer.cb = bfd_timer_cb;
 	uloop_timeout_set(&bfd_timer, 100);

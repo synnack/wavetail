@@ -315,6 +315,35 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
     assert!(src.contains("l2tun_update_peer_active"), "BFD must gate l2tun peer active state");
     assert!(src.contains("delete wireless.%s.proxy_arp"), "stale hostapd proxy_arp cleanup missing");
+    assert!(src.contains("delete wireless.%s.na_mcast_to_ucast"), "stale hostapd ND conversion cleanup missing");
+    assert!(src.contains("delete wireless.%s.hs20"), "stale hostapd HS20 config cleanup missing");
+    assert!(src.contains("delete wireless.%s.disable_dgaf"), "stale hostapd DGAF conversion cleanup missing");
+    assert!(src.contains("set wireless.%s.network='lan'"), "local breakout bridge network missing");
+    assert!(src.contains("set wireless.%s.isolate='1'"), "local breakout hostapd isolate required for hairpin");
+    assert!(src.contains("lb_proxy_tick();"), "local breakout ARP/ND proxy tick not started");
+    assert!(src.contains("static void lb_timer_cb"), "local breakout proxy timer missing");
+    let lb = include_str!("../../ap/agent/src/lb_proxy_agent.c");
+    assert!(lb.contains("SO_ATTACH_FILTER"), "local breakout proxy sockets need BPF filters");
+    assert!(lb.contains("ETH_P_ARP") && lb.contains("ETH_P_IPV6"), "local breakout proxy must use explicit packet sockets");
+    assert!(!lb.contains("ETH_P_ALL"), "local breakout proxy must not use generic AF_PACKET sockets");
+    assert!(lb.contains("NDA_MASTER"), "local breakout proxy must scope FDB entries to br-lan");
+    let lbpkt = include_str!("../../ap/agent/src/lb_proxy_pkt.c");
+    assert!(lbpkt.contains("lb_build_arp_reply") && lbpkt.contains("lb_build_na"),
+            "local breakout ARP/ND proxy reply builders missing");
+    assert!(lbpkt.contains("lb_nd_multicast_relay_targets"), "local breakout RA/NA relay missing");
+    assert!(lbpkt.contains("lb_parse_dhcp_reply"), "local breakout DHCP broadcast reply relay parser missing");
+    assert!(lb.contains("is_broadcast_mac") && lb.contains("lb_parse_dhcp_reply"),
+            "local breakout DHCP broadcast reply relay missing");
+    let makefile = include_str!("../../ap/agent/Makefile");
+    assert!(makefile.contains("lb_proxy_agent.c") && makefile.contains("lb_proxy_pkt.c"),
+            "local breakout proxy objects must be built into the agent");
+    let build_pkg = include_str!("../../ap/build-package.sh");
+    assert!(build_pkg.contains("lb_proxy_agent.c") && build_pkg.contains("lb_proxy_pkt.c"),
+            "local breakout proxy objects must be in the AP package build");
+    assert!(!src.contains("set wireless.%s.disable_dgaf='1'"),
+            "hostapd DGAF conversion would convert DHCP/NA to all stations");
+    assert!(!src.contains("set wireless.%s.na_mcast_to_ucast='1'"),
+            "hostapd NA conversion would convert NA to all stations");
     assert!(src.contains("strstr(line, \"dstip=\")"), "l2tun peer IP matching missing");
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
     assert!(src.contains("post_bfd_state"), "BFD state must be reported to controller");
@@ -365,8 +394,12 @@ fn tunnel_setup_multi_is_vlan_aware() {
     );
     assert!(script.contains("detect_underlay_ip()"), "underlay source address detection missing");
     assert!(script.contains("disable_unknown_unicast_flood()"), "unknown-unicast flood disable helper missing");
-    assert!(script.contains("brport/proxyarp"), "local breakout bridge proxyarp missing");
+    assert!(script.contains("neigh_suppress"), "local breakout bridge proxy ND/ARP suppression missing");
     assert!(script.contains("disable_tunnel_learning"), "tunnel ports must disable FDB learning");
+    assert!(script.contains("configure_local_breakout_ports"), "local breakout BUM policy missing");
+    assert!(script.contains("hairpin_mode"), "local breakout intra-BSS hairpin mode missing");
+    assert!(script.contains("proxyarp_wifi"), "local breakout kernel proxy flags must be cleared");
+    assert!(script.contains("/sys/class/net/br-lan/brif"), "local breakout uplink flood policy missing");
     assert!(script.contains("brport/learning"), "tunnel port learning-off sysfs path missing");
     assert!(script.contains("unicast_flood"), "wireless unknown-unicast drop not applied");
     assert!(script.contains("broadcast_flood") && script.contains("multicast_flood"),
