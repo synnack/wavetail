@@ -393,6 +393,7 @@ fn controller_reconciles_per_vlan_tunnels_at_startup() {
     assert!(ts.contains("disable_bridge_unknown_unicast_flood"), "controller bridge unknown-unicast drop missing");
     assert!(ts.contains("/sys/class/net/br100/brif"), "bridge port enumeration for unicast_flood missing");
     assert!(ts.contains("vlan_filtering 1"), "controller bridge must be VLAN-aware");
+    assert!(!ts.contains("ip -4 addr flush dev br100"), "reconcile must not wipe br100 IPv4");
     let dp = include_str!("../src/dataplane.rs");
     assert!(dp.contains("split0.vlan"), "split0 VLAN PVID restore missing");
 }

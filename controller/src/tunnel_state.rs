@@ -389,7 +389,9 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
     }
     run_cmd("ip link set dev br100 up");
     run_cmd("ip link set dev br100 type bridge vlan_filtering 1 2>/dev/null");
-    run_cmd("ip -4 addr flush dev br100 2>/dev/null");
+    // Do not flush IPv4 on br100: operators/tests may terminate a local
+    // upstream DHCP/RA service there, and per-VLAN gateways live on
+    // br100.<vid> subinterfaces. Only remove the default VLAN 1.
     run_cmd("bridge vlan del dev br100 vid 1 self 2>/dev/null");
 
     // Collect VLANs globally (same VLAN config across APs) and desired devices.
