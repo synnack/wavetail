@@ -515,6 +515,76 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
 }
 
+
+#[test]
+fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    for vlan in [100u16, 101, 102] {
+        let mac = format!("02:00:00:00:00:{:02x}", vlan & 0xff);
+        set_client_ip(&store, &mac, "ap1", vlan, None, None);
+        store.set_local(
+            StateKey::UserField { client: mac.clone(), field: "owner".into() },
+            serde_json::json!("controller0"),
+            None,
+        );
+    }
+    // Build a wired map for all three VLANs (owned strings).
+    let mut map = HashMap::new();
+    for vlan in [100u16, 101, 102] {
+        map.insert(vlan, format!("router{}", vlan - 100));
+    }
+    let mut shared = ProxyShared::new_sim(map);
+    shared.store = Some(store.clone());
+    let shared = Arc::new(Mutex::new(shared));
+    let engine = Arc::new(Mutex::new(ProxyEngine::new(
+        "controller0",
+        vec!["controller0".into(), "controller1".into()],
+        1000,
+    )));
+    engine.lock().unwrap().sync_from_store(&store);
+    for vlan in [100u16, 101, 102] {
+        let mac = mac_bytes(&format!("02:00:00:00:00:{:02x}", vlan & 0xff));
+        let ll = client_ll((vlan & 0xff) as u8);
+        let iface = format!("tun{vlan}");
+        let router_iface = format!("router{}", vlan - 100);
+        let router_mac = [0x02, 0, 0, 0, 0, (vlan & 0xff) as u8];
+        // RA with OtherConfig -> RS gets exact copy on this VLAN.
+        let ra = ra_frame(router_mac, true);
+        handle_wired_frame(vlan, &ra, 10_000, &engine, &shared);
+        let _ = shared.lock().unwrap().take_captured();
+        let rs = rs_frame(mac, ll);
+        handle_tunnel_frame(&iface, vlan, &rs, 10_000, &engine, &shared);
+        let caps = shared.lock().unwrap().take_captured();
+        let ra_rep = one(&caps, &iface);
+        assert_eq!(&ra_rep[14..], &ra[14..], "VLAN {vlan} RA must be byte-exact");
+        // DHCPv4 Discover -> wired port, Offer -> client tunnel.
+        let discover = dhcpv4_frame(1, 1, mac, 0x2200 + vlan as u32);
+        handle_tunnel_frame(&iface, vlan, &discover, 10_000, &engine, &shared);
+        let caps = shared.lock().unwrap().take_captured();
+        assert_eq!(one(&caps, &router_iface), discover, "VLAN {vlan} DHCPv4 relay");
+        let offer = dhcpv4_frame(2, 2, mac, 0x2200 + vlan as u32);
+        handle_wired_frame(vlan, &offer, 10_000, &engine, &shared);
+        let caps = shared.lock().unwrap().take_captured();
+        assert_eq!(&one(&caps, &iface)[0..6], &mac, "VLAN {vlan} DHCPv4 reply");
+        // DHCPv6 Information-Request -> wired, Reply -> client tunnel.
+        let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
+        let info = dhcpv6_frame(11, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
+        handle_tunnel_frame(&iface, vlan, &info, 10_000, &engine, &shared);
+        let caps = shared.lock().unwrap().take_captured();
+        assert_eq!(one(&caps, &router_iface), info, "VLAN {vlan} DHCPv6 relay");
+        let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+        let rep6 = dhcpv6_frame(7, mac, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546);
+        handle_wired_frame(vlan, &rep6, 10_000, &engine, &shared);
+        let caps = shared.lock().unwrap().take_captured();
+        let r = one(&caps, &iface);
+        assert_eq!(&r[0..6], &mac, "VLAN {vlan} DHCPv6 reply dest MAC");
+        assert_eq!(&r[14 + 24..14 + 40], &ll, "VLAN {vlan} DHCPv6 reply dest IPv6");
+    }
+}
+
 #[test]
 fn ra_rs_immediate_and_per_client_timers() {
     let mut e = ProxyEngine::new("controller0", vec!["controller0".into()], 1000);
