@@ -2079,6 +2079,21 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		if (system(cmd) != 0)
 			fprintf(stderr, "multi profile %s pairwise apply failed\n", sec);
+		if (tm && !strcmp(tm, "local_breakout")) {
+			/* Local breakout has no controller in the data path: let
+			 * hostapd answer ARP/ND for associated clients locally. */
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.proxy_arp='1' && "
+				"uci set wireless.%s.na_mcast_to_ucast='1'",
+				sec, sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.proxy_arp; "
+				"uci -q delete wireless.%s.na_mcast_to_ucast",
+				sec, sec);
+		}
+		if (system(cmd) != 0)
+			fprintf(stderr, "multi profile %s proxy_arp apply failed\n", sec);
 		if (auth_server && *auth_server && safe_value(auth_server) &&
 		    (!auth_port || safe_value(auth_port)) &&
 		    (!auth_secret || safe_value(auth_secret))) {

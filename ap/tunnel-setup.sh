@@ -552,7 +552,10 @@ case "$1" in
         ip link set wifictl0 nomaster 2>/dev/null
         for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
             ip link set "$w" master br-lan 2>/dev/null
+            [ -w "/sys/class/net/$w/brport/proxyarp" ] && \
+                echo 1 > "/sys/class/net/$w/brport/proxyarp" 2>/dev/null || true
         done
+        disable_unknown_unicast_flood
         ;;
     vxlan|ipsec)
         cleanup_extras vxlan
