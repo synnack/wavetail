@@ -1189,8 +1189,10 @@ static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
 /// in `ifaces` (e.g. "default_radio0" -> uci wireless.default_radio0's parent
 /// device section is radio0 — netifd convention: <device> is the section the
 /// iface's .device option names, but conventionally iface name == default_<dev>).
-static void apply_radio_opts(const char *ifaces, const char *htmode, const char *dtim)
+static void apply_radio_opts(const char *ifaces, json_object *pf)
 {
+	const char *htmode = json_get_string(pf, "htmode");
+	const char *dtim = json_get_string(pf, "dtim_period");
 	char copy[256];
 	snprintf(copy, sizeof(copy), "%s", ifaces);
 	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
@@ -1198,14 +1200,35 @@ static void apply_radio_opts(const char *ifaces, const char *htmode, const char 
 		const char *dev = strstr(tok, "radio");
 		if (!dev) continue;
 		char cmd[256];
-		
-		if (htmode && *htmode) {
+		if (htmode && *htmode && safe_value(htmode)) {
 			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.htmode='%s'", dev, htmode);
 			if (system(cmd) != 0) fprintf(stderr, "htmode %s failed\n", dev);
 		}
 		if (dtim && *dtim) {
 			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.dtim_period='%s'", dev, dtim);
 			if (system(cmd) != 0) fprintf(stderr, "dtim %s failed\n", dev);
+		}
+		json_object *o = NULL;
+		if (json_object_object_get_ex(pf, "ofdma", &o) && o) {
+			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_ofdma='%d'",
+				 dev, json_object_get_boolean(o) ? 1 : 0);
+			(void)system(cmd);
+		}
+		if (json_object_object_get_ex(pf, "mu_mimo", &o) && o) {
+			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_mu_beamformer='%d'",
+				 dev, json_object_get_boolean(o) ? 1 : 0);
+			(void)system(cmd);
+		}
+		if (json_object_object_get_ex(pf, "airtime_fairness", &o) && o) {
+			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.airtime_fairness='%d'",
+				 dev, json_object_get_boolean(o) ? 1 : 0);
+			(void)system(cmd);
+		}
+		if (json_object_object_get_ex(pf, "beacon_interval", &o) && o) {
+			int bi = json_object_get_int(o);
+			if (bi >= 20 && bi <= 1000)
+				snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.beacon_int='%d'", dev, bi),
+				(void)system(cmd);
 		}
 	}
 	(void)system("uci -q commit wireless");
@@ -2546,9 +2569,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		json_object *pf = json_object_array_get_idx(profiles_arr, i);
 		if (!pf || json_object_get_type(pf) != json_type_object) continue;
 		const char *device = json_get_string(pf, "device");
-		const char *hm = json_get_string(pf, "htmode");
-		const char *dp = json_get_string(pf, "dtim_period");
-		if (device && safe_ifaces(device)) apply_radio_opts(device, hm, dp);
+		if (device && safe_ifaces(device)) apply_radio_opts(device, pf);
 	}
 	if (system("uci commit wireless && wifi reconf") != 0) {
 		fprintf(stderr, "multi wifi reload failed\n");
@@ -2741,9 +2762,7 @@ static void poll_desired(void)
 						       acct_server, acct_port, acct_secret,
 						       dae_client, dae_port, dae_secret,
 						       country, enabled);
-				const char *hm = json_get_string(pf, "htmode");
-				const char *dp = json_get_string(pf, "dtim_period");
-				apply_radio_opts(ifaces ? ifaces : "", hm, dp);
+				apply_radio_opts(ifaces ? ifaces : "", pf);
 				if (one != 0)
 					rc = one;
 				const char *tm = json_get_string(pf, "tunnel_mode");

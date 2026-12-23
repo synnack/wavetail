@@ -41,6 +41,18 @@ pub struct RadioProfileConfig {
     pub min_rate: Option<u32>,
     /// Basic rate set floor (Mbps).
     pub basic_rate: Option<u32>,
+    /// Channel width in MHz (20/40/80/160/320).
+    pub channel_width: Option<u32>,
+    /// HE/EHT OFDMA enabled (default true when unset).
+    pub ofdma: Option<bool>,
+    /// MU-MIMO beamformer enabled (default true when unset).
+    pub mu_mimo: Option<bool>,
+    /// Airtime fairness enabled.
+    pub airtime_fairness: Option<bool>,
+    /// Beacon interval in TU (default 100).
+    pub beacon_interval: Option<u32>,
+    /// Radio-level DTIM period override (default 5 when unset).
+    pub dtim_period: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +122,8 @@ pub struct ApConfig {
     pub uci: std::collections::HashMap<String, String>,
     pub floor: Option<String>,
     pub position: Option<String>,
+    pub height: Option<f64>,
+    pub facing: Option<f64>,
     pub mdns_wireless_to_wired: Option<bool>,
     pub mdns_wired_2g: Option<bool>,
     pub mdns_wired_5g: Option<bool>,
@@ -132,6 +146,12 @@ pub struct Binding {
     pub channel: Option<u32>,
     pub min_rate: Option<u32>,
     pub basic_rate: Option<u32>,
+    pub channel_width: Option<u32>,
+    pub ofdma: Option<bool>,
+    pub mu_mimo: Option<bool>,
+    pub airtime_fairness: Option<bool>,
+    pub beacon_interval: Option<u32>,
+    pub dtim_period: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,8 +160,22 @@ pub struct ResolvedAp {
     pub country: String,
     pub floor: Option<String>,
     pub position: Option<String>,
+    pub height: Option<f64>,
+    pub facing: Option<f64>,
     /// iface → profile_name for each resolved BSS
     pub bindings: Vec<Binding>,
+}
+
+fn htmode_for_width(band: &str, width: u32) -> Option<String> {
+    let prefix = match band {
+        "6g" => if width >= 320 { "EHT" } else { "HE" },
+        "5g" | "2g" => "HE",
+        _ => return None,
+    };
+    match width {
+        20 | 40 | 80 | 160 | 320 => Some(format!("{prefix}{width}")),
+        _ => None,
+    }
 }
 
 /// Resolve one AP's effective config.
@@ -242,11 +276,22 @@ pub fn resolve_ap(
             })?),
             None => None,
         };
-        let htmode = radio_cfg.and_then(|r| r.htmode.clone());
+        let mut htmode = radio_cfg.and_then(|r| r.htmode.clone());
         let txpower = radio_cfg.and_then(|r| r.txpower);
         let channel = radio_cfg.and_then(|r| r.channel);
         let min_rate = radio_cfg.and_then(|r| r.min_rate);
         let basic_rate = radio_cfg.and_then(|r| r.basic_rate);
+        let channel_width = radio_cfg.and_then(|r| r.channel_width);
+        let ofdma = radio_cfg.and_then(|r| r.ofdma);
+        let mu_mimo = radio_cfg.and_then(|r| r.mu_mimo);
+        let airtime_fairness = radio_cfg.and_then(|r| r.airtime_fairness);
+        let beacon_interval = radio_cfg.and_then(|r| r.beacon_interval);
+        let dtim_period = radio_cfg.and_then(|r| r.dtim_period);
+        if htmode.is_none() {
+            if let Some(w) = channel_width {
+                htmode = htmode_for_width(band, w);
+            }
+        }
         if list.is_empty() {
             continue;
         }
@@ -270,6 +315,12 @@ pub fn resolve_ap(
                     channel,
                     min_rate,
                     basic_rate,
+                    channel_width,
+                    ofdma,
+                    mu_mimo,
+                    airtime_fairness,
+                    beacon_interval,
+                    dtim_period,
                 });
                 continue;
             }
@@ -314,6 +365,12 @@ pub fn resolve_ap(
                 channel,
                 min_rate,
                 basic_rate,
+                channel_width,
+                ofdma,
+                mu_mimo,
+                airtime_fairness,
+                beacon_interval,
+                dtim_period,
             });
         }
     }
@@ -323,6 +380,8 @@ pub fn resolve_ap(
         country,
         floor: ap.floor.clone(),
         position: ap.position.clone(),
+        height: ap.height,
+        facing: ap.facing,
         bindings,
     })
 }
@@ -387,15 +446,26 @@ fn parse_radio_profile_node(node: &KdlNode) -> Result<(String, RadioProfileConfi
     let channel = node_field_u32(node, &["channel"])?;
     let min_rate = node_field_u32(node, &["min-rate"])?;
     let basic_rate = node_field_u32(node, &["basic-rate"])?;
+    let channel_width = node_field_u32(node, &["channel-width"])?;
+    let ofdma = node_field_bool(node, &["ofdma"])?;
+    let mu_mimo = node_field_bool(node, &["mu-mimo"])?;
+    let airtime_fairness = node_field_bool(node, &["airtime-fairness"])?;
+    let beacon_interval = node_field_u32(node, &["beacon-interval"])?;
+    let dtim_period = node_field_u32(node, &["dtim-period"])?;
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "htmode" | "txpower" | "channel" | "min-rate" | "basic-rate" => {}
+                "htmode" | "txpower" | "channel" | "min-rate" | "basic-rate"
+                | "channel-width" | "ofdma" | "mu-mimo" | "airtime-fairness"
+                | "beacon-interval" | "dtim-period" => {}
                 other => return Err(format!("radio-profile '{name}': unknown child node '{other}'")),
             }
         }
     }
-    Ok((name, RadioProfileConfig { htmode, txpower, channel, min_rate, basic_rate }))
+    Ok((name, RadioProfileConfig {
+        htmode, txpower, channel, min_rate, basic_rate, channel_width,
+        ofdma, mu_mimo, airtime_fairness, beacon_interval, dtim_period,
+    }))
 }
 
 fn node_field_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
@@ -655,6 +725,18 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let mtu = node_field_u32(node, &["mtu"])?;
     let floor = node_field_string(node, &["floor"]);
     let position = node_field_string(node, &["position"]);
+    let height = node_field_value(node, &["height"]).and_then(|v| match v {
+        KdlValue::Float(f) => Some(*f),
+        KdlValue::Integer(i) => Some(*i as f64),
+        KdlValue::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    });
+    let facing = node_field_value(node, &["facing"]).and_then(|v| match v {
+        KdlValue::Float(f) => Some(*f),
+        KdlValue::Integer(i) => Some(*i as f64),
+        KdlValue::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    });
     let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
@@ -674,8 +756,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // mgmt-ip is legacy: AP endpoints now come from the
                 // authenticated agent connection, but old active configs
                 // (and rolling upgrades) still carry the node.
-                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country"
-                | "mdns-wireless-to-wired" => {}
+                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
+                | "height" | "facing" | "country" | "mdns-wireless-to-wired" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -695,6 +777,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         uci,
         floor,
         position,
+        height,
+        facing,
         mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
         mdns_wired_2g: radios.mdns_wired_2g,
         mdns_wired_5g: radios.mdns_wired_5g,
@@ -899,6 +983,12 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_opt_u32(&mut pc, "channel", rp.channel);
             push_stmt_opt_u32(&mut pc, "min-rate", rp.min_rate);
             push_stmt_opt_u32(&mut pc, "basic-rate", rp.basic_rate);
+            push_stmt_opt_u32(&mut pc, "channel-width", rp.channel_width);
+            if let Some(v) = rp.ofdma { push_stmt_bool(&mut pc, "ofdma", v); }
+            if let Some(v) = rp.mu_mimo { push_stmt_bool(&mut pc, "mu-mimo", v); }
+            if let Some(v) = rp.airtime_fairness { push_stmt_bool(&mut pc, "airtime-fairness", v); }
+            push_stmt_opt_u32(&mut pc, "beacon-interval", rp.beacon_interval);
+            push_stmt_opt_u32(&mut pc, "dtim-period", rp.dtim_period);
             n.set_children(pc);
             children.nodes_mut().push(n);
         }
@@ -1006,6 +1096,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_u32(&mut ac, "mtu", ap.mtu);
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
+        if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
+        if let Some(v) = ap.facing { push_stmt(&mut ac, "facing", KdlValue::Float(v)); }
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
@@ -1281,6 +1373,8 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             },
             "floor": ap.floor,
             "position": ap.position,
+            "height": ap.height,
+            "facing": ap.facing,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
         });
         store.set_local(
@@ -1379,7 +1473,22 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             if let Some(br) = binding.basic_rate {
                 p.insert("basic_rate".into(), serde_json::json!(br));
             }
-            if let Some(d) = profile_cfg.dtim_period {
+            if let Some(cw) = binding.channel_width {
+                p.insert("channel_width".into(), serde_json::json!(cw));
+            }
+            if let Some(v) = binding.ofdma {
+                p.insert("ofdma".into(), serde_json::json!(v));
+            }
+            if let Some(v) = binding.mu_mimo {
+                p.insert("mu_mimo".into(), serde_json::json!(v));
+            }
+            if let Some(v) = binding.airtime_fairness {
+                p.insert("airtime_fairness".into(), serde_json::json!(v));
+            }
+            if let Some(v) = binding.beacon_interval {
+                p.insert("beacon_interval".into(), serde_json::json!(v));
+            }
+            if let Some(d) = binding.dtim_period.or(profile_cfg.dtim_period) {
                 p.insert("dtim_period".into(), serde_json::json!(d.to_string()));
             }
             p.insert("enabled".into(), serde_json::json!(true));
@@ -1754,6 +1863,102 @@ ap "a2" {
         assert!(crate::config::validate_fleet(&fleet)
             .unwrap_err()
             .contains("unknown radio-profile"));
+    }
+
+    #[test]
+    fn extended_radio_profile_fields_resolve_render_and_validate() {
+        let kdl = r#"site "lab" {
+}
+radio-profiles {
+    radio-profile "modern" {
+        channel-width 80
+        txpower 17
+        channel 36
+        min-rate 12
+        basic-rate 12
+        ofdma #true
+        mu-mimo #false
+        airtime-fairness #true
+        beacon-interval 100
+        dtim-period 3
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "p"
+            radio-profile "modern"
+        }
+        radio "5g" {
+            ssid "p"
+            radio-profile "modern"
+        }
+    }
+}
+ap "a1" {
+    ap-group "g"
+    floor "1"
+    position "2.5,4.5"
+    height 3.2
+    facing 135
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
+        assert_eq!(ap.height, Some(3.2));
+        assert_eq!(ap.facing, Some(135.0));
+        let discovered = vec![("phy0".into(), "2g".into()), ("phy1".into(), "5g".into())];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        assert_eq!(resolved.height, Some(3.2));
+        assert_eq!(resolved.facing, Some(135.0));
+        let b = resolved.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
+        assert_eq!(b.htmode.as_deref(), Some("HE80"));
+        assert_eq!(b.channel_width, Some(80));
+        assert_eq!(b.ofdma, Some(true));
+        assert_eq!(b.mu_mimo, Some(false));
+        assert_eq!(b.airtime_fairness, Some(true));
+        assert_eq!(b.beacon_interval, Some(100));
+        assert_eq!(b.dtim_period, Some(3));
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("channel-width 80"), "{rendered}");
+        assert!(rendered.contains("airtime-fairness #true"), "{rendered}");
+        assert!(rendered.contains("height 3.2"), "{rendered}");
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        // ap_info names test-ap; just check direct apply on a1 by injecting ap_info
+        store.set_local(
+            StateKey::UserField { client: "ap:a1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let p5 = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "profile:default_radio1".into() }, now).unwrap();
+        assert_eq!(p5["channel_width"], 80);
+        assert_eq!(p5["ofdma"], true);
+        assert_eq!(p5["mu_mimo"], false);
+        assert_eq!(p5["airtime_fairness"], true);
+        assert_eq!(p5["beacon_interval"], 100);
+        assert_eq!(p5["dtim_period"], "3");
+        let fl = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "fleet".into() }, now).unwrap();
+        assert_eq!(fl["height"], 3.2);
+        assert_eq!(fl["facing"], 135.0);
+        // validation rejects 802.11b rates and bad widths
+        let bad_rate = kdl.replace("min-rate 12", "min-rate 1");
+        let bad = parse_kdl(&bad_rate).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("no 802.11b"));
+        let bad_width = kdl.replace("channel-width 80", "channel-width 60");
+        let bad = parse_kdl(&bad_width).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("channel-width"));
     }
 
     #[test]

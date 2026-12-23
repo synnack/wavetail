@@ -51,7 +51,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-async fn clickhouse_post(url: &str, body: &str) -> Result<String, String> {
+pub(crate) async fn clickhouse_post(url: &str, body: &str) -> Result<String, String> {
     let (host, port) = parse_url(url)?;
     let mut tcp = TcpStream::connect((host.as_str(), port))
         .await

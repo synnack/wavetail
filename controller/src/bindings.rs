@@ -552,3 +552,34 @@ fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
     assert!(ap_tasks.contains("rsn_pairwise"), "RSN/WPA3 pairwise patch missing");
     assert!(ap_tasks.contains("wpa_pairwise"), "wifi-iface schema wpa_pairwise patch missing");
 }
+
+#[test]
+fn radio_profiles_floorplan_and_admin_ui_are_wired() {
+    let fleet = include_str!("../src/fleet.rs");
+    for marker in [
+        "channel-width", "ofdma", "mu-mimo", "airtime-fairness",
+        "beacon-interval", "dtim-period", "height", "facing",
+    ] {
+        assert!(fleet.contains(marker), "radio/AP profile field missing: {marker}");
+    }
+    let config = include_str!("../src/config.rs");
+    assert!(config.contains("no 802.11b rates"), "radio rate validation missing");
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in ["apply_radio_opts", "he_ofdma", "he_mu_beamformer", "airtime_fairness", "beacon_int"] {
+        assert!(agent.contains(marker), "AP agent radio profile apply missing: {marker}");
+    }
+    let api = include_str!("../src/api.rs");
+    assert!(api.contains("/v1/ui"), "admin UI routes not wired into API");
+    let ui = include_str!("../src/ui.rs");
+    for marker in ["floorplans", "wall-profiles", "rf/plan", "rf/apply", "approve=true"] {
+        assert!(ui.contains(marker), "admin UI backend route missing: {marker}");
+    }
+    let html = include_str!("../src/ui.html");
+    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels"] {
+        assert!(html.contains(marker), "admin UI page missing: {marker}");
+    }
+    let rf = include_str!("../src/rf.rs");
+    for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing"] {
+        assert!(rf.contains(marker), "RF floorplan/planning primitive missing: {marker}");
+    }
+}

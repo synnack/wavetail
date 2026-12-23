@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wifictl admin</title>
+<style>
+:root { --bg:#0f1419; --panel:#171e26; --line:#2b3542; --fg:#e6edf3; --muted:#8b98a8; --accent:#4da3ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.4 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:#111820; border-bottom:1px solid var(--line); }
+header h1 { font-size:16px; margin:0; }
+nav button { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
+nav button.active { color:var(--fg); border-color:var(--accent); background:#1b2a3a; }
+main { padding:16px; }
+.hidden { display:none !important; }
+.cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:140px; }
+.card .v { font-size:24px; font-weight:600; }
+.card .l { color:var(--muted); font-size:12px; }
+table { border-collapse:collapse; width:100%; background:var(--panel); border:1px solid var(--line); }
+th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); font-size:12px; vertical-align:top; }
+th { color:var(--muted); font-weight:500; }
+tr.clickable:hover { background:#1d2833; cursor:pointer; }
+.row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; }
+.panel h2 { font-size:14px; margin:0 0 8px; }
+input,select,textarea,button { background:#0f1419; color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:5px 7px; font:inherit; }
+button.primary { background:#1f6feb; border-color:#1f6feb; }
+button.danger { background:#8b2a2a; border-color:#8b2a2a; }
+label { color:var(--muted); font-size:12px; display:inline-flex; gap:4px; align-items:center; margin:2px 8px 2px 0; }
+canvas { background:#0b1015; border:1px solid var(--line); max-width:100%; cursor:crosshair; }
+.mono { font-family:ui-monospace,monospace; }
+.muted { color:var(--muted); }
+.bad { color:var(--bad); } .ok { color:var(--ok); } .warn { color:var(--warn); }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+@media (max-width:1000px) { .grid2 { grid-template-columns:1fr; } }
+.scroll { max-height:360px; overflow:auto; }
+pre { white-space:pre-wrap; word-break:break-word; background:#0b1015; padding:8px; border-radius:5px; border:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>wifictl admin</h1>
+  <nav id="nav">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="clients">Clients</button>
+    <button data-tab="floorplan">Floorplan</button>
+    <button data-tab="rf">RF Plan</button>
+  </nav>
+  <span id="status" class="muted"></span>
+</header>
+<main>
+  <section id="tab-overview">
+    <div class="cards" id="ov-cards"></div>
+    <div class="grid2">
+      <div class="panel"><h2>Access points</h2><div class="scroll"><table id="ov-aps"></table></div></div>
+      <div class="panel"><h2>Controllers</h2><table id="ov-controllers"></table></div>
+    </div>
+    <div class="panel"><h2>Clients</h2><div class="scroll"><table id="ov-clients"></table></div></div>
+  </section>
+
+  <section id="tab-clients" class="hidden">
+    <div class="panel"><h2>Clients</h2><div class="scroll"><table id="clients-table"></table></div></div>
+    <div id="sta-detail" class="hidden">
+      <div class="panel"><h2 id="sta-title"></h2><div id="sta-summary"></div></div>
+      <div class="grid2">
+        <div class="panel"><h2>Goodput / signal</h2><div id="sta-chart"></div><div id="sta-goodput" class="scroll"></div></div>
+        <div class="panel"><h2>Telemetry</h2><div id="sta-telemetry" class="scroll"></div></div>
+      </div>
+      <div class="panel"><h2>Logs</h2><div id="sta-logs" class="scroll"></div></div>
+    </div>
+  </section>
+
+  <section id="tab-floorplan" class="hidden">
+    <div class="row">
+      <div class="panel" style="flex:1 1 360px">
+        <h2>Floors</h2>
+        <div id="floors-list"></div>
+        <h2 style="margin-top:12px">New / update floor</h2>
+        <label>floor id <input id="fp-floor" size="8" placeholder="1"></label>
+        <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
+        <label>width m <input id="fp-width" type="number" step="0.1" style="width:80px"></label>
+        <label>height m <input id="fp-height" type="number" step="0.1" style="width:80px"></label>
+        <label>scale m/unit <input id="fp-scale" type="number" step="0.01" style="width:80px"></label>
+        <label>floor atten dB <input id="fp-flooratt" type="number" step="0.5" style="width:80px" value="12"></label>
+        <label>z m <input id="fp-z" type="number" step="0.1" style="width:70px"></label>
+        <button class="primary" onclick="saveFloor()">Save floor</button>
+        <div style="margin-top:8px">
+          <label>Import SVG/PNG/JPEG <input id="fp-file" type="file" accept=".svg,.json,image/*"></label>
+          <label>override width m <input id="fp-import-w" type="number" step="0.1" style="width:80px"></label>
+          <button onclick="importFloor()">Import &amp; trace walls</button>
+        </div>
+        <div id="fp-import-result" class="muted"></div>
+        <h2 style="margin-top:12px">Default wall profile</h2>
+        <label>profile <select id="fp-default-profile"></select></label>
+        <label>default attenuation dB <input id="fp-default-att" type="number" step="0.5" style="width:80px"></label>
+        <button onclick="saveFloorSettings()">Save settings</button>
+      </div>
+      <div class="panel" style="flex:2 1 520px">
+        <h2>Plan view <span id="fp-title" class="muted"></span></h2>
+        <canvas id="fp-canvas" width="900" height="500"></canvas>
+        <div class="muted" id="fp-hint">Select a floor, then click the canvas to place an AP.</div>
+        <div class="row" style="margin-top:8px">
+          <label>AP <select id="fp-ap-select"></select></label>
+          <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" style="width:70px"></label>
+          <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" style="width:70px"></label>
+          <label>tx dBm <input id="fp-ap-tx" type="number" step="1" style="width:70px"></label>
+          <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" style="width:70px"></label>
+          <button onclick="placeSelectedAp()">Place selected AP</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label>band <select id="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
+          <label>step m <input id="rf-step" type="number" step="0.5" value="2" style="width:60px"></label>
+          <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" style="width:70px"></label>
+          <button onclick="simulateFloor()">Simulate coverage</button>
+          <button onclick="planRf()">Plan channels / TX power</button>
+        </div>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h2>Walls</h2><div class="scroll"><table id="fp-walls"></table></div></div>
+      <div class="panel"><h2>Wall profiles &amp; materials</h2>
+        <label>profile <select id="wp-select" onchange="loadProfileEditor()"></select></label>
+        <button onclick="newProfile()">New profile</button>
+        <textarea id="wp-json" rows="8" style="width:100%" class="mono"></textarea>
+        <button class="primary" onclick="saveProfile()">Save profile</button>
+        <button class="danger" onclick="resetProfile()">Reset profile</button>
+        <h2 style="margin-top:12px">Materials</h2>
+        <div id="mat-list" class="scroll"></div>
+      </div>
+    </div>
+    <div class="panel"><h2>RF plan result</h2><div id="rf-plan-result" class="muted">No plan yet.</div></div>
+  </section>
+
+  <section id="tab-rf" class="hidden">
+    <div class="panel"><h2>RF plan / recommendations</h2>
+      <p class="muted">Plans are computed from the floorplan wall model. Applying writes a candidate configuration; commit it separately (operator in the loop).</p>
+      <button onclick="planRf()">Compute plan</button>
+      <div id="rf-plan-result2" class="muted">No plan yet.</div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = null, currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+
+function status(msg, cls='') { const e=$('status'); e.textContent=msg; e.className=cls; }
+async function api(path, opts={}) {
+  const r = await fetch(path, {credentials:'same-origin', headers:{'Content-Type':'application/json', ...(opts.headers||{})}, ...opts});
+  const text = await r.text();
+  let data = null; try { data = JSON.parse(text); } catch(e) {}
+  if (!r.ok) throw new Error((data && data.error) || text || ('HTTP '+r.status));
+  return data;
+}
+document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  ['overview','clients','floorplan','rf'].forEach(t => $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
+  if (b.dataset.tab==='overview') loadOverview();
+  if (b.dataset.tab==='clients') loadClients();
+  if (b.dataset.tab==='floorplan' || b.dataset.tab==='rf') loadFloorData();
+});
+
+function table(el, headers, rows, onRow) {
+  el.innerHTML = '<thead><tr>'+headers.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+
+    rows.map((r,i)=>'<tr class="'+(onRow?'clickable':'')+'" data-i="'+i+'">'+r.map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('')+'</tbody>';
+  if (onRow) el.querySelectorAll('tbody tr').forEach(tr=>tr.onclick=()=>onRow(Number(tr.dataset.i)));
+}
+
+async function loadOverview() {
+  try {
+    const d = await api('/v1/ui/overview');
+    $('ov-cards').innerHTML = [
+      ['APs', d.aps_total], ['APs online', d.aps_online], ['Clients', d.clients_total],
+      ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
+      ['Telemetry', d.telemetry_available ? 'ClickHouse' : 'state only'],
+    ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    table($('ov-aps'), ['AP','Model','Endpoint','2.4','5','6','Total'], d.aps.map(a=>[a.name,a.model||'-',a.endpoint||'-',a.clients_2g,a.clients_5g,a.clients_6g,a.total_clients]));
+    table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
+    table($('ov-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
+    status('loaded');
+  } catch(e) { status(e.message,'bad'); }
+}
+
+async function loadClients() {
+  try {
+    const d = await api('/v1/ui/overview');
+    table($('clients-table'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), i=>openSta(d.users[i].mac));
+  } catch(e) { status(e.message,'bad'); }
+}
+
+async function openSta(mac) {
+  activeSta = mac;
+  document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
+  document.querySelector('#nav button[data-tab="clients"]').classList.add('active');
+  ['overview','floorplan','rf'].forEach(t=>$('tab-'+t).classList.add('hidden'));
+  $('tab-clients').classList.remove('hidden');
+  $('sta-detail').classList.remove('hidden');
+  $('sta-title').textContent = 'STA ' + mac;
+  $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const d = await api('/v1/ui/sta/'+encodeURIComponent(mac)+'?range=900&limit=2000');
+    const u = d.user || {};
+    $('sta-summary').innerHTML = '<table><tbody>'+Object.entries({
+      mac:d.mac, user:u.user, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,
+      owner:u.owner, suite:u.suite, assoc_ms:u.assoc_ms, ipv4_ms:u.ipv4_ms, ipv6_ms:u.ipv6_ms,
+      telemetry_source:d.telemetry_source, telemetry_error:d.telemetry_error
+    }).map(([k,v])=>'<tr><th>'+esc(k)+'</th><td>'+esc(v??'-')+'</td></tr>').join('')+'</tbody></table>';
+    const pts = d.goodput || [];
+    $('sta-chart').innerHTML = pts.length ? sparkline(pts) : '<span class="muted">No time-series data available ('+esc(d.telemetry_error||'no samples')+').</span>';
+    table($('sta-goodput'), ['time','rx bps','tx bps','signal dBm','expected bps','retries','failed'], pts.slice(-100).reverse().map(p=>[new Date(p.ts_ms).toISOString(),p.rx_bps?.toFixed(0)??'-',p.tx_bps?.toFixed(0)??'-',p.signal_dbm??'-',p.expected_bps?.toFixed(0)??'-',p.tx_retries??'-',p.tx_failed??'-']));
+    table($('sta-telemetry'), ['time','metric','value'], (d.telemetry||[]).slice(-200).reverse().map(t=>[new Date(t.ts_ms).toISOString(),t.metric,t.value]));
+    table($('sta-logs'), ['time','host','event','ifname','message'], (d.logs||[]).map(l=>[new Date(l.ts_ms).toISOString(),l.host,l.event,l.ifname,l.message]));
+  } catch(e) { $('sta-summary').innerHTML = '<span class="bad">'+esc(e.message)+'</span>'; }
+}
+
+function sparkline(pts) {
+  const w=760,h=180,pad=24;
+  const vals = pts.map(p=>Math.max(p.rx_bps||0,p.tx_bps||0,1));
+  const max = Math.max(...vals,1);
+  const xs = i => pad + i*(w-2*pad)/Math.max(1,pts.length-1);
+  const ys = v => h-pad - (v/max)*(h-2*pad);
+  const line = key => pts.map((p,i)=> (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p[key]||0).toFixed(1)).join(' ');
+  return '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'"><rect width="100%" height="100%" fill="#0b1015"/>'+
+    '<path d="'+line('rx_bps')+'" fill="none" stroke="#4da3ff" stroke-width="2"/>'+
+    '<path d="'+line('tx_bps')+'" fill="none" stroke="#3fb950" stroke-width="2"/>'+
+    '<text x="8" y="16" fill="#8b98a8" font-size="11">blue=rx downlink, green=tx uplink, max='+esc((max/1e6).toFixed(2))+' Mbit/s</text></svg>';
+}
+
+async function loadFloorData() {
+  try {
+    const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
+    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || [];
+    $('floors-list').innerHTML = floors.map(f=>'<button onclick="selectFloor(\''+esc(f.floor)+'\')">'+esc(f.floor)+' '+esc(f.name||'')+'</button>').join(' ') || '<span class="muted">No floors yet.</span>';
+    const opts = profiles.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
+    $('fp-default-profile').innerHTML = '<option value="">(use default attenuation)</option>'+opts;
+    $('wp-select').innerHTML = opts;
+    $('mat-list').innerHTML = materials.map(m=>'<div class="mono">'+esc(m.id)+': εr='+esc(m.epsilon_r)+' tanδ='+esc(m.loss_tangent)+' σ='+esc(m.conductivity_s_per_m)+'</div>').join('');
+    const aps = [...new Set(apInputs.map(a=>a.ap))];
+    $('fp-ap-select').innerHTML = aps.map(a=>'<option>'+esc(a)+'</option>').join('') || '<option value="">(no APs with radio profiles)</option>';
+    if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
+    else if (floors.length) await selectFloor(floors[0].floor);
+    else drawFloor();
+    if (profiles.length && !currentWallProfile) { currentWallProfile = profiles[0].name; $('wp-select').value = currentWallProfile; loadProfileEditor(); }
+  } catch(e) { status(e.message,'bad'); }
+}
+
+async function selectFloor(id) {
+  currentFloor = id;
+  try {
+    const fp = await api('/v1/ui/floorplans/'+encodeURIComponent(id));
+    $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_m; $('fp-height').value = fp.height_m;
+    $('fp-scale').value = fp.scale_m_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_m??'';
+    $('fp-default-profile').value = fp.default_wall_profile||''; $('fp-default-att').value = fp.default_wall_attenuation_db;
+    $('fp-title').textContent = '— floor '+fp.floor+' ('+fp.width_m.toFixed(1)+'m × '+fp.height_m.toFixed(1)+'m, scale '+fp.scale_m_per_unit+' m/unit '+fp.scale_source+')';
+    renderWalls(fp);
+    drawFloor(fp);
+  } catch(e) { status(e.message,'bad'); }
+}
+
+async function saveFloor() {
+  const id = $('fp-floor').value.trim(); if (!id) return status('floor id required','bad');
+  const body = {name:$('fp-name').value, width_m:+$('fp-width').value, height_m:+$('fp-height').value, scale_m_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_m:$('fp-z').value===''?null:+$('fp-z').value};
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); status('floor saved'); }
+  catch(e) { status(e.message,'bad'); }
+}
+async function saveFloorSettings() {
+  if (!currentFloor) return status('select a floor first','bad');
+  const body = {default_wall_profile:$('fp-default-profile').value||null, default_wall_attenuation_db:+$('fp-default-att').value, floor_attenuation_db:+$('fp-flooratt').value};
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); status('settings saved'); }
+  catch(e) { status(e.message,'bad'); }
+}
+
+async function importFloor() {
+  if (!currentFloor) return status('select/create a floor first','bad');
+  const file = $('fp-file').files[0]; if (!file) return status('choose a file','bad');
+  const text = await file.text();
+  const wm = $('fp-import-w').value ? +$('fp-import-w').value : undefined;
+  let body;
+  if (file.name.toLowerCase().endsWith('.svg') || text.trim().startsWith('<')) {
+    body = {format:'svg', data:text, width_m:wm};
+  } else if (file.name.toLowerCase().endsWith('.json')) {
+    body = {format:'json', data:text, width_m:wm};
+  } else {
+    // Client-side raster wall tracing: threshold dark pixels, extract long runs.
+    const img = new Image(); img.src = URL.createObjectURL(file); await img.decode();
+    const scale = 600 / Math.max(img.width, img.height);
+    const c = document.createElement('canvas'); c.width = Math.max(1,Math.round(img.width*scale)); c.height = Math.max(1,Math.round(img.height*scale));
+    const ctx = c.getContext('2d'); ctx.drawImage(img,0,0,c.width,c.height);
+    const data = ctx.getImageData(0,0,c.width,c.height).data;
+    const dark = (x,y) => { const i=(y*c.width+x)*4; return (data[i]+data[i+1]+data[i+2])/3 < 110; };
+    const widthM = wm || +$('fp-width').value || 10, heightM = widthM * c.height / c.width;
+    const sx = widthM / c.width, sy = heightM / c.height;
+    const walls = []; let wid = 1;
+    for (let y=0;y<c.height;y++) { let start=-1; for (let x=0;x<=c.width;x++) { const d = x<c.width && dark(x,y); if (d && start<0) start=x; if (!d && start>=0) { if (x-start>=12) walls.push({id:'w'+(wid++),start:{x:start*sx,y:y*sy},end:{x:x*sx,y:y*sy},profile:null,attenuation_db:null}); start=-1; } } }
+    for (let x=0;x<c.width;x++) { let start=-1; for (let y=0;y<=c.height;y++) { const d = y<c.height && dark(x,y); if (d && start<0) start=y; if (!d && start>=0) { if (y-start>=12) walls.push({id:'w'+(wid++),start:{x:x*sx,y:start*sy},end:{x:x*sx,y:y*sy},profile:null,attenuation_db:null}); start=-1; } } }
+    body = {format:'json', walls, width_m:widthM, height_m:heightM};
+  }
+  try {
+    const r = await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/import', {method:'POST', body:JSON.stringify(body)});
+    $('fp-import-result').textContent = 'Imported: scale '+r.scale_source+' ('+r.scale_confidence+' confidence), '+(r.warnings||[]).join('; ');
+    await loadFloorData();
+  } catch(e) { status(e.message,'bad'); }
+}
+
+function renderWalls(fp) {
+  const rows = (fp.walls||[]).map(w=>{
+    const opts = '<option value="">(floor default)</option>'+profiles.map(p=>'<option value="'+esc(p.name)+'" '+(w.profile===p.name?'selected':'')+'>'+esc(p.name)+'</option>').join('');
+    const sel = '<select onchange="overrideWall(\''+esc(w.id)+'\', this.value)">'+opts+'</select>';
+    const att = '<input type="number" step="0.5" value="'+(w.attenuation_db??'')+'" placeholder="profile" style="width:70px" onchange="overrideWallAtt(\''+esc(w.id)+'\', this.value)">';
+    return '<tr><td>'+esc(w.id)+'</td><td class="mono">'+esc(w.start.x.toFixed(1)+','+w.start.y.toFixed(1))+' → '+esc(w.end.x.toFixed(1)+','+w.end.y.toFixed(1))+'</td><td>'+sel+'</td><td>'+att+'</td><td><button class="danger" onclick="deleteWall(\''+esc(w.id)+'\')">×</button></td></tr>';
+  });
+  table($('fp-walls'), ['id','segment m','profile override','atten dB override',''], rows);
+}
+async function overrideWall(id, profile) {
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
+  catch(e) { status(e.message,'bad'); }
+}
+async function overrideWallAtt(id, val) {
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({attenuation_db:val===''?null:+val})}); await selectFloor(currentFloor); }
+  catch(e) { status(e.message,'bad'); }
+}
+async function deleteWall(id) {
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); await selectFloor(currentFloor); }
+  catch(e) { status(e.message,'bad'); }
+}
+
+async function placeSelectedAp() {
+  if (!currentFloor) return status('select a floor','bad');
+  const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
+  if (!placeSelectedAp.pos) return status('click canvas to choose position first','bad');
+  const p = placeSelectedAp.pos;
+  const body = {x:p.x, y:p.y, height_m:+$('fp-ap-height').value, facing_deg:+$('fp-ap-facing').value, tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); }
+  catch(e) { status(e.message,'bad'); }
+}
+
+function drawFloor(fp) {
+  const c = $('fp-canvas'), ctx = c.getContext('2d');
+  ctx.clearRect(0,0,c.width,c.height);
+  if (!fp) return;
+  const pad = 20, scale = Math.min((c.width-2*pad)/fp.width_m, (c.height-2*pad)/fp.height_m);
+  const tx = x => pad + x*scale, ty = y => pad + y*scale;
+  drawFloor.transform = {pad, scale};
+  if (simData && simData.floor === fp.floor) {
+    const r = Math.max(2, simData.step_m*scale/2);
+    for (const pt of simData.points) {
+      let col = '#444'; if (!pt.blind && pt.signal_dbm!==null) { const s=Math.max(-85,Math.min(-35,pt.signal_dbm)); const t=(s+85)/50; col='rgb('+Math.round(255*(1-t))+','+Math.round(180*t)+',60)'; }
+      if (pt.blind) col='#7a1f1f';
+      ctx.fillStyle=col; ctx.fillRect(tx(pt.x)-r/2, ty(pt.y)-r/2, r, r);
+    }
+  }
+  ctx.strokeStyle='#8b98a8'; ctx.lineWidth=3;
+  for (const w of fp.walls) { ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke(); }
+  for (const p of fp.ap_placements) {
+    ctx.fillStyle='#4da3ff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#e6edf3'; ctx.font='11px sans-serif'; ctx.fillText(p.ap, tx(p.x)+9, ty(p.y)-6);
+    if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#4da3ff'; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
+  }
+  if (placeSelectedAp.pos) { ctx.strokeStyle='#d29922'; ctx.strokeRect(tx(placeSelectedAp.pos.x)-5, ty(placeSelectedAp.pos.y)-5, 10, 10); }
+}
+$('fp-canvas').onclick = ev => {
+  if (!currentFloor) return;
+  const fp = floors.find(f=>f.floor===currentFloor); if (!fp) return;
+  const rect = $('fp-canvas').getBoundingClientRect();
+  const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
+  const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
+  const t = drawFloor.transform; if (!t) return;
+  placeSelectedAp.pos = {x:Math.max(0,Math.min(fp.width_m,(px-t.pad)/t.scale)), y:Math.max(0,Math.min(fp.height_m,(py-t.pad)/t.scale))};
+  drawFloor(fp); $('fp-hint').textContent = 'Selected position: '+placeSelectedAp.pos.x.toFixed(1)+', '+placeSelectedAp.pos.y.toFixed(1)+' m — click "Place selected AP".';
+};
+
+function loadProfileEditor() {
+  currentWallProfile = $('wp-select').value;
+  const p = profiles.find(x=>x.name===currentWallProfile);
+  $('wp-json').value = p ? JSON.stringify(p,null,2) : '';
+}
+function newProfile() { currentWallProfile=''; $('wp-select').value=''; $('wp-json').value = JSON.stringify({name:'new_profile',description:'',layers:[{material:'gypsum',thickness_m:0.0125}]},null,2); }
+async function saveProfile() {
+  let p; try { p = JSON.parse($('wp-json').value); } catch(e) { return status('invalid JSON: '+e.message,'bad'); }
+  const name = (p.name||'').trim(); if (!name) return status('profile name required','bad');
+  try { await api('/v1/ui/wall-profiles/'+encodeURIComponent(name), {method:'POST', body:JSON.stringify(p)}); currentWallProfile=name; await loadFloorData(); status('profile saved'); }
+  catch(e) { status(e.message,'bad'); }
+}
+async function resetProfile() {
+  if (!currentWallProfile) return;
+  try { await api('/v1/ui/wall-profiles/'+encodeURIComponent(currentWallProfile), {method:'DELETE'}); await loadFloorData(); status('profile reset to built-in'); }
+  catch(e) { status(e.message,'bad'); }
+}
+
+async function simulateFloor() {
+  if (!currentFloor) return status('select a floor','bad');
+  const body = {floor:currentFloor, band:$('rf-band').value, step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  try {
+    simData = await api('/v1/ui/rf/simulate', {method:'POST', body:JSON.stringify(body)});
+    const fp = floors.find(f=>f.floor===currentFloor); drawFloor(fp);
+    $('fp-hint').textContent = 'Simulation: '+simData.covered_cells+'/'+simData.total_cells+' cells covered, '+simData.blind_cells+' blind cells at '+simData.threshold_dbm+' dBm.';
+    status('simulated');
+  } catch(e) { status(e.message,'bad'); }
+}
+
+async function planRf() {
+  const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  try {
+    lastPlan = await api('/v1/ui/rf/plan', {method:'POST', body:JSON.stringify(body)});
+    renderPlan();
+    status('plan ready');
+  } catch(e) { status(e.message,'bad'); }
+}
+function renderPlan() {
+  if (!lastPlan) return;
+  const p = lastPlan, s = p.summary;
+  let html = '<div>Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', co-channel pairs '+s.cochannel_pairs_before+' → '+s.cochannel_pairs_after+'</div>';
+  if (!p.changes.length) html += '<div class="ok">No channel/TX-power changes recommended.</div>';
+  else {
+    html += '<table><thead><tr><th>AP</th><th>Band</th><th>Floor</th><th>Channel</th><th>TX dBm</th><th>Reason</th></tr></thead><tbody>'+
+      p.changes.map(c=>'<tr><td>'+esc(c.ap)+'</td><td>'+esc(c.band)+'</td><td>'+esc(c.floor)+'</td><td>'+esc(c.current_channel??'-')+' → '+esc(c.recommended_channel)+'</td><td>'+esc(c.current_txpower_dbm)+' → '+esc(c.recommended_txpower_dbm)+'</td><td>'+esc(c.reason)+'</td></tr>').join('')+'</tbody></table>'+
+      '<button class="primary" onclick="applyPlan(false)">Approve &amp; write candidate</button> <button onclick="applyPlan(true)">Approve, write &amp; commit</button>';
+  }
+  $('rf-plan-result').innerHTML = html; $('rf-plan-result2').innerHTML = html;
+}
+async function applyPlan(commit) {
+  if (!lastPlan) return;
+  try {
+    const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true, commit})});
+    $('rf-plan-result').innerHTML += '<pre>'+esc(r.status+'\n'+(r.diff||''))+'</pre>';
+    $('rf-plan-result2').innerHTML = $('rf-plan-result').innerHTML;
+    status('plan '+r.status);
+  } catch(e) { status(e.message,'bad'); }
+}
+
+loadOverview();
+</script>
+</body>
+</html>

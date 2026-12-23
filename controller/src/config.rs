@@ -136,10 +136,41 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             if hm.trim().is_empty() {
                 return Err(format!("radio-profile '{name}': htmode must not be empty"));
             }
+            let valid = ["HT", "VHT", "HE", "EHT"].iter().any(|p| hm.starts_with(p));
+            if !valid {
+                return Err(format!("radio-profile '{name}': invalid htmode '{hm}'"));
+            }
         }
         if let Some(ch) = rp.channel {
             if ch == 0 || ch > 233 {
                 return Err(format!("radio-profile '{name}': channel {ch} out of range"));
+            }
+        }
+        if let Some(w) = rp.channel_width {
+            if ![20, 40, 80, 160, 320].contains(&w) {
+                return Err(format!("radio-profile '{name}': channel-width {w} must be 20/40/80/160/320"));
+            }
+        }
+        if let Some(tp) = rp.txpower {
+            if !(0..=33).contains(&tp) {
+                return Err(format!("radio-profile '{name}': txpower {tp} out of range (0..33 dBm)"));
+            }
+        }
+        for (label, rate) in [("min-rate", rp.min_rate), ("basic-rate", rp.basic_rate)] {
+            if let Some(r) = rate {
+                if ![6, 9, 12, 18, 24, 36, 48, 54].contains(&r) {
+                    return Err(format!("radio-profile '{name}': {label} {r} invalid (no 802.11b rates; use 6..54 Mbps)"));
+                }
+            }
+        }
+        if let Some(b) = rp.beacon_interval {
+            if !(20..=1000).contains(&b) {
+                return Err(format!("radio-profile '{name}': beacon-interval {b} out of range"));
+            }
+        }
+        if let Some(d) = rp.dtim_period {
+            if !(1..=255).contains(&d) {
+                return Err(format!("radio-profile '{name}': dtim-period {d} out of range"));
             }
         }
     }
@@ -215,6 +246,16 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if let Some(c) = &ap.country {
             if c.trim().is_empty() {
                 return Err(format!("AP '{}': country must not be empty", ap.name));
+            }
+        }
+        if let Some(h) = ap.height {
+            if !(h.is_finite() && (0.0..=200.0).contains(&h)) {
+                return Err(format!("AP '{}': height out of range", ap.name));
+            }
+        }
+        if let Some(f) = ap.facing {
+            if !(f.is_finite() && (-360.0..=360.0).contains(&f)) {
+                return Err(format!("AP '{}': facing out of range", ap.name));
             }
         }
         let mut country = ap.country.clone().unwrap_or_default();
@@ -373,9 +414,11 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     ];
     let int_props = [
         "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
-        "min-rate", "basic-rate",
+        "min-rate", "basic-rate", "channel-width", "beacon-interval",
     ];
-    let bool_props = ["tagged", "dynamic-vlan", "ap-ipsec"];
+    let bool_props = [
+        "tagged", "dynamic-vlan", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
+    ];
     if string_props.contains(&prop) {
         match value {
             KdlValue::String(_) => Ok(value),

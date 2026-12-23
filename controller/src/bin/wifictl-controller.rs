@@ -89,6 +89,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => "/etc/wifictl/controller.toml".to_string(),
     };
     let cfg = load_config(&config_path)?;
+    wifictl_core::telemetry::set_clickhouse_url(cfg.clickhouse_url.clone());
     let fleet_path = cfg.fleet_path.clone().unwrap_or_else(|| "/etc/wifictl/fleet.kdl".to_string());
 
     let listen: SocketAddr = cfg.listen.parse()?;

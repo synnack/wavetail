@@ -21,9 +21,12 @@ pub mod peer;
 pub mod persist;
 pub mod radius;
 pub mod radius_proxy;
+pub mod rf;
 pub mod splitmac;
 pub mod transport;
+pub mod telemetry;
 pub mod tunnel_state;
+pub mod ui;
 pub mod users;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

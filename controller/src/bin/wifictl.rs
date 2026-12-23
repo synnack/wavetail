@@ -114,11 +114,14 @@ const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
     "radius-secret", "vlan", "dynamic-vlan",
 ];
-const RADIO_PROFILE_PROPS: &[&str] = &["htmode", "txpower", "channel", "min-rate", "basic-rate"];
+const RADIO_PROFILE_PROPS: &[&str] = &[
+    "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
+    "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
+];
 const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
 const GROUP_PROPS: &[&str] = &["country", "ap-ipsec", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
-    "country", "ap-ipsec", "mtu", "floor", "position", "uci", "radio", "ap-group",
+    "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing", "uci", "radio", "ap-group",
 ];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
@@ -419,6 +422,9 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
         .filter(|o| o.starts_with(prefix))
         .map(|o| o.to_string())
         .collect();
+    if let Some(exact) = matches.iter().find(|m| m.as_str() == prefix) {
+        return (format!("{before}{exact} "), Vec::new());
+    }
     if matches.len() == 1 {
         return (format!("{before}{} ", matches[0]), Vec::new());
     }
@@ -1889,8 +1895,10 @@ ap "ap1" {
         assert_eq!(line, "set ap-group default radio 2g ssid lab-eap ");
         let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
         assert_eq!(line, "set ap-group default radio 2g radio-profile rp1 ");
-        let (line, _) = complete_line("set radio-profile rp1 ch", &ctx);
+        let (line, _) = complete_line("set radio-profile rp1 channel", &ctx);
         assert_eq!(line, "set radio-profile rp1 channel ");
+        let (line, _) = complete_line("set radio-profile rp1 channel-", &ctx);
+        assert_eq!(line, "set radio-profile rp1 channel-width ");
         let (line, _) = complete_line("show configuration | di", &ctx);
         assert_eq!(line, "show configuration | display ");
     }
