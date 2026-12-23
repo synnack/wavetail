@@ -49,6 +49,23 @@ struct BindingRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct ClientAssocRequest {
+    mac: String,
+    #[serde(default)]
+    vlan: Option<u16>,
+    #[serde(default)]
+    band: Option<String>,
+    #[serde(default)]
+    ssid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BfdReportRequest {
+    peer: String,
+    up: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct PmkRequest {
     client: String,
     pmkid: String,
@@ -480,6 +497,99 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "upstream": upstream,
                 }),
             )
+        }
+        ("POST", "/v1/agent/client") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: ClientAssocRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            if crate::ha::parse_mac(&req.mac).is_err() {
+                return error_response("400 Bad Request", "invalid mac");
+            }
+            let expires = Some(now_ms().saturating_add(3_600_000));
+            let ap_id = cn.to_string();
+            store.set_local(
+                StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
+                serde_json::json!(ap_id),
+                expires,
+            );
+            if let Some(vlan) = req.vlan {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "vlan".into() },
+                    serde_json::json!(vlan),
+                    expires,
+                );
+            }
+            if let Some(band) = req.band {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "band".into() },
+                    serde_json::json!(band),
+                    expires,
+                );
+            }
+            if let Some(ssid) = req.ssid {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "ssid".into() },
+                    serde_json::json!(ssid),
+                    expires,
+                );
+            }
+            store.set_local(
+                StateKey::UserField { client: req.mac.clone(), field: "last_seen".into() },
+                serde_json::json!(now_ms()),
+                expires,
+            );
+            let pair: Option<Vec<String>> = store
+                .get(
+                    &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
+                    now_ms(),
+                )
+                .and_then(|v| serde_json::from_value(v).ok());
+            let owner = pair
+                .as_ref()
+                .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+            if let Some(owner) = &owner {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "owner".into() },
+                    serde_json::json!(owner),
+                    expires,
+                );
+            }
+            response("200 OK", &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner}))
+        }
+        ("POST", "/v1/agent/bfd") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: BfdReportRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let peer = match IpAddr::from_str(&req.peer) {
+                Ok(ip) => normalize_endpoint_ip(ip),
+                Err(_) => return error_response("400 Bad Request", "invalid peer"),
+            };
+            let local_key = StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "local_endpoint".into(),
+            };
+            if let Some(local) = store.get(&local_key, now_ms()).and_then(|v| v.as_str().map(|s| s.to_string())) {
+                if local != peer {
+                    return response("200 OK", &serde_json::json!({"ok": true, "ignored": true}));
+                }
+            }
+            store.set_local(
+                StateKey::UserField {
+                    client: format!("ap:{cn}"),
+                    field: format!("bfd:{}", store.controller_id()),
+                },
+                serde_json::json!(req.up),
+                Some(now_ms().saturating_add(3_600_000)),
+            );
+            response("200 OK", &serde_json::json!({"ok": true}))
         }
         ("POST", "/v1/agent/eapol") => {
             if client_cn.is_none() {

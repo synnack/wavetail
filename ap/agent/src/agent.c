@@ -41,6 +41,8 @@ static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
+static void post_assoc(const char *ifname, const char *mac);
+static void post_bfd_state(const char *ip, bool up);
 
 #define MAX_CLIENTS 512
 #define MAX_IFACES 32
@@ -269,13 +271,21 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!msg || !method)
 		return 0;
 	{
-		enum { EV_IFNAME, __EV_MAX };
+		enum { EV_IFNAME, EV_ADDR, EV_MAC, __EV_MAX };
 		static const struct blobmsg_policy evp[__EV_MAX] = {
 			[EV_IFNAME] = { .name = "ifname", .type = BLOBMSG_TYPE_STRING },
+			[EV_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
+			[EV_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
 		};
 		struct blob_attr *tb[__EV_MAX] = {0};
 		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
+		if (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized")) {
+			const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
+				(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
+			if (ifname && addr)
+				post_assoc(ifname, addr);
+		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
 			       !strcmp(method, "assoc"))) {
 			eapol_activate_iface(ifname);
@@ -424,6 +434,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		const char *mac = blobmsg_name(cattr);
 		if (!mac || !*mac)
 			continue;
+		post_assoc(cc->iface, mac);
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		if (!client_rrm_capable(c[C_RRM]))
@@ -471,7 +482,9 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 #define BFD_STATE_UP 3
 
 struct bfd_session {
-	struct sockaddr_in peer;
+	struct sockaddr_storage peer;
+	socklen_t peerlen;
+	int family;
 	uint32_t local_disc;
 	uint32_t remote_disc;
 	uint8_t remote_state;
@@ -485,8 +498,10 @@ struct bfd_session {
 
 static struct bfd_session g_bfd[BFD_MAX_SESSIONS];
 static int g_bfd_count;
-static int g_bfd_fd = -1;
-static struct uloop_fd g_bfd_ufd;
+static int g_bfd_fd4 = -1;
+static int g_bfd_fd6 = -1;
+static struct uloop_fd g_bfd_ufd4;
+static struct uloop_fd g_bfd_ufd6;
 static uint32_t g_bfd_disc_seq;
 
 static uint32_t get_be32(const uint8_t *p)
@@ -510,6 +525,17 @@ static const char *bfd_state_name(uint8_t st)
 	}
 }
 
+static void bfd_peer_string(const struct bfd_session *s, char *out, size_t outlen)
+{
+	if (s->family == AF_INET6) {
+		const struct sockaddr_in6 *p = (const struct sockaddr_in6 *)&s->peer;
+		inet_ntop(AF_INET6, &p->sin6_addr, out, outlen);
+	} else {
+		const struct sockaddr_in *p = (const struct sockaddr_in *)&s->peer;
+		inet_ntop(AF_INET, &p->sin_addr, out, outlen);
+	}
+}
+
 static void bfd_send(struct bfd_session *s, bool final)
 {
 	uint8_t pkt[24];
@@ -523,7 +549,9 @@ static void bfd_send(struct bfd_session *s, bool final)
 	put_be32(&pkt[12], 300000);
 	put_be32(&pkt[16], 300000);
 	put_be32(&pkt[20], 0);
-	sendto(g_bfd_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, sizeof(s->peer));
+	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
+	if (fd >= 0)
+		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);
 	s->next_tx_ms = now_ms() + 300;
 }
 
@@ -571,22 +599,27 @@ static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 {
 	if (s->local_state == new_state)
 		return;
-	char ip[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &s->peer.sin_addr, ip, sizeof(ip));
+	char ip[INET6_ADDRSTRLEN];
+	bfd_peer_string(s, ip, sizeof(ip));
 	fprintf(stderr, "bfd peer %s state %s -> %s\n", ip,
 		bfd_state_name(s->local_state), bfd_state_name(new_state));
 	s->local_state = new_state;
 	/* Gate the l2tun dual-peer source-MAC hash on BFD liveness. */
 	l2tun_update_peer_active(ip, new_state == BFD_STATE_UP);
+	post_bfd_state(ip, new_state == BFD_STATE_UP);
 }
 
 static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 {
+	(void)events;
 	uint8_t pkt[128];
-	struct sockaddr_in src;
+	struct sockaddr_storage src;
 	socklen_t slen = sizeof(src);
+	int fd = u->fd;
 	for (;;) {
-		ssize_t n = recvfrom(g_bfd_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &slen);
+		slen = sizeof(src);
+		memset(&src, 0, sizeof(src));
+		ssize_t n = recvfrom(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &slen);
 		if (n < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				break;
@@ -609,7 +642,9 @@ static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 		bool poll = pkt[1] & 0x20;
 		struct bfd_session *s = NULL;
 		for (int i = 0; i < g_bfd_count; i++) {
-			if (g_bfd[i].peer.sin_addr.s_addr == src.sin_addr.s_addr) {
+			if (g_bfd[i].family == src.ss_family &&
+			    g_bfd[i].peerlen == slen &&
+			    !memcmp(&g_bfd[i].peer, &src, slen)) {
 				s = &g_bfd[i];
 				break;
 			}
@@ -619,8 +654,13 @@ static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 				continue;
 			s = &g_bfd[g_bfd_count++];
 			memset(s, 0, sizeof(*s));
-			s->peer = src;
-			s->peer.sin_port = htons(3784);
+			memcpy(&s->peer, &src, slen);
+			s->peerlen = slen;
+			s->family = src.ss_family;
+			if (src.ss_family == AF_INET6)
+				((struct sockaddr_in6 *)&s->peer)->sin6_port = htons(3784);
+			else
+				((struct sockaddr_in *)&s->peer)->sin_port = htons(3784);
 			s->local_disc = ++g_bfd_disc_seq;
 			if (!s->local_disc) s->local_disc = ++g_bfd_disc_seq;
 			s->local_state = BFD_STATE_DOWN;
@@ -672,32 +712,60 @@ static void bfd_tick(void)
 	}
 }
 
+static int bfd_open(int family)
+{
+	int fd = socket(family, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		fprintf(stderr, "bfd socket failed: %s\n", strerror(errno));
+		return -1;
+	}
+	int flags = fcntl(fd, F_GETFL, 0);
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	int ttl = 255;
+	if (family == AF_INET6) {
+		int v6only = 1;
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+		setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof(ttl));
+		struct sockaddr_in6 addr = {0};
+		addr.sin6_family = AF_INET6;
+		addr.sin6_addr = in6addr_any;
+		addr.sin6_port = htons(3784);
+		if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			fprintf(stderr, "bfd bind 3784 (v6) failed: %s\n", strerror(errno));
+			close(fd);
+			return -1;
+		}
+	} else {
+		setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+		struct sockaddr_in addr = {0};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_ANY);
+		addr.sin_port = htons(3784);
+		if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			fprintf(stderr, "bfd bind 3784 failed: %s\n", strerror(errno));
+			close(fd);
+			return -1;
+		}
+	}
+	return fd;
+}
+
 static void bfd_init(void)
 {
 	if (!g_cfg.bfd_enabled)
 		return;
-	g_bfd_fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (g_bfd_fd < 0) {
-		fprintf(stderr, "bfd socket failed: %s\n", strerror(errno));
-		return;
+	g_bfd_fd4 = bfd_open(AF_INET);
+	if (g_bfd_fd4 >= 0) {
+		g_bfd_ufd4.fd = g_bfd_fd4;
+		g_bfd_ufd4.cb = bfd_recv_cb;
+		uloop_fd_add(&g_bfd_ufd4, ULOOP_READ);
 	}
-	int flags = fcntl(g_bfd_fd, F_GETFL, 0);
-	fcntl(g_bfd_fd, F_SETFL, flags | O_NONBLOCK);
-	int ttl = 255;
-	setsockopt(g_bfd_fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
-	struct sockaddr_in addr = {0};
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	addr.sin_port = htons(3784);
-	if (bind(g_bfd_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		fprintf(stderr, "bfd bind 3784 failed: %s\n", strerror(errno));
-		close(g_bfd_fd);
-		g_bfd_fd = -1;
-		return;
+	g_bfd_fd6 = bfd_open(AF_INET6);
+	if (g_bfd_fd6 >= 0) {
+		g_bfd_ufd6.fd = g_bfd_fd6;
+		g_bfd_ufd6.cb = bfd_recv_cb;
+		uloop_fd_add(&g_bfd_ufd6, ULOOP_READ);
 	}
-	g_bfd_ufd.fd = g_bfd_fd;
-	g_bfd_ufd.cb = bfd_recv_cb;
-	uloop_fd_add(&g_bfd_ufd, ULOOP_READ);
 }
 
 
@@ -1123,6 +1191,88 @@ static void reassert_tunnel_mode(void)
 	// re-learn through the new devices.
 	(void)system("nft flush flowtable inet fw4 ft 2>/dev/null;"
 		     "nft flush flowtable 2>/dev/null");
+}
+
+static int ifname_vlan(const char *ifname)
+{
+	if (!ifname || !*ifname)
+		return -1;
+	FILE *f = fopen("/etc/wifictl/bss.runtime", "r");
+	if (!f)
+		return -1;
+	char line[512];
+	int vlan = -1;
+	while (fgets(line, sizeof(line), f)) {
+		char name[64];
+		int vid = -1;
+		if (sscanf(line, "%63s %d", name, &vid) == 2 && !strcmp(name, ifname)) {
+			vlan = vid;
+			break;
+		}
+	}
+	fclose(f);
+	return vlan;
+}
+
+static void post_assoc(const char *ifname, const char *mac)
+{
+	if (!ifname || !mac || !*mac)
+		return;
+	static struct { char mac[18]; time_t last; } seen[128];
+	static int seen_n;
+	time_t now = time(NULL);
+	bool skip = false;
+	for (int i = 0; i < seen_n; i++) {
+		if (!strcasecmp(seen[i].mac, mac)) {
+			if (now - seen[i].last < 300) {
+				skip = true;
+			} else {
+				seen[i].last = now;
+			}
+			break;
+		}
+	}
+	if (skip)
+		return;
+	if (seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
+		snprintf(seen[seen_n].mac, sizeof(seen[seen_n].mac), "%s", mac);
+		seen[seen_n].last = now;
+		seen_n++;
+	}
+	int vlan = ifname_vlan(ifname);
+	if (vlan < 0)
+		return;
+	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
+	char body[256];
+	int n = snprintf(body, sizeof(body),
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\"}", mac, vlan, band);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t len = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/client",
+					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		if (resp) {
+			free(resp);
+			return;
+		}
+	}
+}
+
+static void post_bfd_state(const char *ip, bool up)
+{
+	char body[256];
+	int n = snprintf(body, sizeof(body), "{\"peer\":\"%s\",\"up\":%s}",
+			 ip, up ? "true" : "false");
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t len = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/bfd",
+					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		if (resp)
+			free(resp);
+	}
 }
 
 /// Extract the controller host from an https://[v6]:port/... or

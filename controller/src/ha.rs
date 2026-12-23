@@ -479,6 +479,26 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     })
 }
 
+/// Extract the link-layer MAC from a DHCPv6 Client Identifier DUID.
+/// Supports DUID-LLT (type 1) and DUID-LL (type 3) with Ethernet hwtype 1.
+pub fn dhcpv6_client_mac(cid: &[u8]) -> Option<[u8; 6]> {
+    if cid.len() >= 14 && u16::from_be_bytes([cid[0], cid[1]]) == 1
+        && u16::from_be_bytes([cid[2], cid[3]]) == 1
+    {
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&cid[8..14]);
+        return Some(mac);
+    }
+    if cid.len() >= 10 && u16::from_be_bytes([cid[0], cid[1]]) == 3
+        && u16::from_be_bytes([cid[2], cid[3]]) == 1
+    {
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&cid[4..10]);
+        return Some(mac);
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DhcpV6Message {
     pub msg_type: u8,
@@ -827,6 +847,14 @@ mod tests {
         assert!(parse_mac("not-a-mac").is_err());
         assert!(parse_arp_request(&[0u8; 10]).is_none());
         assert!(parse_nd_ns(&[0u8; 10]).is_none());
+        assert_eq!(
+            dhcpv6_client_mac(&[0, 1, 0, 1, 0, 0, 0, 0, 0x02, 0, 0, 0, 0, 0x10]),
+            Some([0x02, 0, 0, 0, 0, 0x10])
+        );
+        assert_eq!(
+            dhcpv6_client_mac(&[0, 3, 0, 1, 0x02, 0, 0, 0, 0, 0x11]),
+            Some([0x02, 0, 0, 0, 0, 0x11])
+        );
         assert!(parse_dhcpv4(&[0u8; 10]).is_none());
         assert!(parse_dhcpv6(&[0u8; 10]).is_none());
     }

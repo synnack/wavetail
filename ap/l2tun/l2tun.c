@@ -335,6 +335,16 @@ static ssize_t peer_show_common(struct device *d, int idx, char *buf)
 	spin_lock_irqsave(&priv->lock, flags);
 	p = priv->peer[idx];
 	spin_unlock_irqrestore(&priv->lock, flags);
+	if (p.ip_ver == 6)
+		return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u dstip=%pI6c\n",
+				  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
+				  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
+				  p.ip_ver, p.key, p.vni, &p.dst_ip);
+	if (p.ip_ver == 4)
+		return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u dstip=%pI4\n",
+				  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
+				  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
+				  p.ip_ver, p.key, p.vni, &p.dst_ip);
 	return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u\n",
 			  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
 			  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",

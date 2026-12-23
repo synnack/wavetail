@@ -8,8 +8,9 @@
 //! - unknown-unicast / BUM drop policy
 
 use crate::ha::{
-    self, build_arp_reply, build_nd_na, parse_arp_request, parse_dhcpv4, parse_dhcpv6,
-    parse_nd_ns, parse_ra_frame, RaCache, RaCacheEntry, RaRelayScheduler, UpstreamDecision,
+    self, build_arp_reply, build_nd_na, dhcpv6_client_mac, parse_arp_request, parse_dhcpv4,
+    parse_dhcpv6, parse_nd_ns, parse_ra_frame, RaCache, RaCacheEntry, RaRelayScheduler,
+    UpstreamDecision,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
@@ -23,14 +24,24 @@ pub struct ClientBinding {
     pub vlan: Option<u16>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientOwnership {
+    pub mac: [u8; 6],
+    pub ap: String,
+    pub owner: String,
+    pub vlan: Option<u16>,
+}
+
 #[derive(Debug)]
 pub struct ProxyEngine {
     pub local_controller: String,
     pub controllers: Vec<String>,
     by_ip: HashMap<IpAddr, ClientBinding>,
     by_mac: HashMap<[u8; 6], ClientBinding>,
+    owners: HashMap<[u8; 6], ClientOwnership>,
     known_macs: HashSet<[u8; 6]>,
     upstream_healthy: HashMap<String, bool>,
+    tunnel_healthy: HashMap<(String, String), bool>,
     pub ra_cache: RaCache,
     pub ra_scheduler: RaRelayScheduler,
 }
@@ -42,15 +53,17 @@ impl ProxyEngine {
             controllers,
             by_ip: HashMap::new(),
             by_mac: HashMap::new(),
+            owners: HashMap::new(),
             known_macs: HashSet::new(),
             upstream_healthy: HashMap::new(),
+            tunnel_healthy: HashMap::new(),
             ra_cache: RaCache::default(),
             ra_scheduler: RaRelayScheduler::new(ra_interval_ms),
         }
     }
 
     /// Refresh bindings, controller topology, client ownership, and upstream
-    /// health from the shared StateStore.
+    /// health from the client-scoped index of the shared StateStore.
     pub fn sync_from_store(&mut self, store: &crate::StateStore) {
         let now = crate::now_ms();
         if let Some(v) = store.get(
@@ -63,8 +76,9 @@ impl ProxyEngine {
                 }
             }
         }
-        let snap = store.snapshot(now);
-        self.upstream_healthy.clear();
+        let snap = store.client_snapshot(now);
+        let mut upstream = HashMap::new();
+        let mut tunnel = HashMap::new();
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
         let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
         for u in &snap {
@@ -72,16 +86,23 @@ impl ProxyEngine {
                 if field == "uplink" {
                     if let Some(id) = client.strip_prefix("controller:") {
                         if let Some(h) = u.value.as_bool() {
-                            self.upstream_healthy.insert(id.to_string(), h);
+                            upstream.insert(id.to_string(), h);
                         }
                     }
-                } else if field == "pair" {
-                    if let Some(ap) = client.strip_prefix("ap:") {
+                } else if let Some(ap) = client.strip_prefix("ap:") {
+                    if field == "pair" {
                         if let Ok(p) = serde_json::from_value::<Vec<String>>(u.value.clone()) {
                             pairs.insert(ap.to_string(), p);
                         }
+                    } else if let Some(ctl) = field.strip_prefix("bfd:") {
+                        if let Some(h) = u.value.as_bool() {
+                            tunnel.insert((ap.to_string(), ctl.to_string()), h);
+                        }
                     }
-                } else if matches!(field.as_str(), "ipv4" | "ipv6" | "ap" | "owner" | "vlan") {
+                } else if matches!(
+                    field.as_str(),
+                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan"
+                ) {
                     clients
                         .entry(client.clone())
                         .or_default()
@@ -89,20 +110,16 @@ impl ProxyEngine {
                 }
             }
         }
-        let old_macs: Vec<[u8; 6]> = self.by_mac.keys().copied().collect();
-        self.by_ip.clear();
-        self.by_mac.clear();
-        self.known_macs.clear();
-        for mac_s in old_macs {
-            self.ra_scheduler.remove(&mac_s);
-        }
+        self.upstream_healthy = upstream;
+        self.tunnel_healthy = tunnel;
+
+        let mut new_by_ip = HashMap::new();
+        let mut new_by_mac = HashMap::new();
+        let mut new_owners = HashMap::new();
+        let mut new_known = HashSet::new();
+        let mut ra_regs = Vec::new();
         for (mac_s, fields) in clients {
             let Ok(mac) = ha::parse_mac(&mac_s) else { continue };
-            let ip = fields
-                .get("ipv4")
-                .or_else(|| fields.get("ipv6"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<IpAddr>().ok());
             let ap = fields.get("ap").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let owner = fields
                 .get("owner")
@@ -113,12 +130,43 @@ impl ProxyEngine {
                         .get(&ap)
                         .and_then(|p| ha::select_owner(p, &mac_s).ok().map(|s| s.to_string()))
                 });
-            let (Some(ip), Some(owner)) = (ip, owner) else { continue };
-            let vlan = fields.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok());
-            self.register_client(ClientBinding { mac, ip, ap, owner, vlan });
-            if let Some(vlan) = vlan {
-                self.ra_scheduler.ensure_registered(mac, vlan, now);
+            let Some(owner) = owner else { continue };
+            let vlan = fields
+                .get("vlan")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u16::try_from(v).ok());
+            let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan };
+            new_owners.insert(mac, own);
+            new_known.insert(mac);
+            let mut ips = Vec::new();
+            for f in ["ipv4", "ipv6"] {
+                if let Some(ip) = fields.get(f).and_then(|v| v.as_str()).and_then(|s| s.parse::<IpAddr>().ok()) {
+                    ips.push(ip);
+                }
             }
+            for ip in ips {
+                let b = ClientBinding { mac, ip, ap: ap.clone(), owner: owner.clone(), vlan };
+                new_by_ip.insert(ip, b.clone());
+                new_by_mac.insert(mac, b);
+            }
+            if let Some(vlan) = vlan {
+                ra_regs.push((mac, vlan));
+            }
+        }
+        // Remove RA scheduler entries for clients that disappeared, and
+        // ensure still-known clients stay registered without resetting timers.
+        let old_owners: Vec<[u8; 6]> = self.owners.keys().copied().collect();
+        for mac in old_owners {
+            if !new_owners.contains_key(&mac) {
+                self.ra_scheduler.remove(&mac);
+            }
+        }
+        self.by_ip = new_by_ip;
+        self.by_mac = new_by_mac;
+        self.owners = new_owners;
+        self.known_macs = new_known;
+        for (mac, vlan) in ra_regs {
+            self.ra_scheduler.ensure_registered(mac, vlan, now);
         }
     }
 
@@ -126,8 +174,19 @@ impl ProxyEngine {
         self.upstream_healthy.insert(controller.to_string(), healthy);
     }
 
+    pub fn set_tunnel_health(&mut self, ap: &str, controller: &str, healthy: bool) {
+        self.tunnel_healthy.insert((ap.to_string(), controller.to_string()), healthy);
+    }
+
     pub fn register_client(&mut self, binding: ClientBinding) {
+        let own = ClientOwnership {
+            mac: binding.mac,
+            ap: binding.ap.clone(),
+            owner: binding.owner.clone(),
+            vlan: binding.vlan,
+        };
         self.known_macs.insert(binding.mac);
+        self.owners.insert(binding.mac, own);
         self.by_mac.insert(binding.mac, binding.clone());
         self.by_ip.insert(binding.ip, binding);
     }
@@ -136,6 +195,7 @@ impl ProxyEngine {
         if let Some(b) = self.by_mac.remove(mac) {
             self.by_ip.remove(&b.ip);
         }
+        self.owners.remove(mac);
         self.known_macs.remove(mac);
         self.ra_scheduler.remove(mac);
     }
@@ -148,24 +208,85 @@ impl ProxyEngine {
         self.by_mac.get(mac)
     }
 
+    pub fn owner_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientOwnership> {
+        self.owners.get(mac)
+    }
+
     pub fn is_known_unicast(&self, dst: [u8; 6]) -> bool {
         ha::should_deliver_l2(dst, &self.known_macs)
+    }
+
+    fn controller_healthy_for_ap(&self, controller: &str, ap: &str) -> bool {
+        self.upstream_healthy.get(controller).copied().unwrap_or(true)
+            && self
+                .tunnel_healthy
+                .get(&(ap.to_string(), controller.to_string()))
+                .copied()
+                .unwrap_or(true)
     }
 
     pub fn upstream_decision(&self, owner: &str) -> UpstreamDecision {
         ha::choose_upstream_proxy(owner, &self.controllers, &self.upstream_healthy)
     }
 
+    pub fn upstream_decision_for_ap(&self, owner: &str, ap: &str) -> UpstreamDecision {
+        if self.controller_healthy_for_ap(owner, ap) {
+            return UpstreamDecision::Local;
+        }
+        let mut candidates: Vec<&String> = self
+            .controllers
+            .iter()
+            .filter(|c| {
+                c.as_str() != owner && self.controller_healthy_for_ap(c, ap)
+            })
+            .collect();
+        candidates.sort();
+        match candidates.first() {
+            Some(c) => UpstreamDecision::ForwardVia((*c).clone()),
+            None => UpstreamDecision::Unavailable,
+        }
+    }
+
     /// True when this controller is responsible for answering wired
     /// ProxyARP/ND requests for the client: either the client owner with a
-    /// healthy uplink, or the healthy upstream proxy taking over during an
-    /// owner-uplink outage.
+    /// healthy uplink and AP tunnel, or a healthy upstream proxy taking over
+    /// during an owner-uplink/tunnel outage.
     pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
-        match self.upstream_decision(&client.owner) {
+        if !self
+            .tunnel_healthy
+            .get(&(client.ap.clone(), self.local_controller.clone()))
+            .copied()
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        match self.upstream_decision_for_ap(&client.owner, &client.ap) {
             UpstreamDecision::Local => client.owner == self.local_controller,
             UpstreamDecision::ForwardVia(c) => c == self.local_controller,
             UpstreamDecision::Unavailable => false,
         }
+    }
+
+    fn should_proxy_owner(&self, own: &ClientOwnership) -> bool {
+        if !self
+            .tunnel_healthy
+            .get(&(own.ap.clone(), self.local_controller.clone()))
+            .copied()
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        match self.upstream_decision_for_ap(&own.owner, &own.ap) {
+            UpstreamDecision::Local => own.owner == self.local_controller,
+            UpstreamDecision::ForwardVia(c) => c == self.local_controller,
+            UpstreamDecision::Unavailable => false,
+        }
+    }
+
+    /// Ownership decision for a MAC, or None when the client is not in the
+    /// association/binding table yet.
+    pub fn should_proxy_mac(&self, mac: &[u8; 6]) -> Option<bool> {
+        self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
 
     /// Handle an incoming Ethernet ARP request and optionally return a
@@ -214,40 +335,34 @@ impl ProxyEngine {
         self.ra_scheduler.register(mac, vlan, now_ms);
     }
 
+    pub fn ensure_ra_for_client(&mut self, mac: [u8; 6], vlan: u16, now_ms: u64) {
+        self.ra_scheduler.ensure_registered(mac, vlan, now_ms);
+    }
+
     /// Emit due exact-copy unicast RA frames (client MAC, Ethernet frame).
     pub fn poll_ra(&mut self, now_ms: u64) -> Vec<([u8; 6], Vec<u8>)> {
         self.ra_cache.prune(now_ms);
         self.ra_scheduler.poll(now_ms, &self.ra_cache)
     }
 
-    /// True if a DHCPv4 DISCOVER/REQUEST or DHCPv6 Solicit is from a known
-    /// client that this controller owns/should proxy.
+    /// True if a DHCPv4 DISCOVER/REQUEST is from a known client that this
+    /// controller owns/should proxy.
     pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv4(frame) else { return false };
         if !matches!(msg.msg_type, Some(1) | Some(3)) {
             return false;
         }
-        self.client_for_mac(&msg.client_mac)
-            .map(|c| self.should_proxy_client(c))
-            .unwrap_or(false)
+        self.should_proxy_mac(&msg.client_mac).unwrap_or(false)
     }
 
     pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv6(frame) else { return false };
-        if msg.msg_type != 1 && msg.msg_type != 3 {
+        if !matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
             return false;
         }
         let Some(cid) = msg.client_id else { return false };
-        // DUID-LL (type 3) embeds the 6-byte MAC after type+hardware type.
-        if cid.len() >= 10 && u16::from_be_bytes([cid[0], cid[1]]) == 3 && u16::from_be_bytes([cid[2], cid[3]]) == 1 {
-            let mut mac = [0u8; 6];
-            mac.copy_from_slice(&cid[4..10]);
-            return self
-                .client_for_mac(&mac)
-                .map(|c| self.should_proxy_client(c))
-                .unwrap_or(false);
-        }
-        false
+        let Some(mac) = dhcpv6_client_mac(&cid) else { return false };
+        self.should_proxy_mac(&mac).unwrap_or(false)
     }
 }
 
@@ -453,5 +568,67 @@ mod tests {
         assert!(e.should_proxy_client(b));
         assert!(e.handle_arp(&arp_req([0x02, 0, 0, 0, 0, 0xaa], [10, 0, 0, 1], [10, 0, 0, 20])).is_some());
         assert_eq!(e.upstream_decision("controller0"), UpstreamDecision::ForwardVia("controller1".into()));
+    }
+
+    #[test]
+    fn ownership_without_ip_and_tunnel_health_failover() {
+        let store = crate::StateStore::new("controller0");
+        store.set_local(
+            crate::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "vlan".into() },
+            serde_json::json!(100),
+            None,
+        );
+        let mut e = ProxyEngine::new("controller0", vec![], 1000);
+        e.sync_from_store(&store);
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        assert_eq!(e.should_proxy_mac(&mac), Some(true));
+        assert!(e.is_known_unicast(mac));
+        // Owner AP tunnel/BFD down: peer takes over proxy responsibility.
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() },
+            serde_json::json!(false),
+            None,
+        );
+        let mut peer = ProxyEngine::new("controller1", vec![], 1000);
+        peer.sync_from_store(&store);
+        assert_eq!(peer.should_proxy_mac(&mac), Some(true));
+        e.sync_from_store(&store);
+        assert_eq!(e.should_proxy_mac(&mac), Some(false));
+    }
+
+    #[test]
+    fn client_snapshot_ignores_unrelated_state_updates() {
+        let store = crate::StateStore::new("controller0");
+        let before = store.client_mutation_seq();
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "telemetry".into() },
+            serde_json::json!({"noise": 1}),
+            None,
+        );
+        assert_eq!(store.client_mutation_seq(), before);
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() },
+            serde_json::json!(true),
+            None,
+        );
+        assert!(store.client_mutation_seq() > before);
+        assert!(store.client_snapshot(crate::now_ms()).iter().any(|u| {
+            matches!(&u.key, crate::StateKey::UserField { field, .. } if field.starts_with("bfd:"))
+        }));
     }
 }

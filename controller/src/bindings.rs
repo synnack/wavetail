@@ -158,6 +158,7 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(src.contains("NF_STOLEN"), "direct decap must consume outer packet");
     assert!(src.contains("l2tun_deliver"), "decapsulated frame delivery missing");
     assert!(src.contains("dev_attr_inject"), "raw direct inject attribute missing");
+    assert!(src.contains("dstip=%pI4") && src.contains("dstip=%pI6c"), "l2tun peer must expose dstip for BFD gating");
     assert!(!src.contains("mtk_hnat"), "fast path must stay mainline-friendly");
     let script = include_str!("../../ap/tunnel-setup.sh");
     assert!(script.contains("l2tun_available"), "tunnel-setup must probe l2tun");
@@ -316,6 +317,13 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("delete wireless.%s.proxy_arp"), "stale hostapd proxy_arp cleanup missing");
     assert!(src.contains("strstr(line, \"dstip=\")"), "l2tun peer IP matching missing");
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
+    assert!(src.contains("post_bfd_state"), "BFD state must be reported to controller");
+    assert!(src.contains("post_assoc"), "AP association must be reported for DHCP ownership");
+    assert!(src.contains("/v1/agent/client"), "client association endpoint missing");
+    assert!(src.contains("/v1/agent/bfd"), "BFD health endpoint missing");
+    assert!(src.contains("bfd_open(AF_INET6)"), "IPv6 BFD socket missing");
+    assert!(src.contains("IPV6_V6ONLY"), "dual-stack BFD v6 socket must be v6only");
+    assert!(src.contains("IPV6_UNICAST_HOPS"), "IPv6 BFD hop limit missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
     assert!(src.contains("hostport[0] == '['"), "bracketed IPv6 URL parse missing");
 }

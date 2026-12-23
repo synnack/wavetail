@@ -66,16 +66,17 @@ fn client_relevant_key(key: &StateKey) -> bool {
             if client == "ha" || client.starts_with("controller:") {
                 return true;
             }
-            if let Some(ap) = client.strip_prefix("ap:") {
-                let _ = ap;
-                return matches!(field.as_str(), "endpoint" | "fleet" | "pair") || field.starts_with("profile:");
+            if client.starts_with("ap:") {
+                return matches!(field.as_str(), "endpoint" | "fleet" | "pair")
+                    || field.starts_with("profile:")
+                    || field.starts_with("bfd:");
             }
             let is_mac = client.split(':').count() == 6
                 && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
             is_mac
                 && matches!(
                     field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
+                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
                 )
         }
         StateKey::Pmk { .. } => false,
@@ -92,6 +93,7 @@ pub struct StateStore {
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     client_mutation_seq: AtomicU64,
+    client_entries: DashMap<StateKey, StoredValue>,
 }
 
 impl StateStore {
@@ -104,6 +106,7 @@ impl StateStore {
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             client_mutation_seq: AtomicU64::new(0),
+            client_entries: DashMap::new(),
         }
     }
 
@@ -157,6 +160,14 @@ impl StateStore {
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
             if client_relevant_key(&update.key) {
+                self.client_entries.insert(
+                    update.key.clone(),
+                    StoredValue {
+                        value: update.value.clone(),
+                        version: update.version.clone(),
+                        expires_at_ms: update.expires_at_ms,
+                    },
+                );
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -201,6 +212,26 @@ impl StateStore {
         })
     }
 
+    /// Snapshot only client/proxy/AP relevant entries. This keeps the proxy
+    /// slow path off the full telemetry/PMK state map at fleet scale.
+    pub fn client_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
+        let mut out = Vec::new();
+        for entry in self.client_entries.iter() {
+            if let Some(exp) = entry.expires_at_ms {
+                if exp <= at_ms {
+                    continue;
+                }
+            }
+            out.push(StateUpdate {
+                key: entry.key().clone(),
+                value: entry.value.clone(),
+                version: entry.version.clone(),
+                expires_at_ms: entry.expires_at_ms,
+            });
+        }
+        out
+    }
+
     /// Return and remove expired entries. Called periodically by the controller.
     pub fn expire(&self, at_ms: u64) -> usize {
         let keys: Vec<StateKey> = self
@@ -211,6 +242,10 @@ impl StateStore {
             .collect();
         for k in &keys {
             self.map.remove(k);
+            if client_relevant_key(k) {
+                self.client_entries.remove(k);
+                self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
         }
         keys.len()
     }

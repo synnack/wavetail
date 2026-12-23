@@ -8,9 +8,9 @@
 use crate::ha;
 use crate::proxy::ProxyEngine;
 use crate::StateStore;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::fd::RawFd;
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -261,15 +261,430 @@ fn icmpv6_type(frame: &[u8]) -> Option<u8> {
     Some(frame[base + 40])
 }
 
-fn worker(
-    store: Arc<StateStore>,
-    iface: String,
-    engine: Arc<Mutex<ProxyEngine>>,
-) {
-    let Some(idx) = ifindex(&iface) else {
-        return;
+
+fn bridge_port_vlan(port: &str) -> u16 {
+    let out = std::process::Command::new("bridge")
+        .args(["vlan", "show", "dev", port])
+        .output()
+        .ok();
+    let Some(out) = out else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines().skip(1) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() >= 3 && toks[0] == port && toks[2] == "PVID" {
+            if let Ok(v) = toks[1].parse::<u16>() {
+                return v & 0x0fff;
+            }
+        }
+    }
+    0
+}
+
+fn is_wired_port(name: &str) -> bool {
+    !(name.starts_with("vxlan")
+        || name.starts_with("gre-")
+        || name.starts_with("split")
+        || name.starts_with("l2tun"))
+}
+
+fn bridge_ports() -> Vec<(String, u16, bool)> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net/br100/brif") else {
+        return Vec::new();
     };
-    let Some(fd) = open_packet_socket(idx) else {
+    let mut out = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let vlan = bridge_port_vlan(&name);
+        out.push((name.clone(), vlan, is_wired_port(&name)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn build_wired_map() -> HashMap<u16, String> {
+    let mut map = HashMap::new();
+    for (name, vlan, wired) in bridge_ports() {
+        if wired && vlan != 0 {
+            map.entry(vlan).or_insert(name);
+        }
+    }
+    map
+}
+
+fn frame_vlan(frame: &[u8], default_vlan: u16) -> u16 {
+    let v = vlan_from_frame(frame);
+    if v != 0 { v } else { default_vlan }
+}
+
+fn strip_outer_vlan(frame: &[u8]) -> Vec<u8> {
+    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
+        let mut out = Vec::with_capacity(frame.len() - 4);
+        out.extend_from_slice(&frame[0..12]);
+        out.extend_from_slice(&frame[16..]);
+        out
+    } else {
+        frame.to_vec()
+    }
+}
+
+fn open_send_socket() -> Option<RawFd> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            (ETH_P_ALL.to_be() as i32) & 0xffff,
+        )
+    };
+    (fd >= 0).then_some(fd)
+}
+
+#[derive(Clone, Debug)]
+struct PendingClient {
+    iface: String,
+    client_link_local: Option<[u8; 16]>,
+}
+
+#[derive(Debug)]
+struct ProxyShared {
+    send_fd: RawFd,
+    wired_by_vlan: HashMap<u16, String>,
+    pending_v4: HashMap<[u8; 6], PendingClient>,
+    pending_v6: HashMap<Vec<u8>, PendingClient>,
+    client_ifaces: HashMap<[u8; 6], String>,
+}
+
+impl ProxyShared {
+    fn new(send_fd: RawFd) -> Self {
+        Self {
+            send_fd,
+            wired_by_vlan: build_wired_map(),
+            pending_v4: HashMap::new(),
+            pending_v6: HashMap::new(),
+            client_ifaces: HashMap::new(),
+        }
+    }
+    fn send_to_iface(&self, iface: &str, frame: &[u8]) {
+        if let Some(idx) = ifindex(iface) {
+            send_frame(self.send_fd, idx, frame);
+        }
+    }
+}
+
+fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
+    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
+        18
+    } else {
+        14
+    };
+    if frame.len() < base + 20 {
+        return None;
+    }
+    let ip = &frame[base..];
+    if ip[0] >> 4 != 4 || ip[9] != 17 {
+        return None;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 {
+        return None;
+    }
+    let udp = &ip[ihl..];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    Some((&udp[8..], sport, dport))
+}
+
+fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
+    let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
+        18
+    } else {
+        14
+    };
+    if frame.len() < base + 40 + 8 {
+        return None;
+    }
+    let ip = &frame[base..];
+    if ip[0] >> 4 != 6 || ip[6] != 17 {
+        return None;
+    }
+    let udp = &ip[40..];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    let mut src = [0u8; 16];
+    src.copy_from_slice(&ip[8..24]);
+    Some((&udp[8..], sport, dport, src))
+}
+
+fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in [src.as_slice(), dst.as_slice()].iter() {
+        for w in chunk.chunks_exact(2) {
+            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+        }
+    }
+    let len = udp.len() as u32;
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    sum += 17;
+    let mut i = 0;
+    while i + 1 < udp.len() {
+        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < udp.len() {
+        sum += (udp[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let out = !(sum as u16);
+    if out == 0 { 0xffff } else { out }
+}
+
+fn rewrite_dhcpv4_reply(frame: &[u8], client_mac: [u8; 6]) -> Option<Vec<u8>> {
+    let mut out = strip_outer_vlan(frame);
+    if out.len() < 14 {
+        return None;
+    }
+    out[0..6].copy_from_slice(&client_mac);
+    Some(out)
+}
+
+fn rewrite_dhcpv6_reply(
+    frame: &[u8],
+    client_mac: [u8; 6],
+    client_link_local: [u8; 16],
+) -> Option<Vec<u8>> {
+    let mut out = strip_outer_vlan(frame);
+    if out.len() < 14 + 40 + 8 {
+        return None;
+    }
+    out[0..6].copy_from_slice(&client_mac);
+    let ip = &mut out[14..];
+    if ip[0] >> 4 != 6 || ip[6] != 17 {
+        return None;
+    }
+    let mut src = [0u8; 16];
+    src.copy_from_slice(&ip[8..24]);
+    ip[24..40].copy_from_slice(&client_link_local);
+    let udp_len = u16::from_be_bytes([ip[40 + 4], ip[40 + 5]]) as usize;
+    if udp_len < 8 || ip.len() < 40 + udp_len {
+        return None;
+    }
+    ip[40 + 6] = 0;
+    ip[40 + 7] = 0;
+    let csum = {
+        let udp = &ip[40..40 + udp_len];
+        udp6_checksum(&src, &client_link_local, udp)
+    };
+    ip[40 + 6..40 + 8].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
+}
+
+fn is_server_dhcpv6_type(t: u8) -> bool {
+    matches!(t, 2 | 7 | 8 | 9 | 10 | 13)
+}
+
+fn is_client_dhcpv6_type(t: u8) -> bool {
+    matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
+}
+
+fn handle_tunnel_frame(
+    iface: &str,
+    vlan: u16,
+    frame: &[u8],
+    now: u64,
+    engine: &Arc<Mutex<ProxyEngine>>,
+    shared: &Arc<Mutex<ProxyShared>>,
+    reply_fd: RawFd,
+) {
+    let clean = strip_outer_vlan(frame);
+    let ethertype = if clean.len() >= 14 {
+        u16::from_be_bytes([clean[12], clean[13]])
+    } else {
+        0
+    };
+    if ethertype == ETH_P_ARP {
+        let reply = engine.lock().unwrap().handle_arp(&clean);
+        if let Some(reply) = reply {
+            send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+        }
+        return;
+    }
+    if ethertype != ETH_P_IPV6 && ethertype != 0x0800 {
+        return;
+    }
+    if ethertype == 0x0800 {
+        if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
+            if sport == 68 && dport == 67 {
+                let Some(msg) = ha::parse_dhcpv4(&clean) else { return };
+                if msg.op != 1 {
+                    return;
+                }
+                let owned = engine.lock().unwrap().should_proxy_mac(&msg.client_mac);
+                if owned == Some(false) {
+                    return;
+                }
+                let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+                if let Some(wired) = wired {
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        sh.pending_v4.insert(
+                            msg.client_mac,
+                            PendingClient { iface: iface.to_string(), client_link_local: None },
+                        );
+                        sh.client_ifaces.insert(msg.client_mac, iface.to_string());
+                    }
+                    let sh = shared.lock().unwrap();
+                    sh.send_to_iface(&wired, &clean);
+                }
+            }
+        }
+        return;
+    }
+    // IPv6
+    if let Some((_payload, sport, dport, src_ll)) = dhcpv6_udp(&clean) {
+        if sport == 546 && dport == 547 {
+            let Some(msg) = ha::parse_dhcpv6(&clean) else { return };
+            if !is_client_dhcpv6_type(msg.msg_type) {
+                return;
+            }
+            if let Some(cid) = msg.client_id.clone() {
+                if let Some(mac) = ha::dhcpv6_client_mac(&cid) {
+                    if engine.lock().unwrap().should_proxy_mac(&mac) == Some(false) {
+                        return;
+                    }
+                    let mut sh = shared.lock().unwrap();
+                    sh.client_ifaces.insert(mac, iface.to_string());
+                }
+                let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+                if let Some(wired) = wired {
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        sh.pending_v6.insert(
+                            cid,
+                            PendingClient {
+                                iface: iface.to_string(),
+                                client_link_local: Some(src_ll),
+                            },
+                        );
+                    }
+                    let sh = shared.lock().unwrap();
+                    sh.send_to_iface(&wired, &clean);
+                }
+            }
+        }
+        return;
+    }
+    // RS/RA/NS/NA
+    if icmpv6_type(&clean).is_none() {
+        return;
+    }
+    let (ns_reply, rs_reply) = {
+        let mut eng = engine.lock().unwrap();
+        let ns = eng.handle_nd_ns(&clean);
+        let mut rs = None;
+        if ns.is_none() {
+            if icmpv6_type(&clean) == Some(133) && clean.len() >= 20 {
+                let mut client_mac = [0u8; 6];
+                client_mac.copy_from_slice(&clean[6..12]);
+                let mut entries = eng.ra_cache.for_vlan(vlan, now);
+                if entries.is_empty() {
+                    entries = eng.ra_cache.for_vlan(0, now);
+                }
+                if let Some(entry) = entries.into_iter().next() {
+                    rs = Some(entry.unicast_frame_for(client_mac));
+                }
+                eng.ensure_ra_for_client(client_mac, vlan, now);
+            } else if icmpv6_type(&clean) == Some(134) {
+                eng.observe_ra(&clean, vlan, now);
+            }
+        }
+        (ns, rs)
+    };
+    if let Some(reply) = ns_reply {
+        send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+    } else if let Some(reply) = rs_reply {
+        send_frame(reply_fd, ifindex(iface).unwrap_or(0), &reply);
+    }
+    // Track client interface for periodic RA delivery.
+    if clean.len() >= 12 {
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&clean[6..12]);
+        if icmpv6_type(&clean) == Some(133) {
+            shared.lock().unwrap().client_ifaces.insert(mac, iface.to_string());
+        }
+    }
+}
+
+fn handle_wired_frame(
+    vlan: u16,
+    frame: &[u8],
+    now: u64,
+    engine: &Arc<Mutex<ProxyEngine>>,
+    shared: &Arc<Mutex<ProxyShared>>,
+) {
+    let clean = strip_outer_vlan(frame);
+    let ethertype = if clean.len() >= 14 {
+        u16::from_be_bytes([clean[12], clean[13]])
+    } else {
+        0
+    };
+    if ethertype == 0x0800 {
+        if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
+            if sport == 67 && dport == 68 {
+                let Some(msg) = ha::parse_dhcpv4(&clean) else { return };
+                if msg.op != 2 {
+                    return;
+                }
+                let pending = shared.lock().unwrap().pending_v4.get(&msg.client_mac).cloned();
+                if let Some(p) = pending {
+                    if let Some(reply) = rewrite_dhcpv4_reply(&clean, msg.client_mac) {
+                        let sh = shared.lock().unwrap();
+                        sh.send_to_iface(&p.iface, &reply);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if ethertype == ETH_P_IPV6 {
+        if let Some((_payload, sport, dport, _src)) = dhcpv6_udp(&clean) {
+            if sport == 547 && dport == 546 {
+                let Some(msg) = ha::parse_dhcpv6(&clean) else { return };
+                if !is_server_dhcpv6_type(msg.msg_type) {
+                    return;
+                }
+                let Some(cid) = msg.client_id.clone() else { return };
+                let pending = shared.lock().unwrap().pending_v6.get(&cid).cloned();
+                if let Some(p) = pending {
+                    if let (Some(ll), Some(mac)) = (p.client_link_local, ha::dhcpv6_client_mac(&cid)) {
+                        if let Some(reply) = rewrite_dhcpv6_reply(&clean, mac, ll) {
+                            let sh = shared.lock().unwrap();
+                            sh.send_to_iface(&p.iface, &reply);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if icmpv6_type(&clean) == Some(134) {
+            engine.lock().unwrap().observe_ra(&clean, vlan, now);
+        }
+    }
+}
+
+fn worker(
+    iface: String,
+    ifindex: i32,
+    port_vlan: u16,
+    is_wired: bool,
+    engine: Arc<Mutex<ProxyEngine>>,
+    shared: Arc<Mutex<ProxyShared>>,
+) {
+    let Some(fd) = open_packet_socket(ifindex) else {
         eprintln!("proxy: cannot open AF_PACKET on '{iface}'");
         return;
     };
@@ -292,72 +707,39 @@ fn worker(
                 &mut slen,
             )
         };
-        if n <= 0 || sll.sll_pkttype == libc::PACKET_OUTGOING {
+        if n <= 0 {
+            continue;
+        }
+        if !is_wired && sll.sll_pkttype == libc::PACKET_OUTGOING {
             continue;
         }
         let frame = &buf[..n as usize];
-        let ethertype = if frame.len() >= 14 {
-            u16::from_be_bytes([frame[12], frame[13]])
-        } else {
-            0
-        };
+        let vlan = frame_vlan(frame, port_vlan);
         let now = crate::now_ms();
-        if ethertype == ETH_P_ARP {
-            let reply = engine.lock().unwrap().handle_arp(frame);
-            if let Some(reply) = reply {
-                send_frame(fd, idx, &reply);
-            }
-        } else if ethertype == ETH_P_IPV6 {
-            let (ns_reply, rs_reply) = {
-                let mut eng = engine.lock().unwrap();
-                let ns = eng.handle_nd_ns(frame);
-                let mut rs = None;
-                if ns.is_none() {
-                    if icmpv6_type(frame) == Some(133) && frame.len() >= 20 {
-                        let vlan = vlan_from_frame(frame);
-                        if let Some(entry) = eng.ra_cache.for_vlan(vlan, now).into_iter().next() {
-                            let mut client_mac = [0u8; 6];
-                            client_mac.copy_from_slice(&frame[6..12]);
-                            rs = Some(entry.unicast_frame_for(client_mac));
-                        }
-                    } else {
-                        let vlan = vlan_from_frame(frame);
-                        eng.observe_ra(frame, vlan, now);
-                    }
-                }
-                (ns, rs)
-            };
-            if let Some(reply) = ns_reply {
-                send_frame(fd, idx, &reply);
-            } else if let Some(reply) = rs_reply {
-                send_frame(fd, idx, &reply);
-            }
+        if is_wired {
+            handle_wired_frame(vlan, frame, now, &engine, &shared);
+        } else {
+            handle_tunnel_frame(&iface, vlan, frame, now, &engine, &shared, fd);
         }
-        let _ = &store;
     }
 }
 
-/// Emit due exact-copy RAs toward wireless clients via br100.
-fn ra_sender(engine: Arc<Mutex<ProxyEngine>>) {
+/// Emit due exact-copy RAs toward wireless clients via their tunnel port.
+fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
     loop {
-        let Some(idx) = ifindex("br100") else {
-            std::thread::sleep(Duration::from_millis(250));
-            continue;
+        let due = {
+            let mut eng = engine.lock().unwrap();
+            eng.poll_ra(crate::now_ms())
         };
-        let Some(fd) = open_packet_socket(idx) else {
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        };
-        loop {
-            let due = {
-                let mut eng = engine.lock().unwrap();
-                eng.poll_ra(crate::now_ms())
-            };
-            for (_client, frame) in due {
-                send_frame(fd, idx, &frame);
+        if !due.is_empty() {
+            let sh = shared.lock().unwrap();
+            for (client, frame) in due {
+                if let Some(iface) = sh.client_ifaces.get(&client) {
+                    sh.send_to_iface(iface, &frame);
+                }
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -367,11 +749,17 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         Vec::new(),
         200_000,
     )));
+    let Some(send_fd) = open_send_socket() else {
+        eprintln!("proxy: cannot open raw send socket");
+        return;
+    };
+    let shared = Arc::new(Mutex::new(ProxyShared::new(send_fd)));
     {
         let e = engine.clone();
+        let sh = shared.clone();
         let _ = std::thread::Builder::new()
             .name("proxy-ra-sender".into())
-            .spawn(move || ra_sender(e));
+            .spawn(move || ra_sender(e, sh));
     }
     let mut spawned: HashSet<String> = HashSet::new();
     let mut last_seq = u64::MAX;
@@ -381,18 +769,19 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
             engine.lock().unwrap().sync_from_store(&store);
             last_seq = seq;
         }
-        if let Ok(entries) = std::fs::read_dir("/sys/class/net/br100/brif") {
-            for ent in entries.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.is_empty() || !spawned.insert(name.clone()) {
-                    continue;
-                }
-                let store = store.clone();
-                let engine = engine.clone();
-                let _ = std::thread::Builder::new()
-                    .name(format!("proxy-{name}"))
-                    .spawn(move || worker(store, name, engine));
+        let wired = build_wired_map();
+        shared.lock().unwrap().wired_by_vlan = wired;
+        for (name, vlan, is_wired) in bridge_ports() {
+            if !spawned.insert(name.clone()) {
+                continue;
             }
+            let Some(idx) = ifindex(&name) else { continue };
+            let engine = engine.clone();
+            let shared = shared.clone();
+            let iface = name.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("proxy-{name}"))
+                .spawn(move || worker(iface, idx, vlan, is_wired, engine, shared));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -405,6 +794,7 @@ pub fn spawn(store: Arc<StateStore>, controller_id: String, _ra_interval_ms: u64
         .name("proxy-supervisor".into())
         .spawn(move || supervisor(store, controller_id));
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -522,5 +912,74 @@ mod tests {
         let untagged = vec![0u8; 18];
         assert_eq!(vlan_from_frame(&untagged), 0);
         assert_eq!(vlan_from_frame(&[0u8; 10]), 0);
+    }
+
+    #[test]
+    fn dhcp_proxy_rewrites_replies_unicast_and_checksum() {
+        // DHCPv4 offer: rewrite only Ethernet destination to client MAC.
+        let mut offer = vec![0u8; 14 + 20 + 8 + 240 + 4];
+        offer[0..6].copy_from_slice(&[0xff; 6]);
+        offer[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xaa]);
+        offer[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut offer[14..];
+        ip[0] = 0x45;
+        ip[9] = 17;
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 2;
+        bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x11]);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 2;
+        bootp[243] = 255;
+        let out = rewrite_dhcpv4_reply(&offer, [0x02, 0, 0, 0, 0, 0x11]).unwrap();
+        assert_eq!(&out[0..6], &[0x02, 0, 0, 0, 0, 0x11]);
+        assert_eq!(&out[6..12], &[0x02, 0, 0, 0, 0, 0xaa]);
+
+        // DHCPv6 advertise: rewrite dest IPv6 to client link-local and fix UDP checksum.
+        let mut adv = vec![0u8; 14 + 40 + 8 + 4];
+        adv[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip6 = &mut adv[14..];
+        ip6[0] = 0x60;
+        ip6[6] = 17;
+        ip6[8..24].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        ip6[24..40].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+        let udp6 = &mut ip6[40..];
+        udp6[0..2].copy_from_slice(&547u16.to_be_bytes());
+        udp6[2..4].copy_from_slice(&546u16.to_be_bytes());
+        udp6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        udp6[8] = 2;
+        let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let out = rewrite_dhcpv6_reply(&adv, [0x02, 0, 0, 0, 0, 0x10], ll).unwrap();
+        assert_eq!(&out[0..6], &[0x02, 0, 0, 0, 0, 0x10]);
+        assert_eq!(&out[14 + 24..14 + 40], &ll);
+        let udp = &out[14 + 40..];
+        let mut zero = udp[..12].to_vec();
+        zero[6] = 0;
+        zero[7] = 0;
+        let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(
+            u16::from_be_bytes([udp[6], udp[7]]),
+            udp6_checksum(&src, &ll, &zero)
+        );
+    }
+
+    #[test]
+    fn vlan_strip_and_pvid_helpers() {
+        let mut f = vec![0u8; 64];
+        f[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        f[14..16].copy_from_slice(&100u16.to_be_bytes());
+        f[16..18].copy_from_slice(&0x0806u16.to_be_bytes());
+        let clean = strip_outer_vlan(&f);
+        assert_eq!(clean.len(), 60);
+        assert_eq!(&clean[12..14], &0x0806u16.to_be_bytes());
+        assert_eq!(frame_vlan(&f, 100), 100);
+        let untagged = vec![0u8; 64];
+        assert_eq!(frame_vlan(&untagged, 101), 101);
+        assert!(is_wired_port("tap0"));
+        assert!(!is_wired_port("vxlan100"));
     }
 }
