@@ -84,16 +84,16 @@ ssid-profiles {
         encryption "wpa3"
         vlan 5
         dtim-period 5
-        radius-server "::1"
-        radius-secret "wifictl-upstream-secret"
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
     }
     ssid-profile "dev-eap-gre-2g" {
         ssid "wifictl-eap-gre-2g"
         encryption "wpa3"
         vlan 102
         dtim-period 5
-        radius-server "::1"
-        radius-secret "wifictl-upstream-secret"
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
     }
 
     ssid-profile "dev-local-5g" {
@@ -129,16 +129,16 @@ ssid-profiles {
         encryption "wpa3"
         vlan 5
         dtim-period 5
-        radius-server "::1"
-        radius-secret "wifictl-upstream-secret"
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
     }
     ssid-profile "dev-eap-gre-5g" {
         ssid "wifictl-eap-gre-5g"
         encryption "wpa3"
         vlan 102
         dtim-period 5
-        radius-server "::1"
-        radius-secret "wifictl-upstream-secret"
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
     }
 
     ssid-profile "lab-psk-2g" {

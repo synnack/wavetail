@@ -228,6 +228,9 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     // mt76 which BSSIDs are keyless split-MAC.
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("apply_profiles_multi"), "multi-profile apply missing");
+    assert!(src.contains("auth_server"), "multi-profile RADIUS auth_server apply missing");
+    assert!(src.contains("acct_server"), "multi-profile RADIUS acct_server apply missing");
+    assert!(src.contains("dae_client"), "multi-profile RADIUS DAS apply missing");
     assert!(src.contains("/etc/wifictl/vlans.runtime"), "VLAN runtime file missing");
     assert!(src.contains("/etc/wifictl/bss.runtime"), "BSS runtime file missing");
     assert!(src.contains("/etc/wifictl/bss.sections"), "desired section list missing");

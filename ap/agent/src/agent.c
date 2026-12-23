@@ -1866,6 +1866,17 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *key = json_get_string(pf, "key");
 		const char *tm = json_get_string(pf, "tunnel_mode");
 		const char *country = json_get_string(pf, "country");
+		const char *auth_server = json_get_string(pf, "auth_server");
+		const char *auth_port = json_get_string(pf, "auth_port");
+		const char *auth_secret = json_get_string(pf, "auth_secret");
+		const char *acct_server = json_get_string(pf, "acct_server");
+		const char *acct_port = json_get_string(pf, "acct_port");
+		const char *acct_secret = json_get_string(pf, "acct_secret");
+		const char *dae_client = json_get_string(pf, "dae_client");
+		const char *dae_port = json_get_string(pf, "dae_port");
+		const char *dae_secret = json_get_string(pf, "dae_secret");
+		if (!auth_server) auth_server = json_get_string(pf, "radius_server");
+		if (!auth_secret) auth_secret = json_get_string(pf, "radius_secret");
 		json_object *vlan_o = NULL;
 		int vlan = -1;
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
@@ -1900,10 +1911,46 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
 		}
+		if (auth_server && *auth_server && safe_value(auth_server) &&
+		    (!auth_port || safe_value(auth_port)) &&
+		    (!auth_secret || safe_value(auth_secret))) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.auth_server='%s' && "
+				"uci set wireless.%s.auth_port='%s' && "
+				"uci set wireless.%s.auth_secret='%s'",
+				sec, auth_server, sec, auth_port ? auth_port : "1812",
+				sec, auth_secret ? auth_secret : "");
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s radius auth apply failed\n", sec);
+		}
+		if (acct_server && *acct_server && safe_value(acct_server) &&
+		    (!acct_port || safe_value(acct_port)) &&
+		    (!acct_secret || safe_value(acct_secret))) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.acct_server='%s' && "
+				"uci set wireless.%s.acct_port='%s' && "
+				"uci set wireless.%s.acct_secret='%s'",
+				sec, acct_server, sec, acct_port ? acct_port : "1813",
+				sec, acct_secret ? acct_secret : "");
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s radius acct apply failed\n", sec);
+		}
+		if (dae_client && *dae_client && safe_value(dae_client) &&
+		    (!dae_port || safe_value(dae_port)) &&
+		    (!dae_secret || safe_value(dae_secret))) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.dae_client='%s' && "
+				"uci set wireless.%s.dae_port='%s' && "
+				"uci set wireless.%s.dae_secret='%s'",
+				sec, dae_client, sec, dae_port ? dae_port : "3799",
+				sec, dae_secret ? dae_secret : "");
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s radius dae apply failed\n", sec);
+		}
 		if (country && *country && safe_value(country)) {
 			snprintf(cmd, sizeof(cmd),
-				"uci set wireless.%s.country='%s'; uci set wireless.%s.ieee80211w='0'",
-				device, country, device);
+				"uci set wireless.%s.country='%s'",
+				device, country);
 			(void)system(cmd);
 			char reg[64];
 			snprintf(reg, sizeof(reg), "iw reg set %s 2>/dev/null", country);
@@ -2018,19 +2065,27 @@ static void poll_desired(void)
 				const char *encryption = json_get_string(pf, "encryption");
 				const char *key = json_get_string(pf, "key");
 				const char *country = json_get_string(pf, "country");
-				/* The AP's RADIUS/DAS always points at the controller
-				 * (provisioned once); the profile's radius_server is
-				 * the controller-proxy upstream and never reaches the
-				 * AP. Pass NULL so hostapd keeps its provisioning. */
+				const char *auth_server = json_get_string(pf, "auth_server");
+				const char *auth_port = json_get_string(pf, "auth_port");
+				const char *auth_secret = json_get_string(pf, "auth_secret");
+				const char *acct_server = json_get_string(pf, "acct_server");
+				const char *acct_port = json_get_string(pf, "acct_port");
+				const char *acct_secret = json_get_string(pf, "acct_secret");
+				const char *dae_client = json_get_string(pf, "dae_client");
+				const char *dae_port = json_get_string(pf, "dae_port");
+				const char *dae_secret = json_get_string(pf, "dae_secret");
+				if (!auth_server) auth_server = json_get_string(pf, "radius_server");
+				if (!auth_secret) auth_secret = json_get_string(pf, "radius_secret");
 				bool enabled = true;
 				json_object *en = NULL;
 				if (json_object_object_get_ex(pf, "enabled", &en))
 					enabled = json_object_get_boolean(en);
 				int one = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
 						       encryption ? encryption : "psk2", key ? key : "",
-						       NULL, NULL, NULL,
-						       NULL, NULL, NULL,
-						       NULL, NULL, NULL, country, enabled);
+						       auth_server, auth_port, auth_secret,
+						       acct_server, acct_port, acct_secret,
+						       dae_client, dae_port, dae_secret,
+						       country, enabled);
 				const char *hm = json_get_string(pf, "htmode");
 				const char *dp = json_get_string(pf, "dtim_period");
 				apply_radio_opts(ifaces ? ifaces : "", hm, dp);

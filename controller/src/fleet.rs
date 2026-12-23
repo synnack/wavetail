@@ -1200,6 +1200,15 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             if !profile_cfg.radius_server.is_empty() {
                 p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
                 p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
+                p.insert("auth_server".into(), serde_json::json!(profile_cfg.radius_server));
+                p.insert("auth_port".into(), serde_json::json!("1812"));
+                p.insert("auth_secret".into(), serde_json::json!(profile_cfg.radius_secret));
+                p.insert("acct_server".into(), serde_json::json!(profile_cfg.radius_server));
+                p.insert("acct_port".into(), serde_json::json!("1813"));
+                p.insert("acct_secret".into(), serde_json::json!(profile_cfg.radius_secret));
+                p.insert("dae_client".into(), serde_json::json!(profile_cfg.radius_server));
+                p.insert("dae_port".into(), serde_json::json!("3799"));
+                p.insert("dae_secret".into(), serde_json::json!(profile_cfg.radius_secret));
             }
             p.insert("country".into(), serde_json::json!(resolved.country));
             if let Some(hm) = &binding.htmode {
@@ -1687,8 +1696,8 @@ ap "a2" {
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa3");
             assert_eq!(p.vlan, Some(vlan));
-            assert_eq!(p.radius_server, "::1");
-            assert_eq!(p.radius_secret, "wifictl-upstream-secret");
+            assert_eq!(p.radius_server, "10.255.5.44");
+            assert_eq!(p.radius_secret, "wifictl-ap-secret");
         }
         assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
         let default = fleet.groups.get("default").unwrap();
@@ -1743,8 +1752,17 @@ ap "a2" {
         assert_eq!(eap["ssid"], "wifictl-eap-local-2g");
         assert_eq!(eap["encryption"], "wpa3");
         assert_eq!(eap["key"], "");
-        assert_eq!(eap["radius_server"], "::1");
-        assert_eq!(eap["radius_secret"], "wifictl-upstream-secret");
+        assert_eq!(eap["radius_server"], "10.255.5.44");
+        assert_eq!(eap["radius_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["auth_server"], "10.255.5.44");
+        assert_eq!(eap["auth_port"], "1812");
+        assert_eq!(eap["auth_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["acct_server"], "10.255.5.44");
+        assert_eq!(eap["acct_port"], "1813");
+        assert_eq!(eap["acct_secret"], "wifictl-ap-secret");
+        assert_eq!(eap["dae_client"], "10.255.5.44");
+        assert_eq!(eap["dae_port"], "3799");
+        assert_eq!(eap["dae_secret"], "wifictl-ap-secret");
         assert_eq!(eap["ifname"], "w2v5_1");
         assert_eq!(eap["tunnel_mode"], "local_breakout");
         let eap_gre = store
