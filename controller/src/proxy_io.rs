@@ -604,16 +604,6 @@ pub(crate) fn handle_tunnel_frame(
     if ethertype != ETH_P_IPV6 && ethertype != 0x0800 {
         return;
     }
-    if ethertype == ETH_P_ARP {
-        let reply = engine.lock().unwrap().handle_arp(&clean);
-        if let Some(reply) = reply {
-            let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
-            if let Some(iface) = iface {
-                shared.lock().unwrap().send_to_iface(&iface, &reply);
-            }
-        }
-        return;
-    }
     if ethertype == 0x0800 {
         if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
             if sport == 68 && dport == 67 {
@@ -736,6 +726,16 @@ pub(crate) fn handle_wired_frame(
     } else {
         0
     };
+    if ethertype == ETH_P_ARP {
+        let reply = engine.lock().unwrap().handle_arp(&clean);
+        if let Some(reply) = reply {
+            let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+            if let Some(iface) = iface {
+                shared.lock().unwrap().send_to_iface(&iface, &reply);
+            }
+        }
+        return;
+    }
     if ethertype == 0x0800 {
         if let Some((_payload, sport, dport)) = dhcpv4_udp(&clean) {
             if sport == 67 && dport == 68 {

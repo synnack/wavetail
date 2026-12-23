@@ -513,6 +513,7 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     assert!(c0.client("tun100", 100, &discover).is_empty(), "old owner must stop after roam");
     assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "new owner proxies after roam");
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
+}
 
 #[test]
 fn ra_rs_immediate_and_per_client_timers() {
@@ -608,5 +609,4 @@ fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     let rep = one(&caps, "tun100");
     assert_eq!(&rep[6..12], &mac1);
     assert_eq!(&rep[0..6], &ap_mac);
-}
 }
