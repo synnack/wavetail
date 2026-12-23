@@ -293,11 +293,18 @@ disable_tunnel_learning() {
 }
 
 disable_unknown_unicast_flood() {
-    # Unknown unicast must be dropped before the radio; never let the bridge
-    # flood it to wireless BSS netdevs and waste airtime.
-    for w in /sys/class/net/phy[0-9]*-ap /sys/class/net/wifictl0; do
+    # No generic BUM flooding toward wireless ports on br100: broadcast,
+    # unknown unicast, and multicast must be explicitly proxied/relayed.
+    # Tunnel ports keep flood enabled so a client's broadcast/multicast is
+    # delivered to its controller owner once; local-breakout ports on br-lan
+    # are intentionally left untouched.
+    for w in /sys/class/net/w[0-9]v* /sys/class/net/phy[0-9]*-ap /sys/class/net/wifictl0; do
         [ -e "$w" ] || continue
-        [ -w "$w/brport/unicast_flood" ] && echo 0 > "$w/brport/unicast_flood" 2>/dev/null || true
+        name=$(basename "$w")
+        [ -e "/sys/class/net/br100/brif/$name" ] || continue
+        for f in unicast_flood broadcast_flood multicast_flood; do
+            [ -w "$w/brport/$f" ] && echo 0 > "$w/brport/$f" 2>/dev/null || true
+        done
     done
 }
 

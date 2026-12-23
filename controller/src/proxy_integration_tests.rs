@@ -671,6 +671,15 @@ fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     assert_eq!(&na[6..12], &mac1);
     assert_eq!(na[54], 136);
     assert_eq!(&na[62..78], &target);
+    // Client resolving the upstream router link-local via ProxyND (no
+    // link-local multicast flood): answer with router MAC from RA cache.
+    let ra = ra_frame(router_mac, true);
+    assert!(sim.router(100, &ra).is_empty());
+    let client_ns = ns_frame(mac1, router_ll, router_ll);
+    let caps = sim.client("tun100", 100, &client_ns);
+    let na = one(&caps, "tun100");
+    assert_eq!(&na[6..12], &router_mac);
+    assert_eq!(&na[62..78], &router_ll);
     // Wireless/AP-side ARP request: reply goes back on tunnel port preserving
     // client MAC; AP tunnel-port learning off prevents FDB poisoning.
     let ap_mac = [0x02, 0, 0, 0, 0, 0xaa];
@@ -679,4 +688,25 @@ fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     let rep = one(&caps, "tun100");
     assert_eq!(&rep[6..12], &mac1);
     assert_eq!(&rep[0..6], &ap_mac);
+}
+
+#[test]
+fn unknown_broadcast_and_multicast_are_not_proxied() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.255.100.10"), None);
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let client_mac = mac_bytes("02:00:00:00:00:01");
+    // Generic broadcast/multicast/unknown unicast frames are ignored by the
+    // proxy slow path: no synthesized reply and no broadcast output.
+    for dst in [[0xff; 6], [0x01, 0x00, 0x5e, 0, 0, 1], [0x02, 0, 0, 0, 0, 0xaa]] {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&client_mac);
+        f.extend_from_slice(&0x88b5u16.to_be_bytes());
+        f.extend_from_slice(b"broadcast-not-proxied");
+        assert!(sim.client("tun100", 100, &f).is_empty(), "client BUM must not be answered");
+        assert!(sim.router(100, &f).is_empty(), "wired BUM must not be answered");
+    }
 }

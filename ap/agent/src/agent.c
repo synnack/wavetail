@@ -494,6 +494,7 @@ struct bfd_session {
 	uint32_t remote_rx_usec;
 	uint64_t last_rx_ms;
 	uint64_t next_tx_ms;
+	uint64_t last_report_ms;
 };
 
 static struct bfd_session g_bfd[BFD_MAX_SESSIONS];
@@ -607,6 +608,7 @@ static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 	/* Gate the l2tun dual-peer source-MAC hash on BFD liveness. */
 	l2tun_update_peer_active(ip, new_state == BFD_STATE_UP);
 	post_bfd_state(ip, new_state == BFD_STATE_UP);
+	s->last_report_ms = now_ms();
 }
 
 static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
@@ -709,6 +711,12 @@ static void bfd_tick(void)
 		}
 		if (now >= s->next_tx_ms)
 			bfd_send(s, false);
+		if (s->last_report_ms == 0 || now - s->last_report_ms >= 10000) {
+			char ip[INET6_ADDRSTRLEN];
+			bfd_peer_string(s, ip, sizeof(ip));
+			post_bfd_state(ip, s->local_state == BFD_STATE_UP);
+			s->last_report_ms = now;
+		}
 	}
 }
 

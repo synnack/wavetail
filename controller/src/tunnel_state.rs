@@ -359,8 +359,13 @@ fn disable_bridge_unknown_unicast_flood() {
     };
     for ent in entries.flatten() {
         let port = ent.file_name().to_string_lossy().to_string();
-        let path = format!("/sys/class/net/br100/brif/{port}/unicast_flood");
-        let _ = std::fs::write(path, "0\n");
+        // No generic BUM flooding on the controller bridge: broadcast,
+        // unknown unicast, and multicast are delivered only by explicit
+        // protocol proxies (ARP/ND/DHCP/RA) or known unicast FDB entries.
+        for attr in ["unicast_flood", "broadcast_flood", "multicast_flood"] {
+            let path = format!("/sys/class/net/br100/brif/{port}/{attr}");
+            let _ = std::fs::write(path, "0\n");
+        }
     }
 }
 

@@ -262,6 +262,18 @@ impl RaCache {
         self.by_vlan.retain(|_, v| !v.is_empty());
     }
 
+    /// Find a cached genuine router by its link-local/source IPv6 address.
+    pub fn router_by_ipv6(&self, ipv6: &[u8; 16], now_ms: u64) -> Option<RaCacheEntry> {
+        for list in self.by_vlan.values() {
+            for e in list {
+                if !e.is_expired(now_ms) && &e.router_ipv6 == ipv6 {
+                    return Some(e.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn for_vlan(&self, vlan: u16, now_ms: u64) -> Vec<RaCacheEntry> {
         self.by_vlan
             .get(&vlan)

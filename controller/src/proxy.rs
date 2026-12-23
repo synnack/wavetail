@@ -318,17 +318,27 @@ impl ProxyEngine {
     /// unicast ProxyNA preserving the target's real MAC/IPv6.
     pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let ns = parse_nd_ns(frame)?;
-        let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
-        let client = self.client_for_ip(target)?;
-        if !self.should_proxy_client(client) {
-            return None;
-        }
         let requester_mac = ns.src_mac.unwrap_or_else(|| {
             let mut m = [0u8; 6];
             m.copy_from_slice(&frame[6..12]);
             m
         });
-        Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac))
+        let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
+        if let Some(client) = self.client_for_ip(target) {
+            if !self.should_proxy_client(client) {
+                return None;
+            }
+            return Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac));
+        }
+        // Proxy ND for the genuine upstream router's cached link-local
+        // address so clients can resolve their default router without
+        // link-local multicast flooding.
+        if self.should_proxy_mac(&requester_mac) == Some(false) {
+            return None;
+        }
+        let now = crate::now_ms();
+        let router = self.ra_cache.router_by_ipv6(&ns.target_ipv6, now)?;
+        Some(build_nd_na(&ns.target_ipv6, router.router_mac, &ns.src_ipv6, requester_mac))
     }
 
     /// Snoop a genuine RA from the upstream side; returns the cached entry

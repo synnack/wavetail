@@ -369,6 +369,9 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(script.contains("disable_tunnel_learning"), "tunnel ports must disable FDB learning");
     assert!(script.contains("brport/learning"), "tunnel port learning-off sysfs path missing");
     assert!(script.contains("unicast_flood"), "wireless unknown-unicast drop not applied");
+    assert!(script.contains("broadcast_flood") && script.contains("multicast_flood"),
+            "AP must disable broadcast/multicast flooding toward wireless ports");
+    assert!(script.contains("/sys/class/net/br100/brif/$name"), "AP BUM drop must be scoped to br100 ports");
     assert!(script.contains("ip -6 route get"), "IPv6 underlay route detection missing");
     assert!(script.contains("link_has_remote()"), "IPv6-safe remote matching missing");
     assert!(multi.contains("bridge_port_vlan wifictl0 \"$vid\""), "split-MAC wifictl0 VLAN binding missing");
@@ -402,6 +405,8 @@ fn controller_reconciles_per_vlan_tunnels_at_startup() {
     assert!(ts.contains("split0.vlan"), "split-MAC TAP VLAN state missing");
     assert!(ts.contains("disable_bridge_unknown_unicast_flood"), "controller bridge unknown-unicast drop missing");
     assert!(ts.contains("/sys/class/net/br100/brif"), "bridge port enumeration for unicast_flood missing");
+    assert!(ts.contains("broadcast_flood") && ts.contains("multicast_flood"),
+            "controller bridge must disable broadcast/multicast flooding");
     assert!(ts.contains("vlan_filtering 1"), "controller bridge must be VLAN-aware");
     assert!(!ts.contains("ip -4 addr flush dev br100"), "reconcile must not wipe br100 IPv4");
     let dp = include_str!("../src/dataplane.rs");
