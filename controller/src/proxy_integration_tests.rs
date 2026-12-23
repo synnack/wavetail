@@ -7,7 +7,7 @@
 //! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
 
 use crate::proxy::ProxyEngine;
-use crate::proxy_io::{handle_tunnel_frame, handle_wired_frame, ProxyShared};
+use crate::proxy_io::{handle_tunnel_frame, handle_wired_frame, solicit_missing_vlans, ProxyShared};
 use crate::{StateKey, StateStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -260,6 +260,60 @@ fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+fn set_client_ip(store: &StateStore, mac: &str, ap: &str, vlan: u16, ipv4: Option<&str>, ipv6: Option<&str>) {
+    set_client(store, mac, ap, vlan);
+    if let Some(v) = ipv4 {
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ipv4".into() },
+            serde_json::json!(v),
+            None,
+        );
+    }
+    if let Some(v) = ipv6 {
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ipv6".into() },
+            serde_json::json!(v),
+            None,
+        );
+    }
+}
+
+fn arp_request(sender_mac: [u8; 6], sender_ip: [u8; 4], target_ip: [u8; 4]) -> Vec<u8> {
+    let mut f = vec![0u8; 42];
+    f[0..6].copy_from_slice(&[0xff; 6]);
+    f[6..12].copy_from_slice(&sender_mac);
+    f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    f[14..16].copy_from_slice(&1u16.to_be_bytes());
+    f[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    f[18] = 6;
+    f[19] = 4;
+    f[20..22].copy_from_slice(&1u16.to_be_bytes());
+    f[22..28].copy_from_slice(&sender_mac);
+    f[28..32].copy_from_slice(&sender_ip);
+    f[38..42].copy_from_slice(&target_ip);
+    f
+}
+
+fn ns_frame(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
+    f.extend_from_slice(&src_mac);
+    f.extend_from_slice(&0x86ddu16.to_be_bytes());
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&32u16.to_be_bytes());
+    f.push(58);
+    f.push(255);
+    f.extend_from_slice(&src_ip);
+    f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target[13], target[14], target[15]]);
+    f.push(135);
+    f.push(0);
+    f.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    f.extend_from_slice(&target);
+    f.extend_from_slice(&[1, 1]);
+    f.extend_from_slice(&src_mac);
+    f
+}
+
 fn one(caps: &[(String, Vec<u8>)], iface: &str) -> Vec<u8> {
     let matching: Vec<&(String, Vec<u8>)> = caps.iter().filter(|(i, _)| i == iface).collect();
     assert_eq!(matching.len(), 1, "expected exactly one frame on {iface}, got {caps:?}");
@@ -459,4 +513,100 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     assert!(c0.client("tun100", 100, &discover).is_empty(), "old owner must stop after roam");
     assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "new owner proxies after roam");
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
+
+#[test]
+fn ra_rs_immediate_and_per_client_timers() {
+    let mut e = ProxyEngine::new("controller0", vec!["controller0".into()], 1000);
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let ra = ra_frame(router_mac, true);
+    assert!(e.observe_ra(&ra, 100, 1000));
+    let mac1 = mac_bytes("02:00:00:00:00:01");
+    let mac3 = mac_bytes("02:00:00:00:00:03");
+    e.schedule_ra_for_client(mac1, 100, 1000);
+    e.schedule_ra_for_client(mac3, 100, 1500);
+    // Per-client timer: mac1 is due at 1000, mac3 at 1500; each receives an
+    // exact copy with OtherConfig preserved, independently rescheduled.
+    let due = e.poll_ra(1000);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, mac1);
+    assert_eq!(&due[0].1[14..], &ra[14..]);
+    assert_ne!(due[0].1[14 + 40 + 5] & 0x40, 0);
+    assert!(e.poll_ra(1001).is_empty());
+    let due = e.poll_ra(1500);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, mac3);
+    let due = e.poll_ra(2000);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, mac1);
+    // Expired RA cache stops timer copies.
+    assert!(e.poll_ra(1000 + 1800 * 1000 + 1).is_empty());
+}
+
+#[test]
+fn proxy_start_sends_one_router_solicitation_per_vlan() {
+    let mut shared = ProxyShared::new_sim(HashMap::from([
+        (100u16, "router0".to_string()),
+        (101u16, "router1".to_string()),
+    ]));
+    shared.send_fd = -1;
+    let shared = Arc::new(Mutex::new(shared));
+    let mut solicited = std::collections::HashSet::new();
+    assert_eq!(solicit_missing_vlans(&shared, &mut solicited), 2);
+    let caps = shared.lock().unwrap().take_captured();
+    assert_eq!(caps.len(), 2);
+    for (iface, frame) in &caps {
+        assert!(iface == "router0" || iface == "router1");
+        assert_eq!(frame.len(), 62);
+        assert_eq!(&frame[0..6], &[0x33, 0x33, 0, 0, 0, 2]);
+        assert_eq!(&frame[12..14], &0x86ddu16.to_be_bytes());
+        assert_eq!(frame[14 + 6], 58);
+        assert_eq!(frame[14 + 7], 255);
+        assert_eq!(frame[14 + 40], 133, "must be RS, never an RA");
+        assert_eq!(&frame[14 + 24..14 + 40], &[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    }
+    // Re-running does not re-solicit existing VLANs.
+    assert_eq!(solicit_missing_vlans(&shared, &mut solicited), 0);
+    assert!(shared.lock().unwrap().take_captured().is_empty());
+    // A newly added VLAN gets exactly one solicitation.
+    shared.lock().unwrap().wired_by_vlan.insert(102, "router2".to_string());
+    assert_eq!(solicit_missing_vlans(&shared, &mut solicited), 1);
+    let caps = shared.lock().unwrap().take_captured();
+    assert_eq!(caps.len(), 1);
+    assert_eq!(caps[0].0, "router2");
+}
+
+#[test]
+fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac1 = mac_bytes("02:00:00:00:00:01");
+    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.255.100.10"), Some("2001:db8:100::10"));
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let router_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    // Wired-to-wireless ARP request: reply goes back on wired port preserving
+    // the wireless client's real MAC.
+    let req = arp_request(router_mac, [10, 255, 100, 1], [10, 255, 100, 10]);
+    let caps = sim.router(100, &req);
+    let rep = one(&caps, "router0");
+    assert_eq!(&rep[6..12], &mac1);
+    assert_eq!(&rep[0..6], &router_mac);
+    // Wired-to-wireless ND: NA goes back on wired port preserving client MAC.
+    let target = [0x20, 0x01, 0x0d, 0xb8, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    let ns = ns_frame(router_mac, router_ll, target);
+    let caps = sim.router(100, &ns);
+    let na = one(&caps, "router0");
+    assert_eq!(&na[6..12], &mac1);
+    assert_eq!(na[54], 136);
+    assert_eq!(&na[62..78], &target);
+    // Wireless/AP-side ARP request: reply goes back on tunnel port preserving
+    // client MAC; AP tunnel-port learning off prevents FDB poisoning.
+    let ap_mac = [0x02, 0, 0, 0, 0, 0xaa];
+    let req = arp_request(ap_mac, [10, 255, 100, 43], [10, 255, 100, 10]);
+    let caps = sim.client("tun100", 100, &req);
+    let rep = one(&caps, "tun100");
+    assert_eq!(&rep[6..12], &mac1);
+    assert_eq!(&rep[0..6], &ap_mac);
+}
 }

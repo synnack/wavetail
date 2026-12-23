@@ -366,6 +366,8 @@ fn tunnel_setup_multi_is_vlan_aware() {
     assert!(script.contains("detect_underlay_ip()"), "underlay source address detection missing");
     assert!(script.contains("disable_unknown_unicast_flood()"), "unknown-unicast flood disable helper missing");
     assert!(script.contains("brport/proxyarp"), "local breakout bridge proxyarp missing");
+    assert!(script.contains("disable_tunnel_learning"), "tunnel ports must disable FDB learning");
+    assert!(script.contains("brport/learning"), "tunnel port learning-off sysfs path missing");
     assert!(script.contains("unicast_flood"), "wireless unknown-unicast drop not applied");
     assert!(script.contains("ip -6 route get"), "IPv6 underlay route detection missing");
     assert!(script.contains("link_has_remote()"), "IPv6-safe remote matching missing");

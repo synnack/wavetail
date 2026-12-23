@@ -417,6 +417,51 @@ pub(crate) fn persist_ra(shared: &Arc<Mutex<ProxyShared>>, entry: &ha::RaCacheEn
     }
 }
 
+pub(crate) fn iface_mac(iface: &str) -> [u8; 6] {
+    if let Ok(s) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) {
+        let parts: Vec<&str> = s.trim().split(':').collect();
+        if parts.len() == 6 {
+            let mut mac = [0u8; 6];
+            let mut ok = true;
+            for (i, p) in parts.iter().enumerate() {
+                match u8::from_str_radix(p, 16) {
+                    Ok(b) => mac[i] = b,
+                    Err(_) => { ok = false; break; }
+                }
+            }
+            if ok {
+                return mac;
+            }
+        }
+    }
+    [0x02, 0, 0, 0, 0, 0xfe]
+}
+
+/// Send one Router Solicitation on every wired VLAN port not yet solicited.
+/// Returns the number of new VLANs solicited. Routers answer with normal
+/// multicast RAs which the wired worker caches; we never emit RAs ourselves.
+pub(crate) fn solicit_missing_vlans(
+    shared: &Arc<Mutex<ProxyShared>>,
+    solicited: &mut HashSet<u16>,
+) -> usize {
+    let sh = shared.lock().unwrap();
+    let mut todo: Vec<(u16, String)> = sh
+        .wired_by_vlan
+        .iter()
+        .filter(|(v, _)| !solicited.contains(v))
+        .map(|(v, iface)| (*v, iface.clone()))
+        .collect();
+    todo.sort_by_key(|(v, _)| *v);
+    let mut count = 0;
+    for (vlan, iface) in todo {
+        let frame = ha::build_router_solicitation(iface_mac(&iface));
+        sh.send_to_iface(&iface, &frame);
+        solicited.insert(vlan);
+        count += 1;
+    }
+    count
+}
+
 fn dhcpv4_udp(frame: &[u8]) -> Option<(&[u8], u16, u16)> {
     let base = if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
         18
@@ -557,6 +602,16 @@ pub(crate) fn handle_tunnel_frame(
         return;
     }
     if ethertype != ETH_P_IPV6 && ethertype != 0x0800 {
+        return;
+    }
+    if ethertype == ETH_P_ARP {
+        let reply = engine.lock().unwrap().handle_arp(&clean);
+        if let Some(reply) = reply {
+            let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+            if let Some(iface) = iface {
+                shared.lock().unwrap().send_to_iface(&iface, &reply);
+            }
+        }
         return;
     }
     if ethertype == 0x0800 {
@@ -719,6 +774,16 @@ pub(crate) fn handle_wired_frame(
             }
             return;
         }
+        if icmpv6_type(&clean) == Some(135) {
+            let reply = engine.lock().unwrap().handle_nd_ns(&clean);
+            if let Some(reply) = reply {
+                let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
+                if let Some(iface) = iface {
+                    shared.lock().unwrap().send_to_iface(&iface, &reply);
+                }
+            }
+            return;
+        }
         if icmpv6_type(&clean) == Some(134) {
             let entry = engine.lock().unwrap().observe_ra_entry(&clean, vlan, now);
             if let Some(entry) = entry {
@@ -814,6 +879,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
             .spawn(move || ra_sender(e, sh));
     }
     let mut spawned: HashSet<String> = HashSet::new();
+    let mut solicited_vlans: HashSet<u16> = HashSet::new();
     let mut last_seq = u64::MAX;
     loop {
         let seq = store.client_mutation_seq();
@@ -823,6 +889,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         let wired = build_wired_map();
         shared.lock().unwrap().wired_by_vlan = wired;
+        solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
             if !spawned.insert(name.clone()) {
                 continue;

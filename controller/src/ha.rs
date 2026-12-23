@@ -144,6 +144,33 @@ pub fn should_deliver_l2(
 }
 
 /// Cached genuine Router Advertisement for one VLAN/router.
+/// Build an IPv6 Router Solicitation for a VLAN/wired port. Source IPv6 is
+/// unspecified and no SLLAO is included; the router answers with its normal
+/// multicast RA, which the wired proxy worker snoops into the RA cache.
+pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
+    let src_ip = [0u8; 16];
+    let mut dst_ip = [0u8; 16];
+    dst_ip[0] = 0xff;
+    dst_ip[1] = 0x02;
+    dst_ip[15] = 0x02;
+    let mut icmp = vec![0u8; 8];
+    icmp[0] = 133; // Router Solicitation
+    let csum = icmpv6_checksum(&src_ip, &dst_ip, &icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    let mut out = Vec::with_capacity(14 + 40 + 8);
+    out.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 2]);
+    out.extend_from_slice(&src_mac);
+    out.extend_from_slice(&0x86ddu16.to_be_bytes());
+    out.extend_from_slice(&[0x60, 0, 0, 0]);
+    out.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+    out.push(58);
+    out.push(255);
+    out.extend_from_slice(&src_ip);
+    out.extend_from_slice(&dst_ip);
+    out.extend_from_slice(&icmp);
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaCacheEntry {
     pub vlan: u16,
@@ -812,6 +839,24 @@ mod tests {
         assert_eq!(d6.msg_type, 1);
         assert_eq!(d6.xid, [1, 2, 3]);
         assert_eq!(d6.client_id, Some(vec![0xaa, 0xbb]));
+    }
+
+    #[test]
+    fn router_solicitation_is_valid_and_not_an_ra() {
+        let f = build_router_solicitation([0x02, 0, 0, 0, 0, 0xaa]);
+        assert_eq!(f.len(), 62);
+        assert_eq!(&f[0..6], &[0x33, 0x33, 0, 0, 0, 2]);
+        assert_eq!(&f[12..14], &0x86ddu16.to_be_bytes());
+        assert_eq!(f[14 + 6], 58);
+        assert_eq!(f[14 + 7], 255);
+        assert_eq!(f[14 + 40], 133);
+        let mut zero = f[14 + 40..].to_vec();
+        zero[2] = 0;
+        zero[3] = 0;
+        let src = [0u8; 16];
+        let dst = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let csum = icmpv6_checksum(&src, &dst, &zero);
+        assert_eq!(u16::from_be_bytes([f[14 + 42], f[14 + 43]]), csum);
     }
 
     #[test]

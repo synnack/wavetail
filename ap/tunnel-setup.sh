@@ -281,6 +281,17 @@ bridge_port_vlan() {
     bridge vlan add dev "$port" vid "$vid" pvid untagged 2>/dev/null || true
 }
 
+disable_tunnel_learning() {
+    # Controller ProxyARP/ProxyND replies preserve the wireless client's real
+    # MAC. If the tunnel bridge port learns that source MAC, it overwrites the
+    # client's real wifi-port FDB entry and all subsequent downlink unicast is
+    # sent back into the tunnel (dropped by the bridge). Keep learning off on
+    # tunnel ports; wireless clients are learned on their wifi/BSS ports.
+    for d in /sys/class/net/l2tun* /sys/class/net/vxlan* /sys/class/net/gre*; do
+        [ -w "$d/brport/learning" ] && echo 0 > "$d/brport/learning" 2>/dev/null || true
+    done
+}
+
 disable_unknown_unicast_flood() {
     # Unknown unicast must be dropped before the radio; never let the bridge
     # flood it to wireless BSS netdevs and waste airtime.
@@ -530,6 +541,7 @@ case "$1" in
             fi
         done < /etc/wifictl/bss.runtime
         disable_unknown_unicast_flood
+        disable_tunnel_learning
 
         # Remove stale tunnel devices not in the current VLAN table.
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
@@ -584,6 +596,7 @@ case "$1" in
             /etc/init.d/swanctl start 2>/dev/null || true
         fi
         disable_unknown_unicast_flood
+        disable_tunnel_learning
         ;;
     gre)
         cleanup_extras gre
@@ -624,6 +637,7 @@ case "$1" in
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
         disable_unknown_unicast_flood
+        disable_tunnel_learning
         ;;
     gre-plain)
         cleanup_extras gre
@@ -647,6 +661,7 @@ case "$1" in
         ip link set gre100 mtu 1500 2>/dev/null
         ip link del vxlan100 2>/dev/null
         disable_unknown_unicast_flood
+        disable_tunnel_learning
         ;;
     *)
         echo "usage: $0 {teardown|vxlan|ipsec|gre|gre-plain} ..." >&2
