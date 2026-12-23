@@ -370,6 +370,9 @@ acceptable for the single-controller mode.
 
 ### 4.2 Optional second controller (no witness, active/active forwarding)
 
+> Authoritative locked HA/failover design: `docs/high-availability.md`. Where
+> this section conflicts with that document, the locked design wins.
+
 - **Both controllers forward traffic.** The simple, compatible pattern is
   **per-AP/per-VLAN sharding**: every AP/VLAN has one active controller, and
   the two controllers split the APs/VLANs between them. Both are actively
@@ -751,6 +754,13 @@ controller or that it pushes keys to APs by itself.
   maintenance-window warning before a quick scan of a selected AP (5.9).
 
 ### 5.8 EVPN/VXLAN, active/active forwarding, BFD, BUM drop, client MTU 1500
+
+> Authoritative locked HA/failover/high-density design:
+> `docs/high-availability.md`. In particular, the locked design uses per-client
+> ownership with ProxyARP/ND, DHCP proxy, exact-copy per-client unicast RAs,
+> unknown-unicast drop, and EVPN for unicast ownership/upstream health rather
+> than BUM/ESI-LAG/DF forwarding. Where this section conflicts, the locked
+> design wins.
 
 - **BUM traffic is dropped by default.** Drop broadcast, unknown unicast, and
   multicast at the AP and controller overlay; do not flood/replicate BUM across
@@ -1239,6 +1249,9 @@ Remaining to validate/decide:
   burden; lab validation and runbooks are required before production.
 
 ## 10. High-density feature decisions and remaining gaps
+
+> Locked HA/failover/high-density behavior is specified in
+> `docs/high-availability.md`.
 
 Decisions from the high-density review:
 

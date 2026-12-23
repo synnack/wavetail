@@ -76,6 +76,8 @@ accounting are bounded by TTL/disk limits.
 
 ## Phase 1b - Optional second controller (no witness)
 
+> Locked HA/failover/high-density design: `docs/high-availability.md`.
+
 - Active/active forwarding: both controllers forward client traffic. Start with
   per-AP/per-VLAN sharding across the pair; optionally test anycast VTEP + EVPN
   anycast gateway for per-flow ECMP.
@@ -208,6 +210,8 @@ Acceptance: no client is steered more than once per cooldown; rejected BTM
 requests do not cause disconnect; rollback is a single policy toggle.
 
 ## Phase 7 - EVPN/VXLAN data plane and VPP spike
+
+> Locked HA/failover/high-density design: `docs/high-availability.md`.
 
 - Lab topology: APs -> IPsec/WireGuard -> VXLAN -> controllers/FRR EVPN over
   flat/unmanaged-switch L2 (no switch VLAN/snooping/port-security features).
