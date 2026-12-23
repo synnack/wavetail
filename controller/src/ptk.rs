@@ -3127,12 +3127,17 @@ pub fn handle_eapol(
         // RADIUS-captured PMK keyed by (client, ssid).
         let ssid_and_psk = find_ap_profile(store, ap_cn, iface, now);
 
-        let pmk: [u8; 32] = if let Some((ssid, psk, _enc)) = &ssid_and_psk {
-            // PSK profile: PMK = PBKDF2(psk, ssid). For EAP profiles the
-            // controller RADIUS proxy captured the PMK from MS-MPPE keys.
-            match lookup_radius_pmk(store, &client, ssid, now) {
-                Some(pmk) => pmk,
-                None => pmk_from_psk(psk, ssid),
+        let pmk: [u8; 32] = if let Some((ssid, psk, enc)) = &ssid_and_psk {
+            // PSK profiles must derive the PMK from their own passphrase;
+            // never reuse a stale RADIUS PMK captured for another SSID on
+            // the same client MAC. EAP profiles use the RADIUS MSK/PMK.
+            if enc.contains("psk") && !enc.contains("eap") {
+                pmk_from_psk(psk, ssid)
+            } else {
+                match lookup_radius_pmk(store, &client, ssid, now) {
+                    Some(pmk) => pmk,
+                    None => pmk_from_psk(psk, ssid),
+                }
             }
         } else {
             return Err("no profile for this AP; cannot resolve PMK".into());
@@ -3675,6 +3680,50 @@ mod enterprise_eap_tests {
     fn mixed_wpa2_wpa3_bss_selects_kdf_from_descriptor_version() {
         // Mixed eap-eap2 profile: a WPA2 client uses descriptor v2/SHA1.
         run_handshake("wpa3-mixed", 2, 4, 1, "ccmp");
+    }
+
+    #[test]
+    fn psk_profile_ignores_stale_radius_pmk_for_same_client() {
+        let store = StateStore::new("test");
+        let now = crate::now_ms();
+        let ssid = "wifictl-gre-2g";
+        let psk = "wifictl-lab-test-key";
+        store.set_local(
+            StateKey::UserField {
+                client: "ap:u6plus-01".into(),
+                field: "profile:wifictl_2g_102".into(),
+            },
+            serde_json::json!({
+                "ifaces": "wifictl_2g_102",
+                "ifname": "w2v102",
+                "ssid": ssid,
+                "key": psk,
+                "encryption": "psk2",
+            }),
+            None,
+        );
+        // Stale PMK from an earlier EAP SSID on the same client MAC.
+        store.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: ssid.into() },
+            serde_json::json!({"pmk": hex(&[0x44u8; 32])}),
+            Some(now + 60_000),
+        );
+        let pmk = pmk_from_psk(psk, ssid);
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
+        let r1 = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+                              Some("w2v102")).unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        let ptk = derive_ptk(&pmk, &BSSID, &CLIENT, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let mut m2 = eapol_key(0x0108 | 2, &snonce, &rsn_ie(4, 2));
+        let mic = hmac_sha1_16(&kck, &m2);
+        m2[81..97].copy_from_slice(&mic);
+        let r2 = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+                              Some("w2v102")).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(r2["detail"], "ptk derived and tk stored");
     }
 
     #[test]
