@@ -67,6 +67,7 @@ pub struct StateStore {
     seq: AtomicU64,
     pending: Mutex<VecDeque<StateUpdate>>,
     dirty: AtomicBool,
+    mutation_seq: AtomicU64,
 }
 
 impl StateStore {
@@ -77,6 +78,7 @@ impl StateStore {
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             dirty: AtomicBool::new(false),
+            mutation_seq: AtomicU64::new(0),
         }
     }
 
@@ -128,8 +130,14 @@ impl StateStore {
                 self.pending.lock().unwrap().push_back(update.clone());
             }
             self.dirty.store(true, Ordering::SeqCst);
+            self.mutation_seq.fetch_add(1, Ordering::SeqCst);
         }
         should_apply
+    }
+
+    /// Monotonic counter incremented whenever a state entry changes.
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {

@@ -32,6 +32,163 @@ fn ifindex(name: &str) -> Option<i32> {
     (idx != 0).then_some(idx as i32)
 }
 
+
+const BPF_LD: u16 = 0x00;
+const BPF_LDX: u16 = 0x01;
+const BPF_RET: u16 = 0x06;
+const BPF_JMP: u16 = 0x05;
+const BPF_W: u16 = 0x00;
+const BPF_H: u16 = 0x08;
+const BPF_B: u16 = 0x10;
+const BPF_ABS: u16 = 0x20;
+const BPF_IND: u16 = 0x40;
+const BPF_MSH: u16 = 0xa0;
+const BPF_K: u16 = 0x00;
+const BPF_JA: u16 = 0x00;
+const BPF_JEQ: u16 = 0x10;
+
+struct BpfBuilder {
+    insns: Vec<libc::sock_filter>,
+    labels: std::collections::HashMap<&'static str, usize>,
+    fixups: Vec<(usize, bool, &'static str)>,
+}
+
+impl BpfBuilder {
+    fn new() -> Self {
+        Self { insns: Vec::new(), labels: std::collections::HashMap::new(), fixups: Vec::new() }
+    }
+    fn label(&mut self, name: &'static str) {
+        self.labels.insert(name, self.insns.len());
+    }
+    fn emit(&mut self, code: u16, k: u32) {
+        self.insns.push(libc::sock_filter { code, jt: 0, jf: 0, k });
+    }
+    fn jeq(&mut self, k: u32, jt: Option<&'static str>, jf: Option<&'static str>) {
+        let idx = self.insns.len();
+        self.emit(BPF_JMP | BPF_JEQ | BPF_K, k);
+        if let Some(l) = jt {
+            self.fixups.push((idx, true, l));
+        }
+        if let Some(l) = jf {
+            self.fixups.push((idx, false, l));
+        }
+    }
+    fn ja(&mut self, label: &'static str) {
+        let idx = self.insns.len();
+        self.emit(BPF_JMP | BPF_JA | BPF_K, 0);
+        self.fixups.push((idx, true, label));
+    }
+    fn finish(mut self) -> Vec<libc::sock_filter> {
+        for (idx, is_true, label) in self.fixups.clone() {
+            let target = self.labels[label];
+            let off = target.saturating_sub(idx + 1);
+            assert!(off <= 255, "BPF jump too far to {label}: {off}");
+            if is_true {
+                self.insns[idx].jt = off as u8;
+            } else {
+                self.insns[idx].jf = off as u8;
+            }
+        }
+        self.insns
+    }
+}
+
+/// Kernel-side classic BPF filter so the proxy worker never receives bulk
+/// traffic: only ARP, ICMPv6 RS/RA/NS/NA, and UDP 67/68/546/547/5353.
+fn build_proxy_bpf() -> Vec<libc::sock_filter> {
+    let mut b = BpfBuilder::new();
+    // Ethernet type at offset 12; handle 802.1Q by re-reading at 16.
+    b.emit(BPF_LD | BPF_H | BPF_ABS, 12);
+    b.jeq(0x8100, Some("vlan"), Some("novlan"));
+    b.label("novlan");
+    b.jeq(0x0806, Some("accept"), None);
+    b.jeq(0x86dd, Some("ipv6_novlan"), None);
+    b.jeq(0x0800, Some("ipv4_novlan"), None);
+    b.emit(BPF_RET | BPF_K, 0);
+    b.label("vlan");
+    b.emit(BPF_LD | BPF_H | BPF_ABS, 16);
+    b.jeq(0x0806, Some("accept"), None);
+    b.jeq(0x86dd, Some("ipv6_vlan"), None);
+    b.jeq(0x0800, Some("ipv4_vlan"), None);
+    b.emit(BPF_RET | BPF_K, 0);
+
+    // IPv6: only ICMPv6 (next header 58) types RS/RA/NS/NA, or UDP
+    // 546/547/5353.
+    for (label, base) in [("ipv6_novlan", 14u32), ("ipv6_vlan", 18u32)] {
+        b.label(label);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 6);
+        b.jeq(58, Some(if base == 14 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
+        b.jeq(17, Some(if base == 14 { "udp6_novlan" } else { "udp6_vlan" }), None);
+        b.emit(BPF_RET | BPF_K, 0);
+    }
+    for (label, base) in [("icmp6_novlan", 14u32), ("icmp6_vlan", 18u32)] {
+        b.label(label);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 40);
+        b.jeq(133, Some("accept"), None);
+        b.jeq(134, Some("accept"), None);
+        b.jeq(135, Some("accept"), None);
+        b.jeq(136, Some("accept"), None);
+        b.emit(BPF_RET | BPF_K, 0);
+    }
+    for (label, base) in [("udp6_novlan", 14u32), ("udp6_vlan", 18u32)] {
+        b.label(label);
+        b.emit(BPF_LD | BPF_H | BPF_ABS, base + 40);
+        b.jeq(546, Some("accept"), None);
+        b.jeq(547, Some("accept"), None);
+        b.jeq(5353, Some("accept"), None);
+        b.emit(BPF_LD | BPF_H | BPF_ABS, base + 42);
+        b.jeq(546, Some("accept"), None);
+        b.jeq(547, Some("accept"), None);
+        b.jeq(5353, Some("accept"), None);
+        b.emit(BPF_RET | BPF_K, 0);
+    }
+
+    // IPv4: UDP only, ports 67/68/5353; X = IHL bytes for options support.
+    for (label, base, udp_label) in [
+        ("ipv4_novlan", 14u32, "udp4_novlan"),
+        ("ipv4_vlan", 18u32, "udp4_vlan"),
+    ] {
+        b.label(label);
+        b.emit(BPF_LD | BPF_B | BPF_ABS, base + 9);
+        b.jeq(17, Some(udp_label), None);
+        b.emit(BPF_RET | BPF_K, 0);
+    }
+    for (label, base) in [("udp4_novlan", 14u32), ("udp4_vlan", 18u32)] {
+        b.label(label);
+        b.emit(BPF_LDX | BPF_B | BPF_MSH, base);
+        b.emit(BPF_LD | BPF_H | BPF_IND, base);
+        b.jeq(67, Some("accept"), None);
+        b.jeq(68, Some("accept"), None);
+        b.jeq(5353, Some("accept"), None);
+        b.emit(BPF_LD | BPF_H | BPF_IND, base + 2);
+        b.jeq(67, Some("accept"), None);
+        b.jeq(68, Some("accept"), None);
+        b.jeq(5353, Some("accept"), None);
+        b.emit(BPF_RET | BPF_K, 0);
+    }
+    b.label("accept");
+    b.emit(BPF_RET | BPF_K, 0xffff_ffff);
+    b.finish()
+}
+
+fn attach_proxy_filter(fd: RawFd) -> bool {
+    let filter = build_proxy_bpf();
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr() as *mut libc::sock_filter,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            &prog as *const libc::sock_fprog as *const libc::c_void,
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
 fn open_packet_socket(ifindex: i32) -> Option<RawFd> {
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (ETH_P_ALL.to_be() as i32) & 0xffff) };
     if fd < 0 {
@@ -49,6 +206,11 @@ fn open_packet_socket(ifindex: i32) -> Option<RawFd> {
         )
     };
     if rc != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    if !attach_proxy_filter(fd) {
+        eprintln!("proxy: cannot attach BPF filter on interface");
         unsafe { libc::close(fd) };
         return None;
     }
@@ -93,11 +255,12 @@ fn worker(
     };
     let mut engine = ProxyEngine::new(controller_id, Vec::new(), ra_interval_ms);
     let mut buf = vec![0u8; 4096];
-    let mut last_sync = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_seq = u64::MAX;
     loop {
-        if last_sync.elapsed() >= Duration::from_millis(200) {
+        let seq = store.mutation_seq();
+        if seq != last_seq {
             engine.sync_from_store(&store);
-            last_sync = std::time::Instant::now();
+            last_seq = seq;
         }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
@@ -162,6 +325,87 @@ pub fn spawn(store: Arc<StateStore>, interfaces: Vec<String>, controller_id: Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn eval_bpf(insns: &[libc::sock_filter], frame: &[u8]) -> u32 {
+        let mut a: u32 = 0;
+        let mut x: usize = 0;
+        let mut pc = 0usize;
+        let load = |off: usize, n: usize| -> u32 {
+            if off + n > frame.len() { return 0; }
+            match n {
+                1 => frame[off] as u32,
+                2 => u16::from_be_bytes([frame[off], frame[off + 1]]) as u32,
+                4 => u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]),
+                _ => 0,
+            }
+        };
+        while pc < insns.len() {
+            let i = &insns[pc];
+            match i.code {
+                0x28 => { a = load(i.k as usize, 2); pc += 1; }
+                0x30 => { a = load(i.k as usize, 1); pc += 1; }
+                0x48 => { a = load(i.k as usize + x, 2); pc += 1; }
+                0xb1 => { x = 4 * (load(i.k as usize, 1) as usize & 0xf); pc += 1; }
+                0x15 => { pc += 1 + if a == i.k { i.jt as usize } else { i.jf as usize }; }
+                0x05 => { pc += 1 + i.k as usize; }
+                0x06 => return i.k,
+                other => panic!("unhandled BPF opcode {other:#x}"),
+            }
+        }
+        0
+    }
+
+    fn accepted(frame: &[u8]) -> bool {
+        eval_bpf(&build_proxy_bpf(), frame) != 0
+    }
+
+    fn eth(ethertype: u16) -> Vec<u8> {
+        let mut f = vec![0u8; 64];
+        f[12..14].copy_from_slice(&ethertype.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn proxy_bpf_filter_accepts_only_slow_protocols() {
+        // ARP
+        assert!(accepted(&eth(0x0806)));
+        // IPv6 NS/RA types 135/134; reject TCP and unrelated ICMPv6 types.
+        let mut v6 = eth(0x86dd);
+        v6[20] = 58; // next header
+        v6[54] = 135;
+        assert!(accepted(&v6));
+        v6[54] = 134;
+        assert!(accepted(&v6));
+        v6[54] = 128; // ping
+        assert!(!accepted(&v6));
+        let mut v6_tcp = eth(0x86dd);
+        v6_tcp[20] = 6;
+        assert!(!accepted(&v6_tcp));
+        // IPv6 DHCPv6 / mDNS UDP ports.
+        let mut v6_udp = eth(0x86dd);
+        v6_udp[20] = 17;
+        v6_udp[54..56].copy_from_slice(&547u16.to_be_bytes());
+        assert!(accepted(&v6_udp));
+        v6_udp[54..56].copy_from_slice(&12345u16.to_be_bytes());
+        assert!(!accepted(&v6_udp));
+        // IPv4 UDP DHCP / mDNS; reject TCP.
+        let mut v4 = eth(0x0800);
+        v4[14] = 0x45;
+        v4[23] = 17;
+        v4[34..36].copy_from_slice(&68u16.to_be_bytes());
+        assert!(accepted(&v4));
+        v4[34..36].copy_from_slice(&12345u16.to_be_bytes());
+        v4[36..38].copy_from_slice(&12345u16.to_be_bytes());
+        assert!(!accepted(&v4));
+        v4[23] = 6;
+        assert!(!accepted(&v4));
+        // 802.1Q tagged ARP.
+        let mut tagged = vec![0u8; 64];
+        tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        tagged[16..18].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert!(accepted(&tagged));
+        assert!(!accepted(&eth(0x88b5)));
+    }
 
     #[test]
     fn vlan_tag_is_extracted_from_8021q_frames() {
