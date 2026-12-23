@@ -369,7 +369,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let value = parse_kdl_value(raw);
     let string_props = [
         "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
-        "radius-server", "radius-secret", "mgmt-ip", "floor", "position", "subnet",
+        "radius-server", "radius-secret", "floor", "position", "subnet",
     ];
     let int_props = [
         "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
@@ -1845,7 +1845,6 @@ ap-groups {
 }
 
 ap "ap1" {
-    mgmt-ip "10.0.0.1"
     ap-group "default"
 }
 "#;
@@ -1883,7 +1882,7 @@ ap "ap1" {
     fn validation_rejects_bad_references_and_duplicates() {
         let bad_ref = BASE.replace("ssid \"lab-psk\"", "ssid \"missing\"");
         assert!(parse_fleet_text(&bad_ref).unwrap_err().contains("unknown ssid-profile"));
-        let dup = format!("{BASE}\nap \"ap1\" {{\n    mgmt-ip \"10.0.0.2\"\n}}\n");
+        let dup = format!("{BASE}\nap \"ap1\" {{\n    mtu 9000\n}}\n");
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
         let bad_mode = BASE.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
@@ -1921,7 +1920,6 @@ ap-groups {
 }
 
 ap "ap1" {
-    mgmt-ip "10.0.0.1"
     ap-group "g"
 }
 "#;
@@ -2010,7 +2008,6 @@ ssid-profiles {
         assert!(cmds.contains("set ssid-profile lab-psk ssid lab-ssid"), "{cmds}");
         assert!(cmds.contains("set ap-group default country NL"), "{cmds}");
         assert!(cmds.contains("set ap-group default radio 2g ssid lab-psk"), "{cmds}");
-        assert!(cmds.contains("set ap ap1 mgmt-ip 10.0.0.1"), "{cmds}");
         assert!(cmds.contains("set ap ap1 ap-group default"), "{cmds}");
     }
 
@@ -2019,12 +2016,11 @@ ssid-profiles {
         let fleet = parse_fleet_text(BASE).unwrap();
         let kdl = fleet::render_kdl(&fleet).unwrap();
         assert!(kdl.contains("ap ap1 {"), "{kdl}");
-        assert!(kdl.contains("\n    mgmt-ip "), "{kdl}");
-        assert!(!kdl.contains("mgmt-ip="), "{kdl}");
+        assert!(!kdl.contains("mgmt-ip"), "{kdl}");
         assert!(kdl.contains("\n    ap-group default\n"), "{kdl}");
         // render is stable and parseable
         let reparsed = parse_fleet_text(&kdl).unwrap();
-        assert_eq!(reparsed.aps[0].mgmt_ip, "10.0.0.1");
+        assert_eq!(reparsed.aps[0].groups[0], "default");
     }
 
     #[test]
@@ -2034,7 +2030,7 @@ ssid-profiles {
         assert!(d.contains("-") && d.contains("ssid \"lab-ssid\""));
         assert!(d.contains("+") && d.contains("ssid \"new-ssid\""));
         assert!(d.lines().count() < BASE.lines().count(), "diff should not dump full config: {d}");
-        assert!(!d.contains("mgmt-ip \"10.0.0.1\""));
+        assert!(!d.contains("ap-group \"default\""));
     }
 
     #[test]

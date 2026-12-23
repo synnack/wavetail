@@ -195,7 +195,7 @@
     /etc/init.d/firewall reload 2>/dev/null || true
 
 - name: Collect ap_info JSON from AP (hardware/radio inventory)
-  ansible.builtin.script: "{{ playbook_dir }}/../ap/ap-info.sh {{ hostvars[inventory_hostname].ansible_host }}"
+  ansible.builtin.script: "{{ playbook_dir }}/../ap/ap-info.sh"
   register: ap_info_json
   changed_when: false
 

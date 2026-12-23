@@ -80,6 +80,33 @@ fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
     response(status, &serde_json::json!({"error": msg.into()}))
 }
 
+/// Record the AP's last-seen data-plane endpoint from its authenticated
+/// agent connection. Returns true when the endpoint changed.
+fn record_ap_endpoint(store: &StateStore, cn: &str, ip: IpAddr) -> bool {
+    let key = StateKey::UserField {
+        client: format!("ap:{cn}"),
+        field: "endpoint".into(),
+    };
+    // The API listener is dual-stack ([::]), so IPv4 peers appear as
+    // IPv4-mapped IPv6 addresses; normalize them back to plain IPv4.
+    let ip_s = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| IpAddr::V4(v4))
+            .unwrap_or(ip)
+            .to_string(),
+        _ => ip.to_string(),
+    };
+    let prev = store
+        .get(&key, now_ms())
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
+    if prev.as_deref() == Some(ip_s.as_str()) {
+        return false;
+    }
+    store.set_local(key, serde_json::json!(ip_s), None);
+    true
+}
+
 async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
@@ -548,6 +575,10 @@ async fn handle_conn(
         .and_then(|cert| cert_cn(cert.as_ref()));
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
+    let endpoint_changed = match (cn.as_deref(), peer_ip) {
+        (Some(cn), Some(ip)) if !is_admin => record_ap_endpoint(&store, cn, ip),
+        _ => false,
+    };
     let (response, config_changed) = match read_request(&mut tls).await {
         Ok((method, path, body)) if path == "/v1/admin/reload" && method == "POST" => {
             if !is_admin {
@@ -580,7 +611,7 @@ async fn handle_conn(
         ),
         Err(e) => (error_response("400 Bad Request", e), false),
     };
-    if config_changed && !lan_ip.is_empty() {
+    if (config_changed || endpoint_changed) && !lan_ip.is_empty() {
         let _ = crate::tunnel_state::reconcile(&store, &lan_ip).await;
     }
     let _ = tls.write_all(&response).await;
@@ -724,6 +755,39 @@ mod http_tests {
     }
 
     #[test]
+    fn agent_connection_records_endpoint() {
+        let store = StateStore::new("ctl");
+        let ip: IpAddr = "10.255.5.43".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "u6plus-01", ip));
+        assert!(!record_ap_endpoint(&store, "u6plus-01", ip));
+        let v = store
+            .get(
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v, "10.255.5.43");
+        let ip6: IpAddr = "2001:db8::43".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "u6plus-01", ip6));
+        let v = store
+            .get(
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v, "2001:db8::43");
+        let mapped: IpAddr = "::ffff:10.255.5.44".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "u6plus-01", mapped));
+        let v = store
+            .get(
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v, "10.255.5.44");
+    }
+
+    #[test]
     fn header_case_insensitive_content_length() {
         let raw = b"POST /x HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc";
         let (_, _, body) = parse(raw).unwrap();
@@ -847,7 +911,6 @@ ap-groups {
 }
 
 ap "ap1" {
-    mgmt-ip "10.0.0.1"
     ap-group "g"
 }
 "#;

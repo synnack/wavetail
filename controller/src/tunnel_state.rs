@@ -63,21 +63,26 @@ pub fn discover_devices() -> Vec<TunnelDevice> {
 type DesiredAp = (String, TunnelMode, bool, String, Option<u32>);
 
 fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
-    // Per-AP desired tunnel mode: the AP record carries mgmt_ip + ap_ipsec;
+    // Per-AP desired tunnel mode: the AP record carries ap_ipsec/mtu; the
+    // endpoint comes from the authenticated agent connection (last seen);
     // tunnel_mode comes from the AP's profile entries (per binding iface).
     // If several profiles disagree, the first non-empty wins.
-    let mut aps: std::collections::HashMap<String, (bool, String, Option<u32>)> = std::collections::HashMap::new();
+    let mut aps: std::collections::HashMap<String, (bool, Option<u32>)> = std::collections::HashMap::new();
+    let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
     for update in store.snapshot(0) {
         match &update.key {
             crate::StateKey::UserField { client, field } if field == "fleet" => {
                 let ipsec = update.value.get("ap_ipsec")
                     .and_then(|v| v.as_bool()).unwrap_or(false);
-                let ap_ip = update.value.get("mgmt_ip")
-                    .and_then(|v| v.as_str()).unwrap_or("");
                 let mtu = update.value.get("mtu")
                     .and_then(|v| v.as_u64()).map(|v| v as u32);
-                aps.insert(client.clone(), (ipsec, ap_ip.to_string(), mtu));
+                aps.insert(client.clone(), (ipsec, mtu));
+            }
+            crate::StateKey::UserField { client, field } if field == "endpoint" => {
+                if let Some(ip) = update.value.as_str() {
+                    endpoints.insert(client.clone(), ip.to_string());
+                }
             }
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
                 let mode = update.value.get("tunnel_mode")
@@ -91,7 +96,9 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
         }
     }
     let mut result = Vec::new();
-    for (client, (ipsec, ap_ip, mtu)) in aps {
+    for (client, (ipsec, mtu)) in aps {
+        let Some(ap_ip) = endpoints.get(&client).cloned() else { continue };
+        if ap_ip.is_empty() { continue; }
         // Default when no profile specifies a mode: local_breakout
         let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
         result.push((client, mode, ipsec, ap_ip, mtu));
@@ -214,14 +221,15 @@ struct VlanDesired {
 #[derive(Debug, Clone)]
 struct ApVlans {
     name: String,
-    mgmt_ip: String,
+    endpoint: String,
     ipsec: bool,
     vlans: Vec<VlanDesired>,
 }
 
 fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     let snap = store.snapshot(0);
-    let mut aps: std::collections::HashMap<String, (String, bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
+    let mut aps: std::collections::HashMap<String, (bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
+    let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut vlans: std::collections::HashMap<u16, VlanDesired> = std::collections::HashMap::new();
     for update in snap {
         if let crate::StateKey::UserField { client, field } = &update.key {
@@ -234,30 +242,33 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                         vlans.insert(id, VlanDesired { id, mode, vni, subnet });
                     }
                 }
+            } else if field == "endpoint" {
+                if let Some(ip) = update.value.as_str() {
+                    endpoints.insert(client.clone(), ip.to_string());
+                }
             } else if field == "fleet" {
-                let ip = update.value.get("mgmt_ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ent = aps.entry(client.clone()).or_insert((ip, ipsec, std::collections::HashSet::new()));
-                ent.0 = update.value.get("mgmt_ip").and_then(|v| v.as_str()).unwrap_or(&ent.0).to_string();
-                ent.1 = ipsec;
+                let ent = aps.entry(client.clone()).or_insert((false, std::collections::HashSet::new()));
+                ent.0 = ipsec;
             } else if field.starts_with("profile:") {
                 if let Some(vid) = update.value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
                     if let Some(ent) = aps.get_mut(client) {
-                        ent.2.insert(vid);
+                        ent.1.insert(vid);
                     } else {
-                        aps.insert(client.clone(), (String::new(), false, [vid].into_iter().collect()));
+                        aps.insert(client.clone(), (false, [vid].into_iter().collect()));
                     }
                 }
             }
         }
     }
     let mut out = Vec::new();
-    for (client, (mgmt_ip, ipsec, vids)) in aps {
-        if vids.is_empty() || mgmt_ip.is_empty() { continue; }
+    for (client, (ipsec, vids)) in aps {
+        let endpoint = endpoints.get(&client).cloned().unwrap_or_default();
+        if vids.is_empty() || endpoint.is_empty() { continue; }
         let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|id| vlans.get(&id).cloned()).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
-            out.push(ApVlans { name: client, mgmt_ip, ipsec, vlans: list });
+            out.push(ApVlans { name: client, endpoint, ipsec, vlans: list });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -340,7 +351,7 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
                 // FDB bootstrap entries for APs using this VLAN.
                 for ap in aps {
                     if ap.vlans.iter().any(|x| x.id == *vid) {
-                        run_cmd(&format!("bridge fdb append 00:00:00:00:00:00 dst {} dev {dev} self permanent", ap.mgmt_ip));
+                        run_cmd(&format!("bridge fdb append 00:00:00:00:00:00 dst {} dev {dev} self permanent", ap.endpoint));
                     }
                 }
             }
@@ -348,18 +359,18 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
                 let splitmac = v.mode.is_splitmac();
                 for ap in aps {
                     if !ap.vlans.iter().any(|x| x.id == *vid) { continue; }
-                    let octet = ap.mgmt_ip.rsplit('.').next().unwrap_or("0");
+                    let octet = ap.endpoint.rsplit('.').next().unwrap_or("0");
                     let dev = format!("gre-{octet}-{vid}");
                     want_devices.insert(dev.clone());
                     let exists = std::path::Path::new(&format!("/sys/class/net/{dev}")).exists();
                     let mut ok = false;
                     if exists {
                         let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
-                        ok = good && out.contains(&format!("remote {} ", ap.mgmt_ip));
+                        ok = good && out.contains(&format!("remote {} ", ap.endpoint));
                     }
                     if !ok {
                         run_cmd(&format!("ip link del {dev} 2>/dev/null"));
-                        run_cmd(&format!("ip link add {dev} type gretap local {my_lan_ip} remote {} ikey {vid} okey {vid}", ap.mgmt_ip));
+                        run_cmd(&format!("ip link add {dev} type gretap local {my_lan_ip} remote {} ikey {vid} okey {vid}", ap.endpoint));
                     }
                     if splitmac {
                         run_cmd(&format!("ip link set {dev} nomaster 2>/dev/null"));
@@ -574,7 +585,12 @@ mod tests {
         let store = crate::StateStore::new("test");
         store.set_local(
             crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
-            serde_json::json!({"mgmt_ip":"10.255.5.43","ap_ipsec":false}),
+            serde_json::json!({"ap_ipsec":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+            serde_json::json!("10.255.5.43"),
             None,
         );
         store.set_local(
@@ -589,7 +605,7 @@ mod tests {
         );
         let aps = desired_state_vlans(&store);
         assert_eq!(aps.len(), 1);
-        assert_eq!(aps[0].mgmt_ip, "10.255.5.43");
+        assert_eq!(aps[0].endpoint, "10.255.5.43");
         assert_eq!(aps[0].vlans.len(), 1);
         assert_eq!(aps[0].vlans[0].id, 102);
         assert!(aps[0].vlans[0].mode.is_splitmac());
@@ -600,7 +616,12 @@ mod tests {
         let store = crate::StateStore::new("test");
         store.set_local(
             crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
-            serde_json::json!({"mgmt_ip":"10.255.5.43","ap_ipsec":false}),
+            serde_json::json!({"ap_ipsec":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+            serde_json::json!("10.255.5.43"),
             None,
         );
         for (vid, mode, vni) in [

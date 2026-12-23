@@ -116,7 +116,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &["htmode", "txpower", "channel", "min-rate
 const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
 const GROUP_PROPS: &[&str] = &["country", "ap-ipsec", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
-    "mgmt-ip", "country", "ap-ipsec", "mtu", "floor", "position", "uci", "radio", "ap-group",
+    "country", "ap-ipsec", "mtu", "floor", "position", "uci", "radio", "ap-group",
 ];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
@@ -1667,7 +1667,6 @@ ap-groups {
     }
 }
 ap "ap1" {
-    mgmt-ip "10.0.0.1"
     ap-group "default"
 }
 "#,

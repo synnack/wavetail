@@ -194,7 +194,6 @@ ap-groups {
 }
 
 ap "u6plus-01" {
-    mgmt-ip "10.255.5.43"
     mtu 9000
     ap-ipsec #false
     ap-group "dev-multimode"
@@ -204,13 +203,11 @@ ap "u6plus-01" {
 }
 
 ap "cudy-00" {
-    mgmt-ip "10.255.5.193"
     ap-ipsec #false
     ap-group "default"
 }
 
 ap "cudy-01" {
-    mgmt-ip "10.255.5.194"
     ap-ipsec #false
     ap-group "default"
 }

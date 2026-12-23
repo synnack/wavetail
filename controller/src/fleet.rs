@@ -83,7 +83,6 @@ pub struct GroupConfig {
 #[derive(Debug)]
 pub struct ApConfig {
     pub name: String,
-    pub mgmt_ip: String,
     pub groups: Vec<String>,
     /// Per-AP overrides; None inherits from the AP group.
     pub profiles_2g: Option<Vec<String>>,
@@ -118,7 +117,6 @@ pub struct Binding {
 #[derive(Debug, Clone)]
 pub struct ResolvedAp {
     pub name: String,
-    pub mgmt_ip: String,
     pub country: String,
     pub floor: Option<String>,
     pub position: Option<String>,
@@ -302,7 +300,6 @@ pub fn resolve_ap(
 
     Ok(ResolvedAp {
         name: ap.name.clone(),
-        mgmt_ip: ap.mgmt_ip.clone(),
         country,
         floor: ap.floor.clone(),
         position: ap.position.clone(),
@@ -589,7 +586,6 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
 
 fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let name = node_arg_string(node, 0).ok_or("ap missing name argument")?;
-    let mgmt_ip = node_field_string(node, &["mgmt-ip"]).ok_or("ap missing mgmt-ip")?;
     let ap_ipsec = node_field_bool(node, &["ap-ipsec"])?;
     let mtu = node_field_u32(node, &["mtu"])?;
     let floor = node_field_string(node, &["floor"]);
@@ -610,14 +606,13 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     uci.insert(k, v);
                 }
-                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
+                "radio" | "ap-ipsec" | "mtu" | "floor" | "position" | "country" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
     }
     Ok(ApConfig {
         name,
-        mgmt_ip,
         groups,
         profiles_2g: radios.profiles_2g,
         profiles_5g: radios.profiles_5g,
@@ -928,7 +923,6 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut n = KdlNode::new("ap");
         n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
         let mut ac = KdlDocument::new();
-        push_stmt_str(&mut ac, "mgmt-ip", &ap.mgmt_ip);
         push_stmt_opt_str(&mut ac, "country", &ap.country);
         if let Some(v) = ap.ap_ipsec {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
@@ -1141,7 +1135,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             .and_then(|r| r.basic_rate);
         // Store the fleet-level AP record (identity + effective policy, not hardware)
         let ap_entry = serde_json::json!({
-            "mgmt_ip": ap.mgmt_ip,
             "groups": ap.groups,
             "country": eff_country,
             "ap_ipsec": eff_ipsec,
@@ -1285,7 +1278,6 @@ ap-groups {
 }
 
 ap "test-ap" {
-    mgmt-ip "10.0.0.1"
     ap-group "default"
 }
 "#;
@@ -1387,7 +1379,6 @@ ap-groups {
 }
 
 ap "test-ap" {
-    mgmt-ip "10.0.0.1"
     ap-group "multi"
 }
 "#;
@@ -1421,12 +1412,10 @@ ap-groups {
 }
 
 ap "a1" {
-    mgmt-ip "10.0.0.1"
     ap-group "g"
 }
 
 ap "a2" {
-    mgmt-ip "10.0.0.2"
     ap-group "g"
     mtu 9000
     ap-ipsec #false
@@ -1501,12 +1490,10 @@ ap-groups {
 }
 
 ap "a1" {
-    mgmt-ip "10.0.0.1"
     ap-group "g"
 }
 
 ap "a2" {
-    mgmt-ip "10.0.0.2"
     ap-group "g"
     country "DE"
     radio "5g" {
@@ -1796,7 +1783,7 @@ ap "a2" {
         assert_eq!(psk["ssid"], "lab-ssid");
         // fleet entry stored separately from ap_info
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
-        assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
+        assert_eq!(fleet_entry["groups"], serde_json::json!(["default"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1814,7 +1801,7 @@ ap "a2" {
 
         let now = crate::now_ms();
         let fleet_entry = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
-        assert_eq!(fleet_entry["mgmt_ip"], "10.0.0.1");
+        assert_eq!(fleet_entry["groups"], serde_json::json!(["default"]));
         // No profiles resolved (no discovered radios)
         assert!(store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() }, now).is_none());
 

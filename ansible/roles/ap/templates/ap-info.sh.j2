@@ -18,11 +18,10 @@ for phy in /sys/class/ieee80211/phy*; do
   entry="{\"phy\":\"$p\",\"driver\":\"$driver\",\"device\":\"$devid\",\"channel_mhz\":\"$band\"}"
   if [ -z "$RADIOS" ]; then RADIOS="$entry"; else RADIOS="$RADIOS,$entry"; fi
 done
-printf '{"model":"%s","board":"%s","target":"%s","arch":"%s","mem_kb":%s,"radios":[%s],"mgmt_ip":"%s","floor":null,"position":null,"floorplan_assigned":false}' \
+printf '{"model":"%s","board":"%s","target":"%s","arch":"%s","mem_kb":%s,"radios":[%s],"floor":null,"position":null,"floorplan_assigned":false}' \
   "$(echo "$BOARD" | grep -o '"model": *"[^"]*"' | cut -d'"' -f4)" \
   "$(echo "$BOARD" | grep -o '"board_name": *"[^"]*"' | cut -d'"' -f4)" \
   "$(echo "$BOARD" | grep -o '"target": *"[^"]*"' | cut -d'"' -f4)" \
   "$(grep -m1 'CPU architecture' /proc/cpuinfo | awk -F': ' '{print $2}')" \
   "$MEM_KB" \
-  "$RADIOS" \
-  "{{ hostvars[inventory_hostname].ansible_host }}"
+  "$RADIOS"
