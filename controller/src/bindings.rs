@@ -327,11 +327,38 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(lb.contains("ETH_P_ARP") && lb.contains("ETH_P_IPV6"), "local breakout proxy must use explicit packet sockets");
     assert!(!lb.contains("ETH_P_ALL"), "local breakout proxy must not use generic AF_PACKET sockets");
     assert!(lb.contains("NDA_MASTER"), "local breakout proxy must scope FDB entries to br-lan");
+    assert!(lb.contains("from.nl_pid != 0") && lb.contains("nlmsg_seq"),
+            "local breakout FDB netlink dump must validate source and sequence");
+    assert!(lb.contains("lb_fdb_refresh_throttled") && lb.contains("ensure_source_local"),
+            "local breakout FDB refresh and source learning must be bounded");
+    assert!(lb.contains("LB_MAX_NEG_MACS"), "local breakout negative MAC cache missing");
+    assert!(lb.contains("lb_add_uplink_mac") && lb.contains("lb_mac_is_uplink"),
+            "local breakout uplink MAC tracking missing");
+    assert!(lb.contains("MSG_TRUNC") && lb.contains("NUD_FAILED") &&
+            lb.contains("NLM_F_DUMP_INTR"),
+            "local breakout FDB netlink parsing must handle truncation/state");
+    assert!(lb.contains("LB_ND_RELAY_BUDGET") && lb.contains("dhcp_relay_allowed"),
+            "local breakout relay budgets missing");
+    assert!(!lb.contains("na_relay_allowed"),
+            "client-originated multicast NA must not be rate-limited/relayed");
+    assert!(lb.contains("ensure_lb_sockets") && lb.contains("g_open_attempt_ms"),
+            "local breakout partial socket reopen backoff missing");
     let lbpkt = include_str!("../../ap/agent/src/lb_proxy_pkt.c");
     assert!(lbpkt.contains("lb_build_arp_reply") && lbpkt.contains("lb_build_na"),
             "local breakout ARP/ND proxy reply builders missing");
     assert!(lbpkt.contains("lb_nd_multicast_relay_targets"), "local breakout RA/NA relay missing");
     assert!(lbpkt.contains("lb_parse_dhcp_reply"), "local breakout DHCP broadcast reply relay parser missing");
+    assert!(lbpkt.contains("udp_len - 8"), "DHCP option parser must bound by UDP payload length");
+    assert!(lbpkt.contains("plen > len - (ETH_HLEN + IPV6_HLEN)"),
+            "ND parser must bound by IPv6 payload length");
+    assert!(lbpkt.contains("lb_mac_is_local_wifi(t, mac)"),
+            "binding learning must be restricted to local-breakout wifi MACs");
+    assert!(lbpkt.contains("lb_learn_v4_dhcp"), "trusted DHCP rebind path missing");
+    assert!(lbpkt.contains("LB_MAX_V6_PER_MAC"), "per-MAC IPv6 binding cap missing");
+    assert!(lbpkt.contains("ip6[7] != 255"), "ND hop limit validation missing");
+    assert!(lbpkt.contains("lb_icmp6_checksum(ip6 + 8"), "ND checksum validation missing");
+    assert!(lbpkt.contains("memcmp(sha, buf + 6, 6)"), "ARP Ethernet-source/SHA check missing");
+    assert!(lbpkt.contains("lb_mac_is_uplink"), "RA/DHCP uplink source validation missing");
     assert!(lb.contains("is_broadcast_mac") && lb.contains("lb_parse_dhcp_reply"),
             "local breakout DHCP broadcast reply relay missing");
     let makefile = include_str!("../../ap/agent/Makefile");
@@ -340,6 +367,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     let build_pkg = include_str!("../../ap/build-package.sh");
     assert!(build_pkg.contains("lb_proxy_agent.c") && build_pkg.contains("lb_proxy_pkt.c"),
             "local breakout proxy objects must be in the AP package build");
+    assert!(build_pkg.contains("set -- ") && build_pkg.contains("\"$@\""),
+            "AP package build must preserve multiple source paths safely");
     assert!(!src.contains("set wireless.%s.disable_dgaf='1'"),
             "hostapd DGAF conversion would convert DHCP/NA to all stations");
     assert!(!src.contains("set wireless.%s.na_mcast_to_ucast='1'"),

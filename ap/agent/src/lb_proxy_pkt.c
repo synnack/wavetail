@@ -50,6 +50,8 @@ bool lb_ipv6_valid_unicast(const uint8_t ip6[16])
 		return false;
 	if (ip6[0] == 0xff)
 		return false;
+	if (all_zero(ip6, 15) && ip6[15] == 1) /* ::1 */
+		return false;
 	return true;
 }
 
@@ -102,10 +104,21 @@ static struct lb_binding *find_or_alloc(struct lb_table *t, int family,
 	return b;
 }
 
-void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now)
+#define LB_MAX_V6_PER_MAC 8
+
+static void learn_v4_impl(struct lb_table *t, const uint8_t ip4[4],
+			  const uint8_t mac[6], time_t now, bool allow_rebind)
 {
-	if (!lb_mac_valid_unicast(mac) || !lb_ipv4_valid_unicast(ip4))
+	if (!lb_mac_valid_unicast(mac) || !lb_ipv4_valid_unicast(ip4) ||
+	    !lb_mac_is_local_wifi(t, mac))
 		return;
+	remove_expired(t, now);
+	for (int i = 0; i < t->count; i++) {
+		const struct lb_binding *b = &t->entries[i];
+		if (b->family == AF_INET && !memcmp(b->addr, ip4, 4) &&
+		    memcmp(b->mac, mac, 6) && !allow_rebind)
+			return; /* reject unauthenticated IP->MAC conflict */
+	}
 	/* A client's DHCP lease/IP changed: drop its previous IPv4 binding. */
 	for (int i = 0; i < t->count; ) {
 		struct lb_binding *b = &t->entries[i];
@@ -123,10 +136,50 @@ void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6],
 	b->seen = now;
 }
 
+void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now)
+{
+	learn_v4_impl(t, ip4, mac, now, false);
+}
+
+void lb_learn_v4_dhcp(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now)
+{
+	learn_v4_impl(t, ip4, mac, now, true);
+}
+
 void lb_learn_v6(struct lb_table *t, const uint8_t ip6[16], const uint8_t mac[6], time_t now)
 {
-	if (!lb_mac_valid_unicast(mac) || !lb_ipv6_valid_unicast(ip6))
+	if (!lb_mac_valid_unicast(mac) || !lb_ipv6_valid_unicast(ip6) ||
+	    !lb_mac_is_local_wifi(t, mac))
 		return;
+	remove_expired(t, now);
+	for (int i = 0; i < t->count; i++) {
+		const struct lb_binding *b = &t->entries[i];
+		if (b->family == AF_INET6 && !memcmp(b->addr, ip6, 16) &&
+		    memcmp(b->mac, mac, 6))
+			return; /* reject unauthenticated IP->MAC conflict */
+	}
+	/* Cap IPv6 addresses per MAC so one client cannot exhaust the table. */
+	int mac_v6 = 0, oldest_i = -1;
+	time_t oldest_seen = 0;
+	bool exists = false;
+	for (int i = 0; i < t->count; i++) {
+		const struct lb_binding *b = &t->entries[i];
+		if (b->family != AF_INET6 || memcmp(b->mac, mac, 6))
+			continue;
+		if (!memcmp(b->addr, ip6, 16)) {
+			exists = true;
+			break;
+		}
+		mac_v6++;
+		if (oldest_i < 0 || b->seen < oldest_seen) {
+			oldest_i = i;
+			oldest_seen = b->seen;
+		}
+	}
+	if (!exists && mac_v6 >= LB_MAX_V6_PER_MAC && oldest_i >= 0) {
+		t->entries[oldest_i] = t->entries[t->count - 1];
+		t->count--;
+	}
 	struct lb_binding *b = find_or_alloc(t, AF_INET6, ip6, 16, now);
 	memcpy(b->addr, ip6, 16);
 	memcpy(b->mac, mac, 6);
@@ -176,6 +229,31 @@ bool lb_mac_is_local_wifi(const struct lb_table *t, const uint8_t mac[6])
 {
 	for (int i = 0; i < t->local_mac_count; i++)
 		if (!memcmp(t->local_macs[i], mac, 6))
+			return true;
+	return false;
+}
+
+void lb_clear_uplink_macs(struct lb_table *t)
+{
+	t->uplink_mac_count = 0;
+}
+
+void lb_add_uplink_mac(struct lb_table *t, const uint8_t mac[6])
+{
+	if (!lb_mac_valid_unicast(mac))
+		return;
+	for (int i = 0; i < t->uplink_mac_count; i++)
+		if (!memcmp(t->uplink_macs[i], mac, 6))
+			return;
+	if (t->uplink_mac_count >= LB_MAX_LOCAL_MACS)
+		return;
+	memcpy(t->uplink_macs[t->uplink_mac_count++], mac, 6);
+}
+
+bool lb_mac_is_uplink(const struct lb_table *t, const uint8_t mac[6])
+{
+	for (int i = 0; i < t->uplink_mac_count; i++)
+		if (!memcmp(t->uplink_macs[i], mac, 6))
 			return true;
 	return false;
 }
@@ -280,15 +358,20 @@ bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
 	if (ihl < 20 || len < ETH_HLEN + ihl + 8 + 240)
 		return false;
+	size_t ip_total = rd16(ip + 2);
+	if (ip_total < ihl + 8 + 240 || ip_total > len - ETH_HLEN)
+		return false;
 	if (ip[9] != 17) /* UDP */
 		return false;
-	if (rd16(ip + 6) & 0x1fff) /* fragments */
+	if (!lb_ipv4_valid_unicast(ip + 12)) /* server source address */
+		return false;
+	if (rd16(ip + 6) & 0x3fff) /* fragments (offset or MF) */
 		return false;
 	const uint8_t *udp = ip + ihl;
 	if (rd16(udp) != 67 || rd16(udp + 2) != 68)
 		return false;
 	size_t udp_len = rd16(udp + 4);
-	if (udp_len < 8 + 240 || len < ETH_HLEN + ihl + udp_len)
+	if (udp_len < 8 + 240 || udp_len > ip_total - ihl)
 		return false;
 	const uint8_t *bootp = udp + 8;
 	if (bootp[0] != 2 || bootp[1] != 1 || bootp[2] != 6) /* BOOTREPLY, ethernet */
@@ -298,7 +381,7 @@ bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 		return false;
 	uint8_t mtype = 0;
 	size_t pos = 240;
-	size_t end = 8 + udp_len;
+	size_t end = udp_len - 8; /* BOOTP payload length after the UDP header */
 	while (pos < end) {
 		uint8_t opt = bootp[pos++];
 		if (opt == 0)
@@ -367,7 +450,16 @@ bool lb_parse_nd(const uint8_t *buf, size_t len, uint8_t *type,
 		return false;
 	if (ip6[6] != 58) /* ICMPv6 */
 		return false;
+	if (ip6[7] != 255) /* ND hop limit must be 255 */
+		return false;
+	size_t plen = rd16(ip6 + 4);
+	if (plen < 8 || plen > len - (ETH_HLEN + IPV6_HLEN))
+		return false;
 	const uint8_t *icmp = ip6 + IPV6_HLEN;
+	if (icmp[1] != 0) /* ICMPv6 code must be zero for ND */
+		return false;
+	if (lb_icmp6_checksum(ip6 + 8, ip6 + 24, icmp, plen) != 0)
+		return false;
 	*type = icmp[0];
 	if (eth_src)
 		memcpy(eth_src, buf + 6, 6);
@@ -378,26 +470,24 @@ bool lb_parse_nd(const uint8_t *buf, size_t len, uint8_t *type,
 	if (has_lladdr)
 		*has_lladdr = false;
 	if (*type == 135 || *type == 136) { /* NS / NA */
-		if (len < ETH_HLEN + IPV6_HLEN + 24)
+		if (plen < 24)
 			return false;
 		if (target_ip6)
 			memcpy(target_ip6, icmp + 8, 16);
 		if (has_lladdr && lladdr) {
 			uint8_t want = (*type == 135) ? 1 : 2; /* SLLAO / TLLAO */
-			*has_lladdr = parse_nd_options(icmp + 24,
-						       len - (ETH_HLEN + IPV6_HLEN + 24),
+			*has_lladdr = parse_nd_options(icmp + 24, plen - 24,
 						       want, lladdr);
 		}
 		return true;
 	}
-	if (*type == 134) /* RA: options not needed here */
-		return true;
+	if (*type == 134) { /* RA */
+		return plen >= 16;
+	}
 	if (*type == 133) { /* RS: source LL + SLLAO, no target */
-		if (has_lladdr && lladdr) {
-			*has_lladdr = parse_nd_options(icmp + 8,
-						       len - (ETH_HLEN + IPV6_HLEN + 8),
+		if (has_lladdr && lladdr)
+			*has_lladdr = parse_nd_options(icmp + 8, plen - 8,
 						       1, lladdr);
-		}
 		return true;
 	}
 	return false;
@@ -483,16 +573,42 @@ int lb_nd_multicast_relay_targets(const struct lb_table *t, const uint8_t *buf,
 	if (!(buf[0] & 1)) /* only multicast L2 destinations need relay */
 		return 0;
 	const uint8_t *ip6 = buf + ETH_HLEN;
-	if ((ip6[0] >> 4) != 6 || ip6[6] != 58)
+	if ((ip6[0] >> 4) != 6 || ip6[6] != 58 || ip6[7] != 255)
 		return 0;
-	uint8_t type = ip6[IPV6_HLEN];
+	size_t plen = rd16(ip6 + 4);
+	if (plen < 8 || plen > len - (ETH_HLEN + IPV6_HLEN))
+		return 0;
+	const uint8_t *icmp = ip6 + IPV6_HLEN;
+	if (icmp[1] != 0 || lb_icmp6_checksum(ip6 + 8, ip6 + 24, icmp, plen) != 0)
+		return 0;
+	if (ip6[24] != 0xff) /* IPv6 destination must be multicast */
+		return 0;
+	uint8_t type = icmp[0];
 	if (type != 134 && type != 136)
+		return 0;
+	if (type == 134 && plen < 16)
+		return 0;
+	if (type == 136 && plen < 24)
+		return 0;
+	const uint8_t *src_mac = buf + 6;
+	if (!lb_mac_valid_unicast(src_mac))
 		return 0;
 	if (is_ra)
 		*is_ra = (type == 134);
-	const uint8_t *src_mac = buf + 6;
-	if (type == 134 && lb_mac_is_local_wifi(t, src_mac))
-		return 0; /* only relay genuine upstream RAs */
+	if (type == 134) {
+		const uint8_t *src6 = ip6 + 8;
+		if (!(src6[0] == 0xfe && (src6[1] & 0xc0) == 0x80))
+			return 0; /* RA source must be link-local */
+		if (lb_mac_is_local_wifi(t, src_mac) ||
+		    !lb_mac_is_uplink(t, src_mac))
+			return 0; /* only relay RAs from the wired/uplink side */
+	} else if (lb_mac_is_local_wifi(t, src_mac) ||
+		   !lb_mac_is_uplink(t, src_mac)) {
+		/* Client-originated multicast NA already goes to the wired
+		 * uplink via bridge multicast_flood; only relay upstream NAs
+		 * to the isolated wireless clients (DAD/unsolicited NA). */
+		return 0;
+	}
 	int n = 0;
 	for (int i = 0; i < t->local_mac_count && n < max_dsts; i++) {
 		const uint8_t *mac = t->local_macs[i];
@@ -512,12 +628,16 @@ int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 		return 0;
 	if (op != 1 && op != 2)
 		return 0;
+	if (memcmp(sha, buf + 6, 6))
+		return 0; /* ARP SHA must match Ethernet source */
 	/* Learn sender bindings from both requests and replies. */
 	if (!all_zero(spa, 4))
 		lb_learn_v4(t, spa, sha, now);
 	if (op != 1) /* only answer ARP requests */
 		return 0;
 	if (all_zero(spa, 4)) /* ARP probe */
+		return 0;
+	if (!lb_ipv4_valid_unicast(spa))
 		return 0;
 	if (!lb_ipv4_valid_unicast(tpa) || lb_ip_is_local(t, AF_INET, tpa))
 		return 0;
@@ -542,15 +662,17 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	bool has_lladdr = false;
 	if (!lb_parse_nd(buf, len, &type, eth_src, src6, dst6, target6, lladdr, &has_lladdr))
 		return 0;
+	if (has_lladdr && memcmp(lladdr, eth_src, 6))
+		return 0; /* ND link-layer option must match Ethernet source */
 
 	if (type == 136) { /* NA */
 		if (has_lladdr)
-			lb_learn_v6(t, target6, lladdr, now);
+			lb_learn_v6(t, target6, eth_src, now);
 		return 0;
 	}
 	if (type == 133) { /* RS */
 		if (has_lladdr && lb_ipv6_valid_unicast(src6))
-			lb_learn_v6(t, src6, lladdr, now);
+			lb_learn_v6(t, src6, eth_src, now);
 		return 0;
 	}
 	if (type != 135) /* NS */
@@ -559,13 +681,15 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	bool unspecified = all_zero(src6, 16);
 	if (has_lladdr) {
 		if (!unspecified)
-			lb_learn_v6(t, src6, lladdr, now);
+			lb_learn_v6(t, src6, eth_src, now);
 		else
-			lb_learn_v6(t, target6, lladdr, now); /* DAD */
+			lb_learn_v6(t, target6, eth_src, now); /* DAD */
 	} else if (!unspecified) {
 		lb_learn_v6(t, src6, eth_src, now);
 	}
 	if (unspecified) /* DAD NS: no proxy reply */
+		return 0;
+	if (!lb_ipv6_valid_unicast(src6))
 		return 0;
 	if (!lb_ipv6_valid_unicast(target6) || lb_ip_is_local(t, AF_INET6, target6))
 		return 0;
@@ -588,6 +712,8 @@ int lb_handle_dhcp_frame(struct lb_table *t, const uint8_t *buf, size_t len, tim
 	uint8_t yiaddr[4], chaddr[6];
 	if (!lb_parse_dhcp_ack(buf, len, yiaddr, chaddr))
 		return 0;
-	lb_learn_v4(t, yiaddr, chaddr, now);
+	if (!lb_mac_is_local_wifi(t, chaddr))
+		return 0;
+	lb_learn_v4_dhcp(t, yiaddr, chaddr, now);
 	return 1;
 }

@@ -61,6 +61,8 @@ static size_t build_dhcp(uint8_t *b, uint8_t msgtype,
 	return 14 + 20 + 8 + 243;
 }
 
+static void set_nd_checksum(uint8_t *b, size_t icmp_len);
+
 static size_t build_nd(uint8_t *b, uint8_t type, const uint8_t eth_src[6],
 		       const uint8_t src6[16], const uint8_t dst6[16],
 		       const uint8_t target6[16], uint8_t opt_type, const uint8_t opt_mac[6])
@@ -93,6 +95,7 @@ static size_t build_nd(uint8_t *b, uint8_t type, const uint8_t eth_src[6],
 		icmp_len += 8;
 	}
 	put16(ip6 + 4, (uint16_t)icmp_len);
+	set_nd_checksum(b, icmp_len);
 	return 14 + 40 + icmp_len;
 }
 
@@ -106,6 +109,17 @@ static void fill_v6_solicited_dst(const uint8_t target[16], uint8_t out[16])
 	out[15] = target[15];
 }
 
+static void set_nd_checksum(uint8_t *b, size_t icmp_len)
+{
+	uint8_t *ip6 = b + 14;
+	uint8_t *icmp = ip6 + 40;
+	icmp[2] = 0;
+	icmp[3] = 0;
+	uint16_t csum = lb_icmp6_checksum(ip6 + 8, ip6 + 24, icmp, icmp_len);
+	icmp[2] = (uint8_t)(csum >> 8);
+	icmp[3] = (uint8_t)(csum & 0xff);
+}
+
 int main(void)
 {
 	struct lb_table t;
@@ -115,6 +129,7 @@ int main(void)
 	const uint8_t client2_mac[6] = {0x02,0x00,0x00,0x00,0x00,0x97};
 	const uint8_t wired_mac[6] = {0x02,0x00,0x00,0x00,0x00,0xaa};
 	const uint8_t wired2_mac[6] = {0x02,0x00,0x00,0x00,0x00,0xbb};
+	const uint8_t router_mac[6] = {0x9c,0x6b,0x00,0xcf,0x6e,0x06};
 	const uint8_t client_ip[4] = {10,255,5,179};
 	const uint8_t client2_ip[4] = {10,255,5,210};
 	const uint8_t gw_ip[4] = {10,255,5,1};
@@ -124,6 +139,7 @@ int main(void)
 
 	lb_add_local_mac(&t, client_mac);
 	lb_add_local_mac(&t, client2_mac);
+	lb_add_uplink_mac(&t, router_mac);
 	lb_add_local_v4(&t, ap_ip);
 	const uint8_t ap_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0x43};
 	const uint8_t ap_global[16] = {0x2a,0x10,0x37,0x81,0x3e,0xc7,0,5,0,0,0,0,0,0,0,0x43};
@@ -161,6 +177,7 @@ int main(void)
 	assert(build_arp_req(buf, wired_mac, wired_ip, ap_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 	lb_learn_v4(&t, unknown_ip, wired2_mac, now);
+	assert(lb_lookup_v4(&t, unknown_ip, now) == NULL); /* non-local MAC ignored */
 	assert(build_arp_req(buf, wired_mac, wired_ip, unknown_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 	uint8_t zero_ip[4] = {0,0,0,0};
@@ -178,6 +195,23 @@ int main(void)
 	/* Truncated DHCP ACK ignored. */
 	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
 	assert(lb_handle_dhcp_frame(&t, buf, dn - 50, now) == 0);
+	uint8_t mtype = 0, yi[4], ch[6];
+	/* UDP length exactly 248 (BOOTP header, no options) must not parse
+	 * trailing option bytes past the UDP payload. */
+	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
+	put16(buf + 14 + 2, 20 + 248);      /* IP total length */
+	put16(buf + 14 + 20 + 4, 248);      /* UDP length */
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch) == false);
+	/* IP total length larger than captured frame is rejected. */
+	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
+	put16(buf + 14 + 2, 600);
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch) == false);
+	/* Non-local DHCP chaddr does not enter the binding table. */
+	const uint8_t nonlocal_ip[4] = {10,255,5,212};
+	const uint8_t nonlocal_mac[6] = {0x02,0x00,0x00,0x00,0x00,0xee};
+	dn = build_dhcp(buf, 5, nonlocal_ip, nonlocal_mac);
+	assert(lb_handle_dhcp_frame(&t, buf, dn, now) == 0);
+	assert(lb_lookup_v4(&t, nonlocal_ip, now) == NULL);
 
 	/* IPv6: client DAD NS learns target -> MAC. */
 	const uint8_t client_ll[16] = {0xfe,0x80,0,0,0,0,0,0,0x02,0x00,0x00,0xff,0xfe,0x00,0x00,0x96};
@@ -250,11 +284,16 @@ int main(void)
 	uint8_t ra_buf[128];
 	memset(ra_buf, 0, sizeof(ra_buf));
 	memset(ra_buf, 0x33, 6);
-	ra_buf[6] = 0x9c; ra_buf[7] = 0x6b; ra_buf[8] = 0x00;
-	ra_buf[9] = 0xcf; ra_buf[10] = 0x6e; ra_buf[11] = 0x06;
+	memcpy(ra_buf + 6, router_mac, 6);
 	ra_buf[12] = 0x86; ra_buf[13] = 0xdd;
-	ra_buf[14] = 0x60; ra_buf[20] = 58; ra_buf[21] = 255;
+	ra_buf[14] = 0x60; ra_buf[18] = 0; ra_buf[19] = 16;
+	ra_buf[20] = 58; ra_buf[21] = 255;
+	const uint8_t ra_src[16] = {0xfe,0x80,0,0,0,0,0,0,0x9e,0x6b,0x00,0xff,0xfe,0xcf,0x6e,0x06};
+	uint8_t ra_dst[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+	memcpy(ra_buf + 14 + 8, ra_src, 16);
+	memcpy(ra_buf + 14 + 24, ra_dst, 16);
 	ra_buf[54] = 134;
+	set_nd_checksum(ra_buf, 16);
 	int nrel = lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 16, dsts,
 						 LB_MAX_LOCAL_MACS, &is_ra);
 	assert(nrel == 2 && is_ra);
@@ -268,20 +307,58 @@ int main(void)
 	nrel = lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 16, dsts,
 					     LB_MAX_LOCAL_MACS, &is_ra);
 	assert(nrel == 0);
-	/* Multicast NA from client2 excludes client2 itself. */
+	/* RA validation: bad checksum, hop limit, link-local source, or
+	 * non-uplink source MAC must not relay. */
+	uint8_t ra_bad[128];
+	memcpy(ra_bad, ra_buf, 54 + 16);
+	ra_bad[54 + 2] ^= 0xff;
+	assert(lb_nd_multicast_relay_targets(&t, ra_bad, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+	memcpy(ra_bad, ra_buf, 54 + 16);
+	ra_bad[14 + 7] = 64;
+	assert(lb_nd_multicast_relay_targets(&t, ra_bad, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+	memcpy(ra_bad, ra_buf, 54 + 16);
+	ra_bad[14 + 8] = 0x20; /* global source, not link-local */
+	ra_bad[14 + 9] = 0x01;
+	set_nd_checksum(ra_bad, 16);
+	assert(lb_nd_multicast_relay_targets(&t, ra_bad, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+	memcpy(ra_bad, ra_buf, 54 + 16);
+	memcpy(ra_bad + 6, wired2_mac, 6); /* known neither local nor uplink */
+	assert(lb_nd_multicast_relay_targets(&t, ra_bad, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+
+	/* Client-originated multicast NA is already flooded to wired by the
+	 * bridge; do not relay it to other wireless clients. */
 	uint8_t na_buf[128];
 	memset(na_buf, 0, sizeof(na_buf));
 	memset(na_buf, 0x33, 6);
 	memcpy(na_buf + 6, client2_mac, 6);
 	na_buf[12] = 0x86; na_buf[13] = 0xdd;
-	na_buf[14] = 0x60; na_buf[20] = 58; na_buf[21] = 255;
+	na_buf[14] = 0x60; na_buf[18] = 0; na_buf[19] = 24;
+	na_buf[20] = 58; na_buf[21] = 255;
+	memcpy(na_buf + 14 + 8, client2_global, 16);
+	uint8_t na_dst[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,1,0xff,0,0,0x97};
+	memcpy(na_buf + 14 + 24, na_dst, 16);
+	memcpy(na_buf + 54 + 8, client2_global, 16);
 	na_buf[54] = 136;
+	set_nd_checksum(na_buf, 24);
 	nrel = lb_nd_multicast_relay_targets(&t, na_buf, 54 + 24, dsts,
 					     LB_MAX_LOCAL_MACS, &is_ra);
-	assert(nrel == 1 && !is_ra && !memcmp(dsts[0], client_mac, 6));
+	assert(nrel == 0);
+	/* Upstream/wired multicast NA is relayed to all local wireless clients. */
+	memcpy(na_buf + 6, router_mac, 6);
+	nrel = lb_nd_multicast_relay_targets(&t, na_buf, 54 + 24, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 2 && !is_ra);
+	/* NA from a MAC not known local or uplink is not relayed. */
+	memcpy(na_buf + 6, wired2_mac, 6);
+	nrel = lb_nd_multicast_relay_targets(&t, na_buf, 54 + 24, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(nrel == 0);
 
 	/* DHCP broadcast replies: parse OFFER/ACK/NAK for targeted relay. */
-	uint8_t mtype = 0, yi[4], ch[6];
 	dn = build_dhcp(buf, 2, tmp_ip, client2_mac);
 	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch));
 	assert(mtype == 2 && !memcmp(yi, tmp_ip, 4) && !memcmp(ch, client2_mac, 6));
@@ -291,6 +368,71 @@ int main(void)
 	dn = build_dhcp(buf, 6, tmp_ip, client2_mac);
 	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch));
 	assert(mtype == 6);
+
+	/* ARP SHA must match Ethernet source. */
+	const uint8_t conflict_ip[4] = {10,255,5,220};
+	uint8_t arp_bad[64];
+	build_arp_req(arp_bad, client_mac, conflict_ip, gw_ip);
+	memcpy(arp_bad + 14 + 8, client2_mac, 6); /* SHA != Ethernet src */
+	assert(lb_handle_arp_frame(&t, arp_bad, 42, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v4(&t, conflict_ip, now) == NULL);
+	/* IP->MAC conflicts are rejected for ARP/ND, but trusted DHCP ACK may rebind. */
+	build_arp_req(arp_bad, client_mac, conflict_ip, gw_ip);
+	assert(lb_handle_arp_frame(&t, arp_bad, 42, out, sizeof(out), &olen, now) == 0);
+	assert(lb_lookup_v4(&t, conflict_ip, now) != NULL);
+	assert(!memcmp(lb_lookup_v4(&t, conflict_ip, now)->mac, client_mac, 6));
+	build_arp_req(arp_bad, client2_mac, conflict_ip, gw_ip);
+	assert(lb_handle_arp_frame(&t, arp_bad, 42, out, sizeof(out), &olen, now) == 0);
+	assert(!memcmp(lb_lookup_v4(&t, conflict_ip, now)->mac, client_mac, 6));
+	dn = build_dhcp(buf, 5, conflict_ip, client2_mac);
+	assert(lb_handle_dhcp_frame(&t, buf, dn, now) == 1);
+	assert(!memcmp(lb_lookup_v4(&t, conflict_ip, now)->mac, client2_mac, 6));
+
+	/* ND hop limit, checksum, and SLLAO/Ethernet-source consistency. */
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired_mac);
+	buf[14 + 7] = 64;
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired_mac);
+	buf[14 + 40 + 2] ^= 0xff;
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired2_mac); /* SLLAO mismatch */
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+
+	/* ND parser validates IPv6 payload length and ICMPv6 code. */
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired_mac);
+	put16(buf + 14 + 4, 12); /* too short for NS target+option */
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	n = build_nd(buf, 135, wired_mac, wired_ll, sn_dst,
+		     client_global, 1, wired_mac);
+	buf[14 + 40 + 1] = 1; /* nonzero ICMPv6 code */
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
+	/* Short RA/NA payloads are not relayed. */
+	ra_buf[19] = 8;
+	assert(lb_nd_multicast_relay_targets(&t, ra_buf, 54 + 8, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+	na_buf[19] = 16;
+	assert(lb_nd_multicast_relay_targets(&t, na_buf, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra) == 0);
+
+	/* Per-MAC IPv6 cap: one client cannot fill the binding table. */
+	uint8_t v6tmp[16];
+	for (int i = 0; i < 40; i++) {
+		memset(v6tmp, 0, sizeof(v6tmp));
+		v6tmp[0] = 0x2a; v6tmp[1] = 0x10;
+		v6tmp[14] = (uint8_t)(i >> 8);
+		v6tmp[15] = (uint8_t)i;
+		lb_learn_v6(&t, v6tmp, client_mac, now);
+	}
+	int per_mac = 0;
+	for (int i = 0; i < t.count; i++)
+		if (t.entries[i].family == AF_INET6 &&
+		    !memcmp(t.entries[i].mac, client_mac, 6))
+			per_mac++;
+	assert(per_mac <= 8);
 
 	/* Binding expiry. */
 	lb_prune_bindings(&t, now + LB_BINDING_TTL_S + 1);

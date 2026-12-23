@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define LB_MAX_BINDINGS 512
+#define LB_MAX_BINDINGS 2048
 #define LB_MAX_LOCAL_MACS 1024
 #define LB_MAX_LOCAL_ADDRS 64
 #define LB_BINDING_TTL_S 3600
@@ -26,6 +26,10 @@ struct lb_table {
 	uint8_t local_macs[LB_MAX_LOCAL_MACS][6];
 	int local_mac_count;
 
+	/* MACs learned on the wired/uplink side of br-lan. */
+	uint8_t uplink_macs[LB_MAX_LOCAL_MACS][6];
+	int uplink_mac_count;
+
 	/* Addresses configured on br-lan (the AP itself). */
 	uint8_t local_v4[LB_MAX_LOCAL_ADDRS][4];
 	int local_v4_count;
@@ -36,6 +40,7 @@ struct lb_table {
 void lb_table_init(struct lb_table *t);
 void lb_prune_bindings(struct lb_table *t, time_t now);
 void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now);
+void lb_learn_v4_dhcp(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now);
 void lb_learn_v6(struct lb_table *t, const uint8_t ip6[16], const uint8_t mac[6], time_t now);
 const struct lb_binding *lb_lookup_v4(const struct lb_table *t, const uint8_t ip4[4], time_t now);
 const struct lb_binding *lb_lookup_v6(const struct lb_table *t, const uint8_t ip6[16], time_t now);
@@ -43,6 +48,9 @@ const struct lb_binding *lb_lookup_v6(const struct lb_table *t, const uint8_t ip
 void lb_clear_local_macs(struct lb_table *t);
 void lb_add_local_mac(struct lb_table *t, const uint8_t mac[6]);
 bool lb_mac_is_local_wifi(const struct lb_table *t, const uint8_t mac[6]);
+void lb_clear_uplink_macs(struct lb_table *t);
+void lb_add_uplink_mac(struct lb_table *t, const uint8_t mac[6]);
+bool lb_mac_is_uplink(const struct lb_table *t, const uint8_t mac[6]);
 
 void lb_clear_local_addrs(struct lb_table *t);
 void lb_add_local_v4(struct lb_table *t, const uint8_t ip4[4]);
