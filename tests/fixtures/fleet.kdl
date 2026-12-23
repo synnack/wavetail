@@ -49,7 +49,7 @@ vlans {
     }
 }
 
-// --- SSID profiles: 4 modes per radio (dev AP) ---
+// --- SSID profiles: 4 modes + 4 enterprise per radio (dev AP) ---
 ssid-profiles {
     ssid-profile "dev-local-2g" {
         ssid "wifictl-local-2g"
@@ -90,6 +90,22 @@ ssid-profiles {
     ssid-profile "dev-eap-gre-2g" {
         ssid "wifictl-eap-gre-2g"
         encryption "wpa3"
+        vlan 102
+        dtim-period 5
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "dev-eap2-local-2g" {
+        ssid "wifictl-eap2-local-2g"
+        encryption "wpa2"
+        vlan 5
+        dtim-period 5
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "dev-eap2-gre-2g" {
+        ssid "wifictl-eap2-gre-2g"
+        encryption "wpa2"
         vlan 102
         dtim-period 5
         radius-server "10.255.5.44"
@@ -140,6 +156,22 @@ ssid-profiles {
         radius-server "10.255.5.44"
         radius-secret "wifictl-ap-secret"
     }
+    ssid-profile "dev-eap2-local-5g" {
+        ssid "wifictl-eap2-local-5g"
+        encryption "wpa2"
+        vlan 5
+        dtim-period 5
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
+    ssid-profile "dev-eap2-gre-5g" {
+        ssid "wifictl-eap2-gre-5g"
+        encryption "wpa2"
+        vlan 102
+        dtim-period 5
+        radius-server "10.255.5.44"
+        radius-secret "wifictl-ap-secret"
+    }
 
     ssid-profile "lab-psk-2g" {
         ssid "wifictl-lab"
@@ -179,6 +211,8 @@ ap-groups {
             ssid "dev-gre-2g"
             ssid "dev-eap-local-2g"
             ssid "dev-eap-gre-2g"
+            ssid "dev-eap2-local-2g"
+            ssid "dev-eap2-gre-2g"
             radio-profile "2g-default"
         }
         radio "5g" {
@@ -188,6 +222,8 @@ ap-groups {
             ssid "dev-gre-5g"
             ssid "dev-eap-local-5g"
             ssid "dev-eap-gre-5g"
+            ssid "dev-eap2-local-5g"
+            ssid "dev-eap2-gre-5g"
             radio-profile "5g-default"
         }
     }

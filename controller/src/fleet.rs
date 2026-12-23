@@ -1792,8 +1792,8 @@ ap "test-ap" {
         let fleet: FleetConfig = parse_kdl(text).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let group = fleet.groups.get("dev-multimode").unwrap();
-        assert_eq!(group.profiles_2g.len(), 6);
-        assert_eq!(group.profiles_5g.len(), 6);
+        assert_eq!(group.profiles_2g.len(), 8);
+        assert_eq!(group.profiles_5g.len(), 8);
         let modes: std::collections::HashSet<String> = group
             .profiles_5g
             .iter()
@@ -1820,6 +1820,19 @@ ap "test-ap" {
             assert_eq!(p.radius_server, "10.255.5.44");
             assert_eq!(p.radius_secret, "wifictl-ap-secret");
         }
+        for (name, vlan, ssid) in [
+            ("dev-eap2-local-2g", 5, "wifictl-eap2-local-2g"),
+            ("dev-eap2-gre-2g", 102, "wifictl-eap2-gre-2g"),
+            ("dev-eap2-local-5g", 5, "wifictl-eap2-local-5g"),
+            ("dev-eap2-gre-5g", 102, "wifictl-eap2-gre-5g"),
+        ] {
+            let p = fleet.ssid_profiles.get(name).unwrap();
+            assert_eq!(p.ssid, ssid);
+            assert_eq!(p.encryption, "wpa2");
+            assert_eq!(p.vlan, Some(vlan));
+            assert_eq!(p.radius_server, "10.255.5.44");
+            assert_eq!(p.radius_secret, "wifictl-ap-secret");
+        }
         assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
         let default = fleet.groups.get("default").unwrap();
         assert_eq!(default.profiles_2g.len(), 1);
@@ -1831,7 +1844,7 @@ ap "test-ap" {
             ("phy1".to_string(), "5g".to_string()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
-        assert_eq!(resolved.bindings.len(), 12);
+        assert_eq!(resolved.bindings.len(), 16);
         let local_eap = resolved
             .bindings
             .iter()
@@ -1846,9 +1859,23 @@ ap "test-ap" {
             .unwrap();
         assert_eq!(gre_eap.iface, "wifictl_2g_102_1");
         assert_eq!(gre_eap.ifname.as_deref(), Some("w2v102_1"));
+        let eap2_local = resolved
+            .bindings
+            .iter()
+            .find(|b| b.profile == "dev-eap2-local-2g")
+            .unwrap();
+        assert_eq!(eap2_local.iface, "wifictl_2g_5_2");
+        assert_eq!(eap2_local.ifname.as_deref(), Some("w2v5_2"));
+        let eap2_gre = resolved
+            .bindings
+            .iter()
+            .find(|b| b.profile == "dev-eap2-gre-2g")
+            .unwrap();
+        assert_eq!(eap2_gre.iface, "wifictl_2g_102_2");
+        assert_eq!(eap2_gre.ifname.as_deref(), Some("w2v102_2"));
         let unique_ifaces: std::collections::HashSet<&str> =
             resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
-        assert_eq!(unique_ifaces.len(), 12);
+        assert_eq!(unique_ifaces.len(), 16);
 
         let store = Arc::new(StateStore::new("test"));
         store.set_local(

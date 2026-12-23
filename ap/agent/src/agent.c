@@ -1587,7 +1587,7 @@ static void eapol_sniff_read(int fd)
 	}
 }
 
-#define MAX_EAPOL 4
+#define MAX_EAPOL 16
 struct eapol_mon {
 	int fd;
 	time_t active_until;
@@ -1740,16 +1740,59 @@ static bool eapol_mon_name_for(const char *iface, char *mon, size_t monlen)
 	return true;
 }
 
+static bool eapol_iface_in_list(const char *list, const char *iface)
+{
+	size_t n = strlen(iface);
+	const char *p = list;
+	while (*p) {
+		while (*p == ',' || *p == ' ' || *p == '\t') p++;
+		const char *start = p;
+		while (*p && *p != ',') p++;
+		const char *end = p;
+		while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+		if ((size_t)(end - start) == n && !strncmp(start, iface, n))
+			return true;
+	}
+	return false;
+}
+
+/* Raw split-MAC BSSes always need EAPoL M1/M2 sniffing so the controller
+ * can derive their TK (PSK and enterprise alike).  Add every splitmac=1
+ * ifname from the desired-state bss.runtime automatically instead of
+ * maintaining a static list in agent.conf. */
+static void eapol_append_splitmac_ifaces(char *list, size_t len)
+{
+	FILE *f = fopen("/etc/wifictl/bss.runtime", "r");
+	if (!f) return;
+	char line[256];
+	while (fgets(line, sizeof(line), f)) {
+		char ifname[IFNAMSIZ];
+		int splitmac = 0;
+		if (sscanf(line, "%15s %*d %*s %*s %d", ifname, &splitmac) != 2)
+			continue;
+		if (!splitmac || !ifname[0]) continue;
+		if (eapol_iface_in_list(list, ifname)) continue;
+		size_t cur = strlen(list);
+		if (cur + 1 + strlen(ifname) >= len) continue;
+		if (cur) list[cur++] = ',';
+		strcpy(list + cur, ifname);
+	}
+	fclose(f);
+}
+
 static void poll_eapol(void)
 {
-	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !*g_cfg.eapol_iface)
+	if (!g_cfg.controller_count)
 		return;
 	if (!g_eapol_init) {
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
 		g_eapol_init = true;
 	}
-	char list[256];
-	snprintf(list, sizeof(list), "%s", g_cfg.eapol_iface);
+	char list[512];
+	snprintf(list, sizeof(list), "%s",
+		 (g_cfg.eapol_iface && *g_cfg.eapol_iface) ? g_cfg.eapol_iface : "");
+	eapol_append_splitmac_ifaces(list, sizeof(list));
+	if (!list[0]) return;
 	char *save = NULL;
 	int idx = 0;
 	for (char *tok = strtok_r(list, ",", &save); tok && idx < MAX_EAPOL;
@@ -1797,7 +1840,7 @@ static void poll_eapol(void)
 
 static void eapol_activate_iface(const char *iface)
 {
-	if (!g_cfg.controller_count || !g_cfg.eapol_iface || !iface || !*iface)
+	if (!g_cfg.controller_count || !iface || !*iface)
 		return;
 	if (!g_eapol_init) {
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;

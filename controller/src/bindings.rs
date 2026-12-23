@@ -248,7 +248,9 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     // Split-MAC needs TKs for both 2G and 5G clients; the agent must parse a
     // comma-separated eapol_iface list and create one monitor per phy.
     let src = include_str!("../../ap/agent/src/agent.c");
-    assert!(src.contains("#define MAX_EAPOL"), "multi-radio eapol array missing");
+    assert!(src.contains("#define MAX_EAPOL 16"), "multi-BSS eapol array missing");
+    assert!(src.contains("eapol_append_splitmac_ifaces"), "bss.runtime splitmac eapol discovery missing");
+    assert!(src.contains("/etc/wifictl/bss.runtime"), "eapol must read desired-state BSS table");
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol_iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
     assert!(src.contains(r#"\"iface\":\"%s\""#), "eapol report must include reporting iface");
