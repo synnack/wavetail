@@ -913,23 +913,40 @@ pub(crate) fn handle_wired_frame(
     }
 }
 
+fn poll_needs_backoff(revents: i16) -> bool {
+    revents != 0 && (revents & libc::POLLIN) == 0
+}
+
 fn worker(
     iface: String,
-    ifindex: i32,
+    iface_index: i32,
     port_vlan: u16,
     is_wired: bool,
     engine: Arc<Mutex<ProxyEngine>>,
     shared: Arc<Mutex<ProxyShared>>,
 ) {
-    let Some(fd) = open_packet_socket(ifindex) else {
+    let Some(fd) = open_packet_socket(iface_index) else {
         eprintln!("proxy: cannot open AF_PACKET on '{iface}'");
         return;
     };
     let mut buf = vec![0u8; 4096];
     loop {
+        if ifindex(&iface) != Some(iface_index) {
+            break;
+        }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if rc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if rc < 0 {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if poll_needs_backoff(pfd.revents) {
+            // Removed/down interfaces can report POLLERR/POLLHUP forever; do
+            // not spin at 100% CPU while waiting for the supervisor to notice.
+            std::thread::sleep(Duration::from_millis(50));
             continue;
         }
         let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -998,7 +1015,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
             .name("proxy-ra-sender".into())
             .spawn(move || ra_sender(e, sh));
     }
-    let mut spawned: HashSet<String> = HashSet::new();
+    let mut spawned: HashSet<(String, i32)> = HashSet::new();
     let mut solicited_vlans: HashSet<u16> = HashSet::new();
     let mut last_seq = u64::MAX;
     loop {
@@ -1012,10 +1029,10 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
-            if !spawned.insert(name.clone()) {
+            let Some(idx) = ifindex(&name) else { continue };
+            if !spawned.insert((name.clone(), idx)) {
                 continue;
             }
-            let Some(idx) = ifindex(&name) else { continue };
             let engine = engine.clone();
             let shared = shared.clone();
             let iface = name.clone();
@@ -1222,4 +1239,13 @@ mod tests {
         assert!(is_wired_port("tap0"));
         assert!(!is_wired_port("vxlan100"));
     }
+    #[test]
+    fn poll_backoff_prevents_removed_interface_spin() {
+        assert!(poll_needs_backoff(libc::POLLERR));
+        assert!(poll_needs_backoff(libc::POLLHUP));
+        assert!(poll_needs_backoff(libc::POLLNVAL));
+        assert!(!poll_needs_backoff(libc::POLLIN));
+        assert!(!poll_needs_backoff(0));
+    }
+
 }

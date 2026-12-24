@@ -1349,7 +1349,7 @@ fn solve_helmholtz_2d(
     }).collect();
     let mut x = vec![Cx::new(0.0, 0.0); n];
     let mut r = b.clone();
-    let r_hat = r.clone();
+    let mut r_hat = r.clone();
     let mut p = vec![Cx::new(0.0, 0.0); n];
     let mut v = vec![Cx::new(0.0, 0.0); n];
     let mut phat = vec![Cx::new(0.0, 0.0); n];
@@ -1363,19 +1363,38 @@ fn solve_helmholtz_2d(
     let mut alpha = Cx::new(1.0, 0.0);
     let mut omega = Cx::new(1.0, 0.0);
     let mut iter = 0usize;
-    while iter < max_iter {
+    let mut restarts = 0usize;
+    'outer: while iter < max_iter {
         iter += 1;
         let rho = dot_herm(&r_hat, &r);
-        if rho.abs2() < 1e-30 { break; }
+        if rho.abs2() < 1e-30 {
+            if norm(&r) <= tol { break; }
+            if restarts < 20 {
+                restarts += 1;
+                r_hat = r.clone();
+                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
+                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
+                continue 'outer;
+            }
+            break;
+        }
         let beta = rho.div(rho_old).mul(alpha.div(omega));
-        // p = r + beta * (p - omega * v)
         for i in 0..n {
             p[i] = r[i].add(beta.mul(p[i].sub(omega.mul(v[i]))));
         }
         apply_diag_inv(&p, &inv_diag, &mut phat);
         matvec_helmholtz(eps, k0h2, cols, rows, &phat, &mut v);
         let denom = dot_herm(&r_hat, &v);
-        if denom.abs2() < 1e-30 { break; }
+        if denom.abs2() < 1e-30 {
+            if restarts < 20 {
+                restarts += 1;
+                r_hat = r.clone();
+                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
+                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
+                continue 'outer;
+            }
+            break;
+        }
         alpha = rho.div(denom);
         for i in 0..n { s[i] = r[i].sub(alpha.mul(v[i])); }
         if norm(&s) <= tol {
@@ -1385,7 +1404,16 @@ fn solve_helmholtz_2d(
         apply_diag_inv(&s, &inv_diag, &mut shat);
         matvec_helmholtz(eps, k0h2, cols, rows, &shat, &mut t);
         let tt = dot_herm(&t, &t);
-        if tt.abs2() < 1e-30 { break; }
+        if tt.abs2() < 1e-30 {
+            if restarts < 20 {
+                restarts += 1;
+                r_hat = r.clone();
+                p.fill(Cx::new(0.0, 0.0)); v.fill(Cx::new(0.0, 0.0));
+                rho_old = Cx::new(1.0, 0.0); alpha = Cx::new(1.0, 0.0); omega = Cx::new(1.0, 0.0);
+                continue 'outer;
+            }
+            break;
+        }
         omega = dot_herm(&t, &s).div(tt);
         for i in 0..n {
             x[i] = x[i].add(alpha.mul(phat[i])).add(omega.mul(shat[i]));
@@ -1586,6 +1614,83 @@ pub fn simulate_with_filter(
         total_cells: total,
         points,
         per_ap,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveGrid {
+    pub floor: String,
+    pub band: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub step_m: f64,
+    /// Effective real refractive-index squared per cell for the time-domain update.
+    pub n2: Vec<f32>,
+    /// Per-step amplitude damping factor from material/sponge absorption.
+    pub damping: Vec<f32>,
+    /// Grid cell indices of the radiating AP sources.
+    pub sources: Vec<usize>,
+    pub omega_rad_per_ns: f64,
+    pub dt_ns: f64,
+    pub max_steps: usize,
+}
+
+/// Build a compact time-domain wave grid for UI animation. The effective
+/// wavenumber matches the frequency-domain grid solve so the 0-100 ns animation
+/// resolves propagation, reflections, standing waves and absorption damping.
+pub fn build_wave_grid(
+    floor: &str,
+    band: &str,
+    step_m: f64,
+    floorplans: &[Floorplan],
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    aps: &[ApRfInput],
+    ap_filter: Option<&str>,
+) -> Result<WaveGrid, String> {
+    let freq_hz = band_frequency_hz(band).ok_or_else(|| format!("unknown band '{band}'"))?;
+    let fp = floorplans.iter().find(|f| f.floor == floor).ok_or_else(|| format!("unknown floor '{floor}'"))?;
+    let min_step = (fp.width_m * fp.height_m / 19_000.0).sqrt()
+        .max(fp.width_m / 200.0).max(fp.height_m / 200.0);
+    let step = step_m.clamp(0.25, 20.0).max(min_step);
+    let cols = ((fp.width_m / step).ceil() as usize).clamp(1, 200);
+    let rows = ((fp.height_m / step).ceil() as usize).clamp(1, 200);
+    if cols * rows > 20_000 { return Err("simulation grid too large".into()); }
+    let k0 = 2.0 * PI * freq_hz / C0;
+    let k_solve = k0.min(1.0 / step);
+    let solve_freq_hz = k_solve * C0 / (2.0 * PI);
+    let eps = build_eps_grid(cols, rows, step, solve_freq_hz, fp, profiles, materials, true);
+    let c0_m_per_ns = C0 / 1e9;
+    let mut n2 = Vec::with_capacity(eps.len());
+    let mut min_n = f64::INFINITY;
+    for e in &eps {
+        let se = e.sqrt();
+        let n = se.re.max(0.25);
+        min_n = min_n.min(n);
+        n2.push((n * n) as f32);
+    }
+    let min_n = min_n.max(0.25);
+    // 2D explicit wave stability: c_eff * dt / h <= 1/sqrt(2); use a margin.
+    let dt_ns = 0.85 * step / (c0_m_per_ns * 2.0_f64.sqrt() * min_n);
+    let omega_rad_per_ns = k_solve * c0_m_per_ns;
+    let mut damping = Vec::with_capacity(eps.len());
+    for e in &eps {
+        let se = e.sqrt();
+        let n = se.re.max(0.25);
+        let loss_ratio = (-se.im / n).max(0.0);
+        let gamma = omega_rad_per_ns * loss_ratio;
+        damping.push(((-gamma * dt_ns).exp()).clamp(0.02, 1.0) as f32);
+    }
+    let mut sources = Vec::new();
+    for ap in aps.iter().filter(|a| a.floor == floor && a.band == band && ap_filter.map_or(true, |f| a.ap == f)) {
+        let col = ((ap.x / step).floor() as isize).clamp(1, cols as isize - 2) as usize;
+        let row = ((ap.y / step).floor() as isize).clamp(1, rows as isize - 2) as usize;
+        sources.push(row * cols + col);
+    }
+    let max_steps = ((100.0 / dt_ns).ceil() as usize).clamp(1, 2000);
+    Ok(WaveGrid {
+        floor: floor.to_string(), band: band.to_string(), cols, rows, step_m: step,
+        n2, damping, sources, omega_rad_per_ns, dt_ns, max_steps,
     })
 }
 
@@ -1988,6 +2093,36 @@ mod tests {
         assert_eq!(sim.per_ap.len(), 1);
         assert_eq!(sim.per_ap[0].ap, "ap2");
         assert!(sim.points.iter().all(|p| p.best_ap.as_deref() == Some("ap2")));
+    }
+
+    #[test]
+    fn synthetic_office_floor_helmholtz_converges() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/wavetail-stacked-offices");
+        let svg = std::fs::read_to_string(base.join("svg/08-thin-frame.svg")).unwrap();
+        let tr = trace_svg(&svg, None, None, None).unwrap();
+        let fp = Floorplan {
+            floor: "8".into(), name: "Eighth".into(), width_m: tr.width_m, height_m: tr.height_m,
+            image_svg: None, scale_m_per_unit: tr.scale_m_per_unit, scale_source: tr.scale_source.clone(),
+            scale_confidence: tr.scale_confidence, walls: tr.walls.clone(), ap_placements: vec![],
+            default_wall_profile: None, default_wall_attenuation_db: 6.0, floor_attenuation_db: 12.0, z_m: Some(28.8),
+        };
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let aps = vec![
+            ApRfInput { ap: "cudy-00".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
+            ApRfInput { ap: "cudy-01".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
+            ApRfInput { ap: "u6plus-01".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
+        ];
+        let sim = simulate("8", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).expect("synthetic floor simulation must converge");
+        assert_eq!(sim.method, "helmholtz_2d");
+        assert!(sim.covered_cells > 0, "expected coverage, got {}/{}", sim.covered_cells, sim.total_cells);
+        let wave = build_wave_grid("8", "5g", 0.5, &[fp], &profs, &mats, &aps, None).unwrap();
+        assert_eq!(wave.sources.len(), 3);
+        assert!(wave.dt_ns > 0.0 && wave.dt_ns * wave.max_steps as f64 >= 99.0);
+        assert!(wave.n2.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(wave.damping.iter().all(|v| *v >= 0.02 && *v <= 1.0));
+        assert!(wave.damping.iter().any(|v| *v < 0.99), "walls/sponge must damp the wave");
     }
 
     #[test]

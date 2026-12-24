@@ -936,6 +936,19 @@ pub async fn route_ui(
                 Err(e) => err_resp("400 Bad Request", e),
             }
         }
+        ("POST", ["rf", "wave"]) => {
+            #[derive(Deserialize)]
+            struct WaveReq { floor: String, band: String, #[serde(default)] step_m: Option<f64>, #[serde(default)] ap: Option<String> }
+            let req: WaveReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            let floors = floor_map(store);
+            let profiles = profile_map(store);
+            let mats = material_map(store);
+            let aps = gather_ap_inputs(store, &floors);
+            match rf::build_wave_grid(&req.floor, &req.band, req.step_m.unwrap_or(1.0), &floors, &profiles, &mats, &aps, req.ap.as_deref()) {
+                Ok(w) => json_resp("200 OK", &serde_json::to_value(w).unwrap_or_default()),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
         ("POST", ["rf", "plan"]) => {
             #[derive(Deserialize)]
             struct PlanReq { #[serde(default)] step_m: Option<f64>, #[serde(default)] threshold_dbm: Option<f64> }
