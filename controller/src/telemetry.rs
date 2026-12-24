@@ -1081,6 +1081,7 @@ pub struct GoodputEstimate {
     pub estimated_downlink_bps: Option<f64>,
     pub estimated_uplink_bps: Option<f64>,
     pub driver_expected_bps: Option<f64>,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1359,7 +1360,7 @@ fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) 
     let contention = (1.0 + 0.1 * (active_clients.max(1) - 1) as f64).min(2.0);
     let backoff_slots = 7.5 * contention;
     let backoff_us = backoff_slots * slot_us;
-    let ampdu_frames = if rate_bps >= 500e6 { 64.0 } else if rate_bps >= 100e6 { 32.0 } else if rate_bps >= 20e6 { 16.0 } else { 4.0 };
+    let ampdu_frames = if rate_bps >= 500e6 { 32.0 } else if rate_bps >= 100e6 { 16.0 } else if rate_bps >= 20e6 { 8.0 } else { 4.0 };
     (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, 0.0)
 }
 
@@ -1414,6 +1415,7 @@ pub fn estimate_goodput(
         estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * per_client),
         estimated_uplink_bps: phy_up.map(|r| r * eff_up.unwrap_or(0.0) * per_client),
         driver_expected_bps: expected,
+        note: "Optimistic upper-bound estimate: assumes clean channel, full A-MPDU, no retries, no TCP/ACK or management airtime, and available airtime from BSS utilization only.".into(),
     }
 }
 
