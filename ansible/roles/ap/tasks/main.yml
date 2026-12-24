@@ -66,6 +66,23 @@
       sed -i "s|'wpa', 'wpa_pairwise',|'wpa', 'wpa_pairwise', 'rsn_pairwise',|" "$g"
     fi
 
+- name: Emit wifictl_controller_keyed into generated hostapd config
+  ansible.builtin.raw: |
+    changed=0
+    f=/usr/share/ucode/wifi/ap.uc
+    if [ -f "$f" ] && ! grep -q "wifictl_controller_keyed" "$f"; then
+      sed -i "s|'ctrl_interface', 'ap_isolate',|'ctrl_interface', 'ap_isolate', 'wifictl_controller_keyed',|" "$f"
+      changed=1
+    fi
+    g=/usr/share/schema/wireless.wifi-iface.json
+    if [ -f "$g" ] && ! grep -q '"wifictl_controller_keyed"' "$g"; then
+      sed -i '/"wpa_pairwise": { "type": "string" },/a\\		"wifictl_controller_keyed": { "type": "string" },' "$g"
+      changed=1
+    fi
+    if [ "$changed" = 1 ] && [ -x /etc/init.d/network ]; then
+      (sleep 1; /etc/init.d/network restart) >/dev/null 2>&1 &
+    fi
+
 - name: Install AP tunnel-setup runtime script
   ansible.builtin.script: "{{ playbook_dir }}/../ap/out/install-tunnel-setup.sh"
 
@@ -111,34 +128,6 @@
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
 
-- name: Install AP VXLAN service
-  ansible.builtin.raw: |
-    set -e
-    printf '%s' '{{ lookup('template', 'wifictl-vxlan.init') }}' > /etc/init.d/wifictl-vxlan
-    chmod 755 /etc/init.d/wifictl-vxlan
-    /etc/init.d/wifictl-vxlan enable
-    /etc/init.d/wifictl-vxlan restart
-
-- name: Configure hostapd RADIUS DAS on enterprise BSS
-  ansible.builtin.raw: |
-    if uci -q get wireless.eap_radio1 >/dev/null 2>&1; then
-      changed=0
-      set_opt() {
-        cur="$(uci -q get "wireless.eap_radio1.$1" 2>/dev/null || true)"
-        if [ "$cur" != "$2" ]; then
-          uci set "wireless.eap_radio1.$1=$2"
-          changed=1
-        fi
-      }
-      set_opt dae_client "{{ hostvars[groups['controllers'][0]].wifictl_ip6 | default(hostvars[groups['controllers'][0]].wifictl_ip) }}"
-      set_opt dae_secret "wifictl-ap-secret"
-      set_opt dae_port "3799"
-      if [ "$changed" = "1" ]; then
-        uci commit wireless
-        wifi reload
-      fi
-    fi
-
 - name: Ensure AP strongSwan packages are installed
   ansible.builtin.raw: |
     set -e
@@ -150,27 +139,6 @@
     # wins the equal-priority tie and adds async/IRQ overhead per packet.
     rm -f /etc/modules.d/90-crypto-hw-safexcel
   when: (hostvars[inventory_hostname].ap_ipsec | default(false) | bool)
-
-- name: Install AP IPsec transport configuration when enabled for this AP
-  ansible.builtin.raw: |
-    set -e
-    if [ "{{ (hostvars[inventory_hostname].ap_ipsec | default(false) | bool) | lower }}" = "true" ]; then
-      mkdir -p /etc/swanctl/conf.d
-      printf '%s' '{{ lookup('template', 'swanctl.conf.j2') }}' > /etc/swanctl/conf.d/wifictl.conf
-      chmod 640 /etc/swanctl/conf.d/wifictl.conf
-      chown root:root /etc/swanctl/conf.d/wifictl.conf
-      # Only one charon instance: the legacy ipsec init script (starter)
-      # would otherwise start a second charon that fights over the vici
-      # socket and sockets, breaking IKE after a reboot.
-      /etc/init.d/ipsec stop 2>/dev/null || true
-      /etc/init.d/ipsec disable 2>/dev/null || true
-      /etc/init.d/swanctl enable
-      /etc/init.d/swanctl restart
-    else
-      rm -f /etc/swanctl/conf.d/wifictl.conf
-      /etc/init.d/swanctl stop 2>/dev/null || true
-      /etc/init.d/swanctl disable 2>/dev/null || true
-    fi
 
 - name: Enable bridge netfilter so hardware flow offload sees bridged local-breakout flows
   ansible.builtin.raw: |

@@ -748,8 +748,67 @@ case "$1" in
         disable_unknown_unicast_flood
         disable_tunnel_learning
         ;;
+    ipsec-config)
+        # Write the strongSwan transport-mode config for the underlay link
+        # to both controllers. This is wifictl's job (the AP role only
+        # installs the strongSwan package): the AP address is detected from
+        # the live route to the controllers, controller addresses come from
+        # the agent config.
+        CTL1="${2:-}"; CTL2="${3:-}"
+        if [ -z "$CTL1" ] || [ -z "$CTL2" ]; then
+            echo "ipsec-config requires two controller addresses" >&2
+            exit 1
+        fi
+        AP_ADDR=$(detect_underlay_ip "$CTL1")
+        [ -n "$AP_ADDR" ] || { echo "ipsec-config: cannot determine AP underlay address" >&2; exit 1; }
+        mkdir -p /etc/swanctl/conf.d
+        tmp=/etc/swanctl/conf.d/.wifictl.conf.tmp
+        {
+            echo "connections {"
+            i=0
+            for ctl in "$CTL1" "$CTL2"; do
+                case "$AP_ADDR" in *:*) apts="[$AP_ADDR]/128" ;; *) apts="$AP_ADDR/32" ;; esac
+                case "$ctl" in *:*) ctlts="[$ctl]/128" ;; *) ctlts="$ctl/32" ;; esac
+                cat <<CONF
+  ctl-$i {
+    version = 2
+    local_addrs = $AP_ADDR
+    remote_addrs = $ctl
+    proposals = aes128gcm16-prfsha256-modp2048
+    local { auth = psk }
+    remote { auth = psk }
+    children {
+      vxlan-$i {
+        local_ts = $apts
+        remote_ts = $ctlts
+        mode = transport
+        esp_proposals = aes128gcm16
+        start_action = start
+        dpd_action = restart
+      }
+    }
+  }
+CONF
+                i=$((i+1))
+            done
+            echo "}"
+            echo "secrets {"
+            echo "  ike-0 {"
+            echo "    id-1 = %any"
+            echo '    secret = "wifictl-ipsec-psk"'
+            echo "  }"
+            echo "  ike-1 {"
+            echo "    id-1 = %any"
+            echo '    secret = "wifictl-ipsec-psk"'
+            echo "  }"
+            echo "}"
+        } > "$tmp" || exit 1
+        mv "$tmp" /etc/swanctl/conf.d/wifictl.conf
+        chmod 640 /etc/swanctl/conf.d/wifictl.conf
+        chown root:root /etc/swanctl/conf.d/wifictl.conf 2>/dev/null || true
+        ;;
     *)
-        echo "usage: $0 {teardown|vxlan|ipsec|gre|gre-plain} ..." >&2
+        echo "usage: $0 {teardown|vxlan|ipsec|ipsec-config|gre|gre-plain} ..." >&2
         exit 1
         ;;
 esac

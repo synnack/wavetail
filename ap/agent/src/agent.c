@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <time.h>
@@ -42,7 +43,7 @@ static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
-static void post_assoc(const char *ifname, const char *mac);
+static void post_assoc(const char *ifname, const char *mac, bool authorized);
 static const char *json_get_string(json_object *obj, const char *key);
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
@@ -343,7 +344,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
 				(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
 			if (ifname && addr)
-				post_assoc(ifname, addr);
+				post_assoc(ifname, addr, true);
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
 			       !strcmp(method, "assoc"))) {
@@ -479,10 +480,11 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	if (!tb[CL_CLIENTS])
 		return;
 
-	enum { C_SIGNAL, C_RRM, __C_MAX };
+	enum { C_SIGNAL, C_RRM, C_AUTHORIZED, __C_MAX };
 	static const struct blobmsg_policy cp[__C_MAX] = {
 		[C_SIGNAL] = { .name = "signal", .type = BLOBMSG_TYPE_INT32 },
 		[C_RRM] = { .name = "rrm", .type = BLOBMSG_TYPE_ARRAY },
+		[C_AUTHORIZED] = { .name = "authorized", .type = BLOBMSG_TYPE_BOOL },
 	};
 	struct blob_attr *cattr;
 	int rem;
@@ -493,9 +495,10 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		const char *mac = blobmsg_name(cattr);
 		if (!mac || !*mac)
 			continue;
-		post_assoc(cc->iface, mac);
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
+		post_assoc(cc->iface, mac,
+			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false);
 		if (!client_rrm_capable(c[C_RRM]))
 			continue;
 		int32_t signal = c[C_SIGNAL] ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
@@ -1577,17 +1580,21 @@ static int ifname_vlan(const char *ifname)
 	return vlan;
 }
 
-static void post_assoc(const char *ifname, const char *mac)
+static void post_assoc(const char *ifname, const char *mac, bool authorized)
 {
 	if (!ifname || !mac || !*mac)
 		return;
+	/* Short dedup window: the poll runs every 30s, so unauthenticated
+	 * clients (controller-keyed BSS: retry EAP/M1) are reported on each
+	 * poll; already-authorized clients are flagged so the controller
+	 * keeps the live PTK instead of rekeying. */
 	static struct { char mac[18]; time_t last; } seen[128];
 	static int seen_n;
 	time_t now = time(NULL);
 	bool skip = false;
 	for (int i = 0; i < seen_n; i++) {
 		if (!strcasecmp(seen[i].mac, mac)) {
-			if (now - seen[i].last < 300) {
+			if (now - seen[i].last < 20) {
 				skip = true;
 			} else {
 				seen[i].last = now;
@@ -1606,10 +1613,10 @@ static void post_assoc(const char *ifname, const char *mac)
 	if (vlan < 0)
 		return;
 	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
-	char body[320];
+	char body[384];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\"}",
-			 mac, vlan, band, ifname);
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s}",
+			 mac, vlan, band, ifname, authorized ? "true" : "false");
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
@@ -1723,14 +1730,28 @@ static void apply_ipsec(bool enabled)
 {
 	if (g_active_ipsec == (int)enabled)
 		return; // no change
-	char cmd[128];
+	char cmd[512];
 	if (enabled) {
+		// wifictl owns the swanctl config (the AP role only installs
+		// the strongSwan package): generate transport-mode config for
+		// the underlay link to both controllers, then start swanctl.
+		static char ip1[128], ip2[128];
+		ip1[0] = ip2[0] = 0;
+		if (g_cfg.controller_count > 0)
+			controller_host_from_url(g_cfg.controllers[0], ip1, sizeof(ip1));
+		if (g_cfg.controller_count > 1)
+			controller_host_from_url(g_cfg.controllers[1], ip2, sizeof(ip2));
+		if (!ip2[0])
+			snprintf(ip2, sizeof(ip2), "%s", ip1);
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup ipsec-config %s %s", ip1, ip2);
+		(void)system(cmd);
 		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl start");
 		(void)system(cmd);
 	} else {
 		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl stop");
 		(void)system(cmd);
-		snprintf(cmd, sizeof(cmd), "ip xfrm policy flush; ip xfrm state flush");
+		snprintf(cmd, sizeof(cmd), "ip xfrm policy flush; ip xfrm state flush; "
+			 "rm -f /etc/swanctl/conf.d/wifictl.conf");
 		(void)system(cmd);
 	}
 	g_active_ipsec = (int)enabled;
