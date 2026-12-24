@@ -209,6 +209,14 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
     if args.is_empty() {
         return Ok(Vec::new());
     }
+    // Accept the full KDL container form too: `ui-users ui-user admin ...`.
+    let normalized;
+    let args: &[String] = if args.len() >= 2 && args[0] == "ui-users" && args[1] == "ui-user" {
+        normalized = [vec!["ui-user".to_string()], args[2..].to_vec()].concat();
+        &normalized
+    } else {
+        args
+    };
     let root = unique_prefix(&args[0], ROOTS).map_err(|e| format!("config root: {e}"))?;
     let mut out = vec![root.to_string()];
     let rest = &args[1..];
@@ -313,6 +321,14 @@ fn resolve_command_tokens(args: &[String]) -> Result<Vec<String>, String> {
 fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
     if rest.is_empty() {
         return ROOTS.iter().map(|s| s.to_string()).collect();
+    }
+    if rest[0] == "ui-users" {
+        if rest.len() == 1 { return vec!["ui-user".to_string()]; }
+        if rest[1] == "ui-user" {
+            if rest.len() == 2 { return ctx.ui_users.clone(); }
+            if rest.len() == 3 { return UI_USER_PROPS.iter().map(|s| s.to_string()).collect(); }
+        }
+        return Vec::new();
     }
     let Ok(root) = unique_prefix(rest[0], ROOTS) else {
         return Vec::new();
@@ -449,18 +465,161 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
     (line.to_string(), Vec::new())
 }
 
-fn help_text(line: &str) -> String {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    match tokens.as_slice() {
-        ["show"] => "show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix]  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
-        ["set"] => "set <path> <value>  (e.g. set ui-user admin password <pw>, set ui-user admin role admin, set ap u6plus-01 mtu 1650)".into(),
-        ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
-        ["load"] => "load override <file> | load merge <file>".into(),
-        ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
-        ["git"] => "git status | git log | git history | git push | git pull".into(),
-        ["rollback"] => "rollback [N]  (load previous committed config into candidate)".into(),
-        _ => "commands: configure, show, set, delete, load, commit, confirm, rollback, discard, git, reload, health, snapshot, ap, bindings, users, presence, pmk, exit\nUse TAB to complete, ? for context help. Unambiguous prefixes are accepted.".into(),
+fn command_description(cmd: &str) -> &'static str {
+    match cmd {
+        "configure" | "cli" => "Interactive configure mode with tab completion and ? help",
+        "show" => "Show active/candidate configuration, diff, users or APs",
+        "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
+        "delete" => "Delete a candidate configuration path",
+        "load" => "Load candidate configuration from a file (override or merge)",
+        "commit" => "Validate/commit the candidate (check, comment, confirmed)",
+        "confirm" => "Confirm a commit-confirmed change",
+        "rollback" => "Load a previous committed configuration into the candidate",
+        "discard" => "Discard the candidate configuration",
+        "git" => "Inspect, push or pull configuration git history",
+        "reload" => "Reload local fleet.kdl and reconcile controller state",
+        "health" => "Show controller health",
+        "snapshot" => "Dump the live state snapshot",
+        "get-field" => "Read a state field for a client",
+        "set-field" => "Set a state field for a client (optional TTL)",
+        "get-pmk" => "Read the current PMK for a client",
+        "expire" => "Run the state expiry sweep",
+        "disconnect" => "Send a RADIUS Disconnect-Request for a client",
+        "binding-add" => "Add a client MAC/IP/AP binding",
+        "ap" | "profiles" => "List resolved AP profiles (optional name prefix)",
+        "bindings" => "List all client MAC/IP bindings",
+        "users" => "List wireless clients (optional MAC prefix)",
+        "presence" => "List live RADIUS session records",
+        "pmk" => "List PMKs (optional client prefix)",
+        "help" | "?" => "Show context help with available options and descriptions",
+        "exit" | "quit" => "Leave interactive configure mode",
+        _ => "Available option",
     }
+}
+
+fn option_description(tokens: &[&str], opt: &str) -> &'static str {
+    let first = tokens.first().copied().unwrap_or("");
+    if first == "show" {
+        return match opt {
+            "configuration" => "Show active fleet.kdl configuration",
+            "candidate" => "Show candidate configuration",
+            "diff" => "Show unified diff candidate vs active",
+            "users" => "Show central STA/user table",
+            "aps" => "Show APs, models, endpoints and client counts",
+            _ => "Available option",
+        };
+    }
+    if first == "load" {
+        return match opt {
+            "override" => "Replace the candidate with the file contents",
+            "merge" => "Merge the file into the candidate",
+            _ => "Available option",
+        };
+    }
+    if first == "commit" {
+        return match opt {
+            "check" => "Validate the candidate without committing",
+            "comment" => "Attach a comment to the commit",
+            "confirmed" => "Commit with automatic rollback unless confirmed in N minutes",
+            _ => "Available option",
+        };
+    }
+    if first == "git" {
+        return match opt {
+            "status" => "Show configuration git status",
+            "log" => "Show configuration git log",
+            "history" => "Show configuration git history",
+            "push" => "Push configuration commits to the configured remote",
+            "pull" => "Poll/pull the configured upstream branch",
+            _ => "Available option",
+        };
+    }
+    if first == "set" || first == "delete" {
+        // Root token
+        if tokens.len() <= 1 {
+            return match opt {
+                "site" => "Site-wide settings",
+                "ui-user" => "Browser UI user account (password-hash, role, disabled)",
+                "ssid-profile" => "SSID/security/VLAN/tunnel profile",
+                "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
+                "vlan" => "VLAN forwarding/tunnel/VNI/subnet configuration",
+                "ap-group" => "Group defaults for APs/radios/SSID profiles",
+                "ap" => "Per-AP identity, placement, overrides and profiles",
+                _ => "Configuration root",
+            };
+        }
+        // Properties under a root or AP/AP-group radio
+        return match opt {
+            "password" => "Set the UI user's password (hashed locally into password-hash)",
+            "password-hash" => "PBKDF2-SHA256 password hash (pbkdf2-sha256$iterations$salt$hash)",
+            "role" => "UI role: viewer, operator or admin",
+            "disabled" => "Disable this UI user account",
+            "name" => "Name",
+            "country" => "Regulatory country code",
+            "ssid" => "SSID profile reference or SSID value",
+            "encryption" => "Wireless encryption mode (psk2, wpa2, sae, wpa3, ...)",
+            "tunnel-mode" => "Tunnel mode (local_breakout, vxlan, gre, gre-plain, ipsec)",
+            "dtim-period" => "DTIM period (default 5)",
+            "key" => "Pre-shared key",
+            "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
+            "vlan" => "Default VLAN id",
+            "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
+            "htmode" => "HT/VHT/HE/EHT mode and channel width (e.g. HE80)",
+            "channel" => "Primary channel number",
+            "channel-width" => "Channel width in MHz (20/40/80/160/320)",
+            "txpower" => "Transmit power in dBm (0..33)",
+            "min-rate" | "basic-rate" => "Minimum/basic rate in Mbps (6..54, no 802.11b)",
+            "ofdma" => "Enable/disable HE/EHT OFDMA",
+            "mu-mimo" => "Enable/disable MU-MIMO beamformer",
+            "airtime-fairness" => "Enable/disable airtime fairness",
+            "beacon-interval" => "Beacon interval in TU (20..1000)",
+            "vni" => "EVPN/VXLAN VNI",
+            "tagged" => "Tagged VLAN flag",
+            "subnet" => "VLAN subnet CIDR",
+            "ap-ipsec" => "Enable/disable IPsec transport for the AP",
+            "mtu" => "Tunnel/underlay MTU",
+            "floor" => "Floorplan floor id",
+            "position" => "Floorplan x,y position in meters",
+            "height" => "AP mounting height in meters",
+            "facing" => "AP antenna facing azimuth in degrees (0=north, clockwise)",
+            "uci" => "Extra OpenWrt UCI key/value",
+            "radio" => "Per-band radio assignment/override",
+            "radio-profile" => "Radio profile reference",
+            "ap-group" => "AP group membership",
+            "ssid-profile" => "SSID profile reference",
+            _ => "Configuration property",
+        };
+    }
+    if opt == "display" { return "Render configuration as CLI set statements"; }
+    if opt == "no-pager" { return "Disable output paging"; }
+    if opt == "grep" { return "Filter output with a regular expression"; }
+    if opt == "compare" { return "Compare two outputs"; }
+    if opt == "radio" { return "Per-band radio (2g/5g/6g)"; }
+    if opt == "2g" || opt == "5g" || opt == "6g" { return "Radio band"; }
+    "Available option"
+}
+
+fn help_text(line: &str, ctx: &CompletionContext) -> String {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut out = String::new();
+    if tokens.is_empty() {
+        out.push_str("Commands:\n");
+        for cmd in COMMANDS {
+            out.push_str(&format!("  {:<18} {}\n", cmd, command_description(cmd)));
+        }
+        out.push_str("Use TAB to complete, ? for context help. Unambiguous prefixes are accepted.\n");
+        return out;
+    }
+    let options = completion_options(&tokens, ctx);
+    if options.is_empty() {
+        out.push_str(&format!("No further options. Try 'help' or '?' at the start.\n"));
+        return out;
+    }
+    out.push_str(&format!("Options for '{}':\n", tokens.join(" ")));
+    for opt in options {
+        out.push_str(&format!("  {:<18} {}\n", opt, option_description(&tokens, &opt)));
+    }
+    out
 }
 
 fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
@@ -490,7 +649,7 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
 
 fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     let mut headers: Vec<String> = vec![
-        "STA", "USER", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
+        "STA", "USER", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
     ]
     .into_iter()
     .map(String::from)
@@ -505,6 +664,7 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
         let mut row = vec![
             s("mac").unwrap_or_default(),
             s("user").unwrap_or_else(|| "-".into()),
+            s("outer_identity").unwrap_or_else(|| "-".into()),
             s("ssid").unwrap_or_else(|| "-".into()),
             u.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
             s("ipv4").unwrap_or_else(|| "-".into()),
@@ -978,7 +1138,8 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
     let rest = &args[1..];
     match cmd {
         "help" | "?" => {
-            Ok(CommandOutput::plain(format!("{}\n", help_text(&rest.join(" ")))))
+            let ctx = fetch_completion_context(cfg).await;
+            Ok(CommandOutput::plain(format!("{}\n", help_text(&rest.join(" "), &ctx))))
         }
         "show" => {
             match rest {
@@ -1526,7 +1687,7 @@ fn read_interactive_line(
             }
             b'?' if ed.is_empty() || ed.text().ends_with(' ') => {
                 println!();
-                println!("{}", help_text(&ed.text()));
+                println!("{}", help_text(&ed.text(), &ctx));
                 redraw(prompt, &ed.text(), ed.cursor);
             }
             27 => {
@@ -1799,7 +1960,7 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
         }
         history.push(trimmed.to_string());
         if trimmed == "?" || trimmed.ends_with(" ?") {
-            println!("{}", help_text(trimmed.trim_end_matches(" ?").trim_end_matches('?')));
+            println!("{}", help_text(trimmed.trim_end_matches(" ?").trim_end_matches('?'), &ctx));
             continue;
         }
         let args = split_args(trimmed);
@@ -1916,6 +2077,11 @@ ap "ap1" {
         let args: Vec<String> = ["set", "ui-user", "admin", "password", "secret"].iter().map(|s| s.to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ui-user", "admin", "password", "secret"]);
+        let args: Vec<String> = ["set", "ui-users", "ui-user", "admin", "role", "admin"].iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "admin"]);
+        let (line, _) = complete_line("set ui-users ui-user admin ro", &ctx);
+        assert_eq!(line, "set ui-users ui-user admin role ");
         let (line, _) = complete_line("set radio-profile rp1 channel", &ctx);
         assert_eq!(line, "set radio-profile rp1 channel ");
         let (line, _) = complete_line("set radio-profile rp1 channel-", &ctx);
@@ -2066,9 +2232,15 @@ ap "ap1" {
 
     #[test]
     fn help_is_contextual() {
-        assert!(help_text("show").contains("configuration"));
-        assert!(help_text("commit").contains("confirmed"));
-        assert!(help_text("").contains("commands"));
+        assert!(help_text("show", &CompletionContext::default()).contains("configuration"));
+        assert!(help_text("commit", &CompletionContext::default()).contains("confirmed"));
+        assert!(help_text("", &CompletionContext::default()).contains("Commands"));
+        let h = help_text("set ui-user admin ", &CompletionContext::default());
+        assert!(h.contains("password") && h.contains("role") && h.contains("hashed locally"), "{h}");
+        let h = help_text("set ", &CompletionContext::default());
+        assert!(h.contains("ui-user") && h.contains("Browser UI user account"), "{h}");
+        let h = help_text("", &CompletionContext::default());
+        assert!(h.contains("Interactive configure mode") && h.contains("Show active/candidate"), "{h}");
     }
 
     #[test]
