@@ -60,6 +60,11 @@ struct ClientAssocRequest {
     /// BSS netdev the client associated on (keyed-M1 trigger + attribution).
     #[serde(default)]
     iface: Option<String>,
+    /// Port-authorized flag as reported by the AP (hostapd get_clients /
+    /// sta_authorized event). Already-authorized keyed clients must not get
+    /// a fresh M1 on every poll (that would rekey the live session).
+    #[serde(default)]
+    authorized: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,7 +687,11 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             // Association is the trigger to start the 4-way handshake with
             // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
             let mut m1_sent = false;
-            if let (Some(iface), Ok(client_mac)) = (&req.iface, crate::ha::parse_mac(&req.mac)) {
+            if req.authorized {
+                // Already port-authorized: keep the live PTK, no new M1.
+            } else if let (Some(iface), Ok(client_mac)) =
+                (&req.iface, crate::ha::parse_mac(&req.mac))
+            {
                 match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now_ms()) {
                     Some(f) => {
                         crate::dataplane::send_raw_client_frame(f);
@@ -1552,6 +1561,12 @@ mod desired_state_tests {
             )
             .expect("m1 recorded");
         assert_eq!(m1["bssid"], "02:00:00:00:00:02");
+        // Already-authorized client: no fresh M1 on the poll (would rekey).
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","authorized":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "authorized client must not get a fresh M1: {json}");
         // Unkeyed AP: no M1.
         let body = br#"{"mac":"02:00:00:00:00:09","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
         let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("u6plus-01"), None).await;

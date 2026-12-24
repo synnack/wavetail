@@ -116,9 +116,11 @@ pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(St
     None
 }
 
-/// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAPoL body) if it is
-/// an EAPoL frame. ToDS=1 frames from a client: addr1 = BSSID, addr2 = client.
-pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
+/// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAPoL packet type,
+/// EAPoL body) if it is an EAPoL frame. ToDS=1 frames from a client:
+/// addr1 = BSSID, addr2 = client. Type 0 = EAP packet, 1 = EAPOL-Start,
+/// 3 = EAPOL-Key.
+pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
     if raw.len() < 24 {
         return None;
     }
@@ -144,8 +146,8 @@ pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)>
         return None;
     }
     let eapol = &raw[off + 8..];
-    // EAPoL header: version(1) packet_type(1) body_len(2). Type 0 = EAP.
-    if eapol.len() < 5 || eapol[1] != 0 {
+    // EAPoL header: version(1) packet_type(1) body_len(2).
+    if eapol.len() < 4 {
         return None;
     }
     let body_len = u16::from_be_bytes([eapol[2], eapol[3]]) as usize;
@@ -156,7 +158,17 @@ pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)>
     ta.copy_from_slice(&raw[10..16]);
     let mut ra = [0u8; 6];
     ra.copy_from_slice(&raw[4..10]);
-    Some((ta, ra, eapol[4..4 + body_len].to_vec()))
+    Some((ta, ra, eapol[1], eapol[4..4 + body_len].to_vec()))
+}
+
+/// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAP body) if it is
+/// an EAPoL frame carrying an EAP packet (type 0).
+pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
+    let (ta, ra, typ, body) = parse_eapol_from_80211_any(raw)?;
+    if typ != 0 || body.len() < 4 {
+        return None;
+    }
+    Some((ta, ra, body))
 }
 
 /// Build an EAPoL Ethernet frame (dst, src, 0x888e, EAP packet). Also used
@@ -491,6 +503,15 @@ pub fn handle_eap_response(
         }
         _ => Vec::new(),
     }
+}
+
+/// Answer an EAPOL-Start from a keyed client with EAP-Request/Identity
+/// (RFC 3748 §5.1): the supplicant sends EAPOL-Start right after
+/// association and times out within seconds if no request follows.
+pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
+    configured()?;
+    let eap: [u8; 5] = [1, 1, 0, 4, 1];
+    Some(eapol_frame(client, bssid, &eap))
 }
 
 /// Feed an EAP frame from the air into the relay. Returns frames to inject.
@@ -1082,6 +1103,29 @@ mod eap_relay_tests {
     // --- session map lifecycle -------------------------------------------------
 
     #[test]
+    fn parse_eapol_any_reports_type_and_body() {
+        // EAPOL-Start: type 1, empty body.
+        let mut raw = eapol_data_frame(CLIENT, BSSID, &[], false);
+        // overwrite EAPoL header: version 2, type 1, len 0
+        let eapol_off = 24 + 8;
+        raw[eapol_off] = 2;
+        raw[eapol_off + 1] = 1;
+        raw[eapol_off + 2] = 0;
+        raw[eapol_off + 3] = 0;
+        let (ta, ra, typ, body) = parse_eapol_from_80211_any(&raw).unwrap();
+        assert_eq!((ta, ra, typ), (CLIENT, BSSID, 1));
+        assert!(body.is_empty());
+        // EAP packet: type 0, body = EAP bytes; the EAP-only wrapper accepts it.
+        let eap = eap_identity_resp(1, "x");
+        let raw = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        let (_, _, typ, body) = parse_eapol_from_80211_any(&raw).unwrap();
+        assert_eq!(typ, 0);
+        assert_eq!(body, eap);
+        let (_, _, eap_only) = parse_eapol_from_80211(&raw).unwrap();
+        assert_eq!(eap_only, eap);
+    }
+
+    #[test]
     fn parse_eapol_ht_order_variant() {
         let eap = eap_identity_resp(1, "htorder");
         let mut raw = eapol_data_frame(CLIENT, BSSID, &eap, false);
@@ -1131,6 +1175,23 @@ mod eap_relay_tests {
         // verify our own construction the way the relay will
         assert!(verify_response_authenticator(resp, req_auth, SECRET));
         assert!(verify_message_authenticator(resp, Some(req_auth), SECRET));
+    }
+
+    #[test]
+    fn respond_start_yields_identity_request() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        install_cfg(srv.local_addr().unwrap());
+        let raw = respond_start(&CLIENT, &BSSID).expect("configured relay answers Start");
+        // FromDS data frame: addr1=client, addr2=BSSID, LLC/SNAP 888e, EAPoL.
+        assert_eq!(&raw[4..10], &CLIENT);
+        assert_eq!(&raw[10..16], &BSSID);
+        assert_eq!(&raw[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        // EAPoL: version, type 0 (EAP), len=5, then EAP-Request/Identity
+        assert_eq!(raw[32], 2);
+        assert_eq!(raw[33], 0);
+        assert_eq!(u16::from_be_bytes([raw[34], raw[35]]), 5);
+        assert_eq!(&raw[36..41], &[1, 1, 0, 4, 1]);
     }
 
     #[test]

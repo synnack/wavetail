@@ -517,6 +517,16 @@ pub fn spawn(store: Arc<StateStore>) {
                             Ok(a) => a,
                             Err(_) => continue,
                         };
+                        if active.is_empty() {
+                            eprintln!("eapol-tx: no active split-MAC ifaces, frame dropped");
+                            continue;
+                        }
+                        let targets: Vec<String> = active.keys().cloned().collect();
+                        eprintln!(
+                            "eapol-tx: injecting {} bytes via {:?}",
+                            wire.len(),
+                            targets
+                        );
                         for idx in active.values() {
                             send_wire(eapol_fd, *idx, &wire);
                         }
@@ -599,32 +609,51 @@ pub fn spawn(store: Arc<StateStore>) {
                     } else {
                         raw
                     };
+                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames)
+                    // ride the raw path for the EAP relay — never reaches
+                    // the decrypt path (no TK exists yet at auth time). This
+                    // must be checked before uplink_client_mac(), which
+                    // requires the Protected bit that EAPoL never has.
+                    if let Some((ta, ra, typ, body)) =
+                        crate::eap_relay::parse_eapol_from_80211_any(full)
+                    {
+                        let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&shared.store, &ra);
+                        match typ {
+                            1 => {
+                                // EAPOL-Start: answer with EAP-Request/Identity
+                                // so the supplicant doesn't time out waiting
+                                // for the next assoc-poll-driven trigger.
+                                if keyed.is_some() {
+                                    if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
+                                        send_raw_client_frame(out);
+                                    }
+                                }
+                                continue;
+                            }
+                            0 => {
+                                // EAP packet (Response/Identity, challenge
+                                // response, ...) -> relay towards FreeRADIUS.
+                                if let Some((ap_cn, iface)) = keyed {
+                                    for out in crate::eap_relay::submit(
+                                        &shared.store,
+                                        &ap_cn,
+                                        &iface,
+                                        ta,
+                                        ra,
+                                        body,
+                                    ) {
+                                        send_raw_client_frame(out);
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => continue, // EAPOL-Key: handled via /v1/agent/eapol
+                        }
+                    }
                     let Some(client_mac) = splitmac::uplink_client_mac(full) else {
                         log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
                         continue;
                     };
-                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames)
-                    // ride the raw path for the EAP relay — never reaches
-                    // the decrypt path (no TK exists yet at auth time).
-                    if let Some((ta, ra, eapol)) = crate::eap_relay::parse_eapol_from_80211(full) {
-                        if eapol.len() >= 5 && eapol[1] == 0 {
-                            if let Some((ap_cn, iface)) =
-                                crate::eap_relay::find_keyed_ap_by_bssid(&shared.store, &ra)
-                            {
-                                for out in crate::eap_relay::submit(
-                                    &shared.store,
-                                    &ap_cn,
-                                    &iface,
-                                    ta,
-                                    ra,
-                                    eapol,
-                                ) {
-                                    send_raw_client_frame(out);
-                                }
-                                continue;
-                            }
-                        }
-                    }
                     let mut entry = if let Some(e) = tk_cache.get(&client_mac) {
                         e.clone()
                     } else {
@@ -943,5 +972,17 @@ mod tests {
         let src = include_str!("dataplane.rs");
         assert!(src.contains("open_packet_socket(WIFICTL_ETH_P)"));
         assert!(src.contains("open_packet_socket(0)"));
+    }
+
+    #[test]
+    fn keyed_eapol_is_relayed_before_the_tk_decrypt_path() {
+        // Unprotected EAPoL frames must reach eap_relay before
+        // uplink_client_mac() (which requires the Protected bit), and
+        // EAPOL-Start must be answered with EAP-Request/Identity.
+        let src = include_str!("dataplane.rs");
+        let eap = src.find("parse_eapol_from_80211_any(full)").expect("eapol relay branch");
+        let client_mac = src.find("uplink_client_mac(full)").expect("decrypt path");
+        assert!(eap < client_mac, "EAPoL relay must run before the protected-only decrypt path");
+        assert!(src.contains("respond_start"), "EAPOL-Start must be answered with EAP-Request/Identity");
     }
 }
