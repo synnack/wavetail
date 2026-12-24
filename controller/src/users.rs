@@ -83,13 +83,14 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let tk_obj = f.get("tk");
         let tk_hex = tk_obj.and_then(|v| v.get("tk")).and_then(|v| v.as_str()).map(String::from);
         let tk_ssid = tk_obj.and_then(|v| v.get("ssid")).and_then(|v| v.as_str()).map(String::from);
+        let ssid = tk_ssid.clone().or_else(|| str_field("ssid"));
         let suite = tk_obj.and_then(|v| v.get("suite")).and_then(|v| v.as_str()).map(String::from);
         let assoc_ms = tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
         let radius = f.get("radius_session");
         let user = radius.and_then(|v| v.get("user")).and_then(|v| v.as_str()).map(String::from);
         let mut ap = str_field("ap");
         if ap.is_none() {
-            if let Some(ssid) = &tk_ssid {
+            if let Some(ssid) = &ssid {
                 let matches: Vec<&String> = profiles
                     .iter()
                     .filter(|(_, list)| list.iter().any(|(s, _, _)| s == ssid))
@@ -102,7 +103,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         }
         let mut band = str_field("band");
         let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(|v| v.as_u64()).map(|v| v as u32);
-        if let (Some(ap), Some(ssid)) = (&ap, &tk_ssid) {
+        if let (Some(ap), Some(ssid)) = (&ap, &ssid) {
             if let Some(list) = profiles.get(ap) {
                 if let Some((_, v, b)) = list.iter().find(|(s, _, _)| s == ssid) {
                     if vlan.is_none() { vlan = *v; }
@@ -128,7 +129,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         rows.push(UserRow {
             mac,
             user,
-            ssid: tk_ssid,
+            ssid,
             band,
             vlan,
             ipv4: str_field("ipv4"),

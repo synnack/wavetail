@@ -145,6 +145,348 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PieSlice {
+    pub label: String,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopAp {
+    pub ap: String,
+    pub value: f64,
+    pub device: Option<String>,
+    pub channel: Option<i64>,
+    pub band: Option<String>,
+    pub noise_dbm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopChannel {
+    pub channel: i64,
+    pub band: String,
+    pub hosts: usize,
+    pub max_airtime: f64,
+    pub avg_airtime: f64,
+    pub max_noise_dbm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApStatusRow {
+    pub name: String,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub clients: u32,
+    pub status: String,
+    pub max_airtime: Option<f64>,
+    pub max_noise_dbm: Option<f64>,
+    pub channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimePoint {
+    pub t_ms: i64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardData {
+    pub now_ms: u64,
+    pub controller_id: String,
+    pub telemetry_available: bool,
+    pub telemetry_error: Option<String>,
+    pub aps_total: usize,
+    pub aps_online: usize,
+    pub aps_warning: usize,
+    pub aps_offline: usize,
+    pub clients_total: usize,
+    pub clients_2g: usize,
+    pub clients_5g: usize,
+    pub clients_6g: usize,
+    pub clients_by_band: Vec<PieSlice>,
+    pub clients_by_ssid: Vec<PieSlice>,
+    pub clients_by_vlan: Vec<PieSlice>,
+    pub ap_status_pie: Vec<PieSlice>,
+    pub ap_status: Vec<ApStatusRow>,
+    pub top_aps_by_clients: Vec<TopAp>,
+    pub top_aps_by_airtime: Vec<TopAp>,
+    pub top_aps_by_noise: Vec<TopAp>,
+    pub top_channels_by_airtime: Vec<TopChannel>,
+    pub top_channels_by_noise: Vec<TopChannel>,
+    pub airtime_series: Vec<TimePoint>,
+    pub noise_series: Vec<TimePoint>,
+    pub controllers: Vec<ControllerHealth>,
+    pub users: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct InterfaceMetric {
+    host: String,
+    device: String,
+    channel: i64,
+    freq_mhz: f64,
+    airtime: f64,
+    noise: f64,
+}
+
+fn band_for_freq(freq: f64) -> Option<String> {
+    if (2400.0..2500.0).contains(&freq) { Some("2g".into()) }
+    else if (4900.0..5925.0).contains(&freq) { Some("5g".into()) }
+    else if (5925.0..7200.0).contains(&freq) { Some("6g".into()) }
+    else { None }
+}
+
+fn parse_interfaces_rows(text: &str) -> Result<Vec<InterfaceMetric>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("interface row: {e}"))?;
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if host.is_empty() || device.is_empty() { continue; }
+        let channel = as_f64(&v, "channel").unwrap_or(0.0) as i64;
+        let freq = as_f64(&v, "freq").unwrap_or(0.0);
+        let airtime = as_f64(&v, "airtime").unwrap_or(0.0);
+        let noise = as_f64(&v, "noise").unwrap_or(-100.0);
+        out.push(InterfaceMetric { host, device, channel, freq_mhz: freq, airtime, noise });
+    }
+    Ok(out)
+}
+
+fn parse_time_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("series row: {e}"))?;
+        let t = as_f64(&v, "t_ms").or_else(|| as_f64(&v, "t")).unwrap_or(0.0) as i64;
+        let value = as_f64(&v, "v").or_else(|| as_f64(&v, "value")).unwrap_or(0.0);
+        out.push(TimePoint { t_ms: t, value });
+    }
+    Ok(out)
+}
+
+fn pie_from_counts(map: std::collections::HashMap<String, u64>) -> Vec<PieSlice> {
+    let mut v: Vec<PieSlice> = map.into_iter().map(|(label, value)| PieSlice { label, value }).collect();
+    v.sort_by(|a, b| b.value.cmp(&a.value).then(a.label.cmp(&b.label)));
+    v
+}
+
+fn top_aps_by(metrics: &[InterfaceMetric], key: fn(&InterfaceMetric) -> f64, limit: usize) -> Vec<TopAp> {
+    let mut by_host: std::collections::HashMap<String, &InterfaceMetric> = std::collections::HashMap::new();
+    for m in metrics {
+        if m.channel <= 0 && m.airtime <= 0.0 { continue; }
+        let replace = match by_host.get(&m.host) {
+            Some(prev) => key(m) > key(prev),
+            None => true,
+        };
+        if replace { by_host.insert(m.host.clone(), m); }
+    }
+    let mut rows: Vec<TopAp> = by_host.into_values().map(|m| TopAp {
+        ap: m.host.clone(),
+        value: key(m),
+        device: Some(m.device.clone()),
+        channel: if m.channel > 0 { Some(m.channel) } else { None },
+        band: band_for_freq(m.freq_mhz),
+        noise_dbm: if m.noise > -100.0 { Some(m.noise) } else { None },
+    }).collect();
+    rows.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
+    rows.truncate(limit);
+    rows
+}
+
+fn top_channels(metrics: &[InterfaceMetric], by_noise: bool, limit: usize) -> Vec<TopChannel> {
+    struct Agg { band: String, channel: i64, hosts: std::collections::HashSet<String>, max_airtime: f64, sum_airtime: f64, n: f64, max_noise: f64 }
+    let mut map: std::collections::HashMap<(String, i64), Agg> = std::collections::HashMap::new();
+    for m in metrics {
+        if m.channel <= 0 { continue; }
+        let Some(band) = band_for_freq(m.freq_mhz) else { continue };
+        let ent = map.entry((band.clone(), m.channel)).or_insert(Agg {
+            band, channel: m.channel, hosts: Default::default(),
+            max_airtime: 0.0, sum_airtime: 0.0, n: 0.0, max_noise: -100.0,
+        });
+        ent.hosts.insert(m.host.clone());
+        ent.max_airtime = ent.max_airtime.max(m.airtime);
+        ent.sum_airtime += m.airtime;
+        ent.n += 1.0;
+        if m.noise > -100.0 { ent.max_noise = ent.max_noise.max(m.noise); }
+    }
+    let mut out: Vec<TopChannel> = map.into_values().map(|a| TopChannel {
+        channel: a.channel,
+        band: a.band,
+        hosts: a.hosts.len(),
+        max_airtime: a.max_airtime,
+        avg_airtime: if a.n > 0.0 { a.sum_airtime / a.n } else { 0.0 },
+        max_noise_dbm: if a.max_noise > -100.0 { Some(a.max_noise) } else { None },
+    }).collect();
+    if by_noise {
+        out.sort_by(|a, b| b.max_noise_dbm.unwrap_or(-100.0).partial_cmp(&a.max_noise_dbm.unwrap_or(-100.0)).unwrap_or(std::cmp::Ordering::Equal));
+    } else {
+        out.sort_by(|a, b| b.max_airtime.partial_cmp(&a.max_airtime).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    out.truncate(limit);
+    out
+}
+
+fn interfaces_query() -> String {
+    "SELECT host, labels['device'] AS device, \
+        argMaxIf(value, ts, metric='wlan_bss_channel') AS channel, \
+        argMaxIf(value, ts, metric='wlan_bss_freq_mhz') AS freq, \
+        argMaxIf(value, ts, metric='wlan_bss_airtime_utilization') AS airtime, \
+        argMaxIf(value, ts, metric='wlan_active_channel_noise_dbm') AS noise \
+     FROM wifictl.otlp_metrics \
+     WHERE ts > now() - INTERVAL 10 MINUTE \
+       AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization','wlan_active_channel_noise_dbm') \
+     GROUP BY host, device LIMIT 2000 FORMAT JSONEachRow".to_string()
+}
+
+fn series_query(metric: &str, range_s: u64) -> String {
+    format!(
+        "SELECT toUnixTimestamp64Milli(toStartOfInterval(ts, INTERVAL 1 MINUTE)) AS t_ms, avg(value) AS v \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND AND metric = '{metric}' \
+         GROUP BY t_ms ORDER BY t_ms ASC LIMIT 1440 FORMAT JSONEachRow"
+    )
+}
+
+pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
+    let ov = overview(store, at_ms);
+    let users = crate::users::build_users(store, at_ms);
+    let mut by_band: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut by_ssid: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut by_vlan: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for u in &users {
+        *by_band.entry(u.band.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
+        *by_ssid.entry(u.ssid.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
+        *by_vlan.entry(u.vlan.map(|v| v.to_string()).unwrap_or_else(|| "none".into())).or_default() += 1;
+    }
+    // AP health from live state: offline when no endpoint/recent client,
+    // warning when BFD reports a down peer, otherwise online.
+    let snap = store.snapshot(at_ms);
+    let mut bfd_down: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut bfd_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if let Some(ap) = client.strip_prefix("ap:") {
+                if field.starts_with("bfd:") {
+                    if let Some(up) = u.value.as_bool() {
+                        bfd_seen.insert(ap.to_string());
+                        if !up { bfd_down.insert(ap.to_string()); }
+                    }
+                }
+            }
+        }
+    }
+    let mut ap_status = Vec::new();
+    let mut online = 0usize; let mut warning = 0usize; let mut offline = 0usize;
+    let mut status_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for a in &ov.aps {
+        let name = a["name"].as_str().unwrap_or("").to_string();
+        let endpoint = a["endpoint"].as_str().map(String::from);
+        let clients = a["total_clients"].as_u64().unwrap_or(0) as u32;
+        let status = if endpoint.is_none() && clients == 0 {
+            offline += 1; "offline"
+        } else if bfd_down.contains(&name) {
+            warning += 1; "warning"
+        } else if bfd_seen.contains(&name) && bfd_down.contains(&name) {
+            warning += 1; "warning"
+        } else {
+            online += 1; "online"
+        };
+        *status_counts.entry(status.to_string()).or_default() += 1;
+        ap_status.push(ApStatusRow {
+            name,
+            model: a["model"].as_str().map(String::from),
+            endpoint,
+            clients,
+            status: status.to_string(),
+            max_airtime: None,
+            max_noise_dbm: None,
+            channels: Vec::new(),
+        });
+    }
+    let mut out = DashboardData {
+        now_ms: at_ms,
+        controller_id: store.controller_id().to_string(),
+        telemetry_available: clickhouse_url().is_some(),
+        telemetry_error: None,
+        aps_total: ov.aps_total,
+        aps_online: online,
+        aps_warning: warning,
+        aps_offline: offline,
+        clients_total: ov.clients_total,
+        clients_2g: ov.clients_2g,
+        clients_5g: ov.clients_5g,
+        clients_6g: ov.clients_6g,
+        clients_by_band: pie_from_counts(by_band),
+        clients_by_ssid: pie_from_counts(by_ssid),
+        clients_by_vlan: pie_from_counts(by_vlan),
+        ap_status_pie: pie_from_counts(status_counts),
+        ap_status,
+        top_aps_by_clients: ov.aps.iter().map(|a| TopAp {
+            ap: a["name"].as_str().unwrap_or("").to_string(),
+            value: a["total_clients"].as_u64().unwrap_or(0) as f64,
+            device: None, channel: None, band: None, noise_dbm: None,
+        }).collect(),
+        top_aps_by_airtime: Vec::new(),
+        top_aps_by_noise: Vec::new(),
+        top_channels_by_airtime: Vec::new(),
+        top_channels_by_noise: Vec::new(),
+        airtime_series: Vec::new(),
+        noise_series: Vec::new(),
+        controllers: ov.controllers,
+        users: ov.users,
+    };
+    out.top_aps_by_clients.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
+    out.top_aps_by_clients.truncate(10);
+    let Some(url) = clickhouse_url() else {
+        out.telemetry_error = Some("ClickHouse not configured".into());
+        return out;
+    };
+    let range = range_s.clamp(60, 86_400);
+    match crate::persist::clickhouse_post(&url, &interfaces_query()).await {
+        Ok(text) => match parse_interfaces_rows(&text) {
+            Ok(metrics) => {
+                out.top_aps_by_airtime = top_aps_by(&metrics, |m| m.airtime, 10);
+                out.top_aps_by_noise = top_aps_by(&metrics, |m| m.noise, 10);
+                out.top_channels_by_airtime = top_channels(&metrics, false, 10);
+                out.top_channels_by_noise = top_channels(&metrics, true, 10);
+                for row in &mut out.ap_status {
+                    let host_metrics: Vec<&InterfaceMetric> = metrics.iter().filter(|m| m.host == row.name).collect();
+                    if !host_metrics.is_empty() {
+                        row.max_airtime = Some(host_metrics.iter().map(|m| m.airtime).fold(0.0f64, f64::max));
+                        row.max_noise_dbm = Some(host_metrics.iter().map(|m| m.noise).fold(-100.0f64, f64::max));
+                        let mut chans: Vec<String> = host_metrics.iter()
+                            .filter(|m| m.channel > 0)
+                            .map(|m| format!("{}/{}", band_for_freq(m.freq_mhz).unwrap_or_else(|| "?".into()), m.channel))
+                            .collect();
+                        chans.sort(); chans.dedup();
+                        row.channels = chans;
+                    }
+                }
+            }
+            Err(e) => out.telemetry_error = Some(e),
+        },
+        Err(e) => out.telemetry_error = Some(e),
+    }
+    match crate::persist::clickhouse_post(&url, &series_query("wlan_bss_airtime_utilization", range)).await {
+        Ok(text) => match parse_time_series_rows(&text) {
+            Ok(v) => out.airtime_series = v,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &series_query("wlan_active_channel_noise_dbm", range)).await {
+        Ok(text) => match parse_time_series_rows(&text) {
+            Ok(v) => out.noise_series = v,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StaLogRow {
     pub ts_ms: i64,
     pub host: String,
@@ -431,6 +773,62 @@ mod tests {
         assert_eq!(pts[1].tx_bps, Some(8_000.0));
         assert_eq!(pts[1].signal_dbm, Some(-57.0));
         assert_eq!(pts[1].expected_bps, Some(123_000_000.0));
+    }
+
+    #[test]
+    fn dashboard_topk_and_pie_aggregation() {
+        let rows = r#"{"host":"ap1","device":"w5v0","channel":36,"freq":5180,"airtime":0.42,"noise":-82}
+{"host":"ap1","device":"w2v0","channel":6,"freq":2437,"airtime":0.10,"noise":-90}
+{"host":"ap2","device":"w5v0","channel":36,"freq":5180,"airtime":0.15,"noise":-88}"#;
+        let metrics = parse_interfaces_rows(rows).unwrap();
+        assert_eq!(metrics.len(), 3);
+        let top = top_aps_by(&metrics, |m| m.airtime, 10);
+        assert_eq!(top[0].ap, "ap1");
+        assert!((top[0].value - 0.42).abs() < 1e-9);
+        let noisy = top_aps_by(&metrics, |m| m.noise, 10);
+        assert_eq!(noisy[0].ap, "ap1");
+        let chans = top_channels(&metrics, false, 10);
+        assert!(chans.iter().any(|c| c.band == "5g" && c.channel == 36 && c.hosts == 2));
+        let series = parse_time_series_rows(r#"{"t_ms":1000,"v":0.5}"#).unwrap();
+        assert_eq!(series[0].value, 0.5);
+        let mut m = std::collections::HashMap::new();
+        m.insert("2g".to_string(), 2); m.insert("5g".to_string(), 3);
+        let pie = pie_from_counts(m);
+        assert_eq!(pie[0].label, "5g");
+        assert_eq!(pie[0].value, 3);
+    }
+
+    #[tokio::test]
+    async fn dashboard_state_only_has_pies_and_ap_status() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"model":"test","radios":[{"phy":"phy0","band":"2g"}]}), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "band".into() },
+            serde_json::json!("5g"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ssid".into() },
+            serde_json::json!("lab"), None,
+        );
+        let d = dashboard(&store, now_ms(), 3600).await;
+        assert_eq!(d.clients_total, 1);
+        assert_eq!(d.clients_2g, 0);
+        assert_eq!(d.clients_5g, 1);
+        assert!(d.clients_by_band.iter().any(|s| s.label == "5g" && s.value == 1));
+        assert!(d.clients_by_ssid.iter().any(|s| s.label == "lab" && s.value == 1));
+        assert!(d.ap_status.iter().any(|a| a.name == "ap1" && a.status == "online"));
+        assert!(d.ap_status_pie.iter().any(|s| s.label == "online" && s.value == 1));
     }
 
     #[test]

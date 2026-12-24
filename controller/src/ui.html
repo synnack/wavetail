@@ -5,38 +5,62 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>wifictl admin</title>
 <style>
-:root { --bg:#0f1419; --panel:#171e26; --line:#2b3542; --fg:#e6edf3; --muted:#8b98a8; --accent:#4da3ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+:root { --bg:#f3f6f9; --panel:#ffffff; --line:#d6dde6; --fg:#1f2933; --muted:#5b6776; --accent:#0b6bcb; --ok:#1a7f37; --warn:#b26a00; --bad:#c62828; --soft:#eef4fb; }
 * { box-sizing:border-box; }
 body { margin:0; font:14px/1.4 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
-header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:#111820; border-bottom:1px solid var(--line); }
-header h1 { font-size:16px; margin:0; }
+header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:#fff; border-bottom:1px solid var(--line); box-shadow:0 1px 2px rgba(16,24,40,.04); }
+header h1 { font-size:16px; margin:0; color:#102a43; }
+nav { display:flex; gap:4px; }
 nav button { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
-nav button.active { color:var(--fg); border-color:var(--accent); background:#1b2a3a; }
+nav button:hover { background:var(--soft); color:var(--fg); }
+nav button.active { color:var(--accent); border-color:#b9d4f2; background:var(--soft); font-weight:600; }
 main { padding:16px; }
 .hidden { display:none !important; }
 .cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
-.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:140px; }
-.card .v { font-size:24px; font-weight:600; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:140px; box-shadow:0 1px 2px rgba(16,24,40,.03); }
+.card .v { font-size:24px; font-weight:600; color:#102a43; }
 .card .l { color:var(--muted); font-size:12px; }
 table { border-collapse:collapse; width:100%; background:var(--panel); border:1px solid var(--line); }
-th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); font-size:12px; vertical-align:top; }
-th { color:var(--muted); font-weight:500; }
-tr.clickable:hover { background:#1d2833; cursor:pointer; }
+th,td { text-align:left; padding:6px 8px; border-bottom:1px solid #e7ecf2; font-size:12px; vertical-align:top; }
+th { color:var(--muted); font-weight:600; background:#f8fafc; }
+tr.clickable:hover { background:var(--soft); cursor:pointer; }
 .row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start; }
-.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; }
-.panel h2 { font-size:14px; margin:0 0 8px; }
-input,select,textarea,button { background:#0f1419; color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:5px 7px; font:inherit; }
-button.primary { background:#1f6feb; border-color:#1f6feb; }
-button.danger { background:#8b2a2a; border-color:#8b2a2a; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; box-shadow:0 1px 2px rgba(16,24,40,.03); }
+.panel h2 { font-size:14px; margin:0 0 8px; color:#102a43; }
+input,select,textarea,button { background:#fff; color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:5px 7px; font:inherit; }
+input:focus,select:focus,textarea:focus { outline:2px solid #b9d4f2; border-color:var(--accent); }
+button { cursor:pointer; }
+button:hover { background:#f5f8fc; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.primary:hover { background:#095aa8; }
+button.danger { background:#fff; border-color:#e3b4b4; color:var(--bad); }
+button.danger:hover { background:#fdf1f1; }
 label { color:var(--muted); font-size:12px; display:inline-flex; gap:4px; align-items:center; margin:2px 8px 2px 0; }
-canvas { background:#0b1015; border:1px solid var(--line); max-width:100%; cursor:crosshair; }
+canvas { background:#fff; border:1px solid var(--line); max-width:100%; cursor:crosshair; }
 .mono { font-family:ui-monospace,monospace; }
 .muted { color:var(--muted); }
 .bad { color:var(--bad); } .ok { color:var(--ok); } .warn { color:var(--warn); }
 .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-@media (max-width:1000px) { .grid2 { grid-template-columns:1fr; } }
+.grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.grid4 { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+@media (max-width:1100px) { .grid2,.grid3,.grid4 { grid-template-columns:1fr 1fr; } }
+@media (max-width:700px) { .grid2,.grid3,.grid4 { grid-template-columns:1fr; } }
 .scroll { max-height:360px; overflow:auto; }
-pre { white-space:pre-wrap; word-break:break-word; background:#0b1015; padding:8px; border-radius:5px; border:1px solid var(--line); }
+pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8px; border-radius:5px; border:1px solid var(--line); }
+.donut-wrap { display:flex; align-items:center; gap:10px; }
+.legend { font-size:12px; line-height:1.7; min-width:90px; }
+.legend .dot { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; }
+.bar-row { display:grid; grid-template-columns:110px 1fr 58px; gap:8px; align-items:center; font-size:12px; margin:4px 0; }
+.bar-track { background:#eef2f6; border-radius:3px; height:12px; overflow:hidden; }
+.bar-fill { background:var(--accent); height:12px; border-radius:3px; }
+.bar-fill.warn { background:#d98b00; }
+.bar-fill.bad { background:#d64545; }
+.pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px; font-weight:600; }
+.pill.online { background:#e6f4ea; color:#1a7f37; }
+.pill.warning { background:#fff4e0; color:#9a5b00; }
+.pill.offline { background:#fdecec; color:#b42318; }
+.chart-empty { color:var(--muted); font-size:12px; padding:18px 0; }
+.toolbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
 </style>
 </head>
 <body>
@@ -52,7 +76,27 @@ pre { white-space:pre-wrap; word-break:break-word; background:#0b1015; padding:8
 </header>
 <main>
   <section id="tab-overview">
+    <div class="toolbar"><button class="primary" onclick="loadOverview()">Refresh dashboard</button><span id="ov-updated" class="muted"></span></div>
     <div class="cards" id="ov-cards"></div>
+    <div class="grid4">
+      <div class="panel"><h2>AP status</h2><div id="chart-ap-status" class="donut-wrap"></div></div>
+      <div class="panel"><h2>Clients by band</h2><div id="chart-band" class="donut-wrap"></div></div>
+      <div class="panel"><h2>Clients by SSID</h2><div id="chart-ssid" class="donut-wrap"></div></div>
+      <div class="panel"><h2>Clients by VLAN</h2><div id="chart-vlan" class="donut-wrap"></div></div>
+    </div>
+    <div class="grid3">
+      <div class="panel"><h2>Top APs by clients</h2><div id="top-aps-clients"></div></div>
+      <div class="panel"><h2>Busiest APs (airtime)</h2><div id="top-aps-airtime"></div></div>
+      <div class="panel"><h2>Noisiest APs (noise dBm)</h2><div id="top-aps-noise"></div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h2>Busiest channels</h2><div id="top-channels-airtime" class="scroll"></div></div>
+      <div class="panel"><h2>Noisiest channels</h2><div id="top-channels-noise" class="scroll"></div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h2>Airtime utilization over time</h2><div id="chart-airtime"></div></div>
+      <div class="panel"><h2>Channel noise over time (dBm)</h2><div id="chart-noise"></div></div>
+    </div>
     <div class="grid2">
       <div class="panel"><h2>Access points</h2><div class="scroll"><table id="ov-aps"></table></div></div>
       <div class="panel"><h2>Controllers</h2><table id="ov-controllers"></table></div>
@@ -169,15 +213,87 @@ function table(el, headers, rows, onRow) {
   if (onRow) el.querySelectorAll('tbody tr').forEach(tr=>tr.onclick=()=>onRow(Number(tr.dataset.i)));
 }
 
+const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#ad1457','#6d4c41','#546e7a','#2e7d32'];
+
+function donut(el, data) {
+  data = (data || []).filter(x => (x.value || 0) > 0);
+  const total = data.reduce((a,b)=>a+(b.value||0),0);
+  if (!total) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
+  let start = -Math.PI/2;
+  const c = 50, r = 40, sw = 14;
+  const segs = data.map((d,i) => {
+    const frac = d.value / total;
+    const end = start + frac * Math.PI * 2;
+    let path;
+    if (frac >= 0.9999) {
+      path = '<circle cx="'+c+'" cy="'+c+'" r="'+r+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
+    } else {
+      const large = frac > 0.5 ? 1 : 0;
+      const x1 = c + r*Math.cos(start), y1 = c + r*Math.sin(start);
+      const x2 = c + r*Math.cos(end), y2 = c + r*Math.sin(end);
+      path = '<path d="M '+x1.toFixed(2)+' '+y1.toFixed(2)+' A '+r+' '+r+' 0 '+large+' 1 '+x2.toFixed(2)+' '+y2.toFixed(2)+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
+    }
+    start = end;
+    return path;
+  }).join('');
+  const legend = data.map((d,i) => '<div><span class="dot" style="background:'+PALETTE[i%PALETTE.length]+'"></span>'+esc(d.label)+': <b>'+esc(d.value)+'</b></div>').join('');
+  el.innerHTML = '<svg width="110" height="110" viewBox="0 0 100 100">'+segs+'<text x="50" y="54" text-anchor="middle" font-size="13" fill="#1f2933">'+total+'</text></svg><div class="legend">'+legend+'</div>';
+}
+
+function barList(el, rows, unit, colorFn) {
+  rows = (rows || []).filter(r => typeof r.value === 'number' && isFinite(r.value));
+  if (!rows.length) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
+  const max = Math.max(...rows.map(r => Math.abs(r.value)), 1e-9);
+  el.innerHTML = rows.map(r => {
+    const pct = Math.min(100, Math.abs(r.value)/max*100);
+    const cls = colorFn ? colorFn(r.value) : '';
+    const label = r.label || r.ap || '';
+    const val = Math.abs(r.value) < 1 ? r.value.toFixed(3) : r.value.toFixed(1);
+    return '<div class="bar-row"><div title="'+esc(label)+'" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(label)+'</div><div class="bar-track"><div class="bar-fill '+cls+'" style="width:'+pct.toFixed(1)+'%"></div></div><div>'+esc(val)+' '+esc(unit||'')+'</div></div>';
+  }).join('');
+}
+
+function lineChart(el, pts, color) {
+  if (!pts || pts.length < 2) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
+  const w=560,h=150,pad=30;
+  const xs = i => pad + i*(w-2*pad)/(pts.length-1);
+  const vals = pts.map(p => p.value);
+  const min = Math.min(...vals), max = Math.max(...vals), span = (max-min) || 1;
+  const ys = v => h-pad - ((v-min)/span)*(h-2*pad);
+  const d = pts.map((p,i) => (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
+  const grid = [0,0.5,1].map(t => {
+    const y = pad + (h-2*pad)*t;
+    return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+(max-(max-min)*t).toFixed(1)+'</text>';
+  }).join('');
+  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-pad)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
+}
+
+function renderApStatusTable(el, rows) {
+  el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th></tr></thead><tbody>' +
+    (rows || []).map(a => '<tr><td>'+esc(a.name)+'</td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td></tr>').join('') + '</tbody>';
+}
+
 async function loadOverview() {
   try {
-    const d = await api('/v1/ui/overview');
+    const d = await api('/v1/ui/dashboard?range=3600');
     $('ov-cards').innerHTML = [
-      ['APs', d.aps_total], ['APs online', d.aps_online], ['Clients', d.clients_total],
-      ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
+      ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
+      ['Clients', d.clients_total], ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
       ['Telemetry', d.telemetry_available ? 'ClickHouse' : 'state only'],
     ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
-    table($('ov-aps'), ['AP','Model','Endpoint','2.4','5','6','Total'], d.aps.map(a=>[a.name,a.model||'-',a.endpoint||'-',a.clients_2g,a.clients_5g,a.clients_6g,a.total_clients]));
+    $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry: ' + d.telemetry_error : '');
+    donut($('chart-ap-status'), d.ap_status_pie);
+    donut($('chart-band'), d.clients_by_band);
+    donut($('chart-ssid'), d.clients_by_ssid);
+    donut($('chart-vlan'), d.clients_by_vlan);
+    barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value})), 'clients');
+    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'util', v=>v>0.7?'bad':v>0.4?'warn':'');
+    barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'dBm');
+    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), 'util', v=>v>0.7?'bad':v>0.4?'warn':'');
+    barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
+    lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
+    lineChart($('chart-noise'), d.noise_series, '#1a7f37');
+    renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
     table($('ov-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
     status('loaded');
@@ -223,10 +339,10 @@ function sparkline(pts) {
   const xs = i => pad + i*(w-2*pad)/Math.max(1,pts.length-1);
   const ys = v => h-pad - (v/max)*(h-2*pad);
   const line = key => pts.map((p,i)=> (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p[key]||0).toFixed(1)).join(' ');
-  return '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'"><rect width="100%" height="100%" fill="#0b1015"/>'+
+  return '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'"><rect width="100%" height="100%" fill="#ffffff"/>'+
     '<path d="'+line('rx_bps')+'" fill="none" stroke="#4da3ff" stroke-width="2"/>'+
     '<path d="'+line('tx_bps')+'" fill="none" stroke="#3fb950" stroke-width="2"/>'+
-    '<text x="8" y="16" fill="#8b98a8" font-size="11">blue=rx downlink, green=tx uplink, max='+esc((max/1e6).toFixed(2))+' Mbit/s</text></svg>';
+    '<text x="8" y="16" fill="#5b6776" font-size="11">blue=rx downlink, green=tx uplink, max='+esc((max/1e6).toFixed(2))+' Mbit/s</text></svg>';
 }
 
 async function loadFloorData() {
@@ -348,15 +464,15 @@ function drawFloor(fp) {
     const r = Math.max(2, simData.step_m*scale/2);
     for (const pt of simData.points) {
       let col = '#444'; if (!pt.blind && pt.signal_dbm!==null) { const s=Math.max(-85,Math.min(-35,pt.signal_dbm)); const t=(s+85)/50; col='rgb('+Math.round(255*(1-t))+','+Math.round(180*t)+',60)'; }
-      if (pt.blind) col='#7a1f1f';
+      if (pt.blind) col='rgba(198,40,40,0.45)';
       ctx.fillStyle=col; ctx.fillRect(tx(pt.x)-r/2, ty(pt.y)-r/2, r, r);
     }
   }
-  ctx.strokeStyle='#8b98a8'; ctx.lineWidth=3;
+  ctx.strokeStyle='#334e68'; ctx.lineWidth=3;
   for (const w of fp.walls) { ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke(); }
   for (const p of fp.ap_placements) {
     ctx.fillStyle='#4da3ff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
-    ctx.fillStyle='#e6edf3'; ctx.font='11px sans-serif'; ctx.fillText(p.ap, tx(p.x)+9, ty(p.y)-6);
+    ctx.fillStyle='#102a43'; ctx.font='11px sans-serif'; ctx.fillText(p.ap, tx(p.x)+9, ty(p.y)-6);
     if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#4da3ff'; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
   }
   if (placeSelectedAp.pos) { ctx.strokeStyle='#d29922'; ctx.strokeRect(tx(placeSelectedAp.pos.x)-5, ty(placeSelectedAp.pos.y)-5, 10, 10); }

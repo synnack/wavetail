@@ -575,7 +575,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(ui.contains(marker), "admin UI backend route missing: {marker}");
     }
     let html = include_str!("../src/ui.html");
-    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels"] {
+    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels", "Clients by band", "Busiest channels", "top-aps-airtime", "donut("] {
         assert!(html.contains(marker), "admin UI page missing: {marker}");
     }
     let rf = include_str!("../src/rf.rs");

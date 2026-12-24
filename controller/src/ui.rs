@@ -353,6 +353,11 @@ pub async fn route_ui(
     let tail = &segs[2..];
     match (method, tail) {
         ("GET", ["overview"]) => json_resp("200 OK", &serde_json::to_value(crate::telemetry::overview(store, now_ms())).unwrap_or_default()),
+        ("GET", ["dashboard"]) => {
+            let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3600);
+            let data = crate::telemetry::dashboard(store, now_ms(), range).await;
+            json_resp("200 OK", &serde_json::to_value(data).unwrap_or_default())
+        }
         ("GET", ["sta", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
@@ -688,6 +693,10 @@ ap "ap1" {
         let store = Arc::new(StateStore::new("controller0"));
         let overview = route_ui(&store, &mgr, "GET", "/v1/ui/overview", b"", false).await;
         assert!(String::from_utf8_lossy(&overview).contains("200 OK"));
+        let dashboard = route_ui(&store, &mgr, "GET", "/v1/ui/dashboard", b"", false).await;
+        let dv = json(&dashboard);
+        assert!(dv.get("clients_by_band").is_some());
+        assert!(dv.get("top_channels_by_airtime").is_some());
         let page = route_ui(&store, &mgr, "GET", "/ui", b"", false).await;
         let text = String::from_utf8_lossy(&page);
         assert!(text.contains("text/html"));
