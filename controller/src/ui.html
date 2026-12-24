@@ -125,6 +125,22 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
     <div class="panel"><h2>Clients</h2><div class="scroll"><table id="ov-clients"></table></div></div>
   </section>
 
+  <section id="tab-ap" class="hidden">
+    <div class="toolbar">
+      <button onclick="showTab('overview')">← Back to overview</button>
+      <h2 id="ap-title" style="margin:0"></h2>
+      <span id="ap-status"></span>
+    </div>
+    <div class="panel"><h2>Status explanation</h2><div id="ap-reasons"></div></div>
+    <div class="cards" id="ap-cards"></div>
+    <div class="grid2">
+      <div class="panel"><h2>BFD / controllers</h2><table id="ap-bfd"></table></div>
+      <div class="panel"><h2>Radios / channels</h2><div class="scroll"><table id="ap-interfaces"></table></div></div>
+    </div>
+    <div class="panel"><h2>Clients on this AP</h2><div class="scroll"><table id="ap-clients"></table></div></div>
+    <div class="panel"><h2>AP logs</h2><div class="scroll"><table id="ap-logs"></table></div></div>
+  </section>
+
   <section id="tab-clients" class="hidden">
     <div class="panel"><h2>Clients</h2><div class="scroll"><table id="clients-table"></table></div></div>
     <div id="sta-detail" class="hidden">
@@ -267,10 +283,14 @@ async function logout() {
   currentUser = null; csrfToken = '';
   showLogin('Signed out');
 }
+function showTab(tab, updateNav=true) {
+  if (updateNav) {
+    document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active', x.dataset.tab===tab));
+  }
+  ['overview','clients','floorplan','rf','ap'].forEach(t => $('tab-'+t).classList.toggle('hidden', t!==tab));
+}
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
-  document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
-  b.classList.add('active');
-  ['overview','clients','floorplan','rf'].forEach(t => $('tab-'+t).classList.toggle('hidden', t!==b.dataset.tab));
+  showTab(b.dataset.tab);
   if (b.dataset.tab==='overview') loadOverview();
   if (b.dataset.tab==='clients') loadClients();
   if (b.dataset.tab==='floorplan' || b.dataset.tab==='rf') loadFloorData();
@@ -358,7 +378,37 @@ function lineChartMulti(el, series, unitFmt) {
 
 function renderApStatusTable(el, rows) {
   el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th></tr></thead><tbody>' +
-    (rows || []).map(a => '<tr><td>'+esc(a.name)+'</td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td></tr>').join('') + '</tbody>';
+    (rows || []).map(a => '<tr class="clickable" data-ap="'+esc(a.name)+'"><td>'+esc(a.name)+'</td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td></tr>').join('') + '</tbody>';
+  el.querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => openAp(tr.dataset.ap));
+}
+
+async function openAp(name) {
+  showTab('ap', false);
+  $('ap-title').textContent = 'AP ' + name;
+  $('ap-reasons').innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
+    const d = await api('/v1/ui/ap/' + encodeURIComponent(name) + '?range=' + encodeURIComponent(range));
+    $('ap-status').innerHTML = '<span class="pill ' + esc(d.status) + '">' + esc(d.status) + '</span>';
+    const reasons = d.status_reasons || [];
+    $('ap-reasons').innerHTML = reasons.length ? '<ul>' + reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '<span class="ok">No problems detected.</span>';
+    const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
+    $('ap-cards').innerHTML = [
+      ['Model', d.model || '-'], ['Endpoint', d.endpoint || '-'], ['Clients', d.clients_count],
+      ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
+      ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
+    ].map(([l,v]) => '<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
+    table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
+    const clients = d.clients || [];
+    table($('ap-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
+      c.mac, c.user || '-', c.ssid || '-', c.band || '-', c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
+      c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
+      c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
+      c.tx_retries ?? '-', c.tx_failed ?? '-'
+    ]), i => openSta(clients[i].mac));
+    table($('ap-logs'), ['time','event','ifname','message'], (d.logs || []).map(l => [new Date(l.ts_ms).toISOString(), l.event, l.ifname, l.message]));
+  } catch(e) { $('ap-reasons').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
 }
 
 async function loadOverview() {
@@ -407,10 +457,7 @@ async function loadClients() {
 
 async function openSta(mac) {
   activeSta = mac;
-  document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
-  document.querySelector('#nav button[data-tab="clients"]').classList.add('active');
-  ['overview','floorplan','rf'].forEach(t=>$('tab-'+t).classList.add('hidden'));
-  $('tab-clients').classList.remove('hidden');
+  showTab('clients');
   $('sta-detail').classList.remove('hidden');
   $('sta-title').textContent = 'STA ' + mac;
   $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';

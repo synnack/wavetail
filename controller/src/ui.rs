@@ -499,6 +499,12 @@ pub async fn route_ui(
             let data = crate::telemetry::dashboard(store, now_ms(), range).await;
             json_resp("200 OK", &serde_json::to_value(data).unwrap_or_default())
         }
+        ("GET", ["ap", name]) => {
+            if !valid_name(name) { return err_resp("400 Bad Request", "invalid ap"); }
+            let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3600);
+            let detail = crate::telemetry::ap_detail(store, name, now_ms(), range).await;
+            json_resp("200 OK", &serde_json::to_value(detail).unwrap_or_default())
+        }
         ("GET", ["sta", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
@@ -879,6 +885,21 @@ ap "ap1" {
         let applied = json(&resp);
         assert_eq!(applied["status"], "candidate_updated", "{applied}");
         assert!(mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
+    }
+
+    #[tokio::test]
+    async fn ap_detail_route_explains_status() {
+        let (mgr, _dir) = manager("apdetail");
+        let store = mgr.store.clone();
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(false), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() }, serde_json::json!({"model":"test","radios":[{"phy":"phy0","band":"2g"}]}), None);
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/ap/ap1", b"").await;
+        let v = json(&resp);
+        assert_eq!(v["status"], "warning");
+        assert!(v["status_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap_or("").contains("controller1")));
     }
 
     #[tokio::test]

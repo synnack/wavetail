@@ -468,6 +468,272 @@ fn build_bandwidth_series(rows: &[(i64, String, String, String, f64)]) -> Vec<Ba
     }).collect()
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ApInterfaceRow {
+    pub device: String,
+    pub channel: Option<i64>,
+    pub band: Option<String>,
+    pub airtime_utilization: f64,
+    pub noise_dbm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ApClientMetric {
+    pub signal_dbm: Option<f64>,
+    pub expected_bps: Option<f64>,
+    pub tx_bitrate_mbps: Option<f64>,
+    pub rx_bitrate_mbps: Option<f64>,
+    pub tx_retries: Option<f64>,
+    pub tx_failed: Option<f64>,
+    pub connected_time_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApDetail {
+    pub name: String,
+    pub found: bool,
+    pub status: String,
+    pub status_reasons: Vec<String>,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub local_endpoint: Option<String>,
+    pub pair: Option<serde_json::Value>,
+    pub bfd: std::collections::BTreeMap<String, bool>,
+    pub controllers: Vec<ControllerHealth>,
+    pub clients: Vec<serde_json::Value>,
+    pub clients_count: usize,
+    pub bandwidth_rx_bps: f64,
+    pub bandwidth_tx_bps: f64,
+    pub bandwidth_total_bps: f64,
+    pub max_airtime: f64,
+    pub max_noise_dbm: Option<f64>,
+    pub interfaces: Vec<ApInterfaceRow>,
+    pub logs: Vec<StaLogRow>,
+    pub telemetry_error: Option<String>,
+}
+
+fn ap_interfaces_query(ap: &str) -> String {
+    let a = ch_escape(ap);
+    format!(
+        "SELECT host, labels['device'] AS device, \
+            argMaxIf(value, ts, metric='wlan_bss_channel') AS channel, \
+            argMaxIf(value, ts, metric='wlan_bss_freq_mhz') AS freq, \
+            maxIf(value, metric='wlan_bss_airtime_utilization') AS airtime, \
+            maxIf(value, metric='wlan_active_channel_noise_dbm') AS noise \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL 10 MINUTE AND host = '{a}' \
+           AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization','wlan_active_channel_noise_dbm') \
+         GROUP BY host, device LIMIT 500 FORMAT JSONEachRow"
+    )
+}
+
+fn ap_station_query(ap: &str) -> String {
+    let a = ch_escape(ap);
+    format!(
+        "SELECT labels['station'] AS station, \
+            argMaxIf(value, ts, metric='wlan_station_signal_dbm') AS signal_dbm, \
+            argMaxIf(value, ts, metric='wlan_station_expected_throughput') AS expected_bps, \
+            argMaxIf(value, ts, metric='wlan_station_tx_bitrate') AS tx_bitrate, \
+            argMaxIf(value, ts, metric='wlan_station_rx_bitrate') AS rx_bitrate, \
+            argMaxIf(value, ts, metric='wlan_station_tx_retries') AS tx_retries, \
+            argMaxIf(value, ts, metric='wlan_station_tx_failed') AS tx_failed, \
+            argMaxIf(value, ts, metric='wlan_station_connected_time_s') AS connected_s \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL 10 MINUTE AND host = '{a}' \
+           AND metric IN ('wlan_station_signal_dbm','wlan_station_expected_throughput',\
+             'wlan_station_tx_bitrate','wlan_station_rx_bitrate','wlan_station_tx_retries',\
+             'wlan_station_tx_failed','wlan_station_connected_time_s') \
+         GROUP BY station LIMIT 500 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_ap_station_rows(text: &str) -> Result<std::collections::HashMap<String, ApClientMetric>, String> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("ap station row: {e}"))?;
+        let station = v.get("station").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if station.is_empty() { continue; }
+        out.insert(station, ApClientMetric {
+            signal_dbm: as_f64(&v, "signal_dbm"),
+            expected_bps: as_f64(&v, "expected_bps"),
+            tx_bitrate_mbps: as_f64(&v, "tx_bitrate").map(|v| v / 1000.0),
+            rx_bitrate_mbps: as_f64(&v, "rx_bitrate").map(|v| v / 1000.0),
+            tx_retries: as_f64(&v, "tx_retries"),
+            tx_failed: as_f64(&v, "tx_failed"),
+            connected_time_s: as_f64(&v, "connected_s"),
+        });
+    }
+    Ok(out)
+}
+
+fn ap_logs_query(ap: &str, range_s: u64) -> String {
+    let a = ch_escape(ap);
+    format!(
+        "SELECT toUnixTimestamp64Milli(ts) AS t, host, event, ifname, message, attributes \
+         FROM wifictl.otlp_logs \
+         WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' \
+         ORDER BY ts DESC LIMIT 100 FORMAT JSONEachRow"
+    )
+}
+
+pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u64) -> ApDetail {
+    let ov = overview(store, at_ms);
+    let mut status_reasons = Vec::new();
+    let mut model = None;
+    let mut endpoint = None;
+    let mut local_endpoint = None;
+    let mut pair = None;
+    let mut bfd: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut found = false;
+    for a in &ov.aps {
+        if a["name"].as_str() == Some(ap_name) {
+            found = true;
+            model = a["model"].as_str().map(String::from);
+            endpoint = a["endpoint"].as_str().map(String::from);
+            break;
+        }
+    }
+    for u in store.snapshot(at_ms) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if client == &format!("ap:{ap_name}") {
+                found = true;
+                if field == "local_endpoint" {
+                    local_endpoint = u.value.as_str().map(String::from);
+                } else if field == "pair" {
+                    pair = Some(u.value.clone());
+                } else if let Some(cid) = field.strip_prefix("bfd:") {
+                    if let Some(up) = u.value.as_bool() { bfd.insert(cid.to_string(), up); }
+                }
+            }
+        }
+    }
+    let users = crate::users::build_users(store, at_ms);
+    let ap_clients: Vec<_> = users.iter().filter(|u| u.ap.as_deref() == Some(ap_name)).collect();
+    let clients_count = ap_clients.len();
+    let status = if endpoint.is_none() && clients_count == 0 {
+        status_reasons.push("No AP endpoint reported and no clients associated".into());
+        "offline"
+    } else if bfd.values().any(|up| !up) {
+        for (cid, up) in &bfd {
+            if !up { status_reasons.push(format!("BFD session to {cid} is down")); }
+        }
+        "warning"
+    } else {
+        "online"
+    };
+    if let Some(p) = &pair {
+        if let Some(arr) = p.as_array() {
+            for cid in arr.iter().filter_map(|x| x.as_str()) {
+                if !bfd.contains_key(cid) {
+                    status_reasons.push(format!("No BFD health reported for {cid}"));
+                }
+            }
+        }
+    }
+    let mut out = ApDetail {
+        name: ap_name.to_string(),
+        found,
+        status: status.to_string(),
+        status_reasons,
+        model,
+        endpoint,
+        local_endpoint,
+        pair,
+        bfd,
+        controllers: ov.controllers,
+        clients: Vec::new(),
+        clients_count,
+        bandwidth_rx_bps: 0.0,
+        bandwidth_tx_bps: 0.0,
+        bandwidth_total_bps: 0.0,
+        max_airtime: 0.0,
+        max_noise_dbm: None,
+        interfaces: Vec::new(),
+        logs: Vec::new(),
+        telemetry_error: None,
+    };
+    let Some(url) = clickhouse_url() else {
+        out.telemetry_error = Some("telemetry backend not configured".into());
+        // Still return clients with state-only information.
+        for u in &ap_clients {
+            out.clients.push(serde_json::json!({
+                "mac": u.mac, "user": u.user, "ssid": u.ssid, "band": u.band,
+                "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
+                "last_seen_ms": u.last_seen_ms,
+            }));
+        }
+        return out;
+    };
+    let range = range_s.clamp(60, 86_400);
+    let mut station_metrics = std::collections::HashMap::new();
+    match crate::persist::clickhouse_post(&url, &ap_station_query(ap_name)).await {
+        Ok(text) => match parse_ap_station_rows(&text) {
+            Ok(m) => station_metrics = m,
+            Err(e) => out.telemetry_error = Some(e),
+        },
+        Err(e) => out.telemetry_error = Some(e),
+    }
+    for u in &ap_clients {
+        let m = station_metrics.get(&u.mac);
+        out.clients.push(serde_json::json!({
+            "mac": u.mac, "user": u.user, "ssid": u.ssid, "band": u.band,
+            "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
+            "last_seen_ms": u.last_seen_ms,
+            "signal_dbm": m.and_then(|x| x.signal_dbm),
+            "expected_bps": m.and_then(|x| x.expected_bps),
+            "tx_bitrate_mbps": m.and_then(|x| x.tx_bitrate_mbps),
+            "rx_bitrate_mbps": m.and_then(|x| x.rx_bitrate_mbps),
+            "tx_retries": m.and_then(|x| x.tx_retries),
+            "tx_failed": m.and_then(|x| x.tx_failed),
+            "connected_time_s": m.and_then(|x| x.connected_time_s),
+        }));
+    }
+    match crate::persist::clickhouse_post(&url, &ap_interfaces_query(ap_name)).await {
+        Ok(text) => match parse_interfaces_rows(&text) {
+            Ok(metrics) => {
+                for m in &metrics {
+                    out.interfaces.push(ApInterfaceRow {
+                        device: m.device.clone(),
+                        channel: if m.channel > 0 { Some(m.channel) } else { None },
+                        band: band_for_freq(m.freq_mhz),
+                        airtime_utilization: m.airtime,
+                        noise_dbm: if m.noise > -100.0 { Some(m.noise) } else { None },
+                    });
+                    out.max_airtime = out.max_airtime.max(m.airtime);
+                    if m.noise > -100.0 {
+                        out.max_noise_dbm = Some(out.max_noise_dbm.unwrap_or(-100.0).max(m.noise));
+                    }
+                }
+            }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &bandwidth_query()).await {
+        Ok(text) => match parse_bandwidth_rows(&text) {
+            Ok(rows) => {
+                let host_rows: Vec<BandwidthRow> = rows.into_iter().filter(|r| r.host == ap_name).collect();
+                let (rx, tx, _) = bandwidth_rates(&host_rows);
+                out.bandwidth_rx_bps = rx;
+                out.bandwidth_tx_bps = tx;
+                out.bandwidth_total_bps = rx + tx;
+            }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &ap_logs_query(ap_name, range)).await {
+        Ok(text) => match parse_log_rows(&text) {
+            Ok(rows) => out.logs = rows,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    out
+}
+
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -975,6 +1241,28 @@ mod tests {
         let pie = pie_from_counts(m);
         assert_eq!(pie[0].label, "5g");
         assert_eq!(pie[0].value, 3);
+    }
+
+    #[tokio::test]
+    async fn ap_detail_explains_warning_and_lists_clients() {
+        let store = StateStore::new("ctl");
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() }, serde_json::json!("10.0.0.1"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() }, serde_json::json!(["controller0","controller1"]), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() }, serde_json::json!(true), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller1".into() }, serde_json::json!(false), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() }, serde_json::json!({"model":"test","radios":[{"phy":"phy0","band":"2g"}]}), None);
+        let mac = "02:00:00:00:00:12";
+        store.set_local(StateKey::UserField { client: mac.into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: mac.into(), field: "ssid".into() }, serde_json::json!("lab"), None);
+        store.set_local(StateKey::UserField { client: mac.into(), field: "band".into() }, serde_json::json!("5g"), None);
+        let d = ap_detail(&store, "ap1", now_ms(), 3600).await;
+        assert!(d.found);
+        assert_eq!(d.status, "warning");
+        assert!(d.status_reasons.iter().any(|r| r.contains("controller1")));
+        assert_eq!(d.clients_count, 1);
+        assert_eq!(d.clients[0]["mac"], mac);
+        assert_eq!(d.clients[0]["ssid"], "lab");
+        assert_eq!(d.bfd.get("controller1"), Some(&false));
     }
 
     #[tokio::test]
