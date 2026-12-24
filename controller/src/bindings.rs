@@ -774,6 +774,16 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
     assert!(agent.contains("post_binding6"), "agent must report IPv6 bindings");
     assert!(agent.contains("snoop_needs_post") && agent.contains("SNOOP_POST_BUDGET_PER_CYCLE"),
             "binding reports must be rate-limited (one TLS handshake per https_request)");
+    // Connection reuse: the agent pools per-URL TLS connections (one
+    // handshake instead of one per request) and the controller answers
+    // multiple requests per connection.
+    for marker in ["struct pooled_conn", "pool_find", "Connection: keep-alive", "read_http_body"] {
+        assert!(agent.contains(marker), "agent https connection reuse missing: {marker}");
+    }
+    let api_src = include_str!("../src/api.rs");
+    for marker in ["Connection: keep-alive", "KEEP_ALIVE_IDLE", "fn route_one"] {
+        assert!(api_src.contains(marker), "controller keep-alive support missing: {marker}");
+    }
     let lb = include_str!("../../ap/agent/src/lb_proxy_pkt.h");
     assert!(lb.contains("SNOOP_MAX_V4_PER_MAC"), "local-breakout table must share the sizing rule");
 }

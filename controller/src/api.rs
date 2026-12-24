@@ -98,7 +98,7 @@ fn response(status: &str, body: &serde_json::Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 128);
     out.extend_from_slice(
         format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             bytes.len()
         )
         .as_bytes(),
@@ -113,7 +113,7 @@ fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
 
 fn text_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
         body.len()
     ).into_bytes()
 }
@@ -1005,6 +1005,53 @@ async fn route_config(
     }
 }
 
+/// How long a kept-alive connection may sit idle before the server closes
+/// it; the agent reuses connections continuously, browsers occasionally.
+const KEEP_ALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn route_one(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    store: &Arc<StateStore>,
+    config: &Arc<ConfigManager>,
+    lan_ip: &str,
+    cn: Option<&str>,
+    is_admin: bool,
+    peer_ip: Option<IpAddr>,
+    mut changed: bool,
+) -> Result<(Vec<u8>, bool), ()> {
+    let (method, path, body) = match read_request(tls).await {
+        Ok(r) => r,
+        Err(_) => return Err(()),
+    };
+    let (response, config_changed) = if path == "/v1/admin/reload" && method == "POST" {
+        if !is_admin {
+            (error_response("403 Forbidden", "controller certificate required"), false)
+        } else {
+            match config.reload_from_file(cn.unwrap_or("unknown")) {
+                Ok(outcome) => (
+                    response(
+                        "200 OK",
+                        &serde_json::json!({"status": "reloaded", "outcome": outcome}),
+                    ),
+                    true,
+                ),
+                Err(e) => (error_response("400 Bad Request", e), false),
+            }
+        }
+    } else if path.starts_with("/v1/config") {
+        let resp = route_config(config, &method, &path, &body, is_admin, cn).await;
+        let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
+        let changed = ok && (path == "/v1/config/commit"
+            || path == "/v1/config/rollback"
+            || path == "/v1/config/git/pull"
+            || path == "/v1/config/confirm");
+        (resp, changed)
+    } else {
+        (route(store, &method, &path, &body, is_admin, cn, peer_ip).await, false)
+    };
+    Ok((response, config_changed || changed))
+}
+
 async fn handle_conn(
     stream: TcpStream,
     acceptor: TlsAcceptor,
@@ -1024,47 +1071,34 @@ async fn handle_conn(
     let is_admin = cn.as_deref().map(|s| s.starts_with("controller")).unwrap_or(false);
     let peer_ip = tls.get_ref().0.peer_addr().ok().map(|a| a.ip());
     let local_ip = tls.get_ref().0.local_addr().ok().map(|a| a.ip());
-    let endpoint_changed = match (cn.as_deref(), peer_ip) {
+    // The endpoint identity rides the TLS peer cert and cannot change
+    // mid-connection, so it is recorded once and seeds the first reconcile.
+    let mut changed = match (cn.as_deref(), peer_ip) {
         (Some(cn), Some(ip)) if !is_admin => record_ap_endpoint(&store, cn, ip, local_ip),
         _ => false,
     };
-    let (response, config_changed) = match read_request(&mut tls).await {
-        Ok((method, path, body)) if path == "/v1/admin/reload" && method == "POST" => {
-            if !is_admin {
-                (error_response("403 Forbidden", "controller certificate required"), false)
-            } else {
-                match config.reload_from_file(cn.as_deref().unwrap_or("unknown")) {
-                    Ok(outcome) => (
-                        response(
-                            "200 OK",
-                            &serde_json::json!({"status": "reloaded", "outcome": outcome}),
-                        ),
-                        true,
-                    ),
-                    Err(e) => (error_response("400 Bad Request", e), false),
+    // Keep-alive: agents pool connections and send many requests on one TLS
+    // session; each request is answered inline. The loop ends on EOF, an
+    // unreadable/oversized request, or KEEP_ALIVE_IDLE silence.
+    for _ in 0..10_000 {
+        match tokio::time::timeout(
+            KEEP_ALIVE_IDLE,
+            route_one(&mut tls, &store, &config, &lan_ip, cn.as_deref(), is_admin, peer_ip, changed),
+        )
+        .await
+        {
+            Ok(Ok((response, changed_now))) => {
+                if tls.write_all(&response).await.is_err() || tls.flush().await.is_err() {
+                    break;
                 }
+                changed = changed_now;
             }
+            _ => break,
         }
-        Ok((method, path, body)) if path.starts_with("/v1/config") => {
-            let resp = route_config(&config, &method, &path, &body, is_admin, cn.as_deref()).await;
-            let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-            let changed = ok && (path == "/v1/config/commit"
-                || path == "/v1/config/rollback"
-                || path == "/v1/config/git/pull"
-                || path == "/v1/config/confirm");
-            (resp, changed)
-        }
-        Ok((method, path, body)) => (
-            route(&store, &method, &path, &body, is_admin, cn.as_deref(), peer_ip).await,
-            false,
-        ),
-        Err(e) => (error_response("400 Bad Request", e), false),
-    };
-    if config_changed || endpoint_changed {
+    }
+    if changed {
         let _ = crate::tunnel_state::reconcile(&store, &lan_ip).await;
     }
-    let _ = tls.write_all(&response).await;
-    let _ = tls.flush().await;
     let _ = tls.shutdown().await;
 }
 
@@ -1220,6 +1254,16 @@ mod http_tests {
         assert_eq!(method, "GET");
         assert_eq!(path, "/health");
         assert!(body.is_empty());
+        // Agents pool connections: responses must advertise keep-alive so
+        // the client keeps the TLS session open instead of reconnecting.
+        let resp = response("200 OK", &serde_json::json!({"ok": true}));
+        let head = String::from_utf8_lossy(&resp).into_owned();
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        assert!(!head.contains("Connection: close"), "{head}");
+        let err = error_response("400 Bad Request", "nope");
+        assert!(String::from_utf8_lossy(&err).contains("Connection: keep-alive"));
+        let txt = text_response("200 OK", "text/plain", "x");
+        assert!(String::from_utf8_lossy(&txt).contains("Connection: keep-alive"));
     }
 
     #[test]

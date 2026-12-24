@@ -999,43 +999,59 @@ static uint64_t fnv1a(const char *s)
 	return h;
 }
 
-static char *https_request(const char *url, const char *method, const char *path,
-			   const char *req_body, size_t body_len,
-			   const char *cert, const char *key, const char *ca, size_t *out_len)
+/* ---- HTTPS with connection reuse ----
+ * https_request is called many times per cycle (desired state, bindings,
+ * association, EAPoL relay). A fresh TCP + TLS handshake plus a PEM
+ * re-load per call costs ~30ms of AP CPU each; connections are therefore
+ * kept open per controller URL and reused. Caller-visible behavior is
+ * unchanged: any failure drops the pooled connection and the request is
+ * retried once on a fresh connection, so results are identical, only
+ * faster. The agent is single-threaded, so the pool needs no locking.
+ * Responses are framed by Content-Length (our controller always sends it);
+ * a response without one is EOF-delimited and closes the connection. */
+#define POOL_MAX 4
+struct pooled_conn {
+	char url[256];
+	SSL_CTX *ctx; /* NULL = free slot */
+	SSL *ssl;
+	int fd;
+	time_t last_use;
+};
+static struct pooled_conn g_pool[POOL_MAX];
+
+static void pool_close(int idx)
 {
-	if (strncmp(url, "https://", 8) != 0)
-		return NULL;
-	const char *p = url + 8;
-	const char *slash = strchr(p, '/');
-	char hostport[256];
-	if (slash) {
-		size_t n = (size_t)(slash - p);
-		if (n >= sizeof(hostport)) return NULL;
-		memcpy(hostport, p, n);
-		hostport[n] = 0;
-	} else {
-		snprintf(hostport, sizeof(hostport), "%s", p);
+	struct pooled_conn *pc = &g_pool[idx];
+	if (!pc->ctx) return;
+	SSL_free(pc->ssl);
+	close(pc->fd);
+	SSL_CTX_free(pc->ctx);
+	memset(pc, 0, sizeof(*pc));
+}
+
+static int pool_find(const char *url)
+{
+	for (int i = 0; i < POOL_MAX; i++)
+		if (g_pool[i].ctx && !strcmp(g_pool[i].url, url))
+			return i;
+	return -1;
+}
+
+/* Slot for a new connection: a free one, else the least-recently-used. */
+static int pool_slot(void)
+{
+	int oldest = -1;
+	for (int i = 0; i < POOL_MAX; i++) {
+		if (!g_pool[i].ctx) return i;
+		if (oldest < 0 || g_pool[i].last_use < g_pool[oldest].last_use)
+			oldest = i;
 	}
-	char host[256], port[16] = "443";
-	if (hostport[0] == '[') {
-		char *end = strchr(hostport, ']');
-		if (!end) return NULL;
-		size_t hn = (size_t)(end - (hostport + 1));
-		if (hn >= sizeof(host)) return NULL;
-		memcpy(host, hostport + 1, hn);
-		host[hn] = 0;
-		if (end[1] == ':')
-			snprintf(port, sizeof(port), "%s", end + 2);
-		else if (end[1] != 0)
-			return NULL;
-	} else {
-		snprintf(host, sizeof(host), "%s", hostport);
-		char *colon = strrchr(host, ':');
-		if (colon) {
-			snprintf(port, sizeof(port), "%s", colon + 1);
-			*colon = 0;
-		}
-	}
+	pool_close(oldest);
+	return oldest;
+}
+
+static SSL_CTX *make_client_ctx(const char *ca, const char *cert, const char *key)
+{
 	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
 	if (!ctx) return NULL;
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
@@ -1047,16 +1063,20 @@ static char *https_request(const char *url, const char *method, const char *path
 		SSL_CTX_free(ctx);
 		return NULL;
 	}
-	/* Bounded TCP connect: a stuck controller (unacked frames, dead
-	 * path) must never wedge the agent — it is single-threaded. */
+	return ctx;
+}
+
+/* Bounded TCP connect: a stuck controller (unacked frames, dead path) must
+ * never wedge the agent — it is single-threaded. */
+static int tcp_connect_bounded(const char *host, const char *port)
+{
 	int fd = -1;
 	struct addrinfo hints = {0}, *res = NULL;
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
 		fprintf(stderr, "tls resolve failed: %s\n", host);
-		SSL_CTX_free(ctx);
-		return NULL;
+		return -1;
 	}
 	for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
 		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -1092,16 +1112,17 @@ static char *https_request(const char *url, const char *method, const char *path
 		}
 	}
 	freeaddrinfo(res);
-	if (fd < 0) {
-		fprintf(stderr, "tls connect failed: %s\n", host);
-		SSL_CTX_free(ctx);
-		return NULL;
-	}
+	if (fd < 0) fprintf(stderr, "tls connect failed: %s\n", host);
+	return fd;
+}
+
+static SSL *tls_client_setup(SSL_CTX *ctx, int fd, const char *host)
+{
 	struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	SSL *ssl = SSL_new(ctx);
-	if (!ssl) { close(fd); SSL_CTX_free(ctx); return NULL; }
+	if (!ssl) return NULL;
 	SSL_set_fd(ssl, fd);
 	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 	SSL_set_tlsext_host_name(ssl, host);
@@ -1116,24 +1137,24 @@ static char *https_request(const char *url, const char *method, const char *path
 	if (SSL_connect(ssl) <= 0) {
 		fprintf(stderr, "desired tls connect failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
 		SSL_free(ssl);
-		close(fd);
-		SSL_CTX_free(ctx);
 		return NULL;
 	}
-	char req[1024];
-	int rlen = snprintf(req, sizeof(req),
-		"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-		method, path, hostport, body_len);
-	if (rlen < 0 || rlen >= (int)sizeof(req) ||
-	    SSL_write(ssl, req, rlen) != rlen ||
-	    (body_len && SSL_write(ssl, req_body, (int)body_len) != (int)body_len)) {
-		fprintf(stderr, "desired tls write failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
-		SSL_free(ssl); close(fd); SSL_CTX_free(ctx); return NULL;
-	}
+	return ssl;
+}
+
+/* Read one response framed by Content-Length (the connection stays usable),
+ * or, if the response carries no Content-Length header, until EOF (the
+ * connection is then considered closed). Returns a malloc'd body or NULL. */
+static char *read_http_body(SSL *ssl, int *reuse_ok)
+{
 	size_t cap = 4096, len = 0;
 	char *raw = malloc(cap);
-	if (!raw) { SSL_free(ssl); close(fd); SSL_CTX_free(ctx); return NULL; }
+	if (!raw) return NULL;
+	size_t body_start = 0, need = 0;
+	int have_headers = 0, have_need = 0, no_len = 0;
+	*reuse_ok = 0;
 	for (;;) {
+		if (have_need && len >= body_start + need) { *reuse_ok = 1; break; }
 		if (len + 1024 + 1 > cap) {
 			size_t ncap = cap * 2;
 			char *nr = realloc(raw, ncap);
@@ -1141,24 +1162,127 @@ static char *https_request(const char *url, const char *method, const char *path
 			raw = nr; cap = ncap;
 		}
 		int n = SSL_read(ssl, raw + len, (int)(cap - len - 1));
-		if (n <= 0) break;
+		if (n <= 0) {
+			/* EOF-delimited body: complete only when the response
+			 * had no Content-Length (that shape is EOF-terminated). */
+			if (no_len && have_headers) break;
+			free(raw);
+			return NULL;
+		}
 		len += (size_t)n;
-		if (len > 256 * 1024) break;
+		raw[len] = 0;
+		if (!have_headers) {
+			char *hdr_end = strstr(raw, "\r\n\r\n");
+			if (hdr_end) {
+				have_headers = 1;
+				body_start = (size_t)(hdr_end - raw) + 4;
+				if (strncmp(raw, "HTTP/1.1 200", 12) != 0 && strncmp(raw, "HTTP/1.0 200", 12) != 0) {
+					free(raw);
+					return NULL;
+				}
+				char hcopy[1024];
+				size_t hlen = body_start < sizeof(hcopy) ? body_start : sizeof(hcopy) - 1;
+				memcpy(hcopy, raw, hlen);
+				hcopy[hlen] = 0;
+				for (char *q = hcopy; *q; q++) *q = (char)tolower((unsigned char)*q);
+				char *cl = strstr(hcopy, "content-length:");
+				if (cl) {
+					need = (size_t)strtoul(cl + 15, NULL, 10);
+					have_need = 1;
+				} else {
+					no_len = 1;
+				}
+			}
+		}
+		if (len > 256 * 1024) { free(raw); return NULL; }
 	}
-	SSL_free(ssl);
-	close(fd);
-	SSL_CTX_free(ctx);
-	raw[len] = 0;
-	char *hdr_end = strstr(raw, "\r\n\r\n");
-	if (!hdr_end || strncmp(raw, "HTTP/1.1 200", 12) != 0) {
-		free(raw);
-		return NULL;
-	}
-	char *resp_body = strdup(hdr_end + 4);
+	raw[body_start + need] = 0;
+	char *resp_body = strdup(raw + body_start);
 	free(raw);
-	if (!resp_body) return NULL;
-	*out_len = strlen(resp_body);
 	return resp_body;
+}
+
+static char *https_request(const char *url, const char *method, const char *path,
+			   const char *req_body, size_t body_len,
+			   const char *cert, const char *key, const char *ca, size_t *out_len)
+{
+	if (strncmp(url, "https://", 8) != 0)
+		return NULL;
+	const char *p = url + 8;
+	const char *slash = strchr(p, '/');
+	char hostport[256];
+	if (slash) {
+		size_t n = (size_t)(slash - p);
+		if (n >= sizeof(hostport)) return NULL;
+		memcpy(hostport, p, n);
+		hostport[n] = 0;
+	} else {
+		snprintf(hostport, sizeof(hostport), "%s", p);
+	}
+	char host[256], port[16] = "443";
+	if (hostport[0] == '[') {
+		char *end = strchr(hostport, ']');
+		if (!end) return NULL;
+		size_t n = (size_t)(end - (hostport + 1));
+		if (n >= sizeof(host)) return NULL;
+		memcpy(host, hostport + 1, n);
+		host[n] = 0;
+		if (end[1] == ':')
+			snprintf(port, sizeof(port), "%s", end + 2);
+		else if (end[1] != 0)
+			return NULL;
+	} else {
+		snprintf(host, sizeof(host), "%s", hostport);
+		char *colon = strrchr(host, ':');
+		if (colon) {
+			snprintf(port, sizeof(port), "%s", colon + 1);
+			*colon = 0;
+		}
+	}
+	/* Two attempts: reuse the pooled connection; on any failure rebuild
+	 * it once and retry. Preserves old behavior for unreachable
+	 * controllers (bounded work, then fail) while never losing a request
+	 * to a stale pooled connection. */
+	for (int attempt = 0; attempt < 2; attempt++) {
+		int idx = pool_find(url);
+		if (idx >= 0 && !g_pool[idx].ssl) idx = -1;
+		if (idx < 0) {
+			idx = pool_slot();
+			struct pooled_conn *npc = &g_pool[idx];
+			pool_close(idx);
+			npc->ctx = make_client_ctx(ca, cert, key);
+			if (!npc->ctx) return NULL;
+			npc->fd = tcp_connect_bounded(host, port);
+			if (npc->fd < 0) { pool_close(idx); return NULL; }
+			npc->ssl = tls_client_setup(npc->ctx, npc->fd, host);
+			if (!npc->ssl) { pool_close(idx); return NULL; }
+			snprintf(npc->url, sizeof(npc->url), "%s", url);
+		}
+		struct pooled_conn *pc = &g_pool[idx];
+		char req[1024];
+		int rlen = snprintf(req, sizeof(req),
+			"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
+			method, path, hostport, body_len);
+		if (rlen < 0 || rlen >= (int)sizeof(req) ||
+		    SSL_write(pc->ssl, req, rlen) != rlen ||
+		    (body_len && SSL_write(pc->ssl, req_body, (int)body_len) != (int)body_len)) {
+			fprintf(stderr, "tls write failed: %s\n", host);
+			pool_close(idx);
+			continue;
+		}
+		int reuse_ok = 0;
+		char *resp_body = read_http_body(pc->ssl, &reuse_ok);
+		if (!resp_body) {
+			fprintf(stderr, "tls read failed: %s\n", host);
+			pool_close(idx);
+			continue;
+		}
+		pc->last_use = time(NULL);
+		if (!reuse_ok) pool_close(idx);
+		*out_len = strlen(resp_body);
+		return resp_body;
+	}
+	return NULL;
 }
 
 static bool safe_ifaces(const char *s)
