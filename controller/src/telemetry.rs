@@ -656,7 +656,10 @@ fn aggregate_radio_series(series: Vec<RadioSeries>, use_max: bool) -> Vec<RadioS
         let Some(label) = radio_label(&s.device) else { continue; };
         let ent = grouped.entry(label).or_default();
         for p in s.points {
-            let value = if use_max { normalize_airtime_pct(p.value) } else { p.value };
+            // Airtime aggregation scales raw 0..255 ticks to percent but does
+            // NOT clamp into 0..100: series data can be negative (dBm-shaped
+            // gauges reuse this path) and clamping would flatten them to 0.
+            let value = if use_max && p.value > 100.0 { p.value * 100.0 / 255.0 } else { p.value };
             let e = ent.entry(p.t_ms).or_insert((if use_max { value } else { 0.0 }, 0));
             if use_max {
                 e.0 = e.0.max(value);

@@ -45,8 +45,38 @@ struct Shared {
     client_ifaces: RwLock<HashMap<[u8; 6], String>>,
     /// split-MAC gre interface name -> ifindex (gre-* not enslaved to br100).
     active_ifaces: RwLock<HashMap<String, i32>>,
+    /// Cumulative plaintext octets per client: (uplink in, downlink out).
+    /// Read by the keyed-BSS accounting sweeps (delta against the session
+    /// baseline stored in state); cumulative-since-boot semantics.
+    octets: std::sync::Mutex<HashMap<[u8; 6], (u64, u64)>>,
     log_count: AtomicU64,
 }
+
+/// Cumulative (in, out) octet counters for one client.
+pub fn octets_for(client: &[u8; 6]) -> (u64, u64) {
+    OCTETS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .map(|m| m.get(client).copied().unwrap_or((0, 0)))
+        .unwrap_or((0, 0))
+}
+
+fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
+    if let Ok(mut m) = OCTETS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        let e = m.entry(*client).or_insert((0, 0));
+        if inbound {
+            e.0 = e.0.saturating_add(bytes as u64);
+        } else {
+            e.1 = e.1.saturating_add(bytes as u64);
+        }
+    }
+}
+
+static OCTETS: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 6], (u64, u64)>>> =
+    std::sync::OnceLock::new();
 
 /// Per-client downlink sequence-number and PN counters (TID 0).
 #[derive(Clone, Default)]
@@ -270,7 +300,10 @@ fn send_downlink_single(
     let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(&entry.tk_hex, now);
     match splitmac::encrypt_downlink_for_client(entry, client, eth, pn, sc, 0) {
-        Ok(raw) => send_wire_for_client(shared, tx_fd, client, entry, &raw),
+        Ok(raw) => {
+            octets_add(client, false, eth.len());
+            send_wire_for_client(shared, tx_fd, client, entry, &raw)
+        }
         Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
     }
 }
@@ -336,6 +369,23 @@ fn flush_downlink_agg(
 }
 
 /// Spawn the split-MAC data plane threads. Idempotent at process scope.
+/// Raw EAPoL downlink for controller-keyed BSSes: the controller is the
+/// authenticator and injects M1/M3 itself (ptk::build_eapol_m1/m3). Frames
+/// are flooded to every active split-MAC gre interface — the Ethernet
+/// destination is broadcast (wrap_raw_80211) and each AP's TX path looks the
+/// station up by RA, dropping it when unknown. Same pattern as per-client
+/// broadcast downlink replication.
+pub static EAPOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+/// Hand a raw 802.11 MPDU (M1/M3 for a controller-keyed BSS) to the
+/// dataplane for injection. No-op until spawn() has run (and in tests).
+pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
+    if let Some(tx) = EAPOL_TX.get() {
+        let _ = tx.send(raw_80211);
+    }
+}
+
 pub fn spawn(store: Arc<StateStore>) {
     let tap_fd = match create_tap() {
         Ok(fd) => fd,
@@ -370,6 +420,7 @@ pub fn spawn(store: Arc<StateStore>) {
         store,
         client_ifaces: RwLock::new(HashMap::new()),
         active_ifaces: RwLock::new(HashMap::new()),
+        octets: std::sync::Mutex::new(HashMap::new()),
         log_count: AtomicU64::new(0),
     });
 
@@ -442,6 +493,37 @@ pub fn spawn(store: Arc<StateStore>) {
                 std::thread::sleep(Duration::from_millis(200));
             })
             .expect("spawn iface watcher");
+    }
+
+    // Controller-keyed BSS EAPoL injection (M1/M3): own TX socket, flooded
+    // to every active gre-* interface.
+    {
+        let (etx, erx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let _ = EAPOL_TX.set(etx);
+        if let Ok(eapol_fd) = open_packet_socket(0) {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("split-eapol".into())
+                .spawn(move || {
+                    for raw in erx {
+                        if raw.len() < 16 {
+                            continue;
+                        }
+                        // addr2 (TA) = BSSID for FromDS frames.
+                        let mut src = [0u8; 6];
+                        src.copy_from_slice(&raw[10..16]);
+                        let wire = splitmac::wrap_raw_80211(&raw, &src);
+                        let active = match shared.active_ifaces.read() {
+                            Ok(a) => a,
+                            Err(_) => continue,
+                        };
+                        for idx in active.values() {
+                            send_wire(eapol_fd, *idx, &wire);
+                        }
+                    }
+                })
+                .expect("spawn eapol tx thread");
+        }
     }
 
     // Uplink: raw 802.11 -> decrypt -> inject into TAP.
@@ -521,6 +603,28 @@ pub fn spawn(store: Arc<StateStore>) {
                         log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
                         continue;
                     };
+                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames)
+                    // ride the raw path for the EAP relay — never reaches
+                    // the decrypt path (no TK exists yet at auth time).
+                    if let Some((ta, ra, eapol)) = crate::eap_relay::parse_eapol_from_80211(full) {
+                        if eapol.len() >= 5 && eapol[1] == 0 {
+                            if let Some((ap_cn, iface)) =
+                                crate::eap_relay::find_keyed_ap_by_bssid(&shared.store, &ra)
+                            {
+                                for out in crate::eap_relay::submit(
+                                    &shared.store,
+                                    &ap_cn,
+                                    &iface,
+                                    ta,
+                                    ra,
+                                    eapol,
+                                ) {
+                                    send_raw_client_frame(out);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let mut entry = if let Some(e) = tk_cache.get(&client_mac) {
                         e.clone()
                     } else {
@@ -566,6 +670,7 @@ pub fn spawn(store: Arc<StateStore>) {
                                 local_ifaces.insert(client, ifname.clone());
                             }
                             for eth in eths {
+                                octets_add(&client, true, eth.len());
                                 let w = unsafe {
                                     libc::write(
                                         tap_fd,
@@ -784,8 +889,8 @@ mod tests {
         let c1 = [0x02u8, 0, 0, 0, 0, 0x21];
         let c2 = [0x02u8, 0, 0, 0, 0, 0x22];
         let aa = "6e:63:f8:51:d9:52";
-        ptk::store_tk(&store, &splitmac::mac_str(&c1), aa, "s", true, &[1u8; 16], "ccmp");
-        ptk::store_tk(&store, &splitmac::mac_str(&c2), aa, "s", true, &[2u8; 16], "ccmp");
+        ptk::store_tk(&store, &splitmac::mac_str(&c1), aa, "s", true, &[1u8; 16], &[0x21u8; 16], "ccmp");
+        ptk::store_tk(&store, &splitmac::mac_str(&c2), aa, "s", true, &[2u8; 16], &[0x22u8; 16], "ccmp");
         let now = crate::now_ms();
         let uni = downlink_recipients(&store, &c1, now);
         assert_eq!(uni.len(), 1);

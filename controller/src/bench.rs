@@ -111,6 +111,7 @@ fn fixture_store() -> Arc<StateStore> {
             "wifictl-bench",
             true,
             &[0x11 + i; 16],
+            &[0x22 + i; 16],
             if i % 2 == 0 { "ccmp" } else { "gcmp" },
         );
     }
@@ -178,6 +179,7 @@ pub fn run() {
             "ssid",
             true,
             &tk,
+            &[0x22u8; 16],
             "ccmp",
         );
     });

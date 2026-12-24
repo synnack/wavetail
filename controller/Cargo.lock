@@ -944,6 +944,7 @@ name = "wifictl-core"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "cipher",
  "dashmap",
  "ghash",
  "hmac",

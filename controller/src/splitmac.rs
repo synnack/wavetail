@@ -493,7 +493,7 @@ mod tests {
 
     fn setup(tk: &[u8; 16], client: &str, aa: &str) -> StateStore {
         let store = StateStore::new("test");
-        ptk::store_tk(&store, client, aa, "wifictl-lab-5g", true, tk, "ccmp");
+        ptk::store_tk(&store, client, aa, "wifictl-lab-5g", true, tk, &[0x22u8; 16], "ccmp");
         store
     }
 
@@ -683,6 +683,7 @@ mod tests {
             "wifictl-lab-5g",
             false,
             &[0x37u8; 16],
+            &[0x27u8; 16],
             "ccmp",
         );
         let tks = list_tks(&store, now);

@@ -1,0 +1,146 @@
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -2341,6 +2341,8 @@
+ 		bss->start_disabled = atoi(pos);
+ 	} else if (os_strcmp(buf, "ap_isolate") == 0) {
+ 		bss->isolate = atoi(pos);
++	} else if (os_strcmp(buf, "wifictl_controller_keyed") == 0) {
++		bss->wifictl_controller_keyed = atoi(pos);
+ 	} else if (os_strcmp(buf, "ap_max_inactivity") == 0) {
+ 		bss->ap_max_inactivity = atoi(pos);
+ 	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -352,6 +352,11 @@
+ 	int num_deny_mac;
+ 	int wds_sta;
+ 	int isolate;
++
++	/* wifictl: the central controller is the authenticator for this BSS.
++	 * hostapd skips its own EAP/4-way-handshake state machine and the
++	 * agent authorizes stations on the controller's behalf. */
++	int wifictl_controller_keyed;
+ 	int start_disabled;
+ 
+ 	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
+--- a/src/ap/drv_callbacks.c
++++ b/src/ap/drv_callbacks.c
+@@ -578,7 +578,11 @@
+ 	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
+ 				    elems.supp_op_classes_len);
+ 
+-	if (hapd->conf->wpa) {
++	/* wifictl: controller-keyed BSS - the controller owns the keys and
++	 * runs the 4-way handshake over the raw path. hostapd must not start
++	 * its own state machine (no EAP, no M1-M4, no deauth-on-timeout,
++	 * because none of it is ever initialized for this STA). */
++	if (hapd->conf->wpa && !hapd->conf->wifictl_controller_keyed) {
+ 		if (ie == NULL || ielen == 0) {
+ #ifdef CONFIG_WPS
+ 			if (hapd->conf->wps_state) {
+--- a/src/ap/ubus.c
++++ b/src/ap/ubus.c
+@@ -1643,9 +1643,103 @@
+ #endif
+ 
+ 
++static const struct blobmsg_policy wifictl_authorize_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wifictl_authorize(struct ubus_context *ctx,
++			      struct ubus_object *obj,
++			      struct ubus_request_data *req,
++			      const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[1];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN];
++
++	blobmsg_parse(wifictl_authorize_policy, 1, tb,
++		      blob_data(msg), blob_len(msg));
++	if (!tb[0] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	sta = ap_get_sta(hapd, addr);
++	if (!sta)
++		return UBUS_STATUS_NOT_FOUND;
++
++	/* Port control: identical to what wpa_auth does after a successful
++	 * 4-way handshake. The driver opens the bridge port for this STA. */
++	ap_sta_set_authorized(hapd, sta, 1);
++	return 0;
++}
++
++/* Group-key install (GTK/IGTK) on the BSS. The controller is the
++ * authenticator for keyed BSSes, so nothing else ever calls set_key with
++ * addr == NULL; this performs exactly the driver call wpa_auth's group
++ * state machine would have made. The AP never holds pairwise keys. */
++static const struct blobmsg_policy wifictl_group_key_policy[] = {
++	{ "key_index", BLOBMSG_TYPE_INT32 },
++	{ "gtk", BLOBMSG_TYPE_STRING },
++	{ "igtk", BLOBMSG_TYPE_STRING },
++	{ "ipn", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wifictl_group_key(struct ubus_context *ctx,
++			      struct ubus_object *obj,
++			      struct ubus_request_data *req,
++			      const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[4];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	int key_index;
++	const char *gtk_hex, *igtk_hex, *ipn_hex;
++	u8 gtk[32], igtk[32], ipn[6];
++	size_t gtk_len;
++
++	blobmsg_parse(wifictl_group_key_policy, 4, tb,
++		      blob_data(msg), blob_len(msg));
++	if (!tb[0] || !tb[1])
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	key_index = blobmsg_get_u32(tb[0]);
++	gtk_hex = blobmsg_get_string(tb[1]);
++	gtk_len = os_strlen(gtk_hex) / 2;
++	if (gtk_len < 5 || gtk_len > sizeof(gtk))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (hexstr2bin(gtk_hex, gtk, gtk_len))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
++	/* CCMP-128 group key; the seq (Key RSC) resets on install. */
++	os_memset(ipn, 0, sizeof(ipn));
++	if (tb[3] && (ipn_hex = blobmsg_get_string(tb[3])) &&
++	    os_strlen(ipn_hex) == 2 * (int) sizeof(ipn))
++		hexstr2bin(ipn_hex, ipn, sizeof(ipn));
++
++	if (hostapd_drv_set_key(hapd->conf->iface, hapd, WPA_ALG_CCMP, NULL,
++				key_index, 0, 1, ipn, sizeof(ipn), gtk,
++				gtk_len, KEY_FLAG_GROUP_RX_TX))
++		return UBUS_STATUS_UNKNOWN_ERROR;
++
++	/* IGTK (BIP-CMAC-128) for PMF-capable clients; optional. */
++	if (tb[2] && (igtk_hex = blobmsg_get_string(tb[2])) &&
++	    os_strlen(igtk_hex) == 2 * 16 &&
++	    hexstr2bin(igtk_hex, igtk, 16) == 0)
++		hostapd_drv_set_key(hapd->conf->iface, hapd,
++				    WPA_ALG_BIP_CMAC_128, NULL, key_index, 0,
++				    0, ipn, sizeof(ipn), igtk, 16,
++				    KEY_FLAG_GROUP_RX_TX);
++
++	return 0;
++}
++
+ static const struct ubus_method bss_methods[] = {
+ 	UBUS_METHOD_NOARG("reload", hostapd_bss_reload),
+ 	UBUS_METHOD_NOARG("get_clients", hostapd_bss_get_clients),
++	UBUS_METHOD("wifictl_authorize", hostapd_bss_wifictl_authorize,
++		    wifictl_authorize_policy),
++	UBUS_METHOD("wifictl_group_key", hostapd_bss_wifictl_group_key,
++		    wifictl_group_key_policy),
+ #ifdef CONFIG_TAXONOMY
+ 	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
+ #endif

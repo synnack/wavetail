@@ -1,0 +1,1288 @@
+//! Controller-as-NAS EAP relay for controller-keyed enterprise BSSes.
+//!
+//! For keyed BSSes the controller is the authenticator: the AP ships EAPoL
+//! (EAP frames, EAPOL type 0) up the raw split-MAC path, the controller
+//! terminates EAP toward FreeRADIUS as the NAS, and on Access-Accept the
+//! MSK/PMK is captured (capture_pmk_from_accept), the 4-way handshake is
+//! triggered with our own M1, and the accounting session opens.
+//!
+//! The PMK never reaches the AP. The agent and hostapd see nothing but
+//! ciphertext and relayed EAP frames.
+
+use crate::radius::{
+    self, set_message_authenticator, sign_request_authenticator, verify_message_authenticator,
+    verify_response_authenticator, Packet, ATTR_CALLED_STATION_ID, ATTR_CALLING_STATION_ID,
+    ATTR_EAP_MESSAGE, ATTR_NAS_IDENTIFIER, ATTR_STATE, ATTR_USER_NAME, ACCESS_ACCEPT,
+    ACCESS_CHALLENGE, ACCESS_REJECT, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE,
+    ATTR_ACCT_DELAY_TIME, ATTR_ACCT_INPUT_OCTETS, ATTR_ACCT_OUTPUT_OCTETS, ATTR_ACCT_SESSION_ID,
+    ATTR_ACCT_SESSION_TIME, ATTR_ACCT_STATUS_TYPE, ATTR_ACCT_TERMINATE_CAUSE,
+};
+use crate::{StateKey, StateStore};
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// RADIUS NAS configuration for the relay (upstream = local FreeRADIUS).
+#[derive(Clone)]
+pub struct EapRelayConfig {
+    pub upstream: SocketAddr,
+    pub acct_upstream: SocketAddr,
+    /// Shared secret with the upstream RADIUS (we are the NAS).
+    pub secret: Arc<Vec<u8>>,
+    pub nas_identifier: String,
+    pub timeout: Duration,
+}
+
+static CONFIG: std::sync::RwLock<Option<EapRelayConfig>> = std::sync::RwLock::new(None);
+
+/// Test serialization lock: CONFIG / the upstream socket / the session map
+/// are process-global, so tests touching them must not run in parallel.
+#[cfg(test)]
+pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Install the relay config (called once from the controller main; a later
+/// call replaces the config, e.g. on reload).
+pub fn init(cfg: EapRelayConfig) {
+    *CONFIG
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+}
+
+pub fn configured() -> Option<EapRelayConfig> {
+    CONFIG.read().ok()?.clone()
+}
+
+/// One EAP session: client mid-authentication against one BSS.
+#[derive(Clone)]
+pub struct EapSession {
+    /// RADIUS State attribute from the last Access-Challenge.
+    pub state: Option<Vec<u8>>,
+    /// Encoded last Access-Request (State included), so a client EAP
+    /// retransmit can be replayed to the server verbatim.
+    pub last_request: Vec<u8>,
+}
+
+/// client MAC -> session. In-memory by design: a controller restart drops
+/// mid-auth sessions, which clients heal by retransmitting EAP-Response/ID.
+static SESSIONS: OnceLock<Mutex<HashMap<[u8; 6], EapSession>>> = OnceLock::new();
+
+fn sessions() -> &'static Mutex<HashMap<[u8; 6], EapSession>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Test hook: direct access to the session map.
+pub fn test_sessions() -> &'static Mutex<HashMap<[u8; 6], EapSession>> {
+    sessions()
+}
+
+static RADIUS_ID: AtomicU8 = AtomicU8::new(0);
+
+fn next_radius_id() -> u8 {
+    RADIUS_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn random16() -> [u8; 16] {
+    use ring::rand::SecureRandom;
+    let mut a = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut a).ok();
+    a
+}
+
+/// Map a keyed BSS MAC back to (ap_cn, ifname) by scanning the registries.
+pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(String, String)> {
+    let want = crate::splitmac::mac_str(bssid);
+    let now = crate::now_ms();
+    for u in store.snapshot(now) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        if field != "keyed_bss" || !client.starts_with("ap:") {
+            continue;
+        }
+        let ap_cn = client.trim_start_matches("ap:").to_string();
+        if let Some(obj) = u.value.as_object() {
+            for (ifname, mac) in obj {
+                if let Some(m) = mac.as_str() {
+                    if m.eq_ignore_ascii_case(&want) {
+                        return Some((ap_cn, ifname.clone()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAPoL body) if it is
+/// an EAPoL frame. ToDS=1 frames from a client: addr1 = BSSID, addr2 = client.
+pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
+    if raw.len() < 24 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([raw[0], raw[1]]);
+    if fc & 0x0100 == 0 {
+        return None; // not ToDS
+    }
+    if fc & 0x4000 != 0 {
+        return None; // protected frames are data, never EAPoL
+    }
+    let mut off = 24;
+    if fc & 0x0080 != 0 {
+        off += 2; // QoS
+    }
+    if fc & 0x8000 != 0 {
+        off += 2; // HT Control (Order), 11n
+    }
+    if raw.len() < off + 8 {
+        return None;
+    }
+    let llc = &raw[off..off + 8];
+    if llc[..8] != [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] {
+        return None;
+    }
+    let eapol = &raw[off + 8..];
+    // EAPoL header: version(1) packet_type(1) body_len(2). Type 0 = EAP.
+    if eapol.len() < 5 || eapol[1] != 0 {
+        return None;
+    }
+    let body_len = u16::from_be_bytes([eapol[2], eapol[3]]) as usize;
+    if eapol.len() < 4 + body_len {
+        return None;
+    }
+    let mut ta = [0u8; 6];
+    ta.copy_from_slice(&raw[10..16]);
+    let mut ra = [0u8; 6];
+    ra.copy_from_slice(&raw[4..10]);
+    Some((ta, ra, eapol[4..4 + body_len].to_vec()))
+}
+
+/// Build an EAPoL Ethernet frame (dst, src, 0x888e, EAP packet). Also used
+/// by ptk::handle_assoc_keyed for the initial EAP-Request/Identity.
+pub(crate) fn eapol_frame(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<u8> {    let mut eth = Vec::with_capacity(18 + eap.len());
+    eth.extend_from_slice(client);
+    eth.extend_from_slice(bssid);
+    eth.extend_from_slice(&0x888eu16.to_be_bytes());
+    eth.push(2); // EAPoL version 2001
+    eth.push(0); // EAP packet
+    eth.extend_from_slice(&(eap.len() as u16).to_be_bytes());
+    eth.extend_from_slice(eap);
+    crate::ptk::eapol_eth_to_80211(&eth)
+}
+
+/// Send/recv one RADIUS exchange on a throwaway UDP socket (sync: the relay
+/// runs on a dedicated worker thread, never the data path).
+/// Persistent upstream socket per NAS: FreeRADIUS keys EAP sessions by
+/// (client IP, port) — a fresh ephemeral port per request would orphan the
+/// EAP conversation mid-handshake.
+static UPSTREAM_SOCK: OnceLock<Mutex<UdpSocket>> = OnceLock::new();
+/// The target the persistent socket is connected to; rebuilt if the config
+/// changes (new upstream address) or the socket errors.
+static UPSTREAM_TARGET: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+fn upstream_socket(cfg: &EapRelayConfig) -> Result<std::sync::MutexGuard<'static, UdpSocket>, String> {
+    // (Re)connect when the configured target changed or no socket exists yet.
+    {
+        let mut t = UPSTREAM_TARGET.lock().map_err(|_| "target lock poisoned".to_string())?;
+        let rebuild = match *t {
+            None => true,
+            Some(addr) => addr != cfg.upstream,
+        };
+        if rebuild {
+            let bind: SocketAddr = if cfg.upstream.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let sock = UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+            sock.connect(cfg.upstream).map_err(|e| e.to_string())?;
+            // Replace the socket inside the static slot (create-then-swap to
+            // keep the Mutex allocation stable across reconnects).
+            let guard = UPSTREAM_SOCK.get_or_init(|| {
+                UdpSocket::bind(bind).ok().map(Mutex::new).expect("bind placeholder")
+            });
+            if let Ok(mut existing) = guard.lock() {
+                *existing = sock;
+            }
+            *t = Some(cfg.upstream);
+        }
+    }
+    let m = UPSTREAM_SOCK.get().expect("upstream socket initialized");
+    m.lock().map_err(|_| "upstream socket poisoned".to_string())
+}
+
+fn radius_exchange(
+    cfg: &EapRelayConfig,
+    _target: SocketAddr,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    // Match the response to THIS request: RADIUS responses echo the request
+    // id. A persistent socket means stale datagrams from earlier exchanges
+    // (or retransmit duplicates) can be queued — skip until the id matches.
+    let want_id = *request.get(1).ok_or("empty request")?;
+    let sock = upstream_socket(cfg)?;
+    sock.send(request).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + cfg.timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("upstream timeout".into());
+        }
+        sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 4096];
+        match sock.recv(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                // id at offset 1; code at 0. Skip non-matching stale datagrams.
+                if buf.len() > 1 && buf[0] >= ACCESS_ACCEPT && buf[1] == want_id {
+                    return Ok(buf);
+                }
+                #[cfg(feature = "eap_relay_debug")]
+                eprintln!("eap-relay-dbg: skipping stale datagram id={:?}", buf.get(1));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(format!("upstream timeout (want_id {want_id}, peer {})", cfg.upstream));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Drop any queued datagrams on the upstream socket (stale responses from a
+/// previous controller run or timed-out exchange).
+fn drain_upstream(cfg: &EapRelayConfig) {
+    if let Ok(sock) = upstream_socket(cfg) {
+        sock.set_read_timeout(Some(Duration::from_millis(10))).ok();
+        let mut buf = vec![0u8; 4096];
+        while let Ok(n) = sock.recv(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+        let _ = sock.set_read_timeout(Some(cfg.timeout));
+    }
+}
+
+fn called_station(bssid: &[u8; 6], ssid: &str) -> String {
+    format!("{}:{ssid}", crate::splitmac::mac_str(bssid))
+}
+
+/// Build an Access-Request carrying one EAP message, as the NAS
+/// (RFC 3579: random Request Authenticator + mandatory Message-Authenticator;
+/// EAP-Message longer than 253 bytes is fragmented across attributes).
+/// Public for tests: `test_access_request` wraps it with a secret.
+#[allow(clippy::too_many_arguments)]
+fn build_access_request(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    ssid: &str,
+    user_name: &str,
+    eap: &[u8],
+    state: Option<&[u8]>,
+    nas_identifier: &str,
+    secret: &[u8],
+    id: u8,
+) -> Packet {
+    let mut p = Packet {
+        code: crate::radius::ACCESS_REQUEST,
+        id,
+        authenticator: random16(),
+        attrs: Vec::new(),
+    };
+    if !user_name.is_empty() {
+        p.attrs.push(crate::radius::Attribute {
+            typ: ATTR_USER_NAME,
+            value: user_name.as_bytes().to_vec(),
+        });
+    }
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_NAS_IDENTIFIER,
+        value: nas_identifier.as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_CALLING_STATION_ID,
+        value: crate::splitmac::mac_str(client).as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_CALLED_STATION_ID,
+        value: called_station(bssid, ssid).as_bytes().to_vec(),
+    });
+    for chunk in eap.chunks(253) {
+        p.attrs.push(crate::radius::Attribute {
+            typ: ATTR_EAP_MESSAGE,
+            value: chunk.to_vec(),
+        });
+    }
+    if let Some(st) = state {
+        p.attrs.push(crate::radius::Attribute {
+            typ: ATTR_STATE,
+            value: st.to_vec(),
+        });
+    }
+    let _ = set_message_authenticator(&mut p, None, secret);
+    p
+}
+
+/// The user name carried in an EAP-Response/Identity, if any.
+fn eap_identity(eap: &[u8]) -> Option<String> {
+    // EAP: code(1) id(1) len(2) type(1) ...
+    if eap.len() < 5 || eap[0] != 2 || eap[4] != 1 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&eap[5..]).to_string())
+}
+
+/// Handle one EAPoL frame from the air for a keyed BSS. Returns the EAPoL
+/// frames to inject toward the client (and triggers M1 on Access-Accept).
+pub fn handle_eap_response(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    client: [u8; 6],
+    bssid: [u8; 6],
+    eap: &[u8],
+) -> Vec<Vec<u8>> {
+    let Some(cfg) = configured() else {
+        return Vec::new();
+    };
+    let now = crate::now_ms();
+    let client_s = crate::splitmac::mac_str(&client);
+
+    let state = sessions()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&client).and_then(|s| s.state.clone()));
+    let last_request = sessions()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&client).map(|s| s.last_request.clone()));
+
+    let ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(iface), now)
+        .map(|(s, _, _)| s)
+        .unwrap_or_default();
+    let user_name = eap_identity(eap).unwrap_or_else(|| client_s.clone());
+
+    let id = next_radius_id();
+    let mut req = build_access_request(
+        &client,
+        &bssid,
+        &ssid,
+        &user_name,
+        eap,
+        state.as_deref(),
+        &cfg.nas_identifier,
+        &cfg.secret,
+        id,
+    );
+    // Client retransmitting the same EAP-Response? Replay the identical
+    // RADIUS request (same authenticator/id) so the server dedupes cleanly.
+    if let Some(prev) = last_request {
+        if !prev.is_empty() {
+            if let Ok(prev_pkt) = Packet::parse(&prev) {
+                if prev_pkt.get_all(ATTR_EAP_MESSAGE) == req.get_all(ATTR_EAP_MESSAGE) {
+                    req = prev_pkt;
+                }
+            }
+        }
+    }
+    let req_auth = req.authenticator;
+    #[cfg(feature = "eap_relay_debug")]
+    for a in &req.attrs {
+        eprintln!("eap-relay-dbg: req attr type {} len {}", a.typ, a.value.len());
+    }
+    let encoded = req.encode();
+
+    let resp = match radius_exchange(&cfg, cfg.upstream, &encoded) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("eap-relay: upstream exchange failed: {e}");
+            return Vec::new();
+        }
+    };
+    let Ok(resp) = Packet::parse(&resp) else {
+        return Vec::new();
+    };
+    if resp.id != req.id || !verify_response_authenticator(&resp, &req_auth, &cfg.secret) {
+        eprintln!("eap-relay: bad upstream response authenticator");
+        return Vec::new();
+    }
+    if resp.message_authenticator_attr().is_some()
+        && !verify_message_authenticator(&resp, Some(&req_auth), &cfg.secret)
+    {
+        eprintln!("eap-relay: bad upstream Message-Authenticator");
+        return Vec::new();
+    }
+
+    match resp.code {
+        ACCESS_CHALLENGE => {
+            let mut eap_out = Vec::new();
+            for a in resp.get_all(ATTR_EAP_MESSAGE) {
+                eap_out.extend_from_slice(a);
+            }
+            if eap_out.is_empty() {
+                return Vec::new();
+            }
+            let new_state = resp.get(ATTR_STATE).map(|v| v.to_vec());
+            #[cfg(feature = "eap_relay_debug")]
+            eprintln!(
+                "eap-relay-dbg: challenge for {} state={:?} eap_out_len={} req_attrs={}",
+                crate::splitmac::mac_str(&client),
+                new_state.as_ref().map(|s| s.len()),
+                eap_out.len(),
+                req.attrs.iter().map(|a| a.typ).collect::<Vec<_>>().len(),
+            );
+            if let Ok(mut map) = sessions().lock() {
+                map.insert(
+                    client,
+                    EapSession {
+                        state: new_state,
+                        last_request: encoded,
+                    },
+                );
+            }
+            vec![eapol_frame(&client, &bssid, &eap_out)]
+        }
+        ACCESS_ACCEPT => {
+            // Capture the MSK/PMK exactly as the AP-side proxy does.
+            if let Err(e) =
+                radius::capture_pmk_from_accept(&resp, &req, &cfg.secret, &req_auth, &Arc::new(store.clone()))
+            {
+                eprintln!("eap-relay: key capture error: {e}");
+            }
+            if let Ok(mut map) = sessions().lock() {
+                map.remove(&client);
+            }
+            let mut out = Vec::new();
+            if let Some(m1) = crate::ptk::handle_assoc_keyed(store, ap_cn, &client, iface, now) {
+                out.push(m1);
+            }
+            open_acct_session(store, ap_cn, &client, &bssid, now);
+            out
+        }
+        ACCESS_REJECT => {
+            if let Ok(mut map) = sessions().lock() {
+                map.remove(&client);
+            }
+            // Record identities even on reject: the user table should show
+            // failed attempts (outer identity + whatever User-Name came back).
+            let outer = crate::splitmac::mac_str(&client);
+            store.set_local(
+                StateKey::UserField {
+                    client: client_s.clone(),
+                    field: "identity".into(),
+                },
+                json!({
+                    "radius_user": resp.get_string(ATTR_USER_NAME)
+                        .or_else(|| req.get_string(ATTR_USER_NAME))
+                        .unwrap_or_else(|| outer.clone()),
+                    "outer_identity": req
+                        .get_string(ATTR_USER_NAME)
+                        .unwrap_or(outer),
+                    "rejected": true,
+                    "at_ms": now,
+                }),
+                Some(now + 7 * 24 * 3600 * 1000),
+            );
+            eprintln!("eap-relay: {client_s} rejected by upstream");
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Feed an EAP frame from the air into the relay. Returns frames to inject.
+pub fn submit(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    client: [u8; 6],
+    bssid: [u8; 6],
+    eap: Vec<u8>,
+) -> Vec<Vec<u8>> {
+    handle_eap_response(store, ap_cn, iface, client, bssid, &eap)
+}
+
+/// Drain stale upstream datagrams (call from main before serving traffic).
+pub fn warm_up() {
+    if let Some(cfg) = configured() {
+        drain_upstream(&cfg);
+    }
+}
+
+/// Build an Access-Request carrying one EAP message, as the NAS
+/// (RFC 3579: random Request Authenticator + mandatory Message-Authenticator;
+/// EAP-Message longer than 253 bytes is fragmented across attributes).
+/// Public for tests: `test_access_request` wraps it with a fixed identity.
+#[allow(clippy::too_many_arguments)]
+pub fn test_access_request(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    ssid: &str,
+    user_name: &str,
+    eap: &[u8],
+    state: Option<&[u8]>,
+    secret: &[u8],
+    id: u8,
+) -> Packet {
+    build_access_request(client, bssid, ssid, user_name, eap, state, "wifictl-test", secret, id)
+}
+
+// --- Accounting (controller is the session owner for keyed BSSes) ----------
+
+/// Timing telemetry: per-session octets/duration live in state under the
+/// `acct` field, and are mirrored into `radius_session` so `wifictl show
+/// users` and ClickHouse see keyed sessions exactly like proxied ones.
+#[derive(Clone)]
+struct AcctSession {
+    session_id: String,
+    bssid: [u8; 6],
+    ssid: String,
+    started_ms: u64,
+    base_in: u64,
+    base_out: u64,
+}
+
+fn acct_key(client: &str) -> StateKey {
+    StateKey::UserField { client: client.to_string(), field: "acct".into() }
+}
+
+fn build_accounting_packet(
+    cfg: &EapRelayConfig,
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    ssid: &str,
+    session: &AcctSession,
+    status_type: u32,
+    terminate: Option<u32>,
+    in_octets: u64,
+    out_octets: u64,
+    id: u8,
+) -> Packet {
+    let elapsed_s = ((crate::now_ms().saturating_sub(session.started_ms)) / 1000) as u32;
+    let mut p = Packet {
+        code: ACCOUNTING_REQUEST,
+        id,
+        authenticator: random16(),
+        attrs: Vec::new(),
+    };
+    let be32 = |v: u32| v.to_be_bytes().to_vec();
+    p.attrs.push(crate::radius::Attribute { typ: ATTR_ACCT_STATUS_TYPE, value: be32(status_type) });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_ACCT_SESSION_ID,
+        value: session.session_id.as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_USER_NAME,
+        value: crate::splitmac::mac_str(client).as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_CALLING_STATION_ID,
+        value: crate::splitmac::mac_str(client).as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_CALLED_STATION_ID,
+        value: called_station(bssid, ssid).as_bytes().to_vec(),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_NAS_IDENTIFIER,
+        value: cfg.nas_identifier.as_bytes().to_vec(),
+    });
+    // Timing telemetry: session duration + per-session octet deltas.
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_ACCT_SESSION_TIME,
+        value: be32(elapsed_s),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_ACCT_INPUT_OCTETS,
+        value: be32(in_octets.min(u32::MAX as u64) as u32),
+    });
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_ACCT_OUTPUT_OCTETS,
+        value: be32(out_octets.min(u32::MAX as u64) as u32),
+    });
+    if let Some(t) = terminate {
+        p.attrs.push(crate::radius::Attribute {
+            typ: ATTR_ACCT_TERMINATE_CAUSE,
+            value: be32(t),
+        });
+    }
+    p.attrs.push(crate::radius::Attribute {
+        typ: ATTR_ACCT_DELAY_TIME,
+        value: be32(0),
+    });
+    sign_request_authenticator(&mut p, &cfg.secret);
+    p
+}
+
+fn radius_exchange_acct(
+    cfg: &EapRelayConfig,
+    target: SocketAddr,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    let bind: SocketAddr = if target.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let sock = UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+    sock.connect(target).map_err(|e| e.to_string())?;
+    sock.send(request).map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(cfg.timeout)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match sock.recv(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn send_acct(cfg: &EapRelayConfig, pkt: &Packet) -> bool {
+    let id = pkt.id;
+    let encoded = pkt.encode();
+    // Accounting to a different port: use a throwaway socket (no EAP state).
+    match radius_exchange_acct(cfg, cfg.acct_upstream, &encoded) {
+        Ok(resp) => match Packet::parse(&resp) {
+            Ok(r) => {
+                // A stray datagram must not count as delivered: verify the
+                // Response Authenticator (HMAC over the response with the
+                // request's authenticator) before treating it as ACK.
+                let req_auth = {
+                    let mut a = [0u8; 16];
+                    a.copy_from_slice(&pkt.authenticator);
+                    a
+                };
+                if r.code == ACCOUNTING_RESPONSE
+                    && r.id == id
+                    && crate::radius::verify_response_authenticator(&r, &req_auth, &cfg.secret)
+                {
+                    true
+                } else {
+                    eprintln!("eap-relay: unexpected/unauthenticated acct response code {}", r.code);
+                    false
+                }
+            }
+            Err(_) => false,
+        },
+        Err(e) => {
+            eprintln!("eap-relay: acct send failed: {e}");
+            false
+        }
+    }
+}
+
+fn store_session(
+    store: &StateStore,
+    client: &str,
+    ap_cn: &str,
+    bssid: &[u8; 6],
+    ssid: &str,
+    s: &AcctSession,
+    in_o: u64,
+    out_o: u64,
+    open: bool,
+    terminate: Option<&'static str>,
+    now: u64,
+) {
+    let mut v = serde_json::json!({
+        "session_id": s.session_id,
+        "ap": ap_cn,
+        "bssid": crate::splitmac::mac_str(bssid),
+        "ssid": ssid,
+        "started_ms": s.started_ms,
+        "base_in": s.base_in,
+        "base_out": s.base_out,
+        "last_ms": now,
+        "in_octets": in_o,
+        "out_octets": out_o,
+        "open": open,
+    });
+    if let (Some(t), Some(o)) = (terminate, v.as_object_mut()) {
+        o.insert("terminate_cause".into(), serde_json::json!(t));
+        o.insert("session_time_s".into(),
+            serde_json::json!((now.saturating_sub(s.started_ms)) / 1000));
+    }
+    // Generous TTL (48h) so a long RADIUS outage cannot accumulate unbounded
+    // open-session rows; interim updates refresh it via this same path.
+    store.set_local(acct_key(client), v.clone(), Some(now + 48 * 3600 * 1000));
+    // Mirror into radius_session for the central user table.
+    let mut f = serde_json::Map::new();
+    f.insert("status".into(), serde_json::json!(if open { "Start" } else { "Stop" }));
+    f.insert("acct_session_id".into(), serde_json::json!(s.session_id));
+    f.insert("input_octets".into(), serde_json::json!(in_o));
+    f.insert("output_octets".into(), serde_json::json!(out_o));
+    f.insert("session_time_s".into(),
+        serde_json::json!((now.saturating_sub(s.started_ms)) / 1000));
+    if let Some(t) = terminate {
+        f.insert("terminate_cause".into(), serde_json::json!(t));
+    }
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "radius_session".into() },
+        serde_json::Value::Object(f),
+        Some(now + 24 * 3600 * 1000),
+    );
+}
+
+/// Open an accounting session (Start) for a freshly authenticated client.
+pub fn open_acct_session(
+    store: &StateStore,
+    ap_cn: &str,
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    now: u64,
+) {
+    let Some(cfg) = configured() else { return };
+    let client_s = crate::splitmac::mac_str(client);
+    let now_v = store.get(&acct_key(&client_s), now);
+    if now_v
+        .as_ref()
+        .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+    {
+        return; // already open
+    }
+    let iface = crate::ptk::keyed_bss_registry(store, ap_cn, now)
+        .into_iter()
+        .find(|(_, m)| m.eq_ignore_ascii_case(&crate::splitmac::mac_str(bssid)))
+        .map(|(i, _)| i)
+        .unwrap_or_default();
+    let ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(&iface), now)
+        .map(|(s, _, _)| s)
+        .unwrap_or_default();
+    let (cur_in, cur_out) = crate::dataplane::octets_for(client);
+    let session = AcctSession {
+        session_id: format!("{:016x}", now),
+        bssid: *bssid,
+        ssid,
+        started_ms: now,
+        base_in: cur_in,
+        base_out: cur_out,
+    };
+    let pkt = build_accounting_packet(
+        &cfg, client, bssid, &session.ssid, &session, 1, None, 0, 0, next_radius_id(),
+    );
+    if send_acct(&cfg, &pkt) {
+        store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
+    }
+}
+
+/// One accounting sweep over live keyed clients: Start for new sessions,
+/// Interim (timing + octet deltas) for live ones, Stop for dead ones.
+/// Returns the number of RADIUS packets sent.
+pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
+    let Some(cfg) = configured() else { return 0 };
+    let mut sent = 0;
+    // keyed BSS MAC -> (ap_cn, ssid-resolving ifname)
+    let keyed: HashMap<String, (String, String)> = {
+        let mut m = HashMap::new();
+        for u in store.snapshot(now) {
+            let StateKey::UserField { client, field } = &u.key else {
+                continue;
+            };
+            if field != "keyed_bss" || !client.starts_with("ap:") {
+                continue;
+            }
+            let ap_cn = client.trim_start_matches("ap:").to_string();
+            if let Some(obj) = u.value.as_object() {
+                for (ifname, mac) in obj {
+                    if let Some(mac) = mac.as_str() {
+                        m.insert(mac.to_lowercase(), (ap_cn.clone(), ifname.clone()));
+                    }
+                }
+            }
+        }
+        m
+    };
+    // Live keyed TKs: client -> (bssid, baseline from acct record).
+    struct Live {
+        mac: [u8; 6],
+        bssid: [u8; 6],
+        ap_cn: String,
+        open: Option<serde_json::Value>,
+    }
+    let mut live: HashMap<String, Live> = HashMap::new();
+    for u in store.snapshot(now) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        if field != "tk" {
+            continue;
+        }
+        if !u.value.get("kck_verified").and_then(|b| b.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(aa) = u.value.get("aa").and_then(|a| a.as_str()) else {
+            continue;
+        };
+        let Some((ap_cn, _)) = keyed.get(&aa.to_lowercase()) else {
+            continue;
+        };
+        let Ok(mac) = crate::ha::parse_mac(client) else {
+            continue;
+        };
+        let Ok(bssid) = crate::ha::parse_mac(aa) else {
+            continue;
+        };
+        let open = store.get(&acct_key(client), now);
+        live.insert(
+            client.clone(),
+            Live { mac, bssid, ap_cn: ap_cn.clone(), open },
+        );
+    }
+    let now_v = now;
+    for (client_s, l) in &live {
+        let open_v = l.open.clone();
+        let open = open_v
+            .as_ref()
+            .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        if !open {
+            open_acct_session(store, &l.ap_cn, &l.mac, &l.bssid, now_v);
+            sent += 1;
+            continue;
+        }
+        // Interim at most every 5 min (hostapd's default interim interval).
+        let last = open_v
+            .as_ref()
+            .and_then(|v| v.get("last_ms").and_then(|m| m.as_u64()))
+            .unwrap_or(now_v);
+        if now_v.saturating_sub(last) < 300_000 {
+            continue;
+        }
+        let session = AcctSession {
+            session_id: open_v.as_ref().and_then(|v| v.get("session_id").and_then(|s| s.as_str())).unwrap_or("").to_string(),
+            bssid: l.bssid,
+            ssid: open_v.as_ref().and_then(|v| v.get("ssid").and_then(|s| s.as_str())).unwrap_or("").to_string(),
+            started_ms: open_v.as_ref().and_then(|v| v.get("started_ms").and_then(|m| m.as_u64())).unwrap_or(now_v),
+            base_in: open_v.as_ref().and_then(|v| v.get("base_in").and_then(|m| m.as_u64())).unwrap_or(0),
+            base_out: open_v.as_ref().and_then(|v| v.get("base_out").and_then(|m| m.as_u64())).unwrap_or(0),
+        };
+        let (cur_in, cur_out) = crate::dataplane::octets_for(&l.mac);
+        let (in_o, out_o) =
+            (cur_in.saturating_sub(session.base_in), cur_out.saturating_sub(session.base_out));
+        let pkt = build_accounting_packet(
+            &cfg, &l.mac, &l.bssid, &session.ssid, &session, 3, None, in_o, out_o,
+            next_radius_id(),
+        );
+        if send_acct(&cfg, &pkt) {
+            store_session(
+                store, client_s, &l.ap_cn, &l.bssid, &session.ssid, &session, in_o, out_o,
+                true, None, now_v,
+            );
+            sent += 1;
+        }
+    }
+    // Dead sessions: Stop with Idle Timeout (16), preserving final octets.
+    for u in store.snapshot(now) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        if field != "acct" || live.contains_key(client) {
+            continue;
+        }
+        if !u.value.get("open").and_then(|b| b.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let bssid = u
+            .value
+            .get("bssid")
+            .and_then(|b| b.as_str())
+            .and_then(|b| crate::ha::parse_mac(b).ok())
+            .unwrap_or([0u8; 6]);
+        let ssid = u.value.get("ssid").and_then(|s| s.as_str()).unwrap_or("");
+        let session = AcctSession {
+            session_id: u.value.get("session_id").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+            bssid,
+            ssid: ssid.to_string(),
+            started_ms: u.value.get("started_ms").and_then(|m| m.as_u64()).unwrap_or(now),
+            base_in: u.value.get("base_in").and_then(|m| m.as_u64()).unwrap_or(0),
+            base_out: u.value.get("base_out").and_then(|m| m.as_u64()).unwrap_or(0),
+        };
+        let (cur_in, cur_out) = match crate::ha::parse_mac(client) {
+            Ok(m) => crate::dataplane::octets_for(&m),
+            Err(_) => (0, 0),
+        };
+        let in_o = cur_in.saturating_sub(session.base_in);
+        let out_o = cur_out.saturating_sub(session.base_out);
+        let client_mac = match crate::ha::parse_mac(client) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let pkt = build_accounting_packet(
+            &cfg, &client_mac, &bssid, ssid, &session, 2, Some(16), in_o, out_o,
+            next_radius_id(),
+        );
+        if send_acct(&cfg, &pkt) {
+            let ap_cn = u.value.get("ap").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            store_session(
+                store, client, &ap_cn, &bssid, ssid, &session, in_o, out_o, false,
+                Some("Idle Timeout"), now,
+            );
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// Background accounting sweep for keyed BSSes (5-minute interim cadence;
+/// the sweep itself runs every `interval` and rate-limits internally).
+pub fn spawn_accounting(store: Arc<StateStore>) {
+    if configured().is_none() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("eap-acct".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+                accounting_tick(&store, crate::now_ms());
+            }
+        })
+        .expect("spawn eap-acct");
+}
+
+#[cfg(test)]
+mod eap_relay_tests {
+    use super::*;
+    use crate::radius::{sign_response_authenticator, ATTR_MESSAGE_AUTHENTICATOR};
+    use hmac::Mac as _;
+
+    const SECRET: &[u8] = b"relay-test-secret";
+    const CLIENT: [u8; 6] = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x01];
+    const BSSID: [u8; 6] = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10];
+
+    fn store() -> Arc<crate::StateStore> {
+        Arc::new(crate::StateStore::new("test-relay"))
+    }
+
+    fn eap_identity_resp(id: u8, identity: &str) -> Vec<u8> {
+        // EAP-Response/Identity: code=2, id, len, type=1, identity
+        let mut e = vec![2, id, 0, 0, 1];
+        e.extend_from_slice(identity.as_bytes());
+        let len = e.len() as u16;
+        e[2..4].copy_from_slice(&len.to_be_bytes());
+        e
+    }
+
+    // --- parse_eapol_from_80211 ------------------------------------------------
+
+    fn eapol_data_frame(ta: [u8; 6], ra: [u8; 6], eap: &[u8], qos: bool) -> Vec<u8> {
+        let mut f = Vec::new();
+        let fc: u16 = 0x0101 | if qos { 0x0080 } else { 0 }; // ToDS, data (+QoS)
+        f.extend_from_slice(&fc.to_le_bytes());
+        f.extend_from_slice(&[0, 0]); // duration
+        f.extend_from_slice(&ra);
+        f.extend_from_slice(&ta);
+        f.extend_from_slice(&BSSID);
+        f.extend_from_slice(&[0, 0]); // seq ctrl
+        if qos {
+            f.extend_from_slice(&[0, 0]);
+        }
+        f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e]);
+        f.push(2); // EAPoL version
+        f.push(0); // EAP packet
+        f.extend_from_slice(&(eap.len() as u16).to_be_bytes());
+        f.extend_from_slice(eap);
+        f
+    }
+
+    #[test]
+    fn parse_eapol_roundtrip_and_rejects() {
+        let eap = eap_identity_resp(1, "user@realm");
+        let raw = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        let (ta, ra, body) = parse_eapol_from_80211(&raw).expect("parses");
+        assert_eq!(ta, CLIENT);
+        assert_eq!(ra, BSSID);
+        assert_eq!(body, eap);
+        // QoS variant parses too
+        let (ta2, _, body2) = parse_eapol_from_80211(&eapol_data_frame(CLIENT, BSSID, &eap, true)).unwrap();
+        assert_eq!((ta2, body2.as_slice()), (CLIENT, eap.as_slice()));
+        // Non-EAPoL ethertype rejected
+        let mut not_eapol = raw.clone();
+        let llc_off = 24;
+        not_eapol[llc_off + 6] = 0x88;
+        not_eapol[llc_off + 7] = 0x8d;
+        assert!(parse_eapol_from_80211(&not_eapol).is_none());
+        // FromDS (AP->client) frame rejected: we only relay client frames
+        let mut fromds = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        fromds[1] = 0x02; // FromDS bit instead of ToDS
+        fromds[0] = 0x08;
+        assert!(parse_eapol_from_80211(&fromds).is_none());
+        // Truncated header / truncated body rejected, not panicking
+        assert!(parse_eapol_from_80211(&raw[..10]).is_none());
+        let mut short = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        short.truncate(short.len() - 2);
+        assert!(parse_eapol_from_80211(&short).is_none());
+        // Protected data frames are never EAPoL
+        let mut prot = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        prot[1] |= 0x40;
+        assert!(parse_eapol_from_80211(&prot).is_none());
+    }
+
+    // --- build_access_request --------------------------------------------------
+
+    #[test]
+    fn access_request_is_well_formed_and_verified() {
+        let eap = eap_identity_resp(2, "walter");
+        let p = test_access_request(
+            &CLIENT, &BSSID, "wifictl-eap", "walter", &eap, Some(&[9, 9]), SECRET, 5,
+        );
+        let bytes = p.encode();
+        let parsed = Packet::parse(&bytes).unwrap();
+        assert_eq!(parsed.code, crate::radius::ACCESS_REQUEST);
+        assert_eq!(parsed.id, 5);
+        assert_eq!(parsed.get_string(ATTR_USER_NAME).unwrap(), "walter");
+        assert_eq!(parsed.get_string(ATTR_NAS_IDENTIFIER).unwrap(), "wifictl-test");
+        assert_eq!(
+            parsed.get_string(ATTR_CALLING_STATION_ID).unwrap(),
+            crate::splitmac::mac_str(&CLIENT)
+        );
+        let called = parsed.get_string(ATTR_CALLED_STATION_ID).unwrap();
+        assert!(called.starts_with(&crate::splitmac::mac_str(&BSSID)));
+        assert!(called.ends_with(":wifictl-eap"));
+        assert_eq!(parsed.get_all(ATTR_EAP_MESSAGE), vec![eap.as_slice()]);
+        assert_eq!(parsed.get(ATTR_STATE).unwrap(), &[9, 9]);
+        // RFC 3579: Message-Authenticator mandatory in Access-Requests w/ EAP
+        assert!(parsed.message_authenticator_attr().is_some());
+        assert!(verify_message_authenticator(&parsed, None, SECRET));
+    }
+
+    #[test]
+    fn access_request_fragments_long_eap() {
+        // 600-byte EAP identity -> 3 EAP-Message attributes of <=253 bytes
+        let eap = eap_identity_resp(3, &"x".repeat(590));
+        let p = test_access_request(&CLIENT, &BSSID, "s", "longuser", &eap, None, SECRET, 6);
+        let chunks = p.get_all(ATTR_EAP_MESSAGE);
+        assert!(chunks.len() >= 3);
+        assert!(chunks.iter().all(|c| c.len() <= 253));
+        let joined: Vec<u8> = chunks.concat();
+        assert_eq!(joined, eap);
+    }
+
+    // --- eap_identity ----------------------------------------------------------
+
+    #[test]
+    fn eap_identity_extracts_and_validates() {
+        assert_eq!(eap_identity(&eap_identity_resp(1, "alice")).unwrap(), "alice");
+        // Non-identity EAP type
+        assert!(eap_identity(&[2, 1, 0, 5, 2, 0xff]).is_none());
+        // Not a Response
+        assert!(eap_identity(&[1, 1, 0, 5, 1, b'a']).is_none());
+        // Too short
+        assert!(eap_identity(&[2, 1, 0]).is_none());
+    }
+
+    // --- session map lifecycle -------------------------------------------------
+
+    #[test]
+    fn parse_eapol_ht_order_variant() {
+        let eap = eap_identity_resp(1, "htorder");
+        let mut raw = eapol_data_frame(CLIENT, BSSID, &eap, false);
+        raw[1] |= 0x80; // Order bit -> +2 bytes HT Control before LLC/SNAP
+        raw.splice(16..16, [0u8; 2]); // HT Control field sits after seq ctrl
+        let (ta, _, body) = parse_eapol_from_80211(&raw).expect("parses with HT Control");
+        assert_eq!(ta, CLIENT);
+        assert_eq!(body, eap);
+    }
+
+    #[test]
+    fn session_store_roundtrip() {
+        let map = test_sessions();
+        let st = vec![1, 2, 3];
+        map.lock().unwrap().insert(
+            CLIENT,
+            EapSession { state: Some(st.clone()), last_request: vec![0xaa] },
+        );
+        let got = map.lock().unwrap().get(&CLIENT).unwrap().state.clone();
+        assert_eq!(got, Some(st));
+        map.lock().unwrap().remove(&CLIENT);
+        assert!(map.lock().unwrap().get(&CLIENT).is_none());
+    }
+
+    // --- Access-Accept key capture through the relay path ----------------------
+
+    fn access_accept_with_msk(id: u8, req_auth: &[u8; 16]) -> Packet {
+        let mut resp = Packet {
+            code: ACCESS_ACCEPT,
+            id,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        resp.add(ATTR_USER_NAME, b"walter".to_vec());
+        let recv = vec![0x11u8; 32];
+        let send = vec![0x22u8; 32];
+        crate::radius::replace_mppe_keys(&mut resp, SECRET, req_auth, &recv, &send);
+        resp
+    }
+
+    /// Finish a server-side response exactly like FreeRADIUS would: Response
+    /// Authenticator = HMAC-MD5(secret, response-with-request-auth), then the
+    /// Message-Authenticator over the same.
+    fn finalize_server_response(resp: &mut Packet, req_auth: &[u8; 16]) {
+        set_message_authenticator(resp, Some(req_auth), SECRET);
+        sign_response_authenticator(resp, req_auth, SECRET);
+        // verify our own construction the way the relay will
+        assert!(verify_response_authenticator(resp, req_auth, SECRET));
+        assert!(verify_message_authenticator(resp, Some(req_auth), SECRET));
+    }
+
+    #[test]
+    fn accept_response_verifies_and_yields_keys() {
+        let req_auth = [0x44u8; 16];
+        let mut resp = access_accept_with_msk(9, &req_auth);
+        finalize_server_response(&mut resp, &req_auth);
+        let (r, s) = crate::radius::extract_msk(&resp, SECRET, &req_auth).unwrap().unwrap();
+        assert_eq!(r, vec![0x11u8; 32]);
+        assert_eq!(s, vec![0x22u8; 32]);
+    }
+
+    // --- upstream socket config swap -------------------------------------------
+
+    #[test]
+    fn config_socket_reuse_and_rebuild() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let mkcfg = || EapRelayConfig {
+            upstream: addr,
+            acct_upstream: addr,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_millis(300),
+        };
+        let cfg = mkcfg();
+        let a = {
+            let g = upstream_socket(&cfg).unwrap();
+            g.try_clone().unwrap().local_addr().unwrap()
+        };
+        // Same target: socket reused.
+        let b = {
+            let g = upstream_socket(&cfg).unwrap();
+            g.try_clone().unwrap().local_addr().unwrap()
+        };
+        assert_eq!(a, b);
+        // Different target: rebuilt (new local port).
+        let srv2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg2 = EapRelayConfig { upstream: srv2.local_addr().unwrap(), ..mkcfg() };
+        let c = {
+            let g = upstream_socket(&cfg2).unwrap();
+            g.try_clone().unwrap().local_addr().unwrap()
+        };
+        assert_ne!(a, c);
+        // ...and back again.
+        let d = {
+            let g = upstream_socket(&cfg).unwrap();
+            g.try_clone().unwrap().local_addr().unwrap()
+        };
+        assert_ne!(c, d);
+    }
+
+    // --- end-to-end relay conversation against a mock RADIUS server ------------
+
+    /// Mock FreeRADIUS: EAP-Request/Identity Challenge, then an Access-Accept
+    /// carrying an MSK. Asserts the relay's requests authenticate and carry
+    /// the accumulated EAP conversation + State.
+    fn spawn_mock_radius() -> (std::thread::JoinHandle<()>, SocketAddr) {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            // Round 1: Access-Request w/ EAP-Response/Identity -> Challenge
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).expect("relay req 1");
+            assert_eq!(req.code, crate::radius::ACCESS_REQUEST);
+            assert!(verify_message_authenticator(&req, None, SECRET));
+            assert_eq!(req.get_string(ATTR_USER_NAME).unwrap(), "walter");
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]); // EAP-Request/Identity
+            ch.add(ATTR_STATE, vec![0xde, 0xad, 0xbe, 0xef]);
+            set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+
+            // Round 2: Access-Request echoes State -> Accept with MSK
+            let (n2, peer2) = srv.recv_from(&mut buf).unwrap();
+            let req2 = Packet::parse(&buf[..n2]).expect("relay req 2");
+            assert_eq!(req2.get(ATTR_STATE).unwrap(), &[0xde, 0xad, 0xbe, 0xef]);
+            assert!(verify_message_authenticator(&req2, None, SECRET));
+            let mut acc = access_accept_with_msk(req2.id, &req2.authenticator);
+            set_message_authenticator(&mut acc, Some(&req2.authenticator), SECRET);
+            sign_response_authenticator(&mut acc, &req2.authenticator, SECRET);
+            srv.send_to(&acc.encode(), peer2).unwrap();
+        });
+        (h, addr)
+    }
+
+    fn install_cfg(upstream: SocketAddr) -> EapRelayConfig {
+        let cfg = EapRelayConfig {
+            upstream,
+            acct_upstream: upstream,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_millis(2000),
+        };
+        init(cfg.clone());
+        cfg
+    }
+
+    #[test]
+    fn full_eap_conversation_captures_pmk_and_opens_m1_path() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (srv, addr) = spawn_mock_radius();
+        let cfg = install_cfg(addr);
+        let store = store();
+        // Registry: the BSS must be a known keyed BSS for the M1 path.
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:cudy-00".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+
+        // 1) Client identity response enters the relay
+        let eap = eap_identity_resp(1, "walter");
+        let out = submit(&store, "cudy-00", "w2v5", CLIENT, BSSID, eap.clone());
+        // Relay must forward the server's EAP-Request/Identity to the client
+        assert_eq!(out.len(), 1, "challenge EAPoL injected");
+        // Session recorded with the server State for round 2
+        {
+            let map = test_sessions().lock().unwrap();
+            let s = map.get(&CLIENT).expect("session tracked");
+            assert_eq!(s.state.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+        }
+
+        // 2) Client answers the challenge (EAP-Response/MD5) -> Access-Accept
+        //    path: PMK captured, session closed, M1 queued for the keyed BSS.
+        let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4]; // EAP-Response/MD5
+        let out2 = submit(&store, "cudy-00", "w2v5", CLIENT, BSSID, md5_resp);
+        srv.join().unwrap();
+        // PMK captured into state, keyed by (client, ssid)
+        let pmk = store.get(
+            &crate::StateKey::Pmk {
+                client: crate::splitmac::mac_str(&CLIENT),
+                pmkid: String::new(),
+            },
+            crate::now_ms(),
+        );
+        let pmk = pmk.expect("pmk captured from Access-Accept");
+        let pmk_hex = pmk.get("pmk").and_then(|v| v.as_str()).expect("pmk hex");
+        assert_eq!(pmk_hex.len(), 64); // 32-byte MSK-derived PMK
+        // Session closed on Accept
+        assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
+        let _ = cfg;
+    }
+}

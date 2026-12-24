@@ -6,6 +6,7 @@
 //! keyless on the RX side (mt7915 wifictl_nokey experiment).
 
 use crate::{StateKey, StateStore};
+use crate::splitmac::mac_str;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Block;
 use hmac::{Hmac, Mac};
@@ -19,13 +20,15 @@ const PRF_LABEL: &[u8] = b"Pairwise key expansion";
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
 pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
+    // 802.11i PRF-512: T1||T2||... with HMAC-SHA1 counter i = 1..=4 appended
+    // after the data (not 0-based — a real client's PTK would never match).
     let mut out = Vec::with_capacity(64);
     let mut msg = Vec::with_capacity(PRF_LABEL.len() + 1 + b.len() + 1);
     msg.extend_from_slice(PRF_LABEL);
     msg.push(0);
     msg.extend_from_slice(b);
     let base = msg.len();
-    for i in 0u8..8u8 {
+    for i in 1u8..=4u8 {
         msg.push(i);
         let mut mac = <HmacSha1 as Mac>::new_from_slice(pmk).expect("pmk len");
         mac.update(&msg);
@@ -2760,6 +2763,358 @@ pub(crate) fn bench_gcm_ghash(tk: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] 
 
 /// Store the derived TK in live state so the peer controller and future
 /// consumers (XDP key manager, test injection CLI) can find it.
+/// AES Key Wrap (RFC 3394) with a 128-bit KEK. This is exactly what
+/// wpa_supplicant's `wpa_supplicant_decrypt_key_data` expects on the wire for
+/// descriptor version >= 2: the *entire* Key Data blob (all KDEs) is wrapped,
+/// not just the GTK inside the KDE.
+pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use cipher::{BlockEncrypt, KeyInit};
+    if plaintext.is_empty() || plaintext.len() % 8 != 0 {
+        return Err("key wrap input must be a non-empty multiple of 8 bytes".into());
+    }
+    let n = plaintext.len() / 8;
+    let cipher = aes::Aes128::new_from_slice(kek).map_err(|e| e.to_string())?;
+    // A || R[1..=n]; R blocks big-endian.
+    let mut a: u64 = 0xa6a6a6a6a6a6a6a6;
+    let mut r: Vec<u64> = plaintext
+        .chunks_exact(8)
+        .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut block = [0u8; 16];
+    for j in 0..(6 * n as u64) {
+        for i in 1..=n {
+            block[..8].copy_from_slice(&a.to_be_bytes());
+            block[8..].copy_from_slice(&r[i - 1].to_be_bytes());
+            cipher
+                .encrypt_block(cipher::generic_array::GenericArray::from_mut_slice(&mut block));
+            a = u64::from_be_bytes(block[..8].try_into().unwrap()) ^ (j + 1);
+            r[i - 1] = u64::from_be_bytes(block[8..].try_into().unwrap());
+        }
+    }
+    let mut out = a.to_be_bytes().to_vec();
+    for v in r {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// Inverse of [`aes_key_wrap`] (RFC 3394 unwrap, integrity-checked by the
+/// final A == 0xa6a6a6a6a6a6a6a6 test).
+pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String> {
+    use cipher::{BlockDecrypt, KeyInit};
+    if wrapped.len() < 16 || (wrapped.len() - 8) % 8 != 0 {
+        return Err("key unwrap input must be >= 16 bytes and (len-8) % 8 == 0".into());
+    }
+    let n = (wrapped.len() - 8) / 8;
+    let cipher = aes::Aes128::new_from_slice(kek).map_err(|e| e.to_string())?;
+    let mut a = u64::from_be_bytes(wrapped[..8].try_into().unwrap());
+    let mut r: Vec<u64> = wrapped[8..]
+        .chunks_exact(8)
+        .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut block = [0u8; 16];
+    for j in (0..6 * n as u64).rev() {
+        for i in (1..=n).rev() {
+            a ^= j + 1;
+            block[..8].copy_from_slice(&a.to_be_bytes());
+            block[8..].copy_from_slice(&r[i - 1].to_be_bytes());
+            cipher
+                .decrypt_block(cipher::generic_array::GenericArray::from_mut_slice(&mut block));
+            a = u64::from_be_bytes(block[..8].try_into().unwrap());
+            r[i - 1] = u64::from_be_bytes(block[8..].try_into().unwrap());
+        }
+    }
+    if a != 0xa6a6a6a6a6a6a6a6 {
+        return Err("key unwrap integrity check failed".into());
+    }
+    Ok(r.iter().flat_map(|v| v.to_be_bytes()).collect())
+}
+
+/// Generate a fresh 128-bit GTK (CCMP-128). In controller-keyed mode the
+/// controller is the group key holder: it generates, rotates on client-leave,
+/// and delivers it KEK-wrapped in M3 exactly like wpa_auth would.
+pub fn generate_gtk() -> [u8; 16] {
+    use ring::rand::SecureRandom;
+    let mut g = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut g)
+        .expect("system rng");
+    g
+}
+
+/// GTK KDE per 802.11-2020 / hostapd `wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY,
+/// hdr, 2, gtk, gtk_len)` with `hdr = {GN & 0x03, 0}`. The 8-octet RSC lives
+/// in the EAPOL-Key Key RSC field, not in the KDE.
+pub fn gtk_kde(gtk: &[u8], key_index: u8, tx: bool) -> Vec<u8> {
+    let mut out = vec![0xddu8, (4 + 2 + gtk.len()) as u8];
+    out.extend_from_slice(&[0x00, 0x0f, 0xac, 0x01]);
+    out.push((key_index & 0x03) | if tx { 0x40 } else { 0 });
+    out.push(0);
+    out.extend_from_slice(gtk);
+    out
+}
+
+/// Parse a GTK KDE (bytes after `dd len`): selector `00:0f:ac:01`, then the
+/// `GN|tx` octet, a reserved octet, and the GTK.
+pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
+    if kde.len() < 8 || kde[0] != 0xdd {
+        return None;
+    }
+    let body = &kde[2..];
+    if body.len() < 8 || body[..4] != [0x00, 0x0f, 0xac, 0x01] {
+        return None;
+    }
+    let kid = body[4] & 0x03;
+    Some((body[6..].to_vec(), kid))
+}
+
+/// IGTK KDE per 802.11-2020 / hostapd `ieee80211w_kde_add`: selector
+/// `00:0f:ac:09`, body = keyID (2, little-endian) + IPN (6) + IGTK.
+/// Required in M3 whenever PMF is negotiated, or clients with
+/// `ieee80211w=2` fail the handshake.
+pub fn igtk_kde(igtk: &[u8], key_id: u16, ipn: &[u8; 6]) -> Vec<u8> {
+    let mut out = vec![0xddu8, (4 + 8 + igtk.len()) as u8];
+    out.extend_from_slice(&[0x00, 0x0f, 0xac, 0x09]);
+    out.extend_from_slice(&key_id.to_le_bytes());
+    out.extend_from_slice(ipn);
+    out.extend_from_slice(igtk);
+    out
+}
+
+/// Generate a fresh 128-bit IGTK (BIP-CMAC-128) and its IPN.
+pub fn generate_igtk() -> ([u8; 16], [u8; 6]) {
+    let igtk = generate_gtk();
+    (igtk, [0u8; 6])
+}
+
+fn eapol_mic(kck: &[u8], frame_mic_zeroed: &[u8]) -> [u8; 16] {
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("hmac key");
+    mac.update(frame_mic_zeroed);
+    let out = mac.finalize().into_bytes();
+    out[..16].try_into().unwrap()
+}
+
+/// Build an EAPOL-Key frame (descriptor type 2/RSN) with the given fields.
+/// Layout matches `EapolKey::parse`: 802.1X hdr(4), desc type(1), key info(2),
+/// key len(2), replay(8), nonce(32), IV(16), RSC(8), key id(8), MIC(16),
+/// key data len(2), key data.
+#[allow(clippy::too_many_arguments)]
+fn build_eapol_key(
+    key_info: u16,
+    key_len: u16,
+    replay_counter: u64,
+    nonce: &[u8; 32],
+    key_data: &[u8],
+    kck: Option<&[u8]>,
+    dst: &[u8; 6],
+    src: &[u8; 6],
+) -> Vec<u8> {
+    let body_len = 1 + 2 + 2 + 8 + 32 + 16 + 8 + 8 + 16 + 2 + key_data.len();
+    let mut e = Vec::with_capacity(4 + body_len);
+    e.push(2); // EAPOL version 2001
+    e.push(3); // EAPOL-Key
+    e.extend_from_slice(&(body_len as u16).to_be_bytes());
+    e.push(2); // RSN key descriptor type
+    e.extend_from_slice(&key_info.to_be_bytes());
+    e.extend_from_slice(&key_len.to_be_bytes());
+    e.extend_from_slice(&replay_counter.to_be_bytes());
+    e.extend_from_slice(nonce);
+    e.extend_from_slice(&[0u8; 16]); // IV
+    e.extend_from_slice(&[0u8; 8]); // RSC
+    e.extend_from_slice(&[0u8; 8]); // Key ID
+    e.extend_from_slice(&[0u8; 16]); // MIC (zeroed for computation)
+    e.extend_from_slice(&(key_data.len() as u16).to_be_bytes());
+    e.extend_from_slice(key_data);
+    if let Some(kck) = kck {
+        let mic = eapol_mic(kck, &e);
+        let off = e.len() - key_data.len() - 2 - 16;
+        e[off..off + 16].copy_from_slice(&mic);
+    }
+    // Ethernet header: EAPoL to the client.
+    let mut out = Vec::with_capacity(14 + e.len());
+    out.extend_from_slice(dst);
+    out.extend_from_slice(src);
+    out.extend_from_slice(&0x888eu16.to_be_bytes());
+    out.extend_from_slice(&e);
+    out
+}
+
+/// Build an M1 for a controller-keyed BSS: dst = client, src = BSSID,
+/// key_info = ver|PAIRWISE|ACK, zero MIC, ANonce only.
+pub fn build_eapol_m1(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    anonce: &[u8; 32],
+    replay_counter: u64,
+    descriptor_ver: u8,
+) -> Vec<u8> {
+    build_eapol_key(
+        0x0008 | 0x0080 | (descriptor_ver as u16),
+        16,
+        replay_counter,
+        anonce,
+        &[],
+        None,
+        client,
+        bssid,
+    )
+}
+
+/// Build an M3: dst = client, src = BSSID, key_info =
+/// ver|PAIRWISE|INSTALL|ACK|MIC|SECURE, ANonce repeated, and the GTK KDE
+/// (plus any extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped Key Data
+/// (KEK = the client's PTK KEK).
+#[allow(clippy::too_many_arguments)]
+pub fn build_eapol_m3(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    anonce: &[u8; 32],
+    kck: &[u8; 16],
+    kek: &[u8; 16],
+    gtk: &[u8],
+    key_index: u8,
+    extra_kdes: &[u8],
+    replay_counter: u64,
+    descriptor_ver: u8,
+) -> Result<Vec<u8>, String> {
+    let mut kdes = gtk_kde(gtk, key_index, true);
+    kdes.extend_from_slice(extra_kdes);
+    // AES-KW operates on 8-byte blocks; hostapd zero-pads the Key Data and
+    // the supplicant's KDE parser treats a zero length as the end mark.
+    while kdes.len() % 8 != 0 {
+        kdes.push(0);
+    }
+    let wrapped = aes_key_wrap(kek, &kdes)?;
+    let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | (descriptor_ver as u16);
+    Ok(build_eapol_key(
+        key_info,
+        16,
+        replay_counter,
+        anonce,
+        &wrapped,
+        Some(kck),
+        client,
+        bssid,
+    ))
+}
+
+/// Controller-keyed BSS registry for an AP: UserField
+/// `{client: "ap:<cn>", field: "keyed_bss"}` = object mapping BSS ifname →
+/// BSS MAC, posted by the agent after each desired-state apply.
+pub fn keyed_bss_registry(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(String, String)> {
+    let v = store.get(
+        &StateKey::UserField { client: format!("ap:{ap_cn}"), field: "keyed_bss".into() },
+        at,
+    );
+    let Some(v) = v else { return Vec::new() };
+    let Some(obj) = v.as_object() else { return Vec::new() };
+    obj.iter()
+        .filter_map(|(ifname, mac)| {
+            let mac = mac.as_str()?;
+            Some((ifname.clone(), mac.to_string()))
+        })
+        .collect()
+}
+
+/// Resolve the BSSID of a controller-keyed BSS by its netdev name.
+pub fn keyed_bssid_for(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<[u8; 6]> {
+    keyed_bss_registry(store, ap_cn, at)
+        .into_iter()
+        .find(|(ifname, _)| ifname == iface)
+        .and_then(|(_, mac)| crate::ha::parse_mac(&mac).ok())
+}
+
+/// True when the BSSID belongs to a controller-keyed BSS of this AP.
+pub fn bss_is_keyed(store: &StateStore, ap_cn: &str, bssid: &[u8; 6], at: u64) -> bool {
+    let want = mac_str(bssid);
+    keyed_bss_registry(store, ap_cn, at)
+        .iter()
+        .any(|(_, m)| m.eq_ignore_ascii_case(&want))
+}
+
+/// Wrap an EAPoL Ethernet frame (dst, src, 0x888e, EAPoL) into an 802.11
+/// data MPDU (FromDS, unprotected) for raw-path injection.
+pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
+    if eth.len() < 14 {
+        return Vec::new();
+    }
+    let mut f = vec![0x08u8, 0x02]; // data, FromDS, not protected
+    f.extend_from_slice(&[0u8; 2]); // duration
+    f.extend_from_slice(&eth[0..6]); // addr1 = RA = client
+    f.extend_from_slice(&eth[6..12]); // addr2 = TA = BSSID
+    f.extend_from_slice(&eth[0..6]); // addr3 = DA = client
+    f.extend_from_slice(&[0, 0]); // seq ctrl
+    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00]); // LLC/SNAP
+    f.extend_from_slice(&0x888eu16.to_be_bytes());
+    f.extend_from_slice(&eth[14..]);
+    f
+}
+
+/// Controller-as-authenticator M1 trigger on association: resolve the
+/// PMK (PSK profiles immediately; EAP profiles need the RADIUS-captured
+/// PMK), pick a fresh ANonce, record the M1 state the M2 path expects,
+/// and return the raw 802.11 MPDU to inject. None = not keyed / no PMK.
+pub fn handle_assoc_keyed(
+    store: &StateStore,
+    ap_cn: &str,
+    client: &[u8; 6],
+    iface: &str,
+    at: u64,
+) -> Option<Vec<u8>> {
+    let now = crate::now_ms();
+    let bssid = keyed_bssid_for(store, ap_cn, iface, now)?;
+    let client_s = mac_str(client);
+    let bssid_s = mac_str(&bssid);
+    let (ssid, psk, enc) = find_ap_profile(store, ap_cn, Some(iface), now)?;
+    let pmk: [u8; 32] = if enc.contains("psk") && !enc.contains("eap") {
+        pmk_from_psk(&psk, &ssid)
+    } else {
+        // Enterprise: EAP-Request/Identity goes out first; M1 only after the
+        // relay's Access-Accept has captured the PMK. Without a captured PMK
+        // there is nothing to derive from yet.
+        if lookup_radius_pmk(store, &client_s, &ssid, now).is_none() {
+            let eap: [u8; 5] = [1, 1, 0, 4, 1]; // EAP-Request/Identity
+            return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
+        }
+        lookup_radius_pmk(store, &client_s, &ssid, now)?
+    };
+    use ring::rand::SecureRandom as _;
+    let mut anonce = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut anonce).ok()?;
+    // Replay counter: monotonic per client, +1 per EAPoL-Key message sent.
+    let rc = store
+        .get(
+            &StateKey::UserField { client: format!("eapol:{client_s}"), field: "tx_replay".into() },
+            now,
+        )
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        + 1;
+    store.set_local(
+        StateKey::UserField { client: format!("eapol:{client_s}"), field: "tx_replay".into() },
+        serde_json::json!(rc),
+        Some(now + 300_000),
+    );
+    // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path
+    // finds the ANonce it needs.
+    store.set_local(
+        StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
+        serde_json::json!({
+            "bssid": bssid_s,
+            "anonce": anonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "client": client_s,
+        }),
+        Some(now + 300_000),
+    );
+    let m1 = build_eapol_m1(client, &bssid, &anonce, rc, 2);
+    Some(eapol_eth_to_80211(&m1))
+}
+
 pub fn store_tk(
     store: &StateStore,
     client: &str,
@@ -2767,10 +3122,12 @@ pub fn store_tk(
     ssid: &str,
     kck_verified: bool,
     tk: &[u8; 16],
+    kek: &[u8; 16],
     suite: &str,
 ) {
     let value = serde_json::json!({
         "tk": tk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "kek": kek.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "aa": aa,
         "ssid": ssid,
         "kck_verified": kck_verified,
@@ -2785,8 +3142,1040 @@ pub fn store_tk(
 }
 
 #[cfg(test)]
+mod keyed_tests {
+    use super::*;
+
+    /// Minimal RSN IE for M2 key data (pairwise/akm selectors).
+    fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
+        vec![
+            0x30, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, // group cipher CCMP
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, pairwise, // pairwise cipher
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, akm, // AKM
+            0x00, 0x00,
+        ]
+    }
+
+    #[test]
+    fn key_wrap_roundtrip_and_rejects_bad_lengths() {
+        let kek = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f];
+        let pt: Vec<u8> = (0u8..24).collect();
+        let wrapped = aes_key_wrap(&kek, &pt).unwrap();
+        assert_eq!(wrapped.len(), pt.len() + 8); // RFC 3394 adds one block
+        assert_eq!(aes_key_unwrap(&kek, &wrapped).unwrap(), pt);
+        // wrong KEK must fail the integrity check
+        let kek2 = [0xffu8; 16];
+        assert!(aes_key_unwrap(&kek2, &wrapped).is_err());
+        // non-multiple-of-8 input rejected
+        assert!(aes_key_wrap(&kek, &[0u8; 3]).is_err());
+        assert!(aes_key_wrap(&kek, &[]).is_err());
+    }
+
+    #[test]
+    fn m1_parses_back_and_is_detected_as_m1() {
+        let client = [0x02, 0, 0, 0, 0, 1];
+        let bssid = [0x02, 0, 0, 0, 0, 2];
+        let anonce = [7u8; 32];
+        // The wire frame starts with the 14-byte Ethernet header; the parser
+        // consumes the EAPOL body.
+        let f = build_eapol_m1(&client, &bssid, &anonce, 3, 2);
+        let ek = EapolKey::parse(&f[14..]).unwrap();
+        assert_eq!(ek.key_info & 0x0008, 0x0008); // pairwise
+        assert_eq!(ek.key_info & 0x0080, 0x0080); // ACK
+        assert_eq!(ek.key_info & 0x0100, 0); // no MIC bit
+        assert!(ek.mic.iter().all(|&b| b == 0));
+        assert_eq!(ek.nonce, anonce);
+        let pairwise = ek.key_info & 0x0008 != 0;
+        let ack_bit = ek.key_info & 0x0080 != 0;
+        let mic_bit = ek.key_info & 0x0100 != 0;
+        let mic_is_zero = ek.mic.iter().all(|&b| b == 0);
+        assert!(pairwise && ack_bit && !mic_bit && mic_is_zero, "must classify as M1");
+    }
+
+    #[test]
+    fn m3_mic_verifies_and_gtk_survives_wrap_unwrap() {
+        let client = [0x02, 0, 0, 0, 0, 1];
+        let bssid = [0x02, 0, 0, 0, 0, 2];
+        let anonce = [7u8; 32];
+        let gtk = generate_gtk();
+        let kck = [0x11u8; 16];
+        let kek = [0x22u8; 16];
+        let f = build_eapol_m3(&client, &bssid, &anonce, &kck, &kek, &gtk, 0, &[], 5, 2)
+            .unwrap();
+        let ek = EapolKey::parse(&f[14..]).unwrap();
+        let pairwise = ek.key_info & 0x0008 != 0;
+        let ack_bit = ek.key_info & 0x0080 != 0;
+        let mic_bit = ek.key_info & 0x0100 != 0;
+        assert!(pairwise && ack_bit && mic_bit, "must classify as M3");
+        // MIC verifies against our KCK
+        assert!(verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic));
+        // Key data unwraps back to the GTK KDE
+        let kd_len = u16::from_be_bytes([f[14 + 97], f[14 + 98]]) as usize;
+        let wrapped = &f[14 + 99..14 + 99 + kd_len];
+        let plain = aes_key_unwrap(&kek, wrapped).unwrap();
+        let (got_gtk, kid) = parse_gtk_kde(&plain).unwrap();
+        assert_eq!(got_gtk, gtk);
+        assert_eq!(kid, 0);
+        // No extra KDEs, no padding needed (24 bytes is a multiple of 8).
+        assert_eq!(plain.len(), gtk_kde(&gtk, 0, true).len());
+    }
+
+    #[test]
+    fn handle_eapol_m3_captures_gtk_from_stored_kek() {
+        let store = StateStore::new("gtk-test");
+        let client = "02:00:00:00:00:01";
+        let bssid = "02:00:00:00:00:02";
+        // Simulate a verified M2: store TK + KEK the way handle_eapol does.
+        store_tk(
+            &store,
+            client,
+            bssid,
+            "wifictl-eap",
+            true,
+            &[0x33u8; 16],
+            &[0x22u8; 16],
+            "ccmp",
+        );
+        // Build the M3 with those exact keys.
+        let client_mac = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid_mac = [0x02u8, 0, 0, 0, 0, 2];
+        let gtk = [0x44u8; 16];
+        let f = build_eapol_m3(&client_mac, &bssid_mac, &[7u8; 32], &[0x11u8; 16], &[0x22u8; 16], &gtk, 0, &[], 1, 2).unwrap();
+        let r = handle_eapol(&store, "ap1", &bssid_mac, &client_mac, &f[14..], None).unwrap();
+        assert_eq!(r["detail"], "gtk captured");
+        // GTK lands per-BSSID in state.
+        let v = store
+            .get(
+                &StateKey::UserField { client: format!("gtk:{bssid}"), field: "gtk".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        let got = v.get("gtk").and_then(|g| g.as_str()).unwrap();
+        let want: String = gtk.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got, want);
+        assert_eq!(v.get("key_index").and_then(|k| k.as_u64()), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod eap_relay_tests {
+    use super::*;
+    use crate::radius::{Packet, Attribute};
+    use crate::StateKey;
+    use std::sync::Arc;
+
+    fn eap_identity_resp(id: u8, identity: &str) -> Vec<u8> {
+        // EAP-Response/Identity: code(2) id len type(1) identity
+        let mut e = vec![2u8, id, 0, 0, 1];
+        e.extend_from_slice(identity.as_bytes());
+        let len = (e.len()) as u16;
+        e[2..4].copy_from_slice(&len.to_be_bytes());
+        e
+    }
+
+    /// Minimal RSN IE for M2 key data (pairwise/akm selectors).
+    fn min_rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
+        vec![
+            0x30, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, // group cipher CCMP
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, pairwise, // pairwise cipher
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, akm, // AKM
+            0x00, 0x00,
+        ]
+    }
+
+    fn eapol_80211(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x08u8, 0x01]; // ToDS data (fc bit 0x0100)
+        f.extend_from_slice(&[0u8; 2]); // duration
+        f.extend_from_slice(bssid); // addr1
+        f.extend_from_slice(client); // addr2
+        f.extend_from_slice(bssid); // addr3
+        f.extend_from_slice(&[0, 0]); // seq ctrl
+        f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00]);
+        f.extend_from_slice(&0x888eu16.to_be_bytes());
+        f.extend_from_slice(&[2, 0]); // EAPoL: version, type=EAP
+        f.extend_from_slice(&(eap.len() as u16).to_be_bytes());
+        f.extend_from_slice(eap);
+        f
+    }
+
+    #[test]
+    fn parse_eapol_from_80211_roundtrip() {
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let eap = eap_identity_resp(3, "wilco@example.org");
+        let raw = eapol_80211(&client, &bssid, &eap);
+        let (ta, ra, got) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
+        assert_eq!(ta, client);
+        assert_eq!(ra, bssid);
+        assert_eq!(got, eap);
+        // Protected frames are not EAPoL candidates.
+        let mut prot = raw.clone();
+        prot[1] |= 0x40;
+        assert!(crate::eap_relay::parse_eapol_from_80211(&prot).is_none());
+        // Truncated body rejected.
+        assert!(crate::eap_relay::parse_eapol_from_80211(&raw[..30]).is_none());
+    }
+
+    #[test]
+    fn access_request_carries_eap_fragmented_and_ma() {
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        // >253-byte identity forces EAP-Message fragmentation across attrs.
+        let long_id = "x".repeat(400);
+        let mut eap = vec![2u8, 1, 0, 0, 1];
+        eap.extend_from_slice(long_id.as_bytes());
+        let len = (eap.len()) as u16;
+        eap[2..4].copy_from_slice(&len.to_be_bytes());
+        let p = crate::eap_relay::test_access_request(
+            &client,
+            &bssid,
+            "ssid",
+            "wilco@synnack.net",
+            &eap,
+            None,
+            b"secret",
+            7,
+        );
+        assert_eq!(p.code, crate::radius::ACCESS_REQUEST);
+        assert_eq!(p.id, 7);
+        let eap_attrs: Vec<&Attribute> =
+            p.attrs.iter().filter(|a| a.typ == crate::radius::ATTR_EAP_MESSAGE).collect();
+        assert!(eap_attrs.len() >= 2, "long EAP must be fragmented");
+        let joined: Vec<u8> = eap_attrs.iter().flat_map(|a| a.value.iter().copied()).collect();
+        assert_eq!(joined, eap);
+        assert!(p.message_authenticator_attr().is_some(), "EAP requires MA");
+        // And it verifies with the NAS secret.
+        assert!(crate::radius::verify_message_authenticator(
+            &p, None, b"secret"
+        ));
+    }
+
+    #[test]
+    fn enterprise_keyed_bss_without_pmk_sends_identity_request() {
+        let store = StateStore::new("eap-start");
+        let cn = "cudy-00";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-eap-keyed", "encryption": "wpa2",
+                               "key": ""}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let now = crate::now_ms();
+        let f = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now)
+            .expect("EAP BSS must send Identity request");
+        // 802.11 data + LLC/SNAP + EAPoL type 0 + EAP-Request/Identity.
+        assert_eq!(&f[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        assert_eq!(f[32], 2); // EAPoL version
+        assert_eq!(f[33], 0); // EAP packet
+        assert_eq!(f[36], 1); // EAP code = Request
+        assert_eq!(f[40], 1); // EAP type = Identity
+        // No M1 state recorded yet (no PMK).
+        assert!(store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now
+            )
+            .is_none());
+    }
+
+    /// A blocking mock FreeRADIUS: challenge → accept with MS-MPPE keys,
+    /// reject for user "rejectme"; accounting responses. Records requests.
+    pub struct MockRadius {
+        pub auth_addr: std::net::SocketAddr,
+        pub acct_addr: std::net::SocketAddr,
+        pub auth_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        pub acct_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Drop for MockRadius {
+        fn drop(&mut self) {
+            // Threads exit via read timeout; nothing to join in tests.
+        }
+    }
+
+    pub fn spawn_mock_radius(secret: &[u8]) -> MockRadius {
+        use std::net::UdpSocket;
+        let secret = secret.to_vec();
+        let auth_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let acct_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let auth_addr = auth_sock.local_addr().unwrap();
+        let acct_addr = acct_sock.local_addr().unwrap();
+        let auth_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
+        let acct_log: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
+        auth_sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        acct_sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+
+        // Auth responder thread.
+        {
+            let sock = auth_sock.try_clone().unwrap();
+            let secret = secret.clone();
+            let log = auth_log.clone();
+            std::thread::spawn(move || loop {
+                let mut buf = vec![0u8; 4096];
+                let (n, src) = match sock.recv_from(&mut buf) {
+                    Ok(x) => x,
+                    Err(_) => continue, // timeout → check nothing, keep looping
+                };
+                buf.truncate(n);
+                log.lock().unwrap().push(buf.clone());
+                let Ok(pkt) = Packet::parse(&buf) else { continue };
+                let user = pkt.get_string(crate::radius::ATTR_USER_NAME).unwrap_or_default();
+                let req_auth = pkt.authenticator;
+                let mut resp = if user == "rejectme" {
+                    Packet {
+                        code: crate::radius::ACCESS_REJECT,
+                        id: pkt.id,
+                        authenticator: req_auth,
+                        attrs: Vec::new(),
+                    }
+                } else if pkt.get(crate::radius::ATTR_STATE).is_some() {
+                    // Accept with MS-MPPE keys (the MSK the relay captures).
+                    let mut resp = Packet {
+                        code: crate::radius::ACCESS_ACCEPT,
+                        id: pkt.id,
+                        authenticator: req_auth,
+                        attrs: Vec::new(),
+                    };
+                    for (typ, key) in [
+                        (crate::radius::MS_MPPE_RECV_KEY, [0x5au8; 16]),
+                        (crate::radius::MS_MPPE_SEND_KEY, [0x5bu8; 16]),
+                    ] {
+                        let mut salt = [0x11u8, 0x22];
+                        salt[0] |= 0x80;
+                        let val = crate::radius::encrypt_mppe_key(&key, salt, &secret, &req_auth);
+                        let mut vsa = crate::radius::VENDOR_MICROSOFT.to_be_bytes().to_vec();
+                        vsa.push(typ);
+                        vsa.push((val.len() + 2) as u8);
+                        vsa.extend_from_slice(&val);
+                        resp.attrs.push(Attribute {
+                            typ: crate::radius::ATTR_VENDOR_SPECIFIC,
+                            value: vsa,
+                        });
+                    }
+                    resp
+                } else {
+                    // Challenge: EAP-Request/MD5 + State.
+                    let mut resp = Packet {
+                        code: crate::radius::ACCESS_CHALLENGE,
+                        id: pkt.id,
+                        authenticator: req_auth,
+                        attrs: Vec::new(),
+                    };
+                    let eap: [u8; 8] = [1, 2, 0, 8, 4, 16, 0, 0]; // EAP-Request/MD5
+                    resp.attrs.push(Attribute {
+                        typ: crate::radius::ATTR_EAP_MESSAGE,
+                        value: eap.to_vec(),
+                    });
+                    resp.attrs.push(Attribute {
+                        typ: crate::radius::ATTR_STATE,
+                        value: vec![0xde; 16],
+                    });
+                    resp
+                };
+                let _ = crate::radius::set_message_authenticator(&mut resp, Some(&req_auth), &secret);
+                crate::radius::sign_response_authenticator(&mut resp, &req_auth, &secret);
+                let _ = sock.send_to(&resp.encode(), src);
+            });
+        }
+
+        // Accounting responder thread.
+        {
+            let sock = acct_sock.try_clone().unwrap();
+            let secret = secret.clone();
+            let log = acct_log.clone();
+            std::thread::spawn(move || loop {
+                let mut buf = vec![0u8; 4096];
+                let (n, src) = match sock.recv_from(&mut buf) {
+                    Ok(x) => x,
+                    Err(_) => continue,
+                };
+                buf.truncate(n);
+                log.lock().unwrap().push(buf.clone());
+                let Ok(pkt) = Packet::parse(&buf) else { continue };
+                let req_auth = pkt.authenticator;
+                let mut resp = Packet {
+                    code: crate::radius::ACCOUNTING_RESPONSE,
+                    id: pkt.id,
+                    authenticator: req_auth,
+                    attrs: Vec::new(),
+                };
+                crate::radius::sign_response_authenticator(&mut resp, &req_auth, &secret);
+                let _ = sock.send_to(&resp.encode(), src);
+            });
+        }
+
+        MockRadius { auth_addr, acct_addr, auth_log, acct_log }
+    }
+
+    #[test]
+    fn mock_radius_responds_directly() {
+        let secret = b"testing123".to_vec();
+        let mock = spawn_mock_radius(&secret);
+        let client = [0x02u8, 0, 0, 0, 0, 9];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let eap = vec![2u8, 1, 0, 17, 1];
+        let p = crate::eap_relay::test_access_request(&client, &bssid, "s", "probe", &eap, None, &secret, 11);
+        use std::net::UdpSocket;
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(mock.auth_addr).unwrap();
+        sock.send(&p.encode()).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut buf = vec![0u8; 4096];
+        match sock.recv(&mut buf) {
+            Ok(n) => println!("MOCK RESPONDED: {} bytes, code {}", n, buf[0]),
+            Err(e) => println!("MOCK SILENT: {e}"),
+        }
+    }
+
+    #[test]
+    fn full_enterprise_keyed_flow() {
+        let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let secret = b"testing123".to_vec();
+        let mock = spawn_mock_radius(&secret);
+        let cfg = crate::eap_relay::EapRelayConfig {
+            upstream: mock.auth_addr,
+            acct_upstream: mock.acct_addr,
+            secret: Arc::new(secret.clone()),
+            nas_identifier: "wifictl-test".into(),
+            timeout: std::time::Duration::from_millis(1500),
+        };
+        // Process-global config: this is the only test that installs it.
+        crate::eap_relay::init(cfg);
+
+        let store = Arc::new(StateStore::new("e2e-keyed"));
+        let cn = "cudy-00";
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let client_s = "02:00:00:00:00:01";
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let bssid_s = "02:00:00:00:00:02";
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": bssid_s}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-eap-keyed", "encryption": "wpa2",
+                               "key": ""}),
+            None,
+        );
+
+        // 1. Association: enterprise keyed BSS -> EAP-Request/Identity.
+        let f = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        assert_eq!(f[33], 0, "EAPoL type 0 (EAP), not EAPOL-Key");
+
+        // 2. Client EAP-Response/Identity -> Access-Challenge comes back.
+        let eap_resp = eap_identity_resp(1, "wilco@synnack.net");
+        let raw = eapol_80211(&client, &bssid, &eap_resp);
+        let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        assert_eq!(out.len(), 1, "one EAP-Request relayed back");
+        assert_eq!(out[0][33], 0);
+        assert_eq!(out[0][36], 1, "EAP code Request");
+        // The relayed RADIUS request carried Calling/Called-Station-Id.
+        {
+            let log = mock.auth_log.lock().unwrap();
+            let pkt = Packet::parse(&log[0]).unwrap();
+            assert_eq!(
+                pkt.get_string(crate::radius::ATTR_CALLING_STATION_ID).as_deref(),
+                Some(client_s)
+            );
+            assert!(pkt
+                .get_string(crate::radius::ATTR_CALLED_STATION_ID)
+                .unwrap()
+                .starts_with(&format!("{bssid_s}:wifictl-eap-keyed")));
+            assert!(pkt.get(crate::radius::ATTR_MESSAGE_AUTHENTICATOR).is_some());
+        }
+
+        // 3. Client EAP-Response/MD5 (with State) -> Access-Accept: PMK
+        //    captured, M1 triggered, accounting Start sent.
+        let eap_md5: Vec<u8> = vec![2, 2, 0, 12, 4, 1, 2, 3, 4, 5, 6, 7];
+        let raw = eapol_80211(&client, &bssid, &eap_md5);
+        let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        assert_eq!(out.len(), 1, "M1 emitted on accept");
+        let ek = EapolKey::parse(&out[0][32..]).unwrap();
+        assert_eq!(ek.key_info & 0x0080, 0x0080, "M1 has ACK");
+        // PMK captured from the MS-MPPE keys (recv||send, first 32 bytes).
+        let pmk_rec = store
+            .get(
+                &StateKey::Pmk { client: client_s.into(), pmkid: "wifictl-eap-keyed".into() },
+                crate::now_ms(),
+            )
+            .expect("PMK captured on accept");
+        let want_pmk = [[0x5au8; 16], [0x5bu8; 16]].concat();
+        assert_eq!(pmk_rec["pmk"], crate::radius::test_hex(&want_pmk));
+        // The recorded M1's ANonce matches the emitted M1.
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        let want_anonce: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(m1["anonce"], want_anonce);
+        // Accounting Start recorded.
+        let acct = store
+            .get(&StateKey::UserField { client: client_s.into(), field: "acct".into() }, crate::now_ms())
+            .expect("acct session opened");
+        assert_eq!(acct["open"], true);
+        assert!(!mock.acct_log.lock().unwrap().is_empty(), "Start sent to RADIUS");
+
+        // 4. M2 from the client (computed from the captured PMK) -> M3 +
+        //    GTK state + authorize.
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.chars().collect::<Vec<_>>().chunks(2).enumerate() {
+            let s: String = ch.iter().collect();
+            anonce[i] = u8::from_str_radix(&s, 16).unwrap();
+        }
+        let snonce = [9u8; 32];
+        let pmk_arr: [u8; 32] = want_pmk.clone().try_into().unwrap();
+        let ptk = derive_ptk(&pmk_arr, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            1,
+            &snonce,
+            &min_rsn_ie(4, 1),
+            Some(&kck),
+            &bssid,
+            &client,
+        );
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored");
+        assert!(r.get("gtk").is_some(), "keyed M2 returns GTK for the agent");
+        assert!(r.get("authorize").is_some());
+        let tkv = store
+            .get(&StateKey::UserField { client: client_s.into(), field: "tk".into() }, crate::now_ms())
+            .unwrap();
+        assert_eq!(tkv["kck_verified"], true);
+
+        // 5. Accounting: immediate tick = no interim (within 5 min).
+        assert_eq!(crate::eap_relay::accounting_tick(&store, crate::now_ms()), 0);
+        // Kill the TK (client left): tick sends Stop with Idle Timeout.
+        store.set_local(
+            StateKey::UserField { client: client_s.into(), field: "tk".into() },
+            serde_json::Value::Null,
+            Some(crate::now_ms()),
+        );
+        let before = mock.acct_log.lock().unwrap().len();
+        let sent = crate::eap_relay::accounting_tick(&store, crate::now_ms());
+        assert!(sent >= 1, "Stop must be sent");
+        let acct = store
+            .get(&StateKey::UserField { client: client_s.into(), field: "acct".into() }, crate::now_ms())
+            .unwrap();
+        assert_eq!(acct["open"], false);
+        assert_eq!(acct["terminate_cause"], "Idle Timeout");
+        assert!(acct.get("session_time_s").is_some());
+        let acct_log = mock.acct_log.lock().unwrap();
+        assert!(acct_log.len() > before, "Stop reached the server");
+        // The Stop packet carries the session id + octet counters.
+        let stop = Packet::parse(acct_log.last().unwrap()).unwrap();
+        assert_eq!(stop.code, crate::radius::ACCOUNTING_REQUEST);
+        assert_eq!(
+            stop.get(crate::radius::ATTR_ACCT_STATUS_TYPE).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+            Some(2)
+        );
+        assert!(stop.get(crate::radius::ATTR_ACCT_SESSION_TIME).is_some());
+        assert!(stop.get(crate::radius::ATTR_ACCT_INPUT_OCTETS).is_some());
+
+        // 6. Retransmit: client resends the identical EAP-Response →
+        //    byte-identical RADIUS replay (server dedupes).
+        let rclient = [0x02u8, 0, 0, 0, 0, 4];
+        let retrans_eap = eap_identity_resp(1, "retransmit@synnack.net");
+        let raw = eapol_80211(&rclient, &bssid, &retrans_eap);
+        let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
+        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap.clone());
+        let first_len;
+        {
+            let log = mock.auth_log.lock().unwrap();
+            first_len = log.len();
+        }
+        crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        {
+            let log = mock.auth_log.lock().unwrap();
+            assert_eq!(log.len(), first_len + 1, "replay sends exactly one more request");
+            assert_eq!(
+                log[first_len - 1], log[first_len],
+                "replay is byte-identical (same authenticator)"
+            );
+            let pkt = Packet::parse(&log[first_len]).unwrap();
+            assert_eq!(
+                pkt.get_string(crate::radius::ATTR_USER_NAME).as_deref(),
+                Some("retransmit@synnack.net")
+            );
+        }
+
+        // 7. Reject: upstream refuses → no frames, no TK, no M1 state.
+        let xs = "02:00:00:00:00:05";
+        let raw = eapol_80211(&[0x02u8, 0, 0, 0, 0, 5], &bssid, &eap_identity_resp(1, "rejectme"));
+        let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
+        let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
+        assert!(out.is_empty(), "reject produces no frames");
+        assert!(store
+            .get(&StateKey::UserField { client: xs.into(), field: "tk".into() }, crate::now_ms())
+            .is_none(), "no TK without accept");
+        assert!(store
+            .get(
+                &StateKey::UserField { client: format!("eapol:{xs}"), field: "m1".into() },
+                crate::now_ms()
+            )
+            .is_none(), "no M1 state without accept");
+    }
+
+    #[test]
+    fn octets_default_to_zero_before_dataplane() {
+        let mac = [0x02u8, 0, 0, 0, 0, 0x77];
+        assert_eq!(crate::dataplane::octets_for(&mac), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod identity_lifecycle_tests {
+    use super::*;
+
+    /// Minimal RSN IE for M2 key data (pairwise/akm selectors).
+    fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
+        vec![
+            0x30, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, // group cipher CCMP
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, pairwise, // pairwise cipher
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, akm, // AKM
+            0x00, 0x00,
+        ]
+    }
+
+    /// PSK association must set USER/OUTER-ID to the STA MAC, and must NOT
+    /// inherit an identity recorded while the client was on another BSS.
+    #[test]
+    fn psk_handshake_resets_identity_to_sta_mac() {
+        let store = StateStore::new("psk-ident");
+        let client = "02:00:00:00:00:42";
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        // Stale identity from an earlier enterprise association on another BSS.
+        store.set_local(
+            StateKey::UserField { client: client.into(), field: "identity".into() },
+            serde_json::json!({"radius_user": "alice@corp.example", "outer_identity": "anon@corp.example"}),
+            None,
+        );
+        // Stale open session from the same.
+        store.set_local(
+            StateKey::UserField { client: client.into(), field: "radius_session".into() },
+            serde_json::json!({"status": "Start", "user": "alice@corp.example", "acct_session_id": "old"}),
+            None,
+        );
+        // PSK profile for the new BSS.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-psk", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        // M1 + genuine M2 from the PSK PMK.
+        let client_mac = [0x02u8, 0, 0, 0, 0, 0x42];
+        let now = crate::now_ms();
+        // M1 record (as the sniffed-M1 branch would have stored).
+        let anonce = [7u8; 32];
+        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:42".into(), field: "m1".into() },
+            serde_json::json!({
+                "bssid": "02:00:00:00:00:02",
+                "anonce": anonce_hex,
+                "client": "02:00:00:00:00:42",
+            }),
+            Some(now + 300_000),
+        );
+        let pmk = pmk_from_psk("hunter2", "wifictl-psk");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client_mac, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client_mac);
+        let r = handle_eapol(&store, "ap1", &client_mac, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored");
+        // Identity is now the STA MAC, both flavors.
+        let id = store
+            .get(&StateKey::UserField { client: client.into(), field: "identity".into() }, now)
+            .expect("identity written");
+        assert_eq!(id["radius_user"], client, "PSK user = STA MAC");
+        assert_eq!(id["outer_identity"], client, "PSK outer = STA MAC");
+        // The old session is closed (Roamed), not left dangling as Start.
+        let sess = store
+            .get(&StateKey::UserField { client: client.into(), field: "radius_session".into() }, now)
+            .unwrap();
+        assert_eq!(sess["status"], "Stop", "stale session from other BSS closed");
+        assert_eq!(sess["terminate_cause"], "Roamed");
+        // And it shows in the user table.
+        let rows = crate::users::build_users(&store, now);
+        let row = rows.iter().find(|u| u.mac == client).expect("row exists");
+        assert_eq!(row.user.as_deref(), Some(client));
+        assert_eq!(row.outer_identity.as_deref(), Some(client));
+    }
+
+    /// EAP association must keep the RADIUS identity (not overwrite with MAC).
+    #[test]
+    fn eap_handshake_keeps_captured_identity() {
+        let store = StateStore::new("eap-ident");
+        let client = "02:00:00:00:00:43";
+        let client_mac = [0x02u8, 0, 0, 0, 0, 0x43];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        store.set_local(
+            StateKey::UserField { client: client.into(), field: "identity".into() },
+            serde_json::json!({"radius_user": "alice@corp.example", "outer_identity": "anon@corp.example"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        let now = crate::now_ms();
+        // PMK from the captured MSK path (simulate a prior accept).
+        store.set_local(
+            StateKey::Pmk { client: client.into(), pmkid: "wifictl-eap".into() },
+            serde_json::json!({"pmk": crate::radius::test_hex(&[0x5au8; 32]), "msk": "", "pmkid": ""}),
+            None,
+        );
+        let anonce = [7u8; 32];
+        let snonce = [9u8; 32];
+        // M1 record (as the sniffed-M1 branch would have stored).
+        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:43".into(), field: "m1".into() },
+            serde_json::json!({
+                "bssid": "02:00:00:00:00:02",
+                "anonce": anonce_hex,
+                "client": "02:00:00:00:00:43",
+            }),
+            Some(now + 300_000),
+        );
+        let ptk = derive_ptk(&[0x5au8; 32], &bssid, &client_mac, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client_mac);
+        let r = handle_eapol(&store, "ap1", &client_mac, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored");
+        let id = store
+            .get(&StateKey::UserField { client: client.into(), field: "identity".into() }, now)
+            .expect("identity intact");
+        assert_eq!(id["radius_user"], "alice@corp.example", "EAP identity preserved");
+        assert_eq!(id["outer_identity"], "anon@corp.example");
+    }
+
+    /// Accept without MS-MPPE keys: no capture, no identity write.
+    #[test]
+    fn accept_without_msk_writes_nothing() {
+        let store = StateStore::new("nomsk");
+        let client = [0x02u8, 0, 0, 0, 0, 0x55];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let req = crate::eap_relay::test_access_request(
+            &client, &bssid, "s", "someone@x", &[2u8, 1, 0, 6, 1, b'u'], None, b"sec", 1,
+        );
+        let resp = crate::radius::Packet {
+            code: crate::radius::ACCESS_ACCEPT,
+            id: 1,
+            authenticator: [0u8; 16],
+            attrs: vec![],
+        };
+        let r = crate::radius::capture_pmk_from_accept(
+            &resp, &req, b"sec", &req.authenticator, &store,
+        ).unwrap();
+        assert!(r.is_none(), "no MSK → no capture");
+        assert!(store
+            .get(&StateKey::UserField { client: "02:00:00:00:00:55".into(), field: "identity".into() }, crate::now_ms())
+            .is_none(), "identity untouched without MSK");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Debug: dump the server-side KCK + M2 for the live-hardware inputs so
+    /// the python client frame can be diffed byte by byte.
+    #[test]
+    fn dump_m2_bytes_for_live_diff() {
+        let pmk = pmk_from_psk("wifictl-lab-test-key", "wifictl-keyed-2g");
+        let client = [0x02u8, 0, 0, 0, 0, 0x42];
+        let bssid = [0x9eu8, 0xaf, 0xca, 0xe4, 0x19, 0xd8];
+        let mut anonce = [0u8; 32];
+        let ah = "148e1b58ffdf8be21f25e6a0fcf051d0aab6aac57da0b04dafb3dd7af4b215a8";
+        for (i, c) in ah.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap();
+        }
+        let snonce = [0x11u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[..16].try_into().unwrap();
+        let hex: String = ptk[..16].iter().map(|b| format!("{b:02x}")).collect();
+        println!("SERVER_KCK {hex}");
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client);
+        let hex2: String = m2[14..].iter().map(|b| format!("{b:02x}")).collect();
+        println!("SERVER_M2 {hex2}");
+    }
+
+    /// Interop: PTK must match the standard 802.11i PRF-512 (HMAC-SHA1,
+    /// counter 1..=4), computed independently here like every real client.
+    #[test]
+    fn ptk_matches_standard_prf512() {
+        let pmk = [[0x5au8; 16], [0x5bu8; 16]].concat();
+        let pmk: [u8; 32] = pmk.try_into().unwrap();
+        let aa = [0x9eu8, 0xaf, 0xca, 0xe4, 0x19, 0xd8];
+        let spa = [0x02u8, 0, 0, 0, 0, 0x42];
+        let anonce: [u8; 32] = core::array::from_fn(|i| (i * 7 + 1) as u8);
+        let snonce: [u8; 32] = core::array::from_fn(|i| (i * 13 + 3) as u8);
+        let ptk = derive_ptk(&pmk, &aa, &spa, &anonce, &snonce);
+        // Independent implementation (HMAC-SHA1, i = 1..=4).
+        let mut data = Vec::new();
+        data.extend_from_slice(&aa.min(spa));
+        data.extend_from_slice(&aa.max(spa));
+        data.extend_from_slice(&anonce.min(snonce));
+        data.extend_from_slice(&anonce.max(snonce));
+        let mut expect = Vec::new();
+        for i in 1u8..=4u8 {
+            use hmac::{Hmac, Mac};
+            type HmacSha1 = hmac::Hmac<sha1::Sha1>;
+            let mut msg = b"Pairwise key expansion\x00".to_vec();
+            msg.extend_from_slice(&data);
+            msg.push(i);
+            let mut mac = <HmacSha1 as Mac>::new_from_slice(&pmk).unwrap();
+            mac.update(&msg);
+            expect.extend_from_slice(&mac.finalize().into_bytes());
+        }
+        expect.truncate(64);
+        assert_eq!(ptk.to_vec(), expect, "KDF must match 802.11i PRF-512");
+    }
+
+    fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
+        vec![
+            0x30, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, pairwise,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, akm,
+            0x00, 0x00,
+        ]
+    }
+
+    #[test]
+    fn handle_assoc_keyed_triggers_m1_for_psk_bss() {
+        let store = StateStore::new("m1-test");
+        let cn = "cudy-00";
+        // Keyed BSS registry: ifname -> BSS MAC.
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        // PSK profile bound to that ifname.
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let now = crate::now_ms();
+        let f = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).expect("m1 built");
+        // Shape: 802.11 data FromDS + LLC/SNAP + EAPOL-Key.
+        assert_eq!(f[0], 0x08);
+        assert_eq!(f[1], 0x02);
+        assert_eq!(&f[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        let ek = EapolKey::parse(&f[32..]).unwrap();
+        assert_eq!(ek.nonce.len(), 32);
+        // The M1 state must be exactly what the M2 path consumes.
+        let m1 = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(m1["bssid"], "02:00:00:00:00:02");
+        // ANonce recorded matches the frame's ANonce.
+        let anonce_hex = m1["anonce"].as_str().unwrap();
+        let want: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(anonce_hex, want);
+        // A second M1 bumps the replay counter.
+        let f2 = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let ek2 = EapolKey::parse(&f2[32..]).unwrap();
+        assert_ne!(ek.nonce, ek2.nonce, "fresh ANonce per handshake");
+    }
+
+    #[test]
+    fn keyed_m2_yields_m3_and_gtk_state() {
+        let store = StateStore::new("m3-test");
+        let cn = "cudy-00";
+        store.set_local(
+            StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{cn}"),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-keyed", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        // Full handshake: M1 trigger, then a genuine M2 (computed like the
+        // client would, from the same PMK).
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        let _m1 = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let m1_rec = store
+            .get(
+                &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+                now,
+            )
+            .unwrap();
+        let anonce_hex = m1_rec["anonce"].as_str().unwrap();
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.chars().collect::<Vec<_>>().chunks(2).enumerate() {
+            let s: String = ch.iter().collect();
+            anonce[i] = u8::from_str_radix(&s, 16).unwrap();
+        }
+        let pmk = pmk_from_psk("hunter2", "wifictl-keyed");
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            1,
+            &snonce,
+            &rsn_ie(4, 1),
+            Some(&kck),
+            &bssid,
+            &client,
+        );
+        let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored");
+        // Keyed BSS: GTK materialized per BSSID and exposed for the agent.
+        assert!(r.get("gtk").is_some(), "keyed M2 must return gtk: {r}");
+        let gtkv = store
+            .get(
+                &StateKey::UserField { client: "gtk:02:00:00:00:00:02".into(), field: "gtk".into() },
+                now,
+            )
+            .unwrap();
+        assert!(gtkv.get("gtk").and_then(|g| g.as_str()).is_some());
+        // TK verified — the client's KCK MIC proved our PMK was right.
+        let tkv = store
+            .get(
+                &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(tkv["kck_verified"], true);
+    }
+
+    #[test]
+    fn m3_wraps_gtk_and_igtk_together() {
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let gtk = generate_gtk();
+        let (igtk, ipn) = generate_igtk();
+        let kck = [0x11u8; 16];
+        let kek = [0x22u8; 16];
+        let extra = igtk_kde(&igtk, 0, &ipn);
+        let f = build_eapol_m3(&client, &bssid, &[7u8; 32], &kck, &kek, &gtk, 0, &extra, 5, 2)
+            .unwrap();
+        let ek = EapolKey::parse(&f[14..]).unwrap();
+        assert!(verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic));
+        let kd_len = u16::from_be_bytes([f[14 + 97], f[14 + 98]]) as usize;
+        let wrapped = &f[14 + 99..14 + 99 + kd_len];
+        let plain = aes_key_unwrap(&kek, wrapped).unwrap();
+        // Both KDEs are inside the single wrapped blob, GTK first (wpa_auth
+        // order), and the IGTK KDE carries the IPN. Trailing zero padding
+        // (AES-KW block alignment) is stripped from the comparison.
+        let gtk_len = gtk_kde(&gtk, 0, true).len();
+        assert_eq!(&plain[gtk_len..gtk_len + extra.len()], &extra[..]);
+        let tail = &plain[gtk_len + extra.len()..];
+        assert!(tail.iter().all(|&b| b == 0), "padding only: {tail:?}");
+        assert_eq!(&extra[2..6], &[0x00, 0x0f, 0xac, 0x09], "IGTK KDE selector");
+        assert_eq!(&extra[6..8], &[0x00, 0x00], "IGTK KDE: key_id 0 LE");
+        assert_eq!(&extra[8..14], &ipn[..]);
+    }
+
+    #[test]
+    fn unkeyed_m2_does_not_materialize_gtk() {        let store = StateStore::new("shadow-test");
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        // No keyed_bss registry: shadow mode.
+        store.set_local(
+            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-lab", "encryption": "psk2",
+                               "key": "hunter2"}),
+            None,
+        );
+        let now = crate::now_ms();
+        let pmk = pmk_from_psk("hunter2", "wifictl-lab");
+        // Shadow-mode M2 needs the M1 record (hostapd sent M1; agent sniffed).
+        let anonce = [7u8; 32];
+        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            serde_json::json!({
+                "bssid": "02:00:00:00:00:02",
+                "anonce": anonce_hex,
+                "client": "02:00:00:00:00:01",
+            }),
+            Some(now + 300_000),
+        );
+        let snonce = [9u8; 32];
+        let ptk = derive_ptk(&pmk, &bssid, &client, &[7u8; 32], &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client,
+        );
+        let r = handle_eapol(&store, "u6plus-01", &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        assert!(r.get("gtk").is_none(), "shadow mode must not emit gtk: {r}");
+        assert!(
+            store
+                .get(
+                    &StateKey::UserField { client: "gtk:02:00:00:00:00:02".into(), field: "gtk".into() },
+                    now
+                )
+                .is_none()
+        );
+    }
 
     #[test]
     fn psk_pmk_is_deterministic() {
@@ -3100,6 +4489,8 @@ pub fn handle_eapol(
         && !mic_is_zero
         && ek.nonce.iter().any(|&b| b != 0);
 
+    let is_m3 = pairwise && ack_bit && mic_bit;
+
     if is_m1 {
         // src = BSSID (AP), dst = client
         let bssid = mac_str(src);
@@ -3185,6 +4576,7 @@ pub fn handle_eapol(
         if !mic_verified {
             return Ok(report(false, "kck mic mismatch (wrong pmk or nonces)"));
         }
+        let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
         let ssid = ssid_and_psk.as_ref().map(|(s, _, _)| s.clone()).unwrap_or_default();
         let suite = eapol_pairwise_suite(frame).unwrap_or_else(|| {
@@ -3198,7 +4590,50 @@ pub fn handle_eapol(
                 "ccmp"
             }
         });
-        store_tk(store, &client, &bssid, &ssid, true, &tk, suite);
+        store_tk(store, &client, &bssid, &ssid, true, &tk, &kek, suite);
+        // Identity bookkeeping on every new handshake. A PSK BSS has no
+        // RADIUS identity: the user IS the STA MAC, and any stale identity
+        // (from a previous association to a different BSS/SSID — different
+        // TK, different session) must not leak into the user table.
+        // EAP BSSes keep whatever identity capture recorded; the handshake
+        // itself doesn't change it.
+        let is_psk = ssid_and_psk
+            .as_ref()
+            .map(|(_, _, enc)| enc.contains("psk") && !enc.contains("eap"))
+            .unwrap_or(false);
+        if is_psk {
+            store.set_local(
+                StateKey::UserField { client: client.clone(), field: "identity".into() },
+                serde_json::json!({
+                    "radius_user": client,
+                    "outer_identity": client,
+                    "at_ms": now,
+                }),
+                Some(now + 7 * 24 * 3600 * 1000),
+            );
+            // Stale session record from the previous BSS: close it out so
+            // `show users` reflects the new association only.
+            if let Some(prev) = store.get(
+                &StateKey::UserField { client: client.clone(), field: "radius_session".into() },
+                now,
+            ) {
+                if prev.get("status").and_then(|s| s.as_str()) == Some("Start") {
+                    let mut v = prev.clone();
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("status".into(), serde_json::json!("Stop"));
+                        o.insert("terminate_cause".into(), serde_json::json!("Roamed"));
+                    }
+                    store.set_local(
+                        StateKey::UserField {
+                            client: client.clone(),
+                            field: "radius_session".into(),
+                        },
+                        v,
+                        Some(now + 24 * 3600 * 1000),
+                    );
+                }
+            }
+        }
         // Attach AP identity and band so central user/AP tables can attribute
         // this client even before an IP binding is reported.
         store.set_local(
@@ -3234,13 +4669,171 @@ pub fn handle_eapol(
             }
             if let Some(vlan) = vlan {
                 store.set_local(
-                    StateKey::UserField { client, field: "vlan".into() },
+                    StateKey::UserField { client: client.clone(), field: "vlan".into() },
                     serde_json::json!(vlan),
                     Some(now + 24 * 3600 * 1000),
                 );
             }
         }
-        return Ok(report(true, "ptk derived and tk stored"));
+        // The agent can authorize the STA the moment M2 verifies (the
+        // authorize action is a no-op unless the client is on a
+        // controller-keyed BSS — the agent filters by its own BSS MACs).
+        let mut r = report(true, "ptk derived and tk stored");
+        if let Some(o) = r.as_object_mut() {
+            o.insert("authorize".into(), serde_json::json!([{ "mac": client }]));
+        }
+        // Controller-keyed BSS: we are the authenticator — deliver the GTK
+        // in our own M3 (raw inject) and hand it to the agent for the
+        // driver (group uplink decrypt; install pending the firmware test).
+        if bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now) {
+            let gtk_key = StateKey::UserField {
+                client: format!("gtk:{}", bssid),
+                field: "gtk".into(),
+            };
+            let (gtk_hex, kid, igtk_hex, ipn_hex) = match store
+                .get(&gtk_key, now)
+                .and_then(|v| {
+                    let g = v.get("gtk").and_then(|g| g.as_str()).map(String::from);
+                    let i = v.get("igtk").and_then(|g| g.as_str()).map(String::from);
+                    let ipn = v.get("ipn").and_then(|g| g.as_str()).map(String::from);
+                    match (g, i) {
+                        (Some(g), Some(i)) => Some((
+                            g,
+                            v.get("key_index").and_then(|k| k.as_u64()).unwrap_or(0) as u8,
+                            i,
+                            ipn.unwrap_or_else(|| "000000000000".into()),
+                        )),
+                        _ => None,
+                    }
+                }) {
+                Some(v) => v,
+                None => {
+                    let g = generate_gtk();
+                    let (ig, ipn) = generate_igtk();
+                    let gh: String = g.iter().map(|b| format!("{b:02x}")).collect();
+                    let ih: String = ig.iter().map(|b| format!("{b:02x}")).collect();
+                    let ph: String = ipn.iter().map(|b| format!("{b:02x}")).collect();
+                    store.set_local(
+                        gtk_key,
+                        serde_json::json!({ "gtk": gh, "igtk": ih, "ipn": ph, "key_index": 0 }),
+                        None,
+                    );
+                    (gh, 0, ih, ph)
+                }
+            };
+            let hex16 = |s: &str| -> [u8; 16] {
+                let mut out = [0u8; 16];
+                let chars: Vec<char> = s.chars().collect();
+                for (i, ch) in chars.chunks(2).enumerate() {
+                    if i >= 16 || ch.len() != 2 {
+                        break;
+                    }
+                    let cs: String = ch.iter().collect();
+                    if let Ok(b) = u8::from_str_radix(&cs, 16) {
+                        out[i] = b;
+                    }
+                }
+                out
+            };
+            let gtk = hex16(&gtk_hex);
+            let igtk = hex16(&igtk_hex);
+            let mut ipn = [0u8; 6];
+            let ipn_chars: Vec<char> = ipn_hex.chars().collect();
+            for (i, ch) in ipn_chars.chunks(2).enumerate() {
+                if i >= 6 || ch.len() != 2 {
+                    break;
+                }
+                let cs: String = ch.iter().collect();
+                if let Ok(b) = u8::from_str_radix(&cs, 16) {
+                    ipn[i] = b;
+                }
+            }
+            let rc = store
+                .get(
+                    &StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
+                    now,
+                )
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                + 1;
+            store.set_local(
+                StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
+                serde_json::json!(rc),
+                Some(now + 300_000),
+            );
+            let extra = igtk_kde(&igtk, 0, &ipn);
+            if let Ok(m3) = build_eapol_m3(
+                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &gtk, kid, &extra, rc, 2,
+            ) {
+                crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
+            }
+            if let Some(o) = r.as_object_mut() {
+                o.insert(
+                    "gtk".into(),
+                    serde_json::json!({
+                        "bssid": bssid,
+                        "gtk": gtk_hex,
+                        "key_index": kid,
+                        "igtk": igtk_hex,
+                        "ipn": ipn_hex,
+                    }),
+                );
+            }
+        }
+        return Ok(r);
+    }
+
+    if is_m3 {
+        // Group-key delivery from the authenticator (controller-keyed mode:
+        // our own M3; shadow mode: hostapd's M3 observed via the monitor).
+        // src = BSSID (AP), dst = client — same direction as M1. Unwrap the
+        // Key Data with the KEK stored at M2 and cache the GTK per BSSID.
+        let client = mac_str(dst);
+        let bssid = mac_str(src);
+        let kd_off = 97usize;
+        if frame.len() < kd_off + 2 {
+            return Ok(report(false, "m3 key data truncated"));
+        }
+        let kd_len = u16::from_be_bytes([frame[kd_off], frame[kd_off + 1]]) as usize;
+        if frame.len() < kd_off + 2 + kd_len {
+            return Ok(report(false, "m3 key data truncated"));
+        }
+        let kek_hex = {
+            let v = store.get(
+                &StateKey::UserField { client: client.clone(), field: "tk".into() },
+                now,
+            );
+            v.and_then(|v| v.get("kek").and_then(|k| k.as_str()).map(String::from))
+        };
+        let Some(kek_hex) = kek_hex else {
+            return Ok(report(false, "m3 without stored ptk/kek"));
+        };
+        let mut kek = [0u8; 16];
+        for (i, ch) in kek_hex.chars().collect::<Vec<_>>().chunks(2).enumerate() {
+            if i >= 16 || ch.len() != 2 {
+                return Err("bad kek".into());
+            }
+            let s: String = ch.iter().collect();
+            kek[i] = u8::from_str_radix(&s, 16).map_err(|_| "bad kek")?;
+        }
+        let wrapped = &frame[kd_off + 2..kd_off + 2 + kd_len];
+        let plain = aes_key_unwrap(&kek, wrapped)?;
+        let Some((gtk, kid)) = parse_gtk_kde(&plain) else {
+            return Ok(report(false, "m3 without gtk kde"));
+        };
+        store.set_local(
+            StateKey::UserField {
+                client: format!("gtk:{bssid}"),
+                field: "gtk".into(),
+            },
+            serde_json::json!({
+                "gtk": gtk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "key_index": kid,
+                "at_ms": now,
+            }),
+            None,
+        );
+        return Ok(report(true, "gtk captured"));
     }
 
     Ok(report(true, "eapol noted (not M1/M2)"))
@@ -3249,7 +4842,7 @@ pub fn handle_eapol(
 /// Select the AP profile matching the reporting radio interface. The agent
 /// reports the Linux AP iface (e.g. `phy1-ap0`), which maps to OpenWrt uci
 /// section `default_radio1` (stored as `ifaces` on the profile state entry).
-fn find_ap_profile(
+pub fn find_ap_profile(
     store: &StateStore,
     ap_cn: &str,
     iface: Option<&str>,
@@ -3768,5 +5361,85 @@ mod enterprise_eap_tests {
         assert_eq!(r["ok"], false);
         assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)");
         assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod socket_lifecycle_tests {
+    // Verify the mock answers a CONNECTED-socket sender (as the relay now is).
+    #[test]
+    fn mock_answers_connected_sender() {
+        let secret = b"testing123".to_vec();
+        let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
+        use std::net::UdpSocket;
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(mock.auth_addr).unwrap();
+        // minimal valid-ish request: id 0, code 1
+        let mut pkt = vec![1u8, 0, 0, 20];
+        pkt.extend_from_slice(&[0u8; 16]); // authenticator
+        pkt.extend_from_slice(&[1, 6, b'p', b'r', b'o', b'b']); // User-Name
+        sock.send(&pkt).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut buf = vec![0u8; 4096];
+        match sock.recv(&mut buf) {
+            Ok(n) => println!("CONNECTED MOCK RESPONDED: {} bytes code {}", n, buf[0]),
+            Err(e) => println!("CONNECTED MOCK SILENT: {e}"),
+        }
+        let log = mock.auth_log.lock().unwrap();
+        println!("MOCK LOG entries: {}", log.len());
+    }
+}
+
+#[cfg(test)]
+mod socket_lifecycle_tests2 {
+    // Relay-path integration: submit through handle_eap_response and watch both sides.
+    #[test]
+    fn relay_exchange_with_mock() {
+        let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let secret = b"testing123".to_vec();
+        let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
+        let cfg = crate::eap_relay::EapRelayConfig {
+            upstream: mock.auth_addr,
+            acct_upstream: mock.acct_addr,
+            secret: std::sync::Arc::new(secret.clone()),
+            nas_identifier: "wifictl-test".into(),
+            timeout: std::time::Duration::from_millis(1500),
+        };
+        crate::eap_relay::init(cfg);
+        let store = crate::StateStore::new("relay-mock");
+        let client = [0x02u8, 0, 0, 0, 0, 7];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let eap = vec![2u8, 1, 0, 17, 1];
+        let out = crate::eap_relay::submit(&store, "ap1", "phy0", client, bssid, eap.clone());
+        println!("RELAY OUT: {} frames", out.len());
+        {
+            let log = mock.auth_log.lock().unwrap();
+            println!("MOCK LOG: {} requests", log.len());
+            for p in log.iter() {
+                println!("  req code {} id {}", p[0], p[1]);
+            }
+        } // guard dropped here: re-locking below from the same thread deadlocks
+        // What would the relay's build_access_request produce, and does the mock parse it?
+        let p = crate::eap_relay::test_access_request(
+            &client, &bssid, "s", "wifictl-test", &eap, None, &secret, 5,
+        );
+        let encoded = p.encode();
+        println!("relay req: len {} id {} code {}", encoded.len(), encoded[1], encoded[0]);
+        match crate::radius::Packet::parse(&encoded) {
+            Ok(pkt) => println!("parses OK: code {} id {} attrs {}", pkt.code, pkt.id, pkt.attrs.len()),
+            Err(e) => println!("PARSE FAIL: {e}"),
+        }
+        // Raw-send the same bytes from a throwaway socket: does the mock answer?
+        use std::net::UdpSocket;
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.connect(mock.auth_addr).unwrap();
+        s.send(&encoded).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut buf = vec![0u8; 4096];
+        match s.recv(&mut buf) {
+            Ok(n) => println!("MOCK ANSWERED: {} bytes code {}", n, buf[0]),
+            Err(e) => println!("MOCK STILL SILENT: {e}"),
+        }
+        println!("MOCK LOG now: {}", mock.auth_log.lock().unwrap().len());
     }
 }

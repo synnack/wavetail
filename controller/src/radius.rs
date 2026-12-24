@@ -32,6 +32,9 @@ pub const ATTR_ACCT_SESSION_ID: u8 = 44;
 pub const ATTR_FRAMED_IP_ADDRESS: u8 = 8;
 pub const ATTR_ACCT_INPUT_OCTETS: u8 = 42;
 pub const ATTR_ACCT_OUTPUT_OCTETS: u8 = 43;
+pub const ATTR_NAS_IDENTIFIER: u8 = 60;
+pub const ATTR_ACCT_DELAY_TIME: u8 = 104;
+pub const ATTR_STATE: u8 = 24;
 pub const ATTR_ACCT_SESSION_TIME: u8 = 46;
 pub const ATTR_ACCT_TERMINATE_CAUSE: u8 = 49;
 pub const MS_MPPE_RECV_KEY: u8 = 17;
@@ -566,6 +569,11 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     if count == 6 { Some(out) } else { None }
 }
 
+/// Test hook: hex-encode bytes (for comparing captured PMKs).
+pub fn test_hex(b: &[u8]) -> String {
+    hex(b)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -616,7 +624,7 @@ pub fn capture_pmk_from_accept(
     request: &Packet,
     secret: &[u8],
     request_auth: &[u8; 16],
-    store: &Arc<StateStore>,
+    store: &StateStore,
 ) -> Result<Option<Vec<u8>>, String> {
     let Some((recv, send)) = extract_msk(packet, secret, request_auth)? else {
         return Ok(None);
@@ -649,6 +657,30 @@ pub fn capture_pmk_from_accept(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         client_mac[0], client_mac[1], client_mac[2], client_mac[3], client_mac[4], client_mac[5]
     );
+    // Identities, in the two flavors that matter: the User-Name the RADIUS
+    // server actually accepted, and the EAP outer identity from the original
+    // Access-Request (often the anonymous identity, RFC 3748 §5.1).
+    let radius_user = packet
+        .get_string(ATTR_USER_NAME)
+        .or_else(|| request.get_string(ATTR_USER_NAME))
+        .unwrap_or_default();
+    let outer_identity = request
+        .get_string(ATTR_USER_NAME)
+        .unwrap_or_else(|| packet.get_string(ATTR_USER_NAME).unwrap_or_default());
+    if !radius_user.is_empty() || !outer_identity.is_empty() {
+        store.set_local(
+            StateKey::UserField {
+                client: client_key.clone(),
+                field: "identity".into(),
+            },
+            json!({
+                "radius_user": if radius_user.is_empty() { serde_json::Value::Null } else { json!(radius_user) },
+                "outer_identity": if outer_identity.is_empty() { serde_json::Value::Null } else { json!(outer_identity) },
+                "at_ms": now_ms(),
+            }),
+            Some(now_ms() + 7 * 24 * 3600 * 1000),
+        );
+    }
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
     store.set_local(
