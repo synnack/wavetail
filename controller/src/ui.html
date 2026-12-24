@@ -493,7 +493,8 @@ async function openSta(mac) {
   $('sta-title').textContent = 'STA ' + mac;
   $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';
   try {
-    const d = await api('/v1/ui/sta/'+encodeURIComponent(mac)+'?range=900&limit=2000');
+    const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
+    const d = await api('/v1/ui/sta/'+encodeURIComponent(mac)+'?range='+encodeURIComponent(range)+'&limit=5000');
     const u = d.user || {};
     $('sta-summary').innerHTML = '<table><tbody>'+Object.entries({
       mac:d.mac, user:u.user, outer_identity:u.outer_identity, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,

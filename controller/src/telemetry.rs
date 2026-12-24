@@ -1082,6 +1082,9 @@ fn metrics_query(mac: &str, range_s: u64, limit: u64) -> String {
              'wlan_station_signal_dbm','wlan_station_signal_avg_dbm',\
              'wlan_station_expected_throughput','wlan_station_tx_retries',\
              'wlan_station_tx_failed','wlan_station_rx_duration','wlan_station_tx_duration',\
+             'wlan_station_tx_bitrate','wlan_station_rx_bitrate',\
+             'wlan_station_tx_bitrate_channel_width','wlan_station_rx_bitrate_channel_width',\
+             'wlan_station_connected_time_s','wlan_station_rx_packets','wlan_station_tx_packets',\
              'wlan_station_hostapd_rx_bytes','wlan_station_hostapd_tx_bytes',\
              'wlan_station_hostapd_rx_airtime_ms','wlan_station_hostapd_tx_airtime_ms') \
          ORDER BY ts ASC LIMIT {limit} FORMAT JSONEachRow"
@@ -1095,7 +1098,8 @@ fn logs_query(mac: &str, range_s: u64, limit: u64) -> String {
          FROM wifictl.otlp_logs \
          WHERE ts >= now() - INTERVAL {range_s} SECOND \
            AND (attributes['station'] = '{m}' OR attributes['mac'] = '{m}' \
-                OR attributes['addr'] = '{m}' OR attributes['sta'] = '{m}' \
+                OR attributes['addr'] = '{m}' OR attributes['address'] = '{m}' \
+                OR attributes['sta'] = '{m}' \
                 OR positionCaseInsensitive(message, '{m}') > 0) \
          ORDER BY ts DESC LIMIT {limit} FORMAT JSONEachRow"
     )
@@ -1461,6 +1465,7 @@ mod tests {
     fn queries_escape_mac_and_validate_dashboard_state() {
         assert!(metrics_query("02:00:00:00:00:01", 300, 100).contains("labels['station'] = '02:00:00:00:00:01'"));
         assert!(logs_query("02:00:00:00:00:01", 300, 100).contains("positionCaseInsensitive"));
+        assert!(logs_query("02:00:00:00:00:01", 300, 100).contains("attributes['address']"));
         let store = StateStore::new("ctl");
         store.set_local(
             StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ap".into() },
