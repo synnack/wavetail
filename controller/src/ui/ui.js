@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
-let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false;
+let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let csrfToken = '', currentUser = null;
 
 function mk(tag, attrs, ...kids) {
@@ -674,11 +674,12 @@ async function loadFloorData() {
 
 async function selectFloor(id) {
   const changed = currentFloor !== id;
-  if (changed) { selectedWallId = null; selectedAp = null; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; updateModeButtons(); }
+  if (changed) { selectedWallId = null; selectedAp = null; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
   currentFloor = id;
   document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
   refreshRfApOptions();
   if (simData && simData.floor !== id) {
+    stopSimAnimation(); stopWaveAnimation();
     simData = null;
     $('rf-legend').classList.add('hidden');
     $('rf-summary').textContent = '';
@@ -1006,7 +1007,167 @@ function rfColor(dbm) {
   }
   return stops[stops.length - 1][1];
 }
-function drawRfHeatmap(ctx, fp, pad, scale) {
+function stopSimAnimation() {
+  if (simAnim && simAnim.raf) cancelAnimationFrame(simAnim.raf);
+  simAnim = null;
+}
+function startSimAnimation(fp) {
+  stopSimAnimation();
+  if (!simData || !simData.points || !simData.points.length) return;
+  const sources = (fp.ap_placements || []).map(p => ({ x: p.x, y: p.y }));
+  if (!sources.length) return;
+  let maxDist = 1;
+  for (const pt of simData.points) {
+    let md = Infinity;
+    for (const s of sources) { const d = Math.hypot(pt.x - s.x, pt.y - s.y); if (d < md) md = d; }
+    if (md > maxDist) maxDist = md;
+  }
+  const anim = { floor: simData.floor, sources, maxDist, start: performance.now(), duration: 1800, raf: 0 };
+  simAnim = anim;
+  const tick = () => {
+    if (simAnim !== anim) return;
+    const fpNow = floors.find(f => f.floor === anim.floor);
+    if (fpNow) drawFloor(fpNow);
+    if (performance.now() - anim.start < anim.duration) {
+      anim.raf = requestAnimationFrame(tick);
+    } else {
+      anim.raf = 0;
+      simAnim = null;
+      const endFp = floors.find(f => f.floor === anim.floor);
+      if (endFp) drawFloor(endFp);
+    }
+  };
+  anim.raf = requestAnimationFrame(tick);
+}
+function stopWaveAnimation() {
+  if (waveAnim && waveAnim.raf) cancelAnimationFrame(waveAnim.raf);
+  waveAnim = null;
+}
+const WAVE_COLOR_STOPS = [
+  [0.0, [20, 24, 82, 0]],
+  [0.12, [31, 120, 180, 110]],
+  [0.3, [44, 162, 95, 170]],
+  [0.5, [166, 217, 106, 210]],
+  [0.7, [255, 217, 47, 235]],
+  [0.86, [253, 174, 97, 245]],
+  [1.0, [179, 0, 0, 252]],
+];
+function waveColor(v, scale) {
+  const a = Math.min(1, Math.abs(v) / Math.max(scale, 1e-9));
+  for (let i = 1; i < WAVE_COLOR_STOPS.length; i++) {
+    const [t1, c1] = WAVE_COLOR_STOPS[i];
+    if (a <= t1) {
+      const [t0, c0] = WAVE_COLOR_STOPS[i - 1];
+      const f = (a - t0) / (t1 - t0);
+      return [0, 1, 2, 3].map(k => Math.round(c0[k] + (c1[k] - c0[k]) * f));
+    }
+  }
+  return WAVE_COLOR_STOPS[WAVE_COLOR_STOPS.length - 1][1];
+}
+function startWaveAnimation(fp, wave) {
+  stopSimAnimation(); stopWaveAnimation();
+  if (!wave || !wave.cols || !wave.rows || !wave.sources || !wave.sources.length) return false;
+  const n = wave.cols * wave.rows;
+  const e = new Float32Array(n), prev = new Float32Array(n), next = new Float32Array(n);
+  const coeff = new Float32Array(n), damp = new Float32Array(n);
+  const c0 = 0.299792458;
+  const c2dt2h2 = Math.pow(c0 * wave.dt_ns / wave.step_m, 2);
+  for (let i = 0; i < n; i++) {
+    coeff[i] = c2dt2h2 / Math.max(0.25, wave.n2[i] || 1);
+    damp[i] = Math.max(0.02, Math.min(1, wave.damping[i] == null ? 1 : wave.damping[i]));
+  }
+  const sourceMask = new Uint8Array(n);
+  for (const idx of wave.sources) if (idx >= 0 && idx < n) sourceMask[idx] = 1;
+  const off = document.createElement('canvas');
+  off.width = wave.cols; off.height = wave.rows;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(wave.cols, wave.rows);
+  const amp = new Float32Array(n);
+  const maxSteps = Math.min(wave.max_steps, Math.ceil(100.0 / wave.dt_ns));
+  const anim = {
+    floor: wave.floor || (fp && fp.floor), cols: wave.cols, rows: wave.rows, step_m: wave.step_m,
+    e, prev, next, coeff, damp, sourceMask, off, octx, img, amp,
+    dt_ns: wave.dt_ns, omega: wave.omega_rad_per_ns, maxSteps, step: 0, time_ns: 0,
+    maxAbs: 1e-6, raf: 0, done: false,
+  };
+  waveAnim = anim;
+  const doStep = () => {
+    const t = anim.step * anim.dt_ns;
+    const ramp = Math.min(1, t / 2.0);
+    const srcAmp = 0.5 * c2dt2h2 * Math.sin(anim.omega * t) * ramp;
+    const { cols, rows } = anim;
+    const ce = anim.e, cp = anim.prev, cn = anim.next, co = anim.coeff, dm = anim.damp, sm = anim.sourceMask;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        let lap = -4 * ce[i];
+        if (c > 0) lap += ce[i - 1];
+        if (c + 1 < cols) lap += ce[i + 1];
+        if (r > 0) lap += ce[i - cols];
+        if (r + 1 < rows) lap += ce[i + cols];
+        let v = (2 * ce[i] - cp[i] + co[i] * lap) * dm[i];
+        if (sm[i]) v += srcAmp;
+        cn[i] = v;
+      }
+    }
+    anim.prev = ce; anim.e = cn; anim.next = cp;
+    anim.step++;
+    anim.time_ns = anim.step * anim.dt_ns;
+  };
+  const stepsPerFrame = Math.max(1, Math.ceil(maxSteps / 180));
+  const tick = () => {
+    if (waveAnim !== anim) return;
+    for (let k = 0; k < stepsPerFrame && anim.step < maxSteps; k++) doStep();
+    const fpNow = floors.find(f => f.floor === anim.floor);
+    if (fpNow) drawFloor(fpNow);
+    if (anim.step < maxSteps) {
+      anim.raf = requestAnimationFrame(tick);
+    } else {
+      anim.raf = 0; anim.done = true;
+      waveAnim = null;
+      const endFp = floors.find(f => f.floor === anim.floor);
+      if (endFp) drawFloor(endFp);
+      status('simulated');
+    }
+  };
+  anim.raf = requestAnimationFrame(tick);
+  return true;
+}
+function drawWaveFrame(ctx, fp, pad, scale, anim) {
+  let frameMax = 0;
+  const e = anim.e, ep = anim.prev, amp = anim.amp;
+  const odt = anim.omega * anim.dt_ns;
+  // Oscillating-field amplitude envelope: avoids carrier-phase flicker near the
+  // antenna while still showing reflections, nodes and absorption damping.
+  for (let i = 0; i < e.length; i++) {
+    const d = odt > 1e-9 ? (e[i] - ep[i]) / odt : 0;
+    const a = Math.sqrt(e[i] * e[i] + d * d);
+    amp[i] = a;
+    if (a > frameMax) frameMax = a;
+  }
+  anim.maxAbs = Math.max(anim.maxAbs, frameMax, 1e-6);
+  const data = anim.img.data;
+  for (let i = 0; i < amp.length && i * 4 + 3 < data.length; i++) {
+    const db = 20 * Math.log10(Math.max(amp[i], 1e-9) / anim.maxAbs);
+    const t = Math.max(0, Math.min(1, (db + 50) / 50));
+    const col = rfColor(-90 + 60 * t);
+    data[i * 4] = col[0]; data[i * 4 + 1] = col[1]; data[i * 4 + 2] = col[2]; data[i * 4 + 3] = col[3];
+  }
+  anim.octx.putImageData(anim.img, 0, 0);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(pad, pad, fp.width_m * scale, fp.height_m * scale);
+  ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(anim.off, 0, 0, anim.cols, anim.rows, pad, pad, anim.cols * anim.step_m * scale, anim.rows * anim.step_m * scale);
+  ctx.restore();
+  const label = 't = ' + anim.time_ns.toFixed(1) + ' ns / 100 ns';
+  ctx.font = '700 20px sans-serif';
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, pad + 12, pad + 30);
+  ctx.fillStyle = '#102a43'; ctx.fillText(label, pad + 12, pad + 30);
+}
+function drawRfHeatmap(ctx, fp, pad, scale, anim) {
   if (!simData || simData.floor !== fp.floor || !simData.cols || !simData.rows) return;
   const off = document.createElement('canvas');
   off.width = simData.cols;
@@ -1015,7 +1176,14 @@ function drawRfHeatmap(ctx, fp, pad, scale) {
   const img = octx.createImageData(simData.cols, simData.rows);
   const data = img.data;
   const pts = simData.points || [];
+  const progress = anim ? Math.min(1, (performance.now() - anim.start) / anim.duration) : 1;
+  const revealDist = anim ? progress * anim.maxDist * 1.04 : Infinity;
   for (let i = 0; i < pts.length && i * 4 + 3 < data.length; i++) {
+    if (anim && progress < 1) {
+      let md = Infinity;
+      for (const s of anim.sources) { const d = Math.hypot(pts[i].x - s.x, pts[i].y - s.y); if (d < md) md = d; }
+      if (md > revealDist) { data[i * 4 + 3] = 0; continue; }
+    }
     const col = rfColor(pts[i].signal_dbm);
     data[i * 4] = col[0]; data[i * 4 + 1] = col[1]; data[i * 4 + 2] = col[2]; data[i * 4 + 3] = col[3];
   }
@@ -1050,7 +1218,20 @@ function drawFloor(fp) {
   const token = (drawFloor.token||0) + 1; drawFloor.token = token;
   const overlay = () => {
     if (drawFloor.token !== token) return;
-    drawRfHeatmap(ctx, fp, pad, scale);
+    if (waveAnim && waveAnim.floor === fp.floor) drawWaveFrame(ctx, fp, pad, scale, waveAnim);
+    else drawRfHeatmap(ctx, fp, pad, scale, simAnim);
+    if (simAnim && !waveAnim) {
+      const prog = Math.min(1, (performance.now() - simAnim.start) / simAnim.duration);
+      if (prog < 1) {
+        for (const s of simAnim.sources) {
+          const rad = prog * simAnim.maxDist * scale;
+          ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.arc(tx(s.x), ty(s.y), rad, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = 'rgba(11,107,203,0.5)'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(tx(s.x), ty(s.y), rad, 0, Math.PI * 2); ctx.stroke();
+        }
+      }
+    }
     if (!fp.image_svg || fpEditMode) {
       for (const w of fp.walls) {
         if (fp.image_svg) {
@@ -1235,16 +1416,24 @@ async function simulateFloor() {
   const overlayAp = $('rf-ap-overlay').value || null;
   const body = {floor:currentFloor, band:$('rf-band').value, step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value, ap:overlayAp};
   try {
-    simData = await api('/v1/ui/rf/simulate', {method:'POST', body:JSON.stringify(body)});
+    stopSimAnimation(); stopWaveAnimation();
+    const [sim, wave] = await Promise.all([
+      api('/v1/ui/rf/simulate', {method:'POST', body:JSON.stringify(body)}),
+      api('/v1/ui/rf/wave', {method:'POST', body:JSON.stringify(body)}).catch(() => null),
+    ]);
+    simData = sim;
     const fp = floors.find(f=>f.floor===currentFloor);
-    if (fp) drawFloor(fp);
     const pct = simData.total_cells ? (100 * simData.covered_cells / simData.total_cells).toFixed(1) : '0.0';
     const localAps = apInputs.filter(a => a.floor === currentFloor && a.band === $('rf-band').value);
     $('rf-legend').classList.remove('hidden');
     let summary = simData.method+' · '+simData.frequency_mhz.toFixed(0)+' MHz · grid '+simData.cols+'×'+simData.rows+' @ '+simData.step_m+' m · '+simData.solver_iterations+' solver iterations · '+pct+'% covered · '+simData.blind_cells+' blind cells below '+simData.threshold_dbm+' dBm'+(overlayAp ? ' · overlay '+overlayAp : ' · best signal');
     if (!localAps.length) summary = 'No APs placed on this floor for band ' + $('rf-band').value + ' · ' + summary;
-    $('rf-summary').textContent = summary;
+    $('rf-summary').textContent = summary + ' · time-domain wave 0–100 ns';
     $('fp-hint').textContent = 'Simulation: '+simData.covered_cells+'/'+simData.total_cells+' cells covered, '+simData.blind_cells+' blind cells at '+simData.threshold_dbm+' dBm.';
+    if (!startWaveAnimation(fp, wave)) {
+      startSimAnimation(fp);
+      if (!simAnim) drawFloor(fp);
+    }
     status('simulated');
   } catch(e) { status(e.message,'bad'); }
 }

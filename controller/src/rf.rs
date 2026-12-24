@@ -1617,6 +1617,83 @@ pub fn simulate_with_filter(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveGrid {
+    pub floor: String,
+    pub band: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub step_m: f64,
+    /// Effective real refractive-index squared per cell for the time-domain update.
+    pub n2: Vec<f32>,
+    /// Per-step amplitude damping factor from material/sponge absorption.
+    pub damping: Vec<f32>,
+    /// Grid cell indices of the radiating AP sources.
+    pub sources: Vec<usize>,
+    pub omega_rad_per_ns: f64,
+    pub dt_ns: f64,
+    pub max_steps: usize,
+}
+
+/// Build a compact time-domain wave grid for UI animation. The effective
+/// wavenumber matches the frequency-domain grid solve so the 0-100 ns animation
+/// resolves propagation, reflections, standing waves and absorption damping.
+pub fn build_wave_grid(
+    floor: &str,
+    band: &str,
+    step_m: f64,
+    floorplans: &[Floorplan],
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    aps: &[ApRfInput],
+    ap_filter: Option<&str>,
+) -> Result<WaveGrid, String> {
+    let freq_hz = band_frequency_hz(band).ok_or_else(|| format!("unknown band '{band}'"))?;
+    let fp = floorplans.iter().find(|f| f.floor == floor).ok_or_else(|| format!("unknown floor '{floor}'"))?;
+    let min_step = (fp.width_m * fp.height_m / 19_000.0).sqrt()
+        .max(fp.width_m / 200.0).max(fp.height_m / 200.0);
+    let step = step_m.clamp(0.25, 20.0).max(min_step);
+    let cols = ((fp.width_m / step).ceil() as usize).clamp(1, 200);
+    let rows = ((fp.height_m / step).ceil() as usize).clamp(1, 200);
+    if cols * rows > 20_000 { return Err("simulation grid too large".into()); }
+    let k0 = 2.0 * PI * freq_hz / C0;
+    let k_solve = k0.min(1.0 / step);
+    let solve_freq_hz = k_solve * C0 / (2.0 * PI);
+    let eps = build_eps_grid(cols, rows, step, solve_freq_hz, fp, profiles, materials, true);
+    let c0_m_per_ns = C0 / 1e9;
+    let mut n2 = Vec::with_capacity(eps.len());
+    let mut min_n = f64::INFINITY;
+    for e in &eps {
+        let se = e.sqrt();
+        let n = se.re.max(0.25);
+        min_n = min_n.min(n);
+        n2.push((n * n) as f32);
+    }
+    let min_n = min_n.max(0.25);
+    // 2D explicit wave stability: c_eff * dt / h <= 1/sqrt(2); use a margin.
+    let dt_ns = 0.85 * step * min_n / (c0_m_per_ns * 2.0_f64.sqrt());
+    let omega_rad_per_ns = k_solve * c0_m_per_ns;
+    let mut damping = Vec::with_capacity(eps.len());
+    for e in &eps {
+        let se = e.sqrt();
+        let n = se.re.max(0.25);
+        let loss_ratio = (-se.im / n).max(0.0);
+        let gamma = omega_rad_per_ns * loss_ratio;
+        damping.push(((-gamma * dt_ns).exp()).clamp(0.02, 1.0) as f32);
+    }
+    let mut sources = Vec::new();
+    for ap in aps.iter().filter(|a| a.floor == floor && a.band == band && ap_filter.map_or(true, |f| a.ap == f)) {
+        let col = ((ap.x / step).floor() as isize).clamp(1, cols as isize - 2) as usize;
+        let row = ((ap.y / step).floor() as isize).clamp(1, rows as isize - 2) as usize;
+        sources.push(row * cols + col);
+    }
+    let max_steps = ((100.0 / dt_ns).ceil() as usize).clamp(1, 2000);
+    Ok(WaveGrid {
+        floor: floor.to_string(), band: band.to_string(), cols, rows, step_m: step,
+        n2, damping, sources, omega_rad_per_ns, dt_ns, max_steps,
+    })
+}
+
 pub fn channels_for_band(band: &str) -> Vec<u32> {
     match band {
         "2g" => vec![1, 6, 11],
@@ -2040,6 +2117,12 @@ mod tests {
         let sim = simulate("8", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).expect("synthetic floor simulation must converge");
         assert_eq!(sim.method, "helmholtz_2d");
         assert!(sim.covered_cells > 0, "expected coverage, got {}/{}", sim.covered_cells, sim.total_cells);
+        let wave = build_wave_grid("8", "5g", 0.5, &[fp], &profs, &mats, &aps, None).unwrap();
+        assert_eq!(wave.sources.len(), 3);
+        assert!(wave.dt_ns > 0.0 && wave.dt_ns * wave.max_steps as f64 >= 99.0);
+        assert!(wave.n2.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(wave.damping.iter().all(|v| *v >= 0.02 && *v <= 1.0));
+        assert!(wave.damping.iter().any(|v| *v < 0.99), "walls/sponge must damp the wave");
     }
 
     #[test]
