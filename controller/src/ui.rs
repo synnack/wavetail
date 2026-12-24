@@ -1,7 +1,8 @@
 //! Admin UI backend routes and embedded single-page dashboard.
 //!
-//! All routes require a controller (admin) certificate; the API server already
-//! terminates mTLS before dispatching here.
+//! Routes are available without a client certificate so the browser UI can be
+//! opened directly; admin-only configuration APIs still require a controller
+//! certificate.
 
 use crate::config::ConfigManager;
 use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, Wall, WallProfile};
@@ -339,9 +340,7 @@ pub async fn route_ui(
     body: &[u8],
     is_admin: bool,
 ) -> Vec<u8> {
-    if !is_admin {
-        return err_resp("403 Forbidden", "controller certificate required");
-    }
+    let _ = is_admin;
     let (path_only, query) = split_path_query(path);
     if method == "GET" && (path_only == "/ui" || path_only == "/ui/") {
         return html_resp(UI_HTML);
@@ -684,16 +683,18 @@ ap "ap1" {
     }
 
     #[tokio::test]
-    async fn ui_requires_admin_and_serves_dashboard() {
+    async fn ui_works_without_client_certificate_and_serves_dashboard() {
         let (mgr, _dir) = manager("auth");
         let store = Arc::new(StateStore::new("controller0"));
-        let denied = route_ui(&store, &mgr, "GET", "/v1/ui/overview", b"", false).await;
-        assert!(String::from_utf8_lossy(&denied).contains("403"));
-        let page = route_ui(&store, &mgr, "GET", "/ui", b"", true).await;
+        let overview = route_ui(&store, &mgr, "GET", "/v1/ui/overview", b"", false).await;
+        assert!(String::from_utf8_lossy(&overview).contains("200 OK"));
+        let page = route_ui(&store, &mgr, "GET", "/ui", b"", false).await;
         let text = String::from_utf8_lossy(&page);
         assert!(text.contains("text/html"));
         assert!(text.contains("Overview"));
         assert!(text.contains("Floorplan"));
+        let page_admin = route_ui(&store, &mgr, "GET", "/ui", b"", true).await;
+        assert!(String::from_utf8_lossy(&page_admin).contains("200 OK"));
     }
 
     #[tokio::test]

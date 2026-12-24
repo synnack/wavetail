@@ -727,6 +727,9 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             }
         }
         ("POST", "/v1/pmk/get") => {
+            if client_cn.is_none() {
+                return error_response("403 Forbidden", "client certificate required");
+            }
             let req: PmkRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
@@ -961,8 +964,8 @@ async fn handle_conn(
     let _ = tls.shutdown().await;
 }
 
-/// Run the mTLS admin API. Every client must present a certificate signed by
-/// the controller CA.
+/// Run the admin/API server. Client certificates are verified when presented,
+/// but the listener also accepts unauthenticated TLS for the browser UI.
 pub async fn run_api_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
