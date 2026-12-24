@@ -585,6 +585,7 @@ async function openSta(mac) {
       ['Airtime utilization', ge.airtime_utilization_pct != null ? ge.airtime_utilization_pct.toFixed(1) + '%' : 'n/a'],
       ['Available airtime', ge.available_airtime_pct != null ? ge.available_airtime_pct.toFixed(1) + '%' : '-'],
       ['Active clients on radio', ge.active_clients_on_radio ?? '-'],
+      ['Effective competing clients', ge.effective_competing_clients != null ? ge.effective_competing_clients.toFixed(2) : '-'],
       ['Per-client airtime', ge.per_client_airtime_pct != null ? ge.per_client_airtime_pct.toFixed(1) + '%' : '-'],
       ['Preamble / slot / backoff', ge.preamble_us != null ? (ge.preamble_us.toFixed(0)+' / '+ge.slot_us.toFixed(0)+' / '+ge.backoff_us.toFixed(0)+' µs') : '-'],
       ['SIFS / DIFS / ACK', ge.sifs_us != null ? (ge.sifs_us.toFixed(0)+' / '+ge.difs_us.toFixed(0)+' / '+ge.ack_us.toFixed(0)+' µs') : '-'],
