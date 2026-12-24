@@ -33,7 +33,7 @@ index 084d9cc..5d2046d 100644
  #define CHAN2G(_idx, _freq) {			\
  	.band = NL80211_BAND_2GHZ,		\
  	.center_freq = (_freq),			\
-@@ -1511,22 +1532,184 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+@@ -1511,22 +1533,190 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
  	ieee80211_sta_ps_transition(sta, ps);
  }
  
@@ -45,6 +45,7 @@ index 084d9cc..5d2046d 100644
 + */
 +static int mt76_wifictl_rx_frame(struct mt76_dev *dev, struct sk_buff *skb,
 +				 struct list_head *raw_list,
++				 struct sk_buff_head *tx_list,
 +				 struct net_device *tun)
 +{
 +	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
@@ -62,12 +63,14 @@ index 084d9cc..5d2046d 100644
 +		return 0;
 +
 +	hdr = mt76_skb_get_hdr(skb);
-+	if (!ieee80211_is_data(hdr->frame_control))
-+		return 0;
 +	off = (u8 *)hdr - skb->data;
 +	if (off < 0 || off >= skb->len)
 +		return 1;
 +	len = skb->len - off;
++	if (len < (int)sizeof(struct ieee80211_hdr))
++		return 0;
++	if (!ieee80211_is_data(hdr->frame_control))
++		return 0;
 +	ether_addr_copy(src, hdr->addr2);
 +
 +	/* Ship data for BSSes on the raw split-MAC path:
@@ -99,7 +102,7 @@ index 084d9cc..5d2046d 100644
 +			skb->protocol = htons(WIFICTL_ETH_P);
 +			skb_reset_mac_header(skb);
 +			skb_reset_network_header(skb);
-+			dev_queue_xmit(skb);
++			__skb_queue_tail(tx_list, skb);
 +		} else {
 +			skb->dev = ndev;
 +			eth_type_trans(skb, ndev);
@@ -123,7 +126,7 @@ index 084d9cc..5d2046d 100644
 +			nskb->protocol = htons(WIFICTL_ETH_P);
 +			skb_reset_mac_header(nskb);
 +			skb_reset_network_header(nskb);
-+			dev_queue_xmit(nskb);
++			__skb_queue_tail(tx_list, nskb);
 +		} else {
 +			nskb->dev = ndev;
 +			eth_type_trans(nskb, ndev);
@@ -165,7 +168,7 @@ index 084d9cc..5d2046d 100644
 +			nskb->protocol = htons(WIFICTL_ETH_P);
 +			skb_reset_mac_header(nskb);
 +			skb_reset_network_header(nskb);
-+			dev_queue_xmit(nskb);
++			__skb_queue_tail(tx_list, nskb);
 +		} else {
 +			nskb->dev = ndev;
 +			eth_type_trans(nskb, ndev);
@@ -183,7 +186,10 @@ index 084d9cc..5d2046d 100644
 +	struct net_device *tun = NULL;
  	LIST_HEAD(list);
 +	LIST_HEAD(raw_list);
++	struct sk_buff_head tx_list;
 +	int ret;
++
++	__skb_queue_head_init(&tx_list);
 +
 +	if (wifictl_uplink_iface[0]) {
 +		char ifname[16];
@@ -210,7 +216,7 @@ index 084d9cc..5d2046d 100644
  		skb_shinfo(skb)->frag_list = NULL;
 -		mt76_rx_convert(dev, skb, &hw, &sta);
 -		ieee80211_rx_list(hw, sta, skb, &list);
-+		ret = mt76_wifictl_rx_frame(dev, skb, &raw_list, tun);
++		ret = mt76_wifictl_rx_frame(dev, skb, &raw_list, &tx_list, tun);
 +		if (ret == 1) {
 +			dev_kfree_skb(skb);
 +		} else if (ret == 0) {
@@ -221,13 +227,13 @@ index 084d9cc..5d2046d 100644
  
  		/* subsequent amsdu frames */
  		while (nskb) {
-@@ -1534,11 +1738,21 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1534,11 +1724,23 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  			nskb = nskb->next;
  			skb->next = NULL;
  
 -			mt76_rx_convert(dev, skb, &hw, &sta);
 -			ieee80211_rx_list(hw, sta, skb, &list);
-+			ret = mt76_wifictl_rx_frame(dev, skb, &raw_list, tun);
++			ret = mt76_wifictl_rx_frame(dev, skb, &raw_list, &tx_list, tun);
 +			if (ret == 1) {
 +				dev_kfree_skb(skb);
 +			} else if (ret == 0) {
@@ -237,6 +243,8 @@ index 084d9cc..5d2046d 100644
  		}
  	}
  	spin_unlock(&dev->rx_lock);
++	while ((skb = __skb_dequeue(&tx_list)) != NULL)
++		dev_queue_xmit(skb);
 +	if (tun)
 +		dev_put(tun);
 +
@@ -249,7 +257,7 @@ diff --git a/mt76.h b/mt76.h
 index 273f38e..aac590c 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -33,6 +33,74 @@
+@@ -33,6 +33,76 @@
  #define MT_RX_BUF_SIZE		2048
  #define MT_SKB_HEAD_LEN		256
  
@@ -289,8 +297,10 @@ index 273f38e..aac590c 100644
 +		int i;
 +		bool ok = true;
 +		for (i = 0; i < 6; i++) {
-+			int hi = wifictl_hexval(p[0]);
-+			int lo = wifictl_hexval(p[1]);
++			int hi, lo;
++			if (!p[0] || !p[1]) { ok = false; break; }
++			hi = wifictl_hexval(p[0]);
++			lo = wifictl_hexval(p[1]);
 +			if (hi < 0 || lo < 0) { ok = false; break; }
 +			m[i] = (hi << 4) | lo;
 +			p += 2;
@@ -324,7 +334,7 @@ index 273f38e..aac590c 100644
  #define MT_MAX_NON_AQL_PKT	16
  #define MT_TXQ_FREE_THR		32
  
-@@ -958,6 +1026,9 @@ struct mt76_dev {
+@@ -958,6 +1028,9 @@ struct mt76_dev {
  
  	struct net_device *napi_dev;
  	struct net_device *tx_napi_dev;
@@ -360,7 +370,7 @@ index 04788db..e5139d1 100644
  	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
  	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
  	ieee80211_hw_set(hw, SUPPORTS_TX_FRAG);
-@@ -1220,6 +1226,308 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
+@@ -1220,6 +1226,338 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
  		mt7986_wmac_disable(dev);
  }
  
@@ -549,10 +559,12 @@ index 04788db..e5139d1 100644
 +	return RX_HANDLER_CONSUMED;
 +}
 +
++static DEFINE_MUTEX(wifictl_tunnel_lock);
 +static char wifictl_tunnel_name[16];
 +static struct net_device *wifictl_tunnel_ndev;
++static struct net_device *wifictl_owner_ndev;
 +
-+static void mt7915_wifictl_tunnel_clear(void)
++static void __mt7915_wifictl_tunnel_clear(void)
 +{
 +	if (wifictl_tunnel_ndev) {
 +		rtnl_lock();
@@ -561,7 +573,18 @@ index 04788db..e5139d1 100644
 +		dev_put(wifictl_tunnel_ndev);
 +		wifictl_tunnel_ndev = NULL;
 +	}
++	if (wifictl_owner_ndev) {
++		dev_put(wifictl_owner_ndev);
++		wifictl_owner_ndev = NULL;
++	}
 +	wifictl_tunnel_name[0] = 0;
++}
++
++static void mt7915_wifictl_tunnel_clear(void)
++{
++	mutex_lock(&wifictl_tunnel_lock);
++	__mt7915_wifictl_tunnel_clear();
++	mutex_unlock(&wifictl_tunnel_lock);
 +}
 +
 +static int mt7915_wifictl_tunnel_set(const char *val,
@@ -577,39 +600,56 @@ index 04788db..e5139d1 100644
 +	}
 +	name[n] = 0;
 +
++	mutex_lock(&wifictl_tunnel_lock);
 +	/* Always clear and re-register: the named gretap device may have been
 +	 * deleted and recreated (tunnel-setup teardown/reconcile) while the
 +	 * name stayed the same; a name-only early return would leave the
 +	 * rx_handler bound to the dead netdev. */
-+	mt7915_wifictl_tunnel_clear();
-+	if (!name[0] || !strcmp(name, "none"))
++	__mt7915_wifictl_tunnel_clear();
++	if (!name[0] || !strcmp(name, "none")) {
++		mutex_unlock(&wifictl_tunnel_lock);
 +		return 0;
++	}
 +
 +	struct net_device *wn = dev_get_by_name(&init_net, "wifictl0");
-+	if (!wn)
++	if (!wn) {
++		mutex_unlock(&wifictl_tunnel_lock);
 +		return -ENODEV;
++	}
 +	struct mt7915_dev *dev = *(struct mt7915_dev **)netdev_priv(wn);
-+	dev_put(wn);
 +
 +	struct net_device *tun = dev_get_by_name(&init_net, name);
-+	if (!tun)
++	if (!tun) {
++		dev_put(wn);
++		mutex_unlock(&wifictl_tunnel_lock);
 +		return -ENODEV;
++	}
 +	rtnl_lock();
 +	int ret = netdev_rx_handler_register(tun, mt7915_wifictl_rx_handler, dev);
 +	rtnl_unlock();
 +	if (ret) {
++		dev_put(wn);
 +		dev_put(tun);
++		mutex_unlock(&wifictl_tunnel_lock);
 +		return ret;
 +	}
++	/* Keep a reference to wifictl0 (which owns dev) while the handler is
++	 * registered so a concurrent teardown cannot free it underneath us. */
++	wifictl_owner_ndev = wn;
 +	strscpy(wifictl_tunnel_name, name, sizeof(wifictl_tunnel_name));
 +	wifictl_tunnel_ndev = tun;
++	mutex_unlock(&wifictl_tunnel_lock);
 +	return 0;
 +}
 +
 +static int mt7915_wifictl_tunnel_get(char *buf,
 +				     const struct kernel_param *kp)
 +{
-+	return scnprintf(buf, PAGE_SIZE, "%s\n", wifictl_tunnel_name);
++	int n;
++	mutex_lock(&wifictl_tunnel_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s\n", wifictl_tunnel_name);
++	mutex_unlock(&wifictl_tunnel_lock);
++	return n;
 +}
 +
 +static const struct kernel_param_ops mt7915_wifictl_tunnel_ops = {
@@ -669,7 +709,7 @@ index 04788db..e5139d1 100644
  int mt7915_register_device(struct mt7915_dev *dev)
  {
  	struct mt7915_phy *phy2;
-@@ -1259,6 +1549,12 @@ int mt7915_register_device(struct mt7915_dev *dev)
+@@ -1259,6 +1597,12 @@ int mt7915_register_device(struct mt7915_dev *dev)
  	if (ret)
  		goto stop_hw;
  
@@ -682,7 +722,7 @@ index 04788db..e5139d1 100644
  	ret = mt7915_thermal_init(&dev->phy);
  	if (ret)
  		goto unreg_dev;
-@@ -1286,6 +1582,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
+@@ -1286,6 +1630,7 @@ int mt7915_register_device(struct mt7915_dev *dev)
  unreg_thermal:
  	mt7915_unregister_thermal(&dev->phy);
  unreg_dev:
@@ -690,14 +730,19 @@ index 04788db..e5139d1 100644
  	mt76_unregister_device(&dev->mt76);
  stop_hw:
  	mt7915_stop_hardware(dev);
-@@ -1298,6 +1595,7 @@ free_phy2:
+@@ -1298,11 +1643,12 @@ free_phy2:
  void mt7915_unregister_device(struct mt7915_dev *dev)
  {
  	cancel_work_sync(&dev->dump_work);
-+	mt7915_wifictl_unregister(dev);
  	mt7915_unregister_ext_phy(dev);
  	mt7915_coredump_unregister(dev);
  	mt7915_unregister_thermal(&dev->phy);
+ 	mt76_unregister_device(&dev->mt76);
+ 	mt7915_stop_hardware(dev);
++	mt7915_wifictl_unregister(dev);
+ 
+ 	mt76_free_device(&dev->mt76);
+ }
 diff --git a/mt7915/main.c b/mt7915/main.c
 index 8eca65e..489d8be 100644
 --- a/mt7915/main.c

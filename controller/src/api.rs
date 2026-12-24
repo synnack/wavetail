@@ -705,41 +705,66 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             } else if let (Some(iface), Ok(client_mac)) =
                 (&req.iface, crate::ha::parse_mac(&req.mac))
             {
-                if req.new_assoc {
-                    // New association: drop the previous session's keys and
-                    // in-flight EAP state before starting a fresh handshake.
-                    crate::ptk::invalidate_client_handshake(&store, &req.mac);
-                    crate::eap_relay::reset_session(&client_mac);
-                }
+                let now = now_ms();
+                let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
+                let is_keyed = bssid.is_some();
+                let is_psk = crate::ptk::find_ap_profile(&store, cn, Some(iface), now)
+                    .map(|(_, _, enc)| enc.contains("psk") && !enc.contains("eap"))
+                    .unwrap_or(false);
                 // If the current handshake already produced a verified TK
                 // for this BSS, don't rotate M1 on every 30s poll while the
                 // AP-side authorize is still pending.
-                let now = now_ms();
-                let fresh_tk = !req.new_assoc && {
-                    let tk = store.get(
+                let mut fresh_tk = false;
+                let mut tk_age_ms = u64::MAX;
+                if let (Some(tk), Some(bssid)) = (
+                    store.get(
                         &StateKey::UserField { client: req.mac.clone(), field: "tk".into() },
                         now,
-                    );
-                    let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
-                    match (tk, bssid) {
-                        (Some(tk), Some(bssid)) => {
-                            let kck = tk
-                                .get("kck_verified")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let aa_ok = tk
-                                .get("aa")
-                                .and_then(|v| v.as_str())
-                                .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
-                                .unwrap_or(false);
-                            let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
-                            kck && aa_ok && (m1_at == 0 || tk_at >= m1_at)
-                        }
-                        _ => false,
+                    ),
+                    bssid,
+                ) {
+                    let kck = tk
+                        .get("kck_verified")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let aa_ok = tk
+                        .get("aa")
+                        .and_then(|v| v.as_str())
+                        .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
+                        .unwrap_or(false);
+                    let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
+                    if kck && aa_ok && (m1_at == 0 || tk_at >= m1_at) {
+                        fresh_tk = true;
+                        tk_age_ms = now.saturating_sub(tk_at);
                     }
-                };
-                if !fresh_tk {
+                }
+                let eap_active = crate::eap_relay::session_active(&client_mac);
+                let mut skip_m1 = false;
+                if req.new_assoc {
+                    if is_keyed && is_psk {
+                        // Keyed PSK: the client waits for M1; discard the old
+                        // session and start a fresh 4-way handshake.
+                        crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                        crate::eap_relay::reset_session(&client_mac);
+                    } else if is_keyed {
+                        // Keyed EAP: EAPOL-Start normally already started the
+                        // exchange. Only clear stale state and send an
+                        // identity request if no EAP exchange is in flight and
+                        // no just-completed TK exists; otherwise a delayed
+                        // new_assoc report would race EAP and wipe the new TK.
+                        if eap_active || (fresh_tk && tk_age_ms < 1000) {
+                            skip_m1 = true;
+                        } else {
+                            crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                            crate::eap_relay::reset_session(&client_mac);
+                        }
+                    }
+                } else if fresh_tk {
+                    // Periodic poll while the AP-side authorize is pending.
+                    skip_m1 = true;
+                }
+                if !skip_m1 {
                     match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now) {
                         Some(f) => {
                             crate::dataplane::send_raw_client_frame(f);

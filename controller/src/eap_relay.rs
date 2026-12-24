@@ -85,6 +85,15 @@ pub fn reset_session(client: &[u8; 6]) {
     }
 }
 
+/// True while an EAP exchange is in flight for this client (a RADIUS
+/// challenge/state is stored awaiting the next client response).
+pub fn session_active(client: &[u8; 6]) -> bool {
+    sessions()
+        .lock()
+        .map(|m| m.contains_key(client))
+        .unwrap_or(false)
+}
+
 /// Test hook: direct access to the session map.
 pub fn test_sessions() -> &'static Mutex<HashMap<[u8; 6], EapSession>> {
     sessions()

@@ -85,11 +85,24 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 
 static void assoc_schedule_post(const char *ifname, const char *mac)
 {
+	unsigned int m[6];
+	char extra[2];
+	char cmac[18];
 	if (!ifname || !mac || !*ifname || !*mac)
 		return;
-	/* Drop duplicate pending entries for the same client. */
+	/* Validate/canonicalize the ubus-supplied MAC before buffering it. */
+	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+		return;
+	if (m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	/* Drop duplicate pending entries for the same (ifname, client). */
 	for (int i = 0; i < g_pending_assoc_n; i++) {
-		if (!strcasecmp(g_pending_assoc[i].mac, mac))
+		if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
+		    !strcasecmp(g_pending_assoc[i].mac, cmac))
 			return;
 	}
 	if (g_pending_assoc_n >= MAX_PENDING_ASSOC)
@@ -97,7 +110,7 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 	snprintf(g_pending_assoc[g_pending_assoc_n].ifname,
 		 sizeof(g_pending_assoc[g_pending_assoc_n].ifname), "%s", ifname);
 	snprintf(g_pending_assoc[g_pending_assoc_n].mac,
-		 sizeof(g_pending_assoc[g_pending_assoc_n].mac), "%s", mac);
+		 sizeof(g_pending_assoc[g_pending_assoc_n].mac), "%s", cmac);
 	g_pending_assoc_n++;
 	if (!assoc_post_armed) {
 		assoc_post_armed = true;
@@ -418,9 +431,9 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			post_assoc(ifname, addr, true, true, false);
 		}
 		if (ifname && addr && !strcmp(method, "assoc") && ifname_is_keyed(ifname)) {
-			/* assoc request arrives before the assoc response: give
-			 * netifd/hostapd a moment to finish, then report it as a
-			 * new association so the controller sends M1 right away. */
+			/* Report new associations promptly so PSK clients get M1
+			 * without waiting for the 30s poll; the controller ignores
+			 * the report if EAP is already in flight or just completed. */
 			assoc_schedule_post(ifname, addr);
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
@@ -1663,6 +1676,17 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 {
 	if (!ifname || !mac || !*mac)
 		return;
+	if (authorized) {
+		/* The station is already authorized; drop any queued delayed
+		 * new_assoc report so it cannot trigger a redundant M1/rekey. */
+		for (int i = 0; i < g_pending_assoc_n; i++) {
+			if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
+			    !strcasecmp(g_pending_assoc[i].mac, mac)) {
+				g_pending_assoc[i] = g_pending_assoc[--g_pending_assoc_n];
+				break;
+			}
+		}
+	}
 	/* Short dedup window: the poll runs every 30s, so unauthenticated
 	 * clients (controller-keyed BSS: retry EAP/M1) are reported on each
 	 * poll; already-authorized clients are flagged so the controller

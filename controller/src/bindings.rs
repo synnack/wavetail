@@ -517,6 +517,14 @@ fn controller_keyed_uci_layer_is_wired() {
     // M1 without waiting for the 30s poll; sta-authorized must bypass dedup.
     assert!(src.contains("assoc_schedule_post") && src.contains("uloop_timeout_set(&assoc_post_timer, 300)"),
             "agent must post new associations promptly after the assoc event");
+    assert!(src.contains("!strcmp(method, \"assoc\") && ifname_is_keyed(ifname)"),
+            "agent must report new associations promptly for keyed BSSes");
+    let relay = include_str!("../src/eap_relay.rs");
+    assert!(relay.contains("pub fn session_active"),
+            "controller needs EAP session_active to avoid new_assoc racing EAP");
+    let api = include_str!("../src/api.rs");
+    assert!(api.contains("eap_active || (fresh_tk && tk_age_ms < 1000)"),
+            "new_assoc must not disturb an in-flight or just-completed EAP handshake");
     assert!(src.contains("\\\"new_assoc\\\":true"), "agent report must carry new_assoc flag");
     assert!(src.contains("post_assoc(ifname, addr, true, true, false)"),
             "sta-authorized event must bypass the poll dedup");
@@ -865,4 +873,39 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
     }
     let lb = include_str!("../../ap/agent/src/lb_proxy_pkt.h");
     assert!(lb.contains("SNOOP_MAX_V4_PER_MAC"), "local-breakout table must share the sizing rule");
+}
+
+#[test]
+fn keyed_path_audit_hardening_present() {
+    // Security-audit hardening for the agent C changes: delayed new_assoc
+    // reports validate/canonicalize the MAC, dedup by (ifname, mac), and are
+    // cancelled if the station is authorized before the timer fires.
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    let sched = agent.rfind("static void assoc_schedule_post(").expect("assoc_schedule_post");
+    let sched_end = agent[sched..].find("\n}\n").map(|o| sched + o).unwrap_or(agent.len());
+    let sched_body = &agent[sched..sched_end];
+    assert!(sched_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
+            "assoc_schedule_post must validate ubus MAC before buffering");
+    assert!(sched_body.contains("strcmp(g_pending_assoc[i].ifname, ifname)") &&
+            sched_body.contains("strcasecmp(g_pending_assoc[i].mac, cmac)"),
+            "pending assoc dedup must key on (ifname, mac)");
+    assert!(agent.contains("drop any queued delayed") &&
+            agent.contains("--g_pending_assoc_n"),
+            "sta-authorized must cancel a pending delayed new_assoc report");
+    // mt76 audit fixes: bounded header parsing, NUL-safe BSSID list parser,
+    // dev_queue_xmit moved outside rx_lock, and tunnel setter locking/refs.
+    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    for marker in [
+        "len < (int)sizeof(struct ieee80211_hdr)",
+        "if (!p[0] || !p[1])",
+        "struct sk_buff_head *tx_list",
+        "__skb_queue_tail(tx_list, skb)",
+        "__skb_queue_tail(tx_list, nskb)",
+        "while ((skb = __skb_dequeue(&tx_list)) != NULL)",
+        "DEFINE_MUTEX(wifictl_tunnel_lock)",
+        "wifictl_owner_ndev",
+        "mt7915_wifictl_unregister(dev);\n \n \tmt76_free_device",
+    ] {
+        assert!(mt76.contains(marker), "mt76 audit hardening missing: {marker}");
+    }
 }
