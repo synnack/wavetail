@@ -467,7 +467,7 @@ async function openAp(name) {
     $('ap-status').innerHTML = '<span class="pill ' + esc(d.status) + '">' + esc(d.status) + '</span>';
     const reasons = d.status_reasons || [];
     $('ap-reasons').innerHTML = reasons.length ? '<ul>' + reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '<span class="ok">No problems detected.</span>';
-    const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
+    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
     $('ap-cards').innerHTML = [
       ['Model', d.model || '-'], ['Endpoint', d.endpoint || '-'], ['Clients', d.clients_count],
       ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
@@ -518,7 +518,6 @@ async function loadOverview() {
     barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), 'dBm');
     barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
-    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
     const worst = d.top_clients_worst_goodput || [];
     table($('top-clients-goodput'), ['STA','User','AP','Band','Est down','Est up','Signal dBm','Airtime','Active clients'],
       worst.map(c => [c.mac, c.user || '-', c.ap || '-', c.band || '-', fmtBps(c.estimated_downlink_bps), fmtBps(c.estimated_uplink_bps), c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.airtime_utilization_pct != null ? c.airtime_utilization_pct.toFixed(1)+'%' : 'n/a', c.active_clients_on_radio]),
