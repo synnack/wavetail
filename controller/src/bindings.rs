@@ -316,10 +316,13 @@ fn ap_never_sends_router_advertisements() {
 
 #[test]
 fn clickhouse_memory_is_tuned_for_small_fleet() {
-    // ClickHouse must stay small on the 4GB controller: 512MiB cap and capped
-    // merge block sizes. TTL shortening is intentionally not part of this.
+    // ClickHouse must stay bounded on the 4GB controller: 1GiB cap (needed for
+    // survey rollup/backfill queries) and capped merge block sizes.
     let tasks = include_str!("../../ansible/roles/clickhouse/tasks/main.yml");
-    assert!(tasks.contains("<max_server_memory_usage>536870912</max_server_memory_usage>"));
+    assert!(tasks.contains("<max_server_memory_usage>1073741824</max_server_memory_usage>"));
+    assert!(tasks.contains("MemoryHigh=1G"));
+    assert!(tasks.contains("wifictl.channel_survey_5m"));
+    assert!(tasks.contains("wifictl.channel_survey_5m_mv"));
     assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
     assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
     assert!(tasks.contains("<metric_log remove=\"1\"/>"), "internal ClickHouse logs burn controller CPU");

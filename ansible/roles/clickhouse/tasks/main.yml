@@ -62,7 +62,7 @@
     mode: "0640"
     content: |
       <clickhouse>
-        <max_server_memory_usage>536870912</max_server_memory_usage>
+        <max_server_memory_usage>1073741824</max_server_memory_usage>
         <max_concurrent_queries>16</max_concurrent_queries>
         <logger>
           <level>warning</level>
@@ -109,8 +109,8 @@
     mode: "0644"
     content: |
       [Service]
-      MemoryHigh=512M
-      MemoryMax=768M
+      MemoryHigh=1G
+      MemoryMax=1536M
   notify: Restart clickhouse-server
 
 - name: Enable and start ClickHouse
@@ -139,6 +139,38 @@
       PARTITION BY toDate(ts)
       ORDER BY (metric, host, ts)
       TTL toDateTime(ts) + INTERVAL 30 DAY DELETE;
+
+      CREATE TABLE IF NOT EXISTS wifictl.channel_survey_5m (
+        bucket DateTime,
+        metric LowCardinality(String),
+        host LowCardinality(String),
+        freq LowCardinality(String),
+        value_sum Float64,
+        value_count UInt64
+      ) ENGINE = SummingMergeTree
+      ORDER BY (metric, host, freq, bucket)
+      TTL bucket + INTERVAL 90 DAY DELETE;
+
+      CREATE MATERIALIZED VIEW IF NOT EXISTS wifictl.channel_survey_5m_mv
+      TO wifictl.channel_survey_5m
+      AS
+      SELECT
+        toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bucket,
+        metric,
+        host,
+        labels['frequency'] AS freq,
+        sumIf(value, metric != 'wlan_survey_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_sum,
+        countIf(metric != 'wlan_survey_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_count
+      FROM wifictl.otlp_metrics
+      WHERE metric IN (
+        'wlan_survey_channel_noise_dbm',
+        'wlan_survey_channel_active_ms',
+        'wlan_survey_channel_busy_ms',
+        'wlan_survey_channel_rx_time_ms',
+        'wlan_survey_channel_tx_time_ms'
+      )
+        AND labels['frequency'] != ''
+      GROUP BY bucket, metric, host, freq;
 
       CREATE TABLE IF NOT EXISTS wifictl.otlp_logs (
         ts DateTime64(9) CODEC(Delta, ZSTD(1)),
@@ -214,3 +246,28 @@
 
 - name: Apply ClickHouse configuration and schema before controller start
   ansible.builtin.meta: flush_handlers
+
+- name: Backfill long-term channel survey rollup (one-time)
+  ansible.builtin.shell: |
+    set -e
+    if [ ! -f /var/lib/wifictl-channel-survey-backfill-v1 ]; then
+      clickhouse-client -q "TRUNCATE TABLE wifictl.channel_survey_5m"
+      base=$(clickhouse-client -q "SELECT toUnixTimestamp(now())")
+      for h in $(seq 0 719); do
+        lo=$((base - (h + 1) * 3600))
+        hi=$((base - h * 3600))
+        clickhouse-client -q "INSERT INTO wifictl.channel_survey_5m
+          SELECT toStartOfInterval(ts, INTERVAL 5 MINUTE) AS bucket, metric, host,
+                 labels['frequency'] AS freq,
+                 sumIf(value, metric != 'wlan_survey_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_sum,
+                 countIf(metric != 'wlan_survey_channel_noise_dbm' OR (value BETWEEN -110 AND -20)) AS value_count
+          FROM wifictl.otlp_metrics
+          WHERE ts >= toDateTime($lo) AND ts < toDateTime($hi)
+            AND metric IN ('wlan_survey_channel_noise_dbm','wlan_survey_channel_active_ms','wlan_survey_channel_busy_ms','wlan_survey_channel_rx_time_ms','wlan_survey_channel_tx_time_ms')
+            AND labels['frequency'] != ''
+          GROUP BY bucket, metric, host, freq
+          SETTINGS max_threads=1, max_block_size=1024"
+      done
+      touch /var/lib/wifictl-channel-survey-backfill-v1
+    fi
+  changed_when: false

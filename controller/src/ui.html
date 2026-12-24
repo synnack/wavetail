@@ -194,6 +194,15 @@
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
           <button id="fp-place-ap-btn" data-action="place-ap">Place AP on plan</button>
         </div>
+        <div class="row fp-edit-only hidden mt8">
+          <label>planned AP name <input id="fp-plan-name" class="w120" placeholder="planned-01"></label>
+          <label>2g <select id="fp-plan-2g"><option value="">off</option><option value="HE20">HE20</option><option value="HE40" selected>HE40</option></select></label>
+          <label>5g <select id="fp-plan-5g"><option value="">off</option><option value="HE20">HE20</option><option value="HE40">HE40</option><option value="HE80" selected>HE80</option><option value="HE160">HE160</option></select></label>
+          <label>6g <select id="fp-plan-6g"><option value="">off</option><option value="HE20">HE20</option><option value="HE80">HE80</option><option value="HE160">HE160</option><option value="HE320">HE320</option></select></label>
+          <label>country <input id="fp-plan-country" class="w60" value="NL"></label>
+          <label>tx dBm <input id="fp-plan-tx" type="number" step="1" value="20" class="w60"></label>
+          <button data-action="create-planned-ap">Create planned AP</button>
+        </div>
       </div>
     </div>
     <div class="grid2">
@@ -239,6 +248,13 @@
       <div class="muted mb8">Leave empty to use AP-group allowed-channels, otherwise regulatory defaults. 5 GHz 10-minute-CAC channels are excluded by default.</div>
       <button data-action="plan-rf">Compute plan</button>
       <div id="rf-plan-result2" class="muted">No plan yet.</div>
+    </div>
+    <div class="panel"><h2>Long-term channel history</h2>
+      <div class="row">
+        <label>lookback days <input id="rf-history-days" type="number" min="1" max="30" value="7" class="w60"></label>
+        <button data-action="load-channel-history">Load channel history</button>
+      </div>
+      <div id="rf-channel-history" class="muted mt8">Not loaded. Planner uses long-term survey noise and not-ours airtime automatically.</div>
     </div>
     <div class="panel"><h2>Pending configuration changes</h2>
       <button data-action="review-commit">Review pending changes</button>

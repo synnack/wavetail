@@ -6,7 +6,7 @@
 
 use crate::config::ConfigManager;
 use crate::remote::RemoteController;
-use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, Wall, WallProfile};
+use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, PlannedAp, PlannedRadio, Wall, WallProfile};
 use crate::floorplan_import::{self, ImportModel};
 use crate::{now_ms, StateKey, StateStore};
 use serde::Deserialize;
@@ -402,6 +402,23 @@ fn ap_effective_country(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::Ap
     country
 }
 
+fn planned_ap_map(store: &StateStore) -> HashMap<String, PlannedAp> {
+    let mut out = HashMap::new();
+    for u in store.snapshot(now_ms()) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if let Some(name) = client.strip_prefix("planned_ap:") {
+                if field == "config" {
+                    if let Ok(mut pa) = serde_json::from_value::<PlannedAp>(u.value.clone()) {
+                        pa.name = name.to_string();
+                        out.insert(name.to_string(), pa);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> {
     let snap = store.snapshot(now_ms());
     let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
@@ -446,8 +463,24 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
             antenna_gain_dbi: None,
         }));
     }
+    let planned = planned_ap_map(store);
     let mut out = Vec::new();
     for (ap, (floor, p)) in placements {
+        if let Some(pa) = planned.get(&ap) {
+            for r in &pa.radios {
+                out.push(ApRfInput {
+                    ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
+                    height_m: p.height_m,
+                    azimuth_deg: p.azimuth_deg.or(p.facing_deg),
+                    elevation_deg: p.elevation_deg.or(Some(-90.0)),
+                    tx_power_dbm: p.tx_power_dbm.or(r.tx_power_dbm).unwrap_or(20.0),
+                    antenna_gain_dbi: p.antenna_gain_dbi.or(r.antenna_gain_dbi).unwrap_or(3.0),
+                    band: r.band.clone(), channel: r.channel, htmode: r.htmode.clone(),
+                    country: r.country.clone(), allowed_channels: r.allowed_channels.clone(),
+                });
+            }
+            continue;
+        }
         let profiles = ap_profiles.get(&ap).cloned().unwrap_or_default();
         let fleet_country = fleet_aps.get(&ap)
             .and_then(|v| v.get("country"))
@@ -497,57 +530,96 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
 }
 
 async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> Result<serde_json::Value, String> {
-    let previous = backend.candidate_text().await?;
-    let text = previous.clone().or(backend.active_text().await?).ok_or("no active or candidate configuration")?;
-    let fleet = crate::fleet::parse_kdl(&text).map_err(|e| format!("active config parse: {e}"))?;
+    let planned = planned_ap_map(backend.store());
+    let mut planned_updates: HashMap<String, PlannedAp> = HashMap::new();
+    let mut real_changes: Vec<&rf::RfChange> = Vec::new();
+    let text_opt = backend.candidate_text().await?.or(backend.active_text().await?);
+    let fleet = match &text_opt {
+        Some(text) => Some(crate::fleet::parse_kdl(text).map_err(|e| format!("active config parse: {e}"))?),
+        None => None,
+    };
     for ch in &plan.changes {
+        if let Some(pa) = planned.get(&ch.ap) {
+            let Some(radio) = pa.radios.iter().find(|r| r.band == ch.band) else {
+                return Err(format!("planned AP '{}' radio '{}' not found", ch.ap, ch.band));
+            };
+            crate::rf::validate_channel_for_width(&ch.band, radio.htmode.as_deref(), radio.country.as_deref(), ch.recommended_channel)
+                .map_err(|e| format!("planned AP '{}' radio '{}': {e}", ch.ap, ch.band))?;
+            if !ch.recommended_txpower_dbm.is_finite() || ch.recommended_txpower_dbm < 0.0 || ch.recommended_txpower_dbm > 33.0 {
+                return Err(format!("planned AP '{}' radio '{}': txpower {:.1} out of range (0..33 dBm)", ch.ap, ch.band, ch.recommended_txpower_dbm));
+            }
+            let updated = planned_updates.entry(ch.ap.clone()).or_insert_with(|| pa.clone());
+            if let Some(r) = updated.radios.iter_mut().find(|r| r.band == ch.band) {
+                r.channel = Some(ch.recommended_channel);
+                r.tx_power_dbm = Some(ch.recommended_txpower_dbm);
+            }
+            continue;
+        }
+        let Some(fleet) = &fleet else { return Err(format!("AP '{}' not found in configuration", ch.ap)); };
         let Some(ap) = fleet.aps.iter().find(|a| a.name == ch.ap) else {
             return Err(format!("AP '{}' not found in configuration", ch.ap));
         };
-        let Some(old_name) = radio_profile_for_band(&fleet, ap, &ch.band) else {
+        let Some(old_name) = radio_profile_for_band(fleet, ap, &ch.band) else {
             return Err(format!("AP '{}' radio '{}' has no radio-profile", ch.ap, ch.band));
         };
         let old = fleet.radio_profiles.get(&old_name)
             .ok_or_else(|| format!("AP '{}' radio '{}': missing radio-profile '{}'", ch.ap, ch.band, old_name))?;
         let htmode = old.htmode.clone().or_else(|| old.channel_width.map(|w| format!("HE{w}")));
-        let country = ap_effective_country(&fleet, ap);
+        let country = ap_effective_country(fleet, ap);
         crate::rf::validate_channel_for_width(&ch.band, htmode.as_deref(), country.as_deref(), ch.recommended_channel)
             .map_err(|e| format!("AP '{}' radio '{}': {e}", ch.ap, ch.band))?;
         if !ch.recommended_txpower_dbm.is_finite() || ch.recommended_txpower_dbm < 0.0 || ch.recommended_txpower_dbm > 33.0 {
             return Err(format!("AP '{}' radio '{}': txpower {:.1} out of range (0..33 dBm)", ch.ap, ch.band, ch.recommended_txpower_dbm));
         }
+        real_changes.push(ch);
     }
+    let previous = backend.candidate_text().await?;
     let result = async {
-        for ch in &plan.changes {
-            let ap = fleet.aps.iter().find(|a| a.name == ch.ap).unwrap();
-            let old_name = radio_profile_for_band(&fleet, ap, &ch.band).unwrap();
-            let old = fleet.radio_profiles.get(&old_name).cloned().ok_or("missing old radio-profile")?;
-            let new_name = format!("auto-{}-{}", ch.ap, ch.band);
-            let base = format!("radio-profile.{new_name}");
-            if let Some(hm) = &old.htmode { backend.set_path(&format!("{base}.htmode"), hm).await?; }
-            if let Some(t) = old.txpower { backend.set_path(&format!("{base}.txpower"), &t.to_string()).await?; }
-            if let Some(c) = old.channel { backend.set_path(&format!("{base}.channel"), &c.to_string()).await?; }
-            if let Some(r) = old.min_rate { backend.set_path(&format!("{base}.min-rate"), &r.to_string()).await?; }
-            if let Some(r) = old.basic_rate { backend.set_path(&format!("{base}.basic-rate"), &r.to_string()).await?; }
-            if let Some(w) = old.channel_width { backend.set_path(&format!("{base}.channel-width"), &w.to_string()).await?; }
-            if let Some(v) = old.ofdma { backend.set_path(&format!("{base}.ofdma"), if v { "true" } else { "false" }).await?; }
-            if let Some(v) = old.mu_mimo { backend.set_path(&format!("{base}.mu-mimo"), if v { "true" } else { "false" }).await?; }
-            if let Some(v) = old.airtime_fairness { backend.set_path(&format!("{base}.airtime-fairness"), if v { "true" } else { "false" }).await?; }
-            if let Some(v) = old.beacon_interval { backend.set_path(&format!("{base}.beacon-interval"), &v.to_string()).await?; }
-            if let Some(v) = old.dtim_period { backend.set_path(&format!("{base}.dtim-period"), &v.to_string()).await?; }
-            backend.set_path(&format!("{base}.channel"), &ch.recommended_channel.to_string()).await?;
-            let tx = ch.recommended_txpower_dbm.round() as i32;
-            backend.set_path(&format!("{base}.txpower"), &tx.to_string()).await?;
-            backend.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name).await?;
+        if !real_changes.is_empty() {
+            let fleet = fleet.as_ref().ok_or("no active or candidate configuration")?;
+            for ch in &real_changes {
+                let ap = fleet.aps.iter().find(|a| a.name == ch.ap).unwrap();
+                let old_name = radio_profile_for_band(fleet, ap, &ch.band).unwrap();
+                let old = fleet.radio_profiles.get(&old_name).cloned().ok_or("missing old radio-profile")?;
+                let new_name = format!("auto-{}-{}", ch.ap, ch.band);
+                let base = format!("radio-profile.{new_name}");
+                if let Some(hm) = &old.htmode { backend.set_path(&format!("{base}.htmode"), hm).await?; }
+                if let Some(t) = old.txpower { backend.set_path(&format!("{base}.txpower"), &t.to_string()).await?; }
+                if let Some(c) = old.channel { backend.set_path(&format!("{base}.channel"), &c.to_string()).await?; }
+                if let Some(r) = old.min_rate { backend.set_path(&format!("{base}.min-rate"), &r.to_string()).await?; }
+                if let Some(r) = old.basic_rate { backend.set_path(&format!("{base}.basic-rate"), &r.to_string()).await?; }
+                if let Some(w) = old.channel_width { backend.set_path(&format!("{base}.channel-width"), &w.to_string()).await?; }
+                if let Some(v) = old.ofdma { backend.set_path(&format!("{base}.ofdma"), if v { "true" } else { "false" }).await?; }
+                if let Some(v) = old.mu_mimo { backend.set_path(&format!("{base}.mu-mimo"), if v { "true" } else { "false" }).await?; }
+                if let Some(v) = old.airtime_fairness { backend.set_path(&format!("{base}.airtime-fairness"), if v { "true" } else { "false" }).await?; }
+                if let Some(v) = old.beacon_interval { backend.set_path(&format!("{base}.beacon-interval"), &v.to_string()).await?; }
+                if let Some(v) = old.dtim_period { backend.set_path(&format!("{base}.dtim-period"), &v.to_string()).await?; }
+                backend.set_path(&format!("{base}.channel"), &ch.recommended_channel.to_string()).await?;
+                let tx = ch.recommended_txpower_dbm.round() as i32;
+                backend.set_path(&format!("{base}.txpower"), &tx.to_string()).await?;
+                backend.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name).await?;
+            }
+            backend.check_candidate().await?;
         }
-        backend.check_candidate().await?;
-        Ok(serde_json::json!({
-            "status": "candidate_updated",
-            "changes": plan.changes.len(),
-            "diff": backend.compare().await.unwrap_or_default(),
-        }))
+        for (name, pa) in &planned_updates {
+            let v = serde_json::to_value(pa).map_err(|e| e.to_string())?;
+            backend.set_state(format!("planned_ap:{name}"), "config", v, None).await?;
+        }
+        if real_changes.is_empty() {
+            Ok(serde_json::json!({
+                "status": "planned_updated",
+                "changes": plan.changes.len(),
+                "diff": "",
+            }))
+        } else {
+            Ok(serde_json::json!({
+                "status": "candidate_updated",
+                "changes": plan.changes.len(),
+                "diff": backend.compare().await.unwrap_or_default(),
+            }))
+        }
     }.await;
-    if result.is_err() {
+    if result.is_err() && !real_changes.is_empty() {
         if let Some(prev) = previous {
             let _ = backend.load_override(&prev).await;
         } else {
@@ -556,7 +628,6 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> 
     }
     result
 }
-
 pub async fn route_ui(
     backend: &UiBackend<'_>,
     method: &str,
@@ -942,7 +1013,76 @@ pub async fn route_ui(
                 .into_iter()
                 .map(|a| serde_json::json!({"name": a.name, "model": a.model, "endpoint": a.endpoint}))
                 .collect();
-            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps}))
+            let planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
+            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps}))
+        }
+        ("GET", ["planned-aps"]) => {
+            let mut planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
+            planned_aps.sort_by(|a, b| a.name.cmp(&b.name));
+            json_resp("200 OK", &serde_json::json!({"planned_aps": planned_aps}))
+        }
+        ("POST", ["planned-aps"]) => {
+            let mut pa: PlannedAp = match parse_json(body) { Ok(p) => p, Err(e) => return err_resp("400 Bad Request", e) };
+            pa.name = pa.name.trim().to_string();
+            if !valid_name(&pa.name) { return err_resp("400 Bad Request", "invalid planned AP name"); }
+            if let Err(e) = rf::validate_planned_ap(&pa) { return err_resp("400 Bad Request", e); }
+            if crate::users::build_aps(store, now_ms()).iter().any(|a| a.name == pa.name) {
+                return err_resp("400 Bad Request", format!("AP '{}' already exists in fleet", pa.name));
+            }
+            let v = match serde_json::to_value(&pa) { Ok(v) => v, Err(e) => return err_resp("400 Bad Request", e.to_string()) };
+            if let Err(e) = backend.set_state(format!("planned_ap:{}", pa.name), "config", v, None).await {
+                return err_resp("400 Bad Request", e);
+            }
+            json_resp("200 OK", &serde_json::json!({"planned_ap": pa}))
+        }
+        ("DELETE", ["planned-aps", name]) => {
+            if !valid_name(name) { return err_resp("400 Bad Request", "invalid planned AP name"); }
+            for mut fp in floor_map(store) {
+                let before = fp.ap_placements.len();
+                fp.ap_placements.retain(|p| p.ap != *name);
+                if fp.ap_placements.len() != before {
+                    if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+                }
+            }
+            if let Err(e) = backend.clear_state(format!("planned_ap:{name}"), "config").await {
+                return err_resp("400 Bad Request", e);
+            }
+            json_resp("200 OK", &serde_json::json!({"deleted": name}))
+        }
+        ("POST", ["planned-aps", name, "assign"]) => {
+            #[derive(Deserialize)]
+            struct AssignReq { to: String }
+            if !valid_name(name) { return err_resp("400 Bad Request", "invalid planned AP name"); }
+            let req: AssignReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            let to = req.to.trim().to_string();
+            if !valid_name(&to) { return err_resp("400 Bad Request", "invalid target AP name"); }
+            if !planned_ap_map(store).contains_key(*name) {
+                return err_resp("404 Not Found", format!("planned AP '{name}' not found"));
+            }
+            if !crate::users::build_aps(store, now_ms()).iter().any(|a| a.name == to) {
+                return err_resp("400 Bad Request", format!("AP '{to}' is not provisioned in the fleet"));
+            }
+            let mut moved = 0usize;
+            for mut fp in floor_map(store) {
+                if fp.ap_placements.iter().any(|p| p.ap == to) {
+                    return err_resp("400 Bad Request", format!("AP '{to}' already has a placement"));
+                }
+                let mut changed = false;
+                for p in &mut fp.ap_placements {
+                    if p.ap == *name {
+                        p.ap = to.clone();
+                        moved += 1;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+                }
+            }
+            if let Err(e) = backend.clear_state(format!("planned_ap:{name}"), "config").await {
+                return err_resp("400 Bad Request", e);
+            }
+            json_resp("200 OK", &serde_json::json!({"assigned": moved, "to": to}))
         }
         ("POST", ["rf", "simulate"]) => {
             #[derive(Deserialize)]
@@ -970,19 +1110,37 @@ pub async fn route_ui(
                 Err(e) => err_resp("400 Bad Request", e),
             }
         }
+        ("GET", ["rf", "channel-history"]) => {
+            let days = query_param(query, "days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 30);
+            match crate::telemetry::rf_channel_observations(days).await {
+                Ok(channels) => json_resp("200 OK", &serde_json::json!({
+                    "days": days,
+                    "telemetry_available": crate::telemetry::clickhouse_url().is_some(),
+                    "channels": channels,
+                })),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
         ("POST", ["rf", "plan"]) => {
             #[derive(Deserialize)]
             struct PlanReq {
                 #[serde(default)] step_m: Option<f64>,
                 #[serde(default)] threshold_dbm: Option<f64>,
                 #[serde(default)] allowed_channels: Option<HashMap<String, Vec<u32>>>,
+                #[serde(default)] history_days: Option<u32>,
             }
-            let req: PlanReq = if body.is_empty() { PlanReq { step_m: None, threshold_dbm: None, allowed_channels: None } } else { match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) } };
+            let req: PlanReq = if body.is_empty() { PlanReq { step_m: None, threshold_dbm: None, allowed_channels: None, history_days: None } } else { match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) } };
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
             let aps = gather_ap_inputs(store, &floors);
-            match rf::plan_channels_and_power_with_override(&floors, &profiles, &mats, &aps, req.step_m.unwrap_or(2.0), req.threshold_dbm.unwrap_or(-67.0), req.allowed_channels.as_ref()) {
+            let history_days = req.history_days.unwrap_or(7).clamp(1, 30);
+            let observations = crate::telemetry::rf_channel_observations(history_days).await.unwrap_or_default();
+            match rf::plan_channels_and_power_with_override(
+                &floors, &profiles, &mats, &aps,
+                req.step_m.unwrap_or(2.0), req.threshold_dbm.unwrap_or(-67.0),
+                req.allowed_channels.as_ref(), &observations, history_days,
+            ) {
                 Ok(plan) => json_resp("200 OK", &serde_json::to_value(plan).unwrap_or_default()),
                 Err(e) => err_resp("400 Bad Request", e),
             }
@@ -1266,6 +1424,63 @@ ap "ap1" {
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         assert!(find_floor(&store, "0").unwrap().ap_placements.is_empty(), "placing on floor 1 must remove floor 0 placement");
         assert_eq!(find_floor(&store, "1").unwrap().ap_placements.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn planned_ap_planning_and_assignment() {
+        let (mgr, _dir) = manager("planned");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        // Invalid planned AP is rejected.
+        let bad = serde_json::json!({"name":"bad","radios":[]}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", bad.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("400"));
+        let pa = serde_json::json!({"name":"planned-01","radios":[
+            {"band":"2g","htmode":"HE40","country":"NL","tx_power_dbm":20.0,"allowed_channels":[1,5,9,13]},
+            {"band":"5g","htmode":"HE80","country":"NL","tx_power_dbm":20.0,"allowed_channels":[36,52]}
+        ]}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", pa.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let place = serde_json::json!({"x":5.0,"y":5.0,"height_m":3.0,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":20.0,"antenna_gain_dbi":3.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/planned-01", place.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
+        let aps = json(&resp);
+        assert!(aps["planned_aps"].as_array().unwrap().iter().any(|a| a["name"] == "planned-01"));
+        let p2 = aps["aps"].as_array().unwrap().iter().find(|a| a["ap"] == "planned-01" && a["band"] == "2g").unwrap();
+        assert_eq!(p2["htmode"], "HE40");
+        let p5 = aps["aps"].as_array().unwrap().iter().find(|a| a["ap"] == "planned-01" && a["band"] == "5g").unwrap();
+        assert_eq!(p5["htmode"], "HE80");
+        // Plan includes the planned AP and apply persists channel/power in
+        // planned state without touching fleet config.
+        let resp = route_ui(&backend, "POST", "/v1/ui/rf/plan", br#"{"step_m":2.0,"history_days":7}"#).await;
+        let plan = json(&resp);
+        assert!(plan["changes"].as_array().unwrap().iter().any(|c| c["ap"] == "planned-01" && c["band"] == "5g"));
+        let apply_body = serde_json::json!({"plan": plan, "approve": true}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
+        let applied = json(&resp);
+        assert_eq!(applied["status"], "candidate_updated", "{applied}");
+        assert!(mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
+        let resp = route_ui(&backend, "GET", "/v1/ui/planned-aps", b"").await;
+        let pa_after = json(&resp);
+        let p5 = pa_after["planned_aps"][0]["radios"].as_array().unwrap().iter().find(|r| r["band"] == "5g").unwrap();
+        assert!(p5["channel"].as_u64().is_some(), "planned radio channel persisted: {pa_after}");
+        // Assigning to a provisioned AP moves the placement and removes the
+        // planned placeholder.
+        let assign = serde_json::json!({"to":"ap1"}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps/planned-01/assign", assign.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        assert_eq!(find_floor(&store, "1").unwrap().ap_placements[0].ap, "ap1");
+        let resp = route_ui(&backend, "GET", "/v1/ui/planned-aps", b"").await;
+        assert!(json(&resp)["planned_aps"].as_array().unwrap().is_empty());
+        // Long-term history route is available even without ClickHouse.
+        let resp = route_ui(&backend, "GET", "/v1/ui/rf/channel-history?days=7", b"").await;
+        let h = json(&resp);
+        assert_eq!(h["days"], 7);
+        assert!(h["channels"].is_array());
     }
 
     #[tokio::test]

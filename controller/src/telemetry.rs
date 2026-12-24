@@ -1871,6 +1871,120 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     detail
 }
 
+fn band_channel_for_freq(freq_mhz: f64) -> Option<(String, u32)> {
+    let f = freq_mhz.round() as i64;
+    if (2407..=2484).contains(&f) {
+        let ch = ((f - 2407) / 5) as u32;
+        if (1..=14).contains(&ch) { return Some(("2g".into(), ch)); }
+    }
+    if (5170..=5900).contains(&f) {
+        let ch = match f {
+            5180 => 36, 5200 => 40, 5220 => 44, 5240 => 48,
+            5260 => 52, 5280 => 56, 5300 => 60, 5320 => 64,
+            5500 => 100, 5520 => 104, 5540 => 108, 5560 => 112,
+            5580 => 116, 5600 => 120, 5620 => 124, 5640 => 128,
+            5660 => 132, 5680 => 136, 5700 => 140, 5720 => 144,
+            5745 => 149, 5765 => 153, 5785 => 157, 5805 => 161, 5825 => 165,
+            _ => return None,
+        };
+        return Some(("5g".into(), ch));
+    }
+    if (5945..=7125).contains(&f) {
+        let n = ((f - 5955) as f64 / 20.0).round();
+        if n >= 0.0 && n <= 58.0 {
+            return Some(("6g".into(), 1 + (n as u32) * 4));
+        }
+    }
+    None
+}
+
+fn channel_history_queries(days: u32) -> (String, String) {
+    let days = days.clamp(1, 30);
+    let noise = format!(
+        "SELECT host, freq, \
+            sum(value_sum) / sum(value_count) AS noise, \
+            sum(value_count) AS n \
+         FROM wifictl.channel_survey_5m \
+         WHERE bucket > now() - INTERVAL {days} DAY \
+           AND metric = 'wlan_survey_channel_noise_dbm' \
+         GROUP BY host, freq \
+         HAVING sum(value_count) >= 5 \
+         FORMAT JSONEachRow"
+    );
+    let airtime = format!(
+        "SELECT host, freq, \
+            avg(greatest(0.0, least(1.0, (busy - rx - tx) / active))) AS not_ours, \
+            count() AS n \
+         FROM ( \
+           SELECT host, freq, bucket, \
+                  sumIf(value_sum, metric='wlan_survey_channel_active_ms') AS active, \
+                  sumIf(value_sum, metric='wlan_survey_channel_busy_ms') AS busy, \
+                  sumIf(value_sum, metric='wlan_survey_channel_rx_time_ms') AS rx, \
+                  sumIf(value_sum, metric='wlan_survey_channel_tx_time_ms') AS tx \
+           FROM wifictl.channel_survey_5m \
+           WHERE bucket > now() - INTERVAL {days} DAY \
+             AND metric IN ('wlan_survey_channel_active_ms','wlan_survey_channel_busy_ms','wlan_survey_channel_rx_time_ms','wlan_survey_channel_tx_time_ms') \
+           GROUP BY host, freq, bucket \
+         ) \
+         WHERE active >= 50 AND busy >= 0 AND busy <= active * 1.5 \
+           AND rx >= 0 AND rx <= active * 1.5 \
+           AND tx >= 0 AND tx <= active * 1.5 \
+         GROUP BY host, freq \
+         HAVING count() >= 5 \
+         FORMAT JSONEachRow"
+    );
+    (noise, airtime)
+}
+fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<crate::rf::ChannelObservation>, String> {
+    use std::collections::HashMap;
+    let mut map: HashMap<(String, u32), crate::rf::ChannelObservation> = HashMap::new();
+    for line in noise_text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("channel noise row: {e}"))?;
+        let freq = as_f64(&v, "freq").unwrap_or(0.0);
+        let Some((band, ch)) = band_channel_for_freq(freq) else { continue };
+        let noise = as_f64(&v, "noise").unwrap_or(-100.0);
+        if !(-110.0..=-20.0).contains(&noise) { continue; }
+        let n = as_f64(&v, "n").unwrap_or(0.0).max(0.0) as u64;
+        let e = map.entry((band.clone(), ch)).or_insert_with(|| crate::rf::ChannelObservation {
+            band, channel: ch, frequency_mhz: freq.round() as u32,
+            noise_dbm: None, not_ours_util_pct: None, noise_samples: 0, airtime_samples: 0,
+        });
+        e.noise_dbm = Some(e.noise_dbm.map(|x| x.max(noise)).unwrap_or(noise));
+        e.noise_samples += n;
+    }
+    for line in airtime_text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("channel airtime row: {e}"))?;
+        let freq = as_f64(&v, "freq").unwrap_or(0.0);
+        let Some((band, ch)) = band_channel_for_freq(freq) else { continue };
+        let util = as_f64(&v, "not_ours").unwrap_or(0.0) * 100.0;
+        let util = util.clamp(0.0, 100.0);
+        let n = as_f64(&v, "n").unwrap_or(0.0).max(0.0) as u64;
+        let e = map.entry((band.clone(), ch)).or_insert_with(|| crate::rf::ChannelObservation {
+            band, channel: ch, frequency_mhz: freq.round() as u32,
+            noise_dbm: None, not_ours_util_pct: None, noise_samples: 0, airtime_samples: 0,
+        });
+        e.not_ours_util_pct = Some(e.not_ours_util_pct.map(|x| x.max(util)).unwrap_or(util));
+        e.airtime_samples += n;
+    }
+    let mut out: Vec<crate::rf::ChannelObservation> = map.into_values().collect();
+    out.sort_by(|a, b| a.band.cmp(&b.band).then(a.channel.cmp(&b.channel)));
+    Ok(out)
+}
+
+/// Long-term per-channel noise and not-ours airtime utilisation from survey
+/// telemetry. Returns an empty list when no ClickHouse backend is configured.
+pub async fn rf_channel_observations(days: u32) -> Result<Vec<crate::rf::ChannelObservation>, String> {
+    let Some(url) = clickhouse_url() else { return Ok(Vec::new()); };
+    let (noise_q, airtime_q) = channel_history_queries(days);
+    let noise = crate::persist::clickhouse_post(&url, &noise_q).await?;
+    let airtime = crate::persist::clickhouse_post(&url, &airtime_q).await?;
+    parse_channel_history(&noise, &airtime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2087,6 +2201,23 @@ mod tests {
         let pie = pie_from_counts(m);
         assert_eq!(pie[0].label, "5g");
         assert_eq!(pie[0].value, 3);
+    }
+
+    #[test]
+    fn channel_history_parses_noise_and_not_ours_airtime() {
+        let noise = r#"{"host":"ap1","freq":2412,"noise":-88,"n":20}
+{"host":"ap2","freq":2412,"noise":-91,"n":10}
+{"host":"ap1","freq":5180,"noise":-85,"n":8}"#;
+        let air = r#"{"host":"ap1","freq":2412,"not_ours":0.12,"n":20}
+{"host":"ap1","freq":5180,"not_ours":0.35,"n":8}"#;
+        let v = parse_channel_history(noise, air).unwrap();
+        let c2 = v.iter().find(|x| x.band == "2g" && x.channel == 1).unwrap();
+        assert_eq!(c2.noise_dbm, Some(-88.0));
+        assert!((c2.not_ours_util_pct.unwrap() - 12.0).abs() < 1e-6);
+        assert_eq!(c2.noise_samples, 30);
+        let c5 = v.iter().find(|x| x.band == "5g" && x.channel == 36).unwrap();
+        assert_eq!(c5.noise_dbm, Some(-85.0));
+        assert!((c5.not_ours_util_pct.unwrap() - 35.0).abs() < 1e-6);
     }
 
     #[test]

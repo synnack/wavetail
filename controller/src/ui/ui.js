@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let csrfToken = '', currentUser = null;
 
@@ -730,7 +730,8 @@ function renderFloorList() {
 async function loadFloorData() {
   try {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
-    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || []; fleetAps = ap.fleet_aps || [];
+    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || [];
+    apInputs = ap.aps || []; fleetAps = ap.fleet_aps || []; plannedAps = ap.planned_aps || [];
     renderFloorList();
     for (const band of ['2g', '5g', '6g']) {
       const vals = [...new Set(apInputs.filter(a => a.band === band && a.allowed_channels && a.allowed_channels.length).flatMap(a => a.allowed_channels))].sort((a,b) => a-b);
@@ -753,37 +754,14 @@ async function loadFloorData() {
       return mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m);
     }));
     const prevAp = $('fp-ap-select') ? $('fp-ap-select').value : '';
+    const plannedNames = new Set(plannedAps.map(a => a.name));
     const apNames = [...new Set([
       ...fleetAps.map(a => a.name || a),
+      ...plannedAps.map(a => a.name),
       ...apInputs.map(a => a.ap),
     ])].filter(Boolean);
-    if (apNames.length) $('fp-ap-select').replaceChildren(...apNames.map(a => mk('option', null, a)));
-    else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs in fleet)'));
-    if (prevAp && apNames.includes(prevAp)) $('fp-ap-select').value = prevAp;
-    refreshRfApOptions();
-    if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
-    else if (floors.length) await selectFloor(floors[0].floor);
-    else drawFloor();
-    if (profiles.length && !currentWallProfile) { currentWallProfile = profiles[0].name; $('wp-select').value = currentWallProfile; loadProfileEditor(); }
-  } catch(e) { status(e.message,'bad'); }
-}
-
-async function loadFloorData() {
-  try {
-    const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
-    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || []; fleetAps = ap.fleet_aps || [];
-    renderFloorList();
-    const defOpt = mk('option', { value: '' }, '(use default attenuation)');
-    $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
-    $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
-    $('mat-list').replaceChildren(...materials.map(m =>
-      mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m)));
-    const prevAp = $('fp-ap-select') ? $('fp-ap-select').value : '';
-    const apNames = [...new Set([
-      ...fleetAps.map(a => a.name || a),
-      ...apInputs.map(a => a.ap),
-    ])].filter(Boolean);
-    if (apNames.length) $('fp-ap-select').replaceChildren(...apNames.map(a => mk('option', null, a)));
+    if (apNames.length) $('fp-ap-select').replaceChildren(...apNames.map(a =>
+      mk('option', { value: a }, a + (plannedNames.has(a) ? ' (planned)' : ''))));
     else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs in fleet)'));
     if (prevAp && apNames.includes(prevAp)) $('fp-ap-select').value = prevAp;
     refreshRfApOptions();
@@ -993,10 +971,16 @@ function renderApInspector(fp) {
   const elv = p.elevation_deg != null ? p.elevation_deg : -90;
   const head = mk('div', null,
     mk('b', null, p.ap), ' · floor ' + fp.floor + ' · ' + p.x.toFixed(2) + ',' + p.y.toFixed(2) + ' m');
+  const planned = plannedAps.find(a => a.name === p.ap);
   const detail = mk('div', { class: 'muted mt8' },
+    (planned ? 'PLANNED · ' : '') +
     'height ' + p.height_m.toFixed(1) + ' m · azimuth ' + az.toFixed(0) + '° · elevation ' + elv.toFixed(0) +
     '° · tx ' + (p.tx_power_dbm != null ? p.tx_power_dbm.toFixed(0) + ' dBm' : 'default') +
     ' · gain ' + (p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3) + ' dBi');
+  if (planned) {
+    const spec = planned.radios.map(r => r.band + ' ' + (r.htmode || '20MHz') + (r.channel != null ? ' ch' + r.channel : '')).join(' · ');
+    detail.textContent += ' · ' + spec;
+  }
   if (!fpEditMode) {
     el.replaceChildren(head, detail);
     return;
@@ -1011,9 +995,65 @@ function renderApInspector(fp) {
   }
   const floorBtn = mk('button', { 'data-action': 'move-ap-floor', disabled: otherFloors.length === 0 }, 'Move to floor');
   const invBtn = mk('button', { class: 'danger', 'data-action': 'return-ap' }, 'Return to inventory');
+  if (planned) {
+    const placedReal = new Set((floors || []).flatMap(f => (f.ap_placements || []).map(x => x.ap)).filter(n => !plannedAps.some(pa => pa.name === n)));
+    const targets = fleetAps.map(a => a.name || a).filter(n => !placedReal.has(n));
+    const assignSel = mk('select', { id: 'fp-assign-target' });
+    if (targets.length) targets.forEach(n => assignSel.appendChild(mk('option', { value: n }, n)));
+    else assignSel.appendChild(mk('option', { value: '' }, '(no unplaced fleet APs)'));
+    const assignBtn = mk('button', { 'data-action': 'assign-planned-ap', disabled: targets.length === 0 }, 'Assign to provisioned AP');
+    const delBtn = mk('button', { class: 'danger', 'data-action': 'delete-planned-ap' }, 'Delete planned AP');
+    const controls = mk('div', { class: 'fp-wall-controls' },
+      moveBtn, mk('label', null, 'floor ', floorSel), floorBtn, mk('label', null, 'assign ', assignSel), assignBtn, delBtn);
+    el.replaceChildren(head, detail, controls);
+    return;
+  }
   const controls = mk('div', { class: 'fp-wall-controls' },
     moveBtn, mk('label', null, 'floor ', floorSel), floorBtn, invBtn);
   el.replaceChildren(head, detail, controls);
+}
+async function createPlannedAp() {
+  if (!fpEditMode) return status('click Edit floorplan to modify','bad');
+  const name = ($('fp-plan-name').value || '').trim();
+  if (!name) return status('planned AP name required','bad');
+  const country = ($('fp-plan-country').value || '').trim() || null;
+  const tx = $('fp-plan-tx').value ? +$('fp-plan-tx').value : null;
+  const radios = [];
+  for (const band of ['2g', '5g', '6g']) {
+    const hm = $('fp-plan-' + band).value;
+    if (!hm) continue;
+    radios.push({ band, htmode: hm, tx_power_dbm: tx, country, allowed_channels: [] });
+  }
+  if (!radios.length) return status('select at least one planned radio','bad');
+  try {
+    await api('/v1/ui/planned-aps', {method:'POST', body:JSON.stringify({ name, radios })});
+    await loadFloorData();
+    if ($('fp-ap-select')) $('fp-ap-select').value = name;
+    status('planned AP created: ' + name);
+  } catch(e) { status(e.message,'bad'); }
+}
+async function deletePlannedAp() {
+  if (!selectedAp) return status('select a planned AP first','bad');
+  const name = selectedAp;
+  try {
+    await api('/v1/ui/planned-aps/' + encodeURIComponent(name), {method:'DELETE'});
+    selectedAp = null;
+    await loadFloorData();
+    status('planned AP deleted: ' + name);
+  } catch(e) { status(e.message,'bad'); }
+}
+async function assignPlannedAp() {
+  if (!selectedAp) return status('select a planned AP first','bad');
+  const sel = $('fp-assign-target');
+  const to = sel ? sel.value : '';
+  if (!to) return status('select a provisioned AP','bad');
+  const name = selectedAp;
+  try {
+    await api('/v1/ui/planned-aps/' + encodeURIComponent(name) + '/assign', {method:'POST', body:JSON.stringify({ to })});
+    selectedAp = to;
+    await loadFloorData();
+    status('assigned planned AP ' + name + ' → ' + to);
+  } catch(e) { status(e.message,'bad'); }
 }
 async function overrideWall(id, profile) {
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
@@ -1428,7 +1468,8 @@ function drawFloor(fp) {
       ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),16,0,Math.PI*2); ctx.fill();
       ctx.fillStyle = selected ? '#f47721' : '#0b6bcb'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),12,0,Math.PI*2); ctx.fill();
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),12,0,Math.PI*2); ctx.stroke();
-      const label = p.ap + (info && info.channel != null ? ' · ch ' + info.channel : '') + (info && info.band ? ' · ' + info.band : '');
+      const isPlanned = plannedAps.some(pa => pa.name === p.ap);
+      const label = (isPlanned ? '*' : '') + p.ap + (info && info.channel != null ? ' · ch ' + info.channel : '') + (info && info.band ? ' · ' + info.band : '');
       ctx.font = '600 16px sans-serif';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, tx(p.x)+20, ty(p.y)-12);
       ctx.fillStyle = '#102a43'; ctx.fillText(label, tx(p.x)+20, ty(p.y)-12);
@@ -1603,8 +1644,30 @@ async function simulateFloor() {
   } catch(e) { status(e.message,'bad'); }
 }
 
+async function loadChannelHistory() {
+  const el = $('rf-channel-history');
+  if (!el) return;
+  const days = Math.max(1, Math.min(30, +($('rf-history-days') ? $('rf-history-days').value : 7) || 7));
+  try {
+    const r = await api('/v1/ui/rf/channel-history?days=' + days);
+    if (!r.telemetry_available) { el.textContent = 'Telemetry backend not configured.'; return; }
+    const rows = r.channels || [];
+    if (!rows.length) { el.textContent = 'No long-term channel observations available.'; return; }
+    const tableEl = mk('table');
+    tableEl.appendChild(mk('thead', null, mk('tr', null, ['Band','Channel','Noise dBm','Not-ours %','Samples'].map(h => mk('th', null, h)))));
+    const tbody = mk('tbody');
+    rows.forEach(c => tbody.appendChild(mk('tr', null,
+      mk('td', null, c.band), mk('td', null, c.channel),
+      mk('td', null, c.noise_dbm != null ? c.noise_dbm.toFixed(1) : '-'),
+      mk('td', null, c.not_ours_util_pct != null ? c.not_ours_util_pct.toFixed(1) : '-'),
+      mk('td', null, Math.max(c.noise_samples || 0, c.airtime_samples || 0)))));
+    tableEl.appendChild(tbody);
+    el.replaceChildren(tableEl);
+  } catch(e) { el.textContent = 'History failed: ' + e.message; }
+}
 async function planRf() {
-  const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value,
+    history_days: Math.max(1, Math.min(30, +($('rf-history-days') ? $('rf-history-days').value : 7) || 7))};
   const allowed = {};
   for (const band of ['2g', '5g', '6g']) {
     let val = '';
@@ -1624,6 +1687,7 @@ async function planRf() {
   try {
     lastPlan = await api('/v1/ui/rf/plan', {method:'POST', body:JSON.stringify(body)});
     renderPlan();
+    loadChannelHistory();
     status('plan ready');
     if (r1 && r1.scrollIntoView) r1.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch(e) {
@@ -1643,7 +1707,7 @@ function renderPlan() {
   } else {
     nodes.push(mk('div', { class: 'muted' }, 'Edit channel or TX power before writing the candidate configuration.'));
     const tableEl = mk('table');
-    tableEl.appendChild(mk('thead', null, mk('tr', null, ['AP','Band / width','Floor','Channel','TX dBm','Reason'].map(h => mk('th', null, h)))));
+    tableEl.appendChild(mk('thead', null, mk('tr', null, ['AP','Band / width','Floor','Channel','TX dBm','Long-term noise','Not-ours','Reason'].map(h => mk('th', null, h)))));
     const tbody = mk('tbody');
     p.changes.forEach(c => {
       const widthLabel = c.htmode || (c.channel_width_mhz ? c.channel_width_mhz + ' MHz' : '');
@@ -1654,6 +1718,8 @@ function renderPlan() {
           'data-plan-field': 'channel', 'data-ap': c.ap, 'data-band': c.band })),
         mk('td', null, mk('input', { type: 'number', class: 'w70', min: '0', max: '33', step: '1', value: Math.round(c.recommended_txpower_dbm),
           'data-plan-field': 'txpower', 'data-ap': c.ap, 'data-band': c.band })),
+        mk('td', null, c.long_term_noise_dbm != null ? c.long_term_noise_dbm.toFixed(1) + ' dBm' : '-'),
+        mk('td', null, c.long_term_not_ours_util_pct != null ? c.long_term_not_ours_util_pct.toFixed(1) + '%' : '-'),
         mk('td', null, c.reason)));
     });
     tableEl.appendChild(tbody);
@@ -1725,9 +1791,13 @@ document.addEventListener('click', ev => {
     case 'move-ap-on-plan': if (selectedAp) { moveApMode = !moveApMode; placeApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp); } break;
     case 'move-ap-floor': moveApToFloor(); break;
     case 'return-ap': returnApToInventory(); break;
+    case 'create-planned-ap': createPlannedAp(); break;
+    case 'delete-planned-ap': deletePlannedAp(); break;
+    case 'assign-planned-ap': assignPlannedAp(); break;
     case 'toggle-probe': toggleProbe(); break;
     case 'simulate-floor': simulateFloor(); break;
     case 'plan-rf': planRf(); break;
+    case 'load-channel-history': loadChannelHistory(); break;
     case 'new-profile': newProfile(); break;
     case 'save-profile': saveProfile(); break;
     case 'reset-profile': resetProfile(); break;
