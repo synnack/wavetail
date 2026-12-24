@@ -1087,7 +1087,7 @@ fn metrics_query(mac: &str, range_s: u64, limit: u64) -> String {
              'wlan_station_connected_time_s','wlan_station_rx_packets','wlan_station_tx_packets',\
              'wlan_station_hostapd_rx_bytes','wlan_station_hostapd_tx_bytes',\
              'wlan_station_hostapd_rx_airtime_ms','wlan_station_hostapd_tx_airtime_ms') \
-         ORDER BY ts ASC LIMIT {limit} FORMAT JSONEachRow"
+         ORDER BY ts DESC LIMIT {limit} FORMAT JSONEachRow"
     )
 }
 
@@ -1150,8 +1150,10 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
     #[derive(Default)]
     struct Bucket {
         ts: i64,
-        rx: Option<f64>,
-        tx: Option<f64>,
+        rx_nl: Option<f64>,
+        tx_nl: Option<f64>,
+        rx_ha: Option<f64>,
+        tx_ha: Option<f64>,
         signal: Option<f64>,
         signal_avg: Option<f64>,
         expected: Option<f64>,
@@ -1170,8 +1172,10 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
             buckets.last_mut().unwrap()
         };
         match metric.as_str() {
-            "wlan_station_rx_bytes" | "wlan_station_hostapd_rx_bytes" => b.rx = Some(*val),
-            "wlan_station_tx_bytes" | "wlan_station_hostapd_tx_bytes" => b.tx = Some(*val),
+            "wlan_station_rx_bytes" => b.rx_nl = Some(*val),
+            "wlan_station_tx_bytes" => b.tx_nl = Some(*val),
+            "wlan_station_hostapd_rx_bytes" => b.rx_ha = Some(*val),
+            "wlan_station_hostapd_tx_bytes" => b.tx_ha = Some(*val),
             "wlan_station_signal_dbm" => b.signal = Some(*val),
             "wlan_station_signal_avg_dbm" => b.signal_avg = Some(*val),
             "wlan_station_expected_throughput" => b.expected = Some(*val),
@@ -1187,13 +1191,17 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
     for b in &buckets {
         let mut rx_bps = None;
         let mut tx_bps = None;
+        let rx_now = b.rx_nl.or(b.rx_ha);
+        let tx_now = b.tx_nl.or(b.tx_ha);
         if let Some(p) = prev {
             let dt = (b.ts - p.ts) as f64 / 1000.0;
             if dt > 0.0 {
-                if let (Some(a), Some(c)) = (p.rx, b.rx) {
+                let rx_prev = if b.rx_nl.is_some() { p.rx_nl.or(p.rx_ha) } else { p.rx_ha.or(p.rx_nl) };
+                let tx_prev = if b.tx_nl.is_some() { p.tx_nl.or(p.tx_ha) } else { p.tx_ha.or(p.tx_nl) };
+                if let (Some(a), Some(c)) = (rx_prev, rx_now) {
                     if c >= a { rx_bps = Some((c - a) * 8.0 / dt); }
                 }
-                if let (Some(a), Some(c)) = (p.tx, b.tx) {
+                if let (Some(a), Some(c)) = (tx_prev, tx_now) {
                     if c >= a { tx_bps = Some((c - a) * 8.0 / dt); }
                 }
             }
@@ -1275,7 +1283,10 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     detail.telemetry_source = "live".into();
     match crate::persist::clickhouse_post(&url, &metrics_query(mac, range, lim)).await {
         Ok(text) => match parse_metrics_rows(&text) {
-            Ok(rows) => {
+            Ok(mut rows) => {
+                // Query returns newest-first to keep the limit useful; the
+                // goodput delta builder and raw table expect oldest-first.
+                rows.reverse();
                 detail.goodput = build_goodput_series(&rows);
                 detail.telemetry = rows
                     .into_iter()
@@ -1286,7 +1297,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         },
         Err(e) => detail.telemetry_error = Some(e),
     }
-    match crate::persist::clickhouse_post(&url, &logs_query(mac, range, lim.min(1000))).await {
+    match crate::persist::clickhouse_post(&url, &logs_query(mac, range, lim.min(5000))).await {
         Ok(text) => match parse_log_rows(&text) {
             Ok(rows) => detail.logs = rows,
             Err(e) => detail.telemetry_error = Some(e),

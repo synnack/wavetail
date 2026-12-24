@@ -24,6 +24,9 @@ table { border-collapse:collapse; width:100%; background:var(--panel); border:1p
 th,td { text-align:left; padding:6px 8px; border-bottom:1px solid #e7ecf2; font-size:12px; vertical-align:top; }
 th { color:var(--muted); font-weight:600; background:#f8fafc; }
 tr.clickable:hover { background:var(--soft); cursor:pointer; }
+th.sortable { cursor:pointer; user-select:none; }
+th.sortable:hover { background:#eef4fb; }
+.sort-arrow { color:var(--muted); font-size:10px; }
 .row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start; }
 .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; box-shadow:0 1px 2px rgba(16,24,40,.03); }
 .panel h2 { font-size:14px; margin:0 0 8px; color:#102a43; }
@@ -153,11 +156,21 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   <section id="tab-clients" class="hidden">
     <div class="panel"><h2>Clients</h2><div class="scroll"><table id="clients-table"></table></div></div>
     <div id="sta-detail" class="hidden">
-      <div class="panel"><h2 id="sta-title"></h2><div id="sta-summary"></div></div>
-      <div class="grid2">
-        <div class="panel"><h2>Goodput / signal</h2><div id="sta-chart"></div><div id="sta-goodput" class="scroll"></div></div>
-        <div class="panel"><h2>Telemetry</h2><div id="sta-telemetry" class="scroll"></div></div>
+      <div class="toolbar">
+        <button onclick="showTab('overview')">← Back to overview</button>
+        <h2 id="sta-title" style="margin:0"></h2>
+        <label>range <select id="sta-range" onchange="openSta(activeSta)">
+          <option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option>
+        </select></label>
+        <button class="primary" onclick="openSta(activeSta)">Refresh</button>
       </div>
+      <div class="panel"><h2>Client state</h2><div id="sta-summary"></div></div>
+      <div class="cards" id="sta-cards"></div>
+      <div class="grid2">
+        <div class="panel"><h2>Goodput over time (RX / TX)</h2><div id="sta-chart-goodput"></div></div>
+        <div class="panel"><h2>Signal over time (dBm)</h2><div id="sta-chart-signal"></div></div>
+      </div>
+      <div class="panel"><h2>Latest telemetry per metric</h2><div id="sta-telemetry" class="scroll"></div></div>
       <div class="panel"><h2>Logs</h2><div id="sta-logs" class="scroll"></div></div>
     </div>
   </section>
@@ -305,10 +318,41 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   if (b.dataset.tab==='floorplan' || b.dataset.tab==='rf') loadFloorData();
 });
 
-function table(el, headers, rows, onRow) {
-  el.innerHTML = '<thead><tr>'+headers.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+
-    rows.map((r,i)=>'<tr class="'+(onRow?'clickable':'')+'" data-i="'+i+'">'+r.map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('')+'</tbody>';
-  if (onRow) el.querySelectorAll('tbody tr').forEach(tr=>tr.onclick=()=>onRow(Number(tr.dataset.i)));
+function table(el, headers, rows, onRow, opts={}) {
+  if (opts.sortable) {
+    if (!el._tableSort) el._tableSort = { col: opts.defaultSort ?? null, dir: 1 };
+  }
+  let data = rows.slice();
+  const st = el._tableSort;
+  if (opts.sortable && st && st.col !== null && st.col !== undefined) {
+    const col = st.col;
+    data.sort((a, b) => {
+      let av = a[col] ?? '', bv = b[col] ?? '';
+      if (av === '-') av = ''; if (bv === '-') bv = '';
+      const an = Number(av), bn = Number(bv);
+      let cmp;
+      if (av !== '' && bv !== '' && !isNaN(an) && !isNaN(bn)) cmp = an - bn;
+      else cmp = String(av).localeCompare(String(bv), 'en', { numeric: true, sensitivity: 'base' });
+      if (cmp === 0) cmp = String(a[0] ?? '').localeCompare(String(b[0] ?? ''));
+      return cmp * st.dir;
+    });
+  }
+  const head = headers.map((h, i) => {
+    if (!opts.sortable) return '<th>' + esc(h) + '</th>';
+    const arrow = st && st.col === i ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
+    return '<th class="sortable" data-col="' + i + '">' + esc(h) + '<span class="sort-arrow">' + arrow + '</span></th>';
+  }).join('');
+  el.innerHTML = '<thead><tr>' + head + '</tr></thead><tbody>' +
+    data.map((r, i) => '<tr class="' + (onRow ? 'clickable' : '') + '" data-i="' + i + '">' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') + '</tbody>';
+  if (onRow) el.querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => onRow(Number(tr.dataset.i), data[Number(tr.dataset.i)]));
+  if (opts.sortable) {
+    el.querySelectorAll('th.sortable').forEach(th => th.onclick = () => {
+      const col = Number(th.dataset.col);
+      if (el._tableSort.col === col) el._tableSort.dir *= -1;
+      else { el._tableSort.col = col; el._tableSort.dir = 1; }
+      table(el, headers, rows, onRow, opts);
+    });
+  }
 }
 
 const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#ad1457','#6d4c41','#546e7a','#2e7d32'];
@@ -437,7 +481,7 @@ async function openAp(name) {
       c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
       c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
       c.tx_retries ?? '-', c.tx_failed ?? '-'
-    ]), i => openSta(clients[i].mac));
+    ]), (i, row) => openSta(row[0]), {sortable:true, defaultSort:1});
     table($('ap-logs'), ['time','event','ifname','message'], (d.logs || []).map(l => [new Date(l.ts_ms).toISOString(), l.event, l.ifname, l.message]));
   } catch(e) { $('ap-reasons').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
 }
@@ -474,7 +518,7 @@ async function loadOverview() {
     ], fmtBpsAxis);
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
+    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -482,7 +526,7 @@ async function loadOverview() {
 async function loadClients() {
   try {
     const d = await api('/v1/ui/overview');
-    table($('clients-table'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), i=>openSta(d.users[i].mac));
+    table($('clients-table'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
   } catch(e) { status(e.message,'bad'); }
 }
 
@@ -492,20 +536,70 @@ async function openSta(mac) {
   $('sta-detail').classList.remove('hidden');
   $('sta-title').textContent = 'STA ' + mac;
   $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';
+  $('sta-cards').innerHTML = '';
   try {
-    const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
-    const d = await api('/v1/ui/sta/'+encodeURIComponent(mac)+'?range='+encodeURIComponent(range)+'&limit=5000');
+    const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
+    const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
-    $('sta-summary').innerHTML = '<table><tbody>'+Object.entries({
-      mac:d.mac, user:u.user, outer_identity:u.outer_identity, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,
-      owner:u.owner, suite:u.suite, assoc_ms:u.assoc_ms, ipv4_ms:u.ipv4_ms, ipv6_ms:u.ipv6_ms,
-    }).map(([k,v])=>'<tr><th>'+esc(k)+'</th><td>'+esc(v??'-')+'</td></tr>').join('')+'</tbody></table>';
+    $('sta-summary').innerHTML = '<table><tbody>' + Object.entries({
+      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
+      vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
+      assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms, last_seen_ms: u.last_seen_ms,
+      found: d.found
+    }).map(([k, v]) => '<tr><th>' + esc(k) + '</th><td>' + (k === 'ap' && v ? '<span class="ap-link" onclick="openAp(this.textContent)">' + esc(v) + '</span>' : esc(v ?? '-')) + '</td></tr>').join('') + '</tbody></table>';
+
+    const telemetry = d.telemetry || [];
+    const latestByMetric = {};
+    for (const t of telemetry) latestByMetric[t.metric] = t;
+    const latest = name => latestByMetric[name];
     const pts = d.goodput || [];
-    $('sta-chart').innerHTML = pts.length ? sparkline(pts) : '<span class="muted">No time-series data available.</span>';
-    table($('sta-goodput'), ['time','rx bps','tx bps','signal dBm','expected bps','retries','failed'], pts.slice(-100).reverse().map(p=>[new Date(p.ts_ms).toISOString(),p.rx_bps?.toFixed(0)??'-',p.tx_bps?.toFixed(0)??'-',p.signal_dbm??'-',p.expected_bps?.toFixed(0)??'-',p.tx_retries??'-',p.tx_failed??'-']));
-    table($('sta-telemetry'), ['time','metric','value'], (d.telemetry||[]).slice(-200).reverse().map(t=>[new Date(t.ts_ms).toISOString(),t.metric,t.value]));
-    table($('sta-logs'), ['time','host','event','ifname','message'], (d.logs||[]).map(l=>[new Date(l.ts_ms).toISOString(),l.host,l.event,l.ifname,l.message]));
-  } catch(e) { $('sta-summary').innerHTML = '<span class="bad">'+esc(e.message)+'</span>'; }
+    const lastWith = key => { for (let i = pts.length - 1; i >= 0; i--) if (pts[i][key] != null) return pts[i][key]; return null; };
+    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
+    const sig = lastWith('signal_dbm') ?? (latest('wlan_station_signal_dbm')?.value ?? null);
+    const expected = lastWith('expected_bps') ?? (latest('wlan_station_expected_throughput')?.value ?? null);
+    const rx = lastWith('rx_bps');
+    const tx = lastWith('tx_bps');
+    const retries = lastWith('tx_retries') ?? latest('wlan_station_tx_retries')?.value ?? null;
+    const failed = lastWith('tx_failed') ?? latest('wlan_station_tx_failed')?.value ?? null;
+    const connected = latest('wlan_station_connected_time_s')?.value ?? null;
+    $('sta-cards').innerHTML = [
+      ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || '-'], ['VLAN', u.vlan ?? '-'],
+      ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
+      ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
+      ['Expected throughput', fmtBps(expected)],
+      ['Uplink goodput (AP RX)', fmtBps(rx)], ['Downlink goodput (AP TX)', fmtBps(tx)],
+      ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
+      ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
+      ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
+    ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
+
+    const fmtBpsAxis = v => { const a = Math.abs(v); const sg = v < 0 ? '-' : ''; return sg + (a >= 1e9 ? (a/1e9).toFixed(1)+' Gbit/s' : a >= 1e6 ? (a/1e6).toFixed(1)+' Mbit/s' : a >= 1e3 ? (a/1e3).toFixed(1)+' kbit/s' : a.toFixed(0)+' bit/s'); };
+    lineChartMulti($('sta-chart-goodput'), [
+      {label:'Uplink (AP RX)', color:'#0b6bcb', points: pts.filter(p => p.rx_bps != null).map(p => ({t_ms:p.ts_ms, value:p.rx_bps}))},
+      {label:'Downlink (AP TX, negative)', color:'#1a7f37', points: pts.filter(p => p.tx_bps != null).map(p => ({t_ms:p.ts_ms, value:-p.tx_bps}))},
+    ], fmtBpsAxis);
+    lineChartMulti($('sta-chart-signal'), [
+      {label:'signal', color:'#0b6bcb', points: pts.filter(p => p.signal_dbm != null).map(p => ({t_ms:p.ts_ms, value:p.signal_dbm}))},
+    ], v => v.toFixed(0) + ' dBm', false);
+
+    const latestRows = Object.values(latestByMetric).sort((a, b) => String(a.metric).localeCompare(String(b.metric)));
+    if (latestRows.length) {
+      table($('sta-telemetry'), ['metric', 'latest value', 'time', 'samples'], latestRows.map(t => [
+        t.metric, typeof t.value === 'number' ? (Math.abs(t.value) >= 1000 ? t.value.toFixed(0) : t.value.toFixed(2)) : t.value,
+        new Date(t.ts_ms).toISOString(), telemetry.filter(x => x.metric === t.metric).length
+      ]));
+    } else {
+      $('sta-telemetry').innerHTML = '<div class="muted">No telemetry samples in selected range.</div>';
+    }
+    const logs = d.logs || [];
+    if (logs.length) {
+      table($('sta-logs'), ['time', 'host', 'event', 'ifname', 'message', 'attributes'], logs.map(l => [
+        new Date(l.ts_ms).toISOString(), l.host, l.event, l.ifname, l.message, JSON.stringify(l.attributes || {})
+      ]));
+    } else {
+      $('sta-logs').innerHTML = '<div class="muted">No logs in selected range.</div>';
+    }
+  } catch(e) { $('sta-summary').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
 }
 
 function sparkline(pts) {
