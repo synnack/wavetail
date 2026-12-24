@@ -3,17 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>wifictl admin</title>
+<title>WaveTail admin</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root { --bg:#f3f6f9; --panel:#ffffff; --line:#d6dde6; --fg:#1f2933; --muted:#5b6776; --accent:#0b6bcb; --ok:#1a7f37; --warn:#b26a00; --bad:#c62828; --soft:#eef4fb; }
 * { box-sizing:border-box; }
 body { margin:0; font:14px/1.4 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
-header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:#fff; border-bottom:1px solid var(--line); box-shadow:0 1px 2px rgba(16,24,40,.04); }
-header h1 { font-size:16px; margin:0; color:#102a43; }
+header { position:sticky; top:0; z-index:100; display:flex; align-items:center; gap:16px; padding:10px 16px; background:#16212c; border-bottom:3px solid #F47721; box-shadow:0 1px 3px rgba(9,18,28,.35); }
+header .brand img { height:26px; width:auto; display:block; }
+header h1 { font-size:16px; margin:0; color:#fff; }
+header .muted { color:#9fb0c0; }
+header #logout-btn { background:transparent; color:#d7e1ea; border-color:#3d4d5c; }
+header #logout-btn:hover { background:rgba(255,255,255,.08); color:#fff; }
 nav { display:flex; gap:4px; }
-nav button { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
-nav button:hover { background:var(--soft); color:var(--fg); }
-nav button.active { color:var(--accent); border-color:#b9d4f2; background:var(--soft); font-weight:600; }
+nav button { background:transparent; color:#b8c7d6; border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
+nav button:hover { background:rgba(255,255,255,.08); color:#fff; }
+nav button.active { color:#ffab74; border-color:rgba(244,119,33,.45); background:rgba(244,119,33,.14); font-weight:600; }
 main { padding:16px; }
 .hidden { display:none !important; }
 .cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
@@ -73,12 +78,12 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .login-wrap input { width:100%; padding:8px; }
 .login-wrap button { width:100%; padding:8px; margin-top:12px; }
 .login-error { color:var(--bad); font-size:12px; min-height:16px; margin-top:8px; }
-#who { color:var(--muted); font-size:12px; margin-left:auto; }
+#who { color:#9fb0c0; font-size:12px; margin-left:auto; }
 </style>
 </head>
 <body>
 <header>
-  <h1>wifictl admin</h1>
+  <h1 class="brand"><img src="/brand-lockup-dark.svg" alt="WaveTail admin"></h1>
   <nav id="nav">
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="clients">Clients</button>
@@ -90,7 +95,8 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   <button id="logout-btn" class="hidden" onclick="logout()">Logout</button>
 </header>
 <div id="login-screen" class="login-wrap hidden">
-  <h2>wifictl admin login</h2>
+  <div style="text-align:center"><img src="/brand-mark-light.svg" alt="WaveTail" style="width:64px;height:64px"></div>
+  <h2 style="text-align:center">WaveTail admin login</h2>
   <label>Username <input id="login-user" autocomplete="username"></label>
   <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
   <button class="primary" onclick="login()">Sign in</button>

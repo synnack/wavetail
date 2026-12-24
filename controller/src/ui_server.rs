@@ -36,6 +36,21 @@ pub struct HttpRequest {
     pub peer: String,
 }
 
+/// Static brand assets (WaveTail logo set), embedded in the binary.
+/// Dark variants have cream fur for dark surfaces; light variants have
+/// charcoal fur for light surfaces. The lockups add the wordmark.
+fn static_asset(path_only: &str) -> Option<(&'static str, &'static [u8])> {
+    let svg = "image/svg+xml";
+    match path_only {
+        "/favicon.svg" => Some((svg, include_bytes!("ui/wavetail-favicon.svg"))),
+        "/brand-mark-light.svg" => Some((svg, include_bytes!("ui/wavetail-mark-light.svg"))),
+        "/brand-mark-dark.svg" => Some((svg, include_bytes!("ui/wavetail-mark-dark.svg"))),
+        "/brand-lockup-light.svg" => Some((svg, include_bytes!("ui/wavetail-dashboard-light.svg"))),
+        "/brand-lockup-dark.svg" => Some((svg, include_bytes!("ui/wavetail-dashboard-dark.svg"))),
+        _ => None,
+    }
+}
+
 fn security_headers() -> Vec<(String, String)> {
     vec![
         ("X-Content-Type-Options".into(), "nosniff".into()),
@@ -152,6 +167,11 @@ impl UiServer {
 
         if req.method == "GET" && (path_only == "/ui" || path_only == "/ui/" || path_only == "/") {
             return http_response("200 OK", "text/html; charset=utf-8", include_bytes!("ui.html"), &[]);
+        }
+        if req.method == "GET" {
+            if let Some((content_type, body)) = static_asset(path_only) {
+                return http_response("200 OK", content_type, body, &[]);
+            }
         }
         if req.method == "GET" && path_only == "/v1/ui/auth-info" {
             return json_response("200 OK", &serde_json::json!({
@@ -378,6 +398,23 @@ mod tests {
         assert!(text.contains("Content-Security-Policy:"));
         assert!(text.contains("X-Frame-Options: DENY"));
         assert!(text.contains("X-Content-Type-Options: nosniff"));
+    }
+
+    #[test]
+    fn brand_assets_are_served_as_svg() {
+        for path in ["/favicon.svg", "/brand-mark-light.svg", "/brand-mark-dark.svg", "/brand-lockup-light.svg", "/brand-lockup-dark.svg"] {
+            let (ct, body) = static_asset(path).unwrap_or_else(|| panic!("{path} missing"));
+            assert_eq!(ct, "image/svg+xml", "{path} wrong content type");
+            assert!(body.starts_with(b"<svg"), "{path} is not an svg document");
+            assert!(body.windows(6).any(|w| w == b"<title"), "{path} missing accessibility title");
+        }
+        assert!(static_asset("/brand.svg").is_none());
+        assert!(static_asset("/brand-lockup-dark.svg/extra").is_none());
+        // The page itself must reference the assets so they are actually used.
+        let html = include_str!("ui.html");
+        for marker in ["/favicon.svg", "/brand-lockup-dark.svg", "/brand-mark-light.svg"] {
+            assert!(html.contains(marker), "ui.html missing asset reference: {marker}");
+        }
     }
 
     #[test]
