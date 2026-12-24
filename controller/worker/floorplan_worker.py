@@ -113,6 +113,16 @@ def parse_paint_luminance(s):
             'darkgray': 0.4, 'darkgrey': 0.4, 'silver': 0.75}.get(t)
 
 
+def guess_wall_profile(thickness_m, exterior):
+    if thickness_m <= 0:
+        return None
+    if thickness_m <= 0.04:
+        return 'low_e_glazing' if exterior else 'glass'
+    if thickness_m <= 0.15:
+        return 'low_e_glazing' if exterior else 'metalstud_rockwool_gypsum'
+    return 'brick' if exterior else 'concrete'
+
+
 def extract_svg_wall_segments(text, view, warnings):
     """Prefer dark filled architectural wall blocks (centerline segments)."""
     vx, vy, vw, vh = view
@@ -140,12 +150,12 @@ def extract_svg_wall_segments(text, view, warnings):
             continue
         if fill_lum is not None and fill_lum < 0.45:
             if w >= h:
-                filled.append(((x, y + h / 2.0), (x + w, y + h / 2.0)))
+                filled.append(((x, y + h / 2.0), (x + w, y + h / 2.0), min(w, h)))
             else:
-                filled.append(((x + w / 2.0, y), (x + w / 2.0, y + h)))
+                filled.append(((x + w / 2.0, y), (x + w / 2.0, y + h), min(w, h)))
     if len(filled) >= 3:
         return filled
-    return parse_svg_geometry(text, warnings)
+    return [(a, b, 0.0) for a, b in parse_svg_geometry(text, warnings)]
 
 
 def attr(tag, name):
@@ -331,14 +341,17 @@ def parse_svg_geometry(text, warnings):
     return segs
 
 
-def make_floor(floor_id, name, elevation, segs, warnings, background=None, width_m=None, height_m=None, scale=1.0, scale_source='assumed', confidence=0.1, material_hints=None, crop=True):
+def make_floor(floor_id, name, elevation, segs, warnings, background=None, width_m=None, height_m=None, scale=1.0, scale_source='assumed', confidence=0.1, material_hints=None, crop=True, wall_profiles=None):
     clean = []
-    for a, b in segs[:MAX_WALLS * 4]:
+    clean_profiles = []
+    for idx, (a, b) in enumerate(segs[:MAX_WALLS * 4]):
         if all(math.isfinite(v) for v in (a[0], a[1], b[0], b[1])) and (a[0]-b[0])**2 + (a[1]-b[1])**2 > 1e-10:
             clean.append((a, b))
+            clean_profiles.append(wall_profiles[idx] if wall_profiles is not None and idx < len(wall_profiles) else None)
     if len(clean) > MAX_WALLS:
         warn(warnings, f'floor {floor_id}: wall count truncated to {MAX_WALLS}')
         clean = clean[:MAX_WALLS]
+        clean_profiles = clean_profiles[:MAX_WALLS]
     if clean:
         minx = min(min(a[0], b[0]) for a, b in clean)
         miny = min(min(a[1], b[1]) for a, b in clean)
@@ -362,7 +375,8 @@ def make_floor(floor_id, name, elevation, segs, warnings, background=None, width
             'id': f'w{idx+1}',
             'start': {'x': round(a[0]-minx, 6), 'y': round(a[1]-miny, 6)},
             'end': {'x': round(b[0]-minx, 6), 'y': round(b[1]-miny, 6)},
-            'profile': None, 'attenuation_db': None,
+            'profile': clean_profiles[idx] if idx < len(clean_profiles) else None,
+            'attenuation_db': None,
             'material_hint': (material_hints or {}).get(idx),
         })
     svg = emit_svg(w, h, walls, background)
@@ -476,11 +490,33 @@ def import_svg(path, options, warnings):
                 scale, scale_source, conf = 0.01, 'assumed', 0.1
                 warn(warnings, 'SVG has no physical units; calibrate scale in review')
     origin_x, origin_y = view[0], view[1]
-    scaled = [(((a[0]-origin_x)*scale, (a[1]-origin_y)*scale), ((b[0]-origin_x)*scale, (b[1]-origin_y)*scale)) for a, b in segs]
+    scaled = []
+    thicknesses = []
+    for a, b, thickness_units in segs:
+        sa = ((a[0]-origin_x)*scale, (a[1]-origin_y)*scale)
+        sb = ((b[0]-origin_x)*scale, (b[1]-origin_y)*scale)
+        scaled.append((sa, sb))
+        thicknesses.append(thickness_units * scale)
+    if scaled:
+        minx = min(min(a[0], b[0]) for a, b in scaled); maxx = max(max(a[0], b[0]) for a, b in scaled)
+        miny = min(min(a[1], b[1]) for a, b in scaled); maxy = max(max(a[1], b[1]) for a, b in scaled)
+    else:
+        minx = maxx = miny = maxy = 0.0
+    tol = max(maxx - minx, maxy - miny) * 0.02
+    def near(v, lo, hi):
+        return v <= lo + tol or v >= hi - tol
+    profiles = []
+    for (sa, sb), th in zip(scaled, thicknesses):
+        horizontal = abs(sb[0] - sa[0]) >= abs(sb[1] - sa[1])
+        if horizontal:
+            exterior = near(sa[1], miny, maxy) and near(sb[1], miny, maxy)
+        else:
+            exterior = near(sa[0], minx, maxx) and near(sb[0], minx, maxx)
+        profiles.append(guess_wall_profile(th, exterior))
     width_m = w if w else (view[2] * scale if view[2] > 0 else (max((max(a[0],b[0]) for a,b in scaled), default=10.0)))
     height_m = h if h else (view[3] * scale if view[3] > 0 else (max((max(a[1],b[1]) for a,b in scaled), default=10.0)))
     elevation = float(options.get('elevation_m') or 0.0)
-    floor = make_floor(floor_id, options.get('name') or ('Floor ' + floor_id), elevation, scaled, warnings, width_m=width_m, height_m=height_m, scale=scale, scale_source=scale_source, confidence=conf, crop=False)
+    floor = make_floor(floor_id, options.get('name') or ('Floor ' + floor_id), elevation, scaled, warnings, width_m=width_m, height_m=height_m, scale=scale, scale_source=scale_source, confidence=conf, crop=False, wall_profiles=profiles)
     return [floor]
 
 

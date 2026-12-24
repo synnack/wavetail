@@ -141,8 +141,8 @@
         <h2 class="mt12">New / update floor</h2>
         <label>floor id <input id="fp-floor" size="8" placeholder="0" value="0"></label>
         <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
-        <label>width m <input id="fp-width" type="number" step="0.1" class="w80"></label>
-        <label>height m <input id="fp-height" type="number" step="0.1" class="w80"></label>
+        <label>length m <input id="fp-width" type="number" step="0.1" class="w80"></label>
+        <label>width m <input id="fp-height" type="number" step="0.1" class="w80"></label>
         <label>scale m/unit <input id="fp-scale" type="number" step="0.01" class="w80"></label>
         <label>floor atten dB <input id="fp-flooratt" type="number" step="0.5" value="12" class="w80"></label>
         <label>z m <input id="fp-z" type="number" step="0.1" class="w70"></label>
@@ -150,7 +150,7 @@
         <div class="mt8">
           <label>Import PDF/DXF/DWG/IFC/SVG/PNG/JPEG <input id="fp-file" type="file" accept=".pdf,.dxf,.dwg,.ifc,.ifczip,.svg,.json,.png,.jpg,.jpeg,image/*"></label>
           <label>PDF page <input id="fp-page" type="number" min="1" value="1" class="w55"></label>
-          <label>override width m <input id="fp-import-w" type="number" step="0.1" class="w80"></label>
+          <label>override length m <input id="fp-import-w" type="number" step="0.1" class="w80"></label>
           <button data-action="import-floor">Import floorplan</button>
         </div>
         <div id="fp-import-result" class="muted"></div>
@@ -188,7 +188,8 @@
         <div class="row fp-edit-only hidden mt8">
           <label>AP <select id="fp-ap-select"></select></label>
           <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" class="w70"></label>
-          <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" class="w70"></label>
+          <label>azimuth ° <input id="fp-ap-azimuth" type="number" step="5" value="0" class="w70"></label>
+          <label title="Ceiling-mounted omni default: -90° points straight down">elevation ° <input id="fp-ap-elevation" type="number" step="5" min="-90" max="90" value="-90" class="w70"></label>
           <label>tx dBm <input id="fp-ap-tx" type="number" step="1" class="w70"></label>
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
           <button id="fp-place-ap-btn" data-action="place-ap">Place AP on plan</button>
@@ -197,15 +198,16 @@
     </div>
     <div class="grid2">
       <div class="panel"><h2>Selected wall</h2><div id="fp-wall-inspector" class="muted">Click a wall on the plan to select it.</div></div>
-      <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
-        <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
-        <button data-action="new-profile">New profile</button>
-        <textarea id="wp-json" rows="8" class="mono w100"></textarea>
-        <button class="primary" data-action="save-profile">Save profile</button>
-        <button class="danger" data-action="reset-profile">Reset profile</button>
-        <h2 class="mt12">Materials</h2>
-        <div id="mat-list" class="scroll"></div>
-      </div>
+      <div class="panel"><h2>Selected AP</h2><div id="fp-ap-inspector" class="muted">Click an AP marker to inspect or move it.</div></div>
+    </div>
+    <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
+      <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
+      <button data-action="new-profile">New profile</button>
+      <textarea id="wp-json" rows="8" class="mono w100"></textarea>
+      <button class="primary" data-action="save-profile">Save profile</button>
+      <button class="danger" data-action="reset-profile">Reset profile</button>
+      <h2 class="mt12">Materials</h2>
+      <div id="mat-list" class="scroll"></div>
     </div>
     <div class="panel"><h2>RF plan result</h2><div id="rf-plan-result" class="muted">No plan yet.</div></div>
   </section>

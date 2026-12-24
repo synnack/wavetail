@@ -321,8 +321,15 @@ pub struct ApPlacement {
     pub x: f64,
     pub y: f64,
     pub height_m: f64,
+    /// Legacy horizontal azimuth field kept for existing state/config records.
     #[serde(default)]
     pub facing_deg: Option<f64>,
+    /// Antenna azimuth: 0 = north (-y), clockwise positive.
+    #[serde(default)]
+    pub azimuth_deg: Option<f64>,
+    /// Antenna elevation: -90 = straight down (ceiling omni default), 0 = horizon, +90 = up.
+    #[serde(default)]
+    pub elevation_deg: Option<f64>,
     #[serde(default)]
     pub tx_power_dbm: Option<f64>,
     #[serde(default)]
@@ -391,6 +398,16 @@ impl Floorplan {
             if let Some(f) = a.facing_deg {
                 if !(f.is_finite() && (-360.0..=360.0).contains(&f)) {
                     return Err("invalid AP facing_deg".into());
+                }
+            }
+            if let Some(az) = a.azimuth_deg {
+                if !(az.is_finite() && (-360.0..=360.0).contains(&az)) {
+                    return Err("invalid AP azimuth_deg".into());
+                }
+            }
+            if let Some(el) = a.elevation_deg {
+                if !(el.is_finite() && (-90.0..=90.0).contains(&el)) {
+                    return Err("invalid AP elevation_deg".into());
                 }
             }
         }
@@ -643,8 +660,8 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
 /// Many CAD exports draw walls as dark filled rectangles; use their long-axis
 /// centerline as the RF wall segment and ignore light furniture/annotation
 /// strokes. If no such wall blocks are present, fall back to line/path tracing.
-fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Point2, Point2)> {
-    let mut filled: Vec<(Point2, Point2)> = Vec::new();
+fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Point2, Point2, f64)> {
+    let mut filled: Vec<(Point2, Point2, f64)> = Vec::new();
     let mut fallback: Vec<(Point2, Point2)> = Vec::new();
     let mut i = 0usize;
     let bytes = svg.as_bytes();
@@ -681,7 +698,10 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
                                     } else {
                                         (Point2 { x: x + w / 2.0, y }, Point2 { x: x + w / 2.0, y: y + h })
                                     };
-                                    add_seg(&mut filled, a, b);
+                                    let dx = a.x - b.x; let dy = a.y - b.y;
+                                    if dx * dx + dy * dy > 1e-9 {
+                                        filled.push((a, b, w.min(h)));
+                                    }
                                     i = end + 1;
                                     if i >= bytes.len() { break; }
                                     continue;
@@ -731,8 +751,9 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
         // transitions are meaningful), without merging collinear segments.
         filled
     } else {
-        fallback.extend(filled);
-        merge_collinear_segments(fallback)
+        let mut combined: Vec<(Point2, Point2)> = fallback;
+        combined.extend(filled.into_iter().map(|(a, b, _)| (a, b)));
+        merge_collinear_segments(combined).into_iter().map(|(a, b)| (a, b, 0.0)).collect()
     }
 }
 
@@ -839,6 +860,22 @@ fn merge_collinear_segments(segs: Vec<(Point2, Point2)>) -> Vec<(Point2, Point2)
     out
 }
 
+/// Estimate a starting wall assembly from drawn thickness and whether the
+/// segment lies on the building perimeter. This is intentionally a heuristic
+/// for the first import pass; operators can override every wall.
+fn guess_wall_profile(thickness_m: f64, exterior: bool) -> Option<String> {
+    if thickness_m <= 0.0 { return None; }
+    if thickness_m <= 0.04 {
+        Some(if exterior { "low_e_glazing" } else { "glass" }.to_string())
+    } else if thickness_m <= 0.15 {
+        Some(if exterior { "low_e_glazing" } else { "metalstud_rockwool_gypsum" }.to_string())
+    } else if exterior {
+        Some("brick".to_string())
+    } else {
+        Some("concrete".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SvgTrace {
     pub width_m: f64,
@@ -890,7 +927,7 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
     let segs = extract_svg_wall_segments(svg, (view_min_x, view_min_y, view_w, view_h));
     let mut min_x = f64::INFINITY; let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY; let mut max_y = f64::NEG_INFINITY;
-    for (a, b) in &segs {
+    for (a, b, _) in &segs {
         for p in [a, b] {
             min_x = min_x.min(p.x); max_x = max_x.max(p.x);
             min_y = min_y.min(p.y); max_y = max_y.max(p.y);
@@ -957,10 +994,32 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
     let origin_x = if vb.is_some() { view_min_x } else if min_x.is_finite() { min_x } else { 0.0 };
     let origin_y = if vb.is_some() { view_min_y } else if min_y.is_finite() { min_y } else { 0.0 };
     let mut walls = Vec::new();
-    for (idx, (a, b)) in segs.into_iter().enumerate() {
+    let mut thicknesses = Vec::new();
+    let mut wall_min_x = f64::INFINITY; let mut wall_min_y = f64::INFINITY;
+    let mut wall_max_x = f64::NEG_INFINITY; let mut wall_max_y = f64::NEG_INFINITY;
+    for (idx, (a, b, thickness_units)) in segs.into_iter().enumerate() {
         let start = Point2 { x: (a.x - origin_x) * scale, y: (a.y - origin_y) * scale };
         let end = Point2 { x: (b.x - origin_x) * scale, y: (b.y - origin_y) * scale };
+        for p in [&start, &end] {
+            wall_min_x = wall_min_x.min(p.x); wall_max_x = wall_max_x.max(p.x);
+            wall_min_y = wall_min_y.min(p.y); wall_max_y = wall_max_y.max(p.y);
+        }
         walls.push(Wall { id: format!("w{}", idx + 1), start, end, profile: None, attenuation_db: None });
+        thicknesses.push(thickness_units * scale);
+    }
+    let span = (wall_max_x - wall_min_x).max(wall_max_y - wall_min_y);
+    let tol = span * 0.02;
+    for (w, thickness_m) in walls.iter_mut().zip(thicknesses.into_iter()) {
+        let near = |v: f64, lo: f64, hi: f64| v <= lo + tol || v >= hi - tol;
+        let horizontal = (w.end.x - w.start.x).abs() >= (w.end.y - w.start.y).abs();
+        // A perimeter wall runs along an outer edge; a wall merely touching the
+        // perimeter at one end (e.g. a shaft wall starting at the façade) is interior.
+        let exterior = if horizontal {
+            near(w.start.y, wall_min_y, wall_max_y) && near(w.end.y, wall_min_y, wall_max_y)
+        } else {
+            near(w.start.x, wall_min_x, wall_max_x) && near(w.end.x, wall_min_x, wall_max_x)
+        };
+        w.profile = guess_wall_profile(thickness_m, exterior);
     }
     if walls.is_empty() {
         return Err("no walls detected in SVG".into());
@@ -998,7 +1057,9 @@ pub struct ApRfInput {
     pub y: f64,
     pub height_m: f64,
     #[serde(default)]
-    pub facing_deg: Option<f64>,
+    pub azimuth_deg: Option<f64>,
+    #[serde(default)]
+    pub elevation_deg: Option<f64>,
     pub tx_power_dbm: f64,
     #[serde(default = "default_gain")]
     pub antenna_gain_dbi: f64,
@@ -1086,14 +1147,21 @@ fn wall_loss_db(wall: &Wall, fp: &Floorplan, profiles: &HashMap<String, WallProf
     fp.default_wall_attenuation_db.max(0.0)
 }
 
-fn facing_penalty(facing_deg: Option<f64>, dx: f64, dy: f64) -> f64 {
-    let Some(facing) = facing_deg else { return 0.0; };
-    // 0 degrees = north (-y), clockwise positive.
-    let mut bearing = dx.atan2(-dy).to_degrees();
-    if bearing < 0.0 { bearing += 360.0; }
-    let mut diff = (bearing - facing).rem_euclid(360.0);
-    if diff > 180.0 { diff = 360.0 - diff; }
-    10.0 * (1.0 - diff.to_radians().cos())
+fn facing_penalty(azimuth_deg: Option<f64>, elevation_deg: Option<f64>, dx: f64, dy: f64, dz: f64) -> f64 {
+    let Some(az) = azimuth_deg else { return 0.0; };
+    let elev = elevation_deg.unwrap_or(-90.0);
+    // Ceiling-mounted omni: straight down, no horizontal pattern loss.
+    if elev <= -89.5 { return 0.0; }
+    // 0 degrees = north (-y), clockwise positive; elevation -90 = down.
+    let azr = az.to_radians();
+    let elr = elev.to_radians();
+    let bx = azr.sin() * elr.cos();
+    let by = -azr.cos() * elr.cos();
+    let bz = elr.sin();
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len < 1e-9 { return 0.0; }
+    let dot = ((dx * bx + dy * by + dz * bz) / len).clamp(-1.0, 1.0);
+    10.0 * (1.0 - dot)
 }
 
 fn fspl_db(distance_m: f64, freq_hz: f64) -> f64 {
@@ -1372,7 +1440,7 @@ fn helmholtz_signals_for_ap(
             let ff = field_free[idx].abs2().sqrt().max(1e-12);
             let ratio = fw / ff;
             let excess_loss = (-20.0 * ratio.log10()).clamp(-6.0, 120.0);
-            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.facing_deg, dx, dy) - excess_loss;
+            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz) - excess_loss;
         }
     }
     Ok((signals, it1 + it2))
@@ -1455,7 +1523,7 @@ pub fn simulate_with_filter(
                     let planar = (dx * dx + dy * dy).sqrt();
                     let dz = ap.height_m - 1.0;
                     let dist = (planar * planar + dz * dz).sqrt().max(0.5);
-                    let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.facing_deg, dx, dy);
+                    let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz);
                     if let Some(other_fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
                         let fl_diff = (floor_number(fp) - floor_number(other_fp)).abs().max(1.0);
                         loss += fl_diff * other_fp.floor_attenuation_db.max(0.0);
@@ -1794,13 +1862,33 @@ mod tests {
                 (w.start.x * 1000.0).round() as i64, (w.start.y * 1000.0).round() as i64,
                 (w.end.x * 1000.0).round() as i64, (w.end.y * 1000.0).round() as i64,
             ]).collect();
+            let mut expected_profiles: HashMap<[i64; 4], &str> = HashMap::new();
             let mut want: Vec<[i64; 4]> = truth_walls.iter().map(|w| {
                 let c = w["centerline_mm"].as_array().unwrap();
                 let p0 = c[0].as_array().unwrap(); let p1 = c[1].as_array().unwrap();
-                [p0[0].as_i64().unwrap(), p0[1].as_i64().unwrap(), p1[0].as_i64().unwrap(), p1[1].as_i64().unwrap()]
+                let key = [p0[0].as_i64().unwrap(), p0[1].as_i64().unwrap(), p1[0].as_i64().unwrap(), p1[1].as_i64().unwrap()];
+                let profile = match w["assembly"].as_str().unwrap() {
+                    "outer" => "brick",
+                    "ext-glass" => "low_e_glazing",
+                    "core" => "concrete",
+                    "int-glass" => "glass",
+                    "partition" => "metalstud_rockwool_gypsum",
+                    other => panic!("unknown truth assembly {other}"),
+                };
+                expected_profiles.insert(key, profile);
+                expected_profiles.insert([key[2], key[3], key[0], key[1]], profile);
+                key
             }).collect();
             got.sort(); want.sort();
             assert_eq!(got, want, "{} wall centerlines differ from truth", path.display());
+            for w in &tr.walls {
+                let key = [
+                    (w.start.x * 1000.0).round() as i64, (w.start.y * 1000.0).round() as i64,
+                    (w.end.x * 1000.0).round() as i64, (w.end.y * 1000.0).round() as i64,
+                ];
+                let expected = expected_profiles.get(&key).copied().unwrap_or_else(|| panic!("{} wall {key:?} not in truth", path.display()));
+                assert_eq!(w.profile.as_deref(), Some(expected), "{} wall {key:?} guessed wrong profile", path.display());
+            }
         }
     }
 
@@ -1810,7 +1898,7 @@ mod tests {
             floor: "1".into(), name: "Ground".into(), width_m: 20.0, height_m: 10.0,
             image_svg: None, scale_m_per_unit: 0.1, scale_source: "explicit".into(), scale_confidence: 1.0,
             walls: vec![Wall { id: "w1".into(), start: Point2 { x: 5.0, y: 0.0 }, end: Point2 { x: 5.0, y: 10.0 }, profile: Some("brick".into()), attenuation_db: None }],
-            ap_placements: vec![ApPlacement { ap: "ap1".into(), x: 2.0, y: 5.0, height_m: 3.0, facing_deg: Some(90.0), tx_power_dbm: None, antenna_gain_dbi: None }],
+            ap_placements: vec![ApPlacement { ap: "ap1".into(), x: 2.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: Some(90.0), elevation_deg: Some(-90.0), tx_power_dbm: None, antenna_gain_dbi: None }],
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         fp.validate().unwrap();
@@ -1833,7 +1921,7 @@ mod tests {
             };
             let aps = vec![ApRfInput {
                 ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
-                facing_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
                 band: "5g".into(), channel: Some(36), htmode: None,
             }];
             let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
@@ -1868,7 +1956,7 @@ mod tests {
         };
         let aps = vec![ApRfInput {
             ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
-            facing_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
             band: "5g".into(), channel: Some(36), htmode: None,
         }];
         let avg_behind = |pname: &str| {
@@ -1893,8 +1981,8 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, facing_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
-            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, facing_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
+            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None },
         ];
         let sim = simulate_with_filter("1", "5g", 2.0, &[fp], &profs, &mats, &aps, -67.0, Some("ap2")).unwrap();
         assert_eq!(sim.per_ap.len(), 1);
@@ -1914,7 +2002,7 @@ mod tests {
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, facing_deg: Some(90.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
         ];
         let sim = simulate("1", "5g", 1.0, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         assert_eq!(sim.method, "helmholtz_2d");

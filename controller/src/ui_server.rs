@@ -454,10 +454,15 @@ mod tests {
         assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
         assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
         assert!(js.contains("if (!fp.image_svg || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
-        for marker in ["renderWallInspector", "wallAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt"] {
+        for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "startSimAnimation", "requestAnimationFrame"] {
             assert!(js.contains(marker), "ui.js missing interactive floorplan behavior: {marker}");
         }
         assert!(html.contains("id=\"fp-wall-inspector\""), "ui.html missing wall inspector");
+        assert!(html.contains("id=\"fp-ap-inspector\""), "ui.html missing AP inspector");
+        assert!(html.contains("id=\"fp-ap-azimuth\"") && html.contains("id=\"fp-ap-elevation\""), "AP orientation controls missing");
+        assert!(html.contains("id=\"fp-ap-elevation\" type=\"number\" step=\"5\" min=\"-90\" max=\"90\" value=\"-90\""), "default AP elevation must be -90");
+        assert!(html.contains("length m <input id=\"fp-width\""), "X dimension label must be length");
+        assert!(html.contains("width m <input id=\"fp-height\""), "Y dimension label must be width, not height");
         assert!(html.contains("id=\"fp-probe-btn\""), "ui.html missing probe control");
         assert!(html.contains("width=\"2000\" height=\"1375\""), "floorplan canvas must use the large read-only canvas");
         for marker in ["drawRfHeatmap", "imageSmoothingEnabled", "rfColor", "refreshRfApOptions"] {

@@ -53,6 +53,9 @@ class WorkerTests(unittest.TestCase):
         self.assertAlmostEqual(first['start']['y'], c[0][1] / 1000.0, places=5)
         self.assertAlmostEqual(first['end']['x'], c[1][0] / 1000.0, places=5)
         self.assertAlmostEqual(first['end']['y'], c[1][1] / 1000.0, places=5)
+        self.assertEqual(first['profile'], 'brick')
+        profiles = {w['profile'] for w in floor['walls']}
+        self.assertEqual(profiles, {'brick', 'low_e_glazing', 'concrete'})
 
     def test_raster_background(self):
         png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')

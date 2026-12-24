@@ -428,7 +428,9 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
         placements.insert(name.clone(), (floor, ApPlacement {
             ap: name.clone(), x, y,
             height_m: fv.get("height").and_then(|v| v.as_f64()).unwrap_or(3.0),
-            facing_deg: fv.get("facing").and_then(|v| v.as_f64()),
+            facing_deg: None,
+            azimuth_deg: fv.get("facing").and_then(|v| v.as_f64()),
+            elevation_deg: None,
             tx_power_dbm: None,
             antenna_gain_dbi: None,
         }));
@@ -447,7 +449,9 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
             let htmode = pf.get("htmode").and_then(|v| v.as_str()).map(String::from);
             out.push(ApRfInput {
                 ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
-                height_m: p.height_m, facing_deg: p.facing_deg,
+                height_m: p.height_m,
+                azimuth_deg: p.azimuth_deg.or(p.facing_deg),
+                elevation_deg: p.elevation_deg.or(Some(-90.0)),
                 tx_power_dbm: txpower, antenna_gain_dbi: gain,
                 band, channel, htmode,
             });
@@ -456,7 +460,9 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
             for band in ["2g", "5g"] {
                 out.push(ApRfInput {
                     ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
-                    height_m: p.height_m, facing_deg: p.facing_deg,
+                    height_m: p.height_m,
+                    azimuth_deg: p.azimuth_deg.or(p.facing_deg),
+                    elevation_deg: p.elevation_deg.or(Some(-90.0)),
                     tx_power_dbm: p.tx_power_dbm.unwrap_or(20.0),
                     antenna_gain_dbi: p.antenna_gain_dbi.unwrap_or(3.0),
                     band: band.to_string(), channel: None, htmode: None,
@@ -849,6 +855,35 @@ pub async fn route_ui(
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
+        ("POST", ["floorplans", floor, "aps", ap, "move"]) => {
+            #[derive(Deserialize)]
+            struct MoveAp { to_floor: String, #[serde(default)] x: Option<f64>, #[serde(default)] y: Option<f64> }
+            if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
+            let req: MoveAp = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            let mut src = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let Some(pos) = src.ap_placements.iter().position(|p| p.ap == *ap) else {
+                return err_resp("404 Not Found", "AP not placed on this floor");
+            };
+            let mut placement = src.ap_placements.remove(pos);
+            if let Some(x) = req.x { placement.x = x; }
+            if let Some(y) = req.y { placement.y = y; }
+            if req.to_floor.trim().is_empty() || req.to_floor == "inventory" {
+                if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+                return json_resp("200 OK", &serde_json::json!({"moved_to": serde_json::Value::Null, "placement": placement}));
+            }
+            if !valid_name(&req.to_floor) { return err_resp("400 Bad Request", "invalid floor"); }
+            if req.to_floor.as_str() == *floor {
+                src.ap_placements.push(placement.clone());
+                if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+                return json_resp("200 OK", &serde_json::json!({"moved_to": floor, "placement": placement}));
+            }
+            let mut dst = match find_floor(store, &req.to_floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            dst.ap_placements.retain(|p| p.ap != *ap);
+            dst.ap_placements.push(placement.clone());
+            if let Err(e) = save_floor(backend, &dst).await { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+            json_resp("200 OK", &serde_json::json!({"moved_to": req.to_floor, "placement": placement}))
+        }
         ("POST", ["floorplans", floor, "aps", ap]) => {
             if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
             let mut placement: ApPlacement = match parse_json(body) { Ok(p) => p, Err(e) => return err_resp("400 Bad Request", e) };
@@ -860,6 +895,16 @@ pub async fn route_ui(
                 fp.ap_placements.push(placement.clone());
             }
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+            // An AP can only live on one floor; placing it here moves it off
+            // any other floorplan.
+            for mut other in floor_map(store) {
+                if other.floor.as_str() == *floor { continue; }
+                let before = other.ap_placements.len();
+                other.ap_placements.retain(|p| p.ap != *ap);
+                if other.ap_placements.len() != before {
+                    if let Err(e) = save_floor(backend, &other).await { return err_resp("400 Bad Request", e); }
+                }
+            }
             json_resp("200 OK", &serde_json::json!({"placement": placement, "floorplan": fp}))
         }
         ("DELETE", ["floorplans", floor, "aps", ap]) => {
@@ -1138,7 +1183,7 @@ ap "ap1" {
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0", floor.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         // UI omits `ap` in the body; the route fills it from the URL.
-        let body = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.0,"facing_deg":0.0,"tx_power_dbm":null,"antenna_gain_dbi":3.0}).to_string();
+        let body = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.0,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":null,"antenna_gain_dbi":3.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
         let v = json(&resp);
         assert_eq!(v["placement"]["ap"], "unplaced-ap", "{v}");
@@ -1148,6 +1193,27 @@ ap "ap1" {
         let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
         let aps = json(&resp);
         assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "unplaced-ap" && a["floor"] == "0"));
+        // Move to another floor, then return to inventory, then place on two
+        // floors to ensure the old placement is removed automatically.
+        let floor1 = serde_json::json!({"width_m":32.0,"height_m":22.0,"scale_m_per_unit":0.001,"z_m":3.6}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", floor1.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let mv = serde_json::json!({"to_floor":"1"}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap/move", mv.as_bytes()).await;
+        assert_eq!(json(&resp)["moved_to"], "1");
+        assert!(find_floor(&store, "0").unwrap().ap_placements.is_empty());
+        assert_eq!(find_floor(&store, "1").unwrap().ap_placements.len(), 1);
+        let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/unplaced-ap", b"").await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        assert!(find_floor(&store, "1").unwrap().ap_placements.is_empty());
+        let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
+        assert!(json(&resp)["fleet_aps"].as_array().unwrap().iter().any(|a| a["name"] == "unplaced-ap"));
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/unplaced-ap", body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        assert!(find_floor(&store, "0").unwrap().ap_placements.is_empty(), "placing on floor 1 must remove floor 0 placement");
+        assert_eq!(find_floor(&store, "1").unwrap().ap_placements.len(), 1);
     }
 
     #[tokio::test]
