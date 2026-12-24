@@ -136,6 +136,12 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
     </div>
     <div class="panel"><h2>Status explanation</h2><div id="ap-reasons"></div></div>
     <div class="cards" id="ap-cards"></div>
+    <div class="panel"><h2>Bandwidth over time (RX / TX)</h2><div id="ap-chart-bandwidth"></div></div>
+    <div class="grid2">
+      <div class="panel"><h2>Noise floor per radio over time (dBm)</h2><div id="ap-chart-noise"></div></div>
+      <div class="panel"><h2>Airtime utilization per radio over time (%)</h2><div id="ap-chart-airtime"></div></div>
+    </div>
+    <div class="panel"><h2>Number of clients over time</h2><div id="ap-chart-clients"></div></div>
     <div class="grid2">
       <div class="panel"><h2>BFD / controllers</h2><table id="ap-bfd"></table></div>
       <div class="panel"><h2>Radios / channels</h2><div class="scroll"><table id="ap-interfaces"></table></div></div>
@@ -366,12 +372,16 @@ function lineChart(el, pts, color) {
 function lineChartMulti(el, series, unitFmt) {
   const pts = series.flatMap(s => s.points || []);
   if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=160,pad=42;
+  const w=760,h=170,pad=48;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
   const xs = t => pad + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-2*pad);
-  const max = Math.max(...pts.map(p=>Math.abs(p.value)), 1);
-  const ys = v => h-pad - (v/max)*(h-2*pad);
-  const grid = [0,0.5,1].map(t=>{ const y=pad+(h-2*pad)*t; const val=max*(1-t); const lbl=unitFmt?unitFmt(val):val.toFixed(1); return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
+  const vals = pts.map(p=>p.value);
+  let max = Math.max(0, ...vals), min = Math.min(0, ...vals);
+  if (max === min) max = 1;
+  const span = max - min;
+  const ys = v => pad + (max - v) / span * (h - 2*pad);
+  const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = pad + t*(h-2*pad); const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
+  const zeroLine = (min < 0 && max > 0) ? '<line x1="'+pad+'" y1="'+ys(0).toFixed(1)+'" x2="'+(w-pad)+'" y2="'+ys(0).toFixed(1)+'" stroke="#b8c4d0" stroke-dasharray="3,3"/>' : '';
   const paths = series.map(s => {
     const ps = (s.points||[]).slice().sort((a,b)=>a.t_ms-b.t_ms);
     if (ps.length < 2) return '';
@@ -379,7 +389,7 @@ function lineChartMulti(el, series, unitFmt) {
     return '<path d="'+d+'" fill="none" stroke="'+s.color+'" stroke-width="2"/>';
   }).join('');
   const legend = series.map(s=>'<span style="margin-right:12px"><span class="dot" style="background:'+s.color+'"></span>'+esc(s.label)+'</span>').join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+paths+'</svg><div class="legend">'+legend+'</div>';
+  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+zeroLine+paths+'</svg><div class="legend">'+legend+'</div>';
 }
 
 function renderApStatusTable(el, rows) {
@@ -404,6 +414,15 @@ async function openAp(name) {
       ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
     ].map(([l,v]) => '<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0)); };
+    lineChartMulti($('ap-chart-bandwidth'), [
+      {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
+      {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
+    ], fmtBpsAxis);
+    const radioSeries = (arr, transform) => (arr || []).map((s,i) => ({label:s.device, color:PALETTE[i % PALETTE.length], points:(s.points||[]).map(p=>({t_ms:p.t_ms, value: transform ? transform(p.value) : p.value}))}));
+    lineChartMulti($('ap-chart-noise'), radioSeries(d.noise_series), v => v.toFixed(0) + ' dBm');
+    lineChartMulti($('ap-chart-airtime'), radioSeries(d.airtime_series), v => v.toFixed(0) + '%');
+    lineChartMulti($('ap-chart-clients'), [{label:'clients', color:'#0b6bcb', points:(d.clients_series||[]).map(p=>({t_ms:p.t_ms, value:p.value}))}], v => v.toFixed(0));
     table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
     table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
     const clients = d.clients || [];
@@ -442,10 +461,10 @@ async function loadOverview() {
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
     lineChart($('chart-noise'), d.noise_series, '#1a7f37');
-    const fmtBpsAxis = v => v>=1e9?(v/1e9).toFixed(1)+'G':v>=1e6?(v/1e6).toFixed(1)+'M':v>=1e3?(v/1e3).toFixed(1)+'k':v.toFixed(0);
+    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0)); };
     lineChartMulti($('chart-bandwidth'), [
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
-      {label:'TX', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.tx_bps}))},
+      {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
     ], fmtBpsAxis);
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));

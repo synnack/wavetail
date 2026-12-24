@@ -489,6 +489,12 @@ pub struct ApClientMetric {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RadioSeries {
+    pub device: String,
+    pub points: Vec<TimePoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ApDetail {
     pub name: String,
     pub found: bool,
@@ -508,6 +514,10 @@ pub struct ApDetail {
     pub max_airtime: f64,
     pub max_noise_dbm: Option<f64>,
     pub interfaces: Vec<ApInterfaceRow>,
+    pub noise_series: Vec<RadioSeries>,
+    pub airtime_series: Vec<RadioSeries>,
+    pub clients_series: Vec<TimePoint>,
+    pub bandwidth_series: Vec<BandwidthPoint>,
     pub logs: Vec<StaLogRow>,
     pub telemetry_error: Option<String>,
 }
@@ -576,6 +586,56 @@ fn ap_logs_query(ap: &str, range_s: u64) -> String {
          WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' \
          ORDER BY ts DESC LIMIT 100 FORMAT JSONEachRow"
     )
+}
+
+fn ap_radio_series_query(ap: &str, metric: &str, range_s: u64) -> String {
+    let a = ch_escape(ap);
+    format!(
+        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
+            labels['device'] AS device, avg(value) AS v \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' AND metric = '{metric}' \
+         GROUP BY t_ms, device ORDER BY t_ms ASC LIMIT 30000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_radio_series_rows(text: &str) -> Result<Vec<RadioSeries>, String> {
+    let mut by_dev: std::collections::BTreeMap<String, Vec<TimePoint>> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("radio series row: {e}"))?;
+        let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if device.is_empty() { continue; }
+        let t_ms = as_f64(&v, "t_ms").unwrap_or(0.0) as i64;
+        let value = as_f64(&v, "v").unwrap_or(0.0);
+        by_dev.entry(device).or_default().push(TimePoint { t_ms, value });
+    }
+    Ok(by_dev.into_iter().map(|(device, points)| RadioSeries { device, points }).collect())
+}
+
+fn ap_clients_series_query(ap: &str, range_s: u64) -> String {
+    let a = ch_escape(ap);
+    format!(
+        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
+            labels['device'] AS device, avg(value) AS v \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND AND host = '{a}' AND metric = 'wlan_num_stations' \
+         GROUP BY t_ms, device ORDER BY t_ms ASC LIMIT 30000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_clients_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
+    let mut by_t: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("clients series row: {e}"))?;
+        let t_ms = as_f64(&v, "t_ms").unwrap_or(0.0) as i64;
+        let value = as_f64(&v, "v").unwrap_or(0.0);
+        *by_t.entry(t_ms).or_default() += value;
+    }
+    Ok(by_t.into_iter().map(|(t_ms, value)| TimePoint { t_ms, value }).collect())
 }
 
 pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u64) -> ApDetail {
@@ -651,6 +711,10 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         max_airtime: 0.0,
         max_noise_dbm: None,
         interfaces: Vec::new(),
+        noise_series: Vec::new(),
+        airtime_series: Vec::new(),
+        clients_series: Vec::new(),
+        bandwidth_series: Vec::new(),
         logs: Vec::new(),
         telemetry_error: None,
     };
@@ -719,6 +783,37 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
                 out.bandwidth_rx_bps = rx;
                 out.bandwidth_tx_bps = tx;
                 out.bandwidth_total_bps = rx + tx;
+            }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &ap_radio_series_query(ap_name, "wlan_active_channel_noise_dbm", range)).await {
+        Ok(text) => match parse_radio_series_rows(&text) {
+            Ok(v) => out.noise_series = v,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &ap_radio_series_query(ap_name, "wlan_bss_airtime_utilization", range)).await {
+        Ok(text) => match parse_radio_series_rows(&text) {
+            Ok(v) => out.airtime_series = v,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &ap_clients_series_query(ap_name, range)).await {
+        Ok(text) => match parse_clients_series_rows(&text) {
+            Ok(v) => out.clients_series = v,
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &bandwidth_series_query(range)).await {
+        Ok(text) => match parse_bandwidth_series_rows(&text) {
+            Ok(rows) => {
+                let host_rows: Vec<(i64, String, String, String, f64)> = rows.into_iter().filter(|r| r.1 == ap_name).collect();
+                out.bandwidth_series = build_bandwidth_series(&host_rows);
             }
             Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
         },
@@ -1241,6 +1336,21 @@ mod tests {
         let pie = pie_from_counts(m);
         assert_eq!(pie[0].label, "5g");
         assert_eq!(pie[0].value, 3);
+    }
+
+    #[test]
+    fn ap_radio_and_clients_series_parse() {
+        let r = parse_radio_series_rows(r#"{"t_ms":60000,"device":"w5v0","v":-90}
+{"t_ms":60000,"device":"w2v0","v":-92}
+{"t_ms":120000,"device":"w5v0","v":-85}"#).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.iter().find(|x| x.device == "w5v0").unwrap().points.len(), 2);
+        let c = parse_clients_series_rows(r#"{"t_ms":60000,"device":"w5v0","v":2}
+{"t_ms":60000,"device":"w2v0","v":1}
+{"t_ms":120000,"device":"w5v0","v":3}"#).unwrap();
+        assert_eq!(c[0].value, 3.0);
+        assert_eq!(c[1].value, 3.0);
+        assert!(ap_radio_series_query("u6plus-01", "wlan_active_channel_noise_dbm", 3600).contains("host = 'u6plus-01'"));
     }
 
     #[tokio::test]
