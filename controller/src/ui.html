@@ -372,7 +372,7 @@ function lineChart(el, pts, color) {
 function lineChartMulti(el, series, unitFmt) {
   const pts = series.flatMap(s => s.points || []);
   if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=170,pad=48;
+  const w=760,h=170,pad=74;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
   const xs = t => pad + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-2*pad);
   const vals = pts.map(p=>p.value);
@@ -414,7 +414,7 @@ async function openAp(name) {
       ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
     ].map(([l,v]) => '<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
-    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0)); };
+    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
     lineChartMulti($('ap-chart-bandwidth'), [
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
       {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
@@ -461,7 +461,7 @@ async function loadOverview() {
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
     lineChart($('chart-noise'), d.noise_series, '#1a7f37');
-    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0)); };
+    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
     lineChartMulti($('chart-bandwidth'), [
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
       {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
