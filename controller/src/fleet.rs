@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// Resolution order (highest wins): AP → AP group → site default.
 #[derive(Debug)]
 pub struct FleetConfig {
-    pub site: Site,
+    pub sites: HashMap<String, Site>,
     pub syslog: Option<SyslogConfig>,
     pub ui_users: HashMap<String, UiUserConfig>,
     pub radio_profiles: HashMap<String, RadioProfileConfig>,
@@ -32,6 +32,7 @@ pub struct VlanConfig {
 #[derive(Debug)]
 pub struct Site {
     pub name: String,
+    pub country: Option<String>,
 }
 
 /// Browser UI account stored in fleet.kdl (settable via wifictl). The
@@ -54,7 +55,7 @@ pub struct UiUserConfig {
     pub disabled: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RadioProfileConfig {
     pub htmode: Option<String>,
     pub txpower: Option<i32>,
@@ -118,6 +119,7 @@ pub struct GroupConfig {
     pub allowed_channels_2g: Vec<u32>,
     pub allowed_channels_5g: Vec<u32>,
     pub allowed_channels_6g: Vec<u32>,
+    pub site: Option<String>,
     pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
@@ -142,6 +144,10 @@ pub struct ApConfig {
     pub radio_profile_2g: Option<String>,
     pub radio_profile_5g: Option<String>,
     pub radio_profile_6g: Option<String>,
+    pub radio_overrides_2g: Option<RadioProfileConfig>,
+    pub radio_overrides_5g: Option<RadioProfileConfig>,
+    pub radio_overrides_6g: Option<RadioProfileConfig>,
+    pub site: Option<String>,
     pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
@@ -150,6 +156,10 @@ pub struct ApConfig {
     pub position: Option<String>,
     pub height: Option<f64>,
     pub facing: Option<f64>,
+    pub azimuth: Option<f64>,
+    pub elevation: Option<f64>,
+    pub tx_power_dbm: Option<f64>,
+    pub antenna_gain_dbi: Option<f64>,
     pub mdns_wireless_to_wired: Option<bool>,
     pub mdns_wired_2g: Option<bool>,
     pub mdns_wired_5g: Option<bool>,
@@ -209,30 +219,47 @@ fn htmode_for_width(band: &str, width: u32) -> Option<String> {
 /// `discovered_radios` comes from the AP's own report (ap_info state),
 /// not from the fleet file. Each radio has a band, and we map
 /// band → group's band_Ng profile → interface name.
+pub fn effective_site<'a>(fleet: &'a FleetConfig, ap: &ApConfig) -> Result<&'a Site, String> {
+    let mut site_name: Option<String> = None;
+    for gname in &ap.groups {
+        let g = fleet.groups.get(gname)
+            .ok_or_else(|| format!("ap '{}': unknown ap-group '{gname}'", ap.name))?;
+        if let Some(s) = &g.site { site_name = Some(s.clone()); }
+    }
+    if let Some(s) = &ap.site { site_name = Some(s.clone()); }
+    if let Some(name) = site_name {
+        fleet.sites.get(&name)
+            .ok_or_else(|| format!("ap '{}': unknown site '{}'", ap.name, name))
+    } else if fleet.sites.len() == 1 {
+        Ok(fleet.sites.values().next().unwrap())
+    } else {
+        Err(format!("ap '{}': site required", ap.name))
+    }
+}
+
+pub fn effective_country(fleet: &FleetConfig, ap: &ApConfig) -> Result<String, String> {
+    let site = effective_site(fleet, ap)?;
+    let mut country = site.country.clone().unwrap_or_default();
+    if country.trim().is_empty() {
+        for gname in &ap.groups {
+            if let Some(g) = fleet.groups.get(gname) {
+                if let Some(c) = &g.country { country = c.clone(); }
+            }
+        }
+        if let Some(c) = &ap.country { country = c.clone(); }
+    }
+    if country.trim().is_empty() {
+        return Err(format!("ap '{}': country required (set on site '{}')", ap.name, site.name));
+    }
+    Ok(country)
+}
+
 pub fn resolve_ap(
     fleet: &FleetConfig,
     ap: &ApConfig,
     discovered_radios: &[(String, String, String)], // (phy, band, uci_section)
 ) -> Result<ResolvedAp, String> {
-    let mut country = String::new();
-    for group_name in &ap.groups {
-        let group = fleet
-            .groups
-            .get(group_name)
-            .ok_or_else(|| format!("ap '{}': unknown ap-group '{group_name}'", ap.name))?;
-        if let Some(c) = &group.country {
-            country = c.clone();
-        }
-    }
-    if let Some(c) = &ap.country {
-        country = c.clone();
-    }
-    if country.trim().is_empty() {
-        return Err(format!(
-            "ap '{}': country required (set on ap or ap-group)",
-            ap.name
-        ));
-    }
+    let country = effective_country(fleet, ap)?;
     let mut bindings: Vec<Binding> = Vec::new();
 
     for (phy, band, uci_section) in discovered_radios {
@@ -318,17 +345,23 @@ pub fn resolve_ap(
             })?),
             None => None,
         };
-        let mut htmode = radio_cfg.and_then(|r| r.htmode.clone());
-        let txpower = radio_cfg.and_then(|r| r.txpower);
-        let channel = radio_cfg.and_then(|r| r.channel);
-        let min_rate = radio_cfg.and_then(|r| r.min_rate);
-        let basic_rate = radio_cfg.and_then(|r| r.basic_rate);
-        let channel_width = radio_cfg.and_then(|r| r.channel_width);
-        let ofdma = radio_cfg.and_then(|r| r.ofdma);
-        let mu_mimo = radio_cfg.and_then(|r| r.mu_mimo);
-        let airtime_fairness = radio_cfg.and_then(|r| r.airtime_fairness);
-        let beacon_interval = radio_cfg.and_then(|r| r.beacon_interval);
-        let dtim_period = radio_cfg.and_then(|r| r.dtim_period);
+        let ov = match band.as_str() {
+            "2g" => ap.radio_overrides_2g.as_ref(),
+            "5g" => ap.radio_overrides_5g.as_ref(),
+            "6g" => ap.radio_overrides_6g.as_ref(),
+            _ => None,
+        };
+        let mut htmode = ov.and_then(|o| o.htmode.clone()).or_else(|| radio_cfg.and_then(|r| r.htmode.clone()));
+        let txpower = ov.and_then(|o| o.txpower).or_else(|| radio_cfg.and_then(|r| r.txpower));
+        let channel = ov.and_then(|o| o.channel).or_else(|| radio_cfg.and_then(|r| r.channel));
+        let min_rate = ov.and_then(|o| o.min_rate).or_else(|| radio_cfg.and_then(|r| r.min_rate));
+        let basic_rate = ov.and_then(|o| o.basic_rate).or_else(|| radio_cfg.and_then(|r| r.basic_rate));
+        let channel_width = ov.and_then(|o| o.channel_width).or_else(|| radio_cfg.and_then(|r| r.channel_width));
+        let ofdma = ov.and_then(|o| o.ofdma).or_else(|| radio_cfg.and_then(|r| r.ofdma));
+        let mu_mimo = ov.and_then(|o| o.mu_mimo).or_else(|| radio_cfg.and_then(|r| r.mu_mimo));
+        let airtime_fairness = ov.and_then(|o| o.airtime_fairness).or_else(|| radio_cfg.and_then(|r| r.airtime_fairness));
+        let beacon_interval = ov.and_then(|o| o.beacon_interval).or_else(|| radio_cfg.and_then(|r| r.beacon_interval));
+        let dtim_period = ov.and_then(|o| o.dtim_period).or_else(|| radio_cfg.and_then(|r| r.dtim_period));
         if htmode.is_none() {
             if let Some(w) = channel_width {
                 htmode = htmode_for_width(band, w);
@@ -652,6 +685,9 @@ struct ParsedRadios {
     radio_profile_2g: Option<String>,
     radio_profile_5g: Option<String>,
     radio_profile_6g: Option<String>,
+    overrides_2g: Option<RadioProfileConfig>,
+    overrides_5g: Option<RadioProfileConfig>,
+    overrides_6g: Option<RadioProfileConfig>,
     allowed_2g: Option<Vec<u32>>,
     allowed_5g: Option<Vec<u32>>,
     allowed_6g: Option<Vec<u32>>,
@@ -671,6 +707,9 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
         radio_profile_2g: None,
         radio_profile_5g: None,
         radio_profile_6g: None,
+        overrides_2g: None,
+        overrides_5g: None,
+        overrides_6g: None,
         allowed_2g: None,
         allowed_5g: None,
         allowed_6g: None,
@@ -692,6 +731,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
             let mut saw_ssid = false;
             let mut radio_profile = None;
             let mut allowed_channels: Option<Vec<u32>> = None;
+            let mut overrides: Option<RadioProfileConfig> = None;
             let mut mdns_wired = None;
             let mut mdns_wireless = None;
             if let Some(rchildren) = child.children() {
@@ -715,6 +755,33 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                             }
                             allowed_channels = Some(node_args_u32(snode)?);
                         }
+                        "htmode" | "txpower" | "channel" | "min-rate" | "basic-rate"
+                        | "channel-width" | "ofdma" | "mu-mimo" | "airtime-fairness"
+                        | "beacon-interval" | "dtim-period" => {
+                            if owner.starts_with("ap-group") {
+                                return Err(format!("{owner}: radio '{band}': '{0}' override is only valid on ap", snode.name().value()));
+                            }
+                            let o = overrides.get_or_insert_with(RadioProfileConfig::default);
+                            match snode.name().value() {
+                                "htmode" => o.htmode = node_arg_string(snode, 0),
+                                "txpower" => o.txpower = match snode.get(0) {
+                                    Some(KdlValue::Integer(i)) => Some(*i as i32),
+                                    Some(KdlValue::String(s)) => Some(s.parse::<i32>().map_err(|_| format!("{owner}: invalid txpower '{s}'"))?),
+                                    Some(_) => return Err(format!("{owner}: invalid txpower")),
+                                    None => None,
+                                },
+                                "channel" => o.channel = node_arg_u32(snode, 0)?,
+                                "min-rate" => o.min_rate = node_arg_u32(snode, 0)?,
+                                "basic-rate" => o.basic_rate = node_arg_u32(snode, 0)?,
+                                "channel-width" => o.channel_width = node_arg_u32(snode, 0)?,
+                                "ofdma" => o.ofdma = node_arg_bool(snode, 0)?,
+                                "mu-mimo" => o.mu_mimo = node_arg_bool(snode, 0)?,
+                                "airtime-fairness" => o.airtime_fairness = node_arg_bool(snode, 0)?,
+                                "beacon-interval" => o.beacon_interval = node_arg_u32(snode, 0)?,
+                                "dtim-period" => o.dtim_period = node_arg_u32(snode, 0)?,
+                                _ => {}
+                            }
+                        }
                         "mdns-wired-to-wireless" => {
                             mdns_wired = node_arg_bool(snode, 0)?;
                         }
@@ -733,6 +800,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                 "2g" => {
                     if saw_ssid { out.profiles_2g = Some(list); }
                     out.radio_profile_2g = radio_profile;
+                    out.overrides_2g = overrides;
                     out.allowed_2g = allowed_channels;
                     out.mdns_wired_2g = mdns_wired;
                     out.mdns_wireless_2g = mdns_wireless;
@@ -740,6 +808,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                 "5g" => {
                     if saw_ssid { out.profiles_5g = Some(list); }
                     out.radio_profile_5g = radio_profile;
+                    out.overrides_5g = overrides;
                     out.allowed_5g = allowed_channels;
                     out.mdns_wired_5g = mdns_wired;
                     out.mdns_wireless_5g = mdns_wireless;
@@ -747,6 +816,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                 "6g" => {
                     if saw_ssid { out.profiles_6g = Some(list); }
                     out.radio_profile_6g = radio_profile;
+                    out.overrides_6g = overrides;
                     out.allowed_6g = allowed_channels;
                     out.mdns_wired_6g = mdns_wired;
                     out.mdns_wireless_6g = mdns_wireless;
@@ -772,6 +842,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         allowed_channels_2g: radios.allowed_2g.unwrap_or_default(),
         allowed_channels_5g: radios.allowed_5g.unwrap_or_default(),
         allowed_channels_6g: radios.allowed_6g.unwrap_or_default(),
+        site: node_field_string(node, &["site"]),
         country: node_field_string(node, &["country"]),
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
         mtu: node_field_u32(node, &["mtu"])?,
@@ -792,7 +863,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" | "country" | "mdns-wireless-to-wired" => {}
+                "radio" | "ap-ipsec" | "mtu" | "country" | "site" | "mdns-wireless-to-wired" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
@@ -812,12 +883,19 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         KdlValue::String(s) => s.parse::<f64>().ok(),
         _ => None,
     });
-    let facing = node_field_value(node, &["facing"]).and_then(|v| match v {
-        KdlValue::Float(f) => Some(*f),
-        KdlValue::Integer(i) => Some(*i as f64),
-        KdlValue::String(s) => s.parse::<f64>().ok(),
-        _ => None,
-    });
+    let parse_f64_field = |names: &[&str]| -> Option<f64> {
+        node_field_value(node, names).and_then(|v| match v {
+            KdlValue::Float(f) => Some(*f),
+            KdlValue::Integer(i) => Some(*i as f64),
+            KdlValue::String(s) => s.parse::<f64>().ok(),
+            _ => None,
+        })
+    };
+    let facing = parse_f64_field(&["facing"]);
+    let azimuth = parse_f64_field(&["azimuth"]);
+    let elevation = parse_f64_field(&["elevation"]);
+    let tx_power_dbm = parse_f64_field(&["txpower"]);
+    let antenna_gain_dbi = parse_f64_field(&["antenna-gain"]);
     let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
@@ -838,7 +916,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // authenticated agent connection, but old active configs
                 // (and rolling upgrades) still carry the node.
                 "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
-                | "height" | "facing" | "country" | "mdns-wireless-to-wired" => {}
+                | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
+                | "country" | "site" | "mdns-wireless-to-wired" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -852,6 +931,10 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         radio_profile_2g: radios.radio_profile_2g,
         radio_profile_5g: radios.radio_profile_5g,
         radio_profile_6g: radios.radio_profile_6g,
+        radio_overrides_2g: radios.overrides_2g,
+        radio_overrides_5g: radios.overrides_5g,
+        radio_overrides_6g: radios.overrides_6g,
+        site: node_field_string(node, &["site"]),
         country: node_field_string(node, &["country"]),
         ap_ipsec,
         mtu,
@@ -860,6 +943,10 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         position,
         height,
         facing,
+        azimuth,
+        elevation,
+        tx_power_dbm,
+        antenna_gain_dbi,
         mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
         mdns_wired_2g: radios.mdns_wired_2g,
         mdns_wired_5g: radios.mdns_wired_5g,
@@ -873,7 +960,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
 /// Parse the KDL fleet configuration format (hierarchical child statements).
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
-    let mut site: Option<Site> = None;
+    let mut sites: HashMap<String, Site> = HashMap::new();
     let mut syslog: Option<SyslogConfig> = None;
     let mut ssid_profiles = HashMap::new();
     let mut ui_users = HashMap::new();
@@ -891,19 +978,20 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in doc.nodes() {
         match node.name().value() {
             "site" => {
-                if site.is_some() {
-                    return Err("duplicate site node".into());
-                }
                 let name = node_arg_string(node, 0).ok_or("site missing name")?;
+                if sites.contains_key(&name) {
+                    return Err(format!("duplicate site '{name}'"));
+                }
+                let country = node_field_string(node, &["country"]);
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
-                        return Err(format!(
-                            "site: unknown child node '{}'",
-                            child.name().value()
-                        ));
+                        match child.name().value() {
+                            "country" => {}
+                            other => return Err(format!("site: unknown child node '{other}'")),
+                        }
                     }
                 }
-                site = Some(Site { name });
+                sites.insert(name.clone(), Site { name, country });
             }
             "syslog" => {
                 if syslog.is_some() { return Err("duplicate syslog node".into()); }
@@ -988,7 +1076,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
             other => return Err(format!("unknown top-level node '{other}'")),
         }
     }
-    let site = site.ok_or("missing site node")?;
+    if sites.is_empty() { return Err("missing site node".into()); }
     for node in root_ui_user_nodes {
         let name = node_arg_string(node, 0).ok_or("ui-user missing name argument")?;
         let password_hash = node_field_string(node, &["password-hash"]).unwrap_or_default();
@@ -1033,7 +1121,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { site, syslog, ui_users, radio_profiles, ssid_profiles, vlans, groups, aps })
+    Ok(FleetConfig { sites, syslog, ui_users, radio_profiles, ssid_profiles, vlans, groups, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -1065,9 +1153,17 @@ fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
 /// Render a FleetConfig to the KDL fleet configuration format.
 pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut doc = KdlDocument::new();
-    let mut site = KdlNode::new("site");
-    site.push(KdlEntry::new(KdlValue::from(fleet.site.name.as_str())));
-    doc.nodes_mut().push(site);
+    let mut site_names: Vec<&String> = fleet.sites.keys().collect();
+    site_names.sort();
+    for name in site_names {
+        let s = &fleet.sites[name];
+        let mut site = KdlNode::new("site");
+        site.push(KdlEntry::new(KdlValue::from(s.name.as_str())));
+        let mut sc = KdlDocument::new();
+        push_stmt_opt_str(&mut sc, "country", &s.country);
+        if !sc.nodes().is_empty() { site.set_children(sc); }
+        doc.nodes_mut().push(site);
+    }
 
     if let Some(sl) = &fleet.syslog {
         let mut n = KdlNode::new("syslog");
@@ -1206,6 +1302,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("ap-group");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut gc = KdlDocument::new();
+            push_stmt_opt_str(&mut gc, "site", &g.site);
             push_stmt_opt_str(&mut gc, "country", &g.country);
             if let Some(v) = g.ap_ipsec {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
@@ -1260,6 +1357,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut n = KdlNode::new("ap");
         n.push(KdlEntry::new(KdlValue::from(ap.name.as_str())));
         let mut ac = KdlDocument::new();
+        push_stmt_opt_str(&mut ac, "site", &ap.site);
         push_stmt_opt_str(&mut ac, "country", &ap.country);
         if let Some(v) = ap.ap_ipsec {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
@@ -1269,15 +1367,19 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
         if let Some(v) = ap.facing { push_stmt(&mut ac, "facing", KdlValue::Float(v)); }
+        if let Some(v) = ap.azimuth { push_stmt(&mut ac, "azimuth", KdlValue::Float(v)); }
+        if let Some(v) = ap.elevation { push_stmt(&mut ac, "elevation", KdlValue::Float(v)); }
+        if let Some(v) = ap.tx_power_dbm { push_stmt(&mut ac, "txpower", KdlValue::Float(v)); }
+        if let Some(v) = ap.antenna_gain_dbi { push_stmt(&mut ac, "antenna-gain", KdlValue::Float(v)); }
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
-        for (band, list_opt, rp_opt) in [
-            ("2g", &ap.profiles_2g, &ap.radio_profile_2g),
-            ("5g", &ap.profiles_5g, &ap.radio_profile_5g),
-            ("6g", &ap.profiles_6g, &ap.radio_profile_6g),
+        for (band, list_opt, rp_opt, ov) in [
+            ("2g", &ap.profiles_2g, &ap.radio_profile_2g, &ap.radio_overrides_2g),
+            ("5g", &ap.profiles_5g, &ap.radio_profile_5g, &ap.radio_overrides_5g),
+            ("6g", &ap.profiles_6g, &ap.radio_profile_6g, &ap.radio_overrides_6g),
         ] {
-            if list_opt.is_some() || rp_opt.is_some() {
+            if list_opt.is_some() || rp_opt.is_some() || ov.is_some() {
                 let mut rn = KdlNode::new("radio");
                 rn.push(KdlEntry::new(KdlValue::from(band)));
                 let mut rc = KdlDocument::new();
@@ -1292,6 +1394,19 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                     let mut rpn = KdlNode::new("radio-profile");
                     rpn.push(KdlEntry::new(KdlValue::from(rp.as_str())));
                     rc.nodes_mut().push(rpn);
+                }
+                if let Some(o) = ov {
+                    push_stmt_opt_str(&mut rc, "htmode", &o.htmode);
+                    if let Some(v) = o.channel { push_stmt(&mut rc, "channel", KdlValue::from(v as i128)); }
+                    if let Some(v) = o.txpower { push_stmt(&mut rc, "txpower", KdlValue::from(v as i128)); }
+                    push_stmt_opt_u32(&mut rc, "channel-width", o.channel_width);
+                    push_stmt_opt_u32(&mut rc, "min-rate", o.min_rate);
+                    push_stmt_opt_u32(&mut rc, "basic-rate", o.basic_rate);
+                    if let Some(v) = o.ofdma { push_stmt_bool(&mut rc, "ofdma", v); }
+                    if let Some(v) = o.mu_mimo { push_stmt_bool(&mut rc, "mu-mimo", v); }
+                    if let Some(v) = o.airtime_fairness { push_stmt_bool(&mut rc, "airtime-fairness", v); }
+                    push_stmt_opt_u32(&mut rc, "beacon-interval", o.beacon_interval);
+                    push_stmt_opt_u32(&mut rc, "dtim-period", o.dtim_period);
                 }
                 rn.set_children(rc);
                 ac.nodes_mut().push(rn);
@@ -1370,7 +1485,7 @@ fn effective_ap_settings(
     fleet: &FleetConfig,
     ap: &ApConfig,
 ) -> Result<(String, bool, u32, HashMap<String, String>), String> {
-    let mut country = String::new();
+    let country = effective_country(fleet, ap)?;
     let mut ap_ipsec = false;
     let mut mtu = 1500u32;
     let mut uci: HashMap<String, String> = HashMap::new();
@@ -1379,9 +1494,6 @@ fn effective_ap_settings(
             .groups
             .get(gname)
             .ok_or_else(|| format!("ap '{}': unknown ap-group '{gname}'", ap.name))?;
-        if let Some(v) = &g.country {
-            country = v.clone();
-        }
         if let Some(v) = g.ap_ipsec {
             ap_ipsec = v;
         }
@@ -1391,15 +1503,6 @@ fn effective_ap_settings(
         for (k, v) in &g.uci {
             uci.insert(k.clone(), v.clone());
         }
-    }
-    if let Some(v) = &ap.country {
-        country = v.clone();
-    }
-    if country.trim().is_empty() {
-        return Err(format!(
-            "ap '{}': country required (set on ap or ap-group)",
-            ap.name
-        ));
     }
     if let Some(v) = ap.ap_ipsec {
         ap_ipsec = v;
@@ -1549,6 +1652,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             "position": ap.position,
             "height": ap.height,
             "facing": ap.facing,
+            "azimuth": ap.azimuth,
+            "elevation": ap.elevation,
+            "txpower": ap.tx_power_dbm,
+            "antenna_gain": ap.antenna_gain_dbi,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
         });
         store.set_local(
@@ -2273,6 +2380,66 @@ ap "a1" {
         assert_eq!(p5["band"], "5g");
         assert_eq!(p5["allowed_channels"], serde_json::json!([36, 40, 44, 48, 52, 56, 60, 64]));
         assert_eq!(p5["htmode"], "HE80");
+    }
+
+    #[test]
+    fn site_country_and_per_ap_radio_overrides_resolve_render() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+radio-profiles {
+    radio-profile "rp5" {
+        htmode "HE80"
+        channel 36
+        txpower 20
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        radio "5g" {
+            ssid "p"
+            radio-profile "rp5"
+        }
+    }
+}
+ap "a1" {
+    site "lab"
+    ap-group "g"
+    radio "5g" {
+        radio-profile "rp5"
+        channel 52
+        txpower 14
+    }
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        if let Err(e) = crate::config::validate_fleet(&fleet) { panic!("validate: {e}"); }
+        assert_eq!(fleet.sites.get("lab").unwrap().country.as_deref(), Some("NL"));
+        let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
+        assert_eq!(ap.site.as_deref(), Some("lab"));
+        let discovered = vec![("phy1".into(), "5g".into(), "".into())];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        assert_eq!(resolved.country, "NL");
+        let b = resolved.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
+        assert_eq!(b.channel, Some(52));
+        assert_eq!(b.txpower, Some(14));
+        assert_eq!(b.htmode.as_deref(), Some("HE80"));
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("country \"NL\"") || rendered.contains("country NL"), "{rendered}");
+        assert!(rendered.contains("channel 52"), "{rendered}");
+        assert!(rendered.contains("txpower 14"), "{rendered}");
+        assert!(!rendered.contains("auto-"), "{rendered}");
+        let bad_site = kdl.replace("    site \"lab\"", "    site \"nope\"");
+        let bad = parse_kdl(&bad_site).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("unknown site"));
     }
 
     #[test]

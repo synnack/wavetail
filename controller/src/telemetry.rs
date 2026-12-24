@@ -1900,35 +1900,55 @@ fn band_channel_for_freq(freq_mhz: f64) -> Option<(String, u32)> {
 
 fn channel_history_queries(days: u32) -> (String, String) {
     let days = days.clamp(1, 30);
+    // Live active-channel telemetry from AP-mode radios only. No off-channel
+    // survey: APs stay on their operating channel. Cudy STA-mode interfaces
+    // do not emit wlan_active_channel_* / are excluded by the rollup view.
     let noise = format!(
         "SELECT host, freq, \
-            sum(value_sum) / sum(value_count) AS noise, \
-            sum(value_count) AS n \
-         FROM wifictl.channel_survey_5m \
-         WHERE bucket > now() - INTERVAL {days} DAY \
-           AND metric = 'wlan_survey_channel_noise_dbm' \
+            sum(noise_sum) / sum(noise_count) AS noise, \
+            sum(noise_count) AS n \
+         FROM ( \
+           SELECT host, device, bucket, \
+                  sumIf(value_sum, metric='wlan_bss_freq_mhz') / nullIf(sumIf(value_count, metric='wlan_bss_freq_mhz'), 0) AS freq, \
+                  sumIf(value_sum, metric='wlan_active_channel_noise_dbm') AS noise_sum, \
+                  sumIf(value_count, metric='wlan_active_channel_noise_dbm') AS noise_count \
+           FROM wifictl.channel_live_5m \
+           WHERE bucket > now() - INTERVAL {days} DAY \
+             AND metric IN ('wlan_active_channel_noise_dbm','wlan_bss_freq_mhz') \
+           GROUP BY host, device, bucket \
+         ) \
+         WHERE freq > 0 AND noise_count > 0 \
          GROUP BY host, freq \
-         HAVING sum(value_count) >= 5 \
+         HAVING sum(noise_count) >= 5 \
          FORMAT JSONEachRow"
     );
     let airtime = format!(
         "SELECT host, freq, \
-            avg(greatest(0.0, least(1.0, (busy - rx - tx) / active))) AS not_ours, \
+            avg(not_ours) AS not_ours, \
             count() AS n \
          FROM ( \
            SELECT host, freq, bucket, \
-                  sumIf(value_sum, metric='wlan_survey_channel_active_ms') AS active, \
-                  sumIf(value_sum, metric='wlan_survey_channel_busy_ms') AS busy, \
-                  sumIf(value_sum, metric='wlan_survey_channel_rx_time_ms') AS rx, \
-                  sumIf(value_sum, metric='wlan_survey_channel_tx_time_ms') AS tx \
-           FROM wifictl.channel_survey_5m \
-           WHERE bucket > now() - INTERVAL {days} DAY \
-             AND metric IN ('wlan_survey_channel_active_ms','wlan_survey_channel_busy_ms','wlan_survey_channel_rx_time_ms','wlan_survey_channel_tx_time_ms') \
+                  avg(noise) AS noise, \
+                  avg(greatest(0.0, least(1.0, (busy_d - rx_d - tx_d) / active_d))) AS not_ours \
+           FROM ( \
+             SELECT host, device, bucket, \
+                    sumIf(value_sum, metric='wlan_bss_freq_mhz') / nullIf(sumIf(value_count, metric='wlan_bss_freq_mhz'), 0) AS freq, \
+                    sumIf(value_sum, metric='wlan_active_channel_noise_dbm') / nullIf(sumIf(value_count, metric='wlan_active_channel_noise_dbm'), 0) AS noise, \
+                    maxIf(value_max, metric='wlan_active_channel_active_ms') - minIf(value_min, metric='wlan_active_channel_active_ms') AS active_d, \
+                    maxIf(value_max, metric='wlan_active_channel_busy_ms') - minIf(value_min, metric='wlan_active_channel_busy_ms') AS busy_d, \
+                    maxIf(value_max, metric='wlan_active_channel_rx_time_ms') - minIf(value_min, metric='wlan_active_channel_rx_time_ms') AS rx_d, \
+                    maxIf(value_max, metric='wlan_active_channel_tx_time_ms') - minIf(value_min, metric='wlan_active_channel_tx_time_ms') AS tx_d \
+             FROM wifictl.channel_live_5m \
+             WHERE bucket > now() - INTERVAL {days} DAY \
+               AND metric IN ('wlan_active_channel_noise_dbm','wlan_active_channel_active_ms','wlan_active_channel_busy_ms','wlan_active_channel_rx_time_ms','wlan_active_channel_tx_time_ms','wlan_bss_freq_mhz') \
+             GROUP BY host, device, bucket \
+           ) \
+           WHERE freq > 0 AND active_d >= 5000 \
+             AND busy_d >= 0 AND busy_d <= active_d * 1.5 \
+             AND rx_d >= 0 AND rx_d <= active_d * 1.5 \
+             AND tx_d >= 0 AND tx_d <= active_d * 1.5 \
            GROUP BY host, freq, bucket \
          ) \
-         WHERE active >= 50 AND busy >= 0 AND busy <= active * 1.5 \
-           AND rx >= 0 AND rx <= active * 1.5 \
-           AND tx >= 0 AND tx <= active * 1.5 \
          GROUP BY host, freq \
          HAVING count() >= 5 \
          FORMAT JSONEachRow"
@@ -2218,6 +2238,17 @@ mod tests {
         let c5 = v.iter().find(|x| x.band == "5g" && x.channel == 36).unwrap();
         assert_eq!(c5.noise_dbm, Some(-85.0));
         assert!((c5.not_ours_util_pct.unwrap() - 35.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn channel_history_uses_live_active_channel_metrics_not_survey() {
+        let (noise, airtime) = channel_history_queries(7);
+        assert!(noise.contains("channel_live_5m"));
+        assert!(airtime.contains("channel_live_5m"));
+        assert!(noise.contains("wlan_active_channel_noise_dbm"));
+        assert!(airtime.contains("wlan_active_channel_busy_ms"));
+        assert!(!noise.contains("survey"));
+        assert!(!airtime.contains("survey"));
     }
 
     #[test]

@@ -196,13 +196,14 @@
         </div>
         <div class="row fp-edit-only hidden mt8">
           <label>planned AP name <input id="fp-plan-name" class="w120" placeholder="planned-01"></label>
-          <label>2g <select id="fp-plan-2g"><option value="">off</option><option value="HE20">HE20</option><option value="HE40" selected>HE40</option></select></label>
-          <label>5g <select id="fp-plan-5g"><option value="">off</option><option value="HE20">HE20</option><option value="HE40">HE40</option><option value="HE80" selected>HE80</option><option value="HE160">HE160</option></select></label>
-          <label>6g <select id="fp-plan-6g"><option value="">off</option><option value="HE20">HE20</option><option value="HE80">HE80</option><option value="HE160">HE160</option><option value="HE320">HE320</option></select></label>
+          <label>2g <select id="fp-plan-2g"><option value="">off</option><option value="HT20">HT20</option><option value="HT40">HT40</option><option value="HE20">HE20</option><option value="HE40" selected>HE40</option></select></label>
+          <label>5g <select id="fp-plan-5g"><option value="">off</option><option value="HT20">HT20</option><option value="HT40">HT40</option><option value="VHT20">VHT20</option><option value="VHT40">VHT40</option><option value="VHT80">VHT80</option><option value="HE20">HE20</option><option value="HE40">HE40</option><option value="HE80" selected>HE80</option><option value="HE160">HE160</option><option value="EHT20">EHT20</option><option value="EHT40">EHT40</option><option value="EHT80">EHT80</option><option value="EHT160">EHT160</option></select></label>
+          <label>6g <select id="fp-plan-6g"><option value="">off</option><option value="HE20">HE20</option><option value="HE40">HE40</option><option value="HE80">HE80</option><option value="HE160">HE160</option><option value="HE320">HE320</option><option value="EHT20">EHT20</option><option value="EHT40">EHT40</option><option value="EHT80">EHT80</option><option value="EHT160">EHT160</option><option value="EHT320">EHT320</option></select></label>
           <label>country <input id="fp-plan-country" class="w60" value="NL"></label>
           <label>tx dBm <input id="fp-plan-tx" type="number" step="1" value="20" class="w60"></label>
           <button data-action="create-planned-ap">Create planned AP</button>
         </div>
+        <div id="fp-plan-msg" class="muted"></div>
       </div>
     </div>
     <div class="grid2">

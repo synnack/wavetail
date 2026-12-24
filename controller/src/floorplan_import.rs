@@ -633,7 +633,7 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
             attenuation_db: w.attenuation_db,
         }).collect();
         let mut fp = Floorplan {
-            floor: f.id.clone(),
+            floor: f.id.clone(), site: String::new(), holes: vec![],
             name: if f.name.is_empty() { f.id.clone() } else { f.name.clone() },
             width_m: f.width_m,
             height_m: f.height_m,
@@ -654,10 +654,11 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
     Ok(out)
 }
 
-pub fn save_model(store: &StateStore, model: &ImportModel) -> Result<Vec<Floorplan>, String> {
+pub fn save_model(store: &StateStore, model: &ImportModel, site: &str) -> Result<Vec<Floorplan>, String> {
     let floors = floorplans_from_model(model)?;
     for fp in &floors {
         let mut fp = fp.clone();
+        if fp.site.is_empty() { fp.site = site.to_string(); }
         if let Some(existing) = crate::rf::load_floorplans(store, crate::now_ms())
             .into_iter()
             .find(|x| x.floor == fp.floor)

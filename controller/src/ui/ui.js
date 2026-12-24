@@ -1012,10 +1012,21 @@ function renderApInspector(fp) {
     moveBtn, mk('label', null, 'floor ', floorSel), floorBtn, invBtn);
   el.replaceChildren(head, detail, controls);
 }
+function setPlanMsg(msg, bad=false) {
+  const el = $('fp-plan-msg');
+  if (el) { el.textContent = msg || ''; el.className = bad ? 'bad' : 'muted'; }
+}
 async function createPlannedAp() {
-  if (!fpEditMode) return status('click Edit floorplan to modify','bad');
-  const name = ($('fp-plan-name').value || '').trim();
-  if (!name) return status('planned AP name required','bad');
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return status('click Edit floorplan to modify','bad'); }
+  let name = ($('fp-plan-name').value || '').trim();
+  if (!name) {
+    const taken = new Set([...fleetAps.map(a => a.name || a), ...plannedAps.map(a => a.name), ...apInputs.map(a => a.ap)]);
+    for (let i = 1; i < 1000; i++) {
+      const cand = 'planned-' + String(i).padStart(2, '0');
+      if (!taken.has(cand)) { name = cand; break; }
+    }
+    if ($('fp-plan-name')) $('fp-plan-name').value = name;
+  }
   const country = ($('fp-plan-country').value || '').trim() || null;
   const tx = $('fp-plan-tx').value ? +$('fp-plan-tx').value : null;
   const radios = [];
@@ -1024,13 +1035,14 @@ async function createPlannedAp() {
     if (!hm) continue;
     radios.push({ band, htmode: hm, tx_power_dbm: tx, country, allowed_channels: [] });
   }
-  if (!radios.length) return status('select at least one planned radio','bad');
+  if (!radios.length) { setPlanMsg('Select at least one planned radio.', true); return status('select at least one planned radio','bad'); }
   try {
     await api('/v1/ui/planned-aps', {method:'POST', body:JSON.stringify({ name, radios })});
     await loadFloorData();
     if ($('fp-ap-select')) $('fp-ap-select').value = name;
+    setPlanMsg('Created planned AP ' + name + ' — select it in the AP dropdown and place it on the plan.');
     status('planned AP created: ' + name);
-  } catch(e) { status(e.message,'bad'); }
+  } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
 }
 async function deletePlannedAp() {
   if (!selectedAp) return status('select a planned AP first','bad');
@@ -1039,8 +1051,9 @@ async function deletePlannedAp() {
     await api('/v1/ui/planned-aps/' + encodeURIComponent(name), {method:'DELETE'});
     selectedAp = null;
     await loadFloorData();
+    setPlanMsg('Deleted planned AP ' + name);
     status('planned AP deleted: ' + name);
-  } catch(e) { status(e.message,'bad'); }
+  } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
 }
 async function assignPlannedAp() {
   if (!selectedAp) return status('select a planned AP first','bad');
@@ -1052,8 +1065,9 @@ async function assignPlannedAp() {
     await api('/v1/ui/planned-aps/' + encodeURIComponent(name) + '/assign', {method:'POST', body:JSON.stringify({ to })});
     selectedAp = to;
     await loadFloorData();
+    setPlanMsg('Assigned ' + name + ' → ' + to);
     status('assigned planned AP ' + name + ' → ' + to);
-  } catch(e) { status(e.message,'bad'); }
+  } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
 }
 async function overrideWall(id, profile) {
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
@@ -1248,20 +1262,36 @@ function startWaveAnimation(fp, wave) {
   const omega = wave.omega_rad_per_ns;
   const tau = omega > 1e-9 ? 2 * Math.PI / omega : 1;
   const alpha = 1 - Math.exp(-wave.dt_ns / tau);
-  const states = [];
+  // Group transmitters by channel: APs on the same channel add coherently
+  // (can cancel); APs on different channels are simulated/displayed separately
+  // so they never cancel each other. Unassigned channels stay independent.
+  const groups = new Map();
   for (let si = 0; si < wave.sources.length; si++) {
     const name = (wave.source_aps || [])[si];
     const ap = apInputs.find(a => a.ap === name && a.floor === wave.floor && a.band === wave.band);
     if (!ap) continue;
+    const ch = (wave.source_channels || [])[si];
+    const key = (ch === null || ch === undefined) ? 'ap:' + ap.ap : 'ch:' + ch;
+    if (!groups.has(key)) groups.set(key, { key, aps: [], sources: [] });
+    const g = groups.get(key);
+    g.aps.push(ap);
+    g.sources.push(wave.sources[si]);
+  }
+  const states = [];
+  for (const g of groups.values()) {
     states.push({
-      ap, src: wave.sources[si],
+      key: g.key, aps: g.aps, sources: g.sources, ap: g.aps[0], src: g.sources[0],
       ew: new Float32Array(n), pw: new Float32Array(n), nw: new Float32Array(n),
       ef: new Float32Array(n), pf: new Float32Array(n), nf: new Float32Array(n),
       avgW: new Float32Array(n), avgF: new Float32Array(n),
-      eirp: ap.tx_power_dbm + ap.antenna_gain_dbi,
     });
   }
   if (!states.length) return false;
+  for (const st of states) {
+    st.srcSet = new Set(st.sources);
+    st.srcCounts = new Map();
+    for (const s of st.sources) st.srcCounts.set(s, (st.srcCounts.get(s) || 0) + 1);
+  }
   const off = document.createElement('canvas');
   off.width = wave.cols; off.height = wave.rows;
   const octx = off.getContext('2d');
@@ -1290,7 +1320,7 @@ function startWaveAnimation(fp, wave) {
           if (r + 1 < rows) { lapW += ew[i + cols]; lapF += ef[i + cols]; }
           let vw = (2 * ew[i] - pw[i] + coeffW[i] * lapW) * dampW[i];
           let vf = (2 * ef[i] - pf[i] + coeffF[i] * lapF) * dampF[i];
-          if (i === st.src) { vw += srcAmp; vf += srcAmp; }
+          if (st.srcSet && st.srcSet.has(i)) { vw += srcAmp * (st.srcCounts.get(i) || 1); vf += srcAmp * (st.srcCounts.get(i) || 1); }
           nw[i] = vw; nf[i] = vf;
         }
       }
@@ -1343,12 +1373,14 @@ function drawWaveFrame(ctx, fp, pad, scale, anim) {
         const ratio = Math.max(1e-6, Math.sqrt(Math.max(st.avgW[i], 1e-30) / Math.max(st.avgF[i], 1e-30)));
         const excess = Math.max(-6, Math.min(120, -20 * Math.log10(ratio)));
         const px = (c + 0.5) * anim.step_m, py = (r + 0.5) * anim.step_m;
-        const dx = px - st.ap.x, dy = py - st.ap.y, dz = st.ap.height_m - 1.0;
-        const dist = Math.max(0.5, Math.hypot(dx, dy, dz));
         const freqMhz = anim.frequency_mhz || (simData && simData.frequency_mhz) || 5500;
-        const fspl = 20 * Math.log10(dist) + 20 * Math.log10(freqMhz) - 27.55;
-        const sig = st.eirp - fspl - facingPenaltyJs(st.ap, dx, dy, dz) - excess;
-        if (best === null || sig > best) best = sig;
+        for (const ap of (st.aps || [st.ap])) {
+          const dx = px - ap.x, dy = py - ap.y, dz = ap.height_m - 1.0;
+          const dist = Math.max(0.5, Math.hypot(dx, dy, dz));
+          const fspl = 20 * Math.log10(dist) + 20 * Math.log10(freqMhz) - 27.55;
+          const sig = (ap.tx_power_dbm + ap.antenna_gain_dbi) - fspl - facingPenaltyJs(ap, dx, dy, dz) - excess;
+          if (best === null || sig > best) best = sig;
+        }
       }
       const col = best === null ? [0, 0, 0, 0] : rfColor(best);
       const o = i * 4;

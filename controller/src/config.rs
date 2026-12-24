@@ -100,9 +100,27 @@ fn parse_fleet_text(text: &str) -> Result<FleetConfig, String> {
 }
 
 pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
-    if fleet.site.name.trim().is_empty() {
-        return Err("site.name must not be empty".into());
+    if fleet.sites.is_empty() {
+        return Err("site node required".into());
     }
+    for (name, site) in &fleet.sites {
+        if site.name.trim().is_empty() || name.trim().is_empty() {
+            return Err("site.name must not be empty".into());
+        }
+        if let Some(c) = &site.country {
+            if c.trim().is_empty() { return Err(format!("site '{name}': country must not be empty")); }
+        }
+    }
+    let check_site_ref = |owner: &str, site: &Option<String>| -> Result<(), String> {
+        if let Some(s) = site {
+            if !fleet.sites.contains_key(s) {
+                return Err(format!("{owner}: unknown site '{s}'"));
+            }
+        } else if fleet.sites.len() > 1 {
+            return Err(format!("{owner}: site required when multiple sites are defined"));
+        }
+        Ok(())
+    };
     let allowed_modes = ["", "local_breakout", "vxlan", "gre", "gre-plain", "ipsec", "ipsec+vxlan"];
     for (vid, vc) in &fleet.vlans {
         let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
@@ -195,6 +213,45 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    for ap in &fleet.aps {
+        for (band, ov) in [
+            ("2g", &ap.radio_overrides_2g),
+            ("5g", &ap.radio_overrides_5g),
+            ("6g", &ap.radio_overrides_6g),
+        ] {
+            let Some(rp) = ov else { continue; };
+            let owner = format!("ap '{}' radio '{}'", ap.name, band);
+            if let Some(hm) = &rp.htmode {
+                if hm.trim().is_empty() || !["HT", "VHT", "HE", "EHT"].iter().any(|p| hm.starts_with(p)) {
+                    return Err(format!("{owner}: invalid htmode '{hm}'"));
+                }
+            }
+            if let Some(ch) = rp.channel {
+                if ch == 0 || ch > 233 { return Err(format!("{owner}: channel {ch} out of range")); }
+            }
+            if let Some(w) = rp.channel_width {
+                if ![20, 40, 80, 160, 320].contains(&w) {
+                    return Err(format!("{owner}: channel-width {w} must be 20/40/80/160/320"));
+                }
+            }
+            if let Some(tp) = rp.txpower {
+                if !(0..=33).contains(&tp) { return Err(format!("{owner}: txpower {tp} out of range (0..33 dBm)")); }
+            }
+            for (label, rate) in [("min-rate", rp.min_rate), ("basic-rate", rp.basic_rate)] {
+                if let Some(r) = rate {
+                    if ![6, 9, 12, 18, 24, 36, 48, 54].contains(&r) {
+                        return Err(format!("{owner}: {label} {r} invalid (no 802.11b rates; use 6..54 Mbps)"));
+                    }
+                }
+            }
+            if let Some(b) = rp.beacon_interval {
+                if !(20..=1000).contains(&b) { return Err(format!("{owner}: beacon-interval {b} out of range")); }
+            }
+            if let Some(d) = rp.dtim_period {
+                if !(1..=255).contains(&d) { return Err(format!("{owner}: dtim-period {d} out of range")); }
+            }
+        }
+    }
     for (name, profile) in &fleet.ssid_profiles {
         if profile.ssid.is_empty() {
             return Err(format!("ssid-profile '{name}': ssid must not be empty"));
@@ -232,6 +289,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     };
     for (group_name, group) in &fleet.groups {
         let owner = format!("ap-group '{group_name}'");
+        check_site_ref(&owner, &group.site)?;
         validate_radio_list(&owner, "2g", &group.profiles_2g)?;
         validate_radio_list(&owner, "5g", &group.profiles_5g)?;
         validate_radio_list(&owner, "6g", &group.profiles_6g)?;
@@ -260,6 +318,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if ap.name.trim().is_empty() {
             return Err("AP name must not be empty".into());
         }
+        check_site_ref(&format!("ap '{}'", ap.name), &ap.site)?;
         if !names.insert(ap.name.clone()) {
             return Err(format!("duplicate AP name '{}'", ap.name));
         }
@@ -290,15 +349,27 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("AP '{}': facing out of range", ap.name));
             }
         }
-        let mut country = ap.country.clone().unwrap_or_default();
-        for g in &ap.groups {
-            if let Some(c) = fleet.groups.get(g).and_then(|g| g.country.as_ref()) {
-                country = c.clone();
+        if let Some(a) = ap.azimuth {
+            if !(a.is_finite() && (-360.0..=360.0).contains(&a)) {
+                return Err(format!("AP '{}': azimuth out of range", ap.name));
             }
         }
-        if country.trim().is_empty() {
-            return Err(format!("AP '{}': country required (set on AP or ap-group)", ap.name));
+        if let Some(e) = ap.elevation {
+            if !(e.is_finite() && (-90.0..=90.0).contains(&e)) {
+                return Err(format!("AP '{}': elevation out of range", ap.name));
+            }
         }
+        if let Some(t) = ap.tx_power_dbm {
+            if !(t.is_finite() && (0.0..=33.0).contains(&t)) {
+                return Err(format!("AP '{}': txpower out of range (0..33 dBm)", ap.name));
+            }
+        }
+        if let Some(g) = ap.antenna_gain_dbi {
+            if !(g.is_finite() && (-10.0..=30.0).contains(&g)) {
+                return Err(format!("AP '{}': antenna-gain out of range", ap.name));
+            }
+        }
+        crate::fleet::effective_country(fleet, ap)?;
     }
     Ok(())
 }
@@ -441,7 +512,7 @@ fn parse_kdl_value(raw: &str) -> KdlValue {
 fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let value = parse_kdl_value(raw);
     let string_props = [
-        "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
+        "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet",
         "password-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
@@ -502,27 +573,30 @@ fn set_kdl_arg(node: &mut KdlNode, idx: usize, value: KdlValue) {
 fn new_kdl_node(name: &str) -> KdlNode {
     let mut n = KdlNode::new(name);
     if let Some(fmt) = n.format_mut() {
-        fmt.before_children = " ".into();
+        fmt.before_children = "".into();
         fmt.trailing = "\n".into();
     }
     n
 }
 
 fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
-    let leading = children
-        .nodes()
-        .last()
-        .and_then(|n| n.format().map(|f| f.leading.clone()))
-        .filter(|l| !l.is_empty() && !l.contains('/') && !l.contains('*'))
-        .unwrap_or_else(|| "\n    ".to_string());
+    let leading = if children.format().is_none() {
+        "    ".to_string()
+    } else if let Some(prev) = children.nodes().last() {
+        let pl = prev.format().map(|f| f.leading.clone()).unwrap_or_default();
+        pl.strip_prefix('\n').unwrap_or(&pl).to_string()
+    } else {
+        if let Some(fmt) = children.format_mut() { fmt.leading.clear(); }
+        let parent_indent = children.format().map(|f| f.trailing.clone()).unwrap_or_default();
+        format!("\n{}    ", parent_indent)
+    };
     if let Some(fmt) = node.format_mut() {
         fmt.leading = leading;
-        fmt.before_children = " ".into();
+        fmt.before_children = String::new();
         fmt.trailing = "\n".into();
     }
     children.nodes_mut().push(node);
 }
-
 fn set_kdl_field(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String> {
     let value = coerce_kdl_value(prop, raw)?;
     if let Some(children) = node.children_mut().as_mut() {
@@ -629,12 +703,14 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("missing site node".into());
             }
             let site = doc.get_mut("site").unwrap();
-            if segs[1] == "name" {
-                let value = KdlValue::String(raw.trim().trim_matches('"').trim_matches('\'').to_string());
-                set_kdl_arg(site, 0, value);
-                Ok(())
-            } else {
-                Err("usage: set site name <value>".into())
+            match segs[1].as_str() {
+                "name" => {
+                    let value = KdlValue::String(raw.trim().trim_matches('"').trim_matches('\'').to_string());
+                    set_kdl_arg(site, 0, value);
+                    Ok(())
+                }
+                "country" => set_kdl_property(site, "country", raw),
+                other => Err(format!("usage: set site name|country <value> (unknown property '{other}')")),
             }
         }
         "ssid-profile" => {
@@ -881,6 +957,21 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     }
                     return Ok(());
                 }
+                if segs.len() == 5 && matches!(segs[4].as_str(),
+                    "htmode" | "txpower" | "channel" | "min-rate" | "basic-rate"
+                    | "channel-width" | "ofdma" | "mu-mimo" | "airtime-fairness"
+                    | "beacon-interval" | "dtim-period") {
+                    let prop = segs[4].as_str();
+                    let value = coerce_kdl_value(prop, raw)?;
+                    if let Some(existing) = rchildren.nodes_mut().iter_mut().find(|n| n.name().value() == prop) {
+                        set_kdl_arg(existing, 0, value);
+                    } else {
+                        let mut cn = new_kdl_node(prop);
+                        cn.push(KdlEntry::new(value));
+                        push_kdl_child(rchildren, cn);
+                    }
+                    return Ok(());
+                }
                 let values: Vec<String> = raw
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
@@ -921,6 +1012,23 @@ pub fn set_config_path(text: &str, path: &str, raw_value: &str) -> Result<String
     let segs = parse_kdl_path(path)?;
     set_kdl_path_inner(&mut doc, &segs, raw_value)?;
     Ok(doc.to_string())
+}
+
+fn normalize_node_children(doc: &mut KdlDocument) {
+    for node in doc.nodes_mut() {
+        if let Some(children) = node.children_mut().as_mut() {
+            if children.format().is_some() {
+                if let Some(first) = children.nodes_mut().first_mut() {
+                    if let Some(fmt) = first.format_mut() {
+                        if !fmt.leading.starts_with('\n') {
+                            fmt.leading.insert(0, '\n');
+                        }
+                    }
+                }
+            }
+            normalize_node_children(children);
+        }
+    }
 }
 
 fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), String> {
@@ -1083,6 +1191,20 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
+            if segs.len() >= 5 && segs[2] == "radio" {
+                let band = &segs[3];
+                let children = ap.children_mut().as_mut().ok_or("no children")?;
+                let radio = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "radio" && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                let rchildren = radio.children_mut().as_mut().ok_or("no radio children")?;
+                if segs.len() == 5 {
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| n.name().value() != segs[4].as_str());
+                    if rchildren.nodes().len() == before { return Err(format!("radio setting '{}' not found", segs[4])); }
+                    return Ok(());
+                }
+            }
             if segs[2] == "radio" {
                 if segs.len() < 4 {
                     return Err("usage: delete ap <name> radio <band>".into());
@@ -1167,6 +1289,7 @@ pub fn delete_config_path(text: &str, path: &str) -> Result<String, String> {
     let mut doc: KdlDocument = text.parse().map_err(|e| format!("candidate parse: {e}"))?;
     let segs = parse_kdl_path(path)?;
     delete_kdl_path_inner(&mut doc, &segs)?;
+    normalize_node_children(&mut doc);
     Ok(doc.to_string())
 }
 
@@ -2162,6 +2285,30 @@ ap "ap1" {
         assert!(deleted.contains("allowed-channels 1 5 9 13"), "{deleted}");
         let err = set_config_path(BASE, "ap-group.default.radio.5g.allowed-channels", "36,999").unwrap_err();
         assert!(err.contains("invalid channel 999"), "{err}");
+    }
+
+    #[test]
+    fn site_country_and_ap_radio_overrides_edit_compactly() {
+        let text = set_config_path(BASE, "site.country", "NL").unwrap();
+        assert!(text.contains("country \"NL\"") || text.contains("country NL"), "{text}");
+        assert!(!text.contains("{\n\n"), "UI edits must not introduce blank lines inside nodes:\n{text}");
+        let text = set_config_path(&text, "ap.ap1.radio.5g.channel", "52").unwrap();
+        let text = set_config_path(&text, "ap.ap1.radio.5g.txpower", "14").unwrap();
+        let text = set_config_path(&text, "ap.ap1.floor", "2").unwrap();
+        let text = set_config_path(&text, "ap.ap1.position", "3.5,4.5").unwrap();
+        assert!(!text.contains("{\n\n") && !text.contains("\n\n    "), "{text}");
+        let fleet = parse_fleet_text(&text).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.floor.as_deref(), Some("2"));
+        assert_eq!(ap.position.as_deref(), Some("3.5,4.5"));
+        let ov = ap.radio_overrides_5g.as_ref().unwrap();
+        assert_eq!(ov.channel, Some(52));
+        assert_eq!(ov.txpower, Some(14));
+        let deleted = delete_config_path(&text, "ap.ap1.radio.5g.channel").unwrap();
+        let fleet = parse_fleet_text(&deleted).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.radio_overrides_5g.as_ref().unwrap().channel, None);
+        assert_eq!(ap.radio_overrides_5g.as_ref().unwrap().txpower, Some(14));
     }
 
     #[test]

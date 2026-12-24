@@ -53,16 +53,18 @@ impl<'a> UiBackend<'a> {
         }
     }
     async fn clear_state(&self, client: String, field: &str) -> Result<(), String> {
+        // Store an explicit null without expiry so a Remote sync snapshot
+        // includes the tombstone and overwrites the UI-local cache.
         match self {
             UiBackend::Local { store, .. } => {
                 store.set_local(
                     StateKey::UserField { client, field: field.into() },
                     serde_json::Value::Null,
-                    Some(now_ms()),
+                    None,
                 );
                 Ok(())
             }
-            UiBackend::Remote { .. } => self.set_state(client, field, serde_json::Value::Null, Some(0)).await,
+            UiBackend::Remote { .. } => self.set_state(client, field, serde_json::Value::Null, None).await,
         }
     }
     async fn active_text(&self) -> Result<Option<String>, String> {
@@ -89,6 +91,15 @@ impl<'a> UiBackend<'a> {
             UiBackend::Remote { client, .. } => {
                 let body = serde_json::json!({"path": path, "value": value});
                 client.json("POST", "/v1/config/set", Some(&body)).await.map(|_| ())
+            }
+        }
+    }
+    async fn delete_path(&self, path: &str) -> Result<(), String> {
+        match self {
+            UiBackend::Local { config, .. } => config.delete_path(path).map(|_| ()),
+            UiBackend::Remote { client, .. } => {
+                let body = serde_json::json!({"path": path});
+                client.json("POST", "/v1/config/delete", Some(&body)).await.map(|_| ())
             }
         }
     }
@@ -149,14 +160,17 @@ impl<'a> UiBackend<'a> {
         }
     }
     async fn save_import_model(&self, model: &ImportModel) -> Result<Vec<Floorplan>, String> {
+        let site = default_site_name(self).await;
         match self {
-            UiBackend::Local { store, .. } => floorplan_import::save_model(store, model),
+            UiBackend::Local { store, .. } => floorplan_import::save_model(store, model, &site),
             UiBackend::Remote { store, .. } => {
                 let mut floors = floorplan_import::floorplans_from_model(model)?;
                 for fp in &mut floors {
                     if let Some(existing) = floor_map(store).into_iter().find(|x| x.floor == fp.floor) {
                         fp.ap_placements = existing.ap_placements;
+                        if fp.site.is_empty() { fp.site = existing.site; }
                     }
+                    if fp.site.is_empty() { fp.site = site.clone(); }
                     self.set_state(format!("floorplan:{}", fp.floor), "config",
                         serde_json::to_value(&*fp).map_err(|e| e.to_string())?, None).await?;
                     self.set_state(format!("floorplan_source:{}", fp.floor), "config",
@@ -288,6 +302,17 @@ fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
         .ok_or_else(|| format!("unknown floor '{floor}'"))
 }
 
+async fn default_site_name(backend: &UiBackend<'_>) -> String {
+    if let Ok(Some(text)) = backend.active_text().await {
+        if let Ok(f) = crate::fleet::parse_kdl(&text) {
+            if f.sites.len() == 1 {
+                return f.sites.keys().next().cloned().unwrap_or_default();
+            }
+        }
+    }
+    String::new()
+}
+
 async fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), String> {
     fp.validate()?;
     backend.set_state(
@@ -301,6 +326,7 @@ async fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), Strin
 #[derive(Debug, Default, Deserialize)]
 struct FloorplanPatch {
     name: Option<String>,
+    site: Option<String>,
     width_m: Option<f64>,
     height_m: Option<f64>,
     scale_m_per_unit: Option<f64>,
@@ -311,6 +337,7 @@ struct FloorplanPatch {
     default_wall_attenuation_db: Option<f64>,
     floor_attenuation_db: Option<f64>,
     z_m: Option<f64>,
+    holes: Option<Vec<rf::FloorHole>>,
     walls: Option<Vec<Wall>>,
     ap_placements: Option<Vec<ApPlacement>>,
 }
@@ -348,8 +375,40 @@ struct FloorplanImport {
     walls: Option<Vec<Wall>>,
 }
 
+async fn sync_ap_placement_to_config(
+    backend: &UiBackend<'_>, ap: &str, floor: Option<&str>, placement: Option<&ApPlacement>,
+) -> Result<(), String> {
+    let Some(text) = backend.candidate_text().await?.or(backend.active_text().await?) else { return Ok(()); };
+    let fleet = crate::fleet::parse_kdl(&text).map_err(|e| format!("config parse: {e}"))?;
+    if !fleet.aps.iter().any(|a| a.name == ap) { return Ok(()); } // planned/unprovisioned
+    let base = format!("ap.{ap}");
+    if let Some(p) = placement {
+        backend.set_path(&format!("{base}.floor"), floor.unwrap_or("")).await?;
+        backend.set_path(&format!("{base}.position"), &format!("{:.3},{:.3}", p.x, p.y)).await?;
+        backend.set_path(&format!("{base}.height"), &p.height_m.to_string()).await?;
+        if let Some(az) = p.azimuth_deg.or(p.facing_deg) {
+            backend.set_path(&format!("{base}.azimuth"), &az.to_string()).await?;
+        }
+        if let Some(el) = p.elevation_deg {
+            backend.set_path(&format!("{base}.elevation"), &el.to_string()).await?;
+        }
+        if let Some(tx) = p.tx_power_dbm {
+            backend.set_path(&format!("{base}.txpower"), &tx.to_string()).await?;
+        }
+        if let Some(g) = p.antenna_gain_dbi {
+            backend.set_path(&format!("{base}.antenna-gain"), &g.to_string()).await?;
+        }
+    } else {
+        for field in ["floor", "position", "height", "azimuth", "elevation", "txpower", "antenna-gain"] {
+            let _ = backend.delete_path(&format!("{base}.{field}")).await;
+        }
+    }
+    Ok(())
+}
+
 fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) -> Result<(), String> {
     if let Some(v) = patch.name { fp.name = v; }
+    if let Some(v) = patch.site { fp.site = v; }
     if let Some(v) = patch.width_m { fp.width_m = v; }
     if let Some(v) = patch.height_m { fp.height_m = v; }
     if let Some(v) = patch.scale_m_per_unit { fp.scale_m_per_unit = v; }
@@ -360,6 +419,7 @@ fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) -> Result<(), String> 
     if let Some(v) = patch.default_wall_attenuation_db { fp.default_wall_attenuation_db = v; }
     if let Some(v) = patch.floor_attenuation_db { fp.floor_attenuation_db = v; }
     if let Some(v) = patch.z_m { fp.z_m = Some(v); }
+    if let Some(v) = patch.holes { fp.holes = v; }
     if let Some(v) = patch.walls { fp.walls = v; }
     if let Some(v) = patch.ap_placements { fp.ap_placements = v; }
     Ok(())
@@ -392,14 +452,7 @@ fn radio_profile_for_band(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::
 /// state. Fleet `floor`/`position` values are used as a fallback when an AP
 /// has not been placed in the floorplan editor yet.
 fn ap_effective_country(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::ApConfig) -> Option<String> {
-    let mut country = None;
-    for g in &ap.groups {
-        if let Some(group) = fleet.groups.get(g) {
-            if group.country.is_some() { country = group.country.clone(); }
-        }
-    }
-    if ap.country.is_some() { country = ap.country.clone(); }
-    country
+    crate::fleet::effective_country(fleet, ap).ok()
 }
 
 fn planned_ap_map(store: &StateStore) -> HashMap<String, PlannedAp> {
@@ -456,11 +509,11 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
         placements.insert(name.clone(), (floor, ApPlacement {
             ap: name.clone(), x, y,
             height_m: fv.get("height").and_then(|v| v.as_f64()).unwrap_or(3.0),
-            facing_deg: None,
-            azimuth_deg: fv.get("facing").and_then(|v| v.as_f64()),
-            elevation_deg: None,
-            tx_power_dbm: None,
-            antenna_gain_dbi: None,
+            facing_deg: fv.get("facing").and_then(|v| v.as_f64()),
+            azimuth_deg: fv.get("azimuth").and_then(|v| v.as_f64()).or_else(|| fv.get("facing").and_then(|v| v.as_f64())),
+            elevation_deg: fv.get("elevation").and_then(|v| v.as_f64()),
+            tx_power_dbm: fv.get("txpower").and_then(|v| v.as_f64()),
+            antenna_gain_dbi: fv.get("antenna_gain").and_then(|v| v.as_f64()),
         }));
     }
     let planned = planned_ap_map(store);
@@ -564,7 +617,15 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> 
         };
         let old = fleet.radio_profiles.get(&old_name)
             .ok_or_else(|| format!("AP '{}' radio '{}': missing radio-profile '{}'", ch.ap, ch.band, old_name))?;
-        let htmode = old.htmode.clone().or_else(|| old.channel_width.map(|w| format!("HE{w}")));
+        let ov = match ch.band.as_str() {
+            "2g" => ap.radio_overrides_2g.as_ref(),
+            "5g" => ap.radio_overrides_5g.as_ref(),
+            "6g" => ap.radio_overrides_6g.as_ref(),
+            _ => None,
+        };
+        let htmode = ov.and_then(|o| o.htmode.clone())
+            .or_else(|| old.htmode.clone())
+            .or_else(|| old.channel_width.map(|w| format!("HE{w}")));
         let country = ap_effective_country(fleet, ap);
         crate::rf::validate_channel_for_width(&ch.band, htmode.as_deref(), country.as_deref(), ch.recommended_channel)
             .map_err(|e| format!("AP '{}' radio '{}': {e}", ch.ap, ch.band))?;
@@ -578,26 +639,12 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> 
         if !real_changes.is_empty() {
             let fleet = fleet.as_ref().ok_or("no active or candidate configuration")?;
             for ch in &real_changes {
-                let ap = fleet.aps.iter().find(|a| a.name == ch.ap).unwrap();
-                let old_name = radio_profile_for_band(fleet, ap, &ch.band).unwrap();
-                let old = fleet.radio_profiles.get(&old_name).cloned().ok_or("missing old radio-profile")?;
-                let new_name = format!("auto-{}-{}", ch.ap, ch.band);
-                let base = format!("radio-profile.{new_name}");
-                if let Some(hm) = &old.htmode { backend.set_path(&format!("{base}.htmode"), hm).await?; }
-                if let Some(t) = old.txpower { backend.set_path(&format!("{base}.txpower"), &t.to_string()).await?; }
-                if let Some(c) = old.channel { backend.set_path(&format!("{base}.channel"), &c.to_string()).await?; }
-                if let Some(r) = old.min_rate { backend.set_path(&format!("{base}.min-rate"), &r.to_string()).await?; }
-                if let Some(r) = old.basic_rate { backend.set_path(&format!("{base}.basic-rate"), &r.to_string()).await?; }
-                if let Some(w) = old.channel_width { backend.set_path(&format!("{base}.channel-width"), &w.to_string()).await?; }
-                if let Some(v) = old.ofdma { backend.set_path(&format!("{base}.ofdma"), if v { "true" } else { "false" }).await?; }
-                if let Some(v) = old.mu_mimo { backend.set_path(&format!("{base}.mu-mimo"), if v { "true" } else { "false" }).await?; }
-                if let Some(v) = old.airtime_fairness { backend.set_path(&format!("{base}.airtime-fairness"), if v { "true" } else { "false" }).await?; }
-                if let Some(v) = old.beacon_interval { backend.set_path(&format!("{base}.beacon-interval"), &v.to_string()).await?; }
-                if let Some(v) = old.dtim_period { backend.set_path(&format!("{base}.dtim-period"), &v.to_string()).await?; }
+                // AP-specific channel/TX settings override the shared
+                // radio-profile; never clone a radio-profile per AP.
+                let base = format!("ap.{}.radio.{}", ch.ap, ch.band);
                 backend.set_path(&format!("{base}.channel"), &ch.recommended_channel.to_string()).await?;
                 let tx = ch.recommended_txpower_dbm.round() as i32;
                 backend.set_path(&format!("{base}.txpower"), &tx.to_string()).await?;
-                backend.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name).await?;
             }
             backend.check_candidate().await?;
         }
@@ -792,7 +839,9 @@ pub async fn route_ui(
                     let Some(w) = patch.width_m else { return err_resp("400 Bad Request", "width_m required for new floorplan"); };
                     let Some(h) = patch.height_m else { return err_resp("400 Bad Request", "height_m required for new floorplan"); };
                     Floorplan {
-                        floor: floor.to_string(), name: patch.name.clone().unwrap_or_else(|| floor.to_string()),
+                        floor: floor.to_string(),
+                        site: patch.site.clone().unwrap_or_else(|| "".into()), holes: vec![],
+                        name: patch.name.clone().unwrap_or_else(|| floor.to_string()),
                         width_m: w, height_m: h, image_svg: None,
                         scale_m_per_unit: patch.scale_m_per_unit.unwrap_or(1.0),
                         scale_source: patch.scale_source.clone().unwrap_or_else(|| "explicit".into()),
@@ -806,6 +855,7 @@ pub async fn route_ui(
                 }
             };
             if let Err(e) = apply_patch(&mut fp, patch) { return err_resp("400 Bad Request", e); }
+            if fp.site.is_empty() { fp.site = default_site_name(backend).await; }
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
@@ -845,8 +895,11 @@ pub async fn route_ui(
                 let scale_source = tr.scale_source.clone();
                 let scale_confidence = tr.scale_confidence;
                 let warnings = tr.warnings.clone();
+                let site = fp.as_ref().map(|f| f.site.clone()).filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| String::new());
                 let mut new_fp = Floorplan {
-                    floor: floor.to_string(),
+                    floor: floor.to_string(), site,
+                    holes: fp.as_ref().map(|f| f.holes.clone()).unwrap_or_default(),
                     name: req.name.clone().or_else(|| fp.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| floor.to_string()),
                     width_m: tr.width_m, height_m: tr.height_m,
                     image_svg: Some(match floorplan_import::sanitize_svg(data) { Ok(s) => s, Err(e) => return err_resp("400 Bad Request", e) }),
@@ -863,6 +916,7 @@ pub async fn route_ui(
                 if let Some(existing) = fp.as_ref() {
                     new_fp.ap_placements = existing.ap_placements.clone();
                 }
+                if new_fp.site.is_empty() { new_fp.site = default_site_name(backend).await; }
                 if let Err(e) = save_floor(backend, &new_fp).await { return err_resp("400 Bad Request", e); }
                 return json_resp("200 OK", &serde_json::json!({
                     "floorplan": new_fp,
@@ -880,7 +934,7 @@ pub async fn route_ui(
                 p
             } else if let Some(walls) = req.walls {
                 let mut p = fp.unwrap_or(Floorplan {
-                    floor: floor.to_string(), name: req.name.clone().unwrap_or_else(|| floor.to_string()),
+                    floor: floor.to_string(), site: String::new(), holes: vec![], name: req.name.clone().unwrap_or_else(|| floor.to_string()),
                     width_m: req.width_m.unwrap_or(10.0), height_m: req.height_m.unwrap_or(10.0),
                     image_svg: None, scale_m_per_unit: req.scale_m_per_unit.unwrap_or(1.0),
                     scale_source: "explicit".into(), scale_confidence: 1.0,
@@ -904,6 +958,7 @@ pub async fn route_ui(
             if let Some(v) = req.default_wall_attenuation_db { new_fp.default_wall_attenuation_db = v; }
             if let Some(v) = req.floor_attenuation_db { new_fp.floor_attenuation_db = v; }
             if let Some(v) = req.z_m { new_fp.z_m = Some(v); }
+            if new_fp.site.is_empty() { new_fp.site = default_site_name(backend).await; }
             if let Err(e) = save_floor(backend, &new_fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(new_fp).unwrap_or_default())
         }
@@ -961,12 +1016,14 @@ pub async fn route_ui(
             if let Some(y) = req.y { placement.y = y; }
             if req.to_floor.trim().is_empty() || req.to_floor == "inventory" {
                 if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+                if let Err(e) = sync_ap_placement_to_config(backend, ap, None, None).await { return err_resp("400 Bad Request", e); }
                 return json_resp("200 OK", &serde_json::json!({"moved_to": serde_json::Value::Null, "placement": placement}));
             }
             if !valid_name(&req.to_floor) { return err_resp("400 Bad Request", "invalid floor"); }
             if req.to_floor.as_str() == *floor {
                 src.ap_placements.push(placement.clone());
                 if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+                if let Err(e) = sync_ap_placement_to_config(backend, ap, Some(floor), Some(&placement)).await { return err_resp("400 Bad Request", e); }
                 return json_resp("200 OK", &serde_json::json!({"moved_to": floor, "placement": placement}));
             }
             let mut dst = match find_floor(store, &req.to_floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
@@ -974,6 +1031,7 @@ pub async fn route_ui(
             dst.ap_placements.push(placement.clone());
             if let Err(e) = save_floor(backend, &dst).await { return err_resp("400 Bad Request", e); }
             if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
+            if let Err(e) = sync_ap_placement_to_config(backend, ap, Some(&req.to_floor), Some(&placement)).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::json!({"moved_to": req.to_floor, "placement": placement}))
         }
         ("POST", ["floorplans", floor, "aps", ap]) => {
@@ -997,6 +1055,7 @@ pub async fn route_ui(
                     if let Err(e) = save_floor(backend, &other).await { return err_resp("400 Bad Request", e); }
                 }
             }
+            if let Err(e) = sync_ap_placement_to_config(backend, ap, Some(floor), Some(&placement)).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::json!({"placement": placement, "floorplan": fp}))
         }
         ("DELETE", ["floorplans", floor, "aps", ap]) => {
@@ -1004,6 +1063,7 @@ pub async fn route_ui(
             let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             fp.ap_placements.retain(|p| p.ap != *ap);
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+            if let Err(e) = sync_ap_placement_to_config(backend, ap, None, None).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("GET", ["rf", "aps"]) => {
@@ -1063,6 +1123,8 @@ pub async fn route_ui(
                 return err_resp("400 Bad Request", format!("AP '{to}' is not provisioned in the fleet"));
             }
             let mut moved = 0usize;
+            let mut assigned_floor: Option<String> = None;
+            let mut assigned_placement: Option<ApPlacement> = None;
             for mut fp in floor_map(store) {
                 if fp.ap_placements.iter().any(|p| p.ap == to) {
                     return err_resp("400 Bad Request", format!("AP '{to}' already has a placement"));
@@ -1073,10 +1135,17 @@ pub async fn route_ui(
                         p.ap = to.clone();
                         moved += 1;
                         changed = true;
+                        assigned_floor = Some(fp.floor.clone());
+                        assigned_placement = Some(p.clone());
                     }
                 }
                 if changed {
                     if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+                }
+            }
+            if let Some(p) = &assigned_placement {
+                if let Err(e) = sync_ap_placement_to_config(backend, &to, assigned_floor.as_deref(), Some(p)).await {
+                    return err_resp("400 Bad Request", e);
                 }
             }
             if let Err(e) = backend.clear_state(format!("planned_ap:{name}"), "config").await {
@@ -1438,6 +1507,14 @@ ap "ap1" {
         let bad = serde_json::json!({"name":"bad","radios":[]}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", bad.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
+        // HT (11n) planned radios are accepted too, not only HE.
+        let ht = serde_json::json!({"name":"planned-ht","radios":[
+            {"band":"2g","htmode":"HT40","country":"NL","tx_power_dbm":20.0,"allowed_channels":[1,5,9,13]}
+        ]}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", ht.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let resp = route_ui(&backend, "DELETE", "/v1/ui/planned-aps/planned-ht", b"").await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         let pa = serde_json::json!({"name":"planned-01","radios":[
             {"band":"2g","htmode":"HE40","country":"NL","tx_power_dbm":20.0,"allowed_channels":[1,5,9,13]},
             {"band":"5g","htmode":"HE80","country":"NL","tx_power_dbm":20.0,"allowed_channels":[36,52]}
@@ -1463,7 +1540,7 @@ ap "ap1" {
         let resp = route_ui(&backend, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
         let applied = json(&resp);
         assert_eq!(applied["status"], "candidate_updated", "{applied}");
-        assert!(mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
+        assert!(!mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
         let resp = route_ui(&backend, "GET", "/v1/ui/planned-aps", b"").await;
         let pa_after = json(&resp);
         let p5 = pa_after["planned_aps"][0]["radios"].as_array().unwrap().iter().find(|r| r["band"] == "5g").unwrap();
@@ -1481,6 +1558,35 @@ ap "ap1" {
         let h = json(&resp);
         assert_eq!(h["days"], 7);
         assert!(h["channels"].is_array());
+    }
+
+    #[tokio::test]
+    async fn floorplan_ap_placement_syncs_fleet_config() {
+        let (mgr, _dir) = manager("place-sync");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let place = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":15.0,"elevation_deg":-85.0,"tx_power_dbm":17.0,"antenna_gain_dbi":4.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", place.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let cand = mgr.candidate_text().unwrap();
+        let cf = crate::fleet::parse_kdl(&cand).unwrap();
+        let ap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.floor.as_deref(), Some("1"));
+        assert_eq!(ap.position.as_deref(), Some("3.000,4.000"));
+        assert_eq!(ap.azimuth, Some(15.0));
+        assert_eq!(ap.elevation, Some(-85.0));
+        assert_eq!(ap.tx_power_dbm, Some(17.0));
+        assert_eq!(ap.antenna_gain_dbi, Some(4.0));
+        // Returning to inventory clears the fleet placement fields.
+        let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/ap1", b"").await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let cf = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        let ap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.floor, None);
+        assert_eq!(ap.position, None);
     }
 
     #[tokio::test]
@@ -1553,19 +1659,22 @@ ap "ap1" {
         let applied = json(&resp);
         assert_eq!(applied["status"], "candidate_updated", "{applied}");
         let cand = mgr.candidate_text().unwrap();
-        assert!(cand.contains("auto-ap1-5g"), "{cand}");
-        assert!(cand.contains("channel 40"), "{cand}");
-        assert!(cand.contains("txpower 14"), "{cand}");
-        assert!(!mgr.active_text().unwrap().contains("auto-ap1-5g"), "apply must not commit");
+        assert!(!cand.contains("auto-ap1-5g"), "{cand}");
+        let cf = crate::fleet::parse_kdl(&cand).unwrap();
+        let cap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
+        let ov5 = cap.radio_overrides_5g.as_ref().expect("per-AP radio override");
+        assert_eq!(ov5.channel, Some(40));
+        assert_eq!(ov5.txpower, Some(14));
+        assert!(!mgr.active_text().unwrap().contains("channel 40"), "apply must not commit");
         // Pending diff is available for review before a separate commit.
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/config/diff", b"").await;
         let diff = json(&resp);
-        assert!(diff["diff"].as_str().unwrap_or("").contains("auto-ap1-5g"), "{diff}");
+        assert!(diff["diff"].as_str().unwrap_or("").contains("channel 40"), "{diff}");
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/config/commit", br#"{"confirm":false}"#).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/config/commit", br#"{"confirm":true,"comment":"edited RF plan"}"#).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
-        assert!(mgr.active_text().unwrap().contains("auto-ap1-5g"));
+        assert!(mgr.active_text().unwrap().contains("channel 40"));
     }
 
     #[tokio::test]

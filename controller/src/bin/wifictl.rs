@@ -109,7 +109,7 @@ fn split_args(line: &str) -> Vec<String> {
 }
 
 const ROOTS: &[&str] = &["site", "syslog", "ui-user", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
-const SITE_PROPS: &[&str] = &["name"];
+const SITE_PROPS: &[&str] = &["name", "country"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
     "radius-secret", "vlan", "dynamic-vlan",
@@ -119,9 +119,10 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
 const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
-const GROUP_PROPS: &[&str] = &["country", "ap-ipsec", "mtu", "uci", "radio"];
+const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
-    "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing", "uci", "radio", "ap-group",
+    "site", "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing",
+    "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
@@ -584,6 +585,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
             "name" => "Name",
+            "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "ssid" => "SSID profile reference or SSID value",
             "encryption" => "Wireless encryption mode (psk2, wpa2, sae, wpa3, ...)",
