@@ -1280,6 +1280,61 @@ fn state_fields(store: &StateStore, mac: &str, at_ms: u64) -> serde_json::Value 
     serde_json::Value::Object(obj)
 }
 
+fn station_device_query(mac: &str, range_s: u64) -> String {
+    let m = ch_escape(mac);
+    format!(
+        "SELECT host, labels['device'] AS device, max(ts) AS last_ts \
+         FROM wifictl.otlp_metrics \
+         WHERE labels['station'] = '{m}' AND metric = 'wlan_station_signal_dbm' \
+           AND ts > now() - INTERVAL {range_s} SECOND \
+         GROUP BY host, device ORDER BY last_ts DESC LIMIT 1 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_station_device(text: &str) -> Option<(String, String)> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
+            let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("");
+            if !host.is_empty() && !device.is_empty() { return Some((host.to_string(), device.to_string())); }
+        }
+    }
+    None
+}
+
+fn active_clients_query(host: &str, device: &str, range_s: u64) -> String {
+    let h = ch_escape(host);
+    let d = ch_escape(device);
+    format!(
+        "SELECT toUnixTimestamp64Milli(ts) AS t_ms, uniqExact(labels['station']) AS n \
+         FROM wifictl.otlp_metrics \
+         WHERE host = '{h}' AND labels['device'] = '{d}' \
+           AND metric = 'wlan_station_signal_dbm' \
+           AND ts > now() - INTERVAL {range_s} SECOND \
+         GROUP BY ts ORDER BY ts ASC LIMIT 30000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_active_clients(text: &str) -> std::collections::BTreeMap<i64, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let t = as_f64(&v, "t_ms").unwrap_or(0.0) as i64;
+            let n = as_f64(&v, "n").unwrap_or(1.0).round().max(1.0) as usize;
+            out.insert(t, n);
+        }
+    }
+    out
+}
+
+fn active_at(counts: &std::collections::BTreeMap<i64, usize>, ts: i64) -> usize {
+    counts.range(..=ts).next_back().map(|(_, n)| *n).unwrap_or(1).max(1)
+}
+
 pub const GOODPUT_PROTOCOL_EFFICIENCY: f64 = 0.78;
 
 fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
@@ -1291,7 +1346,10 @@ fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) 
     let sifs_us = 16.0;
     let difs_us = sifs_us + 2.0 * slot_us;
     let ack_us = if rate_bps > 54e6 { 32.0 } else { 24.0 };
-    let backoff_slots = 7.5 * active_clients.max(1) as f64;
+    // CWmin/2 average backoff; contention grows sub-linearly and is capped
+    // rather than multiplying by the client count.
+    let contention = (1.0 + 0.1 * (active_clients.max(1) - 1) as f64).min(2.0);
+    let backoff_slots = 7.5 * contention;
     let backoff_us = backoff_slots * slot_us;
     let ampdu_frames = if rate_bps >= 100e6 { 16.0 } else if rate_bps >= 20e6 { 8.0 } else { 1.0 };
     (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, 0.0)
@@ -1428,18 +1486,27 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let phy_down = latest_metric("wlan_station_tx_bitrate");
     let phy_up = latest_metric("wlan_station_rx_bitrate");
     let expected = latest_metric("wlan_station_expected_throughput");
-    let ap_name = detail.user.as_ref().and_then(|u| u.get("ap")).and_then(|v| v.as_str()).map(String::from);
     let band = detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).map(String::from);
-    let all_users = crate::users::build_users(store, at);
-    let active_clients = all_users.iter().filter(|u| {
-        u.ap.as_deref() == ap_name.as_deref() && u.band.as_deref() == band.as_deref()
-    }).count().max(1);
+    // Count active stations on the same AP radio from telemetry at the same
+    // sample time, rather than stale controller state entries.
+    let mut active_counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    if let Ok(text) = crate::persist::clickhouse_post(&url, &station_device_query(mac, range)).await {
+        if let Some((host, device)) = parse_station_device(&text) {
+            if let Ok(text) = crate::persist::clickhouse_post(&url, &active_clients_query(&host, &device, range)).await {
+                active_counts = parse_active_clients(&text);
+            }
+        }
+    }
+    let latest_sample_ts = detail.goodput.last().map(|p| p.ts_ms).unwrap_or(0);
+    let active_clients = active_at(&active_counts, latest_sample_ts);
     let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util, band.as_deref(), active_clients);
-    let per_client = estimate.per_client_airtime_pct / 100.0;
+    let available = estimate.available_airtime_pct / 100.0;
     detail.goodput_estimate = Some(estimate);
     for pt in &mut detail.goodput {
-        let eff_down = pt.phy_tx_bps.map(|r| frame_efficiency(r, band.as_deref(), active_clients));
-        let eff_up = pt.phy_rx_bps.map(|r| frame_efficiency(r, band.as_deref(), active_clients));
+        let n = active_at(&active_counts, pt.ts_ms);
+        let per_client = available / n as f64;
+        let eff_down = pt.phy_tx_bps.map(|r| frame_efficiency(r, band.as_deref(), n));
+        let eff_up = pt.phy_rx_bps.map(|r| frame_efficiency(r, band.as_deref(), n));
         pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * eff_down.unwrap_or(0.0) * per_client);
         pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * eff_up.unwrap_or(0.0) * per_client);
     }
@@ -1471,6 +1538,7 @@ mod tests {
         assert_eq!(many.active_clients_on_radio, 4);
         assert!(many.per_client_airtime_pct < one.per_client_airtime_pct);
         assert!(many.backoff_slots > one.backoff_slots);
+        assert!(many.backoff_slots < 20.0, "backoff should not scale linearly to 60 slots");
         assert!(many.protocol_efficiency_downlink.unwrap() < one.protocol_efficiency_downlink.unwrap());
         assert!(many.estimated_downlink_bps.unwrap() < one.estimated_downlink_bps.unwrap());
         let full = estimate_goodput(Some(100_000_000.0), None, None, None, Some("5g"), 1);
