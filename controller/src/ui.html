@@ -287,9 +287,9 @@ async function loadOverview() {
     donut($('chart-ssid'), d.clients_by_ssid);
     donut($('chart-vlan'), d.clients_by_vlan);
     barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value})), 'clients');
-    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'util', v=>v>0.7?'bad':v>0.4?'warn':'');
+    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), '%', v=>v>70?'bad':v>40?'warn':'');
     barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'dBm');
-    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), 'util', v=>v>0.7?'bad':v>0.4?'warn':'');
+    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
     lineChart($('chart-noise'), d.noise_series, '#1a7f37');

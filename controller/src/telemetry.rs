@@ -332,8 +332,8 @@ fn interfaces_query() -> String {
     "SELECT host, labels['device'] AS device, \
         argMaxIf(value, ts, metric='wlan_bss_channel') AS channel, \
         argMaxIf(value, ts, metric='wlan_bss_freq_mhz') AS freq, \
-        argMaxIf(value, ts, metric='wlan_bss_airtime_utilization') AS airtime, \
-        argMaxIf(value, ts, metric='wlan_active_channel_noise_dbm') AS noise \
+        maxIf(value, metric='wlan_bss_airtime_utilization') AS airtime, \
+        maxIf(value, metric='wlan_active_channel_noise_dbm') AS noise \
      FROM wifictl.otlp_metrics \
      WHERE ts > now() - INTERVAL 10 MINUTE \
        AND metric IN ('wlan_bss_channel','wlan_bss_freq_mhz','wlan_bss_airtime_utilization','wlan_active_channel_noise_dbm') \
@@ -342,7 +342,7 @@ fn interfaces_query() -> String {
 
 fn series_query(metric: &str, range_s: u64) -> String {
     format!(
-        "SELECT toUnixTimestamp64Milli(toStartOfInterval(ts, INTERVAL 1 MINUTE)) AS t_ms, avg(value) AS v \
+        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, avg(value) AS v \
          FROM wifictl.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND AND metric = '{metric}' \
          GROUP BY t_ms ORDER BY t_ms ASC LIMIT 1440 FORMAT JSONEachRow"
