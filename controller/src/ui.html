@@ -356,17 +356,20 @@ function barList(el, rows, unit, colorFn) {
 
 function lineChart(el, pts, color) {
   if (!pts || pts.length < 2) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=560,h=150,pad=30;
-  const xs = i => pad + i*(w-2*pad)/(pts.length-1);
+  const w=760,h=210,padL=48,padT=16,padB=18;
+  const xs = i => padL + i*(w-padL-14)/(pts.length-1);
   const vals = pts.map(p => p.value);
-  const min = Math.min(...vals), max = Math.max(...vals), span = (max-min) || 1;
-  const ys = v => h-pad - ((v-min)/span)*(h-2*pad);
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if (max === min) { max += 1; min -= 1; }
+  const span = max - min;
+  const plotH = h - padT - padB;
+  const ys = v => padT + (max - v)/span*plotH;
   const d = pts.map((p,i) => (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
-  const grid = [0,0.5,1].map(t => {
-    const y = pad + (h-2*pad)*t;
-    return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+(max-(max-min)*t).toFixed(1)+'</text>';
+  const grid = [0,0.25,0.5,0.75,1].map(t => {
+    const y = padT + plotH*t;
+    return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+(max-(max-min)*t).toFixed(1)+'</text>';
   }).join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-pad)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
+  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-14)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
 }
 
 function lineChartMulti(el, series, unitFmt, includeZero=true) {
