@@ -980,9 +980,15 @@ fn wall_excess_index(
         let alpha = db.max(0.0) * 10.0f64.ln() / (20.0 * k0 * h);
         return Cx::new(0.0, -alpha);
     }
+    let default_loss = || {
+        let db = fp.default_wall_attenuation_db.max(0.0);
+        if db <= 0.0 { return Cx::new(0.0, 0.0); }
+        let alpha = db * 10.0f64.ln() / (20.0 * k0 * h);
+        Cx::new(0.0, -alpha)
+    };
     let pname = wall.profile.as_deref().or(fp.default_wall_profile.as_deref());
-    let Some(name) = pname else { return Cx::new(0.0, 0.0) };
-    let Some(profile) = profiles.get(name) else { return Cx::new(0.0, 0.0) };
+    let Some(name) = pname else { return default_loss() };
+    let Some(profile) = profiles.get(name) else { return default_loss() };
     let mut excess = Cx::new(0.0, 0.0);
     for layer in &profile.layers {
         let Some(mat) = materials.get(&layer.material) else { continue };
@@ -1174,12 +1180,17 @@ fn helmholtz_signals_for_ap(
     materials: &HashMap<String, Material>,
 ) -> Result<(Vec<f64>, usize), String> {
     let k0 = 2.0 * PI * freq_hz / C0;
-    let k0h2 = k0 * k0 * h * h;
+    // Keep the discrete wave resolvable on the interactive grid (at least
+    // ~6 cells per wavelength). Material absorption is evaluated at the
+    // effective frequency so wall/conductivity attenuation stays physical.
+    let k_solve = k0.min(1.0 / h);
+    let solve_freq_hz = k_solve * C0 / (2.0 * PI);
+    let k0h2 = k_solve * k_solve * h * h;
     let col = ((ap.x / h).floor() as isize).clamp(1, cols as isize - 2) as usize;
     let row = ((ap.y / h).floor() as isize).clamp(1, rows as isize - 2) as usize;
     let source = row * cols + col;
-    let eps_walls = build_eps_grid(cols, rows, h, freq_hz, fp, profiles, materials, true);
-    let eps_free = build_eps_grid(cols, rows, h, freq_hz, fp, profiles, materials, false);
+    let eps_walls = build_eps_grid(cols, rows, h, solve_freq_hz, fp, profiles, materials, true);
+    let eps_free = build_eps_grid(cols, rows, h, solve_freq_hz, fp, profiles, materials, false);
     let (field_walls, it1) = solve_helmholtz_2d(&eps_walls, k0h2, cols, rows, source)?;
     let (field_free, it2) = solve_helmholtz_2d(&eps_free, k0h2, cols, rows, source)?;
     let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
@@ -1214,13 +1225,36 @@ pub fn simulate(
     aps: &[ApRfInput],
     threshold_dbm: f64,
 ) -> Result<RfSimulation, String> {
+    simulate_with_filter(floor, band, step_m, floorplans, profiles, materials, aps, threshold_dbm, None)
+}
+
+/// Simulate a floor and optionally restrict the field to a single AP, which is
+/// useful for inspecting the damped 2D Helmholtz field of one transmitter.
+pub fn simulate_with_filter(
+    floor: &str,
+    band: &str,
+    step_m: f64,
+    floorplans: &[Floorplan],
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    aps: &[ApRfInput],
+    threshold_dbm: f64,
+    ap_filter: Option<&str>,
+) -> Result<RfSimulation, String> {
     let freq_hz = band_frequency_hz(band).ok_or_else(|| format!("unknown band '{band}'"))?;
     let fp = floorplans.iter().find(|f| f.floor == floor).ok_or_else(|| format!("unknown floor '{floor}'"))?;
-    let step = step_m.clamp(0.25, 20.0);
+    // Clamp the cell size upward if needed so the grid always covers the whole
+    // floorplan and stays within the interactive solver budget.
+    let min_step = (fp.width_m * fp.height_m / 19_000.0).sqrt()
+        .max(fp.width_m / 200.0)
+        .max(fp.height_m / 200.0);
+    let step = step_m.clamp(0.25, 20.0).max(min_step);
     let cols = ((fp.width_m / step).ceil() as usize).clamp(1, 200);
     let rows = ((fp.height_m / step).ceil() as usize).clamp(1, 200);
     if cols * rows > 20_000 { return Err("simulation grid too large".into()); }
-    let floor_aps: Vec<&ApRfInput> = aps.iter().filter(|a| a.floor == floor && a.band == band).collect();
+    let floor_aps: Vec<&ApRfInput> = aps.iter()
+        .filter(|a| a.floor == floor && a.band == band && ap_filter.map_or(true, |f| a.ap == f))
+        .collect();
     let mut points = Vec::with_capacity(cols * rows);
     let mut blind = 0usize;
     let mut covered = 0usize;
@@ -1247,7 +1281,7 @@ pub fn simulate(
             let mut best: Option<(String, f64)> = None;
             let mut second: Option<(String, f64)> = None;
             let idx = row * cols + col;
-            for ap in aps.iter().filter(|a| a.band == band) {
+            for ap in aps.iter().filter(|a| a.band == band && ap_filter.map_or(true, |f| a.ap == f)) {
                 let sig = if let Some(field) = ap_fields.get(&ap.ap) {
                     field[idx]
                 } else {
@@ -1607,6 +1641,66 @@ mod tests {
             assert_eq!(sim.method, "helmholtz_2d");
             assert!(sim.points.iter().all(|p| p.signal_dbm.map(|s| s.is_finite()).unwrap_or(true)), "profile {pname} produced non-finite field");
         }
+    }
+
+    #[test]
+    fn helmholtz_absorption_damps_field_behind_wall() {
+        let mut mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let m = |id: &str, alpha: f64| Material {
+            id: id.into(), name: id.into(),
+            refractive_index: Some(2.0), absorption_coefficient_np_per_m: Some(alpha),
+            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+        };
+        mats.insert("lossless".into(), m("lossless", 0.0));
+        mats.insert("lossy".into(), m("lossy", 20.0));
+        let profile = |name: &str, material: &str| WallProfile {
+            name: name.into(), description: String::new(),
+            layers: vec![WallLayer { material: material.into(), thickness_m: 0.2 }],
+        };
+        let mut profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        profs.insert("lossless_wall".into(), profile("lossless_wall", "lossless"));
+        profs.insert("lossy_wall".into(), profile("lossy_wall", "lossy"));
+        let fp_for = |pname: &str| Floorplan {
+            floor: "1".into(), name: "Ground".into(), width_m: 12.0, height_m: 8.0,
+            image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
+            walls: vec![Wall { id: "w1".into(), start: Point2 { x: 6.0, y: 0.0 }, end: Point2 { x: 6.0, y: 8.0 }, profile: Some(pname.into()), attenuation_db: None }],
+            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        let aps = vec![ApRfInput {
+            ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
+            facing_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "5g".into(), channel: Some(36), htmode: None,
+        }];
+        let avg_behind = |pname: &str| {
+            let sim = simulate("1", "5g", 1.0, &[fp_for(pname)], &profs, &mats, &aps, -67.0).unwrap();
+            let vals: Vec<f64> = sim.points.iter().filter(|p| p.x > 7.0).filter_map(|p| p.signal_dbm).collect();
+            assert!(!vals.is_empty());
+            vals.iter().sum::<f64>() / vals.len() as f64
+        };
+        let lossless = avg_behind("lossless_wall");
+        let lossy = avg_behind("lossy_wall");
+        assert!(lossy < lossless - 2.0, "absorption did not damp field: lossless {lossless:.2} dBm, lossy {lossy:.2} dBm");
+    }
+
+    #[test]
+    fn simulate_can_isolate_one_ap_field() {
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let fp = Floorplan {
+            floor: "1".into(), name: "Ground".into(), width_m: 12.0, height_m: 8.0,
+            image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
+            walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        let aps = vec![
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, facing_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
+            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, facing_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None },
+        ];
+        let sim = simulate_with_filter("1", "5g", 2.0, &[fp], &profs, &mats, &aps, -67.0, Some("ap2")).unwrap();
+        assert_eq!(sim.per_ap.len(), 1);
+        assert_eq!(sim.per_ap[0].ap, "ap2");
+        assert!(sim.points.iter().all(|p| p.best_ap.as_deref() == Some("ap2")));
     }
 
     #[test]

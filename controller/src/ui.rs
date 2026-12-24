@@ -853,13 +853,13 @@ pub async fn route_ui(
         }
         ("POST", ["rf", "simulate"]) => {
             #[derive(Deserialize)]
-            struct SimReq { floor: String, band: String, #[serde(default)] step_m: Option<f64>, #[serde(default)] threshold_dbm: Option<f64> }
+            struct SimReq { floor: String, band: String, #[serde(default)] step_m: Option<f64>, #[serde(default)] threshold_dbm: Option<f64>, #[serde(default)] ap: Option<String> }
             let req: SimReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
             let aps = gather_ap_inputs(store, &floors);
-            match rf::simulate(&req.floor, &req.band, req.step_m.unwrap_or(2.0), &floors, &profiles, &mats, &aps, req.threshold_dbm.unwrap_or(-67.0)) {
+            match rf::simulate_with_filter(&req.floor, &req.band, req.step_m.unwrap_or(2.0), &floors, &profiles, &mats, &aps, req.threshold_dbm.unwrap_or(-67.0), req.ap.as_deref()) {
                 Ok(sim) => json_resp("200 OK", &serde_json::to_value(sim).unwrap_or_default()),
                 Err(e) => err_resp("400 Bad Request", e),
             }
