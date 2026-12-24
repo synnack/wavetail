@@ -1671,7 +1671,7 @@ pub fn build_wave_grid(
     }
     let min_n = min_n.max(0.25);
     // 2D explicit wave stability: c_eff * dt / h <= 1/sqrt(2); use a margin.
-    let dt_ns = 0.85 * step / (c0_m_per_ns * 2.0_f64.sqrt() * min_n);
+    let dt_ns = 0.85 * step * min_n / (c0_m_per_ns * 2.0_f64.sqrt());
     let omega_rad_per_ns = k_solve * c0_m_per_ns;
     let mut damping = Vec::with_capacity(eps.len());
     for e in &eps {
