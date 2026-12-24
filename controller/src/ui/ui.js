@@ -538,6 +538,7 @@ async function loadFloorData() {
     const aps = [...new Set(apInputs.map(a=>a.ap))];
     if (aps.length) $('fp-ap-select').replaceChildren(...aps.map(a => mk('option', null, a)));
     else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs with radio profiles)'));
+    refreshRfApOptions();
     if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
     else if (floors.length) await selectFloor(floors[0].floor);
     else drawFloor();
@@ -547,6 +548,12 @@ async function loadFloorData() {
 
 async function selectFloor(id) {
   currentFloor = id;
+  refreshRfApOptions();
+  if (simData && simData.floor !== id) {
+    simData = null;
+    $('rf-legend').classList.add('hidden');
+    $('rf-summary').textContent = '';
+  }
   try {
     const fp = await api('/v1/ui/floorplans/'+encodeURIComponent(id));
     $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_m; $('fp-height').value = fp.height_m;
@@ -694,6 +701,64 @@ async function placeSelectedAp() {
   catch(e) { status(e.message,'bad'); }
 }
 
+const RF_COLOR_STOPS = [
+  [-95, [20, 24, 82, 0]],
+  [-88, [42, 63, 152, 100]],
+  [-80, [31, 120, 180, 160]],
+  [-72, [44, 162, 95, 200]],
+  [-64, [166, 217, 106, 220]],
+  [-56, [255, 217, 47, 232]],
+  [-48, [253, 174, 97, 240]],
+  [-40, [227, 74, 51, 246]],
+  [-30, [179, 0, 0, 252]],
+];
+function rfColor(dbm) {
+  if (dbm === null || dbm === undefined || !isFinite(dbm)) return [68, 68, 68, 0];
+  const stops = RF_COLOR_STOPS;
+  if (dbm <= stops[0][0]) return stops[0][1];
+  for (let i = 1; i < stops.length; i++) {
+    const [d1, c1] = stops[i];
+    if (dbm <= d1) {
+      const [d0, c0] = stops[i - 1];
+      const t = (dbm - d0) / (d1 - d0);
+      return [0, 1, 2, 3].map(k => Math.round(c0[k] + (c1[k] - c0[k]) * t));
+    }
+  }
+  return stops[stops.length - 1][1];
+}
+function drawRfHeatmap(ctx, fp, pad, scale) {
+  if (!simData || simData.floor !== fp.floor || !simData.cols || !simData.rows) return;
+  const off = document.createElement('canvas');
+  off.width = simData.cols;
+  off.height = simData.rows;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(simData.cols, simData.rows);
+  const data = img.data;
+  const pts = simData.points || [];
+  for (let i = 0; i < pts.length && i * 4 + 3 < data.length; i++) {
+    const col = rfColor(pts[i].signal_dbm);
+    data[i * 4] = col[0]; data[i * 4 + 1] = col[1]; data[i * 4 + 2] = col[2]; data[i * 4 + 3] = col[3];
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(pad, pad, fp.width_m * scale, fp.height_m * scale);
+  ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(off, 0, 0, simData.cols, simData.rows, pad, pad, simData.cols * simData.step_m * scale, simData.rows * simData.step_m * scale);
+  ctx.restore();
+}
+function refreshRfApOptions() {
+  const sel = $('rf-ap-overlay');
+  if (!sel) return;
+  const bandEl = $('rf-band');
+  const band = bandEl ? bandEl.value : '';
+  const current = sel.value;
+  const names = [...new Set(apInputs.filter(a => a.floor === currentFloor && a.band === band).map(a => a.ap))];
+  sel.replaceChildren(mk('option', { value: '' }, 'Best signal (all APs)'), ...names.map(n => mk('option', { value: n }, n)));
+  if (current && names.includes(current)) sel.value = current;
+}
 function drawFloor(fp) {
   const c = $('fp-canvas'), ctx = c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
@@ -704,22 +769,26 @@ function drawFloor(fp) {
   const token = (drawFloor.token||0) + 1; drawFloor.token = token;
   const overlay = () => {
     if (drawFloor.token !== token) return;
-    if (simData && simData.floor === fp.floor) {
-      const r = Math.max(2, simData.step_m*scale/2);
-      for (const pt of simData.points) {
-        let col = '#444'; if (!pt.blind && pt.signal_dbm!==null) { const s=Math.max(-85,Math.min(-35,pt.signal_dbm)); const t=(s+85)/50; col='rgb('+Math.round(255*(1-t))+','+Math.round(180*t)+',60)'; }
-        if (pt.blind) col='rgba(198,40,40,0.45)';
-        ctx.fillStyle=col; ctx.fillRect(tx(pt.x)-r/2, ty(pt.y)-r/2, r, r);
-      }
+    drawRfHeatmap(ctx, fp, pad, scale);
+    for (const w of fp.walls) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+      ctx.strokeStyle = '#334e68'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
     }
-    ctx.strokeStyle='#334e68'; ctx.lineWidth=3;
-    for (const w of fp.walls) { ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke(); }
     if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); const p = measurePts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
     if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=3; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); const p = wallPts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
     for (const p of fp.ap_placements) {
-      ctx.fillStyle='#4da3ff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='#102a43'; ctx.font='11px sans-serif'; ctx.fillText(p.ap, tx(p.x)+9, ty(p.y)-6);
-      if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#4da3ff'; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
+      const info = apInputs.find(a => a.ap === p.ap);
+      const selected = $('rf-ap-overlay') && $('rf-ap-overlay').value === p.ap;
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),10,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = selected ? '#d98b00' : '#0b6bcb'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.stroke();
+      const label = p.ap + (info && info.channel != null ? ' · ch ' + info.channel : '') + (info && info.band ? ' · ' + info.band : '');
+      ctx.font = '600 11px sans-serif';
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, tx(p.x)+12, ty(p.y)-8);
+      ctx.fillStyle = '#102a43'; ctx.fillText(label, tx(p.x)+12, ty(p.y)-8);
+      if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#d98b00'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
     }
     if (placeSelectedAp.pos) { ctx.strokeStyle='#d29922'; ctx.strokeRect(tx(placeSelectedAp.pos.x)-5, ty(placeSelectedAp.pos.y)-5, 10, 10); }
   };
@@ -732,7 +801,7 @@ function drawFloor(fp) {
     overlay();
   }
 }
-$('fp-canvas').onclick = ev => {
+$('fp-canvas').addEventListener('click', ev => {
   if (!fpEditMode) { status('Read-only view: click Edit floorplan to modify','bad'); return; }
   if (!currentFloor) return;
   const fp = floors.find(f=>f.floor===currentFloor); if (!fp) return;
@@ -764,7 +833,7 @@ $('fp-canvas').onclick = ev => {
   }
   placeSelectedAp.pos = pos;
   drawFloor(fp); $('fp-hint').textContent = 'Selected position: '+placeSelectedAp.pos.x.toFixed(1)+', '+placeSelectedAp.pos.y.toFixed(1)+' m — click "Place selected AP".';
-};
+});
 
 function loadProfileEditor() {
   currentWallProfile = $('wp-select').value;
@@ -786,10 +855,14 @@ async function resetProfile() {
 
 async function simulateFloor() {
   if (!currentFloor) return status('select a floor','bad');
-  const body = {floor:currentFloor, band:$('rf-band').value, step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  const overlayAp = $('rf-ap-overlay').value || null;
+  const body = {floor:currentFloor, band:$('rf-band').value, step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value, ap:overlayAp};
   try {
     simData = await api('/v1/ui/rf/simulate', {method:'POST', body:JSON.stringify(body)});
     const fp = floors.find(f=>f.floor===currentFloor); drawFloor(fp);
+    const pct = simData.total_cells ? (100 * simData.covered_cells / simData.total_cells).toFixed(1) : '0.0';
+    $('rf-legend').classList.remove('hidden');
+    $('rf-summary').textContent = simData.method+' · '+simData.frequency_mhz.toFixed(0)+' MHz · grid '+simData.cols+'×'+simData.rows+' @ '+simData.step_m+' m · '+simData.solver_iterations+' solver iterations · '+pct+'% covered · '+simData.blind_cells+' blind cells below '+simData.threshold_dbm+' dBm'+(overlayAp ? ' · overlay '+overlayAp : ' · best signal');
     $('fp-hint').textContent = 'Simulation: '+simData.covered_cells+'/'+simData.total_cells+' cells covered, '+simData.blind_cells+' blind cells at '+simData.threshold_dbm+' dBm.';
     status('simulated');
   } catch(e) { status(e.message,'bad'); }
@@ -878,6 +951,7 @@ document.addEventListener('change', ev => {
     case 'load-overview': loadOverview(); break;
     case 'open-sta': openSta(activeSta); break;
     case 'load-profile-editor': loadProfileEditor(); break;
+    case 'rf-band': refreshRfApOptions(); break;
     case 'wall-profile': overrideWall(el.dataset.wallId, el.value); break;
     case 'wall-atten': overrideWallAtt(el.dataset.wallId, el.value); break;
   }

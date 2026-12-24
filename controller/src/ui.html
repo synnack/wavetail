@@ -166,6 +166,20 @@
         <h2>Plan view <span id="fp-title" class="muted"></span></h2>
         <canvas id="fp-canvas" width="900" height="500"></canvas>
         <div class="muted" id="fp-hint">Read-only view. Select a floor to inspect; click Edit floorplan to modify.</div>
+        <div class="row rf-toolbar mt8">
+          <label>band <select id="rf-band" data-change="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
+          <label>step m <input id="rf-step" type="number" step="0.5" value="0.5" class="w60"></label>
+          <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" class="w70"></label>
+          <label>overlay <select id="rf-ap-overlay"><option value="">Best signal (all APs)</option></select></label>
+          <button data-action="simulate-floor">Simulate coverage</button>
+          <button data-action="plan-rf">Plan channels / TX power</button>
+        </div>
+        <div id="rf-legend" class="rf-legend hidden mt8">
+          <div class="rf-legend-title">Predicted signal (dBm) · 2D Helmholtz with absorption</div>
+          <div class="rf-legend-bar"></div>
+          <div class="rf-legend-labels"><span>-90</span><span>-80</span><span>-70</span><span>-60</span><span>-50</span><span>-40</span><span>-30</span></div>
+        </div>
+        <div id="rf-summary" class="muted mt8"></div>
         <div class="row fp-edit-only hidden mt8">
           <button data-action="toggle-measure">Calibrate scale (2 points)</button>
           <button data-action="toggle-draw-wall">Draw wall (2 points)</button>
@@ -177,13 +191,6 @@
           <label>tx dBm <input id="fp-ap-tx" type="number" step="1" class="w70"></label>
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
           <button data-action="place-ap">Place selected AP</button>
-        </div>
-        <div class="row fp-edit-only hidden mt8">
-          <label>band <select id="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
-          <label>step m <input id="rf-step" type="number" step="0.5" value="2" class="w60"></label>
-          <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" class="w70"></label>
-          <button data-action="simulate-floor">Simulate coverage</button>
-          <button data-action="plan-rf">Plan channels / TX power</button>
         </div>
       </div>
     </div>

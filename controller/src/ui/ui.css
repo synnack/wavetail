@@ -90,3 +90,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .fp-preview-svg { width:100%; max-width:100%; border:1px solid #d6dde6; background:#fff; }
 .dot-0 { background:#0b6bcb; } .dot-1 { background:#1a7f37; } .dot-2 { background:#d98b00; } .dot-3 { background:#c62828; } .dot-4 { background:#7b61ff; }
 .dot-5 { background:#00897b; } .dot-6 { background:#ad1457; } .dot-7 { background:#6d4c41; } .dot-8 { background:#546e7a; } .dot-9 { background:#2e7d32; }
+
+.rf-toolbar { align-items:center; }
+.rf-legend { max-width:520px; }
+.rf-legend-title { font-size:11px; color:var(--muted); margin-bottom:3px; }
+.rf-legend-bar { height:12px; border-radius:3px; border:1px solid var(--line); background:linear-gradient(90deg, rgba(20,24,82,0) 0%, #2a3f98 14%, #1f78b4 28%, #2ca25f 43%, #a6d96a 57%, #ffd92f 71%, #fdae61 81%, #e34a33 91%, #b30000 100%); }
+.rf-legend-labels { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:2px; }

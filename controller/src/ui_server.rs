@@ -440,6 +440,13 @@ mod tests {
         for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "trustedTypes.createPolicy", "createPolicy("] {
             assert!(!js.contains(sink), "ui.js still uses Trusted Types sink/policy: {sink}");
         }
+        for marker in ["rf-legend", "rf-ap-overlay", "rf-summary"] {
+            assert!(html.contains(marker), "ui.html missing RF overlay element: {marker}");
+        }
+        for marker in ["drawRfHeatmap", "imageSmoothingEnabled", "rfColor", "refreshRfApOptions"] {
+            assert!(js.contains(marker), "ui.js missing RF overlay behavior: {marker}");
+        }
+        assert!(include_str!("ui/ui.css").contains(".rf-legend-bar"), "RF legend style missing");
         assert!(static_asset("/brand.svg").is_none());
         assert!(static_asset("/brand-lockup-dark.svg/extra").is_none());
         // The page itself must reference the assets so they are actually used.
