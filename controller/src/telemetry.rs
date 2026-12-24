@@ -189,6 +189,14 @@ pub struct TimePoint {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BandwidthPoint {
+    pub t_ms: i64,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub total_bps: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DashboardData {
     pub now_ms: u64,
     pub controller_id: String,
@@ -219,6 +227,7 @@ pub struct DashboardData {
     pub top_channels_by_noise: Vec<TopChannel>,
     pub airtime_series: Vec<TimePoint>,
     pub noise_series: Vec<TimePoint>,
+    pub bandwidth_series: Vec<BandwidthPoint>,
     pub controllers: Vec<ControllerHealth>,
     pub users: Vec<serde_json::Value>,
 }
@@ -410,6 +419,55 @@ fn bandwidth_rates(rows: &[BandwidthRow]) -> (f64, f64, Vec<TopAp>) {
     (rx, tx, top)
 }
 
+fn bandwidth_series_query(range_s: u64) -> String {
+    format!(
+        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
+            host, labels['station'] AS station, metric, max(value) AS v \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND \
+           AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes') \
+         GROUP BY t_ms, host, station, metric \
+         ORDER BY t_ms ASC LIMIT 50000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_bandwidth_series_rows(text: &str) -> Result<Vec<(i64, String, String, String, f64)>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("bandwidth series row: {e}"))?;
+        let t = as_f64(&v, "t_ms").unwrap_or(0.0) as i64;
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let station = v.get("station").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let metric = v.get("metric").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let val = as_f64(&v, "v").unwrap_or(0.0);
+        if host.is_empty() || station.is_empty() || metric.is_empty() { continue; }
+        out.push((t, host, station, metric, val));
+    }
+    Ok(out)
+}
+
+fn build_bandwidth_series(rows: &[(i64, String, String, String, f64)]) -> Vec<BandwidthPoint> {
+    let mut prev: std::collections::HashMap<(String, String, String), (i64, f64)> = std::collections::HashMap::new();
+    let mut buckets: std::collections::BTreeMap<i64, (f64, f64)> = std::collections::BTreeMap::new();
+    for (t, host, station, metric, val) in rows {
+        let key = (host.clone(), station.clone(), metric.clone());
+        if let Some((pt, pv)) = prev.get(&key) {
+            let dt = (*t - *pt) as f64 / 1000.0;
+            if dt > 0.0 && *val >= *pv {
+                let bps = (*val - *pv) * 8.0 / dt;
+                let ent = buckets.entry(*t).or_insert((0.0, 0.0));
+                if metric.ends_with("rx_bytes") { ent.0 += bps; } else if metric.ends_with("tx_bytes") { ent.1 += bps; }
+            }
+        }
+        prev.insert(key, (*t, *val));
+    }
+    buckets.into_iter().map(|(t_ms, (rx_bps, tx_bps))| BandwidthPoint {
+        t_ms, rx_bps, tx_bps, total_bps: rx_bps + tx_bps,
+    }).collect()
+}
+
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -500,13 +558,14 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         top_channels_by_noise: Vec::new(),
         airtime_series: Vec::new(),
         noise_series: Vec::new(),
+        bandwidth_series: Vec::new(),
         controllers: ov.controllers,
         users: ov.users,
     };
     out.top_aps_by_clients.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
     out.top_aps_by_clients.truncate(10);
     let Some(url) = clickhouse_url() else {
-        out.telemetry_error = Some("ClickHouse not configured".into());
+        out.telemetry_error = Some("telemetry backend not configured".into());
         return out;
     };
     let range = range_s.clamp(60, 86_400);
@@ -544,6 +603,13 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
                 out.bandwidth_total_bps = rx + tx;
                 out.top_aps_by_bandwidth = top;
             }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    match crate::persist::clickhouse_post(&url, &bandwidth_series_query(range)).await {
+        Ok(text) => match parse_bandwidth_series_rows(&text) {
+            Ok(rows) => out.bandwidth_series = build_bandwidth_series(&rows),
             Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
         },
         Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
@@ -801,10 +867,10 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         return detail;
     }
     let Some(url) = clickhouse_url() else {
-        detail.telemetry_error = Some("ClickHouse not configured".into());
+        detail.telemetry_error = Some("telemetry backend not configured".into());
         return detail;
     };
-    detail.telemetry_source = "clickhouse".into();
+    detail.telemetry_source = "live".into();
     match crate::persist::clickhouse_post(&url, &metrics_query(mac, range, lim)).await {
         Ok(text) => match parse_metrics_rows(&text) {
             Ok(rows) => {
@@ -852,6 +918,24 @@ mod tests {
         assert_eq!(pts[1].tx_bps, Some(8_000.0));
         assert_eq!(pts[1].signal_dbm, Some(-57.0));
         assert_eq!(pts[1].expected_bps, Some(123_000_000.0));
+    }
+
+    #[test]
+    fn bandwidth_time_series_computes_per_minute_rates() {
+        let rows = r#"{"t_ms":60000,"host":"ap1","station":"aa","metric":"wlan_station_rx_bytes","v":1000}
+{"t_ms":60000,"host":"ap1","station":"aa","metric":"wlan_station_tx_bytes","v":500}
+{"t_ms":120000,"host":"ap1","station":"aa","metric":"wlan_station_rx_bytes","v":2000}
+{"t_ms":120000,"host":"ap1","station":"aa","metric":"wlan_station_tx_bytes","v":1000}
+{"t_ms":120000,"host":"ap2","station":"bb","metric":"wlan_station_rx_bytes","v":500}"#;
+        let parsed = parse_bandwidth_series_rows(rows).unwrap();
+        let series = build_bandwidth_series(&parsed);
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].t_ms, 120000);
+        // 1000 bytes/min rx = 133.333 bps; 500 bytes/min tx = 66.666 bps
+        assert!((series[0].rx_bps - 133.333).abs() < 0.01);
+        assert!((series[0].tx_bps - 66.666).abs() < 0.01);
+        assert!((series[0].total_bps - 200.0).abs() < 0.01);
+        assert!(bandwidth_series_query(3600).contains("wlan_station_rx_bytes"));
     }
 
     #[test]

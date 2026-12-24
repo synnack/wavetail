@@ -7,6 +7,7 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::RwLock;
 use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -77,7 +78,7 @@ pub struct Session {
 }
 
 pub struct AuthState {
-    users: HashMap<String, User>,
+    users: RwLock<HashMap<String, User>>,
     secret: Vec<u8>,
     pub session_ttl_ms: u64,
 }
@@ -145,17 +146,46 @@ impl AuthState {
         if secret.len() < 32 {
             return Err("session_secret must be at least 32 bytes".into());
         }
+        let map = Self::build_user_map(users)?;
+        Ok(Self { users: RwLock::new(map), secret, session_ttl_ms })
+    }
+
+    fn build_user_map(users: Vec<User>) -> Result<HashMap<String, User>, String> {
         let mut map = HashMap::new();
         for u in users {
+            if u.username.trim().is_empty() || !u.username.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+                return Err(format!("invalid username '{}'", u.username));
+            }
+            Role::parse(&u.role)?;
+            if !u.password_hash.starts_with("pbkdf2-sha256$") {
+                return Err(format!("user '{}': password_hash must be pbkdf2-sha256$...", u.username));
+            }
             if map.insert(u.username.clone(), u).is_some() {
                 return Err("duplicate UI username".into());
             }
         }
-        Ok(Self { users: map, secret, session_ttl_ms })
+        Ok(map)
+    }
+
+    pub fn replace_users(&self, users: Vec<User>) -> Result<(), String> {
+        let map = Self::build_user_map(users)?;
+        *self.users.write().unwrap() = map;
+        Ok(())
+    }
+
+    pub fn users_from_fleet_text(text: &str) -> Result<Vec<User>, String> {
+        let fleet = crate::fleet::parse_kdl(text).map_err(|e| format!("fleet parse: {e}"))?;
+        Ok(fleet.ui_users.into_iter().map(|(username, u)| User {
+            username,
+            password_hash: u.password_hash,
+            role: u.role,
+            disabled: u.disabled,
+        }).collect())
     }
 
     pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthUser> {
-        let user = self.users.get(username)?;
+        let users = self.users.read().unwrap();
+        let user = users.get(username)?;
         if user.disabled { return None; }
         if !verify_password(password, &user.password_hash) { return None; }
         let role = Role::parse(&user.role).ok()?;
@@ -247,6 +277,18 @@ mod tests {
         expired.expires_ms = 0;
         let expired_token = auth.encode_session(&expired);
         assert!(auth.decode_session(&expired_token).is_none());
+    }
+
+    #[test]
+    fn users_can_be_replaced_from_fleet_config() {
+        let auth = AuthState::new(vec![], vec![3u8; 32], 60_000).unwrap();
+        let hash = hash_password("fleetpw").unwrap();
+        let kdl = format!("site \"lab\" {{}}\nui-users {{\n    ui-user \"ops\" {{\n        password-hash \"{hash}\"\n        role \"operator\"\n    }}\n}}\n");
+        let users = AuthState::users_from_fleet_text(&kdl).unwrap();
+        auth.replace_users(users).unwrap();
+        let u = auth.authenticate("ops", "fleetpw").unwrap();
+        assert_eq!(u.role, Role::Operator);
+        assert!(auth.authenticate("ops", "wrong").is_none());
     }
 
     #[test]

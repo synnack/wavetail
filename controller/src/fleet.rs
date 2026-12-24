@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct FleetConfig {
     pub site: Site,
+    pub ui_users: HashMap<String, UiUserConfig>,
     pub radio_profiles: HashMap<String, RadioProfileConfig>,
     pub ssid_profiles: HashMap<String, SsidProfileConfig>,
     pub vlans: HashMap<String, VlanConfig>,
@@ -30,6 +31,15 @@ pub struct VlanConfig {
 #[derive(Debug)]
 pub struct Site {
     pub name: String,
+}
+
+/// Browser UI account stored in fleet.kdl (settable via wifictl). The
+/// password is stored only as a PBKDF2 hash, never plaintext.
+#[derive(Debug, Clone)]
+pub struct UiUserConfig {
+    pub password_hash: String,
+    pub role: String,
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +804,8 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut site: Option<Site> = None;
     let mut ssid_profiles = HashMap::new();
+    let mut ui_users = HashMap::new();
+    let mut root_ui_user_nodes = Vec::new();
     let mut radio_profiles = HashMap::new();
     let mut vlans = HashMap::new();
     let mut groups = HashMap::new();
@@ -821,6 +833,18 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 }
                 site = Some(Site { name });
             }
+            "ui-users" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "ui-user" {
+                            root_ui_user_nodes.push(child);
+                        } else {
+                            return Err(format!("ui-users: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
+            }
+            "ui-user" => root_ui_user_nodes.push(node),
             "radio-profiles" => {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
@@ -874,6 +898,23 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         }
     }
     let site = site.ok_or("missing site node")?;
+    for node in root_ui_user_nodes {
+        let name = node_arg_string(node, 0).ok_or("ui-user missing name argument")?;
+        let password_hash = node_field_string(node, &["password-hash"]).unwrap_or_default();
+        let role = node_field_string(node, &["role"]).unwrap_or_else(|| "viewer".into());
+        let disabled = node_field_bool(node, &["disabled"])?.unwrap_or(false);
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                match child.name().value() {
+                    "password-hash" | "role" | "disabled" => {}
+                    other => return Err(format!("ui-user '{name}': unknown child node '{other}'")),
+                }
+            }
+        }
+        if ui_users.insert(name.clone(), UiUserConfig { password_hash, role, disabled }).is_some() {
+            return Err(format!("duplicate ui-user '{name}'"));
+        }
+    }
     for node in root_radio_profile_nodes {
         let (name, rp) = parse_radio_profile_node(node)?;
         if radio_profiles.insert(name.clone(), rp).is_some() {
@@ -901,7 +942,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { site, radio_profiles, ssid_profiles, vlans, groups, aps })
+    Ok(FleetConfig { site, ui_users, radio_profiles, ssid_profiles, vlans, groups, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -936,6 +977,26 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut site = KdlNode::new("site");
     site.push(KdlEntry::new(KdlValue::from(fleet.site.name.as_str())));
     doc.nodes_mut().push(site);
+
+    if !fleet.ui_users.is_empty() {
+        let mut users = KdlNode::new("ui-users");
+        let mut names: Vec<&String> = fleet.ui_users.keys().collect();
+        names.sort();
+        let mut children = KdlDocument::new();
+        for name in names {
+            let u = &fleet.ui_users[name];
+            let mut n = KdlNode::new("ui-user");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            let mut uc = KdlDocument::new();
+            push_stmt_str(&mut uc, "password-hash", &u.password_hash);
+            push_stmt_str(&mut uc, "role", &u.role);
+            if u.disabled { push_stmt_bool(&mut uc, "disabled", true); }
+            n.set_children(uc);
+            children.nodes_mut().push(n);
+        }
+        users.set_children(children);
+        doc.nodes_mut().push(users);
+    }
 
     if !fleet.vlans.is_empty() {
         let mut vlans = KdlNode::new("vlans");
@@ -1568,6 +1629,51 @@ ap "test-ap" {
             }),
             None,
         );
+    }
+
+    #[test]
+    fn ui_users_parse_render_and_validate_from_fleet() {
+        let kdl = r#"site "lab" {
+}
+ui-users {
+    ui-user "admin" {
+        password-hash "pbkdf2-sha256$100000$aa$bb"
+        role "admin"
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "p"
+        }
+    }
+}
+ap "a" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.ui_users["admin"].role, "admin");
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("ui-user"), "{rendered}");
+        assert!(rendered.contains("password-hash"), "{rendered}");
+        let parsed2 = parse_kdl(&rendered).unwrap();
+        assert_eq!(parsed2.ui_users["admin"].password_hash, "pbkdf2-sha256$100000$aa$bb");
+        let bad_role = kdl.replace("role \"admin\"", "role \"superuser\"");
+        let bad = parse_kdl(&bad_role).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("invalid role"));
+        let bad_hash = kdl.replace("pbkdf2-sha256$100000$aa$bb", "plaintext");
+        let bad = parse_kdl(&bad_hash).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("password-hash"));
     }
 
     #[test]

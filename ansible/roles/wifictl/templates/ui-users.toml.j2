@@ -1,6 +1,0 @@
-{% for u in wifictl_ui_users | default([]) %}
-[[users]]
-username = "{{ u.username }}"
-password_hash = "{{ u.password_hash }}"
-role = "{{ u.role | default('viewer') }}"
-{% endfor %}

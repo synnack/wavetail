@@ -93,7 +93,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 </div>
 <main id="app-main">
   <section id="tab-overview">
-    <div class="toolbar"><button class="primary" onclick="loadOverview()">Refresh dashboard</button><span id="ov-updated" class="muted"></span></div>
+    <div class="toolbar"><button class="primary" onclick="loadOverview()">Refresh dashboard</button>
+      <label>range <select id="ov-range" onchange="loadOverview()"><option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option></select></label>
+      <span id="ov-updated" class="muted"></span></div>
     <div class="cards" id="ov-cards"></div>
     <div class="grid4">
       <div class="panel"><h2>AP status</h2><div id="chart-ap-status" class="donut-wrap"></div></div>
@@ -115,6 +117,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
       <div class="panel"><h2>Airtime utilization over time</h2><div id="chart-airtime"></div></div>
       <div class="panel"><h2>Channel noise over time (dBm)</h2><div id="chart-noise"></div></div>
     </div>
+    <div class="panel"><h2>Bandwidth over time (RX / TX)</h2><div id="chart-bandwidth"></div></div>
     <div class="grid2">
       <div class="panel"><h2>Access points</h2><div class="scroll"><table id="ov-aps"></table></div></div>
       <div class="panel"><h2>Controllers</h2><table id="ov-controllers"></table></div>
@@ -334,6 +337,25 @@ function lineChart(el, pts, color) {
   el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-pad)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
 }
 
+function lineChartMulti(el, series, unitFmt) {
+  const pts = series.flatMap(s => s.points || []);
+  if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
+  const w=760,h=160,pad=42;
+  const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
+  const xs = t => pad + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-2*pad);
+  const max = Math.max(...pts.map(p=>Math.abs(p.value)), 1);
+  const ys = v => h-pad - (v/max)*(h-2*pad);
+  const grid = [0,0.5,1].map(t=>{ const y=pad+(h-2*pad)*t; const val=max*(1-t); const lbl=unitFmt?unitFmt(val):val.toFixed(1); return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
+  const paths = series.map(s => {
+    const ps = (s.points||[]).slice().sort((a,b)=>a.t_ms-b.t_ms);
+    if (ps.length < 2) return '';
+    const d = ps.map((p,i)=>(i?'L':'M')+xs(p.t_ms).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
+    return '<path d="'+d+'" fill="none" stroke="'+s.color+'" stroke-width="2"/>';
+  }).join('');
+  const legend = series.map(s=>'<span style="margin-right:12px"><span class="dot" style="background:'+s.color+'"></span>'+esc(s.label)+'</span>').join('');
+  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+paths+'</svg><div class="legend">'+legend+'</div>';
+}
+
 function renderApStatusTable(el, rows) {
   el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th></tr></thead><tbody>' +
     (rows || []).map(a => '<tr><td>'+esc(a.name)+'</td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td></tr>').join('') + '</tbody>';
@@ -341,16 +363,17 @@ function renderApStatusTable(el, rows) {
 
 async function loadOverview() {
   try {
-    const d = await api('/v1/ui/dashboard?range=3600');
+    const range = $('ov-range').value || 21600;
+    const d = await api('/v1/ui/dashboard?range=' + encodeURIComponent(range));
     const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
     $('ov-cards').innerHTML = [
       ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
       ['Clients', d.clients_total], ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)],
       ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
-      ['Telemetry', d.telemetry_available ? 'ClickHouse' : 'state only'],
+      ['Telemetry', d.telemetry_available ? 'online' : 'unavailable'],
     ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
-    $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry: ' + d.telemetry_error : '');
+    $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry unavailable' : '');
     donut($('chart-ap-status'), d.ap_status_pie);
     donut($('chart-band'), d.clients_by_band);
     donut($('chart-ssid'), d.clients_by_ssid);
@@ -363,6 +386,11 @@ async function loadOverview() {
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
     lineChart($('chart-noise'), d.noise_series, '#1a7f37');
+    const fmtBpsAxis = v => v>=1e9?(v/1e9).toFixed(1)+'G':v>=1e6?(v/1e6).toFixed(1)+'M':v>=1e3?(v/1e3).toFixed(1)+'k':v.toFixed(0);
+    lineChartMulti($('chart-bandwidth'), [
+      {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
+      {label:'TX', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.tx_bps}))},
+    ], fmtBpsAxis);
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
     table($('ov-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
@@ -392,10 +420,9 @@ async function openSta(mac) {
     $('sta-summary').innerHTML = '<table><tbody>'+Object.entries({
       mac:d.mac, user:u.user, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,
       owner:u.owner, suite:u.suite, assoc_ms:u.assoc_ms, ipv4_ms:u.ipv4_ms, ipv6_ms:u.ipv6_ms,
-      telemetry_source:d.telemetry_source, telemetry_error:d.telemetry_error
     }).map(([k,v])=>'<tr><th>'+esc(k)+'</th><td>'+esc(v??'-')+'</td></tr>').join('')+'</tbody></table>';
     const pts = d.goodput || [];
-    $('sta-chart').innerHTML = pts.length ? sparkline(pts) : '<span class="muted">No time-series data available ('+esc(d.telemetry_error||'no samples')+').</span>';
+    $('sta-chart').innerHTML = pts.length ? sparkline(pts) : '<span class="muted">No time-series data available.</span>';
     table($('sta-goodput'), ['time','rx bps','tx bps','signal dBm','expected bps','retries','failed'], pts.slice(-100).reverse().map(p=>[new Date(p.ts_ms).toISOString(),p.rx_bps?.toFixed(0)??'-',p.tx_bps?.toFixed(0)??'-',p.signal_dbm??'-',p.expected_bps?.toFixed(0)??'-',p.tx_retries??'-',p.tx_failed??'-']));
     table($('sta-telemetry'), ['time','metric','value'], (d.telemetry||[]).slice(-200).reverse().map(t=>[new Date(t.ts_ms).toISOString(),t.metric,t.value]));
     table($('sta-logs'), ['time','host','event','ifname','message'], (d.logs||[]).map(l=>[new Date(l.ts_ms).toISOString(),l.host,l.event,l.ifname,l.message]));

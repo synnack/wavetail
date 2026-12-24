@@ -108,7 +108,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
+const ROOTS: &[&str] = &["site", "ui-user", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
 const SITE_PROPS: &[&str] = &["name"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -123,6 +123,7 @@ const GROUP_PROPS: &[&str] = &["country", "ap-ipsec", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing", "uci", "radio", "ap-group",
 ];
+const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps"];
@@ -133,6 +134,7 @@ const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 
 #[derive(Default, Clone)]
 struct CompletionContext {
+    ui_users: Vec<String>,
     ssid_profiles: Vec<String>,
     radio_profiles: Vec<String>,
     vlans: Vec<String>,
@@ -146,6 +148,8 @@ impl CompletionContext {
             return Self::default();
         };
         let mut ctx = Self::default();
+        ctx.ui_users = fleet.ui_users.keys().cloned().collect();
+        ctx.ui_users.sort();
         ctx.ssid_profiles = fleet.ssid_profiles.keys().cloned().collect();
         ctx.ssid_profiles.sort();
         ctx.radio_profiles = fleet.radio_profiles.keys().cloned().collect();
@@ -161,6 +165,7 @@ impl CompletionContext {
 
     fn names_for_root(&self, root: &str) -> Vec<String> {
         match root {
+            "ui-user" => self.ui_users.clone(),
             "ssid-profile" => self.ssid_profiles.clone(),
             "radio-profile" => self.radio_profiles.clone(),
             "vlan" => self.vlans.clone(),
@@ -190,6 +195,7 @@ fn unique_prefix<'a>(token: &str, options: &'a [&'a str]) -> Result<&'a str, Str
 fn props_for_root(root: &str) -> &'static [&'static str] {
     match root {
         "site" => SITE_PROPS,
+        "ui-user" => UI_USER_PROPS,
         "ssid-profile" => SSID_PROPS,
         "radio-profile" => RADIO_PROFILE_PROPS,
         "vlan" => VLAN_PROPS,
@@ -447,7 +453,7 @@ fn help_text(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
         ["show"] => "show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix]  (pipes: | display set, | no-pager, | grep [-ivnc] PATTERN)".into(),
-        ["set"] => "set <path> <value>  (e.g. set ssid-profile lab-psk ssid new-ssid, set ap u6plus-01 mtu 1650, set radio-profile 5g-default channel 36)".into(),
+        ["set"] => "set <path> <value>  (e.g. set ui-user admin password <pw>, set ui-user admin role admin, set ap u6plus-01 mtu 1650)".into(),
         ["delete"] => "delete <path>  (e.g. delete ap u6plus-01 uci system.led_blue.default)".into(),
         ["load"] => "load override <file> | load merge <file>".into(),
         ["commit"] => "commit [check] [comment TEXT] [confirmed MINUTES]".into(),
@@ -1014,6 +1020,15 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
         "set" => {
             if rest.len() < 2 {
                 return Err("usage: set <path...> <value>".into());
+            }
+            // `set ui-user <name> password <plaintext>` hashes locally so the
+            // fleet config only ever contains a PBKDF2 hash.
+            if rest.len() >= 4 && rest[0] == "ui-user" && rest[2] == "password" {
+                let password = rest[3..].join(" ");
+                let hash = wifictl_core::auth::hash_password(&password)?;
+                let path = format!("ui-user.{}.password-hash", rest[1]);
+                api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
+                return Ok(CommandOutput::plain("password hash set\n"));
             }
             let path = rest[..rest.len() - 1].join(".");
             let value = rest.last().cloned().unwrap_or_default();
@@ -1895,6 +1910,12 @@ ap "ap1" {
         assert_eq!(line, "set ap-group default radio 2g ssid lab-eap ");
         let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
         assert_eq!(line, "set ap-group default radio 2g radio-profile rp1 ");
+        let args: Vec<String> = ["set", "ui-user", "admin", "role", "operator"].iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "operator"]);
+        let args: Vec<String> = ["set", "ui-user", "admin", "password", "secret"].iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "ui-user", "admin", "password", "secret"]);
         let (line, _) = complete_line("set radio-profile rp1 channel", &ctx);
         assert_eq!(line, "set radio-profile rp1 channel ");
         let (line, _) = complete_line("set radio-profile rp1 channel-", &ctx);

@@ -17,7 +17,6 @@ struct UiConfig {
     controller_ca: PathBuf,
     #[serde(default)]
     clickhouse_url: Option<String>,
-    users_file: PathBuf,
     #[serde(default)]
     session_secret: Option<String>,
     #[serde(default)]
@@ -70,10 +69,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let cfg = load_config(&config_path)?;
     let listen: SocketAddr = cfg.listen.parse()?;
-    let users = auth::load_users_file(&cfg.users_file)?;
     let secret = load_secret(&cfg)?;
     let ttl_ms = cfg.session_ttl_s.unwrap_or(8 * 3600) * 1000;
-    let auth_state = Arc::new(auth::AuthState::new(users, secret, ttl_ms)?);
+    let auth_state = Arc::new(auth::AuthState::new(Vec::new(), secret, ttl_ms)?);
     let remote = Arc::new(RemoteController::new(
         &cfg.controller_url,
         &cfg.controller_cert,
@@ -91,6 +89,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })?))
     } else { None };
     let store = Arc::new(StateStore::new("ui"));
+    let auth_state_sync = auth_state.clone();
     let server = Arc::new(ui_server::UiServer {
         store: store.clone(),
         remote: remote.clone(),
@@ -98,6 +97,39 @@ async fn main() -> Result<(), Box<dyn Error>> {
         audit_log: cfg.audit_log.clone(),
         oidc,
         oidc_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+    });
+    // UI accounts/password hashes live in fleet.kdl and are editable through
+    // wifictl. Poll the controller's active config and refresh the user table.
+    let auth_remote = remote.clone();
+    let users = auth_remote.json("GET", "/v1/config/active", None).await;
+    if let Ok(v) = &users {
+        if let Some(text) = v.get("config").and_then(|c| c.as_str()) {
+            match auth::AuthState::users_from_fleet_text(text) {
+                Ok(u) => { let _ = auth_state_sync.replace_users(u); }
+                Err(e) => eprintln!("ui users from fleet: {e}"),
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            match auth_remote.json("GET", "/v1/config/active", None).await {
+                Ok(v) => {
+                    if let Some(text) = v.get("config").and_then(|c| c.as_str()) {
+                        match auth::AuthState::users_from_fleet_text(text) {
+                            Ok(users) => {
+                                if let Err(e) = auth_state_sync.replace_users(users) {
+                                    eprintln!("ui users refresh: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("ui users parse: {e}"),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("ui users poll: {e}"),
+            }
+        }
     });
     tokio::spawn(ui_server::sync_loop(store, remote));
     let acceptor = TlsAcceptor::from(transport::ui_server_config(&cfg.cert, &cfg.key)?);

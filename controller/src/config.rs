@@ -131,6 +131,17 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    for (name, u) in &fleet.ui_users {
+        if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+            return Err(format!("ui-user '{name}': invalid username"));
+        }
+        if !["viewer", "operator", "admin"].contains(&u.role.as_str()) {
+            return Err(format!("ui-user '{name}': invalid role '{}'", u.role));
+        }
+        if !u.password_hash.starts_with("pbkdf2-sha256$") || u.password_hash.split('$').count() != 4 {
+            return Err(format!("ui-user '{name}': password-hash must be a pbkdf2-sha256$... hash"));
+        }
+    }
     for (name, rp) in &fleet.radio_profiles {
         if let Some(hm) = &rp.htmode {
             if hm.trim().is_empty() {
@@ -411,6 +422,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet",
+        "password-hash", "role",
     ];
     let int_props = [
         "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
@@ -418,6 +430,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     ];
     let bool_props = [
         "tagged", "dynamic-vlan", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
+        "disabled",
     ];
     if string_props.contains(&prop) {
         match value {
@@ -615,6 +628,13 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set radio-profile <name> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "radio-profiles", "radio-profile", &segs[1], false)?;
+            set_kdl_property(node, &segs[2], raw)
+        }
+        "ui-user" => {
+            if segs.len() < 3 {
+                return Err("usage: set ui-user <name> <property> <value>".into());
+            }
+            let node = ensure_container_node(doc, "ui-users", "ui-user", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
         "vlan" => {
@@ -857,11 +877,12 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
         }
-        "ssid-profile" | "radio-profile" | "vlan" | "ap-group" => {
+        "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" => {
             let (container, child) = match first {
                 "ssid-profile" => ("ssid-profiles", "ssid-profile"),
                 "radio-profile" => ("radio-profiles", "radio-profile"),
                 "vlan" => ("vlans", "vlan"),
+                "ui-user" => ("ui-users", "ui-user"),
                 _ => ("ap-groups", "ap-group"),
             };
             if segs.len() < 2 {
@@ -1147,6 +1168,18 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     }
                 }
             }
+            "ui-users" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "ui-user" { continue; }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["ui-user".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() { emit_set_leaf(&mut out, &parent, c)?; }
+                        }
+                    }
+                }
+            }
             "ssid-profiles" => {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
@@ -1247,7 +1280,7 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     }
                 }
             }
-            "ssid-profile" | "radio-profile" | "vlan" | "ap-group" => {
+            "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" => {
                 let root = node.name().value().to_string();
                 let Some(ident) = kdl_node_ident(node) else { continue };
                 let parent = vec![root, ident];
@@ -1992,6 +2025,16 @@ ap "ap1" {
         assert!(parse_fleet_text(&unknown_profile)
             .unwrap_err()
             .contains("unknown ssid-profile"));
+    }
+
+    #[test]
+    fn set_ui_user_password_hash_and_role_paths() {
+        let text = set_config_path(BASE, "ui-user.admin.password-hash", "pbkdf2-sha256$100000$aa$bb").unwrap();
+        let text = set_config_path(&text, "ui-user.admin.role", "operator").unwrap();
+        assert!(text.contains("ui-user") && text.contains("admin"), "{text}");
+        assert!(text.contains("password-hash"), "{text}");
+        let deleted = delete_config_path(&text, "ui-user.admin").unwrap();
+        assert!(!deleted.contains("password-hash"), "{deleted}");
     }
 
     #[test]

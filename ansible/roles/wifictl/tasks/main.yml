@@ -99,15 +99,6 @@
     mode: "0640"
   notify: Restart wifictl-ui
 
-- name: Write wifictl-ui users
-  ansible.builtin.template:
-    src: ui-users.toml.j2
-    dest: /etc/wifictl/ui-users.toml
-    owner: root
-    group: root
-    mode: "0640"
-  notify: Restart wifictl-ui
-
 - name: Ensure wifictl-ui session secret exists
   ansible.builtin.shell:
     cmd: umask 077; [ -s /etc/wifictl/ui-session-secret ] || openssl rand -hex 32 > /etc/wifictl/ui-session-secret
