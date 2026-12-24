@@ -772,6 +772,8 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
     assert!(agent.contains("#define MAX_CLIENTS 768"), "agent per-AP client cap must cover a triple-radio AP");
     assert!(agent.contains("nd_parse_frame"), "agent must learn IPv6 bindings via ND");
     assert!(agent.contains("post_binding6"), "agent must report IPv6 bindings");
+    assert!(agent.contains("snoop_needs_post") && agent.contains("SNOOP_POST_BUDGET_PER_CYCLE"),
+            "binding reports must be rate-limited (one TLS handshake per https_request)");
     let lb = include_str!("../../ap/agent/src/lb_proxy_pkt.h");
     assert!(lb.contains("SNOOP_MAX_V4_PER_MAC"), "local-breakout table must share the sizing rule");
 }

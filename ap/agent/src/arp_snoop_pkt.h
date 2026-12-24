@@ -22,6 +22,7 @@ struct snoop_pair {
 	char mac[18];
 	char addr[46]; /* dotted quad or full-form IPv6 */
 	time_t seen;
+	time_t posted; /* last successful report to a controller; 0 = never */
 };
 
 /* Parse one Ethernet ARP frame into its sender (mac, ip) binding.
@@ -42,5 +43,17 @@ int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
  * - a new pair into a full table evicts the globally oldest entry. */
 void snoop_record(struct snoop_pair *t, int *n, int max_total, int per_mac,
 		  const char *mac, const char *addr, time_t now);
+
+/* Re-post cadence: the controller expires a binding after 1h, so each pair
+ * is re-announced well before that (TTL/6). New or changed pairs (posted
+ * == 0) are due immediately. Reporting every cycle instead would cost one
+ * TLS handshake per pair per 30s — thousands per cycle at fleet scale. */
+#define SNOOP_POST_INTERVAL_S 600
+static inline int snoop_needs_post(time_t seen, time_t posted, time_t now)
+{
+	(void)seen;
+	if (posted == 0) return 1;
+	return now - posted >= SNOOP_POST_INTERVAL_S;
+}
 
 #endif

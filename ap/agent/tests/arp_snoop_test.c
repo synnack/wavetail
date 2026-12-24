@@ -202,6 +202,18 @@ static void test_global_eviction(void)
 	assert(has_pair(t, n, "02:00:00:00:00:05", "10.0.9.9"));
 }
 
+static void test_post_cadence(void)
+{
+	/* New pair: due immediately. */
+	assert(snoop_needs_post(1000, 0, 1000) == 1);
+	/* Freshly posted pair: not due again within the interval. */
+	assert(snoop_needs_post(1000, 1000, 1000 + 599) == 0);
+	/* Refresh due at TTL/6. */
+	assert(snoop_needs_post(1000, 1000, 1000 + SNOOP_POST_INTERVAL_S) == 1);
+	/* Long-silent client: still due (until pruned), and never a crash. */
+	assert(snoop_needs_post(1000, 1000, 1000 + 3600) == 1);
+}
+
 int main(void)
 {
 	test_arp_parse();
@@ -209,6 +221,7 @@ int main(void)
 	test_per_mac_cap();
 	test_pair_refresh();
 	test_global_eviction();
+	test_post_cadence();
 	printf("arp_snoop packet tests OK\n");
 	return 0;
 }

@@ -1823,13 +1823,22 @@ static struct uloop_fd g_arp_ufd;
 static struct uloop_fd g_nd_ufd;
 static int g_snoop_announced;
 
-/* Kernel filter: IPv6 + ICMPv6, any type (we validate 135/136 in
- * nd_parse_frame; the socket-level filter just keeps the noise down). */
+/* TLS handshake per post; cap the work per 30s cycle (~1s of CPU at
+ * ~30ms/handshake) and drain any restart backlog over successive cycles. */
+#define SNOOP_POST_BUDGET_PER_CYCLE 32
+
+/* Kernel filter: IPv6 + ICMPv6, leaving only NS/NA (135/136) for userspace;
+ * RA/MLD/DAD-probe noise never wakes the agent. */
 static const struct sock_filter nd_bpf[] = {
 	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 3),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 8),
 	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 20),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 1),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 6),
+	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 54),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 133, 3, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 134, 2, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 135, 1, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 136, 0, 1),
 	BPF_STMT(BPF_RET | BPF_K, 0xffff),
 	BPF_STMT(BPF_RET | BPF_K, 0),
 };
@@ -2403,19 +2412,30 @@ static void poll_bindings(void)
 	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
 		return;
 	arp_snoop_start();
-	// Post every learned binding (each address gets its own call — the
-	// controller keeps an address list per client). Entries older than an
-	// hour are stale: the client is gone, stop re-announcing it. The
-	// controller expires entries after 1h, so quiet clients must still be
-	// re-posted on every cycle while they keep ARPing/NDing.
+	// Report bindings to the controller. https_request pays a fresh TCP +
+	// TLS handshake per call, so cost is dominated by request count, not
+	// frame volume: each pair is re-posted only when new/changed or when
+	// its 10-min refresh falls due (controller TTL is 1h), bounded by a
+	// per-cycle budget so a cold restart drains its backlog gradually
+	// instead of stalling the single-threaded agent loop. Entries whose
+	// client has been silent for > 1h are stale: skip, they will age out.
 	time_t now = time(NULL);
-	for (int i = 0; i < g_v4_snoop_n; i++) {
+	int budget = SNOOP_POST_BUDGET_PER_CYCLE;
+	for (int i = 0; i < g_v4_snoop_n && budget > 0; i++) {
 		if (now - g_v4_snoop[i].seen > 3600) continue; // stale entry
-		post_binding(g_v4_snoop[i].addr, g_v4_snoop[i].mac);
+		if (!snoop_needs_post(g_v4_snoop[i].seen, g_v4_snoop[i].posted, now)) continue;
+		if (post_binding(g_v4_snoop[i].addr, g_v4_snoop[i].mac)) {
+			g_v4_snoop[i].posted = now;
+			budget--;
+		} else break; // controller(s) unreachable: retry next cycle
 	}
-	for (int i = 0; i < g_v6_snoop_n; i++) {
+	for (int i = 0; i < g_v6_snoop_n && budget > 0; i++) {
 		if (now - g_v6_snoop[i].seen > 3600) continue; // stale entry
-		post_binding6(g_v6_snoop[i].addr, g_v6_snoop[i].mac);
+		if (!snoop_needs_post(g_v6_snoop[i].seen, g_v6_snoop[i].posted, now)) continue;
+		if (post_binding6(g_v6_snoop[i].addr, g_v6_snoop[i].mac)) {
+			g_v6_snoop[i].posted = now;
+			budget--;
+		} else break;
 	}
 	g_bindings_dirty = 0;
 }
