@@ -554,6 +554,13 @@ fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
 }
 
 #[test]
+fn telemetry_collector_bounds_interface_array() {
+    let src = include_str!("../../ap/telemetry/src/node_exp.c");
+    assert!(src.contains("WIFICTL_MAX_IFACES"), "interface count bound missing");
+    assert!(src.contains("ctx->if_count >= WIFICTL_MAX_IFACES"), "list_interface_handler overflow guard missing");
+}
+
+#[test]
 fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     let fleet = include_str!("../src/fleet.rs");
     for marker in [

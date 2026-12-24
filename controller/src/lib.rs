@@ -11,8 +11,10 @@ pub mod bench;
 pub mod bindings;
 pub mod config;
 pub mod dataplane;
+pub mod eap_relay;
 pub mod fleet;
 pub mod ha;
+pub mod metrics;
 pub mod proxy;
 pub mod proxy_io;
 #[cfg(test)]
@@ -26,6 +28,7 @@ pub mod radius_proxy;
 pub mod remote;
 pub mod rf;
 pub mod splitmac;
+pub mod syslog;
 pub mod transport;
 pub mod telemetry;
 pub mod tunnel_state;

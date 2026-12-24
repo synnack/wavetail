@@ -131,6 +131,16 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    if let Some(sl) = &fleet.syslog {
+        if sl.enabled && sl.host.trim().is_empty() {
+            return Err("syslog: host required when enabled".into());
+        }
+        if sl.port == 0 { return Err("syslog: port out of range".into()); }
+        let facilities = ["kern","user","mail","daemon","auth","syslog","lpr","news","uucp","cron","authpriv","ftp","local0","local1","local2","local3","local4","local5","local6","local7"];
+        if !facilities.contains(&sl.facility.as_str()) {
+            return Err(format!("syslog: unknown facility '{}'", sl.facility));
+        }
+    }
     for (name, u) in &fleet.ui_users {
         if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
             return Err(format!("ui-user '{name}': invalid username"));
@@ -422,15 +432,15 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet",
-        "password-hash", "role",
+        "password-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
         "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
-        "min-rate", "basic-rate", "channel-width", "beacon-interval",
+        "min-rate", "basic-rate", "channel-width", "beacon-interval", "port",
     ];
     let bool_props = [
         "tagged", "dynamic-vlan", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
-        "disabled",
+        "disabled", "enabled",
     ];
     if string_props.contains(&prop) {
         match value {
@@ -629,6 +639,18 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             }
             let node = ensure_container_node(doc, "radio-profiles", "radio-profile", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
+        }
+        "syslog" => {
+            if segs.len() != 2 {
+                return Err("usage: set syslog <property> <value>".into());
+            }
+            if doc.get("syslog").is_none() {
+                let mut n = new_kdl_node("syslog");
+                n.set_children(KdlDocument::new());
+                doc.nodes_mut().push(n);
+            }
+            let node = doc.get_mut("syslog").unwrap();
+            set_kdl_property(node, &segs[1], raw)
         }
         "ui-user" => {
             if segs.len() < 3 {
@@ -882,7 +904,12 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 "ssid-profile" => ("ssid-profiles", "ssid-profile"),
                 "radio-profile" => ("radio-profiles", "radio-profile"),
                 "vlan" => ("vlans", "vlan"),
-                "ui-user" => ("ui-users", "ui-user"),
+                "syslog" => {
+            if segs.len() != 2 { return Err("usage: delete syslog <property>".into()); }
+            let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
+            return remove_kdl_property(node, &segs[1]);
+        }
+        "ui-user" => ("ui-users", "ui-user"),
                 _ => ("ap-groups", "ap-group"),
             };
             if segs.len() < 2 {
@@ -1166,6 +1193,11 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     for child in children.nodes() {
                         emit_set_leaf(&mut out, &["site".to_string()], child)?;
                     }
+                }
+            }
+            "syslog" => {
+                if let Some(cs) = node.children() {
+                    for c in cs.nodes() { emit_set_leaf(&mut out, &["syslog".to_string()], c)?; }
                 }
             }
             "ui-users" => {

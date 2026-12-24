@@ -111,6 +111,13 @@ fn error_response(status: &str, msg: impl Into<String>) -> Vec<u8> {
     response(status, &serde_json::json!({"error": msg.into()}))
 }
 
+fn text_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).into_bytes()
+}
+
 fn normalize_endpoint_ip(ip: IpAddr) -> String {
     // The API listener is dual-stack ([::]), so IPv4 peers appear as
     // IPv4-mapped IPv6 addresses; normalize them back to plain IPv4.
@@ -208,6 +215,22 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     Ok((method, path, body))
 }
 
+fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>) -> u64 {
+    let owner_key = StateKey::UserField { client: mac.to_string(), field: "owner".into() };
+    let epoch_key = StateKey::UserField { client: mac.to_string(), field: "owner_epoch".into() };
+    let prev_owner = store.get(&owner_key, now_ms()).and_then(|v| v.as_str().map(String::from));
+    let mut epoch = store.get(&epoch_key, now_ms()).and_then(|v| v.as_u64()).unwrap_or(0);
+    if prev_owner.as_deref() != Some(owner) {
+        epoch = epoch.saturating_add(1);
+        store.set_local(epoch_key, serde_json::json!(epoch), expires);
+    } else if store.get(&epoch_key, now_ms()).is_none() {
+        epoch = 1;
+        store.set_local(epoch_key, serde_json::json!(epoch), expires);
+    }
+    store.set_local(owner_key, serde_json::json!(owner), expires);
+    epoch
+}
+
 async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
@@ -221,6 +244,12 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 "now_ms": now_ms(),
             }),
         ),
+        ("GET", "/metrics") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            text_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", &crate::metrics::prometheus(store))
+        }
         ("GET", "/v1/state/users") => {
             response("200 OK", &crate::users::users_json(store, now_ms()))
         }
@@ -495,12 +524,9 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let owner = pair
                 .as_ref()
                 .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
+            let mut owner_epoch = 0u64;
             if let Some(owner) = &owner {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "owner".into() },
-                    serde_json::json!(owner),
-                    expires,
-                );
+                owner_epoch = record_owner(store, &req.mac, owner, expires);
             }
             let upstream = if let Some(owner) = &owner {
                 let controllers: Vec<String> = store
@@ -544,6 +570,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     "ip": ip.to_string(),
                     "ap_ip": ap_ip.to_string(),
                     "owner": owner,
+                    "owner_epoch": owner_epoch,
                     "upstream": upstream,
                 }),
             )
@@ -602,11 +629,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 .as_ref()
                 .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
             if let Some(owner) = &owner {
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "owner".into() },
-                    serde_json::json!(owner),
-                    expires,
-                );
+                record_owner(store, &req.mac, owner, expires);
             }
             // Controller-keyed BSS: the controller is the authenticator.
             // Association is the trigger to start the 4-way handshake with
@@ -687,6 +710,52 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             );
             response("200 OK", &serde_json::json!({"ok": true}))
         }
+        ("POST", "/v1/agent/eap") => {
+            // EAPoL frame (full 802.11 MPDU, as the raw split-MAC path
+            // delivers) for a controller-keyed BSS: routed to the EAP
+            // relay. This is the agent's transport for EAPoL type 0 in
+            // keyed mode; the dataplane hook handles the in-band path.
+            if client_cn.is_none() {
+                return error_response("403 Forbidden", "client certificate CN required");
+            }
+            let cn = client_cn.unwrap().to_string();
+            let req: EapolReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let hex = |s: &str| -> Option<Vec<u8>> {
+                let s = s.trim();
+                if s.len() % 2 != 0 { return None; }
+                (0..s.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                    .collect()
+            };
+            let parse_mac = |s: &str| -> Option<[u8; 6]> {
+                let parts: Vec<&str> = s.split(':').collect();
+                if parts.len() != 6 { return None; }
+                let mut out = [0u8; 6];
+                for (i, p) in parts.iter().enumerate() {
+                    out[i] = u8::from_str_radix(p, 16).ok()?;
+                }
+                Some(out)
+            };
+            let Some(raw) = hex(&req.frame) else {
+                return error_response("400 Bad Request", "bad frame hex");
+            };
+            let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(&raw) else {
+                return error_response("400 Bad Request", "not an EAPoL frame");
+            };
+            let _ = parse_mac; // (kept for symmetry with the eapol endpoint)
+            let store_arc = Arc::new(store.clone());
+            let out = crate::eap_relay::submit(
+                &store_arc, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
+            );
+            let frames: Vec<String> = out
+                .iter()
+                .map(|f| f.iter().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            response("200 OK", &serde_json::json!({"ok": true, "frames": frames}))
+        }
         ("POST", "/v1/agent/eapol") => {
             if client_cn.is_none() {
                 return error_response("403 Forbidden", "client certificate CN required");
@@ -721,8 +790,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let Some(frame) = hex(&req.frame) else {
                 return error_response("400 Bad Request", "bad frame hex");
             };
-            match crate::ptk::handle_eapol(store, &cn, &src, &dst, &frame, req.iface.as_deref()) {
-                Ok(result) => response("200 OK", &result),
+            match crate::ptk::handle_eapol(store, &cn, &src, &dst, &frame, req.iface.as_deref()) {                Ok(result) => response("200 OK", &result),
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
@@ -996,6 +1064,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prometheus_metrics_require_admin_and_expose_state() {
+        let store = StateStore::new("controller0");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.1"), None,
+        );
+        let denied = route(&store, "GET", "/metrics", b"", false, Some("u6plus-01"), None).await;
+        assert!(status(&denied).contains("403"));
+        let ok = route(&store, "GET", "/metrics", b"", true, Some("controller0"), None).await;
+        let text = String::from_utf8_lossy(&ok);
+        assert!(text.contains("200 OK"));
+        assert!(text.contains("wifictl_controller_up 1"));
+        assert!(text.contains("wifictl_ap_status"));
+    }
+
+    #[tokio::test]
     async fn health_is_available_to_ap_cert() {
         let store = StateStore::new("controller0");
         let resp = route(&store, "GET", "/health", b"", false, None, None).await;
@@ -1204,6 +1288,39 @@ mod desired_state_tests {
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["owner"], "controller1");
         assert_eq!(json["upstream"]["forward_via"], "controller0");
+    }
+
+    #[tokio::test]
+    async fn owner_epoch_increments_on_owner_change() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0"]), None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:02","ipv4":"10.0.0.9"}"#;
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("ap1"), Some(peer)).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["owner"], "controller0");
+        assert_eq!(json["owner_epoch"], 1);
+        // Same owner again: epoch stays 1.
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("ap1"), Some(peer)).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["owner_epoch"], 1);
+        // Owner changes: epoch increments.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller1"]), None,
+        );
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("ap1"), Some(peer)).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["owner"], "controller1");
+        assert_eq!(json["owner_epoch"], 2);
+        let epoch = store.get(&StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "owner_epoch".into() }, now_ms()).unwrap();
+        assert_eq!(epoch, serde_json::json!(2));
     }
 
     #[tokio::test]

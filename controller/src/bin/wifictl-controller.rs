@@ -222,6 +222,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             store: store.clone(),
             timeout: std::time::Duration::from_millis(cfg.radius_timeout_ms.unwrap_or(5000)),
         };
+        // Controller-keyed enterprise BSSes: the controller is also the NAS.
+        // Same upstream secret as the proxy's upstream hop.
+        let relay_cfg = wifictl_core::eap_relay::EapRelayConfig {
+            upstream: proxy.upstream,
+            acct_upstream: proxy.acct_upstream,
+            secret: proxy.upstream_secret.clone(),
+            nas_identifier: format!("wifictl-{}", cfg.controller_id),
+            timeout: proxy.timeout,
+        };
+        wifictl_core::eap_relay::init(relay_cfg);
+        wifictl_core::eap_relay::warm_up();
+        wifictl_core::eap_relay::spawn_accounting(store.clone());
         if let Some(listen) = cfg.radius_listen.clone() {
             let addr: SocketAddr = listen.parse()?;
             let proxy = proxy.clone();

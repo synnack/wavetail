@@ -54,9 +54,11 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
     let packet = Packet::parse(data).ok()?;
     match packet.code {
         ACCESS_REQUEST => {
+            crate::metrics::radius_access_request();
             if packet.message_authenticator_attr().is_some()
                 && !verify_message_authenticator(&packet, None, &proxy.ap_secret)
             {
+                crate::metrics::radius_bad_auth();
                 eprintln!("radius: bad Message-Authenticator from AP");
                 return None;
             }
@@ -100,6 +102,12 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 }
             }
             if resp.code == ACCESS_ACCEPT || resp.code == ACCESS_REJECT || resp.code == ACCESS_CHALLENGE {
+                match resp.code {
+                    ACCESS_ACCEPT => crate::metrics::radius_access_accept(),
+                    ACCESS_REJECT => crate::metrics::radius_access_reject(),
+                    ACCESS_CHALLENGE => crate::metrics::radius_access_challenge(),
+                    _ => {}
+                }
                 if resp.message_authenticator_attr().is_some() {
                     crate::radius::set_message_authenticator(&mut resp, Some(&req_auth), &proxy.ap_secret);
                 }
@@ -109,7 +117,9 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             None
         }
         ACCOUNTING_REQUEST => {
+            crate::metrics::radius_accounting_request();
             if !verify_request_authenticator(&packet, &proxy.ap_secret) {
+                crate::metrics::radius_bad_auth();
                 eprintln!("radius: bad accounting request authenticator");
                 return None;
             }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct FleetConfig {
     pub site: Site,
+    pub syslog: Option<SyslogConfig>,
     pub ui_users: HashMap<String, UiUserConfig>,
     pub radio_profiles: HashMap<String, RadioProfileConfig>,
     pub ssid_profiles: HashMap<String, SsidProfileConfig>,
@@ -35,6 +36,17 @@ pub struct Site {
 
 /// Browser UI account stored in fleet.kdl (settable via wifictl). The
 /// password is stored only as a PBKDF2 hash, never plaintext.
+#[derive(Debug, Clone)]
+pub struct SyslogConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub ca: Option<String>,
+    pub cert: Option<String>,
+    pub key: Option<String>,
+    pub facility: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiUserConfig {
     pub password_hash: String,
@@ -195,7 +207,7 @@ fn htmode_for_width(band: &str, width: u32) -> Option<String> {
 pub fn resolve_ap(
     fleet: &FleetConfig,
     ap: &ApConfig,
-    discovered_radios: &[(String, String)], // (phy, band)
+    discovered_radios: &[(String, String, String)], // (phy, band, uci_section)
 ) -> Result<ResolvedAp, String> {
     let mut country = String::new();
     for group_name in &ap.groups {
@@ -218,8 +230,15 @@ pub fn resolve_ap(
     }
     let mut bindings: Vec<Binding> = Vec::new();
 
-    for (phy, band) in discovered_radios {
+    for (phy, band, uci_section) in discovered_radios {
         let radio_idx = phy.strip_prefix("phy").unwrap_or(phy);
+        // Prefer the AP-reported uci section (stable across phy renumbering);
+        // fall back to radio{phy index} for older agents that don't send it.
+        let uci_device: String = if uci_section.is_empty() {
+            format!("radio{}", radio_idx)
+        } else {
+            uci_section.clone()
+        };
         let band_tag = match band.as_str() {
             "2g" => "2g",
             "5g" => "5g",
@@ -366,7 +385,7 @@ pub fn resolve_ap(
             bindings.push(Binding {
                 iface,
                 profile: profile_name.clone(),
-                device: Some(format!("radio{}", radio_idx)),
+                device: Some(uci_device.clone()),
                 ifname: Some(ifname),
                 band: Some(band.clone()),
                 bss_index: Some(idx as u32),
@@ -803,6 +822,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
 pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let doc: KdlDocument = text.parse().map_err(|e| format!("KDL parse: {e}"))?;
     let mut site: Option<Site> = None;
+    let mut syslog: Option<SyslogConfig> = None;
     let mut ssid_profiles = HashMap::new();
     let mut ui_users = HashMap::new();
     let mut root_ui_user_nodes = Vec::new();
@@ -832,6 +852,25 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     }
                 }
                 site = Some(Site { name });
+            }
+            "syslog" => {
+                if syslog.is_some() { return Err("duplicate syslog node".into()); }
+                let enabled = node_field_bool(node, &["enabled"])?.unwrap_or(true);
+                let host = node_field_string(node, &["host"]).unwrap_or_default();
+                let port = node_field_u32(node, &["port"])?.unwrap_or(6514) as u16;
+                let ca = node_field_string(node, &["ca"]);
+                let cert = node_field_string(node, &["cert"]);
+                let key = node_field_string(node, &["key"]);
+                let facility = node_field_string(node, &["facility"]).unwrap_or_else(|| "local0".into());
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        match child.name().value() {
+                            "enabled" | "host" | "port" | "ca" | "cert" | "key" | "facility" => {}
+                            other => return Err(format!("syslog: unknown child node '{other}'")),
+                        }
+                    }
+                }
+                syslog = Some(SyslogConfig { enabled, host, port, ca, cert, key, facility });
             }
             "ui-users" => {
                 if let Some(children) = node.children() {
@@ -942,7 +981,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { site, ui_users, radio_profiles, ssid_profiles, vlans, groups, aps })
+    Ok(FleetConfig { site, syslog, ui_users, radio_profiles, ssid_profiles, vlans, groups, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -977,6 +1016,20 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
     let mut site = KdlNode::new("site");
     site.push(KdlEntry::new(KdlValue::from(fleet.site.name.as_str())));
     doc.nodes_mut().push(site);
+
+    if let Some(sl) = &fleet.syslog {
+        let mut n = KdlNode::new("syslog");
+        let mut c = KdlDocument::new();
+        push_stmt_bool(&mut c, "enabled", sl.enabled);
+        push_stmt_str(&mut c, "host", &sl.host);
+        push_stmt(&mut c, "port", KdlValue::from(sl.port as i128));
+        push_stmt_opt_str(&mut c, "ca", &sl.ca);
+        push_stmt_opt_str(&mut c, "cert", &sl.cert);
+        push_stmt_opt_str(&mut c, "key", &sl.key);
+        push_stmt_str(&mut c, "facility", &sl.facility);
+        n.set_children(c);
+        doc.nodes_mut().push(n);
+    }
 
     if !fleet.ui_users.is_empty() {
         let mut users = KdlNode::new("ui-users");
@@ -1356,7 +1409,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
         // Discover radios from ap_info state (pushed by the AP or Ansible).
         // If not yet discovered, we still store the fleet entry but can't
         // resolve profiles until the AP reports in.
-        let discovered_radios: Vec<(String, String)> = store
+        let discovered_radios: Vec<(String, String, String)> = store
             .snapshot(now)
             .iter()
             .filter(|u| {
@@ -1368,7 +1421,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
                         .filter_map(|r| {
                             let phy = r["phy"].as_str()?.to_string();
                             let band = r["band"].as_str().unwrap_or("").to_string();
-                            Some((phy, band))
+                            // The uci wifi-device section (radio0/radio1) — phys
+                            // renumber across module reloads, sections don't.
+                            let uci_section = r["uci_section"].as_str().unwrap_or("").to_string();
+                            Some((phy, band, uci_section))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1632,6 +1688,26 @@ ap "test-ap" {
     }
 
     #[test]
+    fn syslog_config_parses_renders_and_validates() {
+        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n}\nsyslog {\n    enabled #true\n    host \"logs.example.net\"\n    port 6514\n    ca \"/etc/wifictl/pki/ca.crt\"\n    cert \"/etc/wifictl/pki/controller.crt\"\n    key \"/etc/wifictl/pki/controller.key\"\n    facility \"local0\"\n}");
+        let fleet = parse_kdl(&kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let sl = fleet.syslog.as_ref().unwrap();
+        assert_eq!(sl.host, "logs.example.net");
+        assert_eq!(sl.port, 6514);
+        assert_eq!(sl.facility, "local0");
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("syslog"));
+        assert!(rendered.contains("logs.example.net"));
+        let bad = kdl.replace("facility \"local0\"", "facility \"nope\"");
+        let fleet = parse_kdl(&bad).unwrap();
+        assert!(crate::config::validate_fleet(&fleet).unwrap_err().contains("facility"));
+        let no_host = kdl.replace("host \"logs.example.net\"", "host \"\"");
+        let fleet = parse_kdl(&no_host).unwrap();
+        assert!(crate::config::validate_fleet(&fleet).unwrap_err().contains("host required"));
+    }
+
+    #[test]
     fn ui_users_parse_render_and_validate_from_fleet() {
         let kdl = r#"site "lab" {
 }
@@ -1691,8 +1767,8 @@ ap "a" {
         let fleet: FleetConfig = parse_kdl(SAMPLE).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string()),
-            ("phy1".to_string(), "5g".to_string()),
+            ("phy0".to_string(), "2g".to_string(), "".to_string()),
+            ("phy1".to_string(), "5g".to_string(), "".to_string()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
 
@@ -1908,8 +1984,8 @@ ap "a2" {
         let fleet = parse_kdl(kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string()),
-            ("phy1".to_string(), "5g".to_string()),
+            ("phy0".to_string(), "2g".to_string(), "".to_string()),
+            ("phy1".to_string(), "5g".to_string(), "".to_string()),
         ];
         let a1 = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
         let r1 = resolve_ap(&fleet, a1, &discovered).unwrap();
@@ -2022,7 +2098,7 @@ ap "a1" {
         let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
         assert_eq!(ap.height, Some(3.2));
         assert_eq!(ap.facing, Some(135.0));
-        let discovered = vec![("phy0".into(), "2g".into()), ("phy1".into(), "5g".into())];
+        let discovered = vec![("phy0".into(), "2g".into(), "".into()), ("phy1".into(), "5g".into(), "".into())];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.height, Some(3.2));
         assert_eq!(resolved.facing, Some(135.0));
@@ -2083,8 +2159,8 @@ ap "a1" {
         crate::config::validate_fleet(&fleet).unwrap();
         let ap = fleet.aps.first().unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string()),
-            ("phy1".to_string(), "5g".to_string()),
+            ("phy0".to_string(), "2g".to_string(), "".to_string()),
+            ("phy1".to_string(), "5g".to_string(), "".to_string()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.bindings.len(), 4);
@@ -2327,8 +2403,8 @@ ap "test-ap" {
 
         let ap = fleet.aps.iter().find(|a| a.name == "u6plus-01").unwrap();
         let discovered = vec![
-            ("phy0".to_string(), "2g".to_string()),
-            ("phy1".to_string(), "5g".to_string()),
+            ("phy0".to_string(), "2g".to_string(), "".to_string()),
+            ("phy1".to_string(), "5g".to_string(), "".to_string()),
         ];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
         assert_eq!(resolved.bindings.len(), 16);

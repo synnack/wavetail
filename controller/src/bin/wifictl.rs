@@ -108,7 +108,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "ui-user", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
 const SITE_PROPS: &[&str] = &["name"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -124,6 +124,7 @@ const AP_PROPS: &[&str] = &[
     "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
+const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps"];
@@ -195,6 +196,7 @@ fn unique_prefix<'a>(token: &str, options: &'a [&'a str]) -> Result<&'a str, Str
 fn props_for_root(root: &str) -> &'static [&'static str] {
     match root {
         "site" => SITE_PROPS,
+        "syslog" => SYSLOG_PROPS,
         "ui-user" => UI_USER_PROPS,
         "ssid-profile" => SSID_PROPS,
         "radio-profile" => RADIO_PROFILE_PROPS,
@@ -341,6 +343,9 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
     }
     if root == "site" {
         return Vec::new();
+    }
+    if root == "syslog" {
+        return if rest.len() == 1 { SYSLOG_PROPS.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
     }
     let props = props_for_root(root);
     if rest.len() == 2 {
@@ -539,6 +544,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
         if tokens.len() <= 1 {
             return match opt {
                 "site" => "Site-wide settings",
+                "syslog" => "Remote syslog-TLS forwarding (enabled, host, port, ca, cert, key, facility)",
                 "ui-user" => "Browser UI user account (password-hash, role, disabled)",
                 "ssid-profile" => "SSID/security/VLAN/tunnel profile",
                 "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
@@ -554,6 +560,11 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "password-hash" => "PBKDF2-SHA256 password hash (pbkdf2-sha256$iterations$salt$hash)",
             "role" => "UI role: viewer, operator or admin",
             "disabled" => "Disable this UI user account",
+            "enabled" => "Enable/disable this feature",
+            "host" => "Remote host",
+            "port" => "TCP port",
+            "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
+            "facility" => "Syslog facility (e.g. local0)",
             "name" => "Name",
             "country" => "Regulatory country code",
             "ssid" => "SSID profile reference or SSID value",

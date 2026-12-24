@@ -52,13 +52,15 @@
 #define BIT(x) (1ULL<<(x))
 
 
+#define WIFICTL_MAX_IFACES 64
+
 struct client_context {
 	FILE *stream;
 	int nl80211_id;
 	struct nl_sock *nls;
 	int if_count;
-	uint32_t if_index[16];
-	uint32_t if_num_sta[16];
+	uint32_t if_index[WIFICTL_MAX_IFACES];
+	uint32_t if_num_sta[WIFICTL_MAX_IFACES];
 };
 
 static int finish_handler(struct nl_msg *msg, void *arg)
@@ -596,6 +598,9 @@ static int list_interface_handler(struct nl_msg *in_msg, void *arg)
 			genlmsg_attrlen(gnlh, 0), NULL);
 
 	if (!tb_msg[NL80211_ATTR_IFINDEX]) {
+		return NL_SKIP;
+	}
+	if (ctx->if_count >= WIFICTL_MAX_IFACES) {
 		return NL_SKIP;
 	}
 	ctx->if_index[ctx->if_count] = nla_get_u32(tb_msg[NL80211_ATTR_IFINDEX]);
