@@ -174,8 +174,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             ssid,
             band,
             vlan,
-            ipv4: str_field("ipv4"),
-            ipv6: str_field("ipv6"),
+            // Address lists (see bindings::record_client_addr): display the
+            // primary (first) address; the full list lives in state.
+            ipv4: crate::bindings::first_client_addr(f.get("ipv4")),
+            ipv6: crate::bindings::first_client_addr(f.get("ipv6")),
             ap,
             owner,
             suite,

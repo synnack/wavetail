@@ -1,0 +1,46 @@
+#ifndef WIFICTL_ARP_SNOOP_PKT_H
+#define WIFICTL_ARP_SNOOP_PKT_H
+
+/* MAC->address binding tables for the controller binding report (tunnel
+ * mode). Sizing rule: 256 associated clients per radio minimum, 768 on a
+ * triple-radio AP, and every client may hold several addresses
+ * (>= 8 ARP/IPv4, >= 32 ND/IPv6). The tables therefore hold one entry per
+ * (MAC, address) pair: 1024 MACs (768 wifi + wired headroom) x 8 v4 and
+ * x 32 v6. Keyed by pair, a full table evicts the least-recently-seen
+ * entry, and a MAC at its per-MAC cap evicts its own oldest address. */
+
+#include <stddef.h>
+#include <time.h>
+
+#define SNOOP_MAX_MACS 1024
+#define SNOOP_MAX_V4_PER_MAC 8
+#define SNOOP_MAX_V6_PER_MAC 32
+#define SNOOP_MAX_V4 (SNOOP_MAX_MACS * SNOOP_MAX_V4_PER_MAC)
+#define SNOOP_MAX_V6 (SNOOP_MAX_MACS * SNOOP_MAX_V6_PER_MAC)
+
+struct snoop_pair {
+	char mac[18];
+	char addr[46]; /* dotted quad or full-form IPv6 */
+	time_t seen;
+};
+
+/* Parse one Ethernet ARP frame into its sender (mac, ip) binding.
+ * Returns 1 for a valid ARP request/reply sender binding, 0 otherwise.
+ * Free of globals so it can be unit-tested standalone. */
+int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
+		    char *ip, int ipsz);
+
+/* Parse one Ethernet + IPv6 + ICMPv6 Neighbor Solicitation / Advertisement
+ * frame into the sender (mac, ipv6) binding. Frames with the unspecified
+ * source address (::, DAD probes) carry no usable binding and yield 0. */
+int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
+		   char *ip6, int ipsz);
+
+/* Insert or refresh a binding in a pair table keyed by (mac, addr):
+ * - an existing pair only refreshes `seen` (DHCP renew / ND refresh),
+ * - a new pair for a MAC at its cap evicts that MAC's oldest entry,
+ * - a new pair into a full table evicts the globally oldest entry. */
+void snoop_record(struct snoop_pair *t, int *n, int max_total, int per_mac,
+		  const char *mac, const char *addr, time_t now);
+
+#endif

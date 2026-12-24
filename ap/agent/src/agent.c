@@ -37,6 +37,7 @@
 #include <libubus.h>
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
+#include "arp_snoop_pkt.h"
 static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
@@ -44,10 +45,11 @@ static void eapol_idle_cb(struct uloop_timeout *timer);
 static void post_assoc(const char *ifname, const char *mac);
 static const char *json_get_string(json_object *obj, const char *key);
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
- * desired-state apply, used by the authorize path below. gtk[] holds the
-* group key delivered by the controller (M2 response) for the driver
-* install — pending the firmware test for whether it is needed at all. */
-static struct { char mac[18]; char ifname[32]; char gtk[33]; int gtk_kid; } g_keyed_map[16];
+ * desired-state apply, used by the authorize path below. The AP holds no
+ * group keys: under RSNA the client protects its group-addressed uplink
+ * with its PTK (RA = BSSID), so group frames arrive via the station WCID
+ * and the AP never sees a GTK-encrypted frame. */
+static struct { char mac[18]; char ifname[32]; } g_keyed_map[16];
 static int g_keyed_n;
 
 /// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
@@ -61,31 +63,11 @@ static void run_authorize(const char *resp)
 	root = json_tokener_parse(resp);
 	if (!root)
 		return;
-	/* Group key delivery (rides the M2 response for keyed BSSes): store
-	 * in the keyed map; the actual nl80211 NEW_KEY install is pending the
-	 * mt7915 firmware test (does it pass up GTK-encrypted frames?). */
-	json_object *gtkobj;
-	if (json_object_object_get_ex(root, "gtk", &gtkobj) &&
-	    json_object_get_type(gtkobj) == json_type_object) {
-		const char *gmac = json_get_string(gtkobj, "bssid");
-		const char *gtk = json_get_string(gtkobj, "gtk");
-		json_object *kido = NULL;
-		int kid = 0;
-		if (json_object_object_get_ex(gtkobj, "key_index", &kido) && kido)
-			kid = json_object_get_int(kido);
-		if (gmac && gtk) {
-			for (int j = 0; j < g_keyed_n; j++) {
-				if (!strcasecmp(g_keyed_map[j].mac, gmac)) {
-					snprintf(g_keyed_map[j].gtk,
-						 sizeof(g_keyed_map[j].gtk), "%s", gtk);
-					g_keyed_map[j].gtk_kid = kid;
-					fprintf(stderr, "gtk stored for %s idx=%d (driver install pending)\n",
-						gmac, kid);
-					break;
-				}
-			}
-		}
-	}
+	/* Group keys are NOT installed here. Under RSNA the client protects
+	 * its group-addressed uplink with its PTK (RA = BSSID, station WCID),
+	 * so the AP never needs the GTK; the GTK/IGTK ride M3 to the clients
+	 * (the GTK KDE is mandatory in M3). The wifictl_group_key ubus method
+	 * stays available as dormant tooling for exotic contexts (mesh/WDS). */
 	if (json_object_object_get_ex(root, "authorize", &arr) &&
 	    json_object_get_type(arr) == json_type_array) {
 		size_t n = json_object_array_length(arr);
@@ -118,7 +100,10 @@ static void run_authorize(const char *resp)
 
 static void post_bfd_state(const char *ip, bool up);
 
-#define MAX_CLIENTS 512
+/* Per-AP client tracking (beacon policy): sized for a triple-radio AP
+ * (3 x 256 associated clients = 768) plus headroom; dual-radio APs simply
+ * never reach the cap. */
+#define MAX_CLIENTS 768
 #define MAX_IFACES 32
 
 struct config {
@@ -1787,65 +1772,119 @@ static bool post_binding(const char *ip, const char *mac)
 		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/binding",
 					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
 		if (resp) {
-			fprintf(stderr, "binding reported %s %s\n", mac, ip);
 			free(resp);
 			return true;
 		}
 	}
+	fprintf(stderr, "binding report failed for %s %s\n", mac, ip);
 	return false;
 }
 
-/* ---- ARP snooping on the client bridge ----
+/* The binding API takes one address per call; a client's full address set
+ * (up to 8 v4 + 32 v6) is a series of posts with the same MAC. */
+static bool post_binding6(const char *ip6, const char *mac)
+{
+	char body[300];
+	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv6\":\"%s\"}", mac, ip6);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return false;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t len = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/binding",
+					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
+		if (resp) {
+			free(resp);
+			return true;
+		}
+	}
+	fprintf(stderr, "binding report failed for %s %s\n", mac, ip6);
+	return false;
+}
+
+/* ---- MAC->address snooping on the client bridge ----
  * The AP L2-bridges client<->controller traffic: it never ARP-resolves its
  * own STAs (proxy replies don't record the asker, transit frames bypass the
  * IP stack), so `ip neigh show dev br100` only ever contains the AP's own
- * peers. The reliable source of MAC->IP is the bridge itself: sniff ARP
- * frames on binding_iface with an AF_PACKET socket and maintain the map. */
+ * peers. The reliable source of MAC->IP is the bridge itself: sniff ARP and
+ * ND frames on binding_iface with kernel-filtered AF_PACKET sockets and
+ * maintain per-address binding tables (see arp_snoop_pkt.h for the sizing
+ * rule: 256 clients/radio minimum, 8 IPv4 + 32 IPv6 addresses per client).
+ * Every binding is reported each cycle: the controller's entries carry a 1h
+ * TTL, so a quiet client must be re-announced or its binding ages out. */
 
-#define ARP_MAX_ENTRIES 64
-struct arp_entry { char mac[18]; char ip[46]; time_t seen; };
+static struct snoop_pair g_v4_snoop[SNOOP_MAX_V4];
+static int g_v4_snoop_n;
+static struct snoop_pair g_v6_snoop[SNOOP_MAX_V6];
+static int g_v6_snoop_n;
 static struct uloop_timeout bindings_fast_timer;
-static struct arp_entry g_arp_snoop[ARP_MAX_ENTRIES];
-static int g_arp_snoop_n;
 static int g_arp_fd = -1;
+static int g_nd_fd = -1;
 static struct uloop_fd g_arp_ufd;
+static struct uloop_fd g_nd_ufd;
+static int g_snoop_announced;
+
+/* Kernel filter: IPv6 + ICMPv6, any type (we validate 135/136 in
+ * nd_parse_frame; the socket-level filter just keeps the noise down). */
+static const struct sock_filter nd_bpf[] = {
+	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 3),
+	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 20),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 1),
+	BPF_STMT(BPF_RET | BPF_K, 0xffff),
+	BPF_STMT(BPF_RET | BPF_K, 0),
+};
+static const unsigned int nd_bpf_len = sizeof(nd_bpf) / sizeof(nd_bpf[0]);
 
 /* Parse an Ethernet ARP frame; record sender protocol/hardware addr. */
 static void arp_snoop_frame(const unsigned char *buf, int n)
 {
-	// eth: dst(6) src(6) type(2); ARP: htype(2) ptype(2) hlen(1) plen(1)
-	// oper(2) sha(6) spa(4) tha(6) tpa(4)
-	if (n < 14 + 28) return;
-	if (buf[12] != 0x08 || buf[13] != 0x06) return;
-	if (buf[14 + 2] != 0x08 || buf[14 + 3] != 0x00) return; // IPv4 in ptype
-	unsigned char hlen = buf[14 + 4], plen = buf[14 + 5];
-	if (hlen != 6 || plen != 4) return;
-	unsigned short oper = (unsigned short)((buf[14 + 6] << 8) | buf[14 + 7]);
-	// record sender bindings from requests AND replies
-	const unsigned char *sha = buf + 14 + 8;
-	const unsigned char *spa = buf + 14 + 8 + 6;
-	if (oper != 1 && oper != 2) return;
+	char mac[18], addr[46];
+	if (!arp_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
+	if (ip_excluded(addr)) return;
+	snoop_record(g_v4_snoop, &g_v4_snoop_n, SNOOP_MAX_V4, SNOOP_MAX_V4_PER_MAC,
+		     mac, addr, time(NULL));
+}
 
-	char mac[18], ip[46];
-	snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
-		 sha[0], sha[1], sha[2], sha[3], sha[4], sha[5]);
-	snprintf(ip, sizeof(ip), "%u.%u.%u.%u", spa[0], spa[1], spa[2], spa[3]);
-	if (ip_excluded(ip)) return;
+/* Parse an Ethernet IPv6 NS/NA frame; record sender MAC + source address. */
+static void nd_snoop_frame(const unsigned char *buf, int n)
+{
+	char mac[18], addr[46];
+	if (!nd_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
+	snoop_record(g_v6_snoop, &g_v6_snoop_n, SNOOP_MAX_V6, SNOOP_MAX_V6_PER_MAC,
+		     mac, addr, time(NULL));
+}
 
-	time_t now = time(NULL);
-	for (int i = 0; i < g_arp_snoop_n; i++) {
-		if (!strcmp(g_arp_snoop[i].mac, mac)) {
-			snprintf(g_arp_snoop[i].ip, sizeof(g_arp_snoop[i].ip), "%s", ip);
-			g_arp_snoop[i].seen = now;
-			return;
-		}
+/* Open an AF_PACKET socket on binding_iface with an explicit kernel filter
+ * (rule 10: never a generic unfiltered socket). */
+static int open_packet_socket(struct uloop_fd *ufd, uloop_fd_handler cb,
+			      int ethertype, const struct sock_filter *filter,
+			      unsigned int filter_len)
+{
+	int fd = socket(AF_PACKET, SOCK_RAW, htons(ethertype));
+	if (fd < 0) return -1;
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", g_cfg.binding_iface);
+	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) { close(fd); return -1; }
+	if (filter && setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, filter,
+				 sizeof(*filter) * filter_len) < 0) {
+		/* Unfiltered would be worse than nothing: fail closed. */
+		close(fd);
+		return -1;
 	}
-	if (g_arp_snoop_n < ARP_MAX_ENTRIES) {
-		struct arp_entry *e = &g_arp_snoop[g_arp_snoop_n++];
-		snprintf(e->mac, sizeof(e->mac), "%s", mac);
-		snprintf(e->ip, sizeof(e->ip), "%s", ip);
-		e->seen = now;
+	struct sockaddr_ll sll;
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_ifindex = ifr.ifr_ifindex;
+	sll.sll_protocol = htons(ethertype);
+	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		close(fd);
+		return -1;
 	}
+	ufd->cb = cb;
+	ufd->fd = fd;
+	uloop_fd_add(ufd, ULOOP_READ);
+	return fd;
 }
 
 static void arp_fd_cb(struct uloop_fd *u, unsigned int events)
@@ -1859,28 +1898,28 @@ static void arp_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
+static void nd_fd_cb(struct uloop_fd *u, unsigned int events)
+{
+	(void)u; (void)events;
+	unsigned char buf[1600];
+	for (int i = 0; i < 64; i++) {
+		int n = (int)recv(g_nd_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n <= 0) break;
+		nd_snoop_frame(buf, n);
+	}
+}
+
 static void arp_snoop_start(void)
 {
-	if (g_arp_fd >= 0) return;
 	if (!g_cfg.binding_iface || !*g_cfg.binding_iface) return;
-	g_arp_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
-	if (g_arp_fd < 0) return;
-	struct ifreq ifr;
-	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", g_cfg.binding_iface);
-	if (ioctl(g_arp_fd, SIOCGIFINDEX, &ifr) < 0) { close(g_arp_fd); g_arp_fd = -1; return; }
-	struct sockaddr_ll sll;
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_ifindex = ifr.ifr_ifindex;
-	sll.sll_protocol = htons(ETH_P_ARP);
-	if (bind(g_arp_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-		close(g_arp_fd); g_arp_fd = -1; return;
+	if (g_arp_fd < 0)
+		g_arp_fd = open_packet_socket(&g_arp_ufd, arp_fd_cb, ETH_P_ARP, NULL, 0);
+	if (g_nd_fd < 0)
+		g_nd_fd = open_packet_socket(&g_nd_ufd, nd_fd_cb, ETH_P_IPV6, nd_bpf, nd_bpf_len);
+	if (g_arp_fd >= 0 && g_nd_fd >= 0 && !g_snoop_announced) {
+		g_snoop_announced = 1;
+		fprintf(stderr, "arp/nd snooper bound to %s\n", g_cfg.binding_iface);
 	}
-	g_arp_ufd.cb = arp_fd_cb;
-	g_arp_ufd.fd = g_arp_fd;
-	uloop_fd_add(&g_arp_ufd, ULOOP_READ);
-	fprintf(stderr, "arp snooper bound to %s\n", g_cfg.binding_iface);
 }
 
 
@@ -2364,14 +2403,19 @@ static void poll_bindings(void)
 	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
 		return;
 	arp_snoop_start();
-	// Post bindings learned from ARP snooping on the bridge (authoritative:
-	// every client ARP that traverses the AP is seen here). Refresh each
-	// entry at most once per poll cycle, or immediately after an
-	// association event (g_bindings_dirty set by sta_authorized).
+	// Post every learned binding (each address gets its own call — the
+	// controller keeps an address list per client). Entries older than an
+	// hour are stale: the client is gone, stop re-announcing it. The
+	// controller expires entries after 1h, so quiet clients must still be
+	// re-posted on every cycle while they keep ARPing/NDing.
 	time_t now = time(NULL);
-	for (int i = 0; i < g_arp_snoop_n; i++) {
-		if (now - g_arp_snoop[i].seen > 3600) continue; // stale entry
-		post_binding(g_arp_snoop[i].ip, g_arp_snoop[i].mac);
+	for (int i = 0; i < g_v4_snoop_n; i++) {
+		if (now - g_v4_snoop[i].seen > 3600) continue; // stale entry
+		post_binding(g_v4_snoop[i].addr, g_v4_snoop[i].mac);
+	}
+	for (int i = 0; i < g_v6_snoop_n; i++) {
+		if (now - g_v6_snoop[i].seen > 3600) continue; // stale entry
+		post_binding6(g_v6_snoop[i].addr, g_v6_snoop[i].mac);
 	}
 	g_bindings_dirty = 0;
 }
@@ -2540,6 +2584,13 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				sec, sec, sec, sec, sec, sec);
 		}
 		(void)system(cmd);
+		/* Clear any RADIUS/DAS options a previous profile on this slot
+		 * may have left: hostapd validates DAS/Address syntax per-BSS
+		 * and one stale entry fails the whole phy config. */
+		snprintf(cmd, sizeof(cmd),
+			"for opt in auth_server auth_port auth_secret acct_server acct_port acct_secret dae_client dae_port dae_secret; do "
+			"uci -q delete wireless.%s.$opt; done", sec);
+		(void)system(cmd);
 		if (auth_server && *auth_server && safe_value(auth_server) &&
 		    (!auth_port || safe_value(auth_port)) &&
 		    (!auth_secret || safe_value(auth_secret))) {
@@ -2680,23 +2731,35 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		fprintf(stderr, "ERROR: cannot open wifictl_keyed_bssids param (keyed hostapd patch/driver missing?)\n");
 	}
 	/* Tell the controller which BSSes are controller-keyed (ifname -> BSS
-	 * MAC): it triggers M1 on association and builds M3 on verified M2. */
-	for (int j = 0; j < nkeyed; j++) {
-		char mac[32], body[160];
-		if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
-			continue;
-		int n = snprintf(body, sizeof(body), "[{\"ifname\":\"%s\",\"mac\":\"%s\"}]",
-				 keyed_ifnames[j], mac);
-		if (n <= 0 || n >= (int)sizeof(body))
-			continue;
-		for (int c = 0; c < g_cfg.controller_count; c++) {
-			size_t rlen = 0;
-			char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/keyed",
-						   body, (size_t)n, g_cfg.cert, g_cfg.key,
-						   g_cfg.ca, &rlen);
-			if (resp) {
-				free(resp);
+	 * MAC): it triggers M1 on association and builds M3 on verified M2.
+	 * One POST with the full list: the server replaces the whole per-AP
+	 * map, so per-BSS posts would leave only the last BSS registered. */
+	{
+		char body[1024];
+		int off = 0;
+		off += snprintf(body + off, sizeof(body) - (size_t)off, "[");
+		for (int j = 0; j < nkeyed && off < (int)sizeof(body); j++) {
+			char mac[32];
+			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
+				continue;
+			int n = snprintf(body + off, sizeof(body) - (size_t)off,
+					 "%s{\"ifname\":\"%s\",\"mac\":\"%s\"}",
+					 j ? "," : "", keyed_ifnames[j], mac);
+			if (n <= 0 || n >= (int)sizeof(body) - off)
 				break;
+			off += n;
+		}
+		if (nkeyed > 0 && off < (int)sizeof(body)) {
+			off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
+			for (int c = 0; c < g_cfg.controller_count && off < (int)sizeof(body); c++) {
+				size_t rlen = 0;
+				char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/keyed",
+							   body, (size_t)off, g_cfg.cert, g_cfg.key,
+							   g_cfg.ca, &rlen);
+				if (resp) {
+					free(resp);
+					break;
+				}
 			}
 		}
 	}

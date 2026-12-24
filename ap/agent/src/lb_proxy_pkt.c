@@ -1,4 +1,5 @@
 #include "lb_proxy_pkt.h"
+#include "arp_snoop_pkt.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -105,7 +106,7 @@ static struct lb_binding *find_or_alloc(struct lb_table *t, int family,
 	return b;
 }
 
-#define LB_MAX_V6_PER_MAC 8
+#define LB_MAX_V6_PER_MAC SNOOP_MAX_V6_PER_MAC
 
 static bool ipv6_iid_is_eui64(const uint8_t ip6[16])
 {

@@ -455,7 +455,8 @@ int main(void)
 	assert(lb_lookup_v6(&t2, priv6, later) != NULL);
 	assert(!memcmp(lb_lookup_v6(&t2, priv6, later)->mac, client2_mac, 6));
 
-	/* Per-MAC IPv6 cap: one client cannot fill the binding table. */
+	/* Per-MAC IPv6 cap: one client cannot fill the binding table.
+	 * The sizing rule allows up to 32 ND entries per client. */
 	uint8_t v6tmp[16];
 	for (int i = 0; i < 40; i++) {
 		memset(v6tmp, 0, sizeof(v6tmp));
@@ -469,7 +470,7 @@ int main(void)
 		if (t.entries[i].family == AF_INET6 &&
 		    !memcmp(t.entries[i].mac, client_mac, 6))
 			per_mac++;
-	assert(per_mac <= 8);
+	assert(per_mac <= SNOOP_MAX_V6_PER_MAC);
 
 	/* Binding expiry. */
 	lb_prune_bindings(&t, now + LB_BINDING_TTL_S + 1);

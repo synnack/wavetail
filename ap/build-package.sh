@@ -8,7 +8,7 @@ sdk="${2:?usage: $0 <telemetry|agent> /path/to/openwrt-sdk}"
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 case "$pkg" in
   telemetry) name=wifictl-telemetry; conf=telemetry.conf; set -- "$root/ap/telemetry/src/node_exp.c"; libs="-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include -I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include/libnl3" ;;
-  agent) name=wifictl-agent; conf=agent.conf; set -- "$root/ap/agent/src/agent.c" "$root/ap/agent/src/lb_proxy_agent.c" "$root/ap/agent/src/lb_proxy_pkt.c"; libs="-lubus -lubox -lssl -lcrypto -ljson-c"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
+  agent) name=wifictl-agent; conf=agent.conf; set -- "$root/ap/agent/src/agent.c" "$root/ap/agent/src/lb_proxy_agent.c" "$root/ap/agent/src/lb_proxy_pkt.c" "$root/ap/agent/src/arp_snoop_pkt.c"; libs="-lubus -lubox -lssl -lcrypto -ljson-c"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
   *) echo "unknown package: $pkg" >&2; exit 2 ;;
 esac
 

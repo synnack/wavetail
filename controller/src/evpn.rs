@@ -211,8 +211,23 @@ pub fn plan_from_store(
         let vlan = fields.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok());
         let mut ips = Vec::new();
         for f in ["ipv4", "ipv6"] {
-            if let Some(ip) = fields.get(f).and_then(|v| v.as_str()).and_then(|s| s.parse::<IpAddr>().ok()) {
-                ips.push(ip);
+            // The field is an address list (legacy: a single string).
+            match fields.get(f) {
+                Some(serde_json::Value::String(s)) => {
+                    if let Ok(ip) = s.parse::<IpAddr>() {
+                        ips.push(ip);
+                    }
+                }
+                Some(serde_json::Value::Array(a)) => {
+                    for v in a {
+                        if let Some(s) = v.as_str() {
+                            if let Ok(ip) = s.parse::<IpAddr>() {
+                                ips.push(ip);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let Some(attachment) = choose_attachment(&aps, &owner, &ap) else {
@@ -629,6 +644,28 @@ mod tests {
         let c1 = plan_from_store(&store, "controller1", 0, &[]);
         assert!(c1.routes.is_empty());
         assert_eq!(c1.withdraw, vec!["02:00:00:00:00:01".to_string()]);
+    }
+
+    #[test]
+    fn address_lists_carry_every_client_ip_into_the_route() {
+        // A client with several addresses (sizing rule: >= 8 v4 + >= 32 v6)
+        // must produce one Type-2 route covering all of them, from both the
+        // array form and the legacy single-string form.
+        let store = base_store();
+        field(&store, "02:00:00:00:00:01", "ipv4",
+              serde_json::json!(["10.0.0.10", "10.0.0.11"]));
+        field(&store, "02:00:00:00:00:01", "ipv6",
+              serde_json::json!(["2001:db8::10", "2001:db8::11"]));
+        let plan = plan_from_store(&store, "controller0", 0, &[]);
+        assert_eq!(plan.routes.len(), 1);
+        let ips: Vec<String> = plan.routes[0].ips.iter().map(|i| i.to_string()).collect();
+        assert_eq!(ips, vec!["10.0.0.10", "10.0.0.11", "2001:db8::10", "2001:db8::11"]);
+
+        // Legacy single-string values keep working.
+        let store2 = base_store();
+        field(&store2, "02:00:00:00:00:01", "ipv4", serde_json::json!("10.0.0.10"));
+        let plan2 = plan_from_store(&store2, "controller0", 0, &[]);
+        assert_eq!(plan2.routes[0].ips.len(), 1);
     }
 
     #[test]

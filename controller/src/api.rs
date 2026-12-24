@@ -476,10 +476,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 let Ok(ip) = IpAddr::from_str(v4) else {
                     return error_response("400 Bad Request", "invalid ipv4");
                 };
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "ipv4".into() },
-                    serde_json::json!(ip.to_string()),
-                    expires,
+                crate::bindings::record_client_addr(
+                    store, &req.mac, "ipv4", &ip.to_string(), expires,
                 );
                 let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv4".into() };
                 if store.get(&first_key, now_ms()).is_none() {
@@ -491,10 +489,8 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 let Ok(ip) = IpAddr::from_str(v6) else {
                     return error_response("400 Bad Request", "invalid ipv6");
                 };
-                store.set_local(
-                    StateKey::UserField { client: req.mac.clone(), field: "ipv6".into() },
-                    serde_json::json!(ip.to_string()),
-                    expires,
+                crate::bindings::record_client_addr(
+                    store, &req.mac, "ipv6", &ip.to_string(), expires,
                 );
                 let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv6".into() };
                 if store.get(&first_key, now_ms()).is_none() {
@@ -667,18 +663,17 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
             let mut m1_sent = false;
             if let (Some(iface), Ok(client_mac)) = (&req.iface, crate::ha::parse_mac(&req.mac)) {
-                m1_sent = crate::ptk::handle_assoc_keyed(
-                    &store,
-                    cn,
-                    &client_mac,
-                    iface,
-                    now_ms(),
-                )
-                .map(|f| {
-                    crate::dataplane::send_raw_client_frame(f);
-                    true
-                })
-                .unwrap_or(false);
+                match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now_ms()) {
+                    Some(f) => {
+                        crate::dataplane::send_raw_client_frame(f);
+                        m1_sent = true;
+                        eprintln!(
+                            "keyed: {} on {iface} ({cn}): M1/identity injected",
+                            req.mac
+                        );
+                    }
+                    None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
+                }
             }
             response(
                 "200 OK",

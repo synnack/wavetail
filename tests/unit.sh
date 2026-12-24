@@ -9,6 +9,11 @@ trap 'rm -f "$lb_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
   ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
 "$lb_tmp"
+arp_tmp="/tmp/opencode/wifictl-arp-snoop-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \
+  ap/agent/tests/arp_snoop_test.c ap/agent/src/arp_snoop_pkt.c
+"$arp_tmp"
 echo "== Floorplan import worker tests =="
 if [ -x /opt/wifictl-floorplan-venv/bin/python ]; then
   /opt/wifictl-floorplan-venv/bin/python controller/worker/test_worker.py

@@ -7,6 +7,51 @@
 
 use std::net::IpAddr;
 
+/// Address-list caps per client: a client may hold several addresses
+/// (sizing rule: >= 8 IPv4, >= 32 IPv6, even at 768 clients per AP).
+pub const MAX_V4_PER_CLIENT: usize = 8;
+pub const MAX_V6_PER_CLIENT: usize = 32;
+
+/// Store a client address under `field` ("ipv4"/"ipv6") as a JSON array:
+/// append + dedupe, evicting the oldest entry beyond the per-family cap.
+/// Accepts the legacy single-string form on read. Used by the agent binding
+/// endpoint, the kernel-neigh sync and the CLI binding-add so every writer
+/// shares one shape.
+pub fn record_client_addr(
+    store: &crate::StateStore,
+    mac: &str,
+    field: &str,
+    addr: &str,
+    expires: Option<u64>,
+) {
+    let cap = if field == "ipv6" { MAX_V6_PER_CLIENT } else { MAX_V4_PER_CLIENT };
+    let key = crate::StateKey::UserField { client: mac.to_string(), field: field.to_string() };
+    let mut list: Vec<String> = match store.get(&key, crate::now_ms()) {
+        Some(serde_json::Value::Array(a)) => {
+            a.into_iter().filter_map(|v| v.as_str().map(String::from)).collect()
+        }
+        Some(serde_json::Value::String(s)) => vec![s],
+        _ => Vec::new(),
+    };
+    if !list.iter().any(|x| x == addr) {
+        if list.len() >= cap {
+            list.remove(0); // oldest by insertion order
+        }
+        list.push(addr.to_string());
+    }
+    store.set_local(key, serde_json::to_value(list).unwrap_or_default(), expires);
+}
+
+/// First address of a (possibly legacy single-string) client field — what
+/// the user table and UI display.
+pub fn first_client_addr(v: Option<&serde_json::Value>) -> Option<String> {
+    match v? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(a) => a.first().and_then(|x| x.as_str()).map(String::from),
+        _ => None,
+    }
+}
+
 /// Learn MAC->IP bindings from the kernel neighbor table on vxlan100 and
 /// upsert them into the user table (client = MAC). Entries get a TTL
 /// (1h) so stale clients age out naturally.
@@ -48,12 +93,46 @@ fn sync_neigh_bindings_blocking(store: &crate::StateStore) {
             continue;
         }
         let expires = Some(now + 3_600_000);
-        store.set_local(
-            crate::StateKey::UserField { client: mac, field: "ipv4".into() },
-            serde_json::json!(ip),
-            expires,
-        );
+        record_client_addr(store, &mac, "ipv4", &ip, expires);
     }
+}
+
+#[test]
+fn record_client_addr_keeps_a_capped_address_list_per_client() {
+    let store = crate::StateStore::new("bindings-test");
+    // Fill the v4 cap: the oldest (first-inserted) drops, newest kept.
+    for i in 0..10 {
+        record_client_addr(&store, "02:00:00:00:00:01", "ipv4", &format!("10.0.0.{i}"), None);
+    }
+    let v = store
+        .get(&crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv4".into() }, crate::now_ms())
+        .unwrap();
+    let list: Vec<String> = v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    assert_eq!(list.len(), crate::bindings::MAX_V4_PER_CLIENT, "{list:?}");
+    assert_eq!(list.last().map(String::as_str), Some("10.0.0.9"), "newest address kept: {list:?}");
+    assert!(!list.contains(&"10.0.0.0".to_string()), "oldest evicted: {list:?}");
+
+    // Re-recording an existing address must not grow the list.
+    record_client_addr(&store, "02:00:00:00:00:01", "ipv4", "10.0.0.9", None);
+    let v = store
+        .get(&crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv4".into() }, crate::now_ms())
+        .unwrap();
+    assert_eq!(v.as_array().unwrap().len(), crate::bindings::MAX_V4_PER_CLIENT);
+
+    // v6 has its own, larger cap.
+    for i in 0..40 {
+        record_client_addr(&store, "02:00:00:00:00:01", "ipv6", &format!("2001:db8::{i:x}"), None);
+    }
+    let v6 = store
+        .get(&crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv6".into() }, crate::now_ms())
+        .unwrap();
+    assert_eq!(v6.as_array().unwrap().len(), crate::bindings::MAX_V6_PER_CLIENT);
+
+    // The user table displays the primary address of the list.
+    let rows = crate::users::build_users(&store, crate::now_ms());
+    let row = rows.iter().find(|u| u.mac == "02:00:00:00:00:01").expect("row exists");
+    assert_eq!(row.ipv4.as_deref(), Some("10.0.0.2"), "first surviving address shown");
+    assert_eq!(row.ipv6.as_deref(), Some("2001:db8::8"));
 }
 
 #[test]
@@ -674,4 +753,25 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(ui_server_src.contains("\"/ui.css\"") && ui_server_src.contains("\"/ui.js\""), "external UI assets missing");
     assert!(!ui_html.contains("onclick=") && !ui_html.contains("style="), "inline UI styles/handlers must not remain");
     assert!(ui_html.contains("/ui.css") && ui_html.contains("/ui.js"), "external UI assets not referenced");
+}
+
+#[test]
+fn binding_snoop_module_is_sized_for_per_radio_scale() {
+    // Sizing rule: 256 clients/radio minimum, >= 8 v4 + >= 32 v6 addresses
+    // per client, so a triple-radio AP (768 clients) never drops entries
+    // before its per-MAC caps are reached.
+    let h = include_str!("../../ap/agent/src/arp_snoop_pkt.h");
+    for marker in [
+        "#define SNOOP_MAX_MACS 1024",
+        "#define SNOOP_MAX_V4_PER_MAC 8",
+        "#define SNOOP_MAX_V6_PER_MAC 32",
+    ] {
+        assert!(h.contains(marker), "snoop sizing missing: {marker}");
+    }
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("#define MAX_CLIENTS 768"), "agent per-AP client cap must cover a triple-radio AP");
+    assert!(agent.contains("nd_parse_frame"), "agent must learn IPv6 bindings via ND");
+    assert!(agent.contains("post_binding6"), "agent must report IPv6 bindings");
+    let lb = include_str!("../../ap/agent/src/lb_proxy_pkt.h");
+    assert!(lb.contains("SNOOP_MAX_V4_PER_MAC"), "local-breakout table must share the sizing rule");
 }
