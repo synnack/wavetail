@@ -369,15 +369,17 @@ function lineChart(el, pts, color) {
   el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-pad)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
 }
 
-function lineChartMulti(el, series, unitFmt) {
+function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const pts = series.flatMap(s => s.points || []);
   if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=170,pad=74;
+  const w=760,h=190,pad=74;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
   const xs = t => pad + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-2*pad);
   const vals = pts.map(p=>p.value);
-  let max = Math.max(0, ...vals), min = Math.min(0, ...vals);
-  if (max === min) max = 1;
+  let max = Math.max(...vals), min = Math.min(...vals);
+  if (includeZero) { max = Math.max(0, max); min = Math.min(0, min); }
+  if (max === min) { max += 1; min -= 1; }
+  if (!includeZero) { const padv = (max - min) * 0.12; max += padv; min -= padv; }
   const span = max - min;
   const ys = v => pad + (max - v) / span * (h - 2*pad);
   const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = pad + t*(h-2*pad); const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
@@ -420,7 +422,7 @@ async function openAp(name) {
       {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
     ], fmtBpsAxis);
     const radioSeries = (arr, transform) => (arr || []).map((s,i) => ({label:s.device, color:PALETTE[i % PALETTE.length], points:(s.points||[]).map(p=>({t_ms:p.t_ms, value: transform ? transform(p.value) : p.value}))}));
-    lineChartMulti($('ap-chart-noise'), radioSeries(d.noise_series), v => v.toFixed(0) + ' dBm');
+    lineChartMulti($('ap-chart-noise'), radioSeries(d.noise_series), v => v.toFixed(0) + ' dBm', false);
     lineChartMulti($('ap-chart-airtime'), radioSeries(d.airtime_series), v => v.toFixed(0) + '%');
     lineChartMulti($('ap-chart-clients'), [{label:'clients', color:'#0b6bcb', points:(d.clients_series||[]).map(p=>({t_ms:p.t_ms, value:p.value}))}], v => v.toFixed(0));
     table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
