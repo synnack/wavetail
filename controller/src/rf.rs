@@ -841,6 +841,10 @@ pub struct RfSimulation {
     pub floor: String,
     pub band: String,
     pub frequency_mhz: f64,
+    /// Numerical field model used for the per-floor solve.
+    pub method: String,
+    /// Total BiCGSTAB iterations across all AP solves.
+    pub solver_iterations: usize,
     pub step_m: f64,
     pub cols: usize,
     pub rows: usize,
@@ -903,6 +907,257 @@ fn fspl_db(distance_m: f64, freq_hz: f64) -> f64 {
     20.0 * d.log10() + 20.0 * f_mhz.log10() - 27.55
 }
 
+
+// ---------------------------------------------------------------------------
+// 2D frequency-domain Helmholtz solver (per floor)
+// ---------------------------------------------------------------------------
+
+fn complex_material_n(mat: &Material, freq_hz: f64) -> Cx {
+    let omega = 2.0 * PI * freq_hz;
+    let eps_im = mat.epsilon_r * mat.loss_tangent + mat.conductivity_s_per_m / (omega * EPS0);
+    Cx::new(mat.epsilon_r, -eps_im).sqrt()
+}
+
+/// Excess complex refractive index per unit cell thickness contributed by a
+/// wall profile, scaled so the integrated optical path/attenuation across a
+/// cell equals the sum of its material layers.
+fn wall_excess_index(
+    wall: &Wall,
+    fp: &Floorplan,
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    freq_hz: f64,
+    h: f64,
+) -> Cx {
+    let k0 = 2.0 * PI * freq_hz / C0;
+    if let Some(db) = wall.attenuation_db {
+        let alpha = db.max(0.0) * 10.0f64.ln() / (20.0 * k0 * h);
+        return Cx::new(0.0, -alpha);
+    }
+    let pname = wall.profile.as_deref().or(fp.default_wall_profile.as_deref());
+    let Some(name) = pname else { return Cx::new(0.0, 0.0) };
+    let Some(profile) = profiles.get(name) else { return Cx::new(0.0, 0.0) };
+    let mut excess = Cx::new(0.0, 0.0);
+    for layer in &profile.layers {
+        let Some(mat) = materials.get(&layer.material) else { continue };
+        if layer.thickness_m <= 0.0 { continue; }
+        let n = complex_material_n(mat, freq_hz);
+        // replace a layer of free space (n=1) with the material
+        excess = excess.add(n.sub(Cx::new(1.0, 0.0)).scale(layer.thickness_m / h));
+    }
+    excess
+}
+
+fn point_segment_distance(px: f64, py: f64, a: Point2, b: Point2) -> f64 {
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let wx = px - a.x;
+    let wy = py - a.y;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-12 {
+        return (wx * wx + wy * wy).sqrt();
+    }
+    let t = ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0);
+    let cx = a.x + t * vx;
+    let cy = a.y + t * vy;
+    ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+}
+
+fn build_eps_grid(
+    cols: usize,
+    rows: usize,
+    h: f64,
+    freq_hz: f64,
+    fp: &Floorplan,
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    include_walls: bool,
+) -> Vec<Cx> {
+    let k0 = 2.0 * PI * freq_hz / C0;
+    let mut eps = vec![Cx::new(1.0, 0.0); cols * rows];
+    if include_walls {
+        for row in 0..rows {
+            for col in 0..cols {
+                let cx = (col as f64 + 0.5) * h;
+                let cy = (row as f64 + 0.5) * h;
+                let mut n_cell = Cx::new(1.0, 0.0);
+                for w in &fp.walls {
+                    if point_segment_distance(cx, cy, w.start, w.end) <= h * 0.75 {
+                        n_cell = n_cell.add(wall_excess_index(w, fp, profiles, materials, freq_hz, h));
+                    }
+                }
+                eps[row * cols + col] = n_cell.mul(n_cell);
+            }
+        }
+    }
+    // Absorbing sponge layer at the domain boundary (damps outgoing waves).
+    for row in 0..rows {
+        for col in 0..cols {
+            let edge = col.min(cols.saturating_sub(1).saturating_sub(col))
+                .min(row.min(rows.saturating_sub(1).saturating_sub(row)));
+            if edge < 4 {
+                let d = ((4 - edge) as f64 / 4.0) * 0.8;
+                let idx = row * cols + col;
+                eps[idx] = eps[idx].mul(Cx::new(1.0, -d));
+            }
+        }
+    }
+    let _ = k0;
+    eps
+}
+
+fn cmul(a: Cx, b: Cx) -> Cx { a.mul(b) }
+fn cadd(a: Cx, b: Cx) -> Cx { a.add(b) }
+fn csub(a: Cx, b: Cx) -> Cx { a.sub(b) }
+
+fn matvec_helmholtz(
+    eps: &[Cx],
+    k0h2: f64,
+    cols: usize,
+    rows: usize,
+    x: &[Cx],
+    out: &mut [Cx],
+) {
+    let n = cols * rows;
+    for idx in 0..n {
+        let col = idx % cols;
+        let row = idx / cols;
+        let mut v = Cx::new(-4.0, 0.0).add(eps[idx].scale(k0h2)).mul(x[idx]);
+        if col > 0 { v = v.add(x[idx - 1]); }
+        if col + 1 < cols { v = v.add(x[idx + 1]); }
+        if row > 0 { v = v.add(x[idx - cols]); }
+        if row + 1 < rows { v = v.add(x[idx + cols]); }
+        out[idx] = v;
+    }
+}
+
+fn dot_herm(a: &[Cx], b: &[Cx]) -> Cx {
+    let mut s = Cx::new(0.0, 0.0);
+    for (x, y) in a.iter().zip(b.iter()) {
+        s = s.add(Cx::new(x.re, -x.im).mul(*y));
+    }
+    s
+}
+
+fn norm(a: &[Cx]) -> f64 {
+    a.iter().map(|x| x.abs2()).sum::<f64>().sqrt()
+}
+
+fn apply_diag_inv(a: &[Cx], inv: &[Cx], out: &mut [Cx]) {
+    for i in 0..a.len() { out[i] = a[i].mul(inv[i]); }
+}
+
+/// Solve (∇² + k0² ε) E = source on a 2D finite-difference grid using
+/// BiCGSTAB with a Jacobi preconditioner. Returns (field, iterations).
+fn solve_helmholtz_2d(
+    eps: &[Cx],
+    k0h2: f64,
+    cols: usize,
+    rows: usize,
+    source: usize,
+) -> Result<(Vec<Cx>, usize), String> {
+    let n = cols * rows;
+    if n == 0 || source >= n { return Err("invalid Helmholtz grid/source".into()); }
+    let mut b = vec![Cx::new(0.0, 0.0); n];
+    b[source] = Cx::new(1.0, 0.0);
+    let inv_diag: Vec<Cx> = (0..n).map(|i| {
+        let d = Cx::new(-4.0, 0.0).add(eps[i].scale(k0h2));
+        if d.abs2() < 1e-18 { Cx::new(1.0, 0.0) } else { Cx::new(1.0, 0.0).div(d) }
+    }).collect();
+    let mut x = vec![Cx::new(0.0, 0.0); n];
+    let mut r = b.clone();
+    let r_hat = r.clone();
+    let mut p = vec![Cx::new(0.0, 0.0); n];
+    let mut v = vec![Cx::new(0.0, 0.0); n];
+    let mut phat = vec![Cx::new(0.0, 0.0); n];
+    let mut s = vec![Cx::new(0.0, 0.0); n];
+    let mut shat = vec![Cx::new(0.0, 0.0); n];
+    let mut t = vec![Cx::new(0.0, 0.0); n];
+    let bnorm = norm(&b).max(1e-12);
+    let tol = bnorm * 1e-5;
+    let max_iter = 1200usize;
+    let mut rho_old = Cx::new(1.0, 0.0);
+    let mut alpha = Cx::new(1.0, 0.0);
+    let mut omega = Cx::new(1.0, 0.0);
+    let mut iter = 0usize;
+    while iter < max_iter {
+        iter += 1;
+        let rho = dot_herm(&r_hat, &r);
+        if rho.abs2() < 1e-30 { break; }
+        let beta = rho.div(rho_old).mul(alpha.div(omega));
+        // p = r + beta * (p - omega * v)
+        for i in 0..n {
+            p[i] = r[i].add(beta.mul(p[i].sub(omega.mul(v[i]))));
+        }
+        apply_diag_inv(&p, &inv_diag, &mut phat);
+        matvec_helmholtz(eps, k0h2, cols, rows, &phat, &mut v);
+        let denom = dot_herm(&r_hat, &v);
+        if denom.abs2() < 1e-30 { break; }
+        alpha = rho.div(denom);
+        for i in 0..n { s[i] = r[i].sub(alpha.mul(v[i])); }
+        if norm(&s) <= tol {
+            for i in 0..n { x[i] = x[i].add(alpha.mul(phat[i])); }
+            return Ok((x, iter));
+        }
+        apply_diag_inv(&s, &inv_diag, &mut shat);
+        matvec_helmholtz(eps, k0h2, cols, rows, &shat, &mut t);
+        let tt = dot_herm(&t, &t);
+        if tt.abs2() < 1e-30 { break; }
+        omega = dot_herm(&t, &s).div(tt);
+        for i in 0..n {
+            x[i] = x[i].add(alpha.mul(phat[i])).add(omega.mul(shat[i]));
+            r[i] = s[i].sub(omega.mul(t[i]));
+        }
+        if norm(&r) <= tol { break; }
+        rho_old = rho;
+    }
+    if norm(&r) > bnorm * 1e-2 {
+        return Err(format!("Helmholtz solver did not converge (residual {:.3e})", norm(&r) / bnorm));
+    }
+    Ok((x, iter))
+}
+
+fn helmholtz_signals_for_ap(
+    fp: &Floorplan,
+    cols: usize,
+    rows: usize,
+    h: f64,
+    freq_hz: f64,
+    ap: &ApRfInput,
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+) -> Result<(Vec<f64>, usize), String> {
+    let k0 = 2.0 * PI * freq_hz / C0;
+    let k0h2 = k0 * k0 * h * h;
+    let col = ((ap.x / h).floor() as isize).clamp(1, cols as isize - 2) as usize;
+    let row = ((ap.y / h).floor() as isize).clamp(1, rows as isize - 2) as usize;
+    let source = row * cols + col;
+    let eps_walls = build_eps_grid(cols, rows, h, freq_hz, fp, profiles, materials, true);
+    let eps_free = build_eps_grid(cols, rows, h, freq_hz, fp, profiles, materials, false);
+    let (field_walls, it1) = solve_helmholtz_2d(&eps_walls, k0h2, cols, rows, source)?;
+    let (field_free, it2) = solve_helmholtz_2d(&eps_free, k0h2, cols, rows, source)?;
+    let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
+    let mut signals = vec![f64::NEG_INFINITY; cols * rows];
+    for row in 0..rows {
+        for col in 0..cols {
+            let px = (col as f64 + 0.5) * h;
+            let py = (row as f64 + 0.5) * h;
+            let dx = px - ap.x;
+            let dy = py - ap.y;
+            let planar = (dx * dx + dy * dy).sqrt();
+            let dz = ap.height_m - 1.0;
+            let dist = (planar * planar + dz * dz).sqrt().max(0.5);
+            let idx = row * cols + col;
+            let fw = field_walls[idx].abs2().sqrt().max(1e-12);
+            let ff = field_free[idx].abs2().sqrt().max(1e-12);
+            let ratio = fw / ff;
+            let excess_loss = (-20.0 * ratio.log10()).clamp(-6.0, 120.0);
+            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.facing_deg, dx, dy) - excess_loss;
+        }
+    }
+    Ok((signals, it1 + it2))
+}
+
 pub fn simulate(
     floor: &str,
     band: &str,
@@ -927,31 +1182,43 @@ pub fn simulate(
     for ap in &floor_aps {
         per_ap_stats.insert(ap.ap.clone(), (0, f64::INFINITY, 0.0));
     }
+    // Solve the 2D Helmholtz field once per AP on this floor. The free-space
+    // solve is the reference; the wall-grid solve captures refraction,
+    // reflection, shadowing and diffraction around wall ends.
+    let mut ap_fields: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut solver_iterations = 0usize;
+    for ap in &floor_aps {
+        let (signals, iters) = helmholtz_signals_for_ap(
+            fp, cols, rows, step, freq_hz, ap, profiles, materials,
+        )?;
+        solver_iterations += iters;
+        ap_fields.insert(ap.ap.clone(), signals);
+    }
     for row in 0..rows {
         for col in 0..cols {
             let px = (col as f64 + 0.5) * step;
             let py = (row as f64 + 0.5) * step;
             let mut best: Option<(String, f64)> = None;
             let mut second: Option<(String, f64)> = None;
+            let idx = row * cols + col;
             for ap in aps.iter().filter(|a| a.band == band) {
-                let dx = px - ap.x;
-                let dy = py - ap.y;
-                let planar = (dx * dx + dy * dy).sqrt();
-                let dz = ap.height_m - 1.0;
-                let dist = (planar * planar + dz * dz).sqrt().max(0.5);
-                let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
-                let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.facing_deg, dx, dy);
-                if ap.floor == floor {
-                    for w in &fp.walls {
-                        if segment_intersect(Point2 { x: ap.x, y: ap.y }, Point2 { x: px, y: py }, w.start, w.end) {
-                            loss += wall_loss_db(w, fp, profiles, materials, freq_hz);
-                        }
+                let sig = if let Some(field) = ap_fields.get(&ap.ap) {
+                    field[idx]
+                } else {
+                    // Cross-floor AP: 2D Helmholtz is per floor; apply FSPL and
+                    // the configured inter-floor attenuation.
+                    let dx = px - ap.x;
+                    let dy = py - ap.y;
+                    let planar = (dx * dx + dy * dy).sqrt();
+                    let dz = ap.height_m - 1.0;
+                    let dist = (planar * planar + dz * dz).sqrt().max(0.5);
+                    let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.facing_deg, dx, dy);
+                    if let Some(other_fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
+                        let fl_diff = (floor_number(fp) - floor_number(other_fp)).abs().max(1.0);
+                        loss += fl_diff * other_fp.floor_attenuation_db.max(0.0);
                     }
-                } else if let Some(other_fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
-                    let fl_diff = (floor_number(fp) - floor_number(other_fp)).abs().max(1.0);
-                    loss += fl_diff * other_fp.floor_attenuation_db.max(0.0);
-                }
-                let sig = eirp - loss;
+                    ap.tx_power_dbm + ap.antenna_gain_dbi - loss
+                };
                 if best.as_ref().map(|(_, s)| sig > *s).unwrap_or(true) {
                     second = best.take();
                     best = Some((ap.ap.clone(), sig));
@@ -997,6 +1264,8 @@ pub fn simulate(
         floor: floor.to_string(),
         band: band.to_string(),
         frequency_mhz: freq_hz / 1e6,
+        method: "helmholtz_2d".into(),
+        solver_iterations,
         step_m: step,
         cols,
         rows,
@@ -1242,6 +1511,29 @@ mod tests {
     }
 
     #[test]
+    fn helmholtz_2d_handles_all_default_wall_profiles() {
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        for pname in ["wood_gypsum", "metalstud_rockwool_gypsum", "brick", "concrete", "glass", "low_e_glazing"] {
+            let fp = Floorplan {
+                floor: "1".into(), name: "Ground".into(), width_m: 12.0, height_m: 8.0,
+                image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
+                walls: vec![Wall { id: "w1".into(), start: Point2 { x: 6.0, y: 0.0 }, end: Point2 { x: 6.0, y: 8.0 }, profile: Some(pname.into()), attenuation_db: None }],
+                ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+                floor_attenuation_db: 12.0, z_m: Some(0.0),
+            };
+            let aps = vec![ApRfInput {
+                ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
+                facing_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                band: "5g".into(), channel: Some(36), htmode: None,
+            }];
+            let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
+            assert_eq!(sim.method, "helmholtz_2d");
+            assert!(sim.points.iter().all(|p| p.signal_dbm.map(|s| s.is_finite()).unwrap_or(true)), "profile {pname} produced non-finite field");
+        }
+    }
+
+    #[test]
     fn simulation_detects_wall_shadow_and_plan_reduces_blind_spots() {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
@@ -1256,6 +1548,8 @@ mod tests {
             ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, facing_deg: Some(90.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
         ];
         let sim = simulate("1", "5g", 1.0, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
+        assert_eq!(sim.method, "helmholtz_2d");
+        assert!(sim.solver_iterations > 0);
         assert!(sim.blind_cells > 0, "concrete wall should create a shadow with low tx power");
         let plan = plan_channels_and_power(&[fp], &profs, &mats, &aps, 1.0, -67.0).unwrap();
         assert!(plan.requires_approval);

@@ -579,7 +579,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(html.contains(marker), "admin UI page missing: {marker}");
     }
     let rf = include_str!("../src/rf.rs");
-    for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing"] {
+    for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing", "solve_helmholtz_2d", "helmholtz_2d"] {
         assert!(rf.contains(marker), "RF floorplan/planning primitive missing: {marker}");
     }
 }
