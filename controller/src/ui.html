@@ -167,7 +167,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
       <div class="panel"><h2>Client state</h2><div id="sta-summary"></div></div>
       <div class="cards" id="sta-cards"></div>
       <div class="grid2">
-        <div class="panel"><h2>Goodput over time (RX / TX)</h2><div id="sta-chart-goodput"></div></div>
+        <div class="panel"><h2>Estimated goodput over time (uplink / downlink)</h2><div id="sta-chart-goodput"></div></div>
         <div class="panel"><h2>Signal over time (dBm)</h2><div id="sta-chart-signal"></div></div>
       </div>
       <div class="panel"><h2>Latest telemetry per metric</h2><div id="sta-telemetry" class="scroll"></div></div>
@@ -562,12 +562,20 @@ async function openSta(mac) {
     const retries = lastWith('tx_retries') ?? latest('wlan_station_tx_retries')?.value ?? null;
     const failed = lastWith('tx_failed') ?? latest('wlan_station_tx_failed')?.value ?? null;
     const connected = latest('wlan_station_connected_time_s')?.value ?? null;
+    const ge = d.goodput_estimate || {};
     $('sta-cards').innerHTML = [
       ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || '-'], ['VLAN', u.vlan ?? '-'],
       ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
       ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
-      ['Expected throughput', fmtBps(expected)],
-      ['Uplink goodput (AP RX)', fmtBps(rx)], ['Downlink goodput (AP TX)', fmtBps(tx)],
+      ['Driver expected throughput', fmtBps(expected)],
+      ['Estimated downlink goodput', fmtBps(ge.estimated_downlink_bps)],
+      ['Estimated uplink goodput', fmtBps(ge.estimated_uplink_bps)],
+      ['PHY downlink rate', fmtBps(ge.phy_downlink_bps)],
+      ['PHY uplink rate', fmtBps(ge.phy_uplink_bps)],
+      ['Protocol efficiency', ge.protocol_efficiency != null ? (ge.protocol_efficiency * 100).toFixed(0) + '%' : '-'],
+      ['Airtime utilization', ge.airtime_utilization_pct != null ? ge.airtime_utilization_pct.toFixed(1) + '%' : 'n/a'],
+      ['Available airtime', ge.available_airtime_pct != null ? ge.available_airtime_pct.toFixed(1) + '%' : '-'],
+      ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
       ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
       ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
       ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
@@ -575,8 +583,8 @@ async function openSta(mac) {
 
     const fmtBpsAxis = v => { const a = Math.abs(v); const sg = v < 0 ? '-' : ''; return sg + (a >= 1e9 ? (a/1e9).toFixed(1)+' Gbit/s' : a >= 1e6 ? (a/1e6).toFixed(1)+' Mbit/s' : a >= 1e3 ? (a/1e3).toFixed(1)+' kbit/s' : a.toFixed(0)+' bit/s'); };
     lineChartMulti($('sta-chart-goodput'), [
-      {label:'Uplink (AP RX)', color:'#0b6bcb', points: pts.filter(p => p.rx_bps != null).map(p => ({t_ms:p.ts_ms, value:p.rx_bps}))},
-      {label:'Downlink (AP TX, negative)', color:'#1a7f37', points: pts.filter(p => p.tx_bps != null).map(p => ({t_ms:p.ts_ms, value:-p.tx_bps}))},
+      {label:'Uplink estimate (AP RX)', color:'#0b6bcb', points: pts.filter(p => p.estimated_up_bps != null).map(p => ({t_ms:p.ts_ms, value:p.estimated_up_bps}))},
+      {label:'Downlink estimate (AP TX, negative)', color:'#1a7f37', points: pts.filter(p => p.estimated_down_bps != null).map(p => ({t_ms:p.ts_ms, value:-p.estimated_down_bps}))},
     ], fmtBpsAxis);
     lineChartMulti($('sta-chart-signal'), [
       {label:'signal', color:'#0b6bcb', points: pts.filter(p => p.signal_dbm != null).map(p => ({t_ms:p.ts_ms, value:p.signal_dbm}))},

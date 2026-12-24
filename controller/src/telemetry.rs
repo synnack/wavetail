@@ -1042,8 +1042,14 @@ pub struct StaLogRow {
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetryPoint {
     pub ts_ms: i64,
+    /// Measured throughput from cumulative station byte-counter deltas.
     pub rx_bps: Option<f64>,
     pub tx_bps: Option<f64>,
+    pub phy_tx_bps: Option<f64>,
+    pub phy_rx_bps: Option<f64>,
+    /// Estimated goodput = PHY rate * protocol efficiency * available airtime.
+    pub estimated_down_bps: Option<f64>,
+    pub estimated_up_bps: Option<f64>,
     pub signal_dbm: Option<f64>,
     pub signal_avg_dbm: Option<f64>,
     pub expected_bps: Option<f64>,
@@ -1051,6 +1057,18 @@ pub struct TelemetryPoint {
     pub tx_failed: Option<f64>,
     pub rx_duration_ms: Option<f64>,
     pub tx_duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GoodputEstimate {
+    pub protocol_efficiency: f64,
+    pub airtime_utilization_pct: Option<f64>,
+    pub available_airtime_pct: f64,
+    pub phy_downlink_bps: Option<f64>,
+    pub phy_uplink_bps: Option<f64>,
+    pub estimated_downlink_bps: Option<f64>,
+    pub estimated_uplink_bps: Option<f64>,
+    pub driver_expected_bps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1063,6 +1081,7 @@ pub struct StaDetail {
     pub telemetry_source: String,
     pub telemetry_error: Option<String>,
     pub goodput: Vec<TelemetryPoint>,
+    pub goodput_estimate: Option<GoodputEstimate>,
     pub telemetry: Vec<serde_json::Value>,
     pub logs: Vec<StaLogRow>,
 }
@@ -1154,6 +1173,8 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
         tx_nl: Option<f64>,
         rx_ha: Option<f64>,
         tx_ha: Option<f64>,
+        phy_tx: Option<f64>,
+        phy_rx: Option<f64>,
         signal: Option<f64>,
         signal_avg: Option<f64>,
         expected: Option<f64>,
@@ -1176,6 +1197,8 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
             "wlan_station_tx_bytes" => b.tx_nl = Some(*val),
             "wlan_station_hostapd_rx_bytes" => b.rx_ha = Some(*val),
             "wlan_station_hostapd_tx_bytes" => b.tx_ha = Some(*val),
+            "wlan_station_tx_bitrate" => b.phy_tx = Some(*val),
+            "wlan_station_rx_bitrate" => b.phy_rx = Some(*val),
             "wlan_station_signal_dbm" => b.signal = Some(*val),
             "wlan_station_signal_avg_dbm" => b.signal_avg = Some(*val),
             "wlan_station_expected_throughput" => b.expected = Some(*val),
@@ -1210,6 +1233,10 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
             ts_ms: b.ts,
             rx_bps,
             tx_bps,
+            phy_tx_bps: b.phy_tx,
+            phy_rx_bps: b.phy_rx,
+            estimated_down_bps: None,
+            estimated_up_bps: None,
             signal_dbm: b.signal,
             signal_avg_dbm: b.signal_avg,
             expected_bps: b.expected,
@@ -1242,6 +1269,28 @@ fn state_fields(store: &StateStore, mac: &str, at_ms: u64) -> serde_json::Value 
     serde_json::Value::Object(obj)
 }
 
+pub const GOODPUT_PROTOCOL_EFFICIENCY: f64 = 0.78;
+
+pub fn estimate_goodput(
+    phy_down: Option<f64>,
+    phy_up: Option<f64>,
+    expected: Option<f64>,
+    airtime_util_pct: Option<f64>,
+) -> GoodputEstimate {
+    let util = airtime_util_pct.unwrap_or(0.0).clamp(0.0, 100.0);
+    let available = (1.0 - util / 100.0).clamp(0.0, 1.0);
+    GoodputEstimate {
+        protocol_efficiency: GOODPUT_PROTOCOL_EFFICIENCY,
+        airtime_utilization_pct: airtime_util_pct,
+        available_airtime_pct: available * 100.0,
+        phy_downlink_bps: phy_down,
+        phy_uplink_bps: phy_up,
+        estimated_downlink_bps: phy_down.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available),
+        estimated_uplink_bps: phy_up.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available),
+        driver_expected_bps: expected,
+    }
+}
+
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);
@@ -1269,6 +1318,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         telemetry_source: "state".into(),
         telemetry_error: None,
         goodput: Vec::new(),
+        goodput_estimate: None,
         telemetry: Vec::new(),
         logs: Vec::new(),
     };
@@ -1297,6 +1347,35 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         },
         Err(e) => detail.telemetry_error = Some(e),
     }
+    // Estimate goodput from PHY rate, protocol efficiency and available
+    // airtime. The byte-counter delta is measured throughput, not goodput.
+    let mut airtime_util: Option<f64> = None;
+    if let Some(ap_name) = detail.user.as_ref().and_then(|u| u.get("ap")).and_then(|v| v.as_str()) {
+        if let Ok(text) = crate::persist::clickhouse_post(&url, &ap_interfaces_query(ap_name)).await {
+            if let Ok(rows) = parse_interfaces_rows(&text) {
+                if !rows.is_empty() {
+                    airtime_util = Some(rows.iter().map(|r| r.airtime).fold(0.0f64, f64::max));
+                }
+            }
+        }
+    }
+    let latest_metric = |name: &str| -> Option<f64> {
+        detail.telemetry.iter().rev().find_map(|t| {
+            if t.get("metric").and_then(|m| m.as_str()) == Some(name) {
+                t.get("value").and_then(|v| v.as_f64())
+            } else { None }
+        })
+    };
+    let phy_down = latest_metric("wlan_station_tx_bitrate");
+    let phy_up = latest_metric("wlan_station_rx_bitrate");
+    let expected = latest_metric("wlan_station_expected_throughput");
+    let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util);
+    let available = estimate.available_airtime_pct / 100.0;
+    detail.goodput_estimate = Some(estimate);
+    for pt in &mut detail.goodput {
+        pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available);
+        pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available);
+    }
     match crate::persist::clickhouse_post(&url, &logs_query(mac, range, lim.min(5000))).await {
         Ok(text) => match parse_log_rows(&text) {
             Ok(rows) => detail.logs = rows,
@@ -1312,6 +1391,18 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goodput_estimate_uses_phy_rate_efficiency_and_airtime() {
+        let e = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0));
+        assert_eq!(e.available_airtime_pct, 75.0);
+        assert!((e.estimated_downlink_bps.unwrap() - 100_000_000.0 * 0.78 * 0.75).abs() < 1e-6);
+        assert!((e.estimated_uplink_bps.unwrap() - 50_000_000.0 * 0.78 * 0.75).abs() < 1e-6);
+        assert_eq!(e.driver_expected_bps, Some(90_000_000.0));
+        let full = estimate_goodput(Some(100_000_000.0), None, None, None);
+        assert_eq!(full.available_airtime_pct, 100.0);
+        assert!((full.estimated_downlink_bps.unwrap() - 78_000_000.0).abs() < 1e-6);
+    }
 
     #[test]
     fn goodput_computes_deltas_and_preserves_telemetry() {
