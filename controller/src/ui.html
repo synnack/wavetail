@@ -372,18 +372,19 @@ function lineChart(el, pts, color) {
 function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const pts = series.flatMap(s => s.points || []);
   if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=190,pad=74;
+  const w=760,h=210,padL=78,padT=16,padB=18;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
-  const xs = t => pad + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-2*pad);
+  const xs = t => padL + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-padL-14);
   const vals = pts.map(p=>p.value);
   let max = Math.max(...vals), min = Math.min(...vals);
   if (includeZero) { max = Math.max(0, max); min = Math.min(0, min); }
   if (max === min) { max += 1; min -= 1; }
   if (!includeZero) { const padv = (max - min) * 0.12; max += padv; min -= padv; }
   const span = max - min;
-  const ys = v => pad + (max - v) / span * (h - 2*pad);
-  const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = pad + t*(h-2*pad); const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+pad+'" y1="'+y.toFixed(1)+'" x2="'+(w-pad)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
-  const zeroLine = (min < 0 && max > 0) ? '<line x1="'+pad+'" y1="'+ys(0).toFixed(1)+'" x2="'+(w-pad)+'" y2="'+ys(0).toFixed(1)+'" stroke="#b8c4d0" stroke-dasharray="3,3"/>' : '';
+  const plotH = h - padT - padB;
+  const ys = v => padT + (max - v) / span * plotH;
+  const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = padT + t*plotH; const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
+  const zeroLine = (min < 0 && max > 0) ? '<line x1="'+padL+'" y1="'+ys(0).toFixed(1)+'" x2="'+(w-14)+'" y2="'+ys(0).toFixed(1)+'" stroke="#b8c4d0" stroke-dasharray="3,3"/>' : '';
   const paths = series.map(s => {
     const ps = (s.points||[]).slice().sort((a,b)=>a.t_ms-b.t_ms);
     if (ps.length < 2) return '';
