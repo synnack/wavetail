@@ -172,6 +172,22 @@ pub struct TopChannel {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TopClient {
+    pub mac: String,
+    pub user: Option<String>,
+    pub outer_identity: Option<String>,
+    pub ap: Option<String>,
+    pub ssid: Option<String>,
+    pub band: Option<String>,
+    pub estimated_downlink_bps: Option<f64>,
+    pub estimated_uplink_bps: Option<f64>,
+    pub total_goodput_bps: f64,
+    pub signal_dbm: Option<f64>,
+    pub airtime_utilization_pct: Option<f64>,
+    pub active_clients_on_radio: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ApStatusRow {
     pub name: String,
     pub model: Option<String>,
@@ -224,6 +240,7 @@ pub struct DashboardData {
     pub top_aps_by_bandwidth: Vec<TopAp>,
     pub top_aps_by_airtime: Vec<TopAp>,
     pub top_aps_by_noise: Vec<TopAp>,
+    pub top_clients_worst_goodput: Vec<TopClient>,
     pub top_channels_by_airtime: Vec<TopChannel>,
     pub top_channels_by_noise: Vec<TopChannel>,
     pub airtime_series: Vec<TimePoint>,
@@ -866,6 +883,118 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     out
 }
 
+#[derive(Debug, Clone)]
+struct StationEstimateRow {
+    host: String,
+    device: String,
+    station: String,
+    tx_rate: Option<f64>,
+    rx_rate: Option<f64>,
+    expected: Option<f64>,
+    signal: Option<f64>,
+}
+
+fn station_goodput_query(range_s: u64) -> String {
+    format!(
+        "SELECT host, labels['device'] AS device, labels['station'] AS station, \
+            argMaxIf(value, ts, metric='wlan_station_tx_bitrate') AS tx_rate, \
+            argMaxIf(value, ts, metric='wlan_station_rx_bitrate') AS rx_rate, \
+            argMaxIf(value, ts, metric='wlan_station_expected_throughput') AS expected, \
+            argMaxIf(value, ts, metric='wlan_station_signal_dbm') AS signal \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND \
+           AND metric IN ('wlan_station_tx_bitrate','wlan_station_rx_bitrate',\
+             'wlan_station_expected_throughput','wlan_station_signal_dbm') \
+           AND labels['station'] != '' \
+         GROUP BY host, device, station LIMIT 20000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_station_estimate_rows(text: &str) -> Result<Vec<StationEstimateRow>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("station estimate row: {e}"))?;
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let station = v.get("station").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if host.is_empty() || station.is_empty() { continue; }
+        out.push(StationEstimateRow {
+            host, device, station,
+            tx_rate: as_f64(&v, "tx_rate"),
+            rx_rate: as_f64(&v, "rx_rate"),
+            expected: as_f64(&v, "expected"),
+            signal: as_f64(&v, "signal"),
+        });
+    }
+    Ok(out)
+}
+
+fn latest_bss_airtime_query(range_s: u64) -> String {
+    format!(
+        "SELECT host, labels['device'] AS device, argMax(value, ts) AS airtime \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND \
+           AND metric = 'wlan_bss_airtime_utilization' \
+         GROUP BY host, device LIMIT 5000 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_latest_bss_airtime(text: &str) -> std::collections::HashMap<(String, String), f64> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
+            let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(a) = as_f64(&v, "airtime") {
+                out.insert((host.to_string(), device.to_string()), a);
+            }
+        }
+    }
+    out
+}
+
+fn rank_worst_clients(
+    rows: &[StationEstimateRow],
+    airtime: &std::collections::HashMap<(String, String), f64>,
+    users: &[crate::users::UserRow],
+) -> Vec<TopClient> {
+    let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    for r in rows {
+        *counts.entry((r.host.clone(), r.device.clone())).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for r in rows {
+        let n = counts.get(&(r.host.clone(), r.device.clone())).copied().unwrap_or(1).max(1);
+        let band = band_from_device(&r.device);
+        let util = airtime.get(&(r.host.clone(), r.device.clone())).copied();
+        let e = estimate_goodput(r.tx_rate, r.rx_rate, r.expected, util, band.as_deref(), n);
+        let total = e.estimated_downlink_bps.unwrap_or(0.0) + e.estimated_uplink_bps.unwrap_or(0.0);
+        if e.estimated_downlink_bps.is_none() && e.estimated_uplink_bps.is_none() { continue; }
+        let u = users.iter().find(|u| u.mac.eq_ignore_ascii_case(&r.station));
+        out.push(TopClient {
+            mac: r.station.clone(),
+            user: u.and_then(|u| u.user.clone()),
+            outer_identity: u.and_then(|u| u.outer_identity.clone()),
+            ap: Some(r.host.clone()),
+            ssid: u.and_then(|u| u.ssid.clone()),
+            band: band.clone(),
+            estimated_downlink_bps: e.estimated_downlink_bps,
+            estimated_uplink_bps: e.estimated_uplink_bps,
+            total_goodput_bps: total,
+            signal_dbm: r.signal,
+            airtime_utilization_pct: util,
+            active_clients_on_radio: n,
+        });
+    }
+    out.sort_by(|a, b| a.total_goodput_bps.partial_cmp(&b.total_goodput_bps).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(10);
+    out
+}
+
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -952,6 +1081,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         top_aps_by_bandwidth: Vec::new(),
         top_aps_by_airtime: Vec::new(),
         top_aps_by_noise: Vec::new(),
+        top_clients_worst_goodput: Vec::new(),
         top_channels_by_airtime: Vec::new(),
         top_channels_by_noise: Vec::new(),
         airtime_series: Vec::new(),
@@ -1001,6 +1131,17 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
                 out.bandwidth_total_bps = rx + tx;
                 out.top_aps_by_bandwidth = top;
             }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    let mut station_airtime = std::collections::HashMap::new();
+    if let Ok(text) = crate::persist::clickhouse_post(&url, &latest_bss_airtime_query(range)).await {
+        station_airtime = parse_latest_bss_airtime(&text);
+    }
+    match crate::persist::clickhouse_post(&url, &station_goodput_query(range)).await {
+        Ok(text) => match parse_station_estimate_rows(&text) {
+            Ok(rows) => out.top_clients_worst_goodput = rank_worst_clients(&rows, &station_airtime, &users),
             Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
         },
         Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
@@ -1648,6 +1789,22 @@ mod tests {
         assert_eq!(top[0].ap, "ap1");
         assert!((top[0].value - 32000.0).abs() < 1e-6);
         assert!(bandwidth_query().contains("wlan_station_rx_bytes"));
+    }
+
+    #[test]
+    fn worst_client_goodput_ranking_uses_estimates() {
+        let rows = vec![
+            StationEstimateRow { host: "ap1".into(), device: "w5v100".into(), station: "02:00:00:00:00:01".into(), tx_rate: Some(1_200_000_000.0), rx_rate: Some(1_200_000_000.0), expected: Some(1_000_000_000.0), signal: Some(-50.0) },
+            StationEstimateRow { host: "ap1".into(), device: "w5v100".into(), station: "02:00:00:00:00:02".into(), tx_rate: Some(24_000_000.0), rx_rate: Some(24_000_000.0), expected: Some(20_000_000.0), signal: Some(-80.0) },
+        ];
+        let mut air = std::collections::HashMap::new();
+        air.insert(("ap1".to_string(), "w5v100".to_string()), 25.0);
+        let users = vec![];
+        let ranked = rank_worst_clients(&rows, &air, &users);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].mac, "02:00:00:00:00:02");
+        assert!(ranked[0].total_goodput_bps < ranked[1].total_goodput_bps);
+        assert_eq!(ranked[0].active_clients_on_radio, 2);
     }
 
     #[test]
