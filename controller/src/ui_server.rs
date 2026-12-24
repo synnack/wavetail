@@ -454,6 +454,7 @@ mod tests {
         assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
         assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
         assert!(js.contains("if (!fp.image_svg || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
+        assert!(js.contains("a.ap === p.ap && a.band === activeBand"), "AP marker label must use the selected RF band");
         for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "startSimAnimation", "startWaveAnimation", "drawWaveFrame", "/v1/ui/rf/wave", "requestAnimationFrame"] {
             assert!(js.contains(marker), "ui.js missing interactive floorplan behavior: {marker}");
         }

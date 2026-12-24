@@ -1243,8 +1243,9 @@ function drawFloor(fp) {
     }
     if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=3; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); if (measurePts[1]) ctx.lineTo(tx(measurePts[1].x),ty(measurePts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
     if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=4; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); if (wallPts[1]) ctx.lineTo(tx(wallPts[1].x),ty(wallPts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
+    const activeBand = $('rf-band') ? $('rf-band').value : '';
     for (const p of fp.ap_placements) {
-      const info = apInputs.find(a => a.ap === p.ap);
+      const info = apInputs.find(a => a.ap === p.ap && a.band === activeBand);
       const selected = (selectedAp === p.ap) || ($('rf-ap-overlay') && $('rf-ap-overlay').value === p.ap);
       ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),16,0,Math.PI*2); ctx.fill();
       ctx.fillStyle = selected ? '#f47721' : '#0b6bcb'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),12,0,Math.PI*2); ctx.fill();
@@ -1513,7 +1514,7 @@ document.addEventListener('change', ev => {
     case 'load-overview': loadOverview(); break;
     case 'open-sta': renderSta(activeSta); break;
     case 'load-profile-editor': loadProfileEditor(); break;
-    case 'rf-band': refreshRfApOptions(); break;
+    case 'rf-band': refreshRfApOptions(); { const fp = floors.find(f => f.floor === currentFloor); if (fp) drawFloor(fp); } break;
     case 'wall-profile': overrideWall(el.dataset.wallId, el.value); break;
     case 'wall-atten': overrideWallAtt(el.dataset.wallId, el.value); break;
   }
