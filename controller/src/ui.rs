@@ -549,6 +549,11 @@ pub async fn route_ui(
             let detail = crate::telemetry::ap_detail(store, name, now_ms(), range).await;
             json_resp("200 OK", &serde_json::to_value(detail).unwrap_or_default())
         }
+        ("GET", ["sta-history"]) => {
+            let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(86_400);
+            let v = crate::telemetry::sta_history(store, range).await;
+            json_resp("200 OK", &v)
+        }
         ("GET", ["sta", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
@@ -930,6 +935,23 @@ ap "ap1" {
     fn json(resp: &[u8]) -> serde_json::Value {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         serde_json::from_slice(&resp[split + 4..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sta_history_route_serves_200_with_station_list() {
+        let (mgr, _dir) = manager("stahist");
+        let store = Arc::new(StateStore::new("controller0"));
+        // Still-connected client: its name enriches the history rows.
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:09".into(), field: "identity".into() },
+            serde_json::json!({"radius_user": "carol", "outer_identity": "anon@example.org"}),
+            None,
+        );
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/sta-history?range=86400", b"").await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        let v = json(&resp);
+        assert!(v["stations"].is_array());
+        assert_eq!(v["range_s"], 86_400);
     }
 
     #[tokio::test]

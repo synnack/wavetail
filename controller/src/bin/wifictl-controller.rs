@@ -193,6 +193,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         loop {
             tick.tick().await;
             expire_store.expire(wifictl_core::now_ms());
+            // Fully withdraw clients that have shown no activity for 15
+            // minutes: bindings, TK, identity, sessions and PMKs all go, so
+            // gone clients disappear from every table instead of lingering.
+            expire_store.expire_stale_clients(wifictl_core::now_ms(), wifictl_core::CLIENT_STALE_MS);
             // Learn MAC->IP bindings from the kernel's vxlan100 neighbor
             // table: the controller is the L3 endpoint that sees client ARP
             // through the tunnels, so its neigh table is the authoritative

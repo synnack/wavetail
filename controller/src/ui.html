@@ -161,7 +161,18 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   </section>
 
   <section id="tab-clients" class="hidden">
-    <div class="panel"><h2>Clients</h2><div class="scroll"><table id="clients-table"></table></div></div>
+    <div class="panel">
+      <div class="toolbar" style="margin-bottom:8px">
+        <h2 style="margin:0">Clients</h2>
+        <button onclick="loadClientHistory(this)">Past 24 hours</button>
+        <span id="client-history-note" class="muted"></span>
+      </div>
+      <div class="scroll"><table id="clients-table"></table></div>
+    </div>
+    <div class="panel hidden" id="client-history-panel">
+      <h2>Clients seen in the past 24 hours</h2>
+      <div class="scroll"><table id="client-history-table"></table></div>
+    </div>
     <div id="sta-detail" class="hidden">
       <div class="toolbar">
         <button onclick="showTab('overview')">← Back to overview</button>
@@ -191,10 +202,16 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   </section>
 
   <section id="tab-floorplan" class="hidden">
+    <div class="toolbar" style="margin-bottom:8px">
+      <h2 style="margin:0">Floorplan</h2>
+      <span id="fp-mode-note" class="muted">Read-only view</span>
+      <button id="fp-edit-btn" onclick="toggleFloorEdit()">Edit floorplan</button>
+    </div>
     <div class="row">
       <div class="panel" style="flex:1 1 360px">
         <h2>Floors</h2>
         <div id="floors-list"></div>
+        <div class="fp-edit-only hidden">
         <h2 style="margin-top:12px">New / update floor</h2>
         <label>floor id <input id="fp-floor" size="8" placeholder="1"></label>
         <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
@@ -217,16 +234,17 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
         <label>profile <select id="fp-default-profile"></select></label>
         <label>default attenuation dB <input id="fp-default-att" type="number" step="0.5" style="width:80px"></label>
         <button onclick="saveFloorSettings()">Save settings</button>
+        </div>
       </div>
       <div class="panel" style="flex:2 1 520px">
         <h2>Plan view <span id="fp-title" class="muted"></span></h2>
         <canvas id="fp-canvas" width="900" height="500"></canvas>
-        <div class="muted" id="fp-hint">Select a floor, then click the canvas to place an AP.</div>
-        <div class="row" style="margin-top:8px">
+        <div class="muted" id="fp-hint">Read-only view. Select a floor to inspect; click Edit floorplan to modify.</div>
+        <div class="row fp-edit-only hidden" style="margin-top:8px">
           <button onclick="toggleMeasure()">Calibrate scale (2 points)</button>
           <button onclick="toggleDrawWall()">Draw wall (2 points)</button>
         </div>
-        <div class="row" style="margin-top:8px">
+        <div class="row fp-edit-only hidden" style="margin-top:8px">
           <label>AP <select id="fp-ap-select"></select></label>
           <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" style="width:70px"></label>
           <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" style="width:70px"></label>
@@ -234,7 +252,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" style="width:70px"></label>
           <button onclick="placeSelectedAp()">Place selected AP</button>
         </div>
-        <div class="row" style="margin-top:8px">
+        <div class="row fp-edit-only hidden" style="margin-top:8px">
           <label>band <select id="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
           <label>step m <input id="rf-step" type="number" step="0.5" value="2" style="width:60px"></label>
           <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" style="width:70px"></label>
@@ -245,7 +263,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
     </div>
     <div class="grid2">
       <div class="panel"><h2>Walls</h2><div class="scroll"><table id="fp-walls"></table></div></div>
-      <div class="panel"><h2>Wall profiles &amp; materials</h2>
+      <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
         <label>profile <select id="wp-select" onchange="loadProfileEditor()"></select></label>
         <button onclick="newProfile()">New profile</button>
         <textarea id="wp-json" rows="8" style="width:100%" class="mono"></textarea>
@@ -556,6 +574,20 @@ async function loadClients() {
   } catch(e) { status(e.message,'bad'); }
 }
 
+// Clients that are no longer connected (their live state is withdrawn after
+// 15 minutes) can still be inspected through the telemetry they left behind.
+async function loadClientHistory(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api('/v1/ui/sta-history?range=86400');
+    $('client-history-panel').classList.remove('hidden');
+    const stations = d.stations || [];
+    $('client-history-note').textContent = stations.length ? '' : (d.telemetry_error || 'no clients seen in the past 24 hours');
+    table($('client-history-table'), ['STA','User','Outer identity','Last seen'], stations.map(s=>[s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']), (i,row)=>{ $('sta-range').value='86400'; openSta(row[0]); }, {sortable:true, defaultSort:1});
+  } catch(e) { status(e.message,'bad'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
 async function openSta(mac) {
   activeSta = mac;
   showTab('clients');
@@ -724,7 +756,17 @@ async function saveFloorSettings() {
 }
 
 let pendingImport = null;
+let fpEditMode = false;
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
+function toggleFloorEdit() {
+  fpEditMode = !fpEditMode;
+  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeSelectedAp.pos = null; }
+  document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
+  $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
+  $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
+  $('fp-hint').textContent = fpEditMode ? 'Edit mode: click canvas to place APs, draw walls or calibrate scale.' : 'Read-only view. Select a floor to inspect; click Edit floorplan to modify.';
+  if (currentFloor) selectFloor(currentFloor); else drawFloor();
+}
 function b64FromBuffer(buf) {
   const bytes = new Uint8Array(buf); let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -788,6 +830,16 @@ async function applyImport() {
 }
 
 function renderWalls(fp) {
+  if (!fpEditMode) {
+    const rows = (fp.walls||[]).map(w => [
+      w.id,
+      w.start.x.toFixed(1)+','+w.start.y.toFixed(1)+' → '+w.end.x.toFixed(1)+','+w.end.y.toFixed(1),
+      w.profile || (fp.default_wall_profile || '(floor default)'),
+      w.attenuation_db != null ? w.attenuation_db : (fp.default_wall_attenuation_db != null ? fp.default_wall_attenuation_db : '-'),
+    ]);
+    table($('fp-walls'), ['id','segment m','profile','atten dB'], rows);
+    return;
+  }
   const rows = (fp.walls||[]).map(w=>{
     const opts = '<option value="">(floor default)</option>'+profiles.map(p=>'<option value="'+esc(p.name)+'" '+(w.profile===p.name?'selected':'')+'>'+esc(p.name)+'</option>').join('');
     const sel = '<select onchange="overrideWall(\''+esc(w.id)+'\', this.value)">'+opts+'</select>';
@@ -810,6 +862,7 @@ async function deleteWall(id) {
 }
 
 async function placeSelectedAp() {
+  if (!fpEditMode) return status('click Edit floorplan to modify','bad');
   if (!currentFloor) return status('select a floor','bad');
   const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
   if (!placeSelectedAp.pos) return status('click canvas to choose position first','bad');
@@ -858,6 +911,7 @@ function drawFloor(fp) {
   }
 }
 $('fp-canvas').onclick = ev => {
+  if (!fpEditMode) { status('Read-only view: click Edit floorplan to modify','bad'); return; }
   if (!currentFloor) return;
   const fp = floors.find(f=>f.floor===currentFloor); if (!fp) return;
   const rect = $('fp-canvas').getBoundingClientRect();

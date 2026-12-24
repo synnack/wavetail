@@ -74,6 +74,17 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Clients with no state activity for this long are considered gone: their
+/// client entries and PMKs are withdrawn entirely (see
+/// [`StateStore::expire_stale_clients`]). `crate::users::build_users` uses
+/// the same window to keep the client table limited to active associations.
+pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
+
+fn is_client_mac(s: &str) -> bool {
+    s.split(':').count() == 6
+        && s.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok())
+}
+
 fn client_relevant_key(key: &StateKey) -> bool {
     match key {
         StateKey::UserField { client, field } => {
@@ -264,6 +275,60 @@ impl StateStore {
         keys.len()
     }
 
+    /// Withdraw all state for client MACs whose last activity is older than
+    /// `stale_ms`. Activity is the newest write to any of the client's
+    /// entries: a refreshed `last_seen` value where present, else the entry
+    /// version timestamp. Removes the client's `UserField` entries (bindings,
+    /// TK, identity, sessions — everything) *and* its PMKs, so both
+    /// controllers converge on the same decision from synced versions.
+    /// Returns the number of keys removed.
+    pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
+        let mut last_activity: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for e in self.map.iter() {
+            let client = match e.key() {
+                StateKey::UserField { client, field } if is_client_mac(client) => {
+                    let mut act = e.version.timestamp_ms;
+                    if field == "last_seen" {
+                        if let Some(v) = e.value.as_u64() { act = act.max(v); }
+                    }
+                    (client, act)
+                }
+                StateKey::Pmk { client, .. } if is_client_mac(client) => (client, e.version.timestamp_ms),
+                _ => continue,
+            };
+            let slot = last_activity.entry(client.0.to_ascii_lowercase()).or_insert(0);
+            if client.1 > *slot { *slot = client.1; }
+        }
+        let stale: std::collections::HashSet<String> = last_activity
+            .into_iter()
+            .filter(|(_, act)| at_ms.saturating_sub(*act) > stale_ms)
+            .map(|(k, _)| k)
+            .collect();
+        if stale.is_empty() { return 0; }
+        let keys: Vec<StateKey> = self
+            .map
+            .iter()
+            .filter_map(|e| {
+                let c = match e.key() {
+                    StateKey::UserField { client, .. } | StateKey::Pmk { client, .. } => client,
+                };
+                if is_client_mac(c) && stale.contains(&c.to_ascii_lowercase()) {
+                    Some(e.key().clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in &keys {
+            self.map.remove(k);
+            if client_relevant_key(k) {
+                self.client_entries.remove(k);
+                self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        keys.len()
+    }
+
     /// Drain up to `limit` queued updates for transmission to the peer.
     pub fn drain_pending(&self, limit: usize) -> Vec<StateUpdate> {
         let mut q = self.pending.lock().unwrap();
@@ -409,6 +474,73 @@ mod state_tests {
         let drained = s.drain_pending(10);
         assert_eq!(drained.len(), 2);
         assert_eq!(s.pending_len(), 0);
+    }
+
+    #[test]
+    fn stale_clients_are_fully_withdrawn_including_pmks() {
+        let s = StateStore::new("a");
+        let now = now_ms();
+        let mac_old = "02:00:00:00:00:01";
+        let mac_new = "02:00:00:00:00:02";
+        let set = |store: &StateStore, client: &str, field: &str, v: serde_json::Value, ts: u64| {
+            store.apply_remote(StateUpdate {
+                key: StateKey::UserField { client: client.into(), field: field.into() },
+                value: v,
+                version: Version { timestamp_ms: ts, controller_id: "a".into(), seq: 1 },
+                expires_at_ms: None,
+            });
+        };
+        // Old client: bindings, TK, never-expiring identity/session, PMKs —
+        // its newest write is 16 minutes back, beyond the 15-min window.
+        set(&s, mac_old, "ap", json!("ap1"), now - 20 * 60 * 1000);
+        set(&s, mac_old, "last_seen", json!(now - 20 * 60 * 1000), now - 20 * 60 * 1000);
+        set(&s, mac_old, "tk", json!({"tk": "aa"}), now - 16 * 60 * 1000);
+        set(&s, mac_old, "identity", json!({"radius_user": "alice"}), now - 30 * 60 * 1000);
+        set(&s, mac_old, "radius_session", json!({"status": "Start"}), now - 30 * 60 * 1000);
+        s.apply_remote(StateUpdate {
+            key: StateKey::Pmk { client: mac_old.into(), pmkid: String::new() },
+            value: json!({"pmk": "00"}), version: Version { timestamp_ms: now - 30 * 60 * 1000, controller_id: "a".into(), seq: 1 }, expires_at_ms: None,
+        });
+        // Fresh client: nothing of it may be touched.
+        set(&s, mac_new, "ap", json!("ap1"), now);
+        // Non-MAC clients (APs, controllers) must never be withdrawn.
+        let ap_key = StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() };
+        s.apply_remote(StateUpdate {
+            key: ap_key.clone(), value: json!("10.0.0.1"),
+            version: Version { timestamp_ms: now - 90 * 60 * 1000, controller_id: "a".into(), seq: 1 }, expires_at_ms: None,
+        });
+
+        let removed = s.expire_stale_clients(now, crate::CLIENT_STALE_MS);
+
+        assert_eq!(removed, 6, "old client's six entries must go: {removed}");
+        for field in ["ap", "last_seen", "tk", "identity", "radius_session"] {
+            let k = StateKey::UserField { client: mac_old.into(), field: field.into() };
+            assert_eq!(s.get(&k, now), None, "{field} must be withdrawn");
+        }
+        assert_eq!(s.get(&StateKey::Pmk { client: mac_old.into(), pmkid: String::new() }, now), None);
+        assert!(s.get(&StateKey::UserField { client: mac_new.into(), field: "ap".into() }, now).is_some());
+        assert_eq!(s.get(&ap_key, now).as_ref().and_then(|v| v.as_str()), Some("10.0.0.1"), "AP state must survive");
+        // The withdrawn client's rows vanish from the user table.
+        let rows = crate::users::build_users(&s, now);
+        assert!(rows.iter().all(|u| u.mac != mac_old));
+        assert!(rows.iter().any(|u| u.mac == mac_new));
+    }
+
+    #[test]
+    fn stale_client_window_matches_active_table_window() {
+        // A client whose only activity is an old-but-not-stale write stays
+        // visible: the table and the withdrawer must agree on the boundary.
+        let s = StateStore::new("a");
+        let now = now_ms();
+        s.apply_remote(StateUpdate {
+            key: StateKey::UserField { client: "02:00:00:00:00:03".into(), field: "identity".into() },
+            value: json!({"radius_user": "bob"}),
+            version: Version { timestamp_ms: now - crate::CLIENT_STALE_MS + 1000, controller_id: "a".into(), seq: 1 },
+            expires_at_ms: None,
+        });
+        assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 0);
+        let rows = crate::users::build_users(&s, now);
+        assert_eq!(rows.len(), 1, "recent-but-idle client stays in the table");
     }
 
     #[test]

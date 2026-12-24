@@ -627,8 +627,19 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(ui.contains(marker), "admin UI backend route missing: {marker}");
     }
     let html = include_str!("../src/ui.html");
-    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels", "Clients by band", "Busiest channels", "top-aps-airtime", "donut(", "openAp(", "ap-reasons", "Status explanation", "ap-chart-noise", "ap-chart-airtime", "ap-chart-clients", "ap-chart-bandwidth", "TX (negative)", "sortable", "sta-cards", "sta-chart-goodput", "sta-chart-signal", "top-clients-goodput", "Worst clients by estimated goodput"] {
+    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels", "Clients by band", "Busiest channels", "top-aps-airtime", "donut(", "openAp(", "ap-reasons", "Status explanation", "ap-chart-noise", "ap-chart-airtime", "ap-chart-clients", "ap-chart-bandwidth", "TX (negative)", "sortable", "sta-cards", "sta-chart-goodput", "sta-chart-signal", "top-clients-goodput", "Worst clients by estimated goodput", "loadClientHistory", "client-history-table", "Past 24 hours"] {
         assert!(html.contains(marker), "admin UI page missing: {marker}");
+    }
+    // Stale-client withdrawal: live state is dropped 15 min after the last
+    // activity, and the history route serves ClickHouse-backed lookups for
+    // clients that are no longer connected.
+    let core = include_str!("../src/lib.rs");
+    for marker in ["expire_stale_clients", "CLIENT_STALE_MS"] {
+        assert!(core.contains(marker), "state store missing: {marker}");
+    }
+    let telemetry = include_str!("../src/telemetry.rs");
+    for marker in ["pub async fn sta_history", "station_history_query"] {
+        assert!(telemetry.contains(marker), "telemetry missing: {marker}");
     }
     let rf = include_str!("../src/rf.rs");
     for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing", "solve_helmholtz_2d", "helmholtz_2d"] {
@@ -647,7 +658,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(ui_src.contains(marker), "floorplan import/apply UI route missing: {marker}");
     }
     let ui_html = include_str!("../src/ui.html");
-    for marker in ["Calibrate scale", "Draw wall", "applyImport", "data_base64", "fp-import-preview"] {
+    for marker in ["Calibrate scale", "Draw wall", "applyImport", "data_base64", "fp-import-preview", "fp-edit-only", "Edit floorplan", "fpEditMode = false", "Read-only view"] {
         assert!(ui_html.contains(marker), "floorplan review UI missing: {marker}");
     }
     let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");

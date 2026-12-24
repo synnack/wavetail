@@ -12,10 +12,19 @@ use crate::StateStore;
 use serde::Serialize;
 use std::collections::HashMap;
 
+/// How long after its last state write a client still counts as associated.
+/// Same threshold as `crate::CLIENT_STALE_MS`, after which entries are
+/// withdrawn entirely — the client table only ever shows active clients.
+pub const ACTIVE_WINDOW_MS: u64 = crate::CLIENT_STALE_MS;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserRow {
     pub mac: String,
     pub user: Option<String>,
+    /// EAP outer identity from the Access-Request (RFC 3748 §5.1) — often
+    /// the anonymous identity (`anon@example.org`), distinct from the
+    /// User-Name the RADIUS server returned in Access-Accept.
+    pub outer_identity: Option<String>,
     pub ssid: Option<String>,
     pub band: Option<String>,
     pub vlan: Option<u32>,
@@ -43,6 +52,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let mut fields: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
     let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>)>> = HashMap::new();
     let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
+    // Last activity per client: a refreshed last_seen value where present,
+    // else the newest write to any of its entries. Rows older than
+    // ACTIVE_WINDOW_MS are dropped so the table only shows active
+    // associations (the withdrawer removes the state entirely after the
+    // same window).
+    let mut last_activity: HashMap<String, u64> = HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(ap) = client.strip_prefix("ap:") {
@@ -64,6 +79,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             if !is_mac(client) {
                 continue;
             }
+            let mut act = u.version.timestamp_ms;
+            if field == "last_seen" {
+                if let Some(v) = u.value.as_u64() { act = act.max(v); }
+            }
+            let slot = last_activity.entry(client.clone()).or_insert(0);
+            if act > *slot { *slot = act; }
             fields
                 .entry(client.clone())
                 .or_default()
@@ -72,9 +93,15 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     }
     let mut rows = Vec::new();
     for (mac, f) in fields {
-        let has_any = ["ipv4", "ipv6", "ap", "owner", "tk", "radius_session"]
-            .iter()
-            .any(|k| f.contains_key(*k));
+        let activity = last_activity.get(&mac).copied().unwrap_or(0);
+        if at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
+            continue;
+        }
+        let has_any = [
+            "ipv4", "ipv6", "ap", "owner", "tk", "radius_session", "identity",
+        ]
+        .iter()
+        .any(|k| f.contains_key(*k));
         if !has_any {
             continue;
         }
@@ -87,7 +114,21 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let suite = tk_obj.and_then(|v| v.get("suite")).and_then(|v| v.as_str()).map(String::from);
         let assoc_ms = tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
         let radius = f.get("radius_session");
-        let user = radius.and_then(|v| v.get("user")).and_then(|v| v.as_str()).map(String::from);
+        let identity = f.get("identity");
+        let user = identity
+            .and_then(|v| v.get("radius_user"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| {
+                radius
+                    .and_then(|v| v.get("user"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+        let outer_identity = identity
+            .and_then(|v| v.get("outer_identity"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let mut ap = str_field("ap");
         if ap.is_none() {
             if let Some(ssid) = &ssid {
@@ -129,6 +170,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         rows.push(UserRow {
             mac,
             user,
+            outer_identity,
             ssid,
             band,
             vlan,
@@ -258,7 +300,7 @@ mod tests {
             "suite": "ccmp",
             "at_ms": 1_000u64,
         }));
-        let rows = build_users(&store, 10_000);
+        let rows = build_users(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.mac, mac);
@@ -279,7 +321,7 @@ mod tests {
         let store = StateStore::new("controller0");
         put(&store, "ap:u6plus-01", "ap_info", json!({"radios": []}));
         put(&store, "02:00:00:00:00:22", "ipv6", json!("2001:db8::22"));
-        let rows = build_users(&store, 10_000);
+        let rows = build_users(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ipv4_ms, None);
         assert_eq!(rows[0].ipv6_ms, None);
@@ -299,7 +341,7 @@ mod tests {
         put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wifictl-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
         let m2 = "02:00:00:00:00:02";
         put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wifictl-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
-        let rows = build_aps(&store, 10_000);
+        let rows = build_aps(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "u6plus-01");
         assert_eq!(rows[0].model.as_deref(), Some("Ubiquiti UniFi 6 Plus"));
@@ -307,7 +349,32 @@ mod tests {
         assert_eq!(rows[0].clients_2g, 1);
         assert_eq!(rows[0].clients_5g, 1);
         assert_eq!(rows[0].total_clients, 2);
-        let users = build_users(&store, 10_000);
+        let users = build_users(&store, crate::now_ms());
         assert!(users.iter().all(|u| u.owner.is_some()));
+    }
+
+    #[test]
+    fn user_table_shows_only_active_associations() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        // Active client: binding refreshed well inside the window.
+        put_at(&store, "02:00:00:00:00:31", "ap", json!("ap1"), now - 60_000);
+        // Idle client: last write older than the window -> hidden from the
+        // table (its state is withdrawn by the expire loop separately).
+        put_at(&store, "02:00:00:00:00:32", "ap", json!("ap1"), now - ACTIVE_WINDOW_MS - 60_000);
+        let rows = build_users(&store, now);
+        let macs: Vec<&str> = rows.iter().map(|u| u.mac.as_str()).collect();
+        assert!(macs.contains(&"02:00:00:00:00:31"), "active client shown: {macs:?}");
+        assert!(!macs.contains(&"02:00:00:00:00:32"), "idle client hidden: {macs:?}");
+    }
+
+    /// Like `put`, but backdates the entry's write timestamp.
+    fn put_at(store: &StateStore, client: &str, field: &str, value: serde_json::Value, ts_ms: u64) {
+        store.apply_remote(crate::StateUpdate {
+            key: StateKey::UserField { client: client.into(), field: field.into() },
+            value,
+            version: crate::Version { timestamp_ms: ts_ms, controller_id: "t".into(), seq: 1 },
+            expires_at_ms: None,
+        });
     }
 }
