@@ -679,18 +679,26 @@ async function renderSta(mac) {
       ['wlan_station_tx_bitrate', 'TX rate', '#0b6bcb'],
       ['wlan_station_rx_bitrate', 'RX rate', '#1a7f37'],
     ]), fmtRateAxis);
-    lineChartMulti($('sta-chart-retries'), seriesFor([
-      ['wlan_station_tx_retries', 'TX retries', '#d98b00'],
-      ['wlan_station_tx_failed', 'TX failed', '#c62828'],
-    ]), v => v.toFixed(0));
-    lineChartMulti($('sta-chart-packets'), seriesFor([
-      ['wlan_station_tx_packets', 'TX packets', '#0b6bcb'],
-      ['wlan_station_rx_packets', 'RX packets', '#1a7f37'],
-    ]), v => v.toFixed(0));
-    lineChartMulti($('sta-chart-airtime'), seriesFor([
-      ['wlan_station_tx_duration', 'TX duration', '#0b6bcb'],
-      ['wlan_station_rx_duration', 'RX duration', '#1a7f37'],
-    ]), v => v.toFixed(0) + ' ms');
+    // Counters → rates (the rate() view): deltas are precomputed per bucket
+    // in build_goodput_series. Airtime ms/s ÷ 10 = percent of wall clock.
+    const rateSeries = fields => fields.map(([key, label, color]) => ({
+      label, color,
+      points: pts.filter(p => p[key] != null).map(p => ({t_ms:p.ts_ms, value:p[key]})),
+    }));
+    const fmtPctAxis = v => v.toFixed(0) + ' %';
+    lineChartMulti($('sta-chart-airtime'), rateSeries([
+      ['tx_airtime_pct', 'TX airtime', '#0b6bcb'],
+      ['rx_airtime_pct', 'RX airtime', '#1a7f37'],
+    ]), fmtPctAxis);
+    const fmtPsAxis = v => v >= 100 ? v.toFixed(0) + '/s' : v.toFixed(1) + '/s';
+    lineChartMulti($('sta-chart-retries'), rateSeries([
+      ['tx_retries_ps', 'TX retries', '#d98b00'],
+      ['tx_failed_ps', 'TX failed', '#c62828'],
+    ]), fmtPsAxis);
+    lineChartMulti($('sta-chart-packets'), rateSeries([
+      ['tx_pps', 'TX packets', '#0b6bcb'],
+      ['rx_pps', 'RX packets', '#1a7f37'],
+    ]), fmtPsAxis);
     const latestRows = Object.values(latestByMetric).sort((a, b) => String(a.metric).localeCompare(String(b.metric)));
     if (latestRows.length) {
       table($('sta-telemetry'), ['metric', 'latest value', 'time', 'samples'], latestRows.map(t => [
@@ -1633,34 +1641,63 @@ function renderPlan() {
   if (!p.changes.length) {
     nodes.push(mk('div', { class: 'ok' }, 'No channel/TX-power changes recommended.'));
   } else {
+    nodes.push(mk('div', { class: 'muted' }, 'Edit channel or TX power before writing the candidate configuration.'));
     const tableEl = mk('table');
-    tableEl.appendChild(mk('thead', null, mk('tr', null, ['AP','Band','Floor','Channel','TX dBm','Reason'].map(h => mk('th', null, h)))));
+    tableEl.appendChild(mk('thead', null, mk('tr', null, ['AP','Band / width','Floor','Channel','TX dBm','Reason'].map(h => mk('th', null, h)))));
     const tbody = mk('tbody');
     p.changes.forEach(c => {
+      const widthLabel = c.htmode || (c.channel_width_mhz ? c.channel_width_mhz + ' MHz' : '');
+      const bandLabel = c.band + (widthLabel ? ' · ' + widthLabel : '');
       tbody.appendChild(mk('tr', null,
-        mk('td', null, c.ap), mk('td', null, c.band), mk('td', null, c.floor),
-        mk('td', null, (c.current_channel ?? '-') + ' → ' + c.recommended_channel),
-        mk('td', null, c.current_txpower_dbm + ' → ' + c.recommended_txpower_dbm),
+        mk('td', null, c.ap), mk('td', null, bandLabel), mk('td', null, c.floor),
+        mk('td', null, mk('input', { type: 'number', class: 'w70', min: '1', max: '233', value: c.recommended_channel,
+          'data-plan-field': 'channel', 'data-ap': c.ap, 'data-band': c.band })),
+        mk('td', null, mk('input', { type: 'number', class: 'w70', min: '0', max: '33', step: '1', value: Math.round(c.recommended_txpower_dbm),
+          'data-plan-field': 'txpower', 'data-ap': c.ap, 'data-band': c.band })),
         mk('td', null, c.reason)));
     });
     tableEl.appendChild(tbody);
     nodes.push(tableEl);
-    nodes.push(mk('button', { class: 'primary', 'data-action': 'apply-plan', 'data-commit': 'false' }, 'Approve & write candidate'));
-    nodes.push(document.createTextNode(' '));
-    nodes.push(mk('button', { 'data-action': 'apply-plan', 'data-commit': 'true' }, 'Approve, write & commit'));
+    nodes.push(mk('button', { class: 'primary', 'data-action': 'apply-plan' }, 'Approve & write candidate'));
   }
   const nodes2 = nodes.map(n => n.cloneNode(true));
   $('rf-plan-result').replaceChildren(...nodes);
   $('rf-plan-result2').replaceChildren(...nodes2);
 }
-async function applyPlan(commit) {
+function showPendingDiff(diff) {
+  const d = (diff || '').trim();
+  document.querySelectorAll('[data-pending-diff]').forEach(el => {
+    el.replaceChildren(d ? mk('pre', { class: 'mono' }, d) : mk('div', { class: 'muted' }, 'No pending configuration changes.'));
+  });
+  document.querySelectorAll('[data-commit-controls]').forEach(el => el.classList.toggle('hidden', !d));
+  document.querySelectorAll('[data-action="commit-candidate"]').forEach(el => { el.disabled = !d; });
+}
+async function reviewCommit() {
+  try {
+    const r = await api('/v1/ui/config/diff');
+    showPendingDiff(r.diff || '');
+    status('pending changes loaded');
+  } catch(e) { status(e.message,'bad'); }
+}
+async function commitCandidate() {
+  let comment = '';
+  document.querySelectorAll('[data-commit-comment]').forEach(el => { if (!comment && el.value.trim()) comment = el.value.trim(); });
+  try {
+    const r = await api('/v1/ui/config/commit', {method:'POST', body:JSON.stringify({confirm:true, comment: comment || null})});
+    showPendingDiff('');
+    document.querySelectorAll('[data-commit-comment]').forEach(el => { el.value = ''; });
+    status('candidate committed');
+    const pre = mk('pre', null, r.status || 'committed');
+    $('rf-plan-result').appendChild(pre);
+    $('rf-plan-result2').appendChild(pre.cloneNode(true));
+  } catch(e) { status(e.message,'bad'); }
+}
+async function applyPlan() {
   if (!lastPlan) return;
   try {
-    const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true, commit})});
-    $('rf-plan-result').appendChild(mk('pre', null, r.status+'\n'+(r.diff||'')));
-    const copy = [...$('rf-plan-result').childNodes].map(n => n.cloneNode(true));
-    $('rf-plan-result2').replaceChildren(...copy);
-    status('plan '+r.status);
+    const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true})});
+    status('candidate updated');
+    showPendingDiff(r.diff || '');
   } catch(e) { status(e.message,'bad'); }
 }
 
@@ -1697,8 +1734,27 @@ document.addEventListener('click', ev => {
     case 'select-floor': gotoFloor(el.dataset.floor); break;
     case 'open-ap': ev.stopPropagation(); gotoAp(el.dataset.ap || el.textContent); break;
     case 'delete-wall': deleteWall(el.dataset.wallId); break;
-    case 'apply-plan': applyPlan(el.dataset.commit === 'true'); break;
+    case 'apply-plan': applyPlan(); break;
+    case 'review-commit': reviewCommit(); break;
+    case 'commit-candidate': commitCandidate(); break;
   }
+});
+document.addEventListener('input', ev => {
+  const el = ev.target.closest('[data-plan-field]');
+  if (el && lastPlan) {
+    const ap = el.dataset.ap, band = el.dataset.band, field = el.dataset.planField;
+    const c = (lastPlan.changes || []).find(x => x.ap === ap && x.band === band);
+    if (c) {
+      const val = Number(el.value);
+      if (field === 'channel' && Number.isInteger(val) && val > 0) c.recommended_channel = val;
+      if (field === 'txpower' && Number.isFinite(val)) c.recommended_txpower_dbm = Math.max(0, Math.min(33, Math.round(val)));
+    }
+    document.querySelectorAll('[data-plan-field]').forEach(o => {
+      if (o !== el && o.dataset.planField === field && o.dataset.ap === ap && o.dataset.band === band) o.value = el.value;
+    });
+  }
+  const cm = ev.target.closest('[data-commit-comment]');
+  if (cm) document.querySelectorAll('[data-commit-comment]').forEach(o => { if (o !== cm) o.value = cm.value; });
 });
 document.addEventListener('change', ev => {
   const el = ev.target.closest('[data-change]');

@@ -117,11 +117,11 @@
       </div>
       <div class="grid2">
         <div class="panel"><h2>PHY rates over time</h2><div id="sta-chart-rates"></div></div>
-        <div class="panel"><h2>TX retries / failed over time</h2><div id="sta-chart-retries"></div></div>
+        <div class="panel"><h2>TX retries / failed over time (per second)</h2><div id="sta-chart-retries"></div></div>
       </div>
       <div class="grid2">
-        <div class="panel"><h2>TX / RX packets over time</h2><div id="sta-chart-packets"></div></div>
-        <div class="panel"><h2>TX / RX airtime over time (ms)</h2><div id="sta-chart-airtime"></div></div>
+        <div class="panel"><h2>TX / RX packets over time (per second)</h2><div id="sta-chart-packets"></div></div>
+        <div class="panel"><h2>TX / RX airtime over time (% of wall clock)</h2><div id="sta-chart-airtime"></div></div>
       </div>
       <details class="panel"><summary>Raw telemetry samples</summary><div id="sta-telemetry" class="scroll"></div></details>
       <div class="panel"><h2>Logs</h2><div id="sta-logs" class="scroll"></div></div>
@@ -218,11 +218,19 @@
       <div class="muted">Leave empty to use AP-group allowed-channels, otherwise regulatory defaults. 5 GHz 10-minute-CAC channels are excluded by default.</div>
     </div>
     <div class="panel"><h2>RF plan result</h2><div id="rf-plan-result" class="muted">No plan yet.</div></div>
+    <div class="panel"><h2>Pending configuration changes</h2>
+      <button data-action="review-commit">Review pending changes</button>
+      <div class="muted mt8" data-pending-diff></div>
+      <div class="hidden mt8" data-commit-controls>
+        <label>commit comment <input class="w220" data-commit-comment placeholder="optional"></label>
+        <button class="primary" data-action="commit-candidate">Commit these changes</button>
+      </div>
+    </div>
   </section>
 
   <section id="tab-rf" class="hidden">
     <div class="panel"><h2>RF plan / recommendations</h2>
-      <p class="muted">Plans are computed from the per-floor 2D Helmholtz wall/refraction model. Applying writes a candidate configuration; commit it separately (operator in the loop).</p>
+      <p class="muted">Plans are computed from the per-floor 2D Helmholtz wall/refraction model. Review and edit the proposed channels/TX power, write them to the candidate configuration, then review the full pending diff and commit separately.</p>
       <div class="row">
         <label>2g allowed channels <input data-plan-ch="2g" class="w220" placeholder="from AP-group config"></label>
         <label>5g allowed channels <input data-plan-ch="5g" class="w220" placeholder="from AP-group config"></label>
@@ -231,6 +239,14 @@
       <div class="muted mb8">Leave empty to use AP-group allowed-channels, otherwise regulatory defaults. 5 GHz 10-minute-CAC channels are excluded by default.</div>
       <button data-action="plan-rf">Compute plan</button>
       <div id="rf-plan-result2" class="muted">No plan yet.</div>
+    </div>
+    <div class="panel"><h2>Pending configuration changes</h2>
+      <button data-action="review-commit">Review pending changes</button>
+      <div class="muted mt8" data-pending-diff></div>
+      <div class="hidden mt8" data-commit-controls>
+        <label>commit comment <input class="w220" data-commit-comment placeholder="optional"></label>
+        <button class="primary" data-action="commit-candidate">Commit these changes</button>
+      </div>
     </div>
   </section>
 </main>

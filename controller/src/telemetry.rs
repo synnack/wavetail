@@ -1225,6 +1225,15 @@ pub struct TelemetryPoint {
     pub tx_failed: Option<f64>,
     pub rx_duration_ms: Option<f64>,
     pub tx_duration_ms: Option<f64>,
+    /// rate() views of the cumulative counters: Δvalue/Δt between buckets.
+    /// Airtime ms/s ÷ 10 = percent of wall clock; packets and retries
+    /// failures as per-second.
+    pub tx_airtime_pct: Option<f64>,
+    pub rx_airtime_pct: Option<f64>,
+    pub tx_pps: Option<f64>,
+    pub rx_pps: Option<f64>,
+    pub tx_retries_ps: Option<f64>,
+    pub tx_failed_ps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1450,6 +1459,8 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
         failed: Option<f64>,
         rx_dur: Option<f64>,
         tx_dur: Option<f64>,
+        tx_pkts: Option<f64>,
+        rx_pkts: Option<f64>,
     }
     let mut buckets: Vec<Bucket> = Vec::new();
     for (t, metric, val) in rows {
@@ -1474,6 +1485,8 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
             "wlan_station_tx_failed" => b.failed = Some(*val),
             "wlan_station_rx_duration" => b.rx_dur = Some(*val),
             "wlan_station_tx_duration" => b.tx_dur = Some(*val),
+            "wlan_station_tx_packets" => b.tx_pkts = Some(*val),
+            "wlan_station_rx_packets" => b.rx_pkts = Some(*val),
             _ => {}
         }
     }
@@ -1482,6 +1495,12 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
     for b in &buckets {
         let mut rx_bps = None;
         let mut tx_bps = None;
+        let mut tx_airtime_pct = None;
+        let mut rx_airtime_pct = None;
+        let mut tx_pps = None;
+        let mut rx_pps = None;
+        let mut tx_retries_ps = None;
+        let mut tx_failed_ps = None;
         let rx_now = b.rx_nl.or(b.rx_ha);
         let tx_now = b.tx_nl.or(b.tx_ha);
         if let Some(p) = prev {
@@ -1495,6 +1514,26 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
                 if let (Some(a), Some(c)) = (tx_prev, tx_now) {
                     if c >= a { tx_bps = Some((c - a) * 8.0 / dt); }
                 }
+                // Counter deltas → rates, the Prometheus rate() view:
+                // airtime ms/s / 10 = percent of wall clock (1000 ms/s
+                // of busy time = 100%); packets and retries/failures
+                // as per-second. Counters that reset (c < a) yield None.
+                let d_of = |now: Option<f64>, before: Option<f64>| -> Option<f64> {
+                    match (now, before) {
+                        (Some(c), Some(a)) if c >= a => Some((c - a) / dt),
+                        _ => None,
+                    }
+                };
+                if let (Some(a), Some(c)) = (p.tx_dur, b.tx_dur) {
+                    tx_airtime_pct = d_of(Some(c), Some(a)).map(|ms_per_s| ms_per_s / 10.0);
+                }
+                if let (Some(a), Some(c)) = (p.rx_dur, b.rx_dur) {
+                    rx_airtime_pct = d_of(Some(c), Some(a)).map(|ms_per_s| ms_per_s / 10.0);
+                }
+                tx_pps = d_of(b.tx_pkts, p.tx_pkts);
+                rx_pps = d_of(b.rx_pkts, p.rx_pkts);
+                tx_retries_ps = d_of(b.retries, p.retries);
+                tx_failed_ps = d_of(b.failed, p.failed);
             }
         }
         out.push(TelemetryPoint {
@@ -1512,6 +1551,12 @@ fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
             tx_failed: b.failed,
             rx_duration_ms: b.rx_dur,
             tx_duration_ms: b.tx_dur,
+            tx_airtime_pct,
+            rx_airtime_pct,
+            tx_pps,
+            rx_pps,
+            tx_retries_ps,
+            tx_failed_ps,
         });
         prev = Some(b);
     }
@@ -1898,6 +1943,46 @@ mod tests {
         assert_eq!(pts[1].tx_bps, Some(8_000.0));
         assert_eq!(pts[1].signal_dbm, Some(-57.0));
         assert_eq!(pts[1].expected_bps, Some(123_000_000.0));
+    }
+
+    #[test]
+    fn counters_become_rates_airtime_pct_packets_and_retries() {
+        // Buckets 1s apart. Counter deltas / dt:
+        // - airtime: 200ms/s of busy time = 20% (ms/s ÷ 10)
+        // - packets: 100/s, retries: 5/s, failed: 1/s
+        let rows = vec![
+            (1000, "wlan_station_tx_duration".into(), 10_000.0),
+            (1000, "wlan_station_rx_duration".into(), 20_000.0),
+            (1000, "wlan_station_tx_packets".into(), 1_000.0),
+            (1000, "wlan_station_rx_packets".into(), 2_000.0),
+            (1000, "wlan_station_tx_retries".into(), 50.0),
+            (1000, "wlan_station_tx_failed".into(), 10.0),
+            (2000, "wlan_station_tx_duration".into(), 10_200.0),
+            (2000, "wlan_station_rx_duration".into(), 20_100.0),
+            (2000, "wlan_station_tx_packets".into(), 1_100.0),
+            (2000, "wlan_station_rx_packets".into(), 2_050.0),
+            (2000, "wlan_station_tx_retries".into(), 55.0),
+            (2000, "wlan_station_tx_failed".into(), 11.0),
+        ];
+        let pts = build_goodput_series(&rows);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].tx_airtime_pct, None, "no delta without a predecessor");
+        assert_eq!(pts[1].tx_airtime_pct, Some(20.0));
+        assert_eq!(pts[1].rx_airtime_pct, Some(10.0));
+        assert_eq!(pts[1].tx_pps, Some(100.0));
+        assert_eq!(pts[1].rx_pps, Some(50.0));
+        assert_eq!(pts[1].tx_retries_ps, Some(5.0));
+        assert_eq!(pts[1].tx_failed_ps, Some(1.0));
+    }
+
+    #[test]
+    fn counter_reset_yields_no_rate_instead_of_a_spike() {
+        let rows = vec![
+            (1000, "wlan_station_tx_packets".into(), 5_000.0),
+            (2000, "wlan_station_tx_packets".into(), 3.0), // rebooted
+        ];
+        let pts = build_goodput_series(&rows);
+        assert_eq!(pts[1].tx_pps, None, "reset must not chart a negative/insane rate");
     }
 
     #[test]
