@@ -117,22 +117,36 @@ async function logout() {
   showLogin('Signed out');
 }
 const TABS = ['overview','clients','floorplan','rf','ap'];
+function currentHashFloor() {
+  const segs = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  return segs[0] === 'floorplan' && segs[1] ? decodeURIComponent(segs[1]) : null;
+}
 function showTab(tab) {
   document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active', x.dataset.tab===tab));
   TABS.forEach(t => $('tab-'+t).classList.toggle('hidden', t!==tab));
 }
-// Hash router: #/<tab>, #/clients/<mac>, #/ap/<name> — so browser refresh
-// and Back/Forward land on the page (and detail view) that was open.
+// Hash router: #/<tab>, #/clients/<mac>, #/ap/<name>, #/floorplan/<floor> —
+// so browser refresh and Back/Forward land on the page (and detail view)
+// that was open.
 function goto(path) {
   const target = '#' + path;
   if (location.hash === target) applyRoute();
   else location.hash = target;
 }
-function applyRoute() {
+async function applyRoute() {
   const segs = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   const tab = TABS.includes(segs[0]) ? segs[0] : 'overview';
-  if (tab === 'ap' && segs[1]) { renderAp(decodeURIComponent(segs[1])); return; }
-  if (tab === 'clients' && segs[1]) { renderSta(decodeURIComponent(segs[1])); return; }
+  if (tab === 'ap' && segs[1]) { await renderAp(decodeURIComponent(segs[1])); return; }
+  if (tab === 'clients' && segs[1]) {
+    // Prime the base list behind the detail so "back" has content.
+    initClientsTab();
+    await renderSta(decodeURIComponent(segs[1]));
+    return;
+  }
+  if (tab === 'floorplan') {
+    const want = currentHashFloor();
+    if (want) currentFloor = want; // restored before loadFloorData picks
+  }
   showTab(tab);
   if (tab === 'clients') $('sta-detail').classList.add('hidden');
   if (tab === 'overview') loadOverview();
@@ -672,10 +686,49 @@ async function loadFloorData() {
   } catch(e) { status(e.message,'bad'); }
 }
 
+async function loadFloorData() {
+  try {
+    const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
+    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || []; fleetAps = ap.fleet_aps || [];
+    renderFloorList();
+    const defOpt = mk('option', { value: '' }, '(use default attenuation)');
+    $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
+    $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
+    $('mat-list').replaceChildren(...materials.map(m =>
+      mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m)));
+    const prevAp = $('fp-ap-select') ? $('fp-ap-select').value : '';
+    const apNames = [...new Set([
+      ...fleetAps.map(a => a.name || a),
+      ...apInputs.map(a => a.ap),
+    ])].filter(Boolean);
+    if (apNames.length) $('fp-ap-select').replaceChildren(...apNames.map(a => mk('option', null, a)));
+    else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs in fleet)'));
+    if (prevAp && apNames.includes(prevAp)) $('fp-ap-select').value = prevAp;
+    refreshRfApOptions();
+    if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
+    else if (floors.length) await selectFloor(floors[0].floor);
+    else drawFloor();
+    if (profiles.length && !currentWallProfile) { currentWallProfile = profiles[0].name; $('wp-select').value = currentWallProfile; loadProfileEditor(); }
+  } catch(e) { status(e.message,'bad'); }
+}
+
+// The selected floor lives in the hash (#/floorplan/<id>) so refresh — and
+// the floors list — restore it. Written via replaceState: selection changes
+// should not pollute Back/Forward history.
+function reflectFloorInHash(id) {
+  if (!id) return;
+  const target = '#/floorplan/' + encodeURIComponent(id);
+  if (location.hash === target) return;
+  history.replaceState(null, '', target);
+}
+
+function gotoFloor(id) { goto('/floorplan/' + encodeURIComponent(id)); }
+
 async function selectFloor(id) {
   const changed = currentFloor !== id;
   if (changed) { selectedWallId = null; selectedAp = null; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
   currentFloor = id;
+  reflectFloorInHash(id);
   document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
   refreshRfApOptions();
   if (simData && simData.floor !== id) {
@@ -1527,7 +1580,7 @@ document.addEventListener('click', ev => {
     case 'new-profile': newProfile(); break;
     case 'save-profile': saveProfile(); break;
     case 'reset-profile': resetProfile(); break;
-    case 'select-floor': selectFloor(el.dataset.floor); break;
+    case 'select-floor': gotoFloor(el.dataset.floor); break;
     case 'open-ap': ev.stopPropagation(); gotoAp(el.dataset.ap || el.textContent); break;
     case 'delete-wall': deleteWall(el.dataset.wallId); break;
     case 'apply-plan': applyPlan(el.dataset.commit === 'true'); break;

@@ -708,7 +708,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     let html = include_str!("../src/ui.html");
     let ui_js = include_str!("ui/ui.js");
     let ui_css = include_str!("ui/ui.css");
-    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels", "Clients by band", "Busiest channels", "top-aps-airtime", "donut(", "gotoAp(", "ap-reasons", "Status explanation", "ap-chart-noise", "ap-chart-airtime", "ap-chart-clients", "ap-chart-bandwidth", "TX (negative)", "sortable", "sta-cards", "sta-chart-goodput", "sta-chart-signal", "top-clients-goodput", "Worst clients by estimated goodput", "Past 24 hours", "clients-mode", "clients-filter", "ROW_CAP", "applyRoute", "gotoSta("] {
+    for marker in ["Overview", "Floorplan", "/v1/ui/sta/", "Simulate coverage", "Plan channels", "Clients by band", "Busiest channels", "top-aps-airtime", "donut(", "gotoAp(", "ap-reasons", "Status explanation", "ap-chart-noise", "ap-chart-airtime", "ap-chart-clients", "ap-chart-bandwidth", "TX (negative)", "sortable", "sta-cards", "sta-chart-goodput", "sta-chart-signal", "top-clients-goodput", "Worst clients by estimated goodput", "Past 24 hours", "clients-mode", "clients-filter", "ROW_CAP", "applyRoute", "gotoSta(", "gotoFloor(", "reflectFloorInHash", "currentHashFloor"] {
         assert!(html.contains(marker) || ui_js.contains(marker), "admin UI page missing: {marker}");
     }
     assert!(!ui_css.is_empty(), "external UI stylesheet missing");
