@@ -51,6 +51,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .legend { font-size:12px; line-height:1.7; min-width:90px; }
 .legend .dot { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; }
 .bar-row { display:grid; grid-template-columns:110px 1fr 58px; gap:8px; align-items:center; font-size:12px; margin:4px 0; }
+.bar-row.clickable { cursor:pointer; border-radius:4px; padding:2px 4px; margin-left:-4px; margin-right:-4px; }
+.bar-row.clickable:hover { background:var(--soft); }
+.ap-link { color:var(--accent); cursor:pointer; text-decoration:underline; }
 .bar-track { background:#eef2f6; border-radius:3px; height:12px; overflow:hidden; }
 .bar-fill { background:var(--accent); height:12px; border-radius:3px; }
 .bar-fill.warn { background:#d98b00; }
@@ -338,8 +341,11 @@ function barList(el, rows, unit, colorFn) {
     const cls = colorFn ? colorFn(r.value) : '';
     const label = r.label || r.ap || '';
     const val = Math.abs(r.value) < 1 ? r.value.toFixed(3) : r.value.toFixed(1);
-    return '<div class="bar-row"><div title="'+esc(label)+'" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(label)+'</div><div class="bar-track"><div class="bar-fill '+cls+'" style="width:'+pct.toFixed(1)+'%"></div></div><div>'+esc(val)+' '+esc(unit||'')+'</div></div>';
+    const apAttr = r.ap ? ' data-ap="'+esc(r.ap)+'"' : '';
+    const clickable = r.ap ? ' clickable' : '';
+    return '<div class="bar-row'+clickable+'"'+apAttr+'><div title="'+esc(label)+'" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(label)+'</div><div class="bar-track"><div class="bar-fill '+cls+'" style="width:'+pct.toFixed(1)+'%"></div></div><div>'+esc(val)+' '+esc(unit||'')+'</div></div>';
   }).join('');
+  el.querySelectorAll('.bar-row[data-ap]').forEach(row => row.onclick = () => openAp(row.dataset.ap));
 }
 
 function lineChart(el, pts, color) {
@@ -377,8 +383,8 @@ function lineChartMulti(el, series, unitFmt) {
 }
 
 function renderApStatusTable(el, rows) {
-  el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th></tr></thead><tbody>' +
-    (rows || []).map(a => '<tr class="clickable" data-ap="'+esc(a.name)+'"><td>'+esc(a.name)+'</td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td></tr>').join('') + '</tbody>';
+  el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th><th></th></tr></thead><tbody>' +
+    (rows || []).map(a => '<tr class="clickable" data-ap="'+esc(a.name)+'"><td><span class="ap-link" data-ap="'+esc(a.name)+'">'+esc(a.name)+'</span></td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td><td><button class="primary" onclick="event.stopPropagation(); openAp(this.dataset.ap)" data-ap="'+esc(a.name)+'">Details</button></td></tr>').join('') + '</tbody>';
   el.querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => openAp(tr.dataset.ap));
 }
 
@@ -428,10 +434,10 @@ async function loadOverview() {
     donut($('chart-band'), d.clients_by_band);
     donut($('chart-ssid'), d.clients_by_ssid);
     donut($('chart-vlan'), d.clients_by_vlan);
-    barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value})), 'clients');
-    barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value})), 'bit/s');
-    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), '%', v=>v>70?'bad':v>40?'warn':'');
-    barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'dBm');
+    barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'clients');
+    barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'bit/s');
+    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), '%', v=>v>70?'bad':v>40?'warn':'');
+    barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), 'dBm');
     barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
