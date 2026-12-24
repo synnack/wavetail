@@ -456,9 +456,10 @@ mod tests {
         assert!(js.contains("if (!fp.image_svg || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
         assert!(js.contains("a.ap === p.ap && a.band === activeBand"), "AP marker label must use the selected RF band");
         assert!(js.contains("Computing channel / TX-power plan") && js.contains("scrollIntoView"), "plan action must show progress and reveal its result");
-        for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "startSimAnimation", "startWaveAnimation", "drawWaveFrame", "/v1/ui/rf/wave", "requestAnimationFrame"] {
+        for marker in ["renderWallInspector", "renderApInspector", "wallAtCanvasPoint", "apAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt", "moveApOnPlan", "moveApToFloor", "returnApToInventory", "drawRfHeatmap"] {
             assert!(js.contains(marker), "ui.js missing interactive floorplan behavior: {marker}");
         }
+        assert!(!js.contains("startWaveAnimation") && !js.contains("startSimAnimation"), "coverage view must render the steady Helmholtz field, not a time-domain animation");
         assert!(html.contains("id=\"fp-wall-inspector\""), "ui.html missing wall inspector");
         assert!(html.contains("id=\"fp-ap-inspector\""), "ui.html missing AP inspector");
         assert!(html.contains("id=\"fp-ap-azimuth\"") && html.contains("id=\"fp-ap-elevation\""), "AP orientation controls missing");
