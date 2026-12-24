@@ -1067,7 +1067,8 @@ pub struct GoodputEstimate {
     pub available_airtime_pct: f64,
     pub active_clients_on_radio: usize,
     pub effective_competing_clients: f64,
-    pub per_client_airtime_pct: f64,
+    pub contention_factor: f64,
+    pub usable_airtime_pct: f64,
     pub preamble_us: f64,
     pub slot_us: f64,
     pub backoff_slots: f64,
@@ -1392,12 +1393,16 @@ pub fn estimate_goodput(
     // Idle clients do not consume a fair share. Only as utilization rises do
     // the other clients become real competitors for airtime.
     let effective = 1.0 + (n - 1) as f64 * util;
-    let per_client = available / effective;
+    // A small contention penalty rather than an even per-client airtime split:
+    // the estimate is what is available to this client, with a modest
+    // reduction as more users contend for the same radio.
+    let contention = 1.0 / (1.0 + 0.05 * (n - 1) as f64);
+    let usable = available * contention;
     let rate_for_model = phy_down.or(phy_up).unwrap_or(0.0);
     let (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, _) =
-        phy_overhead_model(rate_for_model, band, effective.round().max(1.0) as usize);
-    let eff_down = phy_down.map(|r| frame_efficiency(r, band, effective.round().max(1.0) as usize));
-    let eff_up = phy_up.map(|r| frame_efficiency(r, band, effective.round().max(1.0) as usize));
+        phy_overhead_model(rate_for_model, band, n);
+    let eff_down = phy_down.map(|r| frame_efficiency(r, band, n));
+    let eff_up = phy_up.map(|r| frame_efficiency(r, band, n));
     GoodputEstimate {
         protocol_efficiency_downlink: eff_down,
         protocol_efficiency_uplink: eff_up,
@@ -1405,7 +1410,8 @@ pub fn estimate_goodput(
         available_airtime_pct: available * 100.0,
         active_clients_on_radio: n,
         effective_competing_clients: effective,
-        per_client_airtime_pct: per_client * 100.0,
+        contention_factor: contention,
+        usable_airtime_pct: usable * 100.0,
         preamble_us,
         slot_us,
         backoff_slots,
@@ -1417,8 +1423,8 @@ pub fn estimate_goodput(
         band: band.map(String::from),
         phy_downlink_bps: phy_down,
         phy_uplink_bps: phy_up,
-        estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * per_client),
-        estimated_uplink_bps: phy_up.map(|r| r * eff_up.unwrap_or(0.0) * per_client),
+        estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * usable),
+        estimated_uplink_bps: phy_up.map(|r| r * eff_up.unwrap_or(0.0) * usable),
         driver_expected_bps: expected,
     }
 }
@@ -1535,13 +1541,12 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     detail.goodput_estimate = Some(estimate);
     for pt in &mut detail.goodput {
         let n = active_at(&active_counts, pt.ts_ms);
-        let effective = 1.0 + (n.saturating_sub(1)) as f64 * util;
-        let per_client = available / effective;
-        let neff = effective.round().max(1.0) as usize;
-        let eff_down = pt.phy_tx_bps.map(|r| frame_efficiency(r, band.as_deref(), neff));
-        let eff_up = pt.phy_rx_bps.map(|r| frame_efficiency(r, band.as_deref(), neff));
-        pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * eff_down.unwrap_or(0.0) * per_client);
-        pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * eff_up.unwrap_or(0.0) * per_client);
+        let contention = 1.0 / (1.0 + 0.05 * (n.saturating_sub(1)) as f64);
+        let usable = available * contention;
+        let eff_down = pt.phy_tx_bps.map(|r| frame_efficiency(r, band.as_deref(), n));
+        let eff_up = pt.phy_rx_bps.map(|r| frame_efficiency(r, band.as_deref(), n));
+        pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * eff_down.unwrap_or(0.0) * usable);
+        pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * eff_up.unwrap_or(0.0) * usable);
     }
     match crate::persist::clickhouse_post(&url, &logs_query(mac, range, lim.min(5000))).await {
         Ok(text) => match parse_log_rows(&text) {
@@ -1563,26 +1568,28 @@ mod tests {
     fn goodput_estimate_models_overhead_and_multi_client_contention() {
         let one = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0), Some("5g"), 1);
         assert_eq!(one.available_airtime_pct, 75.0);
-        assert_eq!(one.per_client_airtime_pct, 75.0);
+        assert_eq!(one.contention_factor, 1.0);
+        assert_eq!(one.usable_airtime_pct, 75.0);
         assert!(one.preamble_us > 0.0 && one.backoff_us > 0.0 && one.sifs_us > 0.0);
         assert!(one.protocol_efficiency_downlink.unwrap() < 1.0);
         assert_eq!(one.driver_expected_bps, Some(90_000_000.0));
         let many = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0), Some("5g"), 4);
         assert_eq!(many.active_clients_on_radio, 4);
         assert!((many.effective_competing_clients - 1.75).abs() < 1e-9);
-        assert!(many.per_client_airtime_pct < one.per_client_airtime_pct);
+        assert!(many.contention_factor < 1.0 && many.contention_factor > 0.8);
+        assert!(many.usable_airtime_pct < one.usable_airtime_pct);
         assert!(many.backoff_slots > one.backoff_slots);
         assert!(many.backoff_slots < 20.0, "backoff should not scale linearly to 60 slots");
         assert!(many.protocol_efficiency_downlink.unwrap() < one.protocol_efficiency_downlink.unwrap());
         assert!(many.estimated_downlink_bps.unwrap() < one.estimated_downlink_bps.unwrap());
-        // Low utilization: idle clients do not take an even share.
+        // Low utilization: idle clients are a small contention penalty, not an even split.
         let idle = estimate_goodput(Some(100_000_000.0), None, None, Some(5.0), Some("5g"), 8);
         assert!((idle.effective_competing_clients - 1.35).abs() < 1e-9);
-        assert!(idle.per_client_airtime_pct > 70.0);
-        // High utilization: all clients compete.
+        assert!(idle.usable_airtime_pct > 70.0);
+        // High utilization: available airtime dominates.
         let busy = estimate_goodput(Some(100_000_000.0), None, None, Some(90.0), Some("5g"), 8);
         assert!(busy.effective_competing_clients > 7.0);
-        assert!(busy.per_client_airtime_pct < 2.0);
+        assert!(busy.usable_airtime_pct < 10.0);
         let full = estimate_goodput(Some(100_000_000.0), None, None, None, Some("5g"), 1);
         assert_eq!(full.available_airtime_pct, 100.0);
         assert!(full.protocol_efficiency_downlink.unwrap() < 1.0);
