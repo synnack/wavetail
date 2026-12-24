@@ -1181,13 +1181,20 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 }
                 [a] if a == "candidate" => {
                     let v = api_json(cfg, "GET", "/v1/config/candidate", None).await?;
-                    Ok(CommandOutput::config(with_newline(
-                        v["config"].as_str().unwrap_or("").to_string(),
-                    )))
+                    match v["config"].as_str() {
+                        Some(text) if !text.is_empty() => Ok(CommandOutput::config(with_newline(text.to_string()))),
+                        // No candidate pending: not an error, just nothing to show.
+                        _ => Ok(CommandOutput::plain(
+                            "no candidate configuration (nothing pending — run 'wifictl configure' to start one)\n",
+                        )),
+                    }
                 }
                 [a] if a == "diff" => {
                     let v = api_json(cfg, "GET", "/v1/config/compare", None).await?;
-                    Ok(CommandOutput::plain(v["diff"].as_str().unwrap_or("").to_string()))
+                    match v["diff"].as_str() {
+                        Some(diff) if !diff.is_empty() => Ok(CommandOutput::plain(diff.to_string())),
+                        _ => Ok(CommandOutput::plain("no pending configuration changes\n")),
+                    }
                 }
                 [a, tail @ ..] if a == "users" => {
                     let (prefix, include_tk) = parse_users_args(tail)?;

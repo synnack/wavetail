@@ -1575,14 +1575,22 @@ impl ConfigManager {
         Ok(updated)
     }
 
+    /// Pending diff: candidate vs active. No candidate simply means no
+    /// pending changes — an empty diff, not an error (`show diff`, the UI
+    /// commit review and the RF plan flow all read this state routinely).
     pub fn compare(&self) -> Result<String, String> {
         let active = self.active_text().unwrap_or_default();
-        let candidate = self.candidate_text().ok_or("no candidate configuration")?;
+        let candidate = self
+            .candidate_text()
+            .or_else(|| self.active_text())
+            .unwrap_or_default();
         Ok(unified_diff(&active, &candidate))
     }
 
     pub fn check_candidate(&self) -> Result<FleetConfig, String> {
-        let candidate = self.candidate_text().ok_or("no candidate configuration")?;
+        let candidate = self.candidate_text().ok_or_else(|| {
+            "nothing to commit: no candidate configuration (start one with 'wifictl configure', then make changes)".to_string()
+        })?;
         parse_fleet_text(&candidate)
     }
 
@@ -1736,7 +1744,9 @@ impl ConfigManager {
         comment: Option<&str>,
         confirmed_minutes: Option<u64>,
     ) -> Result<CommitOutcome, String> {
-        let candidate = self.candidate_text().ok_or("no candidate configuration")?;
+        let candidate = self.candidate_text().ok_or_else(|| {
+            "nothing to commit: no candidate configuration (start one with 'wifictl configure', then make changes)".to_string()
+        })?;
         let deadline = confirmed_minutes.map(|m| now_ms().saturating_add(m.saturating_mul(60_000)));
         self.commit_with_deadline(&candidate, actor, comment, deadline)
     }
@@ -2043,6 +2053,29 @@ ap "ap1" {
         assert!(parse_fleet_text(&dup).unwrap_err().contains("duplicate AP"));
         let bad_mode = BASE.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"wat\"");
         assert!(parse_fleet_text(&bad_mode).unwrap_err().contains("tunnel_mode"));
+    }
+
+    #[test]
+    fn compare_without_candidate_is_empty_diff_not_an_error() {
+        // No active config and no candidate: nothing pending anywhere.
+        let (mgr, _dir) = manager("cmp-none", false);
+        assert_eq!(mgr.compare().unwrap(), "", "no candidate must be an empty diff");
+
+        // Active but no candidate: pending = none, diff between identical
+        // texts is empty. Commit remains an error (nothing to commit).
+        mgr.commit_with_deadline(BASE, "test", None, None).unwrap();
+        assert!(mgr.candidate_text().is_none());
+        assert_eq!(mgr.compare().unwrap(), "");
+
+        let err = mgr.commit("test", None, None).unwrap_err();
+        assert!(err.contains("nothing to commit") && err.contains("configure"), "{err}");
+        let check = mgr.check_candidate().unwrap_err();
+        assert!(check.contains("nothing to commit"), "{check}");
+
+        // With a candidate: diff flows again.
+        mgr.set_path("site.name", "renamed").unwrap();
+        let diff = mgr.compare().unwrap();
+        assert!(diff.contains("renamed"), "{diff}");
     }
 
     #[test]
