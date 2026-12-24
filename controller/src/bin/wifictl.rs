@@ -125,7 +125,7 @@ const AP_PROPS: &[&str] = &[
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
-const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile"];
+const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps"];
 const LOAD_MODES: &[&str] = &["override", "merge"];
@@ -262,6 +262,18 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
         out.extend(rest[2..].iter().cloned());
     }
     Ok(out)
+}
+
+fn set_path_and_value(rest: &[String]) -> Option<(String, String)> {
+    if rest.len() < 2 { return None; }
+    if rest.len() >= 6
+        && rest[0] == "ap-group"
+        && rest[2] == "radio"
+        && rest[4] == "allowed-channels"
+    {
+        return Some((rest[..5].join("."), rest[5..].join(",")));
+    }
+    Some((rest[..rest.len() - 1].join("."), rest.last().cloned().unwrap_or_default()))
 }
 
 fn resolve_command_tokens(args: &[String]) -> Result<Vec<String>, String> {
@@ -584,6 +596,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "htmode" => "HT/VHT/HE/EHT mode and channel width (e.g. HE80)",
             "channel" => "Primary channel number",
             "channel-width" => "Channel width in MHz (20/40/80/160/320)",
+            "allowed-channels" => "Allowed channel list for RF planning (space/comma separated)",
             "txpower" => "Transmit power in dBm (0..33)",
             "min-rate" | "basic-rate" => "Minimum/basic rate in Mbps (6..54, no 802.11b)",
             "ofdma" => "Enable/disable HE/EHT OFDMA",
@@ -1208,8 +1221,8 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
                 return Ok(CommandOutput::plain("password hash set\n"));
             }
-            let path = rest[..rest.len() - 1].join(".");
-            let value = rest.last().cloned().unwrap_or_default();
+            let (path, value) = set_path_and_value(&rest)
+                .ok_or("usage: set <path...> <value>")?;
             api_json(
                 cfg,
                 "POST",
@@ -2136,6 +2149,21 @@ ap "ap1" {
         assert_eq!(resolved, vec!["set", "ap", "ap1", "radio", "2g", "ssid", "lab-eap"]);
         let args: Vec<String> = ["show", "c"].iter().map(|s| s.to_string()).collect();
         assert!(resolve_command_tokens(&args).is_err());
+    }
+
+    #[test]
+    fn set_path_supports_allowed_channel_lists() {
+        let v: Vec<String> = ["ap-group", "default", "radio", "5g", "allowed-channels", "36", "40"]
+            .iter().map(|s| s.to_string()).collect();
+        let (path, value) = set_path_and_value(&v).unwrap();
+        assert_eq!(path, "ap-group.default.radio.5g.allowed-channels");
+        assert_eq!(value, "36,40");
+        let v: Vec<String> = ["ap-group", "default", "radio", "5g", "allowed-channels", "36,40"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(set_path_and_value(&v).unwrap().1, "36,40");
+        let v: Vec<String> = ["ap-group", "default", "country", "NL"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(set_path_and_value(&v).unwrap(), ("ap-group.default.country".into(), "NL".into()));
     }
 
     #[test]

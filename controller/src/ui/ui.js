@@ -701,6 +701,17 @@ async function loadFloorData() {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
     floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || []; fleetAps = ap.fleet_aps || [];
     renderFloorList();
+    for (const band of ['2g', '5g', '6g']) {
+      const vals = [...new Set(apInputs.filter(a => a.band === band && a.allowed_channels && a.allowed_channels.length).flatMap(a => a.allowed_channels))].sort((a,b) => a-b);
+      const inputs = [...document.querySelectorAll(`[data-plan-ch="${band}"]`)];
+      inputs.forEach(el => {
+        el.placeholder = vals.length ? vals.join(',') : 'regulatory default';
+        if (!el.dataset.planBound) {
+          el.dataset.planBound = '1';
+          el.addEventListener('input', () => inputs.forEach(o => { if (o !== el) o.value = el.value; }));
+        }
+      });
+    }
     const defOpt = mk('option', { value: '' }, '(use default attenuation)');
     $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
     $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
@@ -1563,6 +1574,16 @@ async function simulateFloor() {
 
 async function planRf() {
   const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  const allowed = {};
+  for (const band of ['2g', '5g', '6g']) {
+    let val = '';
+    document.querySelectorAll(`[data-plan-ch="${band}"]`).forEach(el => { if (!val && el.value.trim()) val = el.value.trim(); });
+    if (val) {
+      const list = val.split(/[,\s]+/).map(x => Number(x)).filter(x => Number.isInteger(x) && x > 0);
+      if (list.length) allowed[band] = list;
+    }
+  }
+  if (Object.keys(allowed).length) body.allowed_channels = allowed;
   const r1 = $('rf-plan-result'), r2 = $('rf-plan-result2');
   const btns = [...document.querySelectorAll('[data-action="plan-rf"]')];
   btns.forEach(b => { b.disabled = true; });

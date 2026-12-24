@@ -1099,6 +1099,8 @@ pub struct ApRfInput {
     pub htmode: Option<String>,
     #[serde(default)]
     pub country: Option<String>,
+    #[serde(default)]
+    pub allowed_channels: Vec<u32>,
 }
 
 fn default_gain() -> f64 { 3.0 }
@@ -1839,17 +1841,17 @@ fn regulatory_region(country: Option<&str>) -> &'static str {
     }
 }
 
-pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
+fn all_regulatory_channels(band: &str, country: Option<&str>) -> Vec<u32> {
     let region = regulatory_region(country);
     match band {
         "2g" => match region {
-            "FCC" => vec![1, 6, 11],
-            "JP" => vec![1, 6, 11, 14],
-            // ETSI 2.4 GHz: channels 1-13; 20 MHz non-overlapping set 1/5/9/13.
-            _ => vec![1, 5, 9, 13],
+            "FCC" => (1..=11).collect(),
+            "JP" => (1..=14).collect(),
+            _ => (1..=13).collect(),
         },
         "5g" => {
-            let mut ch = vec![36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144];
+            let mut ch: Vec<u32> = (36..=64).step_by(4).collect();
+            ch.extend((100..=144).step_by(4));
             if region == "FCC" { ch.extend([149, 153, 157, 161, 165]); }
             ch
         }
@@ -1861,34 +1863,104 @@ pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
     }
 }
 
+pub fn valid_channel_number(band: &str, ch: u32) -> bool {
+    match band {
+        "2g" => (1..=14).contains(&ch),
+        "5g" => [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165].contains(&ch),
+        "6g" => (1..=233).contains(&ch) && (ch - 1) % 4 == 0,
+        _ => false,
+    }
+}
+
+/// Default planning candidates. 5 GHz 100-144 require a 10-minute DFS CAC in
+/// ETSI/FCC and are excluded unless explicitly allowed by AP-group config or a
+/// plan override.
+pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
+    let region = regulatory_region(country);
+    match band {
+        "2g" => match region {
+            "FCC" => vec![1, 6, 11],
+            "JP" => vec![1, 6, 11, 14],
+            _ => vec![1, 5, 9, 13],
+        },
+        "5g" => {
+            let mut ch: Vec<u32> = (36..=64).step_by(4).collect();
+            if region == "FCC" { ch.extend([149, 153, 157, 161, 165]); }
+            ch
+        }
+        "6g" => all_regulatory_channels("6g", country),
+        _ => Vec::new(),
+    }
+}
+
 fn channel_width_mhz(ap: &ApRfInput) -> u32 {
     let h = ap.htmode.as_deref().unwrap_or("").to_ascii_uppercase();
     let digits: String = h.chars().filter(|c| c.is_ascii_digit()).collect();
     let w = digits.parse::<u32>().unwrap_or(20);
-    if w >= 160 { 160 } else if w >= 80 { 80 } else if w >= 40 { 40 } else { 20 }
+    if w >= 320 { 320 } else if w >= 160 { 160 } else if w >= 80 { 80 } else if w >= 40 { 40 } else { 20 }
 }
 
-fn channels_for_ap(ap: &ApRfInput) -> Vec<u32> {
-    let allowed = channels_for_band(&ap.band, ap.country.as_deref());
+fn max_2g_channel(country: Option<&str>) -> u32 {
+    match regulatory_region(country) {
+        "FCC" => 11,
+        "JP" => 14,
+        _ => 13,
+    }
+}
+
+fn channel_block_start(band: &str, ch: u32, width: u32) -> Option<u32> {
+    if width <= 20 { return Some(ch); }
+    match band {
+        "5g" => {
+            let starts: &[u32] = match width {
+                160 => &[36, 100],
+                80 => &[36, 52, 100, 116, 132, 149],
+                40 => &[36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
+                _ => return Some(ch),
+            };
+            let need = width / 20;
+            starts.iter().copied().find(|s| ch >= *s && ch <= *s + 4 * (need - 1))
+        }
+        "6g" => {
+            let step = (width / 20) * 4;
+            Some(1 + ((ch.saturating_sub(1)) / step) * step)
+        }
+        _ => Some(ch),
+    }
+}
+
+fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Vec<u32>>>) -> Vec<u32> {
     let width = channel_width_mhz(ap);
-    if width <= 20 || ap.band == "2g" { return allowed; }
-    if ap.band == "5g" {
-        let starts: Vec<u32> = match width {
-            160 => vec![36, 100],
-            80 => vec![36, 52, 100, 116, 132, 149],
-            40 => vec![36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
-            _ => return allowed,
-        };
-        let need = width / 20;
-        return starts.into_iter().filter(|s| {
-            (0..need).all(|i| allowed.contains(&(s + 4 * i)))
-        }).collect();
+    let mut base: Vec<u32> = if let Some(list) = override_channels.and_then(|m| m.get(&ap.band)) {
+        list.clone()
+    } else if !ap.allowed_channels.is_empty() {
+        ap.allowed_channels.clone()
+    } else {
+        channels_for_band(&ap.band, ap.country.as_deref())
+    };
+    base.retain(|ch| valid_channel_number(&ap.band, *ch));
+    base.sort_unstable(); base.dedup();
+    if width <= 20 { return base; }
+    if ap.band == "5g" || ap.band == "6g" {
+        // Collapse channels into their width-sized block (36/40/44/48 are one
+        // HE80 block), and recommend the lowest allowed primary in each block.
+        let mut blocks: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        for ch in base {
+            if let Some(start) = channel_block_start(&ap.band, ch, width) {
+                if channel_occupancy_mhz(&ap.band, start, width, ap.country.as_deref()).is_some() {
+                    let entry = blocks.entry(start).or_insert(ch);
+                    if ch < *entry { *entry = ch; }
+                }
+            }
+        }
+        return blocks.into_values().collect();
     }
-    if ap.band == "6g" {
-        let step = (width / 20) * 4;
-        return allowed.into_iter().filter(|ch| (ch - 1) % step == 0).collect();
+    if ap.band == "2g" {
+        return base.into_iter()
+            .filter(|ch| channel_occupancy_mhz("2g", *ch, 40, ap.country.as_deref()).is_some())
+            .collect();
     }
-    allowed
+    base
 }
 
 fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
@@ -1908,33 +1980,42 @@ fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
     }
 }
 
-fn channel_block_center_mhz(band: &str, ch: u32, width: u32) -> Option<f64> {
-    if width <= 20 || band == "2g" { return channel_freq_mhz(band, ch); }
-    let start = if band == "5g" {
-        let starts: &[u32] = match width {
-            160 => &[36, 100],
-            80 => &[36, 52, 100, 116, 132, 149],
-            40 => &[36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
-            _ => return channel_freq_mhz(band, ch),
+/// Occupied frequency span `(low_mhz, high_mhz)` for a channel at the given
+/// width. On 2.4 GHz a 40 MHz channel uses the primary plus the adjacent
+/// 20 MHz channel (HT40+ when it fits in the regulatory band, else HT40-).
+fn channel_occupancy_mhz(band: &str, ch: u32, width: u32, country: Option<&str>) -> Option<(f64, f64)> {
+    let width = if band == "2g" && width > 20 { 40 } else { width };
+    if width <= 20 {
+        let f = channel_freq_mhz(band, ch)?;
+        return Some((f - 10.0, f + 10.0));
+    }
+    if band == "2g" {
+        let f = channel_freq_mhz(band, ch)?;
+        let max = max_2g_channel(country);
+        let center = if ch + 4 <= max {
+            f + 10.0
+        } else if ch >= 5 {
+            f - 10.0
+        } else {
+            return None;
         };
-        let need = width / 20;
-        *starts.iter().find(|s| {
-            let s = **s;
-            ch >= s && ch <= s + 4 * (need - 1)
-        }).unwrap_or(&ch)
-    } else if band == "6g" {
-        let step = (width / 20) * 4;
-        1 + ((ch.saturating_sub(1)) / step) * step
-    } else {
-        return channel_freq_mhz(band, ch);
-    };
-    channel_freq_mhz(band, start).map(|f| f + (width as f64 - 20.0) / 2.0)
+        return Some((center - 20.0, center + 20.0));
+    }
+    let start = channel_block_start(band, ch, width)?;
+    let fs = channel_freq_mhz(band, start)?;
+    let center = fs + (width as f64 - 20.0) / 2.0;
+    Some((center - width as f64 / 2.0, center + width as f64 / 2.0))
 }
 
-fn channel_overlap_mhz(band: &str, ch1: u32, w1: u32, ch2: u32, w2: u32) -> f64 {
-    let (Some(f1), Some(f2)) = (channel_block_center_mhz(band, ch1, w1), channel_block_center_mhz(band, ch2, w2)) else { return 0.0; };
-    let overlap = (w1 as f64 + w2 as f64) / 2.0 - (f1 - f2).abs();
-    overlap.max(0.0)
+fn channel_overlap_mhz(
+    band: &str, ch1: u32, w1: u32, c1: Option<&str>,
+    ch2: u32, w2: u32, c2: Option<&str>,
+) -> f64 {
+    let (Some((a0, a1)), Some((b0, b1))) = (
+        channel_occupancy_mhz(band, ch1, w1, c1),
+        channel_occupancy_mhz(band, ch2, w2, c2),
+    ) else { return 0.0; };
+    (a1.min(b1) - a0.max(b0)).max(0.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1992,6 +2073,18 @@ pub fn plan_channels_and_power(
     step_m: f64,
     threshold_dbm: f64,
 ) -> Result<RfPlan, String> {
+    plan_channels_and_power_with_override(floorplans, profiles, materials, aps, step_m, threshold_dbm, None)
+}
+
+pub fn plan_channels_and_power_with_override(
+    floorplans: &[Floorplan],
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    aps: &[ApRfInput],
+    step_m: f64,
+    threshold_dbm: f64,
+    override_channels: Option<&HashMap<String, Vec<u32>>>,
+) -> Result<RfPlan, String> {
     let mut changes = Vec::new();
     let mut sim_aps = aps.to_vec();
     let before_plan = sim_aps.clone();
@@ -2023,7 +2116,7 @@ pub fn plan_channels_and_power(
         // overlap awareness (36/40/44/48 are one 80 MHz channel, not four).
         for (pos, &idx) in band_aps.iter().enumerate() {
             let ap = &sim_aps[idx];
-            let channels = channels_for_ap(ap);
+            let channels = channels_for_ap(ap, override_channels);
             if channels.is_empty() { continue; }
             let width = channel_width_mhz(ap);
             let mut best_ch = channels[0];
@@ -2035,7 +2128,10 @@ pub fn plan_channels_and_power(
                     let other = &sim_aps[pidx];
                     if let Some(och) = other.channel {
                         let ow = channel_width_mhz(other);
-                        let ov = channel_overlap_mhz(&ap.band, ch, width, och, ow);
+                        let ov = channel_overlap_mhz(
+                            &ap.band, ch, width, ap.country.as_deref(),
+                            och, ow, other.country.as_deref(),
+                        );
                         if ov > 0.0 {
                             let dx = ap.x - other.x; let dy = ap.y - other.y;
                             let d = (dx * dx + dy * dy).sqrt();
@@ -2079,7 +2175,11 @@ pub fn plan_channels_and_power(
                     band: new.band.clone(),
                     floor: new.floor.clone(),
                     current_channel: old.channel,
-                    recommended_channel: new.channel.unwrap_or_else(|| channels_for_ap(new).first().copied().unwrap_or(1)),
+                    recommended_channel: new.channel.unwrap_or_else(|| {
+                        channels_for_ap(new, override_channels).first().copied()
+                            .or_else(|| channels_for_band(&new.band, new.country.as_deref()).first().copied())
+                            .unwrap_or(1)
+                    }),
                     current_txpower_dbm: old.tx_power_dbm,
                     recommended_txpower_dbm: new.tx_power_dbm,
                     reason: "minimize co-channel overlap and blind spots from floorplan model".into(),
@@ -2143,14 +2243,19 @@ mod tests {
         assert_eq!(channels_for_band("2g", Some("US")), vec![1, 6, 11]);
         assert!(channels_for_band("5g", Some("NL")).contains(&36));
         assert!(!channels_for_band("5g", Some("NL")).contains(&149));
+        assert!(!channels_for_band("5g", Some("NL")).contains(&100), "default must exclude 10-minute CAC channels");
         assert!(channels_for_band("5g", Some("US")).contains(&149));
         let ap80 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
-            band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()) };
-        let cand = channels_for_ap(&ap80);
-        assert_eq!(cand, vec![36, 52, 100, 116, 132]);
-        assert_eq!(channel_overlap_mhz("5g", 36, 80, 40, 80), 80.0);
-        assert_eq!(channel_overlap_mhz("5g", 36, 80, 52, 80), 0.0);
+            band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] };
+        let cand = channels_for_ap(&ap80, None);
+        assert_eq!(cand, vec![36, 52]);
+        let ap_cfg = ApRfInput { allowed_channels: vec![36, 100, 116], ..ap80.clone() };
+        assert_eq!(channels_for_ap(&ap_cfg, None), vec![36, 100, 116]);
+        let mut ov = HashMap::new(); ov.insert("5g".to_string(), vec![52]);
+        assert_eq!(channels_for_ap(&ap80, Some(&ov)), vec![52]);
+        assert_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 40, 80, Some("NL")), 80.0);
+        assert_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 52, 80, Some("NL")), 0.0);
         // Greedy plan must not place two HE80 APs on the same 80 MHz block.
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -2159,13 +2264,38 @@ mod tests {
             walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let aps = vec![
-            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()) },
-            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()) },
+            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
+            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
         ];
         let plan = plan_channels_and_power(&[fp], &profs, &mats, &aps, 2.0, -67.0).unwrap();
         let ch1 = plan.changes.iter().find(|c| c.ap == "a1").map(|c| c.recommended_channel).unwrap_or(36);
         let ch2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(40);
-        assert_eq!(channel_overlap_mhz("5g", ch1, 80, ch2, 80), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
+        assert_eq!(channel_overlap_mhz("5g", ch1, 80, Some("NL"), ch2, 80, Some("NL")), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
+    }
+
+    #[test]
+    fn channel_plan_override_and_2g40_occupancy() {
+        // 2.4 GHz HE40 occupies primary + adjacent 20 MHz channel.
+        assert_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 5, 20, Some("NL")), 20.0);
+        assert_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 9, 20, Some("NL")), 0.0);
+        assert_eq!(channel_overlap_mhz("2g", 9, 40, Some("NL"), 13, 40, Some("NL")), 40.0);
+        let ap2g40 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
+            allowed_channels: vec![] };
+        let mut ov2 = HashMap::new();
+        ov2.insert("2g".to_string(), vec![1]);
+        assert_eq!(channels_for_ap(&ap2g40, Some(&ov2)), vec![1]);
+        // Explicit 5 GHz override overrides AP-group/config base and the
+        // 10-minute-CAC default exclusion.
+        let ap5 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
+            allowed_channels: vec![36, 40, 44, 48, 100, 104, 108, 112] };
+        let mut ov5 = HashMap::new();
+        ov5.insert("5g".to_string(), vec![100, 104, 108, 112]);
+        // All four 20 MHz channels collapse to one HE80 candidate.
+        assert_eq!(channels_for_ap(&ap5, Some(&ov5)), vec![100]);
     }
 
     #[test]
@@ -2331,7 +2461,7 @@ mod tests {
             let aps = vec![ApRfInput {
                 ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
                 azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
-                band: "5g".into(), channel: Some(36), htmode: None, country: None,
+                band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![],
             }];
             let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
             assert_eq!(sim.method, "fdtd_2d");
@@ -2366,7 +2496,7 @@ mod tests {
         let aps = vec![ApRfInput {
             ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
-            band: "5g".into(), channel: Some(36), htmode: None, country: None,
+            band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![],
         }];
         let avg_behind = |pname: &str| {
             let sim = simulate("1", "5g", 1.0, &[fp_for(pname)], &profs, &mats, &aps, -67.0).unwrap();
@@ -2390,8 +2520,8 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None },
-            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None, country: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate_with_filter("1", "5g", 2.0, &[fp], &profs, &mats, &aps, -67.0, Some("ap2")).unwrap();
         assert_eq!(sim.per_ap.len(), 1);
@@ -2409,9 +2539,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "cudy-00".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
-            ApRfInput { ap: "cudy-01".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
-            ApRfInput { ap: "u6plus-01".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "cudy-00".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "cudy-01".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "u6plus-01".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("6", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         let run = |wave: &WaveGrid, src: usize| -> Vec<f64> {
@@ -2488,9 +2618,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "cudy-00".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
-            ApRfInput { ap: "cudy-01".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
-            ApRfInput { ap: "u6plus-01".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "cudy-00".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "cudy-01".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "u6plus-01".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("8", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).expect("synthetic floor simulation must converge");
         assert_eq!(sim.method, "fdtd_2d");
@@ -2515,7 +2645,7 @@ mod tests {
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("1", "5g", 1.0, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         assert_eq!(sim.method, "fdtd_2d");

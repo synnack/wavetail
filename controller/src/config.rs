@@ -238,6 +238,17 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         validate_radio_profile_ref(&owner, "2g", &group.radio_profile_2g)?;
         validate_radio_profile_ref(&owner, "5g", &group.radio_profile_5g)?;
         validate_radio_profile_ref(&owner, "6g", &group.radio_profile_6g)?;
+        for (band, list) in [
+            ("2g", &group.allowed_channels_2g),
+            ("5g", &group.allowed_channels_5g),
+            ("6g", &group.allowed_channels_6g),
+        ] {
+            for ch in list {
+                if !crate::rf::valid_channel_number(band, *ch) {
+                    return Err(format!("{owner}: radio '{band}': invalid allowed channel {ch}"));
+                }
+            }
+        }
         if let Some(c) = &group.country {
             if c.trim().is_empty() {
                 return Err(format!("{owner}: country must not be empty"));
@@ -747,6 +758,31 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     }
                     return Ok(());
                 }
+                if segs.len() == 5 && segs[4] == "allowed-channels" {
+                    let vals: Vec<u32> = raw
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<u32>().map_err(|_| format!("invalid channel '{s}'")))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for ch in &vals {
+                        if !crate::rf::valid_channel_number(band, *ch) {
+                            return Err(format!("invalid channel {ch} for band '{band}'"));
+                        }
+                    }
+                    if vals.is_empty() {
+                        rchildren.nodes_mut().retain(|n| n.name().value() != "allowed-channels");
+                        return Ok(());
+                    }
+                    let mut an = new_kdl_node("allowed-channels");
+                    for ch in vals { an.push(KdlEntry::new(KdlValue::from(ch as i128))); }
+                    if let Some(existing) = rchildren.nodes_mut().iter_mut().find(|n| n.name().value() == "allowed-channels") {
+                        *existing = an;
+                    } else {
+                        push_kdl_child(rchildren, an);
+                    }
+                    return Ok(());
+                }
                 let values: Vec<String> = raw
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
@@ -997,7 +1033,20 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     }
                     return Ok(());
                 }
-                return Err("usage: delete ap-group <name> radio <band> [ssid <profile> | radio-profile [<name>]]".into());
+                if segs.len() == 5 && segs[4] == "allowed-channels" {
+                    let radio = children.nodes_mut().iter_mut().find(|n| {
+                        n.name().value() == "radio"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
+                    }).ok_or_else(|| format!("radio '{band}' not found"))?;
+                    let rchildren = radio.children_mut().as_mut().ok_or("no allowed-channels")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| n.name().value() != "allowed-channels");
+                    if rchildren.nodes().len() == before {
+                        return Err("allowed-channels not found".into());
+                    }
+                    return Ok(());
+                }
+                return Err("usage: delete ap-group <name> radio <band> [ssid <profile> | radio-profile [<name>] | allowed-channels]".into());
             }
             remove_kdl_property(node, &segs[2])
         }
@@ -2067,6 +2116,19 @@ ap "ap1" {
         assert!(text.contains("password-hash"), "{text}");
         let deleted = delete_config_path(&text, "ui-user.admin").unwrap();
         assert!(!deleted.contains("password-hash"), "{deleted}");
+    }
+
+    #[test]
+    fn set_delete_ap_group_allowed_channels() {
+        let text = set_config_path(BASE, "ap-group.default.radio.5g.allowed-channels", "36,40,44,48").unwrap();
+        assert!(text.contains("allowed-channels 36 40 44 48"), "{text}");
+        let text = set_config_path(&text, "ap-group.default.radio.2g.allowed-channels", "1 5 9 13").unwrap();
+        assert!(text.contains("allowed-channels 1 5 9 13"), "{text}");
+        let deleted = delete_config_path(&text, "ap-group.default.radio.5g.allowed-channels").unwrap();
+        assert!(!deleted.contains("allowed-channels 36 40 44 48"), "{deleted}");
+        assert!(deleted.contains("allowed-channels 1 5 9 13"), "{deleted}");
+        let err = set_config_path(BASE, "ap-group.default.radio.5g.allowed-channels", "36,999").unwrap_err();
+        assert!(err.contains("invalid channel 999"), "{err}");
     }
 
     #[test]

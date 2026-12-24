@@ -453,13 +453,17 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
             let htmode = pf.get("htmode").and_then(|v| v.as_str()).map(String::from);
             let country = pf.get("country").and_then(|v| v.as_str()).map(String::from)
                 .or_else(|| fleet_country.clone());
+            let allowed_channels: Vec<u32> = pf.get("allowed_channels")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
             out.push(ApRfInput {
                 ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
                 height_m: p.height_m,
                 azimuth_deg: p.azimuth_deg.or(p.facing_deg),
                 elevation_deg: p.elevation_deg.or(Some(-90.0)),
                 tx_power_dbm: txpower, antenna_gain_dbi: gain,
-                band, channel, htmode, country,
+                band, channel, htmode, country, allowed_channels,
             });
         }
         if bands_seen.is_empty() {
@@ -472,7 +476,7 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
                     tx_power_dbm: p.tx_power_dbm.unwrap_or(20.0),
                     antenna_gain_dbi: p.antenna_gain_dbi.unwrap_or(3.0),
                     band: band.to_string(), channel: None, htmode: None,
-                    country: fleet_country.clone(),
+                    country: fleet_country.clone(), allowed_channels: Vec::new(),
                 });
             }
         }
@@ -958,13 +962,17 @@ pub async fn route_ui(
         }
         ("POST", ["rf", "plan"]) => {
             #[derive(Deserialize)]
-            struct PlanReq { #[serde(default)] step_m: Option<f64>, #[serde(default)] threshold_dbm: Option<f64> }
-            let req: PlanReq = if body.is_empty() { PlanReq { step_m: None, threshold_dbm: None } } else { match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) } };
+            struct PlanReq {
+                #[serde(default)] step_m: Option<f64>,
+                #[serde(default)] threshold_dbm: Option<f64>,
+                #[serde(default)] allowed_channels: Option<HashMap<String, Vec<u32>>>,
+            }
+            let req: PlanReq = if body.is_empty() { PlanReq { step_m: None, threshold_dbm: None, allowed_channels: None } } else { match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) } };
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
             let aps = gather_ap_inputs(store, &floors);
-            match rf::plan_channels_and_power(&floors, &profiles, &mats, &aps, req.step_m.unwrap_or(2.0), req.threshold_dbm.unwrap_or(-67.0)) {
+            match rf::plan_channels_and_power_with_override(&floors, &profiles, &mats, &aps, req.step_m.unwrap_or(2.0), req.threshold_dbm.unwrap_or(-67.0), req.allowed_channels.as_ref()) {
                 Ok(plan) => json_resp("200 OK", &serde_json::to_value(plan).unwrap_or_default()),
                 Err(e) => err_resp("400 Bad Request", e),
             }

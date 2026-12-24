@@ -209,12 +209,26 @@
       <h2 class="mt12">Materials</h2>
       <div id="mat-list" class="scroll"></div>
     </div>
+    <div class="panel"><h2>Channel constraints for plan</h2>
+      <div class="row">
+        <label>2g allowed channels <input data-plan-ch="2g" class="w220" placeholder="from AP-group config"></label>
+        <label>5g allowed channels <input data-plan-ch="5g" class="w220" placeholder="from AP-group config"></label>
+        <label>6g allowed channels <input data-plan-ch="6g" class="w220" placeholder="from AP-group config"></label>
+      </div>
+      <div class="muted">Leave empty to use AP-group allowed-channels, otherwise regulatory defaults. 5 GHz 10-minute-CAC channels are excluded by default.</div>
+    </div>
     <div class="panel"><h2>RF plan result</h2><div id="rf-plan-result" class="muted">No plan yet.</div></div>
   </section>
 
   <section id="tab-rf" class="hidden">
     <div class="panel"><h2>RF plan / recommendations</h2>
       <p class="muted">Plans are computed from the per-floor 2D Helmholtz wall/refraction model. Applying writes a candidate configuration; commit it separately (operator in the loop).</p>
+      <div class="row">
+        <label>2g allowed channels <input data-plan-ch="2g" class="w220" placeholder="from AP-group config"></label>
+        <label>5g allowed channels <input data-plan-ch="5g" class="w220" placeholder="from AP-group config"></label>
+        <label>6g allowed channels <input data-plan-ch="6g" class="w220" placeholder="from AP-group config"></label>
+      </div>
+      <div class="muted mb8">Leave empty to use AP-group allowed-channels, otherwise regulatory defaults. 5 GHz 10-minute-CAC channels are excluded by default.</div>
       <button data-action="plan-rf">Compute plan</button>
       <div id="rf-plan-result2" class="muted">No plan yet.</div>
     </div>

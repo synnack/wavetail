@@ -114,6 +114,10 @@ pub struct GroupConfig {
     pub radio_profile_2g: Option<String>,
     pub radio_profile_5g: Option<String>,
     pub radio_profile_6g: Option<String>,
+    /// Optional per-band allowed channel lists for the RF planner.
+    pub allowed_channels_2g: Vec<u32>,
+    pub allowed_channels_5g: Vec<u32>,
+    pub allowed_channels_6g: Vec<u32>,
     pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
     pub mtu: Option<u32>,
@@ -169,6 +173,7 @@ pub struct Binding {
     pub min_rate: Option<u32>,
     pub basic_rate: Option<u32>,
     pub channel_width: Option<u32>,
+    pub allowed_channels: Vec<u32>,
     pub ofdma: Option<bool>,
     pub mu_mimo: Option<bool>,
     pub airtime_fairness: Option<bool>,
@@ -254,6 +259,7 @@ pub fn resolve_ap(
         // Group defaults, then per-AP radio override.
         let mut list: Vec<String> = Vec::new();
         let mut radio_profile_name: Option<String> = None;
+        let mut allowed_channels: Vec<u32> = Vec::new();
         for group_name in &ap.groups {
             let group = fleet
                 .groups
@@ -277,6 +283,13 @@ pub fn resolve_ap(
             if grp.is_some() {
                 radio_profile_name = grp.clone();
             }
+            let ga = match band.as_str() {
+                "2g" => &group.allowed_channels_2g,
+                "5g" => &group.allowed_channels_5g,
+                "6g" => &group.allowed_channels_6g,
+                _ => &Vec::new(),
+            };
+            if !ga.is_empty() { allowed_channels = ga.clone(); }
         }
         let ap_override = match band.as_str() {
             "2g" => &ap.profiles_2g,
@@ -345,6 +358,7 @@ pub fn resolve_ap(
                     min_rate,
                     basic_rate,
                     channel_width,
+                    allowed_channels: allowed_channels.clone(),
                     ofdma,
                     mu_mimo,
                     airtime_fairness,
@@ -395,6 +409,7 @@ pub fn resolve_ap(
                 min_rate,
                 basic_rate,
                 channel_width,
+                allowed_channels: allowed_channels.clone(),
                 ofdma,
                 mu_mimo,
                 airtime_fairness,
@@ -545,6 +560,24 @@ fn node_arg_u32(node: &KdlNode, idx: usize) -> Result<Option<u32>, String> {
     }
 }
 
+fn node_args_u32(node: &KdlNode) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(v) = node.get(idx) {
+        match v {
+            KdlValue::Integer(i) if *i >= 0 && *i <= u32::MAX as i128 => out.push(*i as u32),
+            KdlValue::String(s) => {
+                for part in s.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()) {
+                    out.push(part.parse::<u32>().map_err(|_| format!("node '{}': invalid channel '{}'", node.name().value(), part))?);
+                }
+            }
+            _ => return Err(format!("node '{}': expected channel number", node.name().value())),
+        }
+        idx += 1;
+    }
+    Ok(out)
+}
+
 fn node_arg_strings(node: &KdlNode) -> Vec<String> {
     let mut out = Vec::new();
     let mut idx = 0usize;
@@ -619,6 +652,9 @@ struct ParsedRadios {
     radio_profile_2g: Option<String>,
     radio_profile_5g: Option<String>,
     radio_profile_6g: Option<String>,
+    allowed_2g: Option<Vec<u32>>,
+    allowed_5g: Option<Vec<u32>>,
+    allowed_6g: Option<Vec<u32>>,
     mdns_wired_2g: Option<bool>,
     mdns_wired_5g: Option<bool>,
     mdns_wired_6g: Option<bool>,
@@ -635,6 +671,9 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
         radio_profile_2g: None,
         radio_profile_5g: None,
         radio_profile_6g: None,
+        allowed_2g: None,
+        allowed_5g: None,
+        allowed_6g: None,
         mdns_wired_2g: None,
         mdns_wired_5g: None,
         mdns_wired_6g: None,
@@ -652,6 +691,7 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
             let mut list = Vec::new();
             let mut saw_ssid = false;
             let mut radio_profile = None;
+            let mut allowed_channels: Option<Vec<u32>> = None;
             let mut mdns_wired = None;
             let mut mdns_wireless = None;
             if let Some(rchildren) = child.children() {
@@ -668,6 +708,12 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                                 format!("{owner}: radio '{band}': radio-profile missing name")
                             })?;
                             radio_profile = Some(rp);
+                        }
+                        "allowed-channels" => {
+                            if !owner.starts_with("ap-group") {
+                                return Err(format!("{owner}: radio '{band}': allowed-channels is only valid on ap-group"));
+                            }
+                            allowed_channels = Some(node_args_u32(snode)?);
                         }
                         "mdns-wired-to-wireless" => {
                             mdns_wired = node_arg_bool(snode, 0)?;
@@ -687,18 +733,21 @@ fn parse_radio_nodes(node: &KdlNode, owner: &str) -> Result<ParsedRadios, String
                 "2g" => {
                     if saw_ssid { out.profiles_2g = Some(list); }
                     out.radio_profile_2g = radio_profile;
+                    out.allowed_2g = allowed_channels;
                     out.mdns_wired_2g = mdns_wired;
                     out.mdns_wireless_2g = mdns_wireless;
                 }
                 "5g" => {
                     if saw_ssid { out.profiles_5g = Some(list); }
                     out.radio_profile_5g = radio_profile;
+                    out.allowed_5g = allowed_channels;
                     out.mdns_wired_5g = mdns_wired;
                     out.mdns_wireless_5g = mdns_wireless;
                 }
                 "6g" => {
                     if saw_ssid { out.profiles_6g = Some(list); }
                     out.radio_profile_6g = radio_profile;
+                    out.allowed_6g = allowed_channels;
                     out.mdns_wired_6g = mdns_wired;
                     out.mdns_wireless_6g = mdns_wireless;
                 }
@@ -720,6 +769,9 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         radio_profile_2g: radios.radio_profile_2g,
         radio_profile_5g: radios.radio_profile_5g,
         radio_profile_6g: radios.radio_profile_6g,
+        allowed_channels_2g: radios.allowed_2g.unwrap_or_default(),
+        allowed_channels_5g: radios.allowed_5g.unwrap_or_default(),
+        allowed_channels_6g: radios.allowed_6g.unwrap_or_default(),
         country: node_field_string(node, &["country"]),
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
         mtu: node_field_u32(node, &["mtu"])?,
@@ -1167,12 +1219,12 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 un.push(KdlEntry::new(KdlValue::from(g.uci[k].as_str())));
                 gc.nodes_mut().push(un);
             }
-            for (band, list, rp) in [
-                ("2g", &g.profiles_2g, &g.radio_profile_2g),
-                ("5g", &g.profiles_5g, &g.radio_profile_5g),
-                ("6g", &g.profiles_6g, &g.radio_profile_6g),
+            for (band, list, rp, allowed) in [
+                ("2g", &g.profiles_2g, &g.radio_profile_2g, &g.allowed_channels_2g),
+                ("5g", &g.profiles_5g, &g.radio_profile_5g, &g.allowed_channels_5g),
+                ("6g", &g.profiles_6g, &g.radio_profile_6g, &g.allowed_channels_6g),
             ] {
-                if !list.is_empty() || rp.is_some() {
+                if !list.is_empty() || rp.is_some() || !allowed.is_empty() {
                     let mut rn = KdlNode::new("radio");
                     rn.push(KdlEntry::new(KdlValue::from(band)));
                     let mut rc = KdlDocument::new();
@@ -1185,6 +1237,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                         let mut rpn = KdlNode::new("radio-profile");
                         rpn.push(KdlEntry::new(KdlValue::from(rp.as_str())));
                         rc.nodes_mut().push(rpn);
+                    }
+                    if !allowed.is_empty() {
+                        let mut an = KdlNode::new("allowed-channels");
+                        for ch in allowed { an.push(KdlEntry::new(KdlValue::from(*ch as i128))); }
+                        rc.nodes_mut().push(an);
                     }
                     rn.set_children(rc);
                     gc.nodes_mut().push(rn);
@@ -1558,6 +1615,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize
             if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
             if let Some(band) = &binding.band { p.insert("band".into(), serde_json::json!(band)); }
             if let Some(idx) = binding.bss_index { p.insert("bss_index".into(), serde_json::json!(idx)); }
+            if !binding.allowed_channels.is_empty() { p.insert("allowed_channels".into(), serde_json::json!(binding.allowed_channels)); }
             // Always emit key (empty string for enterprise profiles) so
             // consumers that require the field do not skip the profile.
             p.insert("key".into(), serde_json::json!(profile_cfg.key));
@@ -2141,6 +2199,78 @@ ap "a1" {
         let bad_width = kdl.replace("channel-width 80", "channel-width 60");
         let bad = parse_kdl(&bad_width).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("channel-width"));
+    }
+
+    #[test]
+    fn ap_group_allowed_channels_resolve_render_and_validate() {
+        let kdl = r#"site "lab" {
+}
+radio-profiles {
+    radio-profile "r2" {
+        htmode "HE40"
+    }
+    radio-profile "r5" {
+        htmode "HE80"
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "p"
+            radio-profile "r2"
+            allowed-channels 1 5 9 13
+        }
+        radio "5g" {
+            ssid "p"
+            radio-profile "r5"
+            allowed-channels 36 40 44 48 52 56 60 64
+        }
+    }
+}
+ap "a1" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let group = fleet.groups.get("g").unwrap();
+        assert_eq!(group.allowed_channels_2g, vec![1, 5, 9, 13]);
+        assert_eq!(group.allowed_channels_5g, vec![36, 40, 44, 48, 52, 56, 60, 64]);
+        let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
+        let discovered = vec![("phy0".into(), "2g".into(), "".into()), ("phy1".into(), "5g".into(), "".into())];
+        let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
+        let b2 = resolved.bindings.iter().find(|b| b.iface == "default_radio0").unwrap();
+        assert_eq!(b2.allowed_channels, vec![1, 5, 9, 13]);
+        let b5 = resolved.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
+        assert_eq!(b5.allowed_channels, vec![36, 40, 44, 48, 52, 56, 60, 64]);
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("allowed-channels 1 5 9 13"), "{rendered}");
+        assert!(rendered.contains("allowed-channels 36 40 44 48 52 56 60 64"), "{rendered}");
+        // Validation rejects a channel that is not valid for the band.
+        let bad = kdl.replace("allowed-channels 36 40", "allowed-channels 36 999");
+        let bad = parse_kdl(&bad).unwrap();
+        assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("invalid allowed channel"));
+        let ap_level = kdl.replace("ap \"a1\" {\n    ap-group \"g\"\n}", "ap \"a1\" {\n    ap-group \"g\"\n    radio \"2g\" {\n        allowed-channels 1\n    }\n}");
+        assert!(parse_kdl(&ap_level).unwrap_err().contains("only valid on ap-group"));
+        // Resolved profile state exposes the allowed list to the RF planner.
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:a1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let p5 = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "profile:default_radio1".into() }, now).unwrap();
+        assert_eq!(p5["allowed_channels"], serde_json::json!([36, 40, 44, 48, 52, 56, 60, 64]));
     }
 
     #[test]
