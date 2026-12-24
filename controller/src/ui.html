@@ -129,16 +129,15 @@
   </section>
 
   <section id="tab-floorplan" class="hidden">
-    <div class="toolbar mb8">
+    <div class="toolbar mb8 fp-toolbar">
       <h2 class="m0">Floorplan</h2>
       <span id="fp-mode-note" class="muted">Read-only view</span>
+      <div id="floors-list" class="floor-list"></div>
       <button id="fp-edit-btn" data-action="toggle-floor-edit">Edit floorplan</button>
     </div>
     <div class="row">
-      <div class="panel fp-panel-left">
-        <h2>Floors</h2>
-        <div id="floors-list"></div>
-        <div class="fp-edit-only hidden">
+      <div class="panel fp-panel-left fp-edit-only hidden">
+        <div>
         <h2 class="mt12">New / update floor</h2>
         <label>floor id <input id="fp-floor" size="8" placeholder="0" value="0"></label>
         <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
@@ -165,14 +164,15 @@
       </div>
       <div class="panel fp-panel-right">
         <h2>Plan view <span id="fp-title" class="muted"></span></h2>
-        <canvas id="fp-canvas" width="900" height="500"></canvas>
-        <div class="muted" id="fp-hint">Read-only view. Select a floor to inspect; click Edit floorplan to modify.</div>
+        <canvas id="fp-canvas" width="2000" height="1375"></canvas>
+        <div class="muted" id="fp-hint">Read-only view. Click a wall to inspect it; click Edit floorplan to modify.</div>
         <div class="row rf-toolbar mt8">
           <label>band <select id="rf-band" data-change="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
           <label>step m <input id="rf-step" type="number" step="0.5" value="0.5" class="w60"></label>
           <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" class="w70"></label>
           <label>overlay <select id="rf-ap-overlay"><option value="">Best signal (all APs)</option></select></label>
           <button data-action="simulate-floor">Simulate coverage</button>
+          <button id="fp-probe-btn" data-action="toggle-probe">Probe signal at point</button>
           <button data-action="plan-rf">Plan channels / TX power</button>
         </div>
         <div id="rf-legend" class="rf-legend hidden mt8">
@@ -191,12 +191,12 @@
           <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" class="w70"></label>
           <label>tx dBm <input id="fp-ap-tx" type="number" step="1" class="w70"></label>
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
-          <button data-action="place-ap">Place selected AP</button>
+          <button id="fp-place-ap-btn" data-action="place-ap">Place AP on plan</button>
         </div>
       </div>
     </div>
     <div class="grid2">
-      <div class="panel"><h2>Walls</h2><div class="scroll"><table id="fp-walls"></table></div></div>
+      <div class="panel"><h2>Selected wall</h2><div id="fp-wall-inspector" class="muted">Click a wall on the plan to select it.</div></div>
       <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
         <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
         <button data-action="new-profile">New profile</button>

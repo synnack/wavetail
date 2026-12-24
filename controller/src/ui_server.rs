@@ -453,7 +453,13 @@ mod tests {
         assert!(html.contains("id=\"fp-floor\" size=\"8\" placeholder=\"0\" value=\"0\""), "default floor id must be 0");
         assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
         assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
-        assert!(js.contains("if (!fp.image_svg)"), "imported SVG background must not be obscured by traced wall overlay");
+        assert!(js.contains("if (!fp.image_svg || fpEditMode)"), "imported SVG background must not be obscured by traced wall overlay");
+        for marker in ["renderWallInspector", "wallAtCanvasPoint", "toggleProbe", "togglePlaceAp", "placeApAt"] {
+            assert!(js.contains(marker), "ui.js missing interactive floorplan behavior: {marker}");
+        }
+        assert!(html.contains("id=\"fp-wall-inspector\""), "ui.html missing wall inspector");
+        assert!(html.contains("id=\"fp-probe-btn\""), "ui.html missing probe control");
+        assert!(html.contains("width=\"2000\" height=\"1375\""), "floorplan canvas must use the large read-only canvas");
         for marker in ["drawRfHeatmap", "imageSmoothingEnabled", "rfColor", "refreshRfApOptions"] {
             assert!(js.contains(marker), "ui.js missing RF overlay behavior: {marker}");
         }

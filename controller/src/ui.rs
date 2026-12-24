@@ -872,7 +872,11 @@ pub async fn route_ui(
         ("GET", ["rf", "aps"]) => {
             let floors = floor_map(store);
             let aps = gather_ap_inputs(store, &floors);
-            json_resp("200 OK", &serde_json::json!({"aps": aps}))
+            let fleet_aps: Vec<serde_json::Value> = crate::users::build_aps(store, now_ms())
+                .into_iter()
+                .map(|a| serde_json::json!({"name": a.name, "model": a.model, "endpoint": a.endpoint}))
+                .collect();
+            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps}))
         }
         ("POST", ["rf", "simulate"]) => {
             #[derive(Deserialize)]
@@ -1121,6 +1125,32 @@ ap "ap1" {
     }
 
     #[tokio::test]
+    async fn unplaced_fleet_ap_can_be_placed_on_floorplan() {
+        let (mgr, _dir) = manager("place-ap");
+        let store = mgr.store.clone();
+        store.set_local(
+            StateKey::UserField { client: "ap:unplaced-ap".into(), field: "fleet".into() },
+            serde_json::json!({"model": "test"}),
+            None,
+        );
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let floor = serde_json::json!({"width_m":32.0,"height_m":22.0,"scale_m_per_unit":0.001,"z_m":0.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0", floor.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        // UI omits `ap` in the body; the route fills it from the URL.
+        let body = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.0,"facing_deg":0.0,"tx_power_dbm":null,"antenna_gain_dbi":3.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
+        let v = json(&resp);
+        assert_eq!(v["placement"]["ap"], "unplaced-ap", "{v}");
+        let fp = find_floor(&store, "0").unwrap();
+        assert_eq!(fp.ap_placements.len(), 1);
+        assert_eq!(fp.ap_placements[0].ap, "unplaced-ap");
+        let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
+        let aps = json(&resp);
+        assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "unplaced-ap" && a["floor"] == "0"));
+    }
+
+    #[tokio::test]
     async fn floorplan_import_wall_override_and_rf_plan_apply() {
         let (mgr, _dir) = manager("rf");
         let store = mgr.store.clone();
@@ -1136,9 +1166,16 @@ ap "ap1" {
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), upd.as_bytes()).await;
         assert_eq!(json(&resp)["walls"][0]["profile"], "concrete");
         // Place AP from fleet fallback already at 2,5; ensure gather sees it.
+        store.set_local(
+            StateKey::UserField { client: "ap:unplaced-ap".into(), field: "fleet".into() },
+            serde_json::json!({"model": "test"}),
+            None,
+        );
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/rf/aps", b"").await;
         let aps = json(&resp);
         assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "ap1" && a["band"] == "5g"));
+        assert!(aps["fleet_aps"].as_array().unwrap().iter().any(|a| a["name"] == "unplaced-ap"),
+            "unplaced fleet APs must be offered for placement: {aps}");
         let plan_body = serde_json::json!({"step_m": 2.0}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/plan", plan_body.as_bytes()).await;
         let plan = json(&resp);

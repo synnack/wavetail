@@ -103,3 +103,11 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .rf-legend-title { font-size:11px; color:var(--muted); margin-bottom:3px; }
 .rf-legend-bar { height:12px; border-radius:3px; border:1px solid var(--line); background:linear-gradient(90deg, rgba(20,24,82,0) 0%, #2a3f98 14%, #1f78b4 28%, #2ca25f 43%, #a6d96a 57%, #ffd92f 71%, #fdae61 81%, #e34a33 91%, #b30000 100%); }
 .rf-legend-labels { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:2px; }
+.fp-toolbar { flex-wrap:wrap; }
+.floor-list { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
+.floor-list button.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; font-weight:600; }
+.fp-panel-left { flex:0 1 360px; }
+.fp-panel-right { flex:1 1 720px; min-width:0; }
+#fp-canvas { width:100%; height:auto; cursor:default; }
+#fp-canvas.fp-crosshair { cursor:crosshair; }
+.fp-wall-controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }

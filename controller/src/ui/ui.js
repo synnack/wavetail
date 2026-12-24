@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
-let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false;
 let csrfToken = '', currentUser = null;
 
 function mk(tag, attrs, ...kids) {
@@ -637,24 +638,30 @@ async function renderSta(mac) {
   } catch(e) { $('sta-summary').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
 
+function renderFloorList() {
+  if (floors.length) {
+    $('floors-list').replaceChildren(...floors.map(f =>
+      mk('button', { 'data-action': 'select-floor', 'data-floor': f.floor, class: f.floor === currentFloor ? 'active' : '' }, f.floor + ' ' + (f.name || ''))));
+  } else {
+    $('floors-list').replaceChildren(mk('span', { class: 'muted' }, 'No floors yet.'));
+  }
+}
 async function loadFloorData() {
   try {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
-    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || [];
-    if (floors.length) {
-      $('floors-list').replaceChildren(...floors.map(f =>
-        mk('button', { 'data-action': 'select-floor', 'data-floor': f.floor }, f.floor + ' ' + (f.name || ''))));
-    } else {
-      $('floors-list').replaceChildren(mk('span', { class: 'muted' }, 'No floors yet.'));
-    }
+    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || []; fleetAps = ap.fleet_aps || [];
+    renderFloorList();
     const defOpt = mk('option', { value: '' }, '(use default attenuation)');
     $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
     $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
     $('mat-list').replaceChildren(...materials.map(m =>
       mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m)));
-    const aps = [...new Set(apInputs.map(a=>a.ap))];
-    if (aps.length) $('fp-ap-select').replaceChildren(...aps.map(a => mk('option', null, a)));
-    else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs with radio profiles)'));
+    const apNames = [...new Set([
+      ...fleetAps.map(a => a.name || a),
+      ...apInputs.map(a => a.ap),
+    ])].filter(Boolean);
+    if (apNames.length) $('fp-ap-select').replaceChildren(...apNames.map(a => mk('option', null, a)));
+    else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs in fleet)'));
     refreshRfApOptions();
     if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
     else if (floors.length) await selectFloor(floors[0].floor);
@@ -664,7 +671,10 @@ async function loadFloorData() {
 }
 
 async function selectFloor(id) {
+  const changed = currentFloor !== id;
+  if (changed) { selectedWallId = null; probePos = null; placeApMode = false; probeMode = false; updateModeButtons(); }
   currentFloor = id;
+  document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
   refreshRfApOptions();
   if (simData && simData.floor !== id) {
     simData = null;
@@ -677,7 +687,8 @@ async function selectFloor(id) {
     $('fp-scale').value = fp.scale_m_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_m??'';
     $('fp-default-profile').value = fp.default_wall_profile||''; $('fp-default-att').value = fp.default_wall_attenuation_db;
     $('fp-title').textContent = '— floor '+fp.floor+' ('+fp.width_m.toFixed(1)+'m × '+fp.height_m.toFixed(1)+'m, scale '+fp.scale_m_per_unit+' m/unit '+fp.scale_source+')';
-    renderWalls(fp);
+    if (selectedWallId && !(fp.walls || []).some(w => w.id === selectedWallId)) selectedWallId = null;
+    renderWallInspector(fp);
     drawFloor(fp);
   } catch(e) { status(e.message,'bad'); }
 }
@@ -698,13 +709,28 @@ async function saveFloorSettings() {
 let pendingImport = null;
 let fpEditMode = false;
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
+function updateModeButtons() {
+  const pb = $('fp-place-ap-btn'); if (pb) pb.textContent = placeApMode ? 'Cancel placing' : 'Place AP on plan';
+  const pr = $('fp-probe-btn'); if (pr) pr.textContent = probeMode ? 'Cancel probe' : 'Probe signal at point';
+  const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode));
+}
+function updateFpHint(msg) {
+  if (msg) { $('fp-hint').textContent = msg; return; }
+  if (measureMode) $('fp-hint').textContent = 'Calibration: click two points on a known wall.';
+  else if (drawWallMode) $('fp-hint').textContent = 'Draw wall: click start and end points.';
+  else if (placeApMode) $('fp-hint').textContent = 'Click the plan to place '+($('fp-ap-select').value || 'the selected AP')+'.';
+  else if (probeMode) $('fp-hint').textContent = 'Click the plan to probe predicted signal at that point.';
+  else if (fpEditMode) $('fp-hint').textContent = 'Edit mode: click a wall to edit it, or use the placement / drawing tools below.';
+  else $('fp-hint').textContent = 'Read-only view. Click a wall to inspect it; click Edit floorplan to modify.';
+}
 function toggleFloorEdit() {
   fpEditMode = !fpEditMode;
-  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeSelectedAp.pos = null; }
+  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
   $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
-  $('fp-hint').textContent = fpEditMode ? 'Edit mode: click canvas to place APs, draw walls or calibrate scale.' : 'Read-only view. Select a floor to inspect; click Edit floorplan to modify.';
+  updateModeButtons();
+  updateFpHint();
   if (currentFloor) selectFloor(currentFloor); else drawFloor();
 }
 function previewFloorSvg(f) {
@@ -734,8 +760,8 @@ function b64FromBuffer(buf) {
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
-function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; $('fp-hint').textContent = measureMode ? 'Calibration: click two points on a known wall.' : 'Select a floor, then click the canvas to place an AP.'; if (currentFloor) selectFloor(currentFloor); }
-function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; $('fp-hint').textContent = drawWallMode ? 'Draw wall: click start and end points.' : 'Select a floor, then click the canvas to place an AP.'; if (currentFloor) selectFloor(currentFloor); }
+function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; placeApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
 async function importFloor() {
   if (!currentFloor) return status('select/create a floor first','bad');
   const file = $('fp-file').files[0]; if (!file) return status('choose a file','bad');
@@ -786,26 +812,32 @@ async function applyImport() {
   } catch(e) { status(e.message,'bad'); }
 }
 
-function renderWalls(fp) {
-  if (!fpEditMode) {
-    const rows = (fp.walls||[]).map(w => [
-      w.id,
-      w.start.x.toFixed(1)+','+w.start.y.toFixed(1)+' → '+w.end.x.toFixed(1)+','+w.end.y.toFixed(1),
-      w.profile || (fp.default_wall_profile || '(floor default)'),
-      w.attenuation_db != null ? w.attenuation_db : (fp.default_wall_attenuation_db != null ? fp.default_wall_attenuation_db : '-'),
-    ]);
-    table($('fp-walls'), ['id','segment m','profile','atten dB'], rows);
+function renderWallInspector(fp) {
+  const el = $('fp-wall-inspector');
+  if (!el) return;
+  const w = (fp.walls || []).find(x => x.id === selectedWallId);
+  if (!w) {
+    el.replaceChildren(mk('span', { class: 'muted' }, 'Click a wall on the plan to select it.'));
     return;
   }
-  const rows = (fp.walls||[]).map(w=>{
-    const sel = mk('select', { 'data-change': 'wall-profile', 'data-wall-id': w.id });
-    sel.appendChild(mk('option', { value: '' }, '(floor default)'));
-    profiles.forEach(p => sel.appendChild(mk('option', { value: p.name, selected: w.profile === p.name }, p.name)));
-    const att = mk('input', { type: 'number', step: '0.5', class: 'w70', value: w.attenuation_db ?? '', placeholder: 'profile', 'data-change': 'wall-atten', 'data-wall-id': w.id });
-    const del = mk('button', { class: 'danger', 'data-action': 'delete-wall', 'data-wall-id': w.id }, '×');
-    return [w.id, w.start.x.toFixed(1)+','+w.start.y.toFixed(1)+' → '+w.end.x.toFixed(1)+','+w.end.y.toFixed(1), sel, att, del];
-  });
-  table($('fp-walls'), ['id','segment m','profile override','atten dB override',''], rows);
+  const len = Math.hypot(w.end.x - w.start.x, w.end.y - w.start.y);
+  const head = mk('div', null,
+    mk('b', null, w.id), ' · ', len.toFixed(2) + ' m · ',
+    w.start.x.toFixed(2) + ',' + w.start.y.toFixed(2) + ' → ' + w.end.x.toFixed(2) + ',' + w.end.y.toFixed(2));
+  if (!fpEditMode) {
+    const prof = w.profile || (fp.default_wall_profile || '(floor default)');
+    const att = w.attenuation_db != null ? w.attenuation_db : (fp.default_wall_attenuation_db != null ? fp.default_wall_attenuation_db : '-');
+    el.replaceChildren(head, mk('div', { class: 'muted mt8' }, 'profile: ' + prof + ' · attenuation: ' + att + ' dB'));
+    return;
+  }
+  const sel = mk('select', { 'data-change': 'wall-profile', 'data-wall-id': w.id });
+  sel.appendChild(mk('option', { value: '' }, '(floor default)'));
+  profiles.forEach(p => sel.appendChild(mk('option', { value: p.name, selected: w.profile === p.name }, p.name)));
+  const att = mk('input', { type: 'number', step: '0.5', class: 'w70', value: w.attenuation_db ?? '', placeholder: 'atten dB', 'data-change': 'wall-atten', 'data-wall-id': w.id });
+  const del = mk('button', { class: 'danger', 'data-action': 'delete-wall', 'data-wall-id': w.id }, 'Delete wall');
+  const controls = mk('div', { class: 'fp-wall-controls' },
+    mk('label', null, 'profile ', sel), mk('label', null, 'atten dB ', att), del);
+  el.replaceChildren(head, controls);
 }
 async function overrideWall(id, profile) {
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
@@ -816,19 +848,51 @@ async function overrideWallAtt(id, val) {
   catch(e) { status(e.message,'bad'); }
 }
 async function deleteWall(id) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); await selectFloor(currentFloor); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); if (selectedWallId === id) selectedWallId = null; await selectFloor(currentFloor); }
   catch(e) { status(e.message,'bad'); }
 }
 
-async function placeSelectedAp() {
+function togglePlaceAp() {
   if (!fpEditMode) return status('click Edit floorplan to modify','bad');
   if (!currentFloor) return status('select a floor','bad');
   const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
-  if (!placeSelectedAp.pos) return status('click canvas to choose position first','bad');
-  const p = placeSelectedAp.pos;
-  const body = {x:p.x, y:p.y, height_m:+$('fp-ap-height').value, facing_deg:+$('fp-ap-facing').value, tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); }
-  catch(e) { status(e.message,'bad'); }
+  placeApMode = !placeApMode; probeMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  updateModeButtons(); updateFpHint();
+  const fp = floors.find(f => f.floor === currentFloor); if (fp) drawFloor(fp);
+}
+async function placeApAt(pos) {
+  const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
+  const body = {x:pos.x, y:pos.y, height_m:+$('fp-ap-height').value, facing_deg:+$('fp-ap-facing').value, tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
+  try {
+    await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), {method:'POST', body:JSON.stringify(body)});
+    placeApMode = false; updateModeButtons();
+    await loadFloorData();
+    status('AP placed');
+    updateFpHint('Placed '+ap+' at '+pos.x.toFixed(1)+', '+pos.y.toFixed(1)+' m');
+  } catch(e) { status(e.message,'bad'); }
+}
+function toggleProbe() {
+  if (!simData || simData.floor !== currentFloor) return status('run Simulate coverage first','bad');
+  probeMode = !probeMode; placeApMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  updateModeButtons(); updateFpHint();
+}
+function probeAt(pos) {
+  if (!simData || !simData.points || !simData.points.length) return status('run Simulate coverage first','bad');
+  let best = null, bd = Infinity;
+  for (const p of simData.points) {
+    const dx = p.x - pos.x, dy = p.y - pos.y, d = dx*dx + dy*dy;
+    if (d < bd) { bd = d; best = p; }
+  }
+  probeMode = false; probePos = { x: pos.x, y: pos.y };
+  updateModeButtons();
+  const sig = best && best.signal_dbm != null ? best.signal_dbm.toFixed(1) + ' dBm' : 'no signal';
+  let msg = 'Probe at ' + pos.x.toFixed(1) + ', ' + pos.y.toFixed(1) + ' m: ' + (best && best.best_ap ? best.best_ap : 'no AP') + ' ' + sig;
+  if (best && best.second_ap && best.second_dbm != null) msg += ' · second ' + best.second_ap + ' ' + best.second_dbm.toFixed(1) + ' dBm';
+  if (best) msg += best.blind ? ' · blind' : ' · covered';
+  $('rf-summary').textContent = msg;
+  updateFpHint(msg);
+  const fp = floors.find(f => f.floor === currentFloor); if (fp) drawFloor(fp);
+  status('probed');
 }
 
 const RF_COLOR_STOPS = [
@@ -892,6 +956,7 @@ function refreshRfApOptions() {
 function drawFloor(fp) {
   const c = $('fp-canvas'), ctx = c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
+  drawFloor.current = fp || null;
   if (!fp) return;
   const pad = 20, scale = Math.min((c.width-2*pad)/fp.width_m, (c.height-2*pad)/fp.height_m);
   const tx = x => pad + x*scale, ty = y => pad + y*scale;
@@ -900,29 +965,48 @@ function drawFloor(fp) {
   const overlay = () => {
     if (drawFloor.token !== token) return;
     drawRfHeatmap(ctx, fp, pad, scale);
-    if (!fp.image_svg) {
+    if (!fp.image_svg || fpEditMode) {
       for (const w of fp.walls) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 6;
-        ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
-        ctx.strokeStyle = '#334e68'; ctx.lineWidth = 3;
-        ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+        if (fp.image_svg) {
+          ctx.strokeStyle = 'rgba(11,107,203,0.55)'; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+        } else {
+          ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 7;
+          ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+          ctx.strokeStyle = '#334e68'; ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+        }
       }
     }
-    if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); const p = measurePts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
-    if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=3; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); const p = wallPts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
+    if (selectedWallId) {
+      const sw = (fp.walls || []).find(w => w.id === selectedWallId);
+      if (sw) {
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 12;
+        ctx.beginPath(); ctx.moveTo(tx(sw.start.x),ty(sw.start.y)); ctx.lineTo(tx(sw.end.x),ty(sw.end.y)); ctx.stroke();
+        ctx.strokeStyle = '#f47721'; ctx.lineWidth = 7;
+        ctx.beginPath(); ctx.moveTo(tx(sw.start.x),ty(sw.start.y)); ctx.lineTo(tx(sw.end.x),ty(sw.end.y)); ctx.stroke();
+      }
+    }
+    if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=3; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); if (measurePts[1]) ctx.lineTo(tx(measurePts[1].x),ty(measurePts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
+    if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=4; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); if (wallPts[1]) ctx.lineTo(tx(wallPts[1].x),ty(wallPts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
     for (const p of fp.ap_placements) {
       const info = apInputs.find(a => a.ap === p.ap);
       const selected = $('rf-ap-overlay') && $('rf-ap-overlay').value === p.ap;
-      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),10,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle = selected ? '#d98b00' : '#0b6bcb'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
-      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),16,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = selected ? '#d98b00' : '#0b6bcb'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),12,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),12,0,Math.PI*2); ctx.stroke();
       const label = p.ap + (info && info.channel != null ? ' · ch ' + info.channel : '') + (info && info.band ? ' · ' + info.band : '');
-      ctx.font = '600 11px sans-serif';
-      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, tx(p.x)+12, ty(p.y)-8);
-      ctx.fillStyle = '#102a43'; ctx.fillText(label, tx(p.x)+12, ty(p.y)-8);
-      if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#d98b00'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
+      ctx.font = '600 16px sans-serif';
+      ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, tx(p.x)+20, ty(p.y)-12);
+      ctx.fillStyle = '#102a43'; ctx.fillText(label, tx(p.x)+20, ty(p.y)-12);
+      if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#d98b00'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*40, ty(p.y)+Math.sin(a)*40); ctx.stroke(); }
     }
-    if (placeSelectedAp.pos) { ctx.strokeStyle='#d29922'; ctx.strokeRect(tx(placeSelectedAp.pos.x)-5, ty(placeSelectedAp.pos.y)-5, 10, 10); }
+    if (probePos) {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 7; ctx.beginPath(); ctx.arc(tx(probePos.x),ty(probePos.y),12,0,Math.PI*2); ctx.stroke();
+      ctx.strokeStyle = '#7b61ff'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(tx(probePos.x),ty(probePos.y),12,0,Math.PI*2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(tx(probePos.x)-20,ty(probePos.y)); ctx.lineTo(tx(probePos.x)+20,ty(probePos.y));
+      ctx.moveTo(tx(probePos.x),ty(probePos.y)-20); ctx.lineTo(tx(probePos.x),ty(probePos.y)+20); ctx.stroke();
+    }
   };
   if (fp.image_svg) {
     const img = new Image();
@@ -933,10 +1017,25 @@ function drawFloor(fp) {
     overlay();
   }
 }
+function wallDistancePx(w, px, py, t) {
+  const ax = t.pad + w.start.x * t.scale, ay = t.pad + w.start.y * t.scale;
+  const bx = t.pad + w.end.x * t.scale, by = t.pad + w.end.y * t.scale;
+  const vx = bx - ax, vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  const u = len2 > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0;
+  return Math.hypot(px - (ax + u * vx), py - (ay + u * vy));
+}
+function wallAtCanvasPoint(fp, px, py, t) {
+  let best = null, bd = 14;
+  for (const w of (fp.walls || [])) {
+    const d = wallDistancePx(w, px, py, t);
+    if (d < bd) { bd = d; best = w; }
+  }
+  return best;
+}
 $('fp-canvas').addEventListener('click', ev => {
-  if (!fpEditMode) { status('Read-only view: click Edit floorplan to modify','bad'); return; }
   if (!currentFloor) return;
-  const fp = floors.find(f=>f.floor===currentFloor); if (!fp) return;
+  const fp = drawFloor.current || floors.find(f=>f.floor===currentFloor); if (!fp) return;
   const rect = $('fp-canvas').getBoundingClientRect();
   const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
   const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
@@ -947,10 +1046,11 @@ $('fp-canvas').addEventListener('click', ev => {
     if (measurePts.length === 2) {
       const km = prompt('Real distance between the two points in metres:', '1.0');
       const p1 = measurePts[0], p2 = measurePts[1]; measurePts = []; measureMode = false;
+      updateModeButtons();
       if (km && +km > 0) {
         api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/scale', {method:'POST', body:JSON.stringify({p1, p2, known_m:+km})})
           .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
-      } else drawFloor(fp);
+      } else { drawFloor(fp); updateFpHint(); }
     }
     return;
   }
@@ -958,13 +1058,27 @@ $('fp-canvas').addEventListener('click', ev => {
     wallPts.push(pos); drawFloor(fp);
     if (wallPts.length === 2) {
       const start = wallPts[0], end = wallPts[1]; wallPts = []; drawWallMode = false;
+      updateModeButtons();
       api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls', {method:'POST', body:JSON.stringify({id:'',start,end,profile:null,attenuation_db:null})})
         .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
     }
     return;
   }
-  placeSelectedAp.pos = pos;
-  drawFloor(fp); $('fp-hint').textContent = 'Selected position: '+placeSelectedAp.pos.x.toFixed(1)+', '+placeSelectedAp.pos.y.toFixed(1)+' m — click "Place selected AP".';
+  if (placeApMode) { placeApAt(pos); return; }
+  if (probeMode) { probeAt(pos); return; }
+  const hit = wallAtCanvasPoint(fp, px, py, t);
+  if (hit) {
+    selectedWallId = hit.id;
+    renderWallInspector(fp);
+    drawFloor(fp);
+    status('wall ' + hit.id + ' selected');
+    return;
+  }
+  if (selectedWallId) {
+    selectedWallId = null;
+    renderWallInspector(fp);
+    drawFloor(fp);
+  }
 });
 
 function loadProfileEditor() {
@@ -1066,7 +1180,8 @@ document.addEventListener('click', ev => {
     case 'save-floor-settings': saveFloorSettings(); break;
     case 'toggle-measure': toggleMeasure(); break;
     case 'toggle-draw-wall': toggleDrawWall(); break;
-    case 'place-ap': placeSelectedAp(); break;
+    case 'place-ap': togglePlaceAp(); break;
+    case 'toggle-probe': toggleProbe(); break;
     case 'simulate-floor': simulateFloor(); break;
     case 'plan-rf': planRf(); break;
     case 'new-profile': newProfile(); break;

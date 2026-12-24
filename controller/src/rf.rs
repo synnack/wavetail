@@ -316,6 +316,7 @@ pub struct Wall {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApPlacement {
+    #[serde(default)]
     pub ap: String,
     pub x: f64,
     pub y: f64,
