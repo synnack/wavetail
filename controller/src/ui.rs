@@ -190,6 +190,18 @@ fn json_resp(status: &str, body: &serde_json::Value) -> Vec<u8> {
     out
 }
 
+fn bytes_resp(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 128);
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ).as_bytes(),
+    );
+    out.extend_from_slice(body);
+    out
+}
+
 fn html_resp(body: &str) -> Vec<u8> {
     let bytes = body.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() + 128);
@@ -638,6 +650,16 @@ pub async fn route_ui(
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
+        ("GET", ["floorplans", floor, "background"]) => {
+            if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
+            match find_floor(store, floor) {
+                Ok(fp) => match fp.image_svg.as_deref().and_then(floorplan_import::svg_background) {
+                    Some((ct, bytes)) => bytes_resp("200 OK", ct, &bytes),
+                    None => err_resp("404 Not Found", "no floorplan background"),
+                },
+                Err(e) => err_resp("404 Not Found", e),
+            }
+        }
         ("GET", ["floorplans", floor]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             match find_floor(store, floor) {
@@ -1009,6 +1031,9 @@ ap "ap1" {
         assert_eq!(fp.walls.len(), 2);
         assert!(fp.image_svg.as_ref().unwrap().starts_with("<svg"));
         assert_eq!(fp.width_m, 10.0);
+        let bg = route_ui(&backend, "GET", "/v1/ui/floorplans/1/background", b"").await;
+        let bg_text = String::from_utf8_lossy(&bg);
+        assert!(bg_text.contains("200 OK") && bg_text.contains("image/svg+xml"), "{bg_text}");
         let scale = serde_json::json!({"p1":{"x":0.0,"y":0.0},"p2":{"x":10.0,"y":0.0},"known_m":20.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/scale", scale.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));

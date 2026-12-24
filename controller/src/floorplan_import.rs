@@ -271,7 +271,7 @@ fn ext_for(format: &str, filename: &str) -> String {
     }
 }
 
-fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
+pub fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     let val = |b: u8| -> Option<u8> {
@@ -337,6 +337,30 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
         rest = &tail[1.min(tail.len())..];
     }
     Ok(svg.to_string())
+}
+
+/// Extract a same-origin image representation from a stored floorplan SVG:
+/// raster imports embed a PNG/JPEG data URI, which we expose as raw image
+/// bytes so the strict `img-src 'self'` CSP can load it from our own origin.
+pub fn svg_background(svg: &str) -> Option<(&'static str, Vec<u8>)> {
+    for (prefix, mime) in [
+        ("data:image/png;base64,", "image/png"),
+        ("data:image/jpeg;base64,", "image/jpeg"),
+    ] {
+        if let Some(pos) = svg.find(prefix) {
+            let tail = &svg[pos + prefix.len()..];
+            let end = tail.find(|c: char| c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(tail.len());
+            if let Ok(bytes) = decode_b64(&tail[..end]) {
+                return Some((mime, bytes));
+            }
+        }
+    }
+    if svg.trim_start().starts_with("<svg") {
+        if let Ok(safe) = sanitize_svg(svg) {
+            return Some(("image/svg+xml", safe.into_bytes()));
+        }
+    }
+    None
 }
 
 fn valid_name(s: &str) -> bool {
@@ -666,6 +690,10 @@ mod tests {
         assert_eq!(decode_b64("aGVsbG8").unwrap(), b"hello");
         let ok = sanitize_svg("<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/png;base64,AA=='/></svg>").unwrap();
         assert!(ok.contains("<svg"));
+        let (mime, bytes) = svg_background("<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/png;base64,aGVsbG8='/></svg>").unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, b"hello");
+        assert_eq!(svg_background("<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap().0, "image/svg+xml");
         for bad in [
             "<svg><script>alert(1)</script></svg>",
             "<svg><rect onload='x' width='1'/></svg>",

@@ -47,16 +47,20 @@ fn static_asset(path_only: &str) -> Option<(&'static str, &'static [u8])> {
         "/brand-mark-dark.svg" => Some((svg, include_bytes!("ui/wavetail-mark-dark.svg"))),
         "/brand-lockup-light.svg" => Some((svg, include_bytes!("ui/wavetail-dashboard-light.svg"))),
         "/brand-lockup-dark.svg" => Some((svg, include_bytes!("ui/wavetail-dashboard-dark.svg"))),
+        "/ui.css" => Some(("text/css", include_bytes!("ui/ui.css"))),
+        "/ui.js" => Some(("application/javascript", include_bytes!("ui/ui.js"))),
         _ => None,
     }
 }
+
+const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'";
 
 fn security_headers() -> Vec<(String, String)> {
     vec![
         ("X-Content-Type-Options".into(), "nosniff".into()),
         ("X-Frame-Options".into(), "DENY".into()),
         ("Referrer-Policy".into(), "no-referrer".into()),
-        ("Content-Security-Policy".into(), "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'".into()),
+        ("Content-Security-Policy".into(), STRICT_CSP.into()),
         ("Cache-Control".into(), "no-store".into()),
     ]
 }
@@ -75,6 +79,16 @@ pub fn http_response(status: &str, content_type: &str, body: &[u8], extra: &[(St
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     out
+}
+
+fn add_security_headers(mut resp: Vec<u8>) -> Vec<u8> {
+    let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else { return resp; };
+    let mut headers = Vec::new();
+    for (k, v) in security_headers() {
+        headers.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    resp.splice(pos..pos, headers);
+    resp
 }
 
 fn json_response(status: &str, body: &serde_json::Value, extra: &[(String, String)]) -> Vec<u8> {
@@ -319,6 +333,7 @@ impl UiServer {
         }
         let backend = crate::ui::UiBackend::Remote { store: &self.store, client: &self.remote };
         let resp = crate::ui::route_ui(&backend, &req.method, &req.path, &req.body).await;
+        let resp = add_security_headers(resp);
         let status = String::from_utf8_lossy(&resp).lines().next().unwrap_or("HTTP/1.1 500").to_string();
         let status = status.strip_prefix("HTTP/1.1 ").unwrap_or(&status).to_string();
         let detail = if mutating { "mutation" } else { "" };
@@ -396,6 +411,8 @@ mod tests {
         let resp = http_response("200 OK", "text/plain", b"ok", &[]);
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("Content-Security-Policy:"));
+        assert!(text.contains(STRICT_CSP));
+        assert!(!text.contains("unsafe-inline"));
         assert!(text.contains("X-Frame-Options: DENY"));
         assert!(text.contains("X-Content-Type-Options: nosniff"));
     }
@@ -408,6 +425,16 @@ mod tests {
             assert!(body.starts_with(b"<svg"), "{path} is not an svg document");
             assert!(body.windows(6).any(|w| w == b"<title"), "{path} missing accessibility title");
         }
+        assert_eq!(static_asset("/ui.css").unwrap().0, "text/css");
+        assert_eq!(static_asset("/ui.js").unwrap().0, "application/javascript");
+        let html = include_str!("ui.html");
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/ui.css\">"));
+        assert!(html.contains("<script src=\"/ui.js\" defer></script>"));
+        assert!(!html.contains("<style"));
+        assert!(!html.contains("style="));
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains("onchange="));
+        assert!(!html.contains("data:image"));
         assert!(static_asset("/brand.svg").is_none());
         assert!(static_asset("/brand-lockup-dark.svg/extra").is_none());
         // The page itself must reference the assets so they are actually used.
@@ -415,6 +442,14 @@ mod tests {
         for marker in ["/favicon.svg", "/brand-lockup-dark.svg", "/brand-mark-light.svg"] {
             assert!(html.contains(marker), "ui.html missing asset reference: {marker}");
         }
+    }
+
+    #[test]
+    fn route_responses_get_security_headers() {
+        let resp = add_security_headers(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}".to_vec());
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains(STRICT_CSP), "route response missing strict CSP");
+        assert!(text.contains("X-Frame-Options: DENY"));
     }
 
     #[test]

@@ -5,81 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WaveTail admin</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>
-:root { --bg:#f3f6f9; --panel:#ffffff; --line:#d6dde6; --fg:#1f2933; --muted:#5b6776; --accent:#0b6bcb; --ok:#1a7f37; --warn:#b26a00; --bad:#c62828; --soft:#eef4fb; }
-* { box-sizing:border-box; }
-body { margin:0; font:14px/1.4 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
-header { position:sticky; top:0; z-index:100; display:flex; align-items:center; gap:16px; padding:10px 16px; background:#16212c; border-bottom:3px solid #F47721; box-shadow:0 1px 3px rgba(9,18,28,.35); }
-header .brand img { height:26px; width:auto; display:block; }
-header h1 { font-size:16px; margin:0; color:#fff; }
-header .muted { color:#9fb0c0; }
-header #logout-btn { background:transparent; color:#d7e1ea; border-color:#3d4d5c; }
-header #logout-btn:hover { background:rgba(255,255,255,.08); color:#fff; }
-nav { display:flex; gap:4px; }
-nav button { background:transparent; color:#b8c7d6; border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
-nav button:hover { background:rgba(255,255,255,.08); color:#fff; }
-nav button.active { color:#ffab74; border-color:rgba(244,119,33,.45); background:rgba(244,119,33,.14); font-weight:600; }
-main { padding:16px; }
-.hidden { display:none !important; }
-.cards { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
-.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 16px; min-width:140px; box-shadow:0 1px 2px rgba(16,24,40,.03); }
-.card .v { font-size:24px; font-weight:600; color:#102a43; }
-.card .l { color:var(--muted); font-size:12px; }
-table { border-collapse:collapse; width:100%; background:var(--panel); border:1px solid var(--line); }
-th,td { text-align:left; padding:6px 8px; border-bottom:1px solid #e7ecf2; font-size:12px; vertical-align:top; }
-th { color:var(--muted); font-weight:600; background:#f8fafc; }
-tr.clickable:hover { background:var(--soft); cursor:pointer; }
-th.sortable { cursor:pointer; user-select:none; }
-th.sortable:hover { background:#eef4fb; }
-.sort-arrow { color:var(--muted); font-size:10px; }
-.row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start; }
-.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; box-shadow:0 1px 2px rgba(16,24,40,.03); }
-.panel h2 { font-size:14px; margin:0 0 8px; color:#102a43; }
-input,select,textarea,button { background:#fff; color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:5px 7px; font:inherit; }
-input:focus,select:focus,textarea:focus { outline:2px solid #b9d4f2; border-color:var(--accent); }
-button { cursor:pointer; }
-button:hover { background:#f5f8fc; }
-button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-button.primary:hover { background:#095aa8; }
-button.danger { background:#fff; border-color:#e3b4b4; color:var(--bad); }
-button.danger:hover { background:#fdf1f1; }
-label { color:var(--muted); font-size:12px; display:inline-flex; gap:4px; align-items:center; margin:2px 8px 2px 0; }
-canvas { background:#fff; border:1px solid var(--line); max-width:100%; cursor:crosshair; }
-.mono { font-family:ui-monospace,monospace; }
-.muted { color:var(--muted); }
-.bad { color:var(--bad); } .ok { color:var(--ok); } .warn { color:var(--warn); }
-.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-.grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
-.grid4 { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
-@media (max-width:1100px) { .grid2,.grid3,.grid4 { grid-template-columns:1fr 1fr; } }
-@media (max-width:700px) { .grid2,.grid3,.grid4 { grid-template-columns:1fr; } }
-.scroll { max-height:360px; overflow:auto; }
-pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8px; border-radius:5px; border:1px solid var(--line); }
-.donut-wrap { display:flex; align-items:center; gap:10px; }
-.legend { font-size:12px; line-height:1.7; min-width:90px; }
-.legend .dot { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; }
-.bar-row { display:grid; grid-template-columns:110px 1fr 58px; gap:8px; align-items:center; font-size:12px; margin:4px 0; }
-.bar-row.clickable { cursor:pointer; border-radius:4px; padding:2px 4px; margin-left:-4px; margin-right:-4px; }
-.bar-row.clickable:hover { background:var(--soft); }
-.ap-link { color:var(--accent); cursor:pointer; text-decoration:underline; }
-.bar-track { background:#eef2f6; border-radius:3px; height:12px; overflow:hidden; }
-.bar-fill { background:var(--accent); height:12px; border-radius:3px; }
-.bar-fill.warn { background:#d98b00; }
-.bar-fill.bad { background:#d64545; }
-.pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px; font-weight:600; }
-.pill.online { background:#e6f4ea; color:#1a7f37; }
-.pill.warning { background:#fff4e0; color:#9a5b00; }
-.pill.offline { background:#fdecec; color:#b42318; }
-.chart-empty { color:var(--muted); font-size:12px; padding:18px 0; }
-.toolbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
-.login-wrap { max-width:360px; margin:80px auto; background:#fff; border:1px solid var(--line); border-radius:8px; padding:24px; box-shadow:0 4px 18px rgba(16,24,40,.08); }
-.login-wrap h2 { margin:0 0 12px; color:#102a43; }
-.login-wrap label { display:block; margin:10px 0; }
-.login-wrap input { width:100%; padding:8px; }
-.login-wrap button { width:100%; padding:8px; margin-top:12px; }
-.login-error { color:var(--bad); font-size:12px; min-height:16px; margin-top:8px; }
-#who { color:#9fb0c0; font-size:12px; margin-left:auto; }
-</style>
+<link rel="stylesheet" href="/ui.css">
 </head>
 <body>
 <header>
@@ -92,21 +18,21 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   </nav>
   <span id="status" class="muted"></span>
   <span id="who"></span>
-  <button id="logout-btn" class="hidden" onclick="logout()">Logout</button>
+  <button id="logout-btn" class="hidden" data-action="logout">Logout</button>
 </header>
 <div id="login-screen" class="login-wrap hidden">
-  <div style="text-align:center"><img src="/brand-mark-light.svg" alt="WaveTail" style="width:64px;height:64px"></div>
-  <h2 style="text-align:center">WaveTail admin login</h2>
+  <div class="text-center"><img src="/brand-mark-light.svg" alt="WaveTail" class="login-mark"></div>
+  <h2 class="text-center">WaveTail admin login</h2>
   <label>Username <input id="login-user" autocomplete="username"></label>
   <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
-  <button class="primary" onclick="login()">Sign in</button>
-  <a id="oidc-link" class="hidden" href="/v1/ui/oidc/login" style="display:block;margin-top:12px;text-align:center">Sign in with OIDC</a>
+  <button class="primary" data-action="login">Sign in</button>
+  <a id="oidc-link" class="hidden oidc-link" href="/v1/ui/oidc/login">Sign in with OIDC</a>
   <div id="login-error" class="login-error"></div>
 </div>
 <main id="app-main">
   <section id="tab-overview">
-    <div class="toolbar"><button class="primary" onclick="loadOverview()">Refresh dashboard</button>
-      <label>range <select id="ov-range" onchange="loadOverview()"><option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option></select></label>
+    <div class="toolbar"><button class="primary" data-action="load-overview">Refresh dashboard</button>
+      <label>range <select id="ov-range" data-change="load-overview"><option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option></select></label>
       <span id="ov-updated" class="muted"></span></div>
     <div class="cards" id="ov-cards"></div>
     <div class="grid4">
@@ -140,8 +66,8 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 
   <section id="tab-ap" class="hidden">
     <div class="toolbar">
-      <button onclick="showTab('overview')">← Back to overview</button>
-      <h2 id="ap-title" style="margin:0"></h2>
+      <button data-action="show-overview">← Back to overview</button>
+      <h2 id="ap-title" class="m0"></h2>
       <span id="ap-status"></span>
     </div>
     <div class="panel"><h2>Status explanation</h2><div id="ap-reasons"></div></div>
@@ -162,9 +88,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 
   <section id="tab-clients" class="hidden">
     <div class="panel">
-      <div class="toolbar" style="margin-bottom:8px">
-        <h2 style="margin:0">Clients</h2>
-        <button onclick="loadClientHistory(this)">Past 24 hours</button>
+      <div class="toolbar mb8">
+        <h2 class="m0">Clients</h2>
+        <button data-action="load-client-history">Past 24 hours</button>
         <span id="client-history-note" class="muted"></span>
       </div>
       <div class="scroll"><table id="clients-table"></table></div>
@@ -175,12 +101,12 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
     </div>
     <div id="sta-detail" class="hidden">
       <div class="toolbar">
-        <button onclick="showTab('overview')">← Back to overview</button>
-        <h2 id="sta-title" style="margin:0"></h2>
-        <label>range <select id="sta-range" onchange="openSta(activeSta)">
+        <button data-action="show-overview">← Back to overview</button>
+        <h2 id="sta-title" class="m0"></h2>
+        <label>range <select id="sta-range" data-change="open-sta">
           <option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option>
         </select></label>
-        <button class="primary" onclick="openSta(activeSta)">Refresh</button>
+        <button class="primary" data-action="open-sta">Refresh</button>
       </div>
       <div class="panel"><h2>Client state</h2><div id="sta-summary"></div></div>
       <div class="cards" id="sta-cards"></div>
@@ -202,74 +128,74 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   </section>
 
   <section id="tab-floorplan" class="hidden">
-    <div class="toolbar" style="margin-bottom:8px">
-      <h2 style="margin:0">Floorplan</h2>
+    <div class="toolbar mb8">
+      <h2 class="m0">Floorplan</h2>
       <span id="fp-mode-note" class="muted">Read-only view</span>
-      <button id="fp-edit-btn" onclick="toggleFloorEdit()">Edit floorplan</button>
+      <button id="fp-edit-btn" data-action="toggle-floor-edit">Edit floorplan</button>
     </div>
     <div class="row">
-      <div class="panel" style="flex:1 1 360px">
+      <div class="panel fp-panel-left">
         <h2>Floors</h2>
         <div id="floors-list"></div>
         <div class="fp-edit-only hidden">
-        <h2 style="margin-top:12px">New / update floor</h2>
+        <h2 class="mt12">New / update floor</h2>
         <label>floor id <input id="fp-floor" size="8" placeholder="1"></label>
         <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
-        <label>width m <input id="fp-width" type="number" step="0.1" style="width:80px"></label>
-        <label>height m <input id="fp-height" type="number" step="0.1" style="width:80px"></label>
-        <label>scale m/unit <input id="fp-scale" type="number" step="0.01" style="width:80px"></label>
-        <label>floor atten dB <input id="fp-flooratt" type="number" step="0.5" style="width:80px" value="12"></label>
-        <label>z m <input id="fp-z" type="number" step="0.1" style="width:70px"></label>
-        <button class="primary" onclick="saveFloor()">Save floor</button>
-        <div style="margin-top:8px">
+        <label>width m <input id="fp-width" type="number" step="0.1" class="w80"></label>
+        <label>height m <input id="fp-height" type="number" step="0.1" class="w80"></label>
+        <label>scale m/unit <input id="fp-scale" type="number" step="0.01" class="w80"></label>
+        <label>floor atten dB <input id="fp-flooratt" type="number" step="0.5" value="12" class="w80"></label>
+        <label>z m <input id="fp-z" type="number" step="0.1" class="w70"></label>
+        <button class="primary" data-action="save-floor">Save floor</button>
+        <div class="mt8">
           <label>Import PDF/DXF/DWG/IFC/SVG/PNG/JPEG <input id="fp-file" type="file" accept=".pdf,.dxf,.dwg,.ifc,.ifczip,.svg,.json,.png,.jpg,.jpeg,image/*"></label>
-          <label>PDF page <input id="fp-page" type="number" min="1" value="1" style="width:55px"></label>
-          <label>override width m <input id="fp-import-w" type="number" step="0.1" style="width:80px"></label>
-          <button onclick="importFloor()">Import floorplan</button>
+          <label>PDF page <input id="fp-page" type="number" min="1" value="1" class="w55"></label>
+          <label>override width m <input id="fp-import-w" type="number" step="0.1" class="w80"></label>
+          <button data-action="import-floor">Import floorplan</button>
         </div>
         <div id="fp-import-result" class="muted"></div>
         <div id="fp-import-preview" class="muted"></div>
-        <button id="fp-apply-import" class="primary" onclick="applyImport()" style="display:none">Apply imported floors</button>
-        <h2 style="margin-top:12px">Default wall profile</h2>
+        <button id="fp-apply-import" class="primary hidden" data-action="apply-import">Apply imported floors</button>
+        <h2 class="mt12">Default wall profile</h2>
         <label>profile <select id="fp-default-profile"></select></label>
-        <label>default attenuation dB <input id="fp-default-att" type="number" step="0.5" style="width:80px"></label>
-        <button onclick="saveFloorSettings()">Save settings</button>
+        <label>default attenuation dB <input id="fp-default-att" type="number" step="0.5" class="w80"></label>
+        <button data-action="save-floor-settings">Save settings</button>
         </div>
       </div>
-      <div class="panel" style="flex:2 1 520px">
+      <div class="panel fp-panel-right">
         <h2>Plan view <span id="fp-title" class="muted"></span></h2>
         <canvas id="fp-canvas" width="900" height="500"></canvas>
         <div class="muted" id="fp-hint">Read-only view. Select a floor to inspect; click Edit floorplan to modify.</div>
-        <div class="row fp-edit-only hidden" style="margin-top:8px">
-          <button onclick="toggleMeasure()">Calibrate scale (2 points)</button>
-          <button onclick="toggleDrawWall()">Draw wall (2 points)</button>
+        <div class="row fp-edit-only hidden mt8">
+          <button data-action="toggle-measure">Calibrate scale (2 points)</button>
+          <button data-action="toggle-draw-wall">Draw wall (2 points)</button>
         </div>
-        <div class="row fp-edit-only hidden" style="margin-top:8px">
+        <div class="row fp-edit-only hidden mt8">
           <label>AP <select id="fp-ap-select"></select></label>
-          <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" style="width:70px"></label>
-          <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" style="width:70px"></label>
-          <label>tx dBm <input id="fp-ap-tx" type="number" step="1" style="width:70px"></label>
-          <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" style="width:70px"></label>
-          <button onclick="placeSelectedAp()">Place selected AP</button>
+          <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" class="w70"></label>
+          <label>facing deg <input id="fp-ap-facing" type="number" step="5" value="0" class="w70"></label>
+          <label>tx dBm <input id="fp-ap-tx" type="number" step="1" class="w70"></label>
+          <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
+          <button data-action="place-ap">Place selected AP</button>
         </div>
-        <div class="row fp-edit-only hidden" style="margin-top:8px">
+        <div class="row fp-edit-only hidden mt8">
           <label>band <select id="rf-band"><option>2g</option><option selected>5g</option><option>6g</option></select></label>
-          <label>step m <input id="rf-step" type="number" step="0.5" value="2" style="width:60px"></label>
-          <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" style="width:70px"></label>
-          <button onclick="simulateFloor()">Simulate coverage</button>
-          <button onclick="planRf()">Plan channels / TX power</button>
+          <label>step m <input id="rf-step" type="number" step="0.5" value="2" class="w60"></label>
+          <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" class="w70"></label>
+          <button data-action="simulate-floor">Simulate coverage</button>
+          <button data-action="plan-rf">Plan channels / TX power</button>
         </div>
       </div>
     </div>
     <div class="grid2">
       <div class="panel"><h2>Walls</h2><div class="scroll"><table id="fp-walls"></table></div></div>
       <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
-        <label>profile <select id="wp-select" onchange="loadProfileEditor()"></select></label>
-        <button onclick="newProfile()">New profile</button>
-        <textarea id="wp-json" rows="8" style="width:100%" class="mono"></textarea>
-        <button class="primary" onclick="saveProfile()">Save profile</button>
-        <button class="danger" onclick="resetProfile()">Reset profile</button>
-        <h2 style="margin-top:12px">Materials</h2>
+        <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
+        <button data-action="new-profile">New profile</button>
+        <textarea id="wp-json" rows="8" class="mono w100"></textarea>
+        <button class="primary" data-action="save-profile">Save profile</button>
+        <button class="danger" data-action="reset-profile">Reset profile</button>
+        <h2 class="mt12">Materials</h2>
         <div id="mat-list" class="scroll"></div>
       </div>
     </div>
@@ -279,731 +205,11 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
   <section id="tab-rf" class="hidden">
     <div class="panel"><h2>RF plan / recommendations</h2>
       <p class="muted">Plans are computed from the per-floor 2D Helmholtz wall/refraction model. Applying writes a candidate configuration; commit it separately (operator in the loop).</p>
-      <button onclick="planRf()">Compute plan</button>
+      <button data-action="plan-rf">Compute plan</button>
       <div id="rf-plan-result2" class="muted">No plan yet.</div>
     </div>
   </section>
 </main>
-<script>
-const $ = id => document.getElementById(id);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = null, currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
-let csrfToken = '', currentUser = null;
-
-function status(msg, cls='') { const e=$('status'); e.textContent=msg; e.className=cls; }
-function showLogin(msg='') {
-  $('login-screen').classList.remove('hidden');
-  $('app-main').classList.add('hidden');
-  $('logout-btn').classList.add('hidden');
-  $('who').textContent = '';
-  $('login-error').textContent = msg;
-}
-function showApp() {
-  $('login-screen').classList.add('hidden');
-  $('app-main').classList.remove('hidden');
-  $('logout-btn').classList.remove('hidden');
-  $('who').textContent = currentUser ? (currentUser.username + ' (' + currentUser.role + ')') : '';
-}
-async function api(path, opts={}) {
-  const method = (opts.method || 'GET').toUpperCase();
-  const headers = {'Content-Type':'application/json', ...(opts.headers||{})};
-  if (!['GET','HEAD','OPTIONS'].includes(method) && csrfToken) headers['X-CSRF-Token'] = csrfToken;
-  const r = await fetch(path, {credentials:'same-origin', ...opts, method, headers});
-  const text = await r.text();
-  let data = null; try { data = JSON.parse(text); } catch(e) {}
-  if (r.status === 401) { showLogin('Please sign in'); throw new Error((data && data.error) || 'login required'); }
-  if (!r.ok) throw new Error((data && data.error) || text || ('HTTP '+r.status));
-  return data;
-}
-async function boot() {
-  try {
-    const ai = await fetch('/v1/ui/auth-info', {credentials:'same-origin'}).then(r=>r.json()).catch(()=>({oidc:false}));
-    if (ai.oidc) $('oidc-link').classList.remove('hidden');
-    const me = await api('/v1/ui/me');
-    currentUser = {username: me.username, role: me.role};
-    csrfToken = me.csrf || '';
-    showApp();
-    loadOverview();
-  } catch(e) { showLogin(''); }
-}
-async function login() {
-  const username = $('login-user').value.trim();
-  const password = $('login-pass').value;
-  $('login-error').textContent = '';
-  try {
-    const r = await fetch('/v1/ui/login', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({username, password})});
-    const d = await r.json().catch(()=>({}));
-    if (!r.ok) { $('login-error').textContent = d.error || 'login failed'; return; }
-    csrfToken = d.csrf || '';
-    currentUser = {username: d.username, role: d.role};
-    showApp();
-    loadOverview();
-  } catch(e) { $('login-error').textContent = e.message; }
-}
-async function logout() {
-  try { await api('/v1/ui/logout', {method:'POST', body:'{}'}); } catch(e) {}
-  currentUser = null; csrfToken = '';
-  showLogin('Signed out');
-}
-function showTab(tab, updateNav=true) {
-  if (updateNav) {
-    document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active', x.dataset.tab===tab));
-  }
-  ['overview','clients','floorplan','rf','ap'].forEach(t => $('tab-'+t).classList.toggle('hidden', t!==tab));
-}
-document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
-  showTab(b.dataset.tab);
-  if (b.dataset.tab==='overview') loadOverview();
-  if (b.dataset.tab==='clients') loadClients();
-  if (b.dataset.tab==='floorplan' || b.dataset.tab==='rf') loadFloorData();
-});
-
-function table(el, headers, rows, onRow, opts={}) {
-  if (opts.sortable) {
-    if (!el._tableSort) el._tableSort = { col: opts.defaultSort ?? null, dir: 1 };
-  }
-  let data = rows.slice();
-  const st = el._tableSort;
-  if (opts.sortable && st && st.col !== null && st.col !== undefined) {
-    const col = st.col;
-    data.sort((a, b) => {
-      let av = a[col] ?? '', bv = b[col] ?? '';
-      if (av === '-') av = ''; if (bv === '-') bv = '';
-      const an = Number(av), bn = Number(bv);
-      let cmp;
-      if (av !== '' && bv !== '' && !isNaN(an) && !isNaN(bn)) cmp = an - bn;
-      else cmp = String(av).localeCompare(String(bv), 'en', { numeric: true, sensitivity: 'base' });
-      if (cmp === 0) cmp = String(a[0] ?? '').localeCompare(String(b[0] ?? ''));
-      return cmp * st.dir;
-    });
-  }
-  const head = headers.map((h, i) => {
-    if (!opts.sortable) return '<th>' + esc(h) + '</th>';
-    const arrow = st && st.col === i ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
-    return '<th class="sortable" data-col="' + i + '">' + esc(h) + '<span class="sort-arrow">' + arrow + '</span></th>';
-  }).join('');
-  el.innerHTML = '<thead><tr>' + head + '</tr></thead><tbody>' +
-    data.map((r, i) => '<tr class="' + (onRow ? 'clickable' : '') + '" data-i="' + i + '">' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') + '</tbody>';
-  if (onRow) el.querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => onRow(Number(tr.dataset.i), data[Number(tr.dataset.i)]));
-  if (opts.sortable) {
-    el.querySelectorAll('th.sortable').forEach(th => th.onclick = () => {
-      const col = Number(th.dataset.col);
-      if (el._tableSort.col === col) el._tableSort.dir *= -1;
-      else { el._tableSort.col = col; el._tableSort.dir = 1; }
-      table(el, headers, rows, onRow, opts);
-    });
-  }
-}
-
-const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#ad1457','#6d4c41','#546e7a','#2e7d32'];
-
-function donut(el, data) {
-  data = (data || []).filter(x => (x.value || 0) > 0);
-  const total = data.reduce((a,b)=>a+(b.value||0),0);
-  if (!total) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
-  let start = -Math.PI/2;
-  const c = 50, r = 40, sw = 14;
-  const segs = data.map((d,i) => {
-    const frac = d.value / total;
-    const end = start + frac * Math.PI * 2;
-    let path;
-    if (frac >= 0.9999) {
-      path = '<circle cx="'+c+'" cy="'+c+'" r="'+r+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
-    } else {
-      const large = frac > 0.5 ? 1 : 0;
-      const x1 = c + r*Math.cos(start), y1 = c + r*Math.sin(start);
-      const x2 = c + r*Math.cos(end), y2 = c + r*Math.sin(end);
-      path = '<path d="M '+x1.toFixed(2)+' '+y1.toFixed(2)+' A '+r+' '+r+' 0 '+large+' 1 '+x2.toFixed(2)+' '+y2.toFixed(2)+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
-    }
-    start = end;
-    return path;
-  }).join('');
-  const legend = data.map((d,i) => '<div><span class="dot" style="background:'+PALETTE[i%PALETTE.length]+'"></span>'+esc(d.label)+': <b>'+esc(d.value)+'</b></div>').join('');
-  el.innerHTML = '<svg width="110" height="110" viewBox="0 0 100 100">'+segs+'<text x="50" y="54" text-anchor="middle" font-size="13" fill="#1f2933">'+total+'</text></svg><div class="legend">'+legend+'</div>';
-}
-
-function barList(el, rows, unit, colorFn) {
-  rows = (rows || []).filter(r => typeof r.value === 'number' && isFinite(r.value));
-  if (!rows.length) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
-  const max = Math.max(...rows.map(r => Math.abs(r.value)), 1e-9);
-  el.innerHTML = rows.map(r => {
-    const pct = Math.min(100, Math.abs(r.value)/max*100);
-    const cls = colorFn ? colorFn(r.value) : '';
-    const label = r.label || r.ap || '';
-    const val = Math.abs(r.value) < 1 ? r.value.toFixed(3) : r.value.toFixed(1);
-    const apAttr = r.ap ? ' data-ap="'+esc(r.ap)+'"' : '';
-    const clickable = r.ap ? ' clickable' : '';
-    return '<div class="bar-row'+clickable+'"'+apAttr+'><div title="'+esc(label)+'" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(label)+'</div><div class="bar-track"><div class="bar-fill '+cls+'" style="width:'+pct.toFixed(1)+'%"></div></div><div>'+esc(val)+' '+esc(unit||'')+'</div></div>';
-  }).join('');
-  el.querySelectorAll('.bar-row[data-ap]').forEach(row => row.onclick = () => openAp(row.dataset.ap));
-}
-
-function lineChart(el, pts, color) {
-  if (!pts || pts.length < 2) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=210,padL=48,padT=16,padB=18;
-  const xs = i => padL + i*(w-padL-14)/(pts.length-1);
-  const vals = pts.map(p => p.value);
-  let min = Math.min(...vals), max = Math.max(...vals);
-  if (max === min) { max += 1; min -= 1; }
-  const span = max - min;
-  const plotH = h - padT - padB;
-  const ys = v => padT + (max - v)/span*plotH;
-  const d = pts.map((p,i) => (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
-  const grid = [0,0.25,0.5,0.75,1].map(t => {
-    const y = padT + plotH*t;
-    return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+(max-(max-min)*t).toFixed(1)+'</text>';
-  }).join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-14)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
-}
-
-function lineChartMulti(el, series, unitFmt, includeZero=true) {
-  const pts = series.flatMap(s => s.points || []);
-  if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
-  const w=760,h=210,padL=78,padT=16,padB=18;
-  const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
-  const xs = t => padL + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-padL-14);
-  const vals = pts.map(p=>p.value);
-  let max = Math.max(...vals), min = Math.min(...vals);
-  if (includeZero) { max = Math.max(0, max); min = Math.min(0, min); }
-  if (max === min) { max += 1; min -= 1; }
-  if (!includeZero) { const padv = (max - min) * 0.12; max += padv; min -= padv; }
-  const span = max - min;
-  const plotH = h - padT - padB;
-  const ys = v => padT + (max - v) / span * plotH;
-  const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = padT + t*plotH; const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
-  const zeroLine = (min < 0 && max > 0) ? '<line x1="'+padL+'" y1="'+ys(0).toFixed(1)+'" x2="'+(w-14)+'" y2="'+ys(0).toFixed(1)+'" stroke="#b8c4d0" stroke-dasharray="3,3"/>' : '';
-  const paths = series.map(s => {
-    const ps = (s.points||[]).slice().sort((a,b)=>a.t_ms-b.t_ms);
-    if (ps.length < 2) return '';
-    const d = ps.map((p,i)=>(i?'L':'M')+xs(p.t_ms).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
-    return '<path d="'+d+'" fill="none" stroke="'+s.color+'" stroke-width="2"/>';
-  }).join('');
-  const legend = series.map(s=>'<span style="margin-right:12px"><span class="dot" style="background:'+s.color+'"></span>'+esc(s.label)+'</span>').join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+zeroLine+paths+'</svg><div class="legend">'+legend+'</div>';
-}
-
-function renderApStatusTable(el, rows) {
-  el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th><th></th></tr></thead><tbody>' +
-    (rows || []).map(a => '<tr class="clickable" data-ap="'+esc(a.name)+'"><td><span class="ap-link" data-ap="'+esc(a.name)+'">'+esc(a.name)+'</span></td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td><td><button class="primary" onclick="event.stopPropagation(); openAp(this.dataset.ap)" data-ap="'+esc(a.name)+'">Details</button></td></tr>').join('') + '</tbody>';
-  el.querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => openAp(tr.dataset.ap));
-}
-
-async function openAp(name) {
-  showTab('ap', false);
-  $('ap-title').textContent = 'AP ' + name;
-  $('ap-reasons').innerHTML = '<span class="muted">Loading…</span>';
-  try {
-    const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
-    const d = await api('/v1/ui/ap/' + encodeURIComponent(name) + '?range=' + encodeURIComponent(range));
-    $('ap-status').innerHTML = '<span class="pill ' + esc(d.status) + '">' + esc(d.status) + '</span>';
-    const reasons = d.status_reasons || [];
-    $('ap-reasons').innerHTML = reasons.length ? '<ul>' + reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '<span class="ok">No problems detected.</span>';
-    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
-    $('ap-cards').innerHTML = [
-      ['Model', d.model || '-'], ['Endpoint', d.endpoint || '-'], ['Clients', d.clients_count],
-      ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
-      ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
-    ].map(([l,v]) => '<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
-    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
-    lineChartMulti($('ap-chart-bandwidth'), [
-      {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
-      {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
-    ], fmtBpsAxis);
-    const radioSeries = (arr, transform) => (arr || []).map((s,i) => ({label:s.device, color:PALETTE[i % PALETTE.length], points:(s.points||[]).map(p=>({t_ms:p.t_ms, value: transform ? transform(p.value) : p.value}))}));
-    lineChartMulti($('ap-chart-noise'), radioSeries(d.noise_series), v => v.toFixed(0) + ' dBm', false);
-    lineChartMulti($('ap-chart-airtime'), radioSeries(d.airtime_series), v => v.toFixed(0) + '%');
-    lineChartMulti($('ap-chart-clients'), [{label:'clients', color:'#0b6bcb', points:(d.clients_series||[]).map(p=>({t_ms:p.t_ms, value:p.value}))}], v => v.toFixed(0));
-    table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
-    table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
-    const clients = d.clients || [];
-    table($('ap-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
-      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', c.band || '-', c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
-      c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
-      c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
-      c.tx_retries ?? '-', c.tx_failed ?? '-'
-    ]), (i, row) => openSta(row[0]), {sortable:true, defaultSort:1});
-    table($('ap-logs'), ['time','event','ifname','message'], (d.logs || []).map(l => [new Date(l.ts_ms).toISOString(), l.event, l.ifname, l.message]));
-  } catch(e) { $('ap-reasons').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
-}
-
-async function loadOverview() {
-  try {
-    const range = $('ov-range').value || 21600;
-    const d = await api('/v1/ui/dashboard?range=' + encodeURIComponent(range));
-    const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
-    $('ov-cards').innerHTML = [
-      ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
-      ['Clients', d.clients_total], ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)],
-      ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
-      ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
-      ['Telemetry', d.telemetry_available ? 'online' : 'unavailable'],
-    ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
-    $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry unavailable' : '');
-    donut($('chart-ap-status'), d.ap_status_pie);
-    donut($('chart-band'), d.clients_by_band);
-    donut($('chart-ssid'), d.clients_by_ssid);
-    donut($('chart-vlan'), d.clients_by_vlan);
-    barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'clients');
-    barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'bit/s');
-    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), '%', v=>v>70?'bad':v>40?'warn':'');
-    barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), 'dBm');
-    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
-    barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
-    const worst = d.top_clients_worst_goodput || [];
-    table($('top-clients-goodput'), ['STA','User','AP','Band','Est down','Est up','Signal dBm','Airtime','Active clients'],
-      worst.map(c => [c.mac, c.user || '-', c.ap || '-', c.band || '-', fmtBps(c.estimated_downlink_bps), fmtBps(c.estimated_uplink_bps), c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.airtime_utilization_pct != null ? c.airtime_utilization_pct.toFixed(1)+'%' : 'n/a', c.active_clients_on_radio]),
-      (i, row) => openSta(row[0]), {sortable:true, defaultSort:4});
-    lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
-    lineChart($('chart-noise'), d.noise_series, '#1a7f37');
-    const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
-    lineChartMulti($('chart-bandwidth'), [
-      {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
-      {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
-    ], fmtBpsAxis);
-    renderApStatusTable($('ov-aps'), d.ap_status);
-    table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
-    status('loaded');
-  } catch(e) { status(e.message,'bad'); }
-}
-
-async function loadClients() {
-  try {
-    const d = await api('/v1/ui/overview');
-    table($('clients-table'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
-  } catch(e) { status(e.message,'bad'); }
-}
-
-// Clients that are no longer connected (their live state is withdrawn after
-// 15 minutes) can still be inspected through the telemetry they left behind.
-async function loadClientHistory(btn) {
-  if (btn) btn.disabled = true;
-  try {
-    const d = await api('/v1/ui/sta-history?range=86400');
-    $('client-history-panel').classList.remove('hidden');
-    const stations = d.stations || [];
-    $('client-history-note').textContent = stations.length ? '' : (d.telemetry_error || 'no clients seen in the past 24 hours');
-    table($('client-history-table'), ['STA','User','Outer identity','Last seen'], stations.map(s=>[s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']), (i,row)=>{ $('sta-range').value='86400'; openSta(row[0]); }, {sortable:true, defaultSort:1});
-  } catch(e) { status(e.message,'bad'); }
-  finally { if (btn) btn.disabled = false; }
-}
-
-async function openSta(mac) {
-  activeSta = mac;
-  showTab('clients');
-  $('sta-detail').classList.remove('hidden');
-  $('sta-title').textContent = 'STA ' + mac;
-  $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';
-  $('sta-cards').innerHTML = '';
-  try {
-    const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
-    const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
-    const u = d.user || {};
-    $('sta-summary').innerHTML = '<table><tbody>' + Object.entries({
-      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
-      vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
-      assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms, last_seen_ms: u.last_seen_ms,
-      found: d.found
-    }).map(([k, v]) => '<tr><th>' + esc(k) + '</th><td>' + (k === 'ap' && v ? '<span class="ap-link" onclick="openAp(this.textContent)">' + esc(v) + '</span>' : esc(v ?? '-')) + '</td></tr>').join('') + '</tbody></table>';
-
-    const telemetry = d.telemetry || [];
-    const latestByMetric = {};
-    for (const t of telemetry) latestByMetric[t.metric] = t;
-    const latest = name => latestByMetric[name];
-    const pts = d.goodput || [];
-    const lastWith = key => { for (let i = pts.length - 1; i >= 0; i--) if (pts[i][key] != null) return pts[i][key]; return null; };
-    const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
-    const sig = lastWith('signal_dbm') ?? (latest('wlan_station_signal_dbm')?.value ?? null);
-    const expected = lastWith('expected_bps') ?? (latest('wlan_station_expected_throughput')?.value ?? null);
-    const rx = lastWith('rx_bps');
-    const tx = lastWith('tx_bps');
-    const retries = lastWith('tx_retries') ?? latest('wlan_station_tx_retries')?.value ?? null;
-    const failed = lastWith('tx_failed') ?? latest('wlan_station_tx_failed')?.value ?? null;
-    const connected = latest('wlan_station_connected_time_s')?.value ?? null;
-    const ge = d.goodput_estimate || {};
-    $('sta-cards').innerHTML = [
-      ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || (d.goodput_estimate && d.goodput_estimate.band) || '-'], ['VLAN', u.vlan ?? '-'],
-      ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
-      ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
-      ['Driver expected throughput', fmtBps(expected)],
-      ['Estimated downlink goodput', fmtBps(ge.estimated_downlink_bps)],
-      ['Estimated uplink goodput', fmtBps(ge.estimated_uplink_bps)],
-      ['PHY downlink rate', fmtBps(ge.phy_downlink_bps)],
-      ['PHY uplink rate', fmtBps(ge.phy_uplink_bps)],
-      ['Protocol efficiency DL', ge.protocol_efficiency_downlink != null ? (ge.protocol_efficiency_downlink * 100).toFixed(1) + '%' : '-'],
-      ['Protocol efficiency UL', ge.protocol_efficiency_uplink != null ? (ge.protocol_efficiency_uplink * 100).toFixed(1) + '%' : '-'],
-      ['Airtime utilization', ge.airtime_utilization_pct != null ? ge.airtime_utilization_pct.toFixed(1) + '%' : 'n/a'],
-      ['Available airtime', ge.available_airtime_pct != null ? ge.available_airtime_pct.toFixed(1) + '%' : '-'],
-      ['Active clients on radio', ge.active_clients_on_radio ?? '-'],
-      ['Effective competing clients', ge.effective_competing_clients != null ? ge.effective_competing_clients.toFixed(2) : '-'],
-      ['Contention factor', ge.contention_factor != null ? (ge.contention_factor * 100).toFixed(1) + '%' : '-'],
-      ['Usable airtime', ge.usable_airtime_pct != null ? ge.usable_airtime_pct.toFixed(1) + '%' : '-'],
-      ['Preamble / slot / backoff', ge.preamble_us != null ? (ge.preamble_us.toFixed(0)+' / '+ge.slot_us.toFixed(0)+' / '+ge.backoff_us.toFixed(0)+' µs') : '-'],
-      ['SIFS / DIFS / ACK', ge.sifs_us != null ? (ge.sifs_us.toFixed(0)+' / '+ge.difs_us.toFixed(0)+' / '+ge.ack_us.toFixed(0)+' µs') : '-'],
-      ['A-MPDU frames assumed', ge.ampdu_frames != null ? ge.ampdu_frames.toFixed(0) : '-'],
-      ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
-      ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
-      ['TX packets', latest('wlan_station_tx_packets')?.value ?? '-'], ['RX packets', latest('wlan_station_rx_packets')?.value ?? '-'],
-      ['TX bytes', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes', latest('wlan_station_rx_bytes')?.value ?? '-'],
-      ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
-      ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
-    ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
-
-    const fmtBpsAxis = v => { const a = Math.abs(v); const sg = v < 0 ? '-' : ''; return sg + (a >= 1e9 ? (a/1e9).toFixed(1)+' Gbit/s' : a >= 1e6 ? (a/1e6).toFixed(1)+' Mbit/s' : a >= 1e3 ? (a/1e3).toFixed(1)+' kbit/s' : a.toFixed(0)+' bit/s'); };
-    lineChartMulti($('sta-chart-goodput'), [
-      {label:'Uplink estimate (AP RX)', color:'#0b6bcb', points: pts.filter(p => p.estimated_up_bps != null).map(p => ({t_ms:p.ts_ms, value:p.estimated_up_bps}))},
-      {label:'Downlink estimate (AP TX, negative)', color:'#1a7f37', points: pts.filter(p => p.estimated_down_bps != null).map(p => ({t_ms:p.ts_ms, value:-p.estimated_down_bps}))},
-    ], fmtBpsAxis);
-    lineChartMulti($('sta-chart-signal'), [
-      {label:'signal', color:'#0b6bcb', points: pts.filter(p => p.signal_dbm != null).map(p => ({t_ms:p.ts_ms, value:p.signal_dbm}))},
-    ], v => v.toFixed(0) + ' dBm', false);
-
-    const seriesFor = names => names.map(([name, label, color]) => ({
-      label, color, points: telemetry.filter(t => t.metric === name).map(t => ({t_ms:t.ts_ms, value:t.value}))
-    }));
-    const fmtRateAxis = v => { const a=Math.abs(v); return a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0); };
-    lineChartMulti($('sta-chart-rates'), seriesFor([
-      ['wlan_station_tx_bitrate', 'TX rate', '#0b6bcb'],
-      ['wlan_station_rx_bitrate', 'RX rate', '#1a7f37'],
-    ]), fmtRateAxis);
-    lineChartMulti($('sta-chart-retries'), seriesFor([
-      ['wlan_station_tx_retries', 'TX retries', '#d98b00'],
-      ['wlan_station_tx_failed', 'TX failed', '#c62828'],
-    ]), v => v.toFixed(0));
-    lineChartMulti($('sta-chart-packets'), seriesFor([
-      ['wlan_station_tx_packets', 'TX packets', '#0b6bcb'],
-      ['wlan_station_rx_packets', 'RX packets', '#1a7f37'],
-    ]), v => v.toFixed(0));
-    lineChartMulti($('sta-chart-airtime'), seriesFor([
-      ['wlan_station_tx_duration', 'TX duration', '#0b6bcb'],
-      ['wlan_station_rx_duration', 'RX duration', '#1a7f37'],
-    ]), v => v.toFixed(0) + ' ms');
-    const latestRows = Object.values(latestByMetric).sort((a, b) => String(a.metric).localeCompare(String(b.metric)));
-    if (latestRows.length) {
-      table($('sta-telemetry'), ['metric', 'latest value', 'time', 'samples'], latestRows.map(t => [
-        t.metric, typeof t.value === 'number' ? (Math.abs(t.value) >= 1000 ? t.value.toFixed(0) : t.value.toFixed(2)) : t.value,
-        new Date(t.ts_ms).toISOString(), telemetry.filter(x => x.metric === t.metric).length
-      ]));
-    } else {
-      $('sta-telemetry').innerHTML = '<div class="muted">No telemetry samples in selected range.</div>';
-    }
-    const logs = d.logs || [];
-    if (logs.length) {
-      table($('sta-logs'), ['time', 'host', 'event', 'ifname', 'message', 'attributes'], logs.map(l => [
-        new Date(l.ts_ms).toISOString(), l.host, l.event, l.ifname, l.message, JSON.stringify(l.attributes || {})
-      ]));
-    } else {
-      $('sta-logs').innerHTML = '<div class="muted">No logs in selected range.</div>';
-    }
-  } catch(e) { $('sta-summary').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
-}
-
-function sparkline(pts) {
-  const w=760,h=180,pad=24;
-  const vals = pts.map(p=>Math.max(p.rx_bps||0,p.tx_bps||0,1));
-  const max = Math.max(...vals,1);
-  const xs = i => pad + i*(w-2*pad)/Math.max(1,pts.length-1);
-  const ys = v => h-pad - (v/max)*(h-2*pad);
-  const line = key => pts.map((p,i)=> (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p[key]||0).toFixed(1)).join(' ');
-  return '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'"><rect width="100%" height="100%" fill="#ffffff"/>'+
-    '<path d="'+line('rx_bps')+'" fill="none" stroke="#4da3ff" stroke-width="2"/>'+
-    '<path d="'+line('tx_bps')+'" fill="none" stroke="#3fb950" stroke-width="2"/>'+
-    '<text x="8" y="16" fill="#5b6776" font-size="11">blue=rx downlink, green=tx uplink, max='+esc((max/1e6).toFixed(2))+' Mbit/s</text></svg>';
-}
-
-async function loadFloorData() {
-  try {
-    const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
-    floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || [];
-    $('floors-list').innerHTML = floors.map(f=>'<button onclick="selectFloor(\''+esc(f.floor)+'\')">'+esc(f.floor)+' '+esc(f.name||'')+'</button>').join(' ') || '<span class="muted">No floors yet.</span>';
-    const opts = profiles.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
-    $('fp-default-profile').innerHTML = '<option value="">(use default attenuation)</option>'+opts;
-    $('wp-select').innerHTML = opts;
-    $('mat-list').innerHTML = materials.map(m=>'<div class="mono">'+esc(m.id)+': n='+esc(m.refractive_index??'-')+' α='+esc(m.absorption_coefficient_np_per_m??'-')+' Np/m σ='+esc(m.conductivity_s_per_m)+'</div>').join('');
-    const aps = [...new Set(apInputs.map(a=>a.ap))];
-    $('fp-ap-select').innerHTML = aps.map(a=>'<option>'+esc(a)+'</option>').join('') || '<option value="">(no APs with radio profiles)</option>';
-    if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
-    else if (floors.length) await selectFloor(floors[0].floor);
-    else drawFloor();
-    if (profiles.length && !currentWallProfile) { currentWallProfile = profiles[0].name; $('wp-select').value = currentWallProfile; loadProfileEditor(); }
-  } catch(e) { status(e.message,'bad'); }
-}
-
-async function selectFloor(id) {
-  currentFloor = id;
-  try {
-    const fp = await api('/v1/ui/floorplans/'+encodeURIComponent(id));
-    $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_m; $('fp-height').value = fp.height_m;
-    $('fp-scale').value = fp.scale_m_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_m??'';
-    $('fp-default-profile').value = fp.default_wall_profile||''; $('fp-default-att').value = fp.default_wall_attenuation_db;
-    $('fp-title').textContent = '— floor '+fp.floor+' ('+fp.width_m.toFixed(1)+'m × '+fp.height_m.toFixed(1)+'m, scale '+fp.scale_m_per_unit+' m/unit '+fp.scale_source+')';
-    renderWalls(fp);
-    drawFloor(fp);
-  } catch(e) { status(e.message,'bad'); }
-}
-
-async function saveFloor() {
-  const id = $('fp-floor').value.trim(); if (!id) return status('floor id required','bad');
-  const body = {name:$('fp-name').value, width_m:+$('fp-width').value, height_m:+$('fp-height').value, scale_m_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_m:$('fp-z').value===''?null:+$('fp-z').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); status('floor saved'); }
-  catch(e) { status(e.message,'bad'); }
-}
-async function saveFloorSettings() {
-  if (!currentFloor) return status('select a floor first','bad');
-  const body = {default_wall_profile:$('fp-default-profile').value||null, default_wall_attenuation_db:+$('fp-default-att').value, floor_attenuation_db:+$('fp-flooratt').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); status('settings saved'); }
-  catch(e) { status(e.message,'bad'); }
-}
-
-let pendingImport = null;
-let fpEditMode = false;
-let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
-function toggleFloorEdit() {
-  fpEditMode = !fpEditMode;
-  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeSelectedAp.pos = null; }
-  document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
-  $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
-  $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
-  $('fp-hint').textContent = fpEditMode ? 'Edit mode: click canvas to place APs, draw walls or calibrate scale.' : 'Read-only view. Select a floor to inspect; click Edit floorplan to modify.';
-  if (currentFloor) selectFloor(currentFloor); else drawFloor();
-}
-function b64FromBuffer(buf) {
-  const bytes = new Uint8Array(buf); let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
-function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; $('fp-hint').textContent = measureMode ? 'Calibration: click two points on a known wall.' : 'Select a floor, then click the canvas to place an AP.'; if (currentFloor) selectFloor(currentFloor); }
-function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; $('fp-hint').textContent = drawWallMode ? 'Draw wall: click start and end points.' : 'Select a floor, then click the canvas to place an AP.'; if (currentFloor) selectFloor(currentFloor); }
-async function importFloor() {
-  if (!currentFloor) return status('select/create a floor first','bad');
-  const file = $('fp-file').files[0]; if (!file) return status('choose a file','bad');
-  const wm = $('fp-import-w').value ? +$('fp-import-w').value : undefined;
-  const name = file.name.toLowerCase();
-  const ext = name.includes('.') ? name.split('.').pop() : '';
-  let body;
-  if (['pdf','dxf','dwg','ifc','ifczip'].includes(ext)) {
-    const buf = await file.arrayBuffer();
-    body = {format: ext === 'ifczip' ? 'ifc' : ext, filename:file.name, data_base64:b64FromBuffer(buf), options:{page:+($('fp-page').value||1), width_m:wm}};
-  } else {
-    const text = await file.text();
-    if (ext === 'svg' || text.trim().startsWith('<')) {
-      body = {format:'svg', data:text, width_m:wm};
-    } else if (ext === 'json') {
-      body = {format:'json', data:text, width_m:wm};
-    } else {
-      const buf = await file.arrayBuffer();
-      body = {format:'raster', filename:file.name, data_base64:b64FromBuffer(buf), options:{width_m:wm}};
-    }
-  }
-  try {
-    const r = await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/import', {method:'POST', body:JSON.stringify(body)});
-    if (r && r.floors && r.source) {
-      pendingImport = r;
-      $('fp-import-result').textContent = 'Imported '+r.source.format+' with '+r.floors.length+' floor(s). '+(r.warnings||[]).join('; ');
-      const preview = $('fp-import-preview');
-      preview.innerHTML = '';
-      const f0 = r.floors[0];
-      if (f0 && f0.svg) {
-        const img = document.createElement('img'); img.style.maxWidth = '100%'; img.style.border = '1px solid #d6dde6';
-        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(f0.svg);
-        preview.appendChild(img);
-      }
-      const info = document.createElement('div'); info.className = 'muted';
-      info.textContent = r.floors.map(f => f.id+': '+f.name+' ('+f.width_m.toFixed(1)+'×'+f.height_m.toFixed(1)+' m, '+f.walls.length+' walls)').join(' | ');
-      preview.appendChild(info);
-      $('fp-apply-import').style.display = '';
-    } else {
-      $('fp-import-result').textContent = 'Imported: scale '+r.scale_source+' ('+r.scale_confidence+' confidence), '+(r.warnings||[]).join('; ');
-      await loadFloorData();
-    }
-  } catch(e) { status(e.message,'bad'); }
-}
-async function applyImport() {
-  if (!pendingImport) return;
-  try {
-    const r = await api('/v1/ui/floorplans/import/apply', {method:'POST', body:JSON.stringify({model:pendingImport})});
-    pendingImport = null; $('fp-apply-import').style.display = 'none'; $('fp-import-preview').innerHTML = '';
-    await loadFloorData();
-    if (r.floors && r.floors.length) { currentFloor = r.floors[0].floor; await loadFloorData(); await selectFloor(currentFloor); }
-    status('imported floors applied');
-  } catch(e) { status(e.message,'bad'); }
-}
-
-function renderWalls(fp) {
-  if (!fpEditMode) {
-    const rows = (fp.walls||[]).map(w => [
-      w.id,
-      w.start.x.toFixed(1)+','+w.start.y.toFixed(1)+' → '+w.end.x.toFixed(1)+','+w.end.y.toFixed(1),
-      w.profile || (fp.default_wall_profile || '(floor default)'),
-      w.attenuation_db != null ? w.attenuation_db : (fp.default_wall_attenuation_db != null ? fp.default_wall_attenuation_db : '-'),
-    ]);
-    table($('fp-walls'), ['id','segment m','profile','atten dB'], rows);
-    return;
-  }
-  const rows = (fp.walls||[]).map(w=>{
-    const opts = '<option value="">(floor default)</option>'+profiles.map(p=>'<option value="'+esc(p.name)+'" '+(w.profile===p.name?'selected':'')+'>'+esc(p.name)+'</option>').join('');
-    const sel = '<select onchange="overrideWall(\''+esc(w.id)+'\', this.value)">'+opts+'</select>';
-    const att = '<input type="number" step="0.5" value="'+(w.attenuation_db??'')+'" placeholder="profile" style="width:70px" onchange="overrideWallAtt(\''+esc(w.id)+'\', this.value)">';
-    return '<tr><td>'+esc(w.id)+'</td><td class="mono">'+esc(w.start.x.toFixed(1)+','+w.start.y.toFixed(1))+' → '+esc(w.end.x.toFixed(1)+','+w.end.y.toFixed(1))+'</td><td>'+sel+'</td><td>'+att+'</td><td><button class="danger" onclick="deleteWall(\''+esc(w.id)+'\')">×</button></td></tr>';
-  });
-  table($('fp-walls'), ['id','segment m','profile override','atten dB override',''], rows);
-}
-async function overrideWall(id, profile) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
-  catch(e) { status(e.message,'bad'); }
-}
-async function overrideWallAtt(id, val) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({attenuation_db:val===''?null:+val})}); await selectFloor(currentFloor); }
-  catch(e) { status(e.message,'bad'); }
-}
-async function deleteWall(id) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); await selectFloor(currentFloor); }
-  catch(e) { status(e.message,'bad'); }
-}
-
-async function placeSelectedAp() {
-  if (!fpEditMode) return status('click Edit floorplan to modify','bad');
-  if (!currentFloor) return status('select a floor','bad');
-  const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
-  if (!placeSelectedAp.pos) return status('click canvas to choose position first','bad');
-  const p = placeSelectedAp.pos;
-  const body = {x:p.x, y:p.y, height_m:+$('fp-ap-height').value, facing_deg:+$('fp-ap-facing').value, tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); }
-  catch(e) { status(e.message,'bad'); }
-}
-
-function drawFloor(fp) {
-  const c = $('fp-canvas'), ctx = c.getContext('2d');
-  ctx.clearRect(0,0,c.width,c.height);
-  if (!fp) return;
-  const pad = 20, scale = Math.min((c.width-2*pad)/fp.width_m, (c.height-2*pad)/fp.height_m);
-  const tx = x => pad + x*scale, ty = y => pad + y*scale;
-  drawFloor.transform = {pad, scale};
-  const token = (drawFloor.token||0) + 1; drawFloor.token = token;
-  const overlay = () => {
-    if (drawFloor.token !== token) return;
-    if (simData && simData.floor === fp.floor) {
-      const r = Math.max(2, simData.step_m*scale/2);
-      for (const pt of simData.points) {
-        let col = '#444'; if (!pt.blind && pt.signal_dbm!==null) { const s=Math.max(-85,Math.min(-35,pt.signal_dbm)); const t=(s+85)/50; col='rgb('+Math.round(255*(1-t))+','+Math.round(180*t)+',60)'; }
-        if (pt.blind) col='rgba(198,40,40,0.45)';
-        ctx.fillStyle=col; ctx.fillRect(tx(pt.x)-r/2, ty(pt.y)-r/2, r, r);
-      }
-    }
-    ctx.strokeStyle='#334e68'; ctx.lineWidth=3;
-    for (const w of fp.walls) { ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke(); }
-    if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); const p = measurePts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
-    if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=3; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); const p = wallPts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
-    for (const p of fp.ap_placements) {
-      ctx.fillStyle='#4da3ff'; ctx.beginPath(); ctx.arc(tx(p.x),ty(p.y),7,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='#102a43'; ctx.font='11px sans-serif'; ctx.fillText(p.ap, tx(p.x)+9, ty(p.y)-6);
-      if (p.facing_deg!=null) { const a=(p.facing_deg-90)*Math.PI/180; ctx.strokeStyle='#4da3ff'; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*25, ty(p.y)+Math.sin(a)*25); ctx.stroke(); }
-    }
-    if (placeSelectedAp.pos) { ctx.strokeStyle='#d29922'; ctx.strokeRect(tx(placeSelectedAp.pos.x)-5, ty(placeSelectedAp.pos.y)-5, 10, 10); }
-  };
-  if (fp.image_svg) {
-    const img = new Image();
-    img.onload = () => { ctx.drawImage(img, pad, pad, fp.width_m*scale, fp.height_m*scale); overlay(); };
-    img.onerror = overlay;
-    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(fp.image_svg);
-  } else {
-    overlay();
-  }
-}
-$('fp-canvas').onclick = ev => {
-  if (!fpEditMode) { status('Read-only view: click Edit floorplan to modify','bad'); return; }
-  if (!currentFloor) return;
-  const fp = floors.find(f=>f.floor===currentFloor); if (!fp) return;
-  const rect = $('fp-canvas').getBoundingClientRect();
-  const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
-  const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
-  const t = drawFloor.transform; if (!t) return;
-  const pos = {x:Math.max(0,Math.min(fp.width_m,(px-t.pad)/t.scale)), y:Math.max(0,Math.min(fp.height_m,(py-t.pad)/t.scale))};
-  if (measureMode) {
-    measurePts.push(pos); drawFloor(fp);
-    if (measurePts.length === 2) {
-      const km = prompt('Real distance between the two points in metres:', '1.0');
-      const p1 = measurePts[0], p2 = measurePts[1]; measurePts = []; measureMode = false;
-      if (km && +km > 0) {
-        api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/scale', {method:'POST', body:JSON.stringify({p1, p2, known_m:+km})})
-          .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
-      } else drawFloor(fp);
-    }
-    return;
-  }
-  if (drawWallMode) {
-    wallPts.push(pos); drawFloor(fp);
-    if (wallPts.length === 2) {
-      const start = wallPts[0], end = wallPts[1]; wallPts = []; drawWallMode = false;
-      api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls', {method:'POST', body:JSON.stringify({id:'',start,end,profile:null,attenuation_db:null})})
-        .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
-    }
-    return;
-  }
-  placeSelectedAp.pos = pos;
-  drawFloor(fp); $('fp-hint').textContent = 'Selected position: '+placeSelectedAp.pos.x.toFixed(1)+', '+placeSelectedAp.pos.y.toFixed(1)+' m — click "Place selected AP".';
-};
-
-function loadProfileEditor() {
-  currentWallProfile = $('wp-select').value;
-  const p = profiles.find(x=>x.name===currentWallProfile);
-  $('wp-json').value = p ? JSON.stringify(p,null,2) : '';
-}
-function newProfile() { currentWallProfile=''; $('wp-select').value=''; $('wp-json').value = JSON.stringify({name:'new_profile',description:'',layers:[{material:'gypsum',thickness_m:0.0125}]},null,2); }
-async function saveProfile() {
-  let p; try { p = JSON.parse($('wp-json').value); } catch(e) { return status('invalid JSON: '+e.message,'bad'); }
-  const name = (p.name||'').trim(); if (!name) return status('profile name required','bad');
-  try { await api('/v1/ui/wall-profiles/'+encodeURIComponent(name), {method:'POST', body:JSON.stringify(p)}); currentWallProfile=name; await loadFloorData(); status('profile saved'); }
-  catch(e) { status(e.message,'bad'); }
-}
-async function resetProfile() {
-  if (!currentWallProfile) return;
-  try { await api('/v1/ui/wall-profiles/'+encodeURIComponent(currentWallProfile), {method:'DELETE'}); await loadFloorData(); status('profile reset to built-in'); }
-  catch(e) { status(e.message,'bad'); }
-}
-
-async function simulateFloor() {
-  if (!currentFloor) return status('select a floor','bad');
-  const body = {floor:currentFloor, band:$('rf-band').value, step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
-  try {
-    simData = await api('/v1/ui/rf/simulate', {method:'POST', body:JSON.stringify(body)});
-    const fp = floors.find(f=>f.floor===currentFloor); drawFloor(fp);
-    $('fp-hint').textContent = 'Simulation: '+simData.covered_cells+'/'+simData.total_cells+' cells covered, '+simData.blind_cells+' blind cells at '+simData.threshold_dbm+' dBm.';
-    status('simulated');
-  } catch(e) { status(e.message,'bad'); }
-}
-
-async function planRf() {
-  const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
-  try {
-    lastPlan = await api('/v1/ui/rf/plan', {method:'POST', body:JSON.stringify(body)});
-    renderPlan();
-    status('plan ready');
-  } catch(e) { status(e.message,'bad'); }
-}
-function renderPlan() {
-  if (!lastPlan) return;
-  const p = lastPlan, s = p.summary;
-  let html = '<div>Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', co-channel pairs '+s.cochannel_pairs_before+' → '+s.cochannel_pairs_after+'</div>';
-  if (!p.changes.length) html += '<div class="ok">No channel/TX-power changes recommended.</div>';
-  else {
-    html += '<table><thead><tr><th>AP</th><th>Band</th><th>Floor</th><th>Channel</th><th>TX dBm</th><th>Reason</th></tr></thead><tbody>'+
-      p.changes.map(c=>'<tr><td>'+esc(c.ap)+'</td><td>'+esc(c.band)+'</td><td>'+esc(c.floor)+'</td><td>'+esc(c.current_channel??'-')+' → '+esc(c.recommended_channel)+'</td><td>'+esc(c.current_txpower_dbm)+' → '+esc(c.recommended_txpower_dbm)+'</td><td>'+esc(c.reason)+'</td></tr>').join('')+'</tbody></table>'+
-      '<button class="primary" onclick="applyPlan(false)">Approve &amp; write candidate</button> <button onclick="applyPlan(true)">Approve, write &amp; commit</button>';
-  }
-  $('rf-plan-result').innerHTML = html; $('rf-plan-result2').innerHTML = html;
-}
-async function applyPlan(commit) {
-  if (!lastPlan) return;
-  try {
-    const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true, commit})});
-    $('rf-plan-result').innerHTML += '<pre>'+esc(r.status+'\n'+(r.diff||''))+'</pre>';
-    $('rf-plan-result2').innerHTML = $('rf-plan-result').innerHTML;
-    status('plan '+r.status);
-  } catch(e) { status(e.message,'bad'); }
-}
-
-boot();
-</script>
+<script src="/ui.js" defer></script>
 </body>
 </html>
