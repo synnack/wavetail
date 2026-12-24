@@ -247,10 +247,12 @@ function donut(el, data) {
   el.replaceChildren(svg, legend);
 }
 
-function barList(el, rows, unit, colorFn) {
+function barList(el, rows, unit, colorFn, opts={}) {
   rows = (rows || []).filter(r => typeof r.value === 'number' && isFinite(r.value));
   if (!rows.length) { el.replaceChildren(emptyNode('No data')); return; }
-  const max = Math.max(...rows.map(r => Math.abs(r.value)), 1e-9);
+  // Percent bars are absolute: 100% must be a full bar regardless of the
+  // busiest row. Everything else stays relative to the max.
+  const max = opts.fullScale ? 100 : Math.max(...rows.map(r => Math.abs(r.value)), 1e-9);
   const nodes = rows.map(r => {
     const pct = Math.min(100, Math.abs(r.value)/max*100);
     const cls = colorFn ? colorFn(r.value) : '';
@@ -268,9 +270,21 @@ function barList(el, rows, unit, colorFn) {
   el.replaceChildren(...nodes);
 }
 
+// Render width for the time-series charts: the panel's actual content
+// width, so charts fill their panel instead of floating at a fixed 760px.
+// Falls back to 760 when the element is not laid out yet (hidden tab).
+const CHART_MIN_W = 420, CHART_MAX_W = 1600;
+function chartWidth(el) {
+  const host = el.closest('.panel') || el;
+  let w = Math.floor(host.getBoundingClientRect().width) - 26; // panel padding
+  if (!w || w < CHART_MIN_W) w = CHART_MIN_W;
+  return Math.min(w, CHART_MAX_W);
+}
+
 function lineChart(el, pts, color) {
+  registerChart(el, () => lineChart(el, pts, color));
   if (!pts || pts.length < 2) { el.replaceChildren(emptyNode('No time-series data')); return; }
-  const w=760,h=210,padL=48,padT=16,padB=18;
+  const w = chartWidth(el), h=210,padL=48,padT=16,padB=18;
   const xs = i => padL + i*(w-padL-14)/(pts.length-1);
   const vals = pts.map(p => p.value);
   let min = Math.min(...vals), max = Math.max(...vals);
@@ -279,7 +293,7 @@ function lineChart(el, pts, color) {
   const plotH = h - padT - padB;
   const ys = v => padT + (max - v)/span*plotH;
   const d = pathWithGaps(pts, p => xs(pts.indexOf(p)), p => ys(p.value));
-  const svg = svgEl('svg', { width: w, height: h, viewBox: '0 0 '+w+' '+h });
+  const svg = svgEl('svg', { width: '100%', height: h, viewBox: '0 0 '+w+' '+h, preserveAspectRatio: 'xMinYMid meet' });
   [0,0.25,0.5,0.75,1].forEach(t => {
     const y = padT + plotH*t;
     svg.appendChild(svgEl('line', { x1: padL, y1: y.toFixed(1), x2: w-14, y2: y.toFixed(1), stroke: '#e7ecf2' }));
@@ -327,9 +341,10 @@ function pathWithGaps(pts, xOf, yOf) {
 }
 
 function lineChartMulti(el, series, unitFmt, includeZero=true) {
+  registerChart(el, () => lineChartMulti(el, series, unitFmt, includeZero));
   const pts = series.flatMap(s => s.points || []);
   if (!pts.length) { el.replaceChildren(emptyNode('No time-series data')); return; }
-  const w=760,h=210,padL=78,padT=16,padB=18;
+  const w = chartWidth(el), h=210,padL=78,padT=16,padB=18;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
   const xs = t => padL + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-padL-14);
   const vals = pts.map(p=>p.value);
@@ -340,7 +355,7 @@ function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const span = max - min;
   const plotH = h - padT - padB;
   const ys = v => padT + (max - v) / span * plotH;
-  const svg = svgEl('svg', { width: w, height: h, viewBox: '0 0 '+w+' '+h });
+  const svg = svgEl('svg', { width: '100%', height: h, viewBox: '0 0 '+w+' '+h, preserveAspectRatio: 'xMinYMid meet' });
   [0,0.25,0.5,0.75,1].forEach(t => {
     const v = max - t*span;
     const y = padT + t*plotH;
@@ -432,6 +447,14 @@ async function renderAp(name) {
   } catch(e) { $('ap-reasons').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
 
+// Remember the last dataset per chart so a window resize can re-render at
+// the new panel width without refetching.
+let lastCharts = []; // {el, draw: () => void}
+function registerChart(el, draw) {
+  lastCharts = lastCharts.filter(c => c.el !== el);
+  lastCharts.push({ el, draw });
+}
+
 async function loadOverview() {
   try {
     const range = $('ov-range').value || 21600;
@@ -451,9 +474,9 @@ async function loadOverview() {
     donut($('chart-vlan'), d.clients_by_vlan);
     barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'clients');
     barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'bit/s');
-    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), '%', v=>v>70?'bad':v>40?'warn':'');
+    barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), '%', v=>v>70?'bad':v>40?'warn':'', {fullScale:true});
     barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), 'dBm');
-    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
+    barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'', {fullScale:true});
     barList($('top-channels-noise'), (d.top_channels_by_noise||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_noise_dbm??-100})), 'dBm');
     const worst = d.top_clients_worst_goodput || [];
     table($('top-clients-goodput'), ['STA','User','AP','Band','Est down','Est up','Signal dBm','Airtime','Active clients'],
@@ -1698,4 +1721,19 @@ if (cf) cf.addEventListener('input', () => {
   clientsFilterTimer = setTimeout(loadClientsView, 300);
 });
 ['ov-range','sta-range'].forEach(id => { const el = $(id); if (el) el.addEventListener('change', persistUiState); });
+// Re-render time-series charts at the new panel width on resize.
+let resizeTimer = null;
+let lastInnerW = window.innerWidth;
+window.addEventListener('resize', () => {
+  if (Math.abs(window.innerWidth - lastInnerW) < 24) return; // scrollbar noise
+  lastInnerW = window.innerWidth;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    for (const c of lastCharts) {
+      // Only re-render charts whose tab is visible; hidden panels measure 0.
+      if (c.el.closest('.hidden') || (c.el.offsetParent === null && c.el.getBoundingClientRect().width < CHART_MIN_W)) continue;
+      c.draw();
+    }
+  }, 200);
+});
 boot();

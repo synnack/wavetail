@@ -758,6 +758,8 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(unit.contains("pathWithGaps"), "chart gap test missing from unit.sh");
     let ui_js_src = include_str!("ui/ui.js");
     assert!(ui_js_src.contains("function pathWithGaps") && ui_js_src.contains("baseInterval"), "chart gap splitting missing");
+    assert!(ui_js_src.contains("function chartWidth") && ui_js_src.contains("width: '100%'"), "charts must fill their panel width");
+    assert!(ui_js_src.contains("{fullScale:true}"), "percent bars must use a fixed 0-100 scale");
 }
 
 #[test]
