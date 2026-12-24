@@ -9,6 +9,12 @@ trap 'rm -f "$lb_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
   ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
 "$lb_tmp"
+echo "== Floorplan import worker tests =="
+if [ -x /opt/wifictl-floorplan-venv/bin/python ]; then
+  /opt/wifictl-floorplan-venv/bin/python controller/worker/test_worker.py
+else
+  python3 controller/worker/test_worker.py
+fi
 echo "== Rust tests =="
 cargo test --manifest-path controller/Cargo.toml
 if [ "${1:-}" = "--with-clickhouse" ]; then

@@ -11,7 +11,7 @@ use x509_parser::prelude::FromDer;
 use x509_parser::parse_x509_certificate;
 
 const MAX_HEADER: usize = 64 * 1024;
-const MAX_BODY: usize = 4 * 1024 * 1024;
+const MAX_BODY: usize = 64 * 1024 * 1024;
 
 fn cert_cn(der: &[u8]) -> Option<String> {
     let (_, cert) = parse_x509_certificate(der).ok()?;
@@ -236,6 +236,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
         return error_response("403 Forbidden", "controller certificate required");
     }
     match (method, path) {
+        ("POST", "/v1/floorplan/import") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            match crate::floorplan_import::import_request(body).await {
+                Ok(res) => response("200 OK", &serde_json::to_value(res).unwrap_or_default()),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
         ("GET", "/health") => response(
             "200 OK",
             &serde_json::json!({
@@ -1097,6 +1106,18 @@ mod tests {
 
     fn status(resp: &[u8]) -> String {
         String::from_utf8_lossy(resp).lines().next().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn floorplan_import_route_requires_admin_and_runs_worker() {
+        let store = StateStore::new("controller0");
+        let body = br#"{"format":"svg","filename":"a.svg","data_base64":"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMG0iIGhlaWdodD0iNW0iIHZpZXdCb3g9IjAgMCAxMDAgNTAiPjxsaW5lIHgxPSIwIiB5MT0iMCIgeDI9IjEwMCIgeTI9IjAiLz48L3N2Zz4="}"#;
+        let denied = route(&store, "POST", "/v1/floorplan/import", body, false, Some("u6plus-01"), None).await;
+        assert!(String::from_utf8_lossy(&denied).contains("403"));
+        let ok = route(&store, "POST", "/v1/floorplan/import", body, true, Some("controller0"), None).await;
+        let text = String::from_utf8_lossy(&ok);
+        assert!(text.contains("200 OK"), "{text}");
+        assert!(text.contains("\"floors\""), "{text}");
     }
 
     #[tokio::test]

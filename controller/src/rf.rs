@@ -360,6 +360,9 @@ pub struct Floorplan {
 impl Floorplan {
     pub fn validate(&self) -> Result<(), String> {
         if self.floor.trim().is_empty() { return Err("floor id required".into()); }
+        if self.floor.len() > 80 || !self.floor.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Err("invalid floor id".into());
+        }
         if !(self.width_m.is_finite() && self.width_m > 0.0 && self.width_m <= 10_000.0) {
             return Err("floorplan width_m out of range".into());
         }

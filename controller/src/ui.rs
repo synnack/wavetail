@@ -7,6 +7,7 @@
 use crate::config::ConfigManager;
 use crate::remote::RemoteController;
 use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, Wall, WallProfile};
+use crate::floorplan_import::{self, ImportModel};
 use crate::{now_ms, StateKey, StateStore};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -132,6 +133,42 @@ impl<'a> UiBackend<'a> {
             UiBackend::Local { config, .. } => config.discard(),
             UiBackend::Remote { client, .. } => {
                 let _ = client.json("POST", "/v1/config/discard", Some(&serde_json::json!({}))).await;
+            }
+        }
+    }
+    async fn import_floorplan(&self, body: &[u8]) -> Result<serde_json::Value, String> {
+        match self {
+            UiBackend::Local { .. } => {
+                let res = floorplan_import::import_request(body).await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            UiBackend::Remote { client, .. } => {
+                let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                client.json("POST", "/v1/floorplan/import", Some(&v)).await
+            }
+        }
+    }
+    async fn save_import_model(&self, model: &ImportModel) -> Result<Vec<Floorplan>, String> {
+        match self {
+            UiBackend::Local { store, .. } => floorplan_import::save_model(store, model),
+            UiBackend::Remote { store, .. } => {
+                let mut floors = floorplan_import::floorplans_from_model(model)?;
+                for fp in &mut floors {
+                    if let Some(existing) = floor_map(store).into_iter().find(|x| x.floor == fp.floor) {
+                        fp.ap_placements = existing.ap_placements;
+                    }
+                    self.set_state(format!("floorplan:{}", fp.floor), "config",
+                        serde_json::to_value(&*fp).map_err(|e| e.to_string())?, None).await?;
+                    self.set_state(format!("floorplan_source:{}", fp.floor), "config",
+                        serde_json::json!({
+                            "format": model.source.format,
+                            "filename": model.source.filename,
+                            "sha256": model.source.sha256,
+                            "parser": model.source.parser,
+                            "warnings": model.source.warnings,
+                        }), None).await?;
+                }
+                Ok(floors)
             }
         }
     }
@@ -266,12 +303,18 @@ struct FloorplanPatch {
     ap_placements: Option<Vec<ApPlacement>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 struct FloorplanImport {
     #[serde(default)]
     format: Option<String>,
     #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
     data: Option<String>,
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    options: Option<serde_json::Value>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -293,20 +336,21 @@ struct FloorplanImport {
     walls: Option<Vec<Wall>>,
 }
 
-fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) {
+fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) -> Result<(), String> {
     if let Some(v) = patch.name { fp.name = v; }
     if let Some(v) = patch.width_m { fp.width_m = v; }
     if let Some(v) = patch.height_m { fp.height_m = v; }
     if let Some(v) = patch.scale_m_per_unit { fp.scale_m_per_unit = v; }
     if let Some(v) = patch.scale_source { fp.scale_source = v; }
     if let Some(v) = patch.scale_confidence { fp.scale_confidence = v; }
-    if let Some(v) = patch.image_svg { fp.image_svg = Some(v); }
+    if let Some(v) = patch.image_svg { fp.image_svg = Some(floorplan_import::sanitize_svg(&v)?); }
     if let Some(v) = patch.default_wall_profile { fp.default_wall_profile = Some(v); }
     if let Some(v) = patch.default_wall_attenuation_db { fp.default_wall_attenuation_db = v; }
     if let Some(v) = patch.floor_attenuation_db { fp.floor_attenuation_db = v; }
     if let Some(v) = patch.z_m { fp.z_m = Some(v); }
     if let Some(v) = patch.walls { fp.walls = v; }
     if let Some(v) = patch.ap_placements { fp.ap_placements = v; }
+    Ok(())
 }
 
 fn radio_profile_for_band(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::ApConfig, band: &str) -> Option<String> {
@@ -552,6 +596,43 @@ pub async fn route_ui(
             let floors = floor_map(store);
             json_resp("200 OK", &serde_json::json!({"floorplans": floors}))
         }
+        ("POST", ["floorplans", "import", "apply"]) => {
+            #[derive(Deserialize)]
+            struct ApplyImport { model: ImportModel }
+            let req: ApplyImport = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            match backend.save_import_model(&req.model).await {
+                Ok(floors) => json_resp("200 OK", &serde_json::json!({"ok": true, "floors": floors})),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
+        ("POST", ["floorplans", floor, "scale"]) => {
+            if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
+            #[derive(Deserialize)]
+            struct ScaleReq { p1: rf::Point2, p2: rf::Point2, known_m: f64 }
+            let req: ScaleReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            let dist = ((req.p2.x - req.p1.x).powi(2) + (req.p2.y - req.p1.y).powi(2)).sqrt();
+            if !(dist > 1e-6 && req.known_m.is_finite() && req.known_m > 0.0) {
+                return err_resp("400 Bad Request", "two distinct points and known_m required");
+            }
+            let factor = req.known_m / dist;
+            if !(0.05..=20.0).contains(&factor) {
+                return err_resp("400 Bad Request", "scale correction factor out of range");
+            }
+            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            fp.width_m *= factor; fp.height_m *= factor;
+            for w in &mut fp.walls {
+                w.start.x *= factor; w.start.y *= factor;
+                w.end.x *= factor; w.end.y *= factor;
+            }
+            for a in &mut fp.ap_placements {
+                a.x *= factor; a.y *= factor;
+            }
+            fp.scale_m_per_unit *= factor;
+            fp.scale_source = "manual_measure".into();
+            fp.scale_confidence = 1.0;
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+            json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
+        }
         ("GET", ["floorplans", floor]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             match find_floor(store, floor) {
@@ -583,7 +664,7 @@ pub async fn route_ui(
                     }
                 }
             };
-            apply_patch(&mut fp, patch);
+            if let Err(e) = apply_patch(&mut fp, patch) { return err_resp("400 Bad Request", e); }
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
@@ -593,8 +674,19 @@ pub async fn route_ui(
                 Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e),
             };
             let format = req.format.clone().unwrap_or_else(|| {
-                if req.data.as_deref().map(|d| d.contains("<svg")).unwrap_or(false) { "svg".into() } else { "json".into() }
+                if req.data_base64.is_some() { "auto".into() }
+                else if req.data.as_deref().map(|d| d.contains("<svg")).unwrap_or(false) { "svg".into() } else { "json".into() }
             });
+            if req.data_base64.is_some() || matches!(format.as_str(), "pdf" | "dxf" | "dwg" | "ifc" | "raster" | "auto") {
+                let mut payload = serde_json::to_value(&req).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("format".into(), serde_json::json!(format));
+                }
+                match backend.import_floorplan(payload.to_string().as_bytes()).await {
+                    Ok(v) => return json_resp("200 OK", &v),
+                    Err(e) => return err_resp("400 Bad Request", e),
+                }
+            }
             let mut fp = find_floor(store, floor).ok();
             if format == "svg" {
                 let data = req.data.as_deref().unwrap_or("");
@@ -609,7 +701,7 @@ pub async fn route_ui(
                     floor: floor.to_string(),
                     name: req.name.clone().or_else(|| fp.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| floor.to_string()),
                     width_m: tr.width_m, height_m: tr.height_m,
-                    image_svg: Some(data.to_string()),
+                    image_svg: Some(match floorplan_import::sanitize_svg(data) { Ok(s) => s, Err(e) => return err_resp("400 Bad Request", e) }),
                     scale_m_per_unit: tr.scale_m_per_unit,
                     scale_source: tr.scale_source,
                     scale_confidence: tr.scale_confidence,
@@ -653,6 +745,12 @@ pub async fn route_ui(
             } else {
                 return err_resp("400 Bad Request", "import requires SVG data or JSON walls");
             };
+            if let Some(svg) = new_fp.image_svg.clone() {
+                match floorplan_import::sanitize_svg(&svg) {
+                    Ok(s) => new_fp.image_svg = Some(s),
+                    Err(e) => return err_resp("400 Bad Request", e),
+                }
+            }
             if let Some(n) = req.name { new_fp.name = n; }
             if let Some(v) = req.default_wall_profile { new_fp.default_wall_profile = Some(v); }
             if let Some(v) = req.default_wall_attenuation_db { new_fp.default_wall_attenuation_db = v; }
@@ -851,6 +949,51 @@ ap "ap1" {
         assert!(text.contains("Floorplan"));
         let page_admin = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/ui", b"").await;
         assert!(String::from_utf8_lossy(&page_admin).contains("200 OK"));
+    }
+
+    #[tokio::test]
+    async fn floorplan_worker_import_apply_and_scale() {
+        let store = Arc::new(StateStore::new("ctl"));
+        let tmp = std::env::temp_dir().join(format!("wifictl-fp-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fleet = tmp.join("fleet.kdl");
+        std::fs::write(&fleet, "site \"lab\" {\n}\n").unwrap();
+        let mgr = ConfigManager::new(store.clone(), fleet, crate::config::GitConfig { dir: None, mode: crate::config::GitMode::Local, remote: None, branch: "main".into(), push: false, poll_s: 30 });
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10m" height="5m" viewBox="0 0 100 50"><line x1="0" y1="0" x2="100" y2="0"/><line x1="100" y1="0" x2="100" y2="50"/></svg>"#;
+        let b64 = {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in svg.as_bytes().chunks(3) {
+                let b0 = c[0] as u32; let b1 = *c.get(1).unwrap_or(&0) as u32; let b2 = *c.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+        let body = serde_json::json!({"format":"svg","filename":"plan.svg","data_base64":b64}).to_string();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/import", body.as_bytes()).await;
+        let v = json(&resp);
+        assert_eq!(v["floors"].as_array().unwrap().len(), 1, "worker import failed: {v}");
+        let model = v.clone();
+        let apply = serde_json::json!({"model": model}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/import/apply", apply.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let fp = find_floor(&store, "1").unwrap();
+        assert_eq!(fp.walls.len(), 2);
+        assert!(fp.image_svg.as_ref().unwrap().starts_with("<svg"));
+        assert_eq!(fp.width_m, 10.0);
+        let scale = serde_json::json!({"p1":{"x":0.0,"y":0.0},"p2":{"x":10.0,"y":0.0},"known_m":20.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/scale", scale.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let fp = find_floor(&store, "1").unwrap();
+        assert!((fp.width_m - 20.0).abs() < 1e-9);
+        assert_eq!(fp.scale_source, "manual_measure");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

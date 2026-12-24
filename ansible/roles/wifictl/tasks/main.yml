@@ -14,6 +14,14 @@
     group: root
     mode: "0750"
 
+- name: Create floorplan asset directory
+  ansible.builtin.file:
+    path: /var/lib/wifictl/floorplans
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
 - name: Install wifictl-controller binary
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../controller/target/release/wifictl-controller"
@@ -68,7 +76,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
-      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans
 
       [Install]
       WantedBy=multi-user.target
@@ -203,3 +211,38 @@
     daemon_reload: true
     enabled: true
     state: started
+
+- name: Install floorplan import worker
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/worker/floorplan_worker.py"
+    dest: /usr/local/bin/wifictl-floorplan-worker
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure floorplan worker system packages are installed
+  ansible.builtin.apt:
+    name:
+      - poppler-utils
+      - python3-venv
+      - python3-pip
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure optional DWG converter is installed
+  ansible.builtin.shell: |
+    if apt-cache show libredwg-tools >/dev/null 2>&1; then
+      apt-get install -y --no-install-recommends libredwg-tools
+    fi
+  args:
+    creates: /usr/bin/dwg2dxf
+
+- name: Ensure floorplan worker Python environment
+  ansible.builtin.shell: |
+    set -e
+    python3 -m venv /opt/wifictl-floorplan-venv
+    /opt/wifictl-floorplan-venv/bin/pip install --no-cache-dir --quiet       ezdxf==1.4.5 ifcopenshell==0.9.0.post1 pillow==13.0.0
+    touch /opt/wifictl-floorplan-venv/.installed
+  args:
+    creates: /opt/wifictl-floorplan-venv/.installed

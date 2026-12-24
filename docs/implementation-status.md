@@ -528,3 +528,28 @@ the tunnel (2.0–2.9 ms).
   ~28–36 Gbps/core, StateStore get ~266 ns, TK lookup ~457 ns, downlink
   recipient lookup ~677 ns. The 10 Gbps/core single-threaded controller target
   is not blocked by the measured crypto/hot-path costs.
+
+## Floorplan import worker (2026-12-24)
+
+- Added a separate sandboxed Python worker (`controller/worker/floorplan_worker.py`,
+  deployed as `/usr/local/bin/wifictl-floorplan-worker` with a dedicated
+  `/opt/wifictl-floorplan-venv`). The controller never parses uploaded CAD/PDF/
+  IFC files in-process.
+- Controller-side bridge (`controller/src/floorplan_import.rs`) enforces upload/
+  model size limits, runs the worker in a private temp directory with
+  `RLIMIT_CPU/AS/FSIZE/NOFILE`, `PR_SET_NO_NEW_PRIVS`, umask 077 and drops to
+  `nobody` when root. Source assets are stored content-addressed under
+  `/var/lib/wifictl/floorplans`.
+- Worker emits a canonical model schema and generates sanitized SVG previews
+  (no scripts/foreignObject/external references; PNG/JPEG background embedded
+  as data URLs).
+- Backends: PDF via Poppler (`pdftocairo` vector extraction / `pdftoppm` raster
+  fallback), DXF via `ezdxf` with layer-based floor grouping, DWG via
+  `dwg2dxf`/ODA converter fallback, IFC via IfcOpenShell storey/wall geometry
+  extraction, plus SVG and raster import.
+- Admin UI supports import review/preview, explicit apply, two-point scale
+  calibration, and two-point wall drawing; existing wall profile overrides and
+  RF planning continue to operate on imported floors.
+- Tests: worker unit tests cover SVG/raster/PDF vector+fallback/DXF/DWG/IFC;
+  Rust tests cover worker import through the controller API, sanitization,
+  apply, scale calibration, and auth.

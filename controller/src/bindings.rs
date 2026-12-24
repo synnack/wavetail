@@ -634,4 +634,24 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     for marker in ["wall_response", "trace_svg", "plan_channels_and_power", "low_e_glazing", "solve_helmholtz_2d", "helmholtz_2d"] {
         assert!(rf.contains(marker), "RF floorplan/planning primitive missing: {marker}");
     }
+    let imp = include_str!("../src/floorplan_import.rs");
+    for marker in ["import_request", "sanitize_svg", "PR_SET_NO_NEW_PRIVS", "RLIMIT_AS", "floorplans_from_model", "save_model"] {
+        assert!(imp.contains(marker), "sandboxed floorplan import missing: {marker}");
+    }
+    let worker = include_str!("../worker/floorplan_worker.py");
+    for marker in ["import_pdf", "import_dxf", "import_dwg", "import_ifc", "import_raster", "emit_svg", "pdftocairo", "ifcopenshell", "dwg2dxf"] {
+        assert!(worker.contains(marker), "floorplan worker backend missing: {marker}");
+    }
+    let ui_src = include_str!("../src/ui.rs");
+    for marker in ["import_floorplan", "save_import_model", "manual_measure", "floorplans", "import", "apply"] {
+        assert!(ui_src.contains(marker), "floorplan import/apply UI route missing: {marker}");
+    }
+    let ui_html = include_str!("../src/ui.html");
+    for marker in ["Calibrate scale", "Draw wall", "applyImport", "data_base64", "fp-import-preview"] {
+        assert!(ui_html.contains(marker), "floorplan review UI missing: {marker}");
+    }
+    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+    for marker in ["wifictl-floorplan-worker", "poppler-utils", "wifictl-floorplan-venv", "ifcopenshell"] {
+        assert!(ansible.contains(marker), "floorplan worker deployment missing: {marker}");
+    }
 }

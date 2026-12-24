@@ -14,6 +14,7 @@ pub mod dataplane;
 pub mod eap_relay;
 pub mod evpn;
 pub mod fleet;
+pub mod floorplan_import;
 pub mod ha;
 pub mod metrics;
 pub mod proxy;

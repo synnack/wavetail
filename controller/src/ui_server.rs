@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER: usize = 64 * 1024;
-const MAX_BODY: usize = 4 * 1024 * 1024;
+const MAX_BODY: usize = 64 * 1024 * 1024;
 
 pub struct UiServer {
     pub store: Arc<StateStore>,
