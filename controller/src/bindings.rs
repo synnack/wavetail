@@ -321,8 +321,8 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
     let tasks = include_str!("../../ansible/roles/clickhouse/tasks/main.yml");
     assert!(tasks.contains("<max_server_memory_usage>1073741824</max_server_memory_usage>"));
     assert!(tasks.contains("MemoryHigh=1G"));
-    assert!(tasks.contains("wifictl.channel_survey_5m"));
-    assert!(tasks.contains("wifictl.channel_survey_5m_mv"));
+    assert!(tasks.contains("wifictl.channel_live_5m"));
+    assert!(tasks.contains("wifictl.channel_live_5m_mv"));
     assert!(tasks.contains("<merge_max_block_size>1024</merge_max_block_size>"));
     assert!(tasks.contains("<merge_max_block_size_bytes>1048576</merge_max_block_size_bytes>"));
     assert!(tasks.contains("<metric_log remove=\"1\"/>"), "internal ClickHouse logs burn controller CPU");
@@ -502,6 +502,46 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(patch.contains("wifictl_authorize"), "hostapd ubus authorize method missing");
     assert!(patch.contains("ap_sta_set_authorized(hapd, sta, 1)"),
             "authorize must use the same call wpa_auth uses post-handshake");
+    assert!(patch.contains("hostapd_new_assoc_sta") &&
+            patch.contains("if (!hapd->conf->wifictl_controller_keyed)"),
+            "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
+    // Both downlink entry points (netdev TX and gretap rx_handler) must strip
+    // the Ethernet header before xmit_frame parses the 802.11 header.
+    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    let rx = mt76.find("mt7915_wifictl_rx_handler(struct sk_buff **pskb)")
+        .expect("gretap rx_handler present");
+    let rx_end = mt76[rx..].find("mt7915_wifictl_tunnel_clear").map(|o| rx + o).unwrap_or(mt76.len());
+    let rx_body = &mt76[rx..rx_end];
+    assert!(!rx_body.contains("skb_pull(skb, ETH_HLEN)"),
+            "gretap RX already pulled the Ethernet header; rx_handler must not pull again");
+    assert!(mt76.contains("Always clear and re-register"),
+            "tunnel_iface setter must rebind after the gretap device is recreated");
+    assert!(mt76.contains("!ieee80211_has_protected(hdr->frame_control))") &&
+            mt76.contains("wifictl_bssid_is_keyed(hdr->addr1)"),
+            "downlink tx path must accept plaintext EAPoL for keyed BSSes");
+    let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(role.contains("wifictl_controller_keyed"),
+            "AP role must emit wifictl_controller_keyed into the generated hostapd config");
+}
+
+#[test]
+fn ap_role_is_bootstrap_only() {
+    // The AP ansible role bootstraps (agent/telemetry, PKI, controller
+    // address, packages, wired reachability, RA/DHCP suppression). Wi-Fi
+    // config, br100/tunnels and IPsec config belong to wifictl.
+    let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(!role.contains("uci set wireless.") && !role.contains("uci commit wireless"),
+            "AP role must not configure wireless UCI");
+    assert!(!role.contains("swanctl.conf"), "AP role must not write IPsec config");
+    assert!(!role.contains("wifictl-vxlan.init"), "AP role must not create br100/vxlan");
+    assert!(!role.contains("ip link add br100"), "br100 is created by wifictl, not ansible");
+    assert!(role.contains("agent.conf"), "AP role must install agent config");
+    let ts = include_str!("../../ap/tunnel-setup.sh");
+    assert!(ts.contains("ipsec-config)") && ts.contains("/etc/swanctl/conf.d/wifictl.conf"),
+            "wifictl tunnel-setup must generate the IPsec config");
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("tunnel-setup ipsec-config"),
+            "agent must invoke tunnel-setup ipsec-config when ipsec is enabled");
 }
 
 #[test]
