@@ -630,6 +630,32 @@ static void bfd_peer_string(const struct bfd_session *s, char *out, size_t outle
 	}
 }
 
+static bool bfd_same_peer(const struct sockaddr_storage *a,
+			  const struct sockaddr_storage *b)
+{
+	if (a->ss_family != b->ss_family)
+		return false;
+	if (a->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a;
+		const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)b;
+		return !memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr));
+	}
+	if (a->ss_family == AF_INET) {
+		const struct sockaddr_in *x = (const struct sockaddr_in *)a;
+		const struct sockaddr_in *y = (const struct sockaddr_in *)b;
+		return x->sin_addr.s_addr == y->sin_addr.s_addr;
+	}
+	return false;
+}
+
+static void bfd_set_peer_port(struct sockaddr_storage *peer)
+{
+	if (peer->ss_family == AF_INET6)
+		((struct sockaddr_in6 *)peer)->sin6_port = htons(3784);
+	else if (peer->ss_family == AF_INET)
+		((struct sockaddr_in *)peer)->sin_port = htons(3784);
+}
+
 static void bfd_send(struct bfd_session *s, bool final)
 {
 	uint8_t pkt[24];
@@ -640,13 +666,13 @@ static void bfd_send(struct bfd_session *s, bool final)
 	pkt[3] = sizeof(pkt);
 	put_be32(&pkt[4], s->local_disc);
 	put_be32(&pkt[8], s->remote_disc);
-	put_be32(&pkt[12], 300000);
-	put_be32(&pkt[16], 300000);
+	put_be32(&pkt[12], 500000);
+	put_be32(&pkt[16], 500000);
 	put_be32(&pkt[20], 0);
 	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
 	if (fd >= 0)
 		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);
-	s->next_tx_ms = now_ms() + 300;
+	s->next_tx_ms = now_ms() + 500;
 }
 
 static void l2tun_update_peer_active(const char *ip, bool active)
@@ -807,10 +833,15 @@ static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 		bool poll = pkt[1] & 0x20;
 		struct bfd_session *s = NULL;
 		for (int i = 0; i < g_bfd_count; i++) {
-			if (g_bfd[i].family == src.ss_family &&
-			    g_bfd[i].peerlen == slen &&
-			    !memcmp(&g_bfd[i].peer, &src, slen)) {
+			if (bfd_same_peer(&g_bfd[i].peer, &src)) {
 				s = &g_bfd[i];
+				/* Controller bfdd may restart with a new ephemeral
+				 * source port. Re-key the session to the current
+				 * port instead of leaking a stale session per
+				 * restart until the fixed table fills up. */
+				memcpy(&s->peer, &src, slen);
+				s->peerlen = slen;
+				bfd_set_peer_port(&s->peer);
 				break;
 			}
 		}
@@ -822,10 +853,7 @@ static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
 			memcpy(&s->peer, &src, slen);
 			s->peerlen = slen;
 			s->family = src.ss_family;
-			if (src.ss_family == AF_INET6)
-				((struct sockaddr_in6 *)&s->peer)->sin6_port = htons(3784);
-			else
-				((struct sockaddr_in *)&s->peer)->sin_port = htons(3784);
+			bfd_set_peer_port(&s->peer);
 			s->local_disc = ++g_bfd_disc_seq;
 			if (!s->local_disc) s->local_disc = ++g_bfd_disc_seq;
 			s->local_state = BFD_STATE_DOWN;
@@ -864,7 +892,7 @@ static void bfd_tick(void)
 	bfd_recompute_peers();
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
-		uint32_t max_tx_usec = s->remote_tx_usec > 300000 ? s->remote_tx_usec : 300000;
+		uint32_t max_tx_usec = s->remote_tx_usec > 500000 ? s->remote_tx_usec : 500000;
 		uint32_t detect_ms = (uint32_t)((s->detect_mult ? s->detect_mult : 3) * (max_tx_usec / 1000));
 		if (s->local_state != BFD_STATE_DOWN && s->last_rx_ms &&
 		    now - s->last_rx_ms > detect_ms) {

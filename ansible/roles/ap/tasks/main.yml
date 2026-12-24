@@ -104,6 +104,13 @@
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
 
+- name: Ensure AP telemetry libnl runtime packages are installed
+  ansible.builtin.raw: |
+    set -e
+    for p in libnl-core200 libnl-genl200 libnl200; do
+      apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
+    done
+
 - name: Install AP VXLAN service
   ansible.builtin.raw: |
     set -e

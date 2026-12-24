@@ -14,7 +14,7 @@ fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 
 # --- Test 1: BFD failover (stop agent on AP → BFD down → restart → BFD up)
 run "$AP" '/etc/init.d/wifictl-agent stop' >/dev/null 2>&1
-sleep 3
+sleep 4
 bfd_down="$(run "$CTL0" 'vtysh -c "show bfd peers" 2>/dev/null' || true)"
 if echo "$bfd_down" | grep -A10 "peer $AP" | grep -q "Status: down"; then
   pass "BFD goes down when AP agent stops"

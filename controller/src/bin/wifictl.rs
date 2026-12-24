@@ -231,6 +231,12 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
         out.extend(rest[1..].iter().cloned());
         return Ok(out);
     }
+    if root == "syslog" {
+        let prop = unique_prefix(&rest[0], SYSLOG_PROPS)?;
+        out.push(prop.to_string());
+        out.extend(rest[1..].iter().cloned());
+        return Ok(out);
+    }
     out.push(rest[0].clone());
     if rest.len() < 2 {
         return Ok(out);
@@ -2041,6 +2047,16 @@ mod tests {
         assert_eq!(line, "git history ");
         let (line, _) = complete_line("del", &ctx);
         assert_eq!(line, "delete ");
+    }
+
+    #[test]
+    fn resolves_root_property_roots_for_site_and_syslog() {
+        let args: Vec<String> = ["syslog", "enabled", "true"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_path_args(&args).unwrap(), vec!["syslog", "enabled", "true"]);
+        let args: Vec<String> = ["syslog", "host", "logs.example.net"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_path_args(&args).unwrap(), vec!["syslog", "host", "logs.example.net"]);
+        let args: Vec<String> = ["site", "name", "lab"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_path_args(&args).unwrap(), vec!["site", "name", "lab"]);
     }
 
     #[test]

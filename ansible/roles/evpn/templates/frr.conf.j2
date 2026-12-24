@@ -18,9 +18,9 @@ router bgp 65000
 bfd
 {% for ap in groups['aps'] | default([]) %}
  peer {{ hostvars[ap].ansible_host }}
-  transmit-interval 300
-  receive-interval 300
-  detect-multiplier 3
+  transmit-interval 500
+  receive-interval 500
+  detect-multiplier 4
   no shutdown
  !
 {% endfor %}

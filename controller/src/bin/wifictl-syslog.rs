@@ -2,11 +2,9 @@ use serde::Deserialize;
 use std::error::Error;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::TlsConnector;
 use wifictl_core::remote::RemoteController;
 
 #[derive(Debug, Deserialize)]
@@ -15,15 +13,15 @@ struct LocalConfig {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
-    #[serde(default = "default_unit")]
-    journal_unit: String,
+    #[serde(default)]
+    journal_unit: Option<String>,
+    #[serde(default)]
+    journal_units: Vec<String>,
     #[serde(default)]
     stdin: bool,
 }
 
-fn default_unit() -> String { "wifictl-controller".into() }
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Endpoint {
     host: String,
     port: u16,
@@ -33,37 +31,78 @@ struct Endpoint {
     facility: String,
 }
 
-enum Msg { Line(String), Endpoint(Option<Endpoint>) }
+enum Msg {
+    Journal(String),
+    Endpoint(Option<Endpoint>),
+}
 
-async fn connect(endpoint: &Endpoint) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let tls = if let (Some(cert), Some(key)) = (&endpoint.cert, &endpoint.key) {
-        wifictl_core::transport::client_config(cert, key, endpoint.ca.as_deref().unwrap_or(std::path::Path::new("/etc/ssl/certs/ca-certificates.crt")))?
-    } else {
-        wifictl_core::transport::public_client_config(endpoint.ca.as_deref().unwrap_or(std::path::Path::new("/etc/ssl/certs/ca-certificates.crt")))?
-    };
-    let connector = TlsConnector::from(tls);
-    let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await.map_err(|e| e.to_string())?;
-    let server = ServerName::try_from(endpoint.host.clone()).map_err(|e| e.to_string())?;
-    connector.connect(server, tcp).await.map_err(|e| e.to_string())
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn enqueue(tx: &tokio::sync::mpsc::Sender<Msg>, msg: Msg) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            let n = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n % 1000 == 0 {
+                eprintln!("wifictl-syslog: queue full, dropped {n} records");
+            }
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+async fn connect(endpoint: &Endpoint) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    wifictl_core::syslog::connect_tls(
+        &endpoint.host,
+        endpoint.port,
+        endpoint.ca.as_deref(),
+        endpoint.cert.as_deref(),
+        endpoint.key.as_deref(),
+    )
+    .await
 }
 
 async fn writer_task(mut rx: tokio::sync::mpsc::Receiver<Msg>) {
     let mut endpoint: Option<Endpoint> = None;
     let mut stream: Option<tokio_rustls::client::TlsStream<TcpStream>> = None;
+    let mut retry_after = tokio::time::Instant::now();
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "ap".into());
     while let Some(msg) = rx.recv().await {
         match msg {
-            Msg::Endpoint(ep) => { endpoint = ep; stream = None; }
-            Msg::Line(line) => {
+            Msg::Endpoint(ep) => {
+                if ep != endpoint {
+                    endpoint = ep;
+                    stream = None;
+                    retry_after = tokio::time::Instant::now();
+                }
+            }
+            Msg::Journal(raw) => {
                 let Some(ep) = endpoint.as_ref() else { continue; };
                 if stream.is_none() {
+                    if tokio::time::Instant::now() < retry_after {
+                        continue;
+                    }
                     match connect(ep).await {
                         Ok(s) => stream = Some(s),
-                        Err(e) => { eprintln!("wifictl-syslog: connect {}:{}: {e}", ep.host, ep.port); tokio::time::sleep(std::time::Duration::from_secs(2)).await; continue; }
+                        Err(e) => {
+                            eprintln!("wifictl-syslog: connect {}:{}: {e}", ep.host, ep.port);
+                            retry_after = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                            continue;
+                        }
                     }
                 }
+                let line = wifictl_core::syslog::journal_to_syslog(&raw, &host, &ep.facility);
                 if let Some(s) = stream.as_mut() {
-                    if s.write_all(line.as_bytes()).await.is_err() || s.write_all(b"\n").await.is_err() || s.flush().await.is_err() {
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        wifictl_core::syslog::write_line(s, &line),
+                    )
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                    {
                         stream = None;
+                        retry_after = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
                     }
                 }
             }
@@ -71,23 +110,36 @@ async fn writer_task(mut rx: tokio::sync::mpsc::Receiver<Msg>) {
     }
 }
 
-fn spawn_reader(unit: String, stdin: bool, tx: tokio::sync::mpsc::Sender<Msg>, facility: String) {
+fn spawn_reader(units: Vec<String>, stdin: bool, tx: tokio::sync::mpsc::Sender<Msg>) {
     std::thread::spawn(move || {
-        let lines: Box<dyn Iterator<Item = String>> = if stdin {
-            Box::new(BufReader::new(std::io::stdin()).lines().filter_map(|l| l.ok()))
-        } else {
-            match std::process::Command::new("journalctl").args(["-f", "-o", "json", "--no-pager", "-u", &unit]).stdout(std::process::Stdio::piped()).spawn() {
-                Ok(mut child) => {
-                    let stdout = child.stdout.take().unwrap();
-                    Box::new(BufReader::new(stdout).lines().filter_map(|l| l.ok()))
-                }
-                Err(e) => { eprintln!("wifictl-syslog: journalctl: {e}"); return; }
+        if stdin {
+            for line in BufReader::new(std::io::stdin()).lines().filter_map(|l| l.ok()) {
+                enqueue(&tx, Msg::Journal(line));
             }
-        };
-        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "ap".into());
-        for line in lines {
-            let formatted = wifictl_core::syslog::journal_to_syslog(&line, &host, &facility);
-            if tx.blocking_send(Msg::Line(formatted)).is_err() { break; }
+            return;
+        }
+        loop {
+            let mut cmd = std::process::Command::new("journalctl");
+            cmd.args(["-f", "-o", "json", "--no-pager"]);
+            for unit in &units {
+                cmd.args(["-u", unit]);
+            }
+            cmd.stdout(std::process::Stdio::piped());
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if let Some(stdout) = child.stdout.take() {
+                        for line in BufReader::new(stdout).lines().filter_map(|l| l.ok()) {
+                            enqueue(&tx, Msg::Journal(line));
+                        }
+                    }
+                    let _ = child.wait();
+                }
+                Err(e) => eprintln!("wifictl-syslog: journalctl: {e}"),
+            }
+            if tx.is_closed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     });
 }
@@ -97,8 +149,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let mut cfg_path = "/etc/wifictl/syslog.toml".to_string();
     if let Some(a) = args.next() {
-        if a == "--config" { cfg_path = args.next().ok_or("--config requires path")?; }
-        else { cfg_path = a; }
+        if a == "--config" {
+            cfg_path = args.next().ok_or("--config requires path")?;
+        } else {
+            cfg_path = a;
+        }
     }
     let cfg: LocalConfig = toml::from_str(&std::fs::read_to_string(&cfg_path)?)?;
     let remote = Arc::new(RemoteController::new(&cfg.api_url, &cfg.cert, &cfg.key, &cfg.ca)?);
@@ -108,19 +163,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let remote_cfg = remote.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut last_ep: Option<Option<Endpoint>> = None;
         loop {
             tick.tick().await;
             let Ok(v) = remote_cfg.json("GET", "/v1/config/active", None).await else { continue; };
             let Some(text) = v.get("config").and_then(|c| c.as_str()) else { continue; };
             let Ok(fleet) = wifictl_core::fleet::parse_kdl(text) else { continue; };
-            let ep = fleet.syslog.and_then(|s| if s.enabled && !s.host.is_empty() {
-                Some(Endpoint { host: s.host, port: s.port, ca: s.ca.map(PathBuf::from), cert: s.cert.map(PathBuf::from), key: s.key.map(PathBuf::from), facility: s.facility })
-            } else { None });
-            let _ = tx_cfg.try_send(Msg::Endpoint(ep));
+            let ep = fleet.syslog.and_then(|s| {
+                if s.enabled && !s.host.is_empty() {
+                    Some(Endpoint {
+                        host: s.host,
+                        port: s.port,
+                        ca: s.ca.map(PathBuf::from),
+                        cert: s.cert.map(PathBuf::from),
+                        key: s.key.map(PathBuf::from),
+                        facility: s.facility,
+                    })
+                } else {
+                    None
+                }
+            });
+            if last_ep.as_ref() != Some(&ep) {
+                last_ep = Some(ep.clone());
+                enqueue(&tx_cfg, Msg::Endpoint(ep));
+            }
         }
     });
-    let facility = "local0".to_string();
-    spawn_reader(cfg.journal_unit.clone(), cfg.stdin, tx, facility);
+    let mut units = cfg.journal_units.clone();
+    if units.is_empty() {
+        if let Some(u) = cfg.journal_unit {
+            if !u.is_empty() {
+                units.push(u);
+            }
+        }
+    }
+    spawn_reader(units, cfg.stdin, tx);
     tokio::signal::ctrl_c().await?;
     Ok(())
 }

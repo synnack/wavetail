@@ -1,6 +1,53 @@
 //! RFC 5424 formatting/parsing and nonblocking syslog-TLS forwarder helpers.
 
 use serde::Deserialize;
+use std::path::Path;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+
+/// Connect to a syslog-TLS receiver with certificate/hostname verification.
+/// Client cert/key are optional (mutual TLS when both are supplied).
+pub async fn connect_tls(
+    host: &str,
+    port: u16,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let ca_path = ca.unwrap_or(Path::new("/etc/ssl/certs/ca-certificates.crt"));
+    let tls = if let (Some(cert), Some(key)) = (cert, key) {
+        crate::transport::client_config(cert, key, ca_path)?
+    } else {
+        crate::transport::public_client_config(ca_path)?
+    };
+    let connector = TlsConnector::from(tls);
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| "connect timeout".to_string())?
+    .map_err(|e| e.to_string())?;
+    let server = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(server, tcp))
+        .await
+        .map_err(|_| "TLS handshake timeout".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Write one already-formatted RFC 5424 record over an established TLS stream.
+pub async fn write_line<S: AsyncWriteExt + Unpin>(stream: &mut S, line: &str) -> std::io::Result<()> {
+    stream.write_all(line.as_bytes()).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await
+}
+
+/// Try to enqueue without blocking; returns false when the queue is full.
+pub fn try_enqueue<T>(tx: &tokio::sync::mpsc::Sender<T>, msg: T) -> bool {
+    tx.try_send(msg).is_ok()
+}
 
 pub fn facility_code(name: &str) -> u8 {
     match name {
@@ -58,11 +105,71 @@ mod tests {
         assert!(s.ends_with("line1 line2"));
     }
 
+    #[tokio::test]
+    async fn bounded_queue_drops_without_blocking() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+        assert!(try_enqueue(&tx, "first".into()));
+        assert!(!try_enqueue(&tx, "second".into()), "full queue must drop, not block");
+        assert_eq!(rx.recv().await.as_deref(), Some("first"));
+    }
+
     #[test]
     fn parses_journal_json() {
         let line = r#"{"__REALTIME_TIMESTAMP":"1700000000123456","_HOSTNAME":"ctl0","SYSLOG_IDENTIFIER":"wifictl-controller","PRIORITY":"3","MESSAGE":"BFD down"}"#;
         let s = journal_to_syslog(line, "fallback", "local0");
         assert!(s.starts_with("<131>1 1700000000.123456Z ctl0 wifictl-controller - - - BFD down"));
         assert!(journal_to_syslog("plain text", "ctl0", "local0").contains("plain text"));
+    }
+
+    #[tokio::test]
+    async fn tls_forwarder_connects_verifies_and_writes() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("wifictl-syslog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        let ca_key = dir.join("ca.key");
+        let cert = dir.join("server.crt");
+        let key = dir.join("server.key");
+        let csr = dir.join("server.csr");
+        let ext = dir.join("server.ext");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n").unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("openssl")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "openssl {args:?} failed");
+        };
+        run(&["req", "-x509", "-newkey", "rsa:2048", "-nodes",
+              "-keyout", ca_key.to_str().unwrap(), "-out", ca.to_str().unwrap(),
+              "-days", "1", "-subj", "/CN=wifictl-test-ca",
+              "-addext", "basicConstraints=critical,CA:TRUE"]);
+        run(&["req", "-newkey", "rsa:2048", "-nodes",
+              "-keyout", key.to_str().unwrap(), "-out", csr.to_str().unwrap(),
+              "-subj", "/CN=localhost"]);
+        run(&["x509", "-req", "-in", csr.to_str().unwrap(),
+              "-CA", ca.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
+              "-CAcreateserial", "-out", cert.to_str().unwrap(),
+              "-days", "1", "-extfile", ext.to_str().unwrap()]);
+        let server_cfg = crate::transport::ui_server_config(&cert, &key).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 512];
+            let n = tls.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let mut stream = connect_tls("localhost", port, Some(&ca), None, None).await.unwrap();
+        let line = format_rfc5424(1_700_000_000_000_000, "ctl0", "wifictl", "local0", 6, "hello");
+        write_line(&mut stream, &line).await.unwrap();
+        let got = server.await.unwrap();
+        assert_eq!(got.trim_end(), line);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

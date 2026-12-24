@@ -554,6 +554,36 @@ fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
 }
 
 #[test]
+fn evpn_ownership_and_syslog_services_are_wired() {
+    let evpn = include_str!("../src/evpn.rs");
+    for marker in [
+        "plan_from_store", "LocalRoute", "forward_via", "peer_vtep",
+        "vxclients", "bridge_redirect_add", "run_batch", "owner_epoch",
+    ] {
+        assert!(evpn.contains(marker), "EVPN ownership/mobility marker missing: {marker}");
+    }
+    let main = include_str!("bin/wifictl-controller.rs");
+    assert!(main.contains("wifictl_core::evpn::sync"), "controller must reconcile EVPN Type-2 ownership");
+    let metrics = include_str!("../src/metrics.rs");
+    assert!(metrics.contains("wifictl_evpn_type2_local_routes"), "EVPN metrics missing");
+    let frr = include_str!("../../ansible/roles/evpn/templates/frr.conf.j2");
+    assert!(frr.contains("groups['aps']"), "FRR BFD template must cover all inventory APs");
+    assert!(frr.contains("peer {{ hostvars[ap].ansible_host }}"), "FRR BFD peer template missing AP loop");
+    assert!(frr.contains("advertise-all-vni"), "FRR EVPN advertise-all-vni missing");
+    let tasks = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+    assert!(tasks.contains("wifictl-syslog"), "syslog service deployment missing");
+    assert!(tasks.contains("syslog.toml.j2"), "syslog config template missing");
+    assert!(include_str!("../../ansible/roles/wifictl/templates/syslog.toml.j2").contains("journal_units"));
+    let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
+    assert!(ap_tasks.contains("libnl-core200"), "AP telemetry libnl runtime dependency missing");
+    let syslog_bin = include_str!("bin/wifictl-syslog.rs");
+    assert!(syslog_bin.contains("try_send"), "syslog queue must be nonblocking");
+    assert!(syslog_bin.contains("journal_units"), "syslog multi-unit journal config missing");
+    let syslog = include_str!("../src/syslog.rs");
+    assert!(syslog.contains("connect_tls") && syslog.contains("write_line"), "syslog TLS client helpers missing");
+}
+
+#[test]
 fn telemetry_collector_bounds_interface_array() {
     let src = include_str!("../../ap/telemetry/src/node_exp.c");
     assert!(src.contains("WIFICTL_MAX_IFACES"), "interface count bound missing");

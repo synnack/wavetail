@@ -67,16 +67,19 @@ sleep 1
 peer_val="$(run "$CTL1" "/usr/local/bin/wifictlctl get-field '$client' ap")"
 expect_contains "controller state syncs to peer" "$peer_val" '"ok"'
 
-# EVPN client binding registry -> FRR Type-2 MAC/IP route on both controllers
-bind="$(run "$CTL0" '/usr/local/bin/wifictlctl binding-add 10.255.5.43 02:aa:bb:cc:dd:02 10.255.100.202' || true)"
+# EVPN client binding registry -> explicit Type-2 ownership reconciliation on
+# the owner controller, propagated to the peer by FRR.
+bind="$(run "$CTL0" '/usr/local/bin/wifictl binding-add 10.255.5.43 02:aa:bb:cc:dd:01 10.255.100.201' || true)"
 expect_contains "controller binding registry accepts MAC/IP" "$bind" '"programmed":true'
 sleep 3
 evpn0="$(run "$CTL0" 'vtysh -c "show bgp l2vpn evpn" 2>/dev/null' || true)"
-expect_contains "controller0 originates EVPN Type-2 MAC/IP" "$evpn0" '[2]:[0]:[48]:[02:aa:bb:cc:dd:02]:[32]:[10.255.100.202]'
+expect_contains "controller0 originates EVPN Type-2 MAC/IP" "$evpn0" '[2]:[0]:[48]:[02:aa:bb:cc:dd:01]:[32]:[10.255.100.201]'
 evpn1="$(run "$CTL1" 'vtysh -c "show bgp l2vpn evpn" 2>/dev/null' || true)"
-expect_contains "controller1 receives EVPN Type-2 MAC/IP" "$evpn1" '[2]:[0]:[48]:[02:aa:bb:cc:dd:02]:[32]:[10.255.100.202]'
+expect_contains "controller1 receives EVPN Type-2 MAC/IP" "$evpn1" '[2]:[0]:[48]:[02:aa:bb:cc:dd:01]:[32]:[10.255.100.201]'
 fdb1="$(run "$CTL1" 'bridge fdb show dev vxlan100 2>/dev/null' || true)"
-expect_contains "controller1 installs remote VTEP FDB for client" "$fdb1" '02:aa:bb:cc:dd:02 dst 10.255.5.44'
+expect_contains "controller1 installs remote VTEP FDB for client" "$fdb1" '02:aa:bb:cc:dd:01 dst 10.255.5.44'
+metrics0="$(run "$CTL0" 'curl -sS --noproxy "*" --cacert /etc/wifictl/pki/ca.crt --cert /etc/wifictl/pki/controller.crt --key /etc/wifictl/pki/controller.key https://10.255.5.44:7444/metrics' || true)"
+expect_contains "EVPN metrics exposed" "$metrics0" 'wifictl_evpn_type2_local_routes'
 
 # RADIUS PAP auth through controller proxy
 pap="$(run "$CTL0" 'printf "User-Name = wifictl-test\nUser-Password = wifictl-test-pass\n" | radclient -x 10.255.5.44:1812 auth wifictl-ap-secret 2>&1' || true)"

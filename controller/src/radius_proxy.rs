@@ -243,6 +243,15 @@ mod tests {
     use serde_json::json;
     use tokio::net::UdpSocket;
 
+    fn metric_value(store: &StateStore, name: &str) -> u64 {
+        crate::metrics::prometheus(store)
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
     fn make_request(id: u8, secret: &[u8]) -> Packet {
         let mut p = Packet {
             code: ACCESS_REQUEST,
@@ -322,8 +331,12 @@ mod tests {
         let (upstream, task) = mock_upstream(true, b"upstream-secret", recv.clone(), send.clone()).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store.clone());
+        let req_before = metric_value(&store, "wifictl_radius_access_requests_total");
+        let acc_before = metric_value(&store, "wifictl_radius_access_accepts_total");
         let req = make_request(7, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("response");
+        assert!(metric_value(&store, "wifictl_radius_access_requests_total") >= req_before + 1);
+        assert!(metric_value(&store, "wifictl_radius_access_accepts_total") >= acc_before + 1);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCESS_ACCEPT);
@@ -382,7 +395,8 @@ mod tests {
     async fn accounting_request_is_forwarded_and_resigned() {
         let (upstream, task) = mock_upstream(true, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
-        let p = proxy(upstream, upstream, store);
+        let p = proxy(upstream, upstream, store.clone());
+        let acct_before = metric_value(&store, "wifictl_radius_accounting_requests_total");
         let mut req = Packet {
             code: ACCOUNTING_REQUEST,
             id: 10,
@@ -392,6 +406,7 @@ mod tests {
         req.add(ATTR_USER_NAME, b"alice".to_vec());
         crate::radius::sign_request_authenticator(&mut req, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
+        assert!(metric_value(&store, "wifictl_radius_accounting_requests_total") >= acct_before + 1);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);

@@ -480,6 +480,7 @@ pub(crate) fn emit_ownership_announcements(
             std::net::IpAddr::V6(v6) => ha::build_unsolicited_na(ann.mac, v6.octets()),
         };
         sh.send_to_iface(&iface, &frame);
+        crate::metrics::proxy_ownership_announcement();
         sent += 1;
     }
     sent
@@ -671,6 +672,7 @@ pub(crate) fn handle_tunnel_frame(
             let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
             if let Some(wired) = wired {
                 shared.lock().unwrap().send_to_iface(&wired, &clean);
+                crate::metrics::proxy_mdns_relayed();
             }
         }
         if !targets.is_empty() {
@@ -680,6 +682,7 @@ pub(crate) fn handle_tunnel_frame(
                     let mut out = clean.clone();
                     out[0..6].copy_from_slice(&t);
                     sh.send_to_iface(tif, &out);
+                    crate::metrics::proxy_mdns_relayed();
                 }
             }
         }
@@ -689,6 +692,7 @@ pub(crate) fn handle_tunnel_frame(
         let reply = engine.lock().unwrap().handle_arp(&clean);
         if let Some(reply) = reply {
             shared.lock().unwrap().send_to_iface(iface, &reply);
+            crate::metrics::proxy_arp_reply();
         }
         return;
     }
@@ -718,6 +722,7 @@ pub(crate) fn handle_tunnel_frame(
                     }
                     let sh = shared.lock().unwrap();
                     sh.send_to_iface(&wired, &clean);
+                    crate::metrics::proxy_dhcpv4_relayed();
                 }
             }
         }
@@ -752,6 +757,7 @@ pub(crate) fn handle_tunnel_frame(
                     }
                     let sh = shared.lock().unwrap();
                     sh.send_to_iface(&wired, &clean);
+                    crate::metrics::proxy_dhcpv6_relayed();
                 }
             }
         }
@@ -787,13 +793,16 @@ pub(crate) fn handle_tunnel_frame(
         (ns, rs, ra_entry)
     };
     if let Some(entry) = ra_entry {
+        crate::metrics::proxy_ra_received();
         persist_ra(shared, &entry);
     }
     if let Some(reply) = ns_reply {
         shared.lock().unwrap().send_to_iface(iface, &reply);
+        crate::metrics::proxy_nd_reply();
     } else {
         for reply in rs_replies {
             shared.lock().unwrap().send_to_iface(iface, &reply);
+            crate::metrics::proxy_ra_relayed();
         }
     }
     // Track client interface for periodic RA delivery.
@@ -827,6 +836,7 @@ pub(crate) fn handle_wired_frame(
                 let mut out = clean.clone();
                 out[0..6].copy_from_slice(&t);
                 sh.send_to_iface(iface, &out);
+                crate::metrics::proxy_mdns_relayed();
             }
         }
         return;
@@ -837,6 +847,7 @@ pub(crate) fn handle_wired_frame(
             let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
             if let Some(iface) = iface {
                 shared.lock().unwrap().send_to_iface(&iface, &reply);
+                crate::metrics::proxy_arp_reply();
             }
         }
         return;
@@ -853,6 +864,7 @@ pub(crate) fn handle_wired_frame(
                     if let Some(reply) = rewrite_dhcpv4_reply(&clean, msg.client_mac) {
                         let sh = shared.lock().unwrap();
                         sh.send_to_iface(&p.iface, &reply);
+                        crate::metrics::proxy_dhcpv4_relayed();
                     }
                 }
             }
@@ -873,6 +885,7 @@ pub(crate) fn handle_wired_frame(
                         if let Some(reply) = rewrite_dhcpv6_reply(&clean, mac, ll) {
                             let sh = shared.lock().unwrap();
                             sh.send_to_iface(&p.iface, &reply);
+                            crate::metrics::proxy_dhcpv6_relayed();
                         }
                     }
                 }
@@ -885,6 +898,7 @@ pub(crate) fn handle_wired_frame(
                 let iface = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
                 if let Some(iface) = iface {
                     shared.lock().unwrap().send_to_iface(&iface, &reply);
+                    crate::metrics::proxy_nd_reply();
                 }
             }
             return;
@@ -892,6 +906,7 @@ pub(crate) fn handle_wired_frame(
         if icmpv6_type(&clean) == Some(134) {
             let entry = engine.lock().unwrap().observe_ra_entry(&clean, vlan, now);
             if let Some(entry) = entry {
+                crate::metrics::proxy_ra_received();
                 persist_ra(shared, &entry);
             }
         }

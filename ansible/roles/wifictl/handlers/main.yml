@@ -10,3 +10,9 @@
     name: wifictl-ui
     daemon_reload: true
     state: restarted
+
+- name: Restart wifictl-syslog
+  ansible.builtin.systemd_service:
+    name: wifictl-syslog
+    daemon_reload: true
+    state: restarted

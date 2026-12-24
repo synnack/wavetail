@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +17,21 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+static PEER_CONNECTED: AtomicBool = AtomicBool::new(false);
+static PEER_RX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static PEER_TX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static PEER_LAST_RX_MS: AtomicU64 = AtomicU64::new(0);
+static PEER_LAST_TX_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn peer_metrics() -> (bool, u64, u64, u64, u64) {
+    (
+        PEER_CONNECTED.load(Ordering::Relaxed),
+        PEER_RX_FRAMES.load(Ordering::Relaxed),
+        PEER_TX_FRAMES.load(Ordering::Relaxed),
+        PEER_LAST_RX_MS.load(Ordering::Relaxed),
+        PEER_LAST_TX_MS.load(Ordering::Relaxed),
+    )
+}
 
 /// First-join gate: peer state merges only after external NTP sync.
 /// Once joined, reconnects are not gated on NTP status; clock divergence is
@@ -144,7 +159,10 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> 
     }
     w.write_all(&(body.len() as u32).to_be_bytes()).await?;
     w.write_all(&body).await?;
-    w.flush().await
+    w.flush().await?;
+    PEER_TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+    PEER_LAST_TX_MS.store(crate::now_ms(), Ordering::Relaxed);
+    Ok(())
 }
 
 async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<PeerMessage>> {
@@ -169,6 +187,8 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Optio
     r.read_exact(&mut body).await?;
     let msg = serde_json::from_slice(&body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    PEER_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+    PEER_LAST_RX_MS.store(crate::now_ms(), Ordering::Relaxed);
     Ok(Some(msg))
 }
 
@@ -202,6 +222,7 @@ pub async fn run_peer_server(
                 Err(e) => { eprintln!("peer server: tls accept failed: {e}"); return; }
             };
             eprintln!("peer server: tls established");
+            PEER_CONNECTED.store(true, Ordering::Relaxed);
             joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);
             // Reads and writes run in separate tasks: a select! that cancels
@@ -256,6 +277,7 @@ pub async fn run_peer_server(
                 }
             };
             eprintln!("peer server: session ended: {write_err}");
+            PEER_CONNECTED.store(false, Ordering::Relaxed);
             read_task.abort();
         });
     }
@@ -340,6 +362,7 @@ pub async fn run_peer_client(
             }
         };
         eprintln!("peer: tls established with {peer_addr}");
+        PEER_CONNECTED.store(true, Ordering::Relaxed);
         joined.store(true, Ordering::SeqCst);
         let (mut reader, mut writer) = tokio::io::split(tls);
         // on_connect frames first (hello + snapshot + queued updates)
@@ -402,6 +425,7 @@ pub async fn run_peer_client(
             }
         };
         eprintln!("peer: session ended: {session_err}");
+        PEER_CONNECTED.store(false, Ordering::Relaxed);
         read_task.abort();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

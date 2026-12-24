@@ -713,7 +713,9 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         if let StateKey::UserField { client, field } = &u.key {
             if client == &format!("ap:{ap_name}") {
                 found = true;
-                if field == "local_endpoint" {
+                if field == "local_endpoint"
+                    || field == &format!("local_endpoint:{}", store.controller_id())
+                {
                     local_endpoint = u.value.as_str().map(String::from);
                 } else if field == "pair" {
                     pair = Some(u.value.clone());

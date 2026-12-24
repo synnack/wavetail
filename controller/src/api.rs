@@ -157,7 +157,7 @@ fn record_ap_endpoint(
         let local_s = normalize_endpoint_ip(local_ip);
         let local_key = StateKey::UserField {
             client: format!("ap:{cn}"),
-            field: "local_endpoint".into(),
+            field: format!("local_endpoint:{}", store.controller_id()),
         };
         let prev_local = store
             .get(&local_key, now_ms())
@@ -248,7 +248,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             if !is_admin {
                 return error_response("403 Forbidden", "controller certificate required");
             }
-            text_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", &crate::metrics::prometheus(store))
+            text_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", &crate::metrics::prometheus_async(store).await)
         }
         ("GET", "/v1/state/users") => {
             response("200 OK", &crate::users::users_json(store, now_ms()))
@@ -499,10 +499,27 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 return error_response("400 Bad Request", "ipv4 or ipv6 required");
             };
             // The AP's identity is its certificate CN (e.g. "u6plus-01") —
-            // stable across DHCP changes, unlike its current IP.
-            let ap_id = match client_cn {
-                Some(cn) => cn.to_string(),
-                None => ap_ip.to_string(),
+            // stable across DHCP changes, unlike its current IP. Admin/CLI
+            // binding-add supplies the AP's endpoint IP instead, so resolve
+            // that to the configured AP name before assigning ownership.
+            let ap_id = if is_admin {
+                let mut found = None;
+                for u in store.snapshot(now_ms()) {
+                    if let StateKey::UserField { client, field } = &u.key {
+                        if let Some(ap) = client.strip_prefix("ap:") {
+                            if field == "endpoint" && u.value.as_str() == Some(ap_ip.to_string().as_str()) {
+                                found = Some(ap.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                found.unwrap_or_else(|| ap_ip.to_string())
+            } else {
+                match client_cn {
+                    Some(cn) => cn.to_string(),
+                    None => ap_ip.to_string(),
+                }
             };
             store.set_local(
                 StateKey::UserField { client: req.mac.clone(), field: "ap".into() },
@@ -560,12 +577,15 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             } else {
                 serde_json::Value::Null
             };
-            // The binding lives in the user table only: MAC → {ipv4, ap, owner}.
+            // The binding lives in the user table; the EVPN reconcile loop
+            // programs the local Type-2 route when this controller is the
+            // current attachment. Report the immediate plan result.
+            let programmed = crate::evpn::local_route_present(store, store.controller_id(), &req.mac);
             response(
                 "200 OK",
                 &serde_json::json!({
                     "ok": true,
-                    "programmed": false,
+                    "programmed": programmed,
                     "mac": req.mac,
                     "ip": ip.to_string(),
                     "ap_ip": ap_ip.to_string(),
@@ -628,9 +648,11 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let owner = pair
                 .as_ref()
                 .and_then(|p| crate::ha::select_owner(p, &req.mac).ok().map(|s| s.to_string()));
-            if let Some(owner) = &owner {
-                record_owner(store, &req.mac, owner, expires);
-            }
+            let owner_epoch = if let Some(owner) = &owner {
+                record_owner(store, &req.mac, owner, expires)
+            } else {
+                0
+            };
             // Controller-keyed BSS: the controller is the authenticator.
             // Association is the trigger to start the 4-way handshake with
             // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
@@ -651,7 +673,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             }
             response(
                 "200 OK",
-                &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "m1_sent": m1_sent}),
+                &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "owner_epoch": owner_epoch, "m1_sent": m1_sent}),
             )
         }
         ("POST", "/v1/agent/keyed") => {
@@ -693,9 +715,23 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             };
             let local_key = StateKey::UserField {
                 client: format!("ap:{cn}"),
-                field: "local_endpoint".into(),
+                field: format!("local_endpoint:{}", store.controller_id()),
             };
-            if let Some(local) = store.get(&local_key, now_ms()).and_then(|v| v.as_str().map(|s| s.to_string())) {
+            let local = store
+                .get(&local_key, now_ms())
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .or_else(|| {
+                    store
+                        .get(
+                            &StateKey::UserField {
+                                client: format!("ap:{cn}"),
+                                field: "local_endpoint".into(),
+                            },
+                            now_ms(),
+                        )
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                });
+            if let Some(local) = local {
                 if local != peer {
                     return response("200 OK", &serde_json::json!({"ok": true, "ignored": true}));
                 }
@@ -1195,7 +1231,7 @@ mod http_tests {
         assert_eq!(v, "10.255.5.43");
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint:ctl".into() },
                 now_ms(),
             )
             .unwrap();
@@ -1212,7 +1248,7 @@ mod http_tests {
         assert_eq!(v, "2001:db8::43");
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint:ctl".into() },
                 now_ms(),
             )
             .unwrap();
@@ -1288,6 +1324,46 @@ mod desired_state_tests {
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["owner"], "controller1");
         assert_eq!(json["upstream"]["forward_via"], "controller0");
+    }
+
+    #[tokio::test]
+    async fn bfd_reports_match_per_controller_local_endpoint() {
+        let store = StateStore::new("controller0");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller0".into() },
+            serde_json::json!("10.0.0.44"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller1".into() },
+            serde_json::json!("10.0.0.45"),
+            None,
+        );
+        let peer: IpAddr = "10.0.0.43".parse().unwrap();
+        let other = route(
+            &store, "POST", "/v1/agent/bfd",
+            br#"{"peer":"10.0.0.45","up":false}"#,
+            false, Some("ap1"), Some(peer),
+        ).await;
+        let split = other.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&other[split + 4..]).unwrap();
+        assert_eq!(json["ignored"], true);
+        let ok = route(
+            &store, "POST", "/v1/agent/bfd",
+            br#"{"peer":"10.0.0.44","up":true}"#,
+            false, Some("ap1"), Some(peer),
+        ).await;
+        let split = ok.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&ok[split + 4..]).unwrap();
+        assert_eq!(json["ok"], true);
+        assert!(json.get("ignored").is_none());
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() },
+                now_ms(),
+            ),
+            Some(serde_json::json!(true))
+        );
     }
 
     #[tokio::test]

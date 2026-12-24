@@ -12,6 +12,7 @@ pub mod bindings;
 pub mod config;
 pub mod dataplane;
 pub mod eap_relay;
+pub mod evpn;
 pub mod fleet;
 pub mod ha;
 pub mod metrics;
@@ -88,7 +89,7 @@ fn client_relevant_key(key: &StateKey) -> bool {
             is_mac
                 && matches!(
                     field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "owner" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
+                    "ipv4" | "ipv6" | "ap" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
                 )
         }
         StateKey::Pmk { .. } => false,
@@ -407,6 +408,21 @@ mod state_tests {
         let drained = s.drain_pending(10);
         assert_eq!(drained.len(), 2);
         assert_eq!(s.pending_len(), 0);
+    }
+
+    #[test]
+    fn owner_epoch_is_client_relevant() {
+        let s = StateStore::new("a");
+        let before = s.client_mutation_seq();
+        s.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "owner_epoch".into() },
+            json!(3),
+            None,
+        );
+        assert!(s.client_mutation_seq() > before);
+        assert!(s.client_snapshot(now_ms()).iter().any(|u| {
+            matches!(&u.key, StateKey::UserField { field, .. } if field == "owner_epoch")
+        }));
     }
 
     #[test]

@@ -200,6 +200,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
             wifictl_core::bindings::sync_neigh_bindings(&expire_store).await;
         }
     });
+    {
+        let evpn_store = store.clone();
+        let evpn_local = cfg.controller_id.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut last_seq = u64::MAX;
+            let mut last_sync = std::time::Instant::now()
+                - std::time::Duration::from_secs(60);
+            loop {
+                tick.tick().await;
+                let seq = evpn_store.client_mutation_seq();
+                // React immediately to ownership/health changes; otherwise
+                // only heal kernel/FRR state every 30s.
+                if seq == last_seq
+                    && last_sync.elapsed() < std::time::Duration::from_secs(30)
+                {
+                    continue;
+                }
+                last_seq = seq;
+                last_sync = std::time::Instant::now();
+                let s = evpn_store.clone();
+                let local = evpn_local.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    wifictl_core::evpn::sync(&s, &local);
+                }).await;
+            }
+        });
+    }
 
     if let (Some(upstream), Some(ap_secret), Some(upstream_secret)) = (
         cfg.radius_upstream.clone(),

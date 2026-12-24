@@ -86,7 +86,10 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
                     endpoints.insert(client.clone(), ip.to_string());
                 }
             }
-            crate::StateKey::UserField { client, field } if field == "local_endpoint" => {
+            crate::StateKey::UserField { client, field }
+                if field == "local_endpoint"
+                    || field == &format!("local_endpoint:{}", store.controller_id()) =>
+            {
                 if let Some(ip) = update.value.as_str() {
                     local_endpoints.insert(client.clone(), ip.to_string());
                 }
@@ -256,7 +259,9 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 if let Some(ip) = update.value.as_str() {
                     endpoints.insert(client.clone(), ip.to_string());
                 }
-            } else if field == "local_endpoint" {
+            } else if field == "local_endpoint"
+                || field == &format!("local_endpoint:{}", store.controller_id())
+            {
                 if let Some(ip) = update.value.as_str() {
                     local_endpoints.insert(client.clone(), ip.to_string());
                 }
@@ -394,6 +399,14 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
     }
     run_cmd("ip link set dev br100 up");
     run_cmd("ip link set dev br100 type bridge vlan_filtering 1 2>/dev/null");
+    // Local EVPN Type-2 registry port: FRR advertise-all-vni exports local
+    // client FDB/neighbor entries from this dummy bridge port.
+    if !std::path::Path::new("/sys/class/net/vxclients").exists() {
+        run_cmd("ip link add vxclients type dummy");
+    }
+    run_cmd("ip link set vxclients master br100 2>/dev/null");
+    run_cmd("ip link set vxclients up 2>/dev/null");
+    run_cmd("bridge vlan del dev vxclients vid 1 2>/dev/null");
     // Do not flush IPv4 on br100: operators/tests may terminate a local
     // upstream DHCP/RA service there, and per-VLAN gateways live on
     // br100.<vid> subinterfaces. Only remove the default VLAN 1.
@@ -438,6 +451,7 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
                 }
                 run_cmd(&format!("ip link set {dev} up"));
                 bridge_port_vlan(&dev, *vid);
+                run_cmd(&format!("bridge vlan add dev vxclients vid {vid} 2>/dev/null"));
                 run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
                 // FDB bootstrap entries for APs using this VLAN.
                 for ap in aps {
