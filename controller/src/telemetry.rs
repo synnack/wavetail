@@ -1075,6 +1075,7 @@ pub struct GoodputEstimate {
     pub difs_us: f64,
     pub ack_us: f64,
     pub ampdu_frames: f64,
+    pub band: Option<String>,
     pub phy_downlink_bps: Option<f64>,
     pub phy_uplink_bps: Option<f64>,
     pub estimated_downlink_bps: Option<f64>,
@@ -1280,6 +1281,13 @@ fn state_fields(store: &StateStore, mac: &str, at_ms: u64) -> serde_json::Value 
     serde_json::Value::Object(obj)
 }
 
+fn band_from_device(device: &str) -> Option<String> {
+    if device.starts_with("w2") { Some("2g".into()) }
+    else if device.starts_with("w5") { Some("5g".into()) }
+    else if device.starts_with("w6") { Some("6g".into()) }
+    else { None }
+}
+
 fn station_device_query(mac: &str, range_s: u64) -> String {
     let m = ch_escape(mac);
     format!(
@@ -1351,7 +1359,7 @@ fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) 
     let contention = (1.0 + 0.1 * (active_clients.max(1) - 1) as f64).min(2.0);
     let backoff_slots = 7.5 * contention;
     let backoff_us = backoff_slots * slot_us;
-    let ampdu_frames = if rate_bps >= 100e6 { 16.0 } else if rate_bps >= 20e6 { 8.0 } else { 1.0 };
+    let ampdu_frames = if rate_bps >= 500e6 { 64.0 } else if rate_bps >= 100e6 { 32.0 } else if rate_bps >= 20e6 { 16.0 } else { 4.0 };
     (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, 0.0)
 }
 
@@ -1400,6 +1408,7 @@ pub fn estimate_goodput(
         difs_us,
         ack_us,
         ampdu_frames,
+        band: band.map(String::from),
         phy_downlink_bps: phy_down,
         phy_uplink_bps: phy_up,
         estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * per_client),
@@ -1486,14 +1495,22 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let phy_down = latest_metric("wlan_station_tx_bitrate");
     let phy_up = latest_metric("wlan_station_rx_bitrate");
     let expected = latest_metric("wlan_station_expected_throughput");
-    let band = detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).map(String::from);
+    let mut band = detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).map(String::from);
     // Count active stations on the same AP radio from telemetry at the same
     // sample time, rather than stale controller state entries.
     let mut active_counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
     if let Ok(text) = crate::persist::clickhouse_post(&url, &station_device_query(mac, range)).await {
         if let Some((host, device)) = parse_station_device(&text) {
+            if band.is_none() { band = band_from_device(&device); }
             if let Ok(text) = crate::persist::clickhouse_post(&url, &active_clients_query(&host, &device, range)).await {
                 active_counts = parse_active_clients(&text);
+            }
+        }
+    }
+    if let Some(b) = &band {
+        if detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).is_none() {
+            if let Some(obj) = detail.user.as_mut().and_then(|u| u.as_object_mut()) {
+                obj.insert("band".into(), serde_json::json!(b));
             }
         }
     }

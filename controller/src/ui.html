@@ -170,7 +170,15 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
         <div class="panel"><h2>Estimated goodput over time (uplink / downlink)</h2><div id="sta-chart-goodput"></div></div>
         <div class="panel"><h2>Signal over time (dBm)</h2><div id="sta-chart-signal"></div></div>
       </div>
-      <div class="panel"><h2>Latest telemetry per metric</h2><div id="sta-telemetry" class="scroll"></div></div>
+      <div class="grid2">
+        <div class="panel"><h2>PHY rates over time</h2><div id="sta-chart-rates"></div></div>
+        <div class="panel"><h2>TX retries / failed over time</h2><div id="sta-chart-retries"></div></div>
+      </div>
+      <div class="grid2">
+        <div class="panel"><h2>TX / RX packets over time</h2><div id="sta-chart-packets"></div></div>
+        <div class="panel"><h2>TX / RX airtime over time (ms)</h2><div id="sta-chart-airtime"></div></div>
+      </div>
+      <details class="panel"><summary>Raw telemetry samples</summary><div id="sta-telemetry" class="scroll"></div></details>
       <div class="panel"><h2>Logs</h2><div id="sta-logs" class="scroll"></div></div>
     </div>
   </section>
@@ -564,7 +572,7 @@ async function openSta(mac) {
     const connected = latest('wlan_station_connected_time_s')?.value ?? null;
     const ge = d.goodput_estimate || {};
     $('sta-cards').innerHTML = [
-      ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || '-'], ['VLAN', u.vlan ?? '-'],
+      ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || (d.goodput_estimate && d.goodput_estimate.band) || '-'], ['VLAN', u.vlan ?? '-'],
       ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
       ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
       ['Driver expected throughput', fmtBps(expected)],
@@ -583,6 +591,8 @@ async function openSta(mac) {
       ['A-MPDU frames assumed', ge.ampdu_frames != null ? ge.ampdu_frames.toFixed(0) : '-'],
       ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
       ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
+      ['TX packets', latest('wlan_station_tx_packets')?.value ?? '-'], ['RX packets', latest('wlan_station_rx_packets')?.value ?? '-'],
+      ['TX bytes', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes', latest('wlan_station_rx_bytes')?.value ?? '-'],
       ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
       ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
     ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
@@ -596,6 +606,26 @@ async function openSta(mac) {
       {label:'signal', color:'#0b6bcb', points: pts.filter(p => p.signal_dbm != null).map(p => ({t_ms:p.ts_ms, value:p.signal_dbm}))},
     ], v => v.toFixed(0) + ' dBm', false);
 
+    const seriesFor = names => names.map(([name, label, color]) => ({
+      label, color, points: telemetry.filter(t => t.metric === name).map(t => ({t_ms:t.ts_ms, value:t.value}))
+    }));
+    const fmtRateAxis = v => { const a=Math.abs(v); return a>=1e9?(a/1e9).toFixed(1)+'G':a>=1e6?(a/1e6).toFixed(1)+'M':a>=1e3?(a/1e3).toFixed(1)+'k':a.toFixed(0); };
+    lineChartMulti($('sta-chart-rates'), seriesFor([
+      ['wlan_station_tx_bitrate', 'TX rate', '#0b6bcb'],
+      ['wlan_station_rx_bitrate', 'RX rate', '#1a7f37'],
+    ]), fmtRateAxis);
+    lineChartMulti($('sta-chart-retries'), seriesFor([
+      ['wlan_station_tx_retries', 'TX retries', '#d98b00'],
+      ['wlan_station_tx_failed', 'TX failed', '#c62828'],
+    ]), v => v.toFixed(0));
+    lineChartMulti($('sta-chart-packets'), seriesFor([
+      ['wlan_station_tx_packets', 'TX packets', '#0b6bcb'],
+      ['wlan_station_rx_packets', 'RX packets', '#1a7f37'],
+    ]), v => v.toFixed(0));
+    lineChartMulti($('sta-chart-airtime'), seriesFor([
+      ['wlan_station_tx_duration', 'TX duration', '#0b6bcb'],
+      ['wlan_station_rx_duration', 'RX duration', '#1a7f37'],
+    ]), v => v.toFixed(0) + ' ms');
     const latestRows = Object.values(latestByMetric).sort((a, b) => String(a.metric).localeCompare(String(b.metric)));
     if (latestRows.length) {
       table($('sta-telemetry'), ['metric', 'latest value', 'time', 'samples'], latestRows.map(t => [
