@@ -1061,9 +1061,20 @@ pub struct TelemetryPoint {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GoodputEstimate {
-    pub protocol_efficiency: f64,
+    pub protocol_efficiency_downlink: Option<f64>,
+    pub protocol_efficiency_uplink: Option<f64>,
     pub airtime_utilization_pct: Option<f64>,
     pub available_airtime_pct: f64,
+    pub active_clients_on_radio: usize,
+    pub per_client_airtime_pct: f64,
+    pub preamble_us: f64,
+    pub slot_us: f64,
+    pub backoff_slots: f64,
+    pub backoff_us: f64,
+    pub sifs_us: f64,
+    pub difs_us: f64,
+    pub ack_us: f64,
+    pub ampdu_frames: f64,
     pub phy_downlink_bps: Option<f64>,
     pub phy_uplink_bps: Option<f64>,
     pub estimated_downlink_bps: Option<f64>,
@@ -1271,22 +1282,70 @@ fn state_fields(store: &StateStore, mac: &str, at_ms: u64) -> serde_json::Value 
 
 pub const GOODPUT_PROTOCOL_EFFICIENCY: f64 = 0.78;
 
+fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+    // 802.11 frame-exchange overhead estimate. A-MPDU aggregation amortizes
+    // per-PPDU preamble/backoff/ACK over several MPDUs; contention grows with
+    // the number of active clients sharing the radio.
+    let slot_us = if band == Some("2g") { 9.0 } else { 9.0 };
+    let preamble_us = if rate_bps > 500e6 { 60.0 } else if rate_bps > 54e6 { 40.0 } else { 20.0 };
+    let sifs_us = 16.0;
+    let difs_us = sifs_us + 2.0 * slot_us;
+    let ack_us = if rate_bps > 54e6 { 32.0 } else { 24.0 };
+    let backoff_slots = 7.5 * active_clients.max(1) as f64;
+    let backoff_us = backoff_slots * slot_us;
+    let ampdu_frames = if rate_bps >= 100e6 { 16.0 } else if rate_bps >= 20e6 { 8.0 } else { 1.0 };
+    (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, 0.0)
+}
+
+fn frame_efficiency(rate_bps: f64, band: Option<&str>, active_clients: usize) -> f64 {
+    if !(rate_bps.is_finite() && rate_bps > 0.0) { return 0.0; }
+    let (slot_us, preamble_us, sifs_us, difs_us, ack_us, _bs, backoff_us, ampdu_frames, _) =
+        phy_overhead_model(rate_bps, band, active_clients);
+    let wire_bytes_per_mpdu = 1530.0; // 1500B payload + ~30B MAC/PHY framing
+    let payload_bits_per_mpdu = 1500.0 * 8.0;
+    let data_us = (wire_bytes_per_mpdu * 8.0 * ampdu_frames) / rate_bps * 1e6;
+    let overhead_us = preamble_us + sifs_us + difs_us + ack_us + backoff_us;
+    let total_us = data_us + overhead_us;
+    let _ = slot_us;
+    ((payload_bits_per_mpdu * ampdu_frames) / (rate_bps * total_us / 1e6)).clamp(0.0, 1.0)
+}
+
 pub fn estimate_goodput(
     phy_down: Option<f64>,
     phy_up: Option<f64>,
     expected: Option<f64>,
     airtime_util_pct: Option<f64>,
+    band: Option<&str>,
+    active_clients: usize,
 ) -> GoodputEstimate {
     let util = airtime_util_pct.unwrap_or(0.0).clamp(0.0, 100.0);
     let available = (1.0 - util / 100.0).clamp(0.0, 1.0);
+    let n = active_clients.max(1);
+    let per_client = available / n as f64;
+    let rate_for_model = phy_down.or(phy_up).unwrap_or(0.0);
+    let (slot_us, preamble_us, sifs_us, difs_us, ack_us, backoff_slots, backoff_us, ampdu_frames, _) =
+        phy_overhead_model(rate_for_model, band, n);
+    let eff_down = phy_down.map(|r| frame_efficiency(r, band, n));
+    let eff_up = phy_up.map(|r| frame_efficiency(r, band, n));
     GoodputEstimate {
-        protocol_efficiency: GOODPUT_PROTOCOL_EFFICIENCY,
+        protocol_efficiency_downlink: eff_down,
+        protocol_efficiency_uplink: eff_up,
         airtime_utilization_pct: airtime_util_pct,
         available_airtime_pct: available * 100.0,
+        active_clients_on_radio: n,
+        per_client_airtime_pct: per_client * 100.0,
+        preamble_us,
+        slot_us,
+        backoff_slots,
+        backoff_us,
+        sifs_us,
+        difs_us,
+        ack_us,
+        ampdu_frames,
         phy_downlink_bps: phy_down,
         phy_uplink_bps: phy_up,
-        estimated_downlink_bps: phy_down.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available),
-        estimated_uplink_bps: phy_up.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available),
+        estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * per_client),
+        estimated_uplink_bps: phy_up.map(|r| r * eff_up.unwrap_or(0.0) * per_client),
         driver_expected_bps: expected,
     }
 }
@@ -1369,12 +1428,20 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let phy_down = latest_metric("wlan_station_tx_bitrate");
     let phy_up = latest_metric("wlan_station_rx_bitrate");
     let expected = latest_metric("wlan_station_expected_throughput");
-    let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util);
-    let available = estimate.available_airtime_pct / 100.0;
+    let ap_name = detail.user.as_ref().and_then(|u| u.get("ap")).and_then(|v| v.as_str()).map(String::from);
+    let band = detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).map(String::from);
+    let all_users = crate::users::build_users(store, at);
+    let active_clients = all_users.iter().filter(|u| {
+        u.ap.as_deref() == ap_name.as_deref() && u.band.as_deref() == band.as_deref()
+    }).count().max(1);
+    let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util, band.as_deref(), active_clients);
+    let per_client = estimate.per_client_airtime_pct / 100.0;
     detail.goodput_estimate = Some(estimate);
     for pt in &mut detail.goodput {
-        pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available);
-        pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * GOODPUT_PROTOCOL_EFFICIENCY * available);
+        let eff_down = pt.phy_tx_bps.map(|r| frame_efficiency(r, band.as_deref(), active_clients));
+        let eff_up = pt.phy_rx_bps.map(|r| frame_efficiency(r, band.as_deref(), active_clients));
+        pt.estimated_down_bps = pt.phy_tx_bps.map(|r| r * eff_down.unwrap_or(0.0) * per_client);
+        pt.estimated_up_bps = pt.phy_rx_bps.map(|r| r * eff_up.unwrap_or(0.0) * per_client);
     }
     match crate::persist::clickhouse_post(&url, &logs_query(mac, range, lim.min(5000))).await {
         Ok(text) => match parse_log_rows(&text) {
@@ -1393,15 +1460,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn goodput_estimate_uses_phy_rate_efficiency_and_airtime() {
-        let e = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0));
-        assert_eq!(e.available_airtime_pct, 75.0);
-        assert!((e.estimated_downlink_bps.unwrap() - 100_000_000.0 * 0.78 * 0.75).abs() < 1e-6);
-        assert!((e.estimated_uplink_bps.unwrap() - 50_000_000.0 * 0.78 * 0.75).abs() < 1e-6);
-        assert_eq!(e.driver_expected_bps, Some(90_000_000.0));
-        let full = estimate_goodput(Some(100_000_000.0), None, None, None);
+    fn goodput_estimate_models_overhead_and_multi_client_contention() {
+        let one = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0), Some("5g"), 1);
+        assert_eq!(one.available_airtime_pct, 75.0);
+        assert_eq!(one.per_client_airtime_pct, 75.0);
+        assert!(one.preamble_us > 0.0 && one.backoff_us > 0.0 && one.sifs_us > 0.0);
+        assert!(one.protocol_efficiency_downlink.unwrap() < 1.0);
+        assert_eq!(one.driver_expected_bps, Some(90_000_000.0));
+        let many = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0), Some("5g"), 4);
+        assert_eq!(many.active_clients_on_radio, 4);
+        assert!(many.per_client_airtime_pct < one.per_client_airtime_pct);
+        assert!(many.backoff_slots > one.backoff_slots);
+        assert!(many.protocol_efficiency_downlink.unwrap() < one.protocol_efficiency_downlink.unwrap());
+        assert!(many.estimated_downlink_bps.unwrap() < one.estimated_downlink_bps.unwrap());
+        let full = estimate_goodput(Some(100_000_000.0), None, None, None, Some("5g"), 1);
         assert_eq!(full.available_airtime_pct, 100.0);
-        assert!((full.estimated_downlink_bps.unwrap() - 78_000_000.0).abs() < 1e-6);
+        assert!(full.protocol_efficiency_downlink.unwrap() < 1.0);
+        assert!(full.estimated_downlink_bps.unwrap() < 100_000_000.0);
     }
 
     #[test]
