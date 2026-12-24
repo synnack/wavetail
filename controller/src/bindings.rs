@@ -497,6 +497,32 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(src.contains("run_authorize"), "authorize executor missing");
     assert!(src.contains("wifictl_authorize"),
             "ubus call for the patched hostapd authorize method missing");
+    // Authorize actions carry the CLIENT MAC; g_keyed_map holds BSS MAC ->
+    // ifname. The agent must try each keyed BSS (hostapd returns NOT_FOUND
+    // for a station on another BSS), not compare the client MAC to the BSS
+    // MAC (which never matched).
+    let ra = src.find("static void run_authorize").expect("run_authorize");
+    let ra_end = src[ra..].find("\n}\n").map(|o| ra + o).unwrap_or(src.len());
+    let ra_body = &src[ra..ra_end];
+    assert!(!ra_body.contains("!strcasecmp(g_keyed_map[j].mac, mac)"),
+            "run_authorize must not match client MAC against BSS MAC");
+    assert!(ra_body.contains("if (system(cmd) == 0)"),
+            "run_authorize must stop at the keyed BSS that owns the station");
+    assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
+            "run_authorize must validate the controller-supplied MAC before shell use");
+    assert!(src.contains("Controller-keyed BSSes are handled entirely in the controller"),
+            "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
+    // New associations must be reported immediately (assoc ubus event, short
+    // delay) with new_assoc=true so the controller drops stale keys and sends
+    // M1 without waiting for the 30s poll; sta-authorized must bypass dedup.
+    assert!(src.contains("assoc_schedule_post") && src.contains("uloop_timeout_set(&assoc_post_timer, 300)"),
+            "agent must post new associations promptly after the assoc event");
+    assert!(src.contains("\\\"new_assoc\\\":true"), "agent report must carry new_assoc flag");
+    assert!(src.contains("post_assoc(ifname, addr, true, true, false)"),
+            "sta-authorized event must bypass the poll dedup");
+    let api = include_str!("../src/api.rs");
+    assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
+            "controller must invalidate previous keys on new association");
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
     assert!(patch.contains("wifictl_controller_keyed"), "hostapd config option missing");
     assert!(patch.contains("wifictl_authorize"), "hostapd ubus authorize method missing");
@@ -517,7 +543,7 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(mt76.contains("Always clear and re-register"),
             "tunnel_iface setter must rebind after the gretap device is recreated");
     assert!(mt76.contains("!ieee80211_has_protected(hdr->frame_control))") &&
-            mt76.contains("wifictl_bssid_is_keyed(hdr->addr1)"),
+            mt76.contains("wifictl_bssid_is_keyed(hdr->addr2)"),
             "downlink tx path must accept plaintext EAPoL for keyed BSSes");
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(role.contains("wifictl_controller_keyed"),

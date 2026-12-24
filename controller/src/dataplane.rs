@@ -546,7 +546,7 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut last_pn: HashMap<([u8; 6], u8, [u8; 16]), u64> = HashMap::new();
                 let mut reasm = splitmac::ChunkReassembler::new();
                 let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
-                let mut tk_cache: HashMap<[u8; 6], Arc<splitmac::TkEntry>> = HashMap::new();
+                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64)> = HashMap::new();
                 let mut local_ifaces: HashMap<[u8; 6], Arc<str>> = HashMap::new();
                 let mut last_expire = 0u64;
                 loop {
@@ -614,8 +614,8 @@ pub fn spawn(store: Arc<StateStore>) {
                     // the decrypt path (no TK exists yet at auth time). This
                     // must be checked before uplink_client_mac(), which
                     // requires the Protected bit that EAPoL never has.
-                    if let Some((ta, ra, typ, body)) =
-                        crate::eap_relay::parse_eapol_from_80211_any(full)
+                    if let Some((ta, ra, typ, eapol)) =
+                        crate::eap_relay::parse_eapol_frame_from_80211(full)
                     {
                         let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&shared.store, &ra);
                         match typ {
@@ -624,6 +624,11 @@ pub fn spawn(store: Arc<StateStore>) {
                                 // so the supplicant doesn't time out waiting
                                 // for the next assoc-poll-driven trigger.
                                 if keyed.is_some() {
+                                    crate::ptk::invalidate_client_handshake(
+                                        &shared.store,
+                                        &splitmac::mac_str(&ta),
+                                    );
+                                    crate::eap_relay::reset_session(&ta);
                                     if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
                                         send_raw_client_frame(out);
                                     }
@@ -640,33 +645,76 @@ pub fn spawn(store: Arc<StateStore>) {
                                         &iface,
                                         ta,
                                         ra,
-                                        body,
+                                        eapol[4..].to_vec(),
                                     ) {
                                         send_raw_client_frame(out);
                                     }
                                 }
                                 continue;
                             }
-                            _ => continue, // EAPOL-Key: handled via /v1/agent/eapol
+                            3 => {
+                                // EAPOL-Key M2 from a controller-keyed client:
+                                // verify the KCK MIC, store the TK, inject M3.
+                                // The uplink steal already delivered the frame
+                                // here, so don't depend on the AP-side monitor
+                                // sniffer (which is shared per phy).
+                                if let Some((ap_cn, iface)) = keyed {
+                                    match crate::ptk::handle_eapol(
+                                        &shared.store,
+                                        &ap_cn,
+                                        &ta,
+                                        &ra,
+                                        &eapol,
+                                        Some(&iface),
+                                    ) {
+                                        Ok(resp) => {
+                                            if resp.get("ok").and_then(|v| v.as_bool())
+                                                != Some(true)
+                                            {
+                                                log_err(
+                                                    &shared,
+                                                    format_args!(
+                                                        "eapol-key from {}: {}",
+                                                        splitmac::mac_str(&ta),
+                                                        resp
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        Err(e) => log_err(
+                                            &shared,
+                                            format_args!(
+                                                "eapol-key from {}: {e}",
+                                                splitmac::mac_str(&ta)
+                                            ),
+                                        ),
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => continue,
                         }
                     }
                     let Some(client_mac) = splitmac::uplink_client_mac(full) else {
                         log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
                         continue;
                     };
-                    let mut entry = if let Some(e) = tk_cache.get(&client_mac) {
-                        e.clone()
-                    } else {
-                        let cmac = splitmac::mac_str(&client_mac);
-                        match splitmac::lookup_tk(&shared.store, &cmac, now) {
-                            Some(e) => {
-                                let e = Arc::new(e);
-                                tk_cache.insert(client_mac, e.clone());
-                                e
-                            }
-                            None => {
-                                log_err(&shared, format_args!("uplink decrypt failed: no TK for client"));
-                                continue;
+                    let tk_seq = shared.store.tk_mutation_seq();
+                    let mut entry = match tk_cache.get(&client_mac) {
+                        Some((e, s)) if *s == tk_seq => e.clone(),
+                        _ => {
+                            let cmac = splitmac::mac_str(&client_mac);
+                            match splitmac::lookup_tk(&shared.store, &cmac, now) {
+                                Some(e) => {
+                                    let e = Arc::new(e);
+                                    tk_cache.insert(client_mac, (e.clone(), tk_seq));
+                                    e
+                                }
+                                None => {
+                                    tk_cache.remove(&client_mac);
+                                    log_err(&shared, format_args!("uplink decrypt failed: no TK for client"));
+                                    continue;
+                                }
                             }
                         }
                     };
@@ -675,7 +723,8 @@ pub fn spawn(store: Arc<StateStore>) {
                         let cmac = splitmac::mac_str(&client_mac);
                         if let Some(e) = splitmac::lookup_tk(&shared.store, &cmac, now) {
                             let e = Arc::new(e);
-                            tk_cache.insert(client_mac, e.clone());
+                            let seq = shared.store.tk_mutation_seq();
+                            tk_cache.insert(client_mac, (e.clone(), seq));
                             entry = e;
                             result = splitmac::decrypt_uplink_frames_with_entry(full, &entry);
                         }
@@ -742,7 +791,7 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut buf = vec![0u8; 4096];
                 let mut tx_state: HashMap<[u8; 6], ClientTx> = HashMap::new();
                 let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64)> = HashMap::new();
+                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64, u64)> = HashMap::new();
                 loop {
                     let n = unsafe {
                         libc::read(
@@ -811,14 +860,19 @@ pub fn spawn(store: Arc<StateStore>) {
                             }
                             continue;
                         }
+                        let tk_seq = shared.store.tk_mutation_seq();
                         let entry = match tk_cache.get(&dst) {
-                            Some((e, t)) if now.saturating_sub(*t) < 1000 => e.clone(),
+                            Some((e, t, s))
+                                if *s == tk_seq && now.saturating_sub(*t) < 1000 =>
+                            {
+                                e.clone()
+                            }
                             _ => {
                                 let cmac = splitmac::mac_str(&dst);
                                 match splitmac::lookup_tk(&shared.store, &cmac, now) {
                                     Some(e) => {
                                         let e = Arc::new(e);
-                                        tk_cache.insert(dst, (e.clone(), now));
+                                        tk_cache.insert(dst, (e.clone(), now, tk_seq));
                                         e
                                     }
                                     None => {
@@ -975,14 +1029,27 @@ mod tests {
     }
 
     #[test]
+    fn tk_caches_invalidate_on_tk_mutation() {
+        // Both the uplink and downlink TK caches must be tied to the store's
+        // TK generation counter so a rekey/reassociation cannot encrypt or
+        // decrypt with the previous session's TK.
+        let src = include_str!("dataplane.rs");
+        assert!(src.matches("tk_mutation_seq()").count() >= 3);
+    }
+
+    #[test]
     fn keyed_eapol_is_relayed_before_the_tk_decrypt_path() {
         // Unprotected EAPoL frames must reach eap_relay before
         // uplink_client_mac() (which requires the Protected bit), and
         // EAPOL-Start must be answered with EAP-Request/Identity.
         let src = include_str!("dataplane.rs");
-        let eap = src.find("parse_eapol_from_80211_any(full)").expect("eapol relay branch");
+        let eap = src.find("parse_eapol_frame_from_80211(full)").expect("eapol relay branch");
         let client_mac = src.find("uplink_client_mac(full)").expect("decrypt path");
         assert!(eap < client_mac, "EAPoL relay must run before the protected-only decrypt path");
         assert!(src.contains("respond_start"), "EAPOL-Start must be answered with EAP-Request/Identity");
+        assert!(
+            src.contains("crate::ptk::handle_eapol("),
+            "keyed EAPOL-Key M2 from the uplink must be handled in the dataplane"
+        );
     }
 }

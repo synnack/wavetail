@@ -20,15 +20,15 @@ const PRF_LABEL: &[u8] = b"Pairwise key expansion";
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
 pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
-    // 802.11i PRF-512: T1||T2||... with HMAC-SHA1 counter i = 1..=4 appended
-    // after the data (not 0-based — a real client's PTK would never match).
+    // 802.11i PRF-512: T0||T1||T2||T3 with HMAC-SHA1 counter i = 0..=3
+    // appended after the data (hostapd sha1_prf starts counter at 0).
     let mut out = Vec::with_capacity(64);
     let mut msg = Vec::with_capacity(PRF_LABEL.len() + 1 + b.len() + 1);
     msg.extend_from_slice(PRF_LABEL);
     msg.push(0);
     msg.extend_from_slice(b);
     let base = msg.len();
-    for i in 1u8..=4u8 {
+    for i in 0u8..=3u8 {
         msg.push(i);
         let mut mac = <HmacSha1 as Mac>::new_from_slice(pmk).expect("pmk len");
         mac.update(&msg);
@@ -2781,14 +2781,16 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String>
         .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
         .collect();
     let mut block = [0u8; 16];
-    for j in 0..(6 * n as u64) {
-        for i in 1..=n {
+    let mut t: u64 = 1;
+    for _ in 0..6 {
+        for i in 0..n {
             block[..8].copy_from_slice(&a.to_be_bytes());
-            block[8..].copy_from_slice(&r[i - 1].to_be_bytes());
+            block[8..].copy_from_slice(&r[i].to_be_bytes());
             cipher
                 .encrypt_block(cipher::generic_array::GenericArray::from_mut_slice(&mut block));
-            a = u64::from_be_bytes(block[..8].try_into().unwrap()) ^ (j + 1);
-            r[i - 1] = u64::from_be_bytes(block[8..].try_into().unwrap());
+            a = u64::from_be_bytes(block[..8].try_into().unwrap()) ^ t;
+            r[i] = u64::from_be_bytes(block[8..].try_into().unwrap());
+            t += 1;
         }
     }
     let mut out = a.to_be_bytes().to_vec();
@@ -2813,9 +2815,10 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
         .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
         .collect();
     let mut block = [0u8; 16];
-    for j in (0..6 * n as u64).rev() {
+    for j in (0..6u64).rev() {
         for i in (1..=n).rev() {
-            a ^= j + 1;
+            let t = j * n as u64 + i as u64;
+            a ^= t;
             block[..8].copy_from_slice(&a.to_be_bytes());
             block[8..].copy_from_slice(&r[i - 1].to_be_bytes());
             cipher
@@ -2848,24 +2851,75 @@ pub fn generate_gtk() -> [u8; 16] {
 pub fn gtk_kde(gtk: &[u8], key_index: u8, tx: bool) -> Vec<u8> {
     let mut out = vec![0xddu8, (4 + 2 + gtk.len()) as u8];
     out.extend_from_slice(&[0x00, 0x0f, 0xac, 0x01]);
-    out.push((key_index & 0x03) | if tx { 0x40 } else { 0 });
+    // 802.11 GTK KDE header: KeyID bits 0-1, Tx bit 2, reserved bits 3-7.
+    out.push((key_index & 0x03) | if tx { 0x04 } else { 0 });
     out.push(0);
     out.extend_from_slice(gtk);
     out
 }
 
-/// Parse a GTK KDE (bytes after `dd len`): selector `00:0f:ac:01`, then the
-/// `GN|tx` octet, a reserved octet, and the GTK.
+/// Parse a GTK KDE from a Key Data plaintext blob (one or more TLVs, e.g.
+/// RSN IE first, then KDEs): selector `00:0f:ac:01`, then the `GN|tx` octet,
+/// a reserved octet, and the GTK.
 pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
-    if kde.len() < 8 || kde[0] != 0xdd {
-        return None;
+    let mut pos = 0usize;
+    while pos + 2 <= kde.len() {
+        let id = kde[pos];
+        let l = kde[pos + 1] as usize;
+        if pos + 2 + l > kde.len() {
+            return None;
+        }
+        let body = &kde[pos + 2..pos + 2 + l];
+        if id == 0xdd && l >= 8 && body[..4] == [0x00, 0x0f, 0xac, 0x01] {
+            let kid = body[4] & 0x03;
+            return Some((body[6..].to_vec(), kid));
+        }
+        if l == 0 {
+            break;
+        }
+        pos += 2 + l;
     }
-    let body = &kde[2..];
-    if body.len() < 8 || body[..4] != [0x00, 0x0f, 0xac, 0x01] {
-        return None;
+    None
+}
+
+/// RSN IE hostapd advertises for a controller-keyed BSS profile. M3 Key
+/// Data must carry this exact IE (wpa_supplicant compares it byte-for-byte
+/// with the beacon's RSN IE). Keyed profiles are WPA2 (wpa2/psk2) today:
+/// CCMP group/pairwise, WMM replay-counter capability (0x000c), no PMF.
+pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
+    let akm: [u8; 4] = if enc.contains("sae") {
+        [0x00, 0x0f, 0xac, 0x08] // SAE
+    } else if enc.contains("wpa3") {
+        [0x00, 0x0f, 0xac, 0x05] // WPA-EAP-SHA256
+    } else if enc.contains("psk") && !enc.contains("eap") {
+        [0x00, 0x0f, 0xac, 0x02] // PSK
+    } else {
+        [0x00, 0x0f, 0xac, 0x01] // 802.1X
+    };
+    if enc.contains("sae") || enc.contains("wpa3") {
+        // Pairwise CCMP+GCMP, PMF required (MFPC|MFPR), BIP-CMAC-128 group
+        // management cipher.
+        let mut ie = vec![
+            0x30, 0x1e, 0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, // group CCMP
+            0x02, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x00, 0x0f, 0xac, 0x08,
+            0x01, 0x00,
+        ];
+        ie.extend_from_slice(&akm);
+        ie.extend_from_slice(&[0xcc, 0x00]); // RSN cap: WMM + MFPC + MFPR
+        ie.extend_from_slice(&[0x01, 0x00, 0x00, 0x0f, 0xac, 0x06]); // BIP-CMAC-128
+        ie
+    } else {
+        let mut ie = vec![
+            0x30, 0x14, 0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, // group CCMP
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, // pairwise CCMP
+            0x01, 0x00,
+        ];
+        ie.extend_from_slice(&akm);
+        ie.extend_from_slice(&[0x0c, 0x00]); // RSN cap: 16 PTKSA replay counters (WMM)
+        ie
     }
-    let kid = body[4] & 0x03;
-    Some((body[6..].to_vec(), kid))
 }
 
 /// IGTK KDE per 802.11-2020 / hostapd `ieee80211w_kde_add`: selector
@@ -2961,9 +3015,9 @@ pub fn build_eapol_m1(
 }
 
 /// Build an M3: dst = client, src = BSSID, key_info =
-/// ver|PAIRWISE|INSTALL|ACK|MIC|SECURE, ANonce repeated, and the GTK KDE
-/// (plus any extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped Key Data
-/// (KEK = the client's PTK KEK).
+/// ver|PAIRWISE|INSTALL|ACK|MIC|SECURE|ENCR_KEY_DATA, ANonce repeated, and
+/// RSN IE + GTK KDE (+ extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped
+/// Key Data (KEK = the client's PTK KEK).
 #[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3(
     client: &[u8; 6],
@@ -2971,13 +3025,15 @@ pub fn build_eapol_m3(
     anonce: &[u8; 32],
     kck: &[u8; 16],
     kek: &[u8; 16],
+    rsn_ie: &[u8],
     gtk: &[u8],
     key_index: u8,
     extra_kdes: &[u8],
     replay_counter: u64,
     descriptor_ver: u8,
 ) -> Result<Vec<u8>, String> {
-    let mut kdes = gtk_kde(gtk, key_index, true);
+    let mut kdes = rsn_ie.to_vec();
+    kdes.extend_from_slice(&gtk_kde(gtk, key_index, false));
     kdes.extend_from_slice(extra_kdes);
     // AES-KW operates on 8-byte blocks; hostapd zero-pads the Key Data and
     // the supplicant's KDE parser treats a zero length as the end mark.
@@ -2985,7 +3041,7 @@ pub fn build_eapol_m3(
         kdes.push(0);
     }
     let wrapped = aes_key_wrap(kek, &kdes)?;
-    let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | (descriptor_ver as u16);
+    let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x1000 | (descriptor_ver as u16);
     Ok(build_eapol_key(
         key_info,
         16,
@@ -3045,9 +3101,9 @@ pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
     }
     let mut f = vec![0x08u8, 0x02]; // data, FromDS, not protected
     f.extend_from_slice(&[0u8; 2]); // duration
-    f.extend_from_slice(&eth[0..6]); // addr1 = RA = client
+    f.extend_from_slice(&eth[0..6]); // addr1 = RA = DA = client
     f.extend_from_slice(&eth[6..12]); // addr2 = TA = BSSID
-    f.extend_from_slice(&eth[0..6]); // addr3 = DA = client
+    f.extend_from_slice(&eth[6..12]); // addr3 = SA = BSSID (FromDS)
     f.extend_from_slice(&[0, 0]); // seq ctrl
     f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00]); // LLC/SNAP
     f.extend_from_slice(&0x888eu16.to_be_bytes());
@@ -3059,6 +3115,57 @@ pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
 /// PMK (PSK profiles immediately; EAP profiles need the RADIUS-captured
 /// PMK), pick a fresh ANonce, record the M1 state the M2 path expects,
 /// and return the raw 802.11 MPDU to inject. None = not keyed / no PMK.
+/// Clear a client's previous handshake state (TK and M1) so a new
+/// association/EAP session cannot be authorized or decrypted with the
+/// previous session's keys. The tombstone TK has kck_verified=false and a
+/// short TTL; the m1 tombstone has at_ms=0 so the next handle_assoc_keyed
+/// generates a fresh ANonce.
+pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
+    let now = crate::now_ms();
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "tk".into() },
+        serde_json::json!({"kck_verified": false, "at_ms": now}),
+        Some(now + 60_000),
+    );
+    store.set_local(
+        StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+        serde_json::json!({"at_ms": 0}),
+        Some(now + 60_000),
+    );
+    // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
+    // for this client so handle_assoc_keyed doesn't send M1 with the
+    // previous session's PMK before the new EAP-Success arrives.
+    let keys: Vec<StateKey> = store
+        .snapshot(now)
+        .into_iter()
+        .filter_map(|u| {
+            if matches!(&u.key, StateKey::Pmk { client: c, .. } if c == client) {
+                Some(u.key)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for key in keys {
+        store.set_local(
+            key,
+            serde_json::json!({"pmk": "", "invalidated_at_ms": now}),
+            Some(now + 60_000),
+        );
+    }
+}
+
+/// Timestamp of the last M1 sent/recorded for this client (0 if none).
+pub fn m1_at_ms(store: &StateStore, client: &str, at: u64) -> u64 {
+    store
+        .get(
+            &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            at,
+        )
+        .and_then(|v| v.get("at_ms").and_then(|a| a.as_u64()))
+        .unwrap_or(0)
+}
+
 pub fn handle_assoc_keyed(
     store: &StateStore,
     ap_cn: &str,
@@ -3078,11 +3185,44 @@ pub fn handle_assoc_keyed(
         // relay's Access-Accept has captured the PMK. Without a captured PMK
         // there is nothing to derive from yet.
         if lookup_radius_pmk(store, &client_s, &ssid, now).is_none() {
-            let eap: [u8; 5] = [1, 1, 0, 4, 1]; // EAP-Request/Identity
+            let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
             return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
         }
         lookup_radius_pmk(store, &client_s, &ssid, now)?
     };
+    // Reuse a very recent M1 (same ANonce/replay counter) so repeated
+    // association polls or an Access-Accept/poll race don't rotate the
+    // ANonce while the client is answering the previous M1.
+    if let Some(v) = store.get(
+        &StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
+        now,
+    ) {
+        let at_ms = v.get("at_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+        if at_ms > 0 && now.saturating_sub(at_ms) < 5_000 {
+            if let (Some(anonce_hex), Some(rc)) = (
+                v.get("anonce").and_then(|a| a.as_str()),
+                v.get("rc").and_then(|r| r.as_u64()),
+            ) {
+                if anonce_hex.len() == 64 {
+                    let mut anonce = [0u8; 32];
+                    let mut ok = true;
+                    for i in 0..32 {
+                        match u8::from_str_radix(&anonce_hex[i * 2..i * 2 + 2], 16) {
+                            Ok(b) => anonce[i] = b,
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let m1 = build_eapol_m1(client, &bssid, &anonce, rc, 2);
+                        return Some(eapol_eth_to_80211(&m1));
+                    }
+                }
+            }
+        }
+    }
     use ring::rand::SecureRandom as _;
     let mut anonce = [0u8; 32];
     ring::rand::SystemRandom::new().fill(&mut anonce).ok()?;
@@ -3108,6 +3248,8 @@ pub fn handle_assoc_keyed(
             "bssid": bssid_s,
             "anonce": anonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "client": client_s,
+            "rc": rc,
+            "at_ms": now,
         }),
         Some(now + 300_000),
     );
@@ -3203,13 +3345,15 @@ mod keyed_tests {
         let gtk = generate_gtk();
         let kck = [0x11u8; 16];
         let kek = [0x22u8; 16];
-        let f = build_eapol_m3(&client, &bssid, &anonce, &kck, &kek, &gtk, 0, &[], 5, 2)
+        let rsn_ie = keyed_rsn_ie("wpa2");
+        let f = build_eapol_m3(&client, &bssid, &anonce, &kck, &kek, &rsn_ie, &gtk, 0, &[], 5, 2)
             .unwrap();
         let ek = EapolKey::parse(&f[14..]).unwrap();
         let pairwise = ek.key_info & 0x0008 != 0;
         let ack_bit = ek.key_info & 0x0080 != 0;
         let mic_bit = ek.key_info & 0x0100 != 0;
         assert!(pairwise && ack_bit && mic_bit, "must classify as M3");
+        assert_eq!(ek.key_info & 0x1000, 0x1000, "Key Data is AES-KW wrapped");
         // MIC verifies against our KCK
         assert!(verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic));
         // Key data unwraps back to the GTK KDE
@@ -3219,8 +3363,13 @@ mod keyed_tests {
         let (got_gtk, kid) = parse_gtk_kde(&plain).unwrap();
         assert_eq!(got_gtk, gtk);
         assert_eq!(kid, 0);
-        // No extra KDEs, no padding needed (24 bytes is a multiple of 8).
-        assert_eq!(plain.len(), gtk_kde(&gtk, 0, true).len());
+        // RSN IE first (wpa_auth order), then the GTK KDE; padded to a
+        // multiple of 8 for AES-KW.
+        assert_eq!(&plain[..rsn_ie.len()], &rsn_ie[..]);
+        assert_eq!(&plain[rsn_ie.len()..rsn_ie.len() + gtk_kde(&gtk, 0, false).len()],
+                   &gtk_kde(&gtk, 0, false)[..]);
+        assert!(plain[rsn_ie.len() + gtk_kde(&gtk, 0, false).len()..]
+            .iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -3243,7 +3392,8 @@ mod keyed_tests {
         let client_mac = [0x02u8, 0, 0, 0, 0, 1];
         let bssid_mac = [0x02u8, 0, 0, 0, 0, 2];
         let gtk = [0x44u8; 16];
-        let f = build_eapol_m3(&client_mac, &bssid_mac, &[7u8; 32], &[0x11u8; 16], &[0x22u8; 16], &gtk, 0, &[], 1, 2).unwrap();
+        let rsn_ie = keyed_rsn_ie("wpa2");
+        let f = build_eapol_m3(&client_mac, &bssid_mac, &[7u8; 32], &[0x11u8; 16], &[0x22u8; 16], &rsn_ie, &gtk, 0, &[], 1, 2).unwrap();
         let r = handle_eapol(&store, "ap1", &bssid_mac, &client_mac, &f[14..], None).unwrap();
         assert_eq!(r["detail"], "gtk captured");
         // GTK lands per-BSSID in state.
@@ -3941,7 +4091,7 @@ mod tests {
     }
 
     /// Interop: PTK must match the standard 802.11i PRF-512 (HMAC-SHA1,
-    /// counter 1..=4), computed independently here like every real client.
+    /// counter 0..=3), computed independently here like every real client.
     #[test]
     fn ptk_matches_standard_prf512() {
         let pmk = [[0x5au8; 16], [0x5bu8; 16]].concat();
@@ -3951,14 +4101,15 @@ mod tests {
         let anonce: [u8; 32] = core::array::from_fn(|i| (i * 7 + 1) as u8);
         let snonce: [u8; 32] = core::array::from_fn(|i| (i * 13 + 3) as u8);
         let ptk = derive_ptk(&pmk, &aa, &spa, &anonce, &snonce);
-        // Independent implementation (HMAC-SHA1, i = 1..=4).
+        // Independent implementation (HMAC-SHA1, i = 0..=3, per hostapd
+        // sha1_prf).
         let mut data = Vec::new();
         data.extend_from_slice(&aa.min(spa));
         data.extend_from_slice(&aa.max(spa));
         data.extend_from_slice(&anonce.min(snonce));
         data.extend_from_slice(&anonce.max(snonce));
         let mut expect = Vec::new();
-        for i in 1u8..=4u8 {
+        for i in 0u8..=3u8 {
             use hmac::{Hmac, Mac};
             type HmacSha1 = hmac::Hmac<sha1::Sha1>;
             let mut msg = b"Pairwise key expansion\x00".to_vec();
@@ -3972,6 +4123,86 @@ mod tests {
         assert_eq!(ptk.to_vec(), expect, "KDF must match 802.11i PRF-512");
     }
 
+    /// Regression: real wpa_supplicant M2 captured from the lab STA
+    /// (EAP-TLS PMK + ANonce from the controller's M1). The KCK MIC must
+    /// verify with the derived PTK; this catches PRF counter/ordering bugs.
+    #[test]
+    fn real_wpa2_m2_mic_verifies() {
+        let pmk: [u8; 32] = [
+            0x49, 0x21, 0x9a, 0xec, 0x17, 0xf7, 0xbf, 0x96,
+            0x0f, 0x74, 0x01, 0x4a, 0x46, 0x7a, 0x1a, 0x02,
+            0xb5, 0x69, 0xf6, 0xa6, 0x5f, 0xc6, 0x57, 0x51,
+            0x31, 0x98, 0x4e, 0xbe, 0x35, 0x7b, 0xd3, 0x89,
+        ];
+        let anonce: [u8; 32] = [
+            0x9e, 0x99, 0xa0, 0x7d, 0x90, 0x8f, 0xc1, 0x26,
+            0x7e, 0x97, 0x5c, 0xa3, 0xd9, 0x94, 0x9a, 0x5e,
+            0x5b, 0xcf, 0x07, 0x09, 0xa0, 0x6d, 0x2d, 0x65,
+            0x49, 0x21, 0x75, 0xeb, 0x00, 0xba, 0x6e, 0xd1,
+        ];
+        let bssid = [0x76u8, 0x63, 0xf8, 0x51, 0xd9, 0x51];
+        let client = [0x02u8, 0, 0, 0, 0, 0x30];
+        let m2: Vec<u8> = (0..121)
+            .map(|i| {
+                let hex = concat!(
+                    "0103007502010a0000000000000000000364a15bbd9cf66557855d43d639",
+                    "b3a9d4b7252e341a33cabd296b8e7c8a4423d40000000000000000000000",
+                    "00000000000000000000000000000000000000000072b9e235aa657f7d9d",
+                    "bec88a3b91a9de001630140100000fac040100000fac040100000fac010c",
+                    "00"
+                );
+                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()
+            })
+            .collect();
+        let ek = EapolKey::parse(&m2).expect("parse M2");
+        let snonce: [u8; 32] = ek.nonce;
+        let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        assert!(verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic));
+    }
+
+    #[test]
+    fn aes_key_wrap_matches_rfc3394_vector() {
+        let kek: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        ];
+        let plain: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let wrapped = aes_key_wrap(&kek, &plain).unwrap();
+        assert_eq!(
+            wrapped,
+            vec![
+                0x1f, 0xa6, 0x8b, 0x0a, 0x81, 0x12, 0xb4, 0x47,
+                0xae, 0xf3, 0x4b, 0xd8, 0xfb, 0x5a, 0x7b, 0x82,
+                0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5,
+            ]
+        );
+        assert_eq!(aes_key_unwrap(&kek, &wrapped).unwrap(), plain);
+    }
+
+    #[test]
+    fn keyed_rsn_ie_matches_hostapd_beacon_ie() {
+        // wpa2 (WPA2-EAP, CCMP, WMM, no PMF) as generated by hostapd.
+        assert_eq!(
+            keyed_rsn_ie("wpa2"),
+            vec![
+                0x30, 0x14, 0x01, 0x00,
+                0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x01,
+                0x0c, 0x00,
+            ]
+        );
+        // psk2: same but AKM PSK (00-0f-ac-02).
+        let psk = keyed_rsn_ie("psk2");
+        assert_eq!(&psk[..2], &[0x30, 0x14]);
+        assert_eq!(&psk[16..20], &[0x00, 0x0f, 0xac, 0x02]);
+        assert_eq!(&psk[20..22], &[0x0c, 0x00]);
+    }
+
     fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
         vec![
             0x30, 20,
@@ -3983,6 +4214,32 @@ mod tests {
             0x00, 0x0f, 0xac, akm,
             0x00, 0x00,
         ]
+    }
+
+    #[test]
+    fn invalidate_client_handshake_clears_pmk_tk_and_m1() {
+        let store = StateStore::new("invalidate-test");
+        let client = "02:00:00:00:00:30";
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::Pmk { client: client.into(), pmkid: "wifictl-keyed-eap-2g".into() },
+            serde_json::json!({"pmk": "11".repeat(32)}),
+            None,
+        );
+        store_tk(&store, client, "76:63:f8:51:d9:51", "wifictl-keyed-eap-2g",
+                 true, &[0x22; 16], &[0x33; 16], "ccmp");
+        store.set_local(
+            StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+            serde_json::json!({"anonce": "44".repeat(32), "rc": 1, "at_ms": now}),
+            None,
+        );
+        assert!(lookup_radius_pmk(&store, client, "wifictl-keyed-eap-2g", now).is_some());
+        invalidate_client_handshake(&store, client);
+        assert!(lookup_radius_pmk(&store, client, "wifictl-keyed-eap-2g", now).is_none(),
+                "cached PMK must be invalidated on new association");
+        assert!(store.get(&StateKey::UserField { client: client.into(), field: "tk".into() }, now)
+                .map(|v| v["kck_verified"] == false).unwrap_or(false));
+        assert_eq!(m1_at_ms(&store, client, now), 0);
     }
 
     #[test]
@@ -4012,6 +4269,11 @@ mod tests {
         // Shape: 802.11 data FromDS + LLC/SNAP + EAPOL-Key.
         assert_eq!(f[0], 0x08);
         assert_eq!(f[1], 0x02);
+        // FromDS addresses: addr1=DA(client), addr2=TA(BSSID), addr3=SA(BSSID).
+        // Supplicant drops EAPOL-Key frames whose source is not its BSSID.
+        assert_eq!(&f[4..10], &client);
+        assert_eq!(&f[10..16], &[0x02, 0, 0, 0, 0, 2]);
+        assert_eq!(&f[16..22], &[0x02, 0, 0, 0, 0, 2]);
         assert_eq!(&f[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
         let ek = EapolKey::parse(&f[32..]).unwrap();
         assert_eq!(ek.nonce.len(), 32);
@@ -4027,10 +4289,20 @@ mod tests {
         let anonce_hex = m1["anonce"].as_str().unwrap();
         let want: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(anonce_hex, want);
-        // A second M1 bumps the replay counter.
+        // A repeated M1 within the reuse window is idempotent (same ANonce
+        // and replay counter), so an assoc poll race cannot rotate the nonce
+        // while the client is answering it.
         let f2 = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
         let ek2 = EapolKey::parse(&f2[32..]).unwrap();
-        assert_ne!(ek.nonce, ek2.nonce, "fresh ANonce per handshake");
+        assert_eq!(ek.nonce, ek2.nonce, "recent M1 must be reused");
+        assert_eq!(ek.replay, ek2.replay);
+        // A new association invalidates the handshake state: fresh ANonce and
+        // bumped replay counter.
+        invalidate_client_handshake(&store, "02:00:00:00:00:01");
+        let f3 = handle_assoc_keyed(&store, cn, &client, "phy0-ap0", now).unwrap();
+        let ek3 = EapolKey::parse(&f3[32..]).unwrap();
+        assert_ne!(ek.nonce, ek3.nonce, "new handshake must use a fresh ANonce");
+        assert_ne!(ek.replay, ek3.replay, "new handshake bumps replay counter");
     }
 
     #[test]
@@ -4114,19 +4386,22 @@ mod tests {
         let kck = [0x11u8; 16];
         let kek = [0x22u8; 16];
         let extra = igtk_kde(&igtk, 0, &ipn);
-        let f = build_eapol_m3(&client, &bssid, &[7u8; 32], &kck, &kek, &gtk, 0, &extra, 5, 2)
+        let rsn_ie = keyed_rsn_ie("sae");
+        let f = build_eapol_m3(&client, &bssid, &[7u8; 32], &kck, &kek, &rsn_ie, &gtk, 0, &extra, 5, 2)
             .unwrap();
         let ek = EapolKey::parse(&f[14..]).unwrap();
         assert!(verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic));
         let kd_len = u16::from_be_bytes([f[14 + 97], f[14 + 98]]) as usize;
         let wrapped = &f[14 + 99..14 + 99 + kd_len];
         let plain = aes_key_unwrap(&kek, wrapped).unwrap();
-        // Both KDEs are inside the single wrapped blob, GTK first (wpa_auth
-        // order), and the IGTK KDE carries the IPN. Trailing zero padding
-        // (AES-KW block alignment) is stripped from the comparison.
-        let gtk_len = gtk_kde(&gtk, 0, true).len();
-        assert_eq!(&plain[gtk_len..gtk_len + extra.len()], &extra[..]);
-        let tail = &plain[gtk_len + extra.len()..];
+        // RSN IE, then GTK KDE, then IGTK KDE inside the single wrapped blob
+        // (wpa_auth order); the IGTK KDE carries the IPN. Trailing zero
+        // padding (AES-KW block alignment) is stripped from the comparison.
+        let gtk_len = gtk_kde(&gtk, 0, false).len();
+        let off = rsn_ie.len();
+        assert_eq!(&plain[..off], &rsn_ie[..]);
+        assert_eq!(&plain[off + gtk_len..off + gtk_len + extra.len()], &extra[..]);
+        let tail = &plain[off + gtk_len + extra.len()..];
         assert!(tail.iter().all(|&b| b == 0), "padding only: {tail:?}");
         assert_eq!(&extra[2..6], &[0x00, 0x0f, 0xac, 0x09], "IGTK KDE selector");
         assert_eq!(&extra[6..8], &[0x00, 0x00], "IGTK KDE: key_id 0 LE");
@@ -4500,6 +4775,8 @@ pub fn handle_eapol(
             "bssid": bssid,
             "anonce": nonce_hex,
             "client": client,
+            "rc": u64::from_be_bytes(ek.replay),
+            "at_ms": now,
         });
         store.set_local(
             StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
@@ -4761,9 +5038,16 @@ pub fn handle_eapol(
                 serde_json::json!(rc),
                 Some(now + 300_000),
             );
-            let extra = igtk_kde(&igtk, 0, &ipn);
+            let rsn_ie = keyed_rsn_ie(&enc);
+            // hostapd only includes the IGTK KDE when PMF is negotiated
+            // (the agent sets ieee80211w=2 for wpa3/sae profiles).
+            let extra = if enc.contains("sae") || enc.contains("wpa3") {
+                igtk_kde(&igtk, 0, &ipn)
+            } else {
+                Vec::new()
+            };
             if let Ok(m3) = build_eapol_m3(
-                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &gtk, kid, &extra, rc, 2,
+                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc, 2,
             ) {
                 crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
             }

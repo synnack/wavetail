@@ -118,6 +118,10 @@ pub struct StateStore {
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     client_mutation_seq: AtomicU64,
+    /// Incremented only when a client's `tk` state changes (local or remote),
+    /// so dataplane caches keyed by client MAC can invalidate immediately on
+    /// rekey/reassociation instead of serving the previous session's TK.
+    tk_mutation_seq: AtomicU64,
     client_entries: DashMap<StateKey, StoredValue>,
 }
 
@@ -131,6 +135,7 @@ impl StateStore {
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             client_mutation_seq: AtomicU64::new(0),
+            tk_mutation_seq: AtomicU64::new(0),
             client_entries: DashMap::new(),
         }
     }
@@ -184,6 +189,9 @@ impl StateStore {
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
+            if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
+                self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
             if client_relevant_key(&update.key) {
                 self.client_entries.insert(
                     update.key.clone(),
@@ -208,6 +216,11 @@ impl StateStore {
     /// RADIUS accounting chatter, telemetry, etc.).
     pub fn client_mutation_seq(&self) -> u64 {
         self.client_mutation_seq.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic counter incremented whenever any client `tk` entry changes.
+    pub fn tk_mutation_seq(&self) -> u64 {
+        self.tk_mutation_seq.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {
@@ -556,6 +569,26 @@ mod state_tests {
         assert!(s.client_snapshot(now_ms()).iter().any(|u| {
             matches!(&u.key, StateKey::UserField { field, .. } if field == "owner_epoch")
         }));
+    }
+
+    #[test]
+    fn tk_mutation_seq_tracks_only_tk_updates() {
+        let s = StateStore::new("a");
+        let before = s.tk_mutation_seq();
+        let tk_key = StateKey::UserField { client: "c1".into(), field: "tk".into() };
+        s.set_local(
+            StateKey::UserField { client: "c1".into(), field: "identity".into() },
+            json!({"radius_user": "x"}),
+            None,
+        );
+        assert_eq!(s.tk_mutation_seq(), before, "unrelated fields must not invalidate TK caches");
+        s.set_local(tk_key.clone(), json!({"tk": "00"}), None);
+        assert_eq!(s.tk_mutation_seq(), before + 1);
+        let mut upd = s.get_update(&tk_key, now_ms()).unwrap();
+        upd.version.seq += 1;
+        upd.value = json!({"tk": "11"});
+        assert!(s.apply_remote(upd));
+        assert_eq!(s.tk_mutation_seq(), before + 2, "remote TK updates must invalidate too");
     }
 
     #[test]

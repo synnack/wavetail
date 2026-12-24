@@ -63,6 +63,10 @@ pub struct EapSession {
     /// Encoded last Access-Request (State included), so a client EAP
     /// retransmit can be replayed to the server verbatim.
     pub last_request: Vec<u8>,
+    /// EAP identity (User-Name) from the first Response/Identity. FreeRADIUS
+    /// matches its EAP session on User-Name as well as State, and only the
+    /// identity message carries a name — later EAP messages must reuse it.
+    pub user_name: String,
 }
 
 /// client MAC -> session. In-memory by design: a controller restart drops
@@ -71,6 +75,14 @@ static SESSIONS: OnceLock<Mutex<HashMap<[u8; 6], EapSession>>> = OnceLock::new()
 
 fn sessions() -> &'static Mutex<HashMap<[u8; 6], EapSession>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop any in-flight EAP relay session for this client (new association /
+/// EAPOL-Start): stale RADIUS State/identity must not leak into a new EAP run.
+pub fn reset_session(client: &[u8; 6]) {
+    if let Ok(mut map) = sessions().lock() {
+        map.remove(client);
+    }
 }
 
 /// Test hook: direct access to the session map.
@@ -120,7 +132,11 @@ pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(St
 /// EAPoL body) if it is an EAPoL frame. ToDS=1 frames from a client:
 /// addr1 = BSSID, addr2 = client. Type 0 = EAP packet, 1 = EAPOL-Start,
 /// 3 = EAPOL-Key.
-pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
+/// Parse a ToDS 802.11 data MPDU carrying EAPoL and return the full
+/// EAPoL frame (802.1X header + body) together with (TA, RA, packet type).
+/// EAPoL-Key needs the header for `ptk::handle_eapol`; EAP relay callers
+/// use `parse_eapol_from_80211_any` to get the body only.
+pub fn parse_eapol_frame_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
     if raw.len() < 24 {
         return None;
     }
@@ -158,7 +174,12 @@ pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, V
     ta.copy_from_slice(&raw[10..16]);
     let mut ra = [0u8; 6];
     ra.copy_from_slice(&raw[4..10]);
-    Some((ta, ra, eapol[1], eapol[4..4 + body_len].to_vec()))
+    Some((ta, ra, eapol[1], eapol[..4 + body_len].to_vec()))
+}
+
+pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
+    let (ta, ra, typ, eapol) = parse_eapol_frame_from_80211(raw)?;
+    Some((ta, ra, typ, eapol[4..].to_vec()))
 }
 
 /// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAP body) if it is
@@ -363,19 +384,22 @@ pub fn handle_eap_response(
     let now = crate::now_ms();
     let client_s = crate::splitmac::mac_str(&client);
 
-    let state = sessions()
+    let session = sessions()
         .lock()
         .ok()
-        .and_then(|m| m.get(&client).and_then(|s| s.state.clone()));
-    let last_request = sessions()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&client).map(|s| s.last_request.clone()));
+        .and_then(|m| m.get(&client).cloned());
+    let state = session.as_ref().and_then(|s| s.state.clone());
+    let last_request = session.as_ref().map(|s| s.last_request.clone());
 
     let ssid = crate::ptk::find_ap_profile(store, ap_cn, Some(iface), now)
         .map(|(s, _, _)| s)
         .unwrap_or_default();
-    let user_name = eap_identity(eap).unwrap_or_else(|| client_s.clone());
+    let user_name = session
+        .as_ref()
+        .map(|s| s.user_name.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| eap_identity(eap))
+        .unwrap_or_else(|| client_s.clone());
 
     let id = next_radius_id();
     let mut req = build_access_request(
@@ -452,6 +476,7 @@ pub fn handle_eap_response(
                     EapSession {
                         state: new_state,
                         last_request: encoded,
+                        user_name: user_name.clone(),
                     },
                 );
             }
@@ -510,7 +535,7 @@ pub fn handle_eap_response(
 /// association and times out within seconds if no request follows.
 pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
     configured()?;
-    let eap: [u8; 5] = [1, 1, 0, 4, 1];
+    let eap: [u8; 5] = [1, 1, 0, 5, 1];
     Some(eapol_frame(client, bssid, &eap))
 }
 
@@ -1123,6 +1148,26 @@ mod eap_relay_tests {
         assert_eq!(body, eap);
         let (_, _, eap_only) = parse_eapol_from_80211(&raw).unwrap();
         assert_eq!(eap_only, eap);
+        // Full-frame parser keeps the 4-byte EAPoL header (needed for EAPoL-Key).
+        let (_, _, typ, full) = parse_eapol_frame_from_80211(&raw).unwrap();
+        assert_eq!(typ, 0);
+        assert_eq!(&full[..4], &[2, 0, 0, eap.len() as u8]);
+        assert_eq!(&full[4..], eap);
+    }
+
+    #[test]
+    fn parse_eapol_frame_keeps_key_header_for_m2() {
+        let mut raw = eapol_data_frame(CLIENT, BSSID, &[], false);
+        let off = 24 + 8;
+        raw[off] = 2; // EAPoL version
+        raw[off + 1] = 3; // EAPoL-Key
+        raw[off + 2] = 0;
+        raw[off + 3] = 95; // body len
+        raw.extend_from_slice(&[0u8; 95]);
+        let (ta, ra, typ, full) = parse_eapol_frame_from_80211(&raw).unwrap();
+        assert_eq!((ta, ra, typ), (CLIENT, BSSID, 3));
+        assert_eq!(full.len(), 99);
+        assert_eq!(&full[..4], &[2, 3, 0, 95]);
     }
 
     #[test]
@@ -1142,7 +1187,11 @@ mod eap_relay_tests {
         let st = vec![1, 2, 3];
         map.lock().unwrap().insert(
             CLIENT,
-            EapSession { state: Some(st.clone()), last_request: vec![0xaa] },
+            EapSession {
+                state: Some(st.clone()),
+                last_request: vec![0xaa],
+                user_name: "alice".into(),
+            },
         );
         let got = map.lock().unwrap().get(&CLIENT).unwrap().state.clone();
         assert_eq!(got, Some(st));
@@ -1191,7 +1240,7 @@ mod eap_relay_tests {
         assert_eq!(raw[32], 2);
         assert_eq!(raw[33], 0);
         assert_eq!(u16::from_be_bytes([raw[34], raw[35]]), 5);
-        assert_eq!(&raw[36..41], &[1, 1, 0, 4, 1]);
+        assert_eq!(&raw[36..41], &[1, 1, 0, 5, 1]);
     }
 
     #[test]
@@ -1277,6 +1326,9 @@ mod eap_relay_tests {
             let (n2, peer2) = srv.recv_from(&mut buf).unwrap();
             let req2 = Packet::parse(&buf[..n2]).expect("relay req 2");
             assert_eq!(req2.get(ATTR_STATE).unwrap(), &[0xde, 0xad, 0xbe, 0xef]);
+            // FreeRADIUS matches the EAP session on User-Name as well as
+            // State: the later EAP messages must carry the original identity.
+            assert_eq!(req2.get_string(ATTR_USER_NAME).unwrap(), "walter");
             assert!(verify_message_authenticator(&req2, None, SECRET));
             let mut acc = access_accept_with_msk(req2.id, &req2.authenticator);
             set_message_authenticator(&mut acc, Some(&req2.authenticator), SECRET);

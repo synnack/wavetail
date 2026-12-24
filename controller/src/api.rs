@@ -65,6 +65,10 @@ struct ClientAssocRequest {
     /// a fresh M1 on every poll (that would rekey the live session).
     #[serde(default)]
     authorized: bool,
+    /// True on the immediate association event (not on periodic polls): a
+    /// new association must discard any previous session's TK/M1 state.
+    #[serde(default)]
+    new_assoc: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -401,15 +405,24 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let authorize: Vec<serde_json::Value> = store
                 .snapshot(at)
                 .into_iter()
-                .filter(|u| {
-                    matches!(&u.key, StateKey::UserField { field, .. } if field == "tk")
-                        && u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                })
-                .map(|u| {
-                    let StateKey::UserField { client, .. } = u.key else {
-                        unreachable!()
+                .filter_map(|u| {
+                    let StateKey::UserField { client, field } = &u.key else {
+                        return None;
                     };
-                    serde_json::json!({ "mac": client })
+                    if field != "tk" {
+                        return None;
+                    }
+                    if !u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return None;
+                    }
+                    // A TK older than the latest M1 belongs to a previous
+                    // handshake: don't authorize the AP port for it.
+                    let tk_at = u.value.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let m1_at = crate::ptk::m1_at_ms(store, client, at);
+                    if m1_at > 0 && tk_at < m1_at {
+                        return None;
+                    }
+                    Some(serde_json::json!({ "mac": client }))
                 })
                 .collect();
             let mut controller_uplinks = serde_json::Map::new();
@@ -692,16 +705,52 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             } else if let (Some(iface), Ok(client_mac)) =
                 (&req.iface, crate::ha::parse_mac(&req.mac))
             {
-                match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now_ms()) {
-                    Some(f) => {
-                        crate::dataplane::send_raw_client_frame(f);
-                        m1_sent = true;
-                        eprintln!(
-                            "keyed: {} on {iface} ({cn}): M1/identity injected",
-                            req.mac
-                        );
+                if req.new_assoc {
+                    // New association: drop the previous session's keys and
+                    // in-flight EAP state before starting a fresh handshake.
+                    crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                    crate::eap_relay::reset_session(&client_mac);
+                }
+                // If the current handshake already produced a verified TK
+                // for this BSS, don't rotate M1 on every 30s poll while the
+                // AP-side authorize is still pending.
+                let now = now_ms();
+                let fresh_tk = !req.new_assoc && {
+                    let tk = store.get(
+                        &StateKey::UserField { client: req.mac.clone(), field: "tk".into() },
+                        now,
+                    );
+                    let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
+                    match (tk, bssid) {
+                        (Some(tk), Some(bssid)) => {
+                            let kck = tk
+                                .get("kck_verified")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let aa_ok = tk
+                                .get("aa")
+                                .and_then(|v| v.as_str())
+                                .map(|a| a.eq_ignore_ascii_case(&crate::splitmac::mac_str(&bssid)))
+                                .unwrap_or(false);
+                            let tk_at = tk.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let m1_at = crate::ptk::m1_at_ms(&store, &req.mac, now);
+                            kck && aa_ok && (m1_at == 0 || tk_at >= m1_at)
+                        }
+                        _ => false,
                     }
-                    None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
+                };
+                if !fresh_tk {
+                    match crate::ptk::handle_assoc_keyed(&store, cn, &client_mac, iface, now) {
+                        Some(f) => {
+                            crate::dataplane::send_raw_client_frame(f);
+                            m1_sent = true;
+                            eprintln!(
+                                "keyed: {} on {iface} ({cn}): M1/identity injected",
+                                req.mac
+                            );
+                        }
+                        None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
+                    }
                 }
             }
             response(
@@ -1513,7 +1562,7 @@ mod desired_state_tests {
         store.set_local(
             StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
             serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
-                               "kck_verified": true, "suite": "ccmp"}),
+                               "kck_verified": true, "suite": "ccmp", "at_ms": 1000u64}),
             None,
         );
         store.set_local(
@@ -1531,6 +1580,29 @@ mod desired_state_tests {
             .filter_map(|m| m.get("mac").and_then(|m| m.as_str()))
             .collect();
         assert_eq!(macs, vec!["02:00:00:00:00:01"], "only KCK-verified clients authorize");
+        // A TK older than the latest M1 is from a previous handshake and
+        // must not authorize the new association.
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            serde_json::json!({"at_ms": 2000u64}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert!(json["authorize"].as_array().unwrap().is_empty(),
+                "stale TK older than M1 must not authorize: {}", json["authorize"]);
+        // A fresh M1 older than the TK (new handshake completed) authorizes again.
+        store.set_local(
+            StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            serde_json::json!({"at_ms": 500u64}),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["authorize"].as_array().unwrap().len(), 1,
+                   "TK newer than M1 must authorize: {}", json["authorize"]);
     }
 
     #[tokio::test]
@@ -1561,6 +1633,32 @@ mod desired_state_tests {
             )
             .expect("m1 recorded");
         assert_eq!(m1["bssid"], "02:00:00:00:00:02");
+        // Fresh verified TK newer than the recorded M1: a periodic poll
+        // must not rotate M1 while the AP-side authorize is pending.
+        let m1_at = m1["at_ms"].as_u64().expect("m1 timestamp");
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
+                               "kck_verified": true, "suite": "ccmp", "at_ms": m1_at + 1}),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "fresh TK must suppress poll M1 rotation: {json}");
+        // New association: a previous session's TK is invalidated and a
+        // fresh M1 is sent even though the old TK was KCK-verified.
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "new association must send M1: {json}");
+        let old_tk = store.get(
+            &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
+            crate::now_ms(),
+        ).unwrap();
+        assert_eq!(old_tk["kck_verified"], false, "old TK must be invalidated on new association");
         // Already-authorized client: no fresh M1 on the poll (would rekey).
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","authorized":true}"#;
         let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;

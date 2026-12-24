@@ -43,7 +43,9 @@ static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
-static void post_assoc(const char *ifname, const char *mac, bool authorized);
+static void post_assoc(const char *ifname, const char *mac, bool authorized,
+		       bool force, bool new_assoc);
+static void assoc_schedule_post(const char *ifname, const char *mac);
 static const char *json_get_string(json_object *obj, const char *key);
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
@@ -52,6 +54,57 @@ static const char *json_get_string(json_object *obj, const char *key);
  * and the AP never sees a GTK-encrypted frame. */
 static struct { char mac[18]; char ifname[32]; } g_keyed_map[16];
 static int g_keyed_n;
+
+static bool ifname_is_keyed(const char *ifname)
+{
+	if (!ifname)
+		return false;
+	for (int j = 0; j < g_keyed_n; j++)
+		if (!strcmp(g_keyed_map[j].ifname, ifname))
+			return true;
+	return false;
+}
+
+
+#define MAX_PENDING_ASSOC 8
+static struct { char ifname[IFNAMSIZ]; char mac[18]; } g_pending_assoc[MAX_PENDING_ASSOC];
+static int g_pending_assoc_n;
+static struct uloop_timeout assoc_post_timer;
+static bool assoc_post_armed;
+
+static void assoc_post_cb(struct uloop_timeout *timer)
+{
+	(void)timer;
+	assoc_post_armed = false;
+	int n = g_pending_assoc_n;
+	g_pending_assoc_n = 0;
+	for (int i = 0; i < n; i++)
+		post_assoc(g_pending_assoc[i].ifname, g_pending_assoc[i].mac,
+			   false, true, true);
+}
+
+static void assoc_schedule_post(const char *ifname, const char *mac)
+{
+	if (!ifname || !mac || !*ifname || !*mac)
+		return;
+	/* Drop duplicate pending entries for the same client. */
+	for (int i = 0; i < g_pending_assoc_n; i++) {
+		if (!strcasecmp(g_pending_assoc[i].mac, mac))
+			return;
+	}
+	if (g_pending_assoc_n >= MAX_PENDING_ASSOC)
+		return;
+	snprintf(g_pending_assoc[g_pending_assoc_n].ifname,
+		 sizeof(g_pending_assoc[g_pending_assoc_n].ifname), "%s", ifname);
+	snprintf(g_pending_assoc[g_pending_assoc_n].mac,
+		 sizeof(g_pending_assoc[g_pending_assoc_n].mac), "%s", mac);
+	g_pending_assoc_n++;
+	if (!assoc_post_armed) {
+		assoc_post_armed = true;
+		assoc_post_timer.cb = assoc_post_cb;
+		uloop_timeout_set(&assoc_post_timer, 300);
+	}
+}
 
 /// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
 /// set the mac80211 authorized flag for controller-keyed STAs via the
@@ -75,21 +128,37 @@ static void run_authorize(const char *resp)
 		for (size_t i = 0; i < n; i++) {
 			json_object *e = json_object_array_get_idx(arr, i);
 			const char *mac = json_get_string(e, "mac");
+			unsigned int m[6];
+			char extra[2];
 			if (!mac || !*mac)
 				continue;
+			/* Validate the controller-supplied MAC before it goes
+			 * into a command line and use the canonical lowercase
+			 * form. */
+			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
+				   extra) != 6)
+				continue;
+			if (m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+			    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+				continue;
+			char cmac[18];
+			snprintf(cmac, sizeof(cmac),
+				 "%02x:%02x:%02x:%02x:%02x:%02x",
+				 m[0], m[1], m[2], m[3], m[4], m[5]);
+			/* The authorize action carries the client MAC, while
+			 * g_keyed_map holds BSS MAC -> ifname. Try each of our
+			 * keyed BSSes: wifictl_authorize returns NOT_FOUND on
+			 * BSSes where the station is not associated, so the
+			 * first success is the right one. */
 			for (int j = 0; j < g_keyed_n; j++) {
-				if (!strcasecmp(g_keyed_map[j].mac, mac)) {
-					char cmd[256];
-					/* Use the local canonical MAC (matched by
-					 * strcasecmp against the sysfs value), never
-					 * the controller-supplied string, in the
-					 * command line. */
-					snprintf(cmd, sizeof(cmd),
-						 "ubus call hostapd.%s wifictl_authorize '{\"addr\":\"%s\"}' 2>/dev/null",
-						 g_keyed_map[j].ifname, g_keyed_map[j].mac);
-					(void)system(cmd);
+				char cmd[256];
+				snprintf(cmd, sizeof(cmd),
+					 "ubus call hostapd.%s wifictl_authorize '{\"addr\":\"%s\"}' 2>/dev/null",
+					 g_keyed_map[j].ifname, cmac);
+				if (system(cmd) == 0) {
 					fprintf(stderr, "authorize %s on %s\n",
-						mac, g_keyed_map[j].ifname);
+						cmac, g_keyed_map[j].ifname);
 					break;
 				}
 			}
@@ -340,11 +409,19 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		struct blob_attr *tb[__EV_MAX] = {0};
 		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
-		if (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized")) {
-			const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
-				(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
-			if (ifname && addr)
-				post_assoc(ifname, addr, true);
+		const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
+			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
+		if (ifname && addr &&
+		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
+			/* Port-authorized transition: report immediately (bypass the
+			 * poll dedup) so the controller stops re-sending M1. */
+			post_assoc(ifname, addr, true, true, false);
+		}
+		if (ifname && addr && !strcmp(method, "assoc") && ifname_is_keyed(ifname)) {
+			/* assoc request arrives before the assoc response: give
+			 * netifd/hostapd a moment to finish, then report it as a
+			 * new association so the controller sends M1 right away. */
+			assoc_schedule_post(ifname, addr);
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
 			       !strcmp(method, "assoc"))) {
@@ -498,7 +575,8 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		post_assoc(cc->iface, mac,
-			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false);
+			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false,
+			   false, false);
 		if (!client_rrm_capable(c[C_RRM]))
 			continue;
 		int32_t signal = c[C_SIGNAL] ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
@@ -1580,7 +1658,8 @@ static int ifname_vlan(const char *ifname)
 	return vlan;
 }
 
-static void post_assoc(const char *ifname, const char *mac, bool authorized)
+static void post_assoc(const char *ifname, const char *mac, bool authorized,
+		       bool force, bool new_assoc)
 {
 	if (!ifname || !mac || !*mac)
 		return;
@@ -1594,7 +1673,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized)
 	bool skip = false;
 	for (int i = 0; i < seen_n; i++) {
 		if (!strcasecmp(seen[i].mac, mac)) {
-			if (now - seen[i].last < 20) {
+			if (!force && now - seen[i].last < 20) {
 				skip = true;
 			} else {
 				seen[i].last = now;
@@ -1615,8 +1694,9 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized)
 	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
 	char body[384];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s}",
-			 mac, vlan, band, ifname, authorized ? "true" : "false");
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s}",
+			 mac, vlan, band, ifname, authorized ? "true" : "false",
+			 new_assoc ? ",\"new_assoc\":true" : "");
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
@@ -2164,6 +2244,17 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	 * profiles need per-SSID PMK selection on the controller). */
 	char bss_iface[IFNAMSIZ];
 	const unsigned char *bssid = (fc & 0x0100) ? addr1 : addr2;
+	/* Controller-keyed BSSes are handled entirely in the controller:
+	 * M1 is generated there and M2 arrives over the raw uplink path, so
+	 * don't report the same EAPOL-Key frames again from the monitor. */
+	{
+		char bstr[18];
+		mac_to_str(bssid, bstr);
+		for (int j = 0; j < g_keyed_n; j++) {
+			if (!strcasecmp(g_keyed_map[j].mac, bstr))
+				return;
+		}
+	}
 	iface_for_bssid(bssid, bss_iface, sizeof(bss_iface));
 	if (bss_iface[0]) iface = bss_iface;
 	char frame_hex[600];
