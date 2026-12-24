@@ -1427,11 +1427,24 @@ async function simulateFloor() {
 
 async function planRf() {
   const body = {step_m:+$('rf-step').value, threshold_dbm:+$('rf-threshold').value};
+  const r1 = $('rf-plan-result'), r2 = $('rf-plan-result2');
+  const btns = [...document.querySelectorAll('[data-action="plan-rf"]')];
+  btns.forEach(b => { b.disabled = true; });
+  if (r1) r1.textContent = 'Computing channel / TX-power plan…';
+  if (r2) r2.textContent = 'Computing channel / TX-power plan…';
+  status('computing RF plan…');
   try {
     lastPlan = await api('/v1/ui/rf/plan', {method:'POST', body:JSON.stringify(body)});
     renderPlan();
     status('plan ready');
-  } catch(e) { status(e.message,'bad'); }
+    if (r1 && r1.scrollIntoView) r1.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch(e) {
+    status(e.message,'bad');
+    if (r1) r1.textContent = 'Plan failed: ' + e.message;
+    if (r2) r2.textContent = 'Plan failed: ' + e.message;
+  } finally {
+    btns.forEach(b => { b.disabled = false; });
+  }
 }
 function renderPlan() {
   if (!lastPlan) return;
