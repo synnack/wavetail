@@ -92,6 +92,13 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .dot-5 { background:#00897b; } .dot-6 { background:#ad1457; } .dot-7 { background:#6d4c41; } .dot-8 { background:#546e7a; } .dot-9 { background:#2e7d32; }
 
 .rf-toolbar { align-items:center; }
+.seg { display:inline-flex; }
+.seg button { border-radius:0; border-right-width:0; }
+.seg button:first-child { border-radius:6px 0 0 6px; }
+.seg button:last-child { border-radius:0 6px 6px 0; border-right-width:1px; }
+.seg button.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; font-weight:600; }
+.w220 { width:220px; }
+.row-note td { color:var(--muted); font-size:11px; text-align:center; padding:6px; background:#f8fafc; }
 .rf-legend { max-width:520px; }
 .rf-legend-title { font-size:11px; color:var(--muted); margin-bottom:3px; }
 .rf-legend-bar { height:12px; border-radius:3px; border:1px solid var(--line); background:linear-gradient(90deg, rgba(20,24,82,0) 0%, #2a3f98 14%, #1f78b4 28%, #2ca25f 43%, #a6d96a 57%, #ffd92f 71%, #fdae61 81%, #e34a33 91%, #b30000 100%); }

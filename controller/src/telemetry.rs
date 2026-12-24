@@ -47,6 +47,10 @@ pub struct Overview {
     pub telemetry_available: bool,
 }
 
+/// Cap on user rows serialized into overview/dashboard payloads; the full
+/// list (and search) lives in the Clients tab, which filters server-side.
+const OVERVIEW_USER_CAP: usize = 1000;
+
 pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
     let aps = crate::users::build_aps(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -112,8 +116,17 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
             })
         })
         .collect();
-    let user_json: Vec<serde_json::Value> = users
+    // At fleet scale (tens of thousands of clients) the serialized user list
+    // dominates the payload; the UI renders at most a few hundred rows, so
+    // cap it (clients_total stays exact) keeping the most recently active,
+    // and let the Clients tab — with its server-side filter — serve the
+    // long tail.
+    let mut sorted_users = users;
+    let clients_total = sorted_users.len();
+    sorted_users.sort_by(|a, b| b.last_seen_ms.unwrap_or(0).cmp(&a.last_seen_ms.unwrap_or(0)));
+    let user_json: Vec<serde_json::Value> = sorted_users
         .iter()
+        .take(OVERVIEW_USER_CAP)
         .map(|u| serde_json::json!({
             "mac": u.mac,
             "user": u.user,
@@ -134,7 +147,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
         controller_id: store.controller_id().to_string(),
         aps_total: aps.len(),
         aps_online,
-        clients_total: users.len(),
+        clients_total,
         clients_2g: c2,
         clients_5g: c5,
         clients_6g: c6,
@@ -1301,13 +1314,21 @@ pub struct StaHistoryRow {
     pub last_seen_ms: i64,
 }
 
-fn station_history_query(range_s: u64) -> String {
+/// Cap on distinct stations returned per history query — the newest win,
+/// older ones are reachable through the `q` MAC filter.
+const STATION_HISTORY_LIMIT: u64 = 1000;
+
+fn station_history_query(range_s: u64, q: &str) -> String {
+    let mut filter = String::new();
+    if !q.is_empty() {
+        filter = format!(" AND labels['station'] LIKE '%{}%'", ch_escape(q));
+    }
     format!(
         "SELECT labels['station'] AS mac, toUnixTimestamp64Milli(max(ts)) AS last \
          FROM wifictl.otlp_metrics \
          WHERE ts > now() - INTERVAL {range_s} SECOND \
-           AND metric LIKE 'wlan_station_%' AND labels['station'] != '' \
-         GROUP BY mac ORDER BY last DESC LIMIT 500 FORMAT JSONEachRow"
+           AND metric LIKE 'wlan_station_%' AND labels['station'] != ''{filter} \
+         GROUP BY mac ORDER BY last DESC LIMIT {STATION_HISTORY_LIMIT} FORMAT JSONEachRow"
     )
 }
 
@@ -1326,13 +1347,16 @@ fn parse_station_history_rows(text: &str) -> Result<Vec<StaHistoryRow>, String> 
 }
 
 /// Distinct clients seen in the past `range_s` seconds, newest first, with
-/// the still-known usernames from live state where available.
-pub async fn sta_history(store: &StateStore, range_s: u64) -> serde_json::Value {
+/// the still-known usernames from live state where available. `q`, when
+/// non-empty, filters server-side by station MAC substring — with tens of
+/// thousands of distinct stations per day the newest-first cap alone is not
+/// enough to find a specific client.
+pub async fn sta_history(store: &StateStore, range_s: u64, q: &str) -> serde_json::Value {
     let range = range_s.clamp(60, 30 * 24 * 3600);
     let mut err = None;
     let mut stations: Vec<serde_json::Value> = Vec::new();
     if let Some(url) = clickhouse_url() {
-        match crate::persist::clickhouse_post(&url, &station_history_query(range)).await {
+        match crate::persist::clickhouse_post(&url, &station_history_query(range, q)).await {
             Ok(text) => match parse_station_history_rows(&text) {
                 Ok(rows) => {
                     let at = now_ms();
@@ -1795,11 +1819,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn station_history_query_parses_and_scopes_to_window() {
-        let q = station_history_query(86_400);
+    fn station_history_query_parses_filters_and_scopes_to_window() {
+        let q = station_history_query(86_400, "");
         assert!(q.contains("INTERVAL 86400 SECOND"), "{q}");
         assert!(q.contains("wlan_station_%"), "{q}");
         assert!(q.contains("labels['station']"), "{q}");
+        assert!(!q.contains("LIKE '%aa"), "{q}");
+        let filtered = station_history_query(3600, "02:00:aa");
+        assert!(filtered.contains("AND labels['station'] LIKE '%02:00:aa%'"), "{filtered}");
+        assert!(filtered.contains(&format!("LIMIT {STATION_HISTORY_LIMIT}")), "{filtered}");
+        // A quote in the filter must be escaped, not break the query.
+        assert!(station_history_query(3600, "x'y").contains("x\\'y"));
         let rows = parse_station_history_rows(
             "{\"mac\":\"02:00:00:00:00:01\",\"last\":1700000000000}\n\n{\"mac\":\"\",\"last\":1}\n",
         )
@@ -1812,7 +1842,7 @@ mod tests {
     #[tokio::test]
     async fn sta_history_route_returns_empty_without_backend() {
         let store = StateStore::new("hist");
-        let v = sta_history(&store, 86_400).await;
+        let v = sta_history(&store, 86_400, "").await;
         assert_eq!(v["stations"].as_array().map(|a| a.len()), Some(0));
         assert_eq!(v["range_s"], 86_400);
         assert!(v["telemetry_error"].as_str().is_some(), "missing backend surfaces as telemetry_error");
@@ -2061,5 +2091,37 @@ mod tests {
         let sf = state_fields(&store, "02:00:00:00:00:01", now_ms());
         assert!(sf["tk"].get("tk").is_none());
         assert_eq!(sf["tk"]["suite"], "ccmp");
+    }
+
+    #[test]
+    fn overview_caps_users_keeping_most_recent_and_total_exact() {
+        let store = StateStore::new("cap");
+        let now = now_ms();
+        // OVERVIEW_USER_CAP + 5 clients, oldest first; the freshest must survive.
+        for i in 0..(OVERVIEW_USER_CAP + 5) {
+            let mac = format!("02:00:00:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            // Distinct recency, but all inside the 15-min active window so
+            // build_users keeps every row.
+            let ts = now - ((OVERVIEW_USER_CAP + 5 - i) as u64) * 500;
+            let key = |field: &str| StateKey::UserField { client: mac.clone(), field: field.into() };
+            for field in ["ap", "last_seen"] {
+                store.apply_remote(crate::StateUpdate {
+                    key: key(field),
+                    value: if field == "last_seen" { serde_json::json!(ts) } else { serde_json::json!("ap1") },
+                    version: crate::Version { timestamp_ms: ts, controller_id: "t".into(), seq: 1 },
+                    expires_at_ms: None,
+                });
+            }
+        }
+        let ov = overview(&store, now);
+        assert_eq!(ov.clients_total, OVERVIEW_USER_CAP + 5, "total stays exact");
+        assert_eq!(ov.users.len(), OVERVIEW_USER_CAP, "payload is capped");
+        // Newest client (highest i, most recent ts) must be in the kept set.
+        let newest_mac = format!("02:00:00:00:{:02x}:{:02x}", ((OVERVIEW_USER_CAP + 4) >> 8) & 0xff, (OVERVIEW_USER_CAP + 4) & 0xff);
+        assert!(ov.users.iter().any(|u| u["mac"] == newest_mac));
+        // And every kept row is at least as fresh as the dropped ones.
+        let oldest_kept = ov.users.iter().map(|u| u["last_seen_ms"].as_u64().unwrap()).min().unwrap();
+        let dropped_ts = now - ((OVERVIEW_USER_CAP + 5) as u64) * 500; // client i=0, the oldest
+        assert!(oldest_kept > dropped_ts);
     }
 }

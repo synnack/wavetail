@@ -66,7 +66,25 @@ async function api(path, opts={}) {
   if (!r.ok) throw new Error((data && data.error) || text || ('HTTP '+r.status));
   return data;
 }
+function persistUiState() {
+  try {
+    sessionStorage.setItem('wt-ui', JSON.stringify({
+      ov: $('ov-range') ? $('ov-range').value : null,
+      sta: $('sta-range') ? $('sta-range').value : null,
+    }));
+  } catch(e) {}
+}
+function restoreUiState() {
+  try {
+    const s = JSON.parse(sessionStorage.getItem('wt-ui') || '{}');
+    if (s.ov) $('ov-range').value = s.ov;
+    if (s.sta) $('sta-range').value = s.sta;
+    const m = sessionStorage.getItem('wt-clients-mode');
+    if (m === 'active' || m === 'history') clientsMode = m;
+  } catch(e) {}
+}
 async function boot() {
+  restoreUiState();
   try {
     const ai = await fetch('/v1/ui/auth-info', {credentials:'same-origin'}).then(r=>r.json()).catch(()=>({oidc:false}));
     if (ai.oidc) $('oidc-link').classList.remove('hidden');
@@ -74,7 +92,7 @@ async function boot() {
     currentUser = {username: me.username, role: me.role};
     csrfToken = me.csrf || '';
     showApp();
-    loadOverview();
+    applyRoute();
   } catch(e) { showLogin(''); }
 }
 async function login() {
@@ -88,7 +106,8 @@ async function login() {
     csrfToken = d.csrf || '';
     currentUser = {username: d.username, role: d.role};
     showApp();
-    loadOverview();
+    restoreUiState();
+    applyRoute();
   } catch(e) { $('login-error').textContent = e.message; }
 }
 async function logout() {
@@ -96,18 +115,31 @@ async function logout() {
   currentUser = null; csrfToken = '';
   showLogin('Signed out');
 }
-function showTab(tab, updateNav=true) {
-  if (updateNav) {
-    document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active', x.dataset.tab===tab));
-  }
-  ['overview','clients','floorplan','rf','ap'].forEach(t => $('tab-'+t).classList.toggle('hidden', t!==tab));
+const TABS = ['overview','clients','floorplan','rf','ap'];
+function showTab(tab) {
+  document.querySelectorAll('#nav button').forEach(x=>x.classList.toggle('active', x.dataset.tab===tab));
+  TABS.forEach(t => $('tab-'+t).classList.toggle('hidden', t!==tab));
 }
-document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => {
-  showTab(b.dataset.tab);
-  if (b.dataset.tab==='overview') loadOverview();
-  if (b.dataset.tab==='clients') loadClients();
-  if (b.dataset.tab==='floorplan' || b.dataset.tab==='rf') loadFloorData();
-}));
+// Hash router: #/<tab>, #/clients/<mac>, #/ap/<name> — so browser refresh
+// and Back/Forward land on the page (and detail view) that was open.
+function goto(path) {
+  const target = '#' + path;
+  if (location.hash === target) applyRoute();
+  else location.hash = target;
+}
+function applyRoute() {
+  const segs = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  const tab = TABS.includes(segs[0]) ? segs[0] : 'overview';
+  if (tab === 'ap' && segs[1]) { renderAp(decodeURIComponent(segs[1])); return; }
+  if (tab === 'clients' && segs[1]) { renderSta(decodeURIComponent(segs[1])); return; }
+  showTab(tab);
+  if (tab === 'clients') $('sta-detail').classList.add('hidden');
+  if (tab === 'overview') loadOverview();
+  else if (tab === 'clients') initClientsTab();
+  else if (tab === 'floorplan' || tab === 'rf') loadFloorData();
+}
+window.addEventListener('hashchange', applyRoute);
+document.querySelectorAll('#nav button').forEach(b => b.addEventListener('click', () => goto('/' + b.dataset.tab)));
 
 function table(el, headers, rows, onRow, opts={}) {
   if (opts.sortable) {
@@ -140,16 +172,23 @@ function table(el, headers, rows, onRow, opts={}) {
   });
   thead.appendChild(htr);
   const tbody = mk('tbody');
-  data.forEach((r, i) => {
+  // Sort the full dataset (so the cap applies to the sorted result), then
+  // render only the first maxRows rows — keeps huge fleets DOM-friendly.
+  const view = opts.maxRows && data.length > opts.maxRows ? data.slice(0, opts.maxRows) : data;
+  view.forEach((r, i) => {
     const tr = mk('tr', { class: onRow ? 'clickable' : '', 'data-i': i });
     r.forEach(c => {
       const td = mk('td');
       if (c instanceof Node) td.appendChild(c); else td.textContent = String(c ?? '');
       tr.appendChild(td);
     });
-    if (onRow) tr.addEventListener('click', () => onRow(i, data[i]));
+    if (onRow) tr.addEventListener('click', () => onRow(i, view[i]));
     tbody.appendChild(tr);
   });
+  if (view.length !== data.length) {
+    tbody.appendChild(mk('tr', { class: 'row-note' },
+      mk('td', { colspan: headers.length }, '… first ' + view.length + ' of ' + data.length + ' rows — filter to narrow down')));
+  }
   el.replaceChildren(thead, tbody);
   if (opts.sortable) {
     el.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => {
@@ -208,7 +247,7 @@ function barList(el, rows, unit, colorFn) {
       mk('div', { class: 'bar-label', title: label }, label),
       mk('div', { class: 'bar-track' }, fill),
       mk('div', null, val + ' ' + (unit || '')));
-    if (r.ap) row.addEventListener('click', () => openAp(r.ap));
+    if (r.ap) row.addEventListener('click', () => gotoAp(r.ap));
     return row;
   });
   el.replaceChildren(...nodes);
@@ -291,14 +330,15 @@ function renderApStatusTable(el, rows) {
     tr.appendChild(mk('td', null, a.max_airtime != null ? a.max_airtime.toFixed(2) : '-'));
     tr.appendChild(mk('td', null, a.max_noise_dbm != null ? a.max_noise_dbm.toFixed(1) : '-'));
     tr.appendChild(mk('td', null, mk('button', { class: 'primary', 'data-action': 'open-ap', 'data-ap': a.name }, 'Details')));
-    tr.addEventListener('click', ev => { if (ev.target.closest('[data-action]')) return; openAp(a.name); });
+    tr.addEventListener('click', ev => { if (ev.target.closest('[data-action]')) return; gotoAp(a.name); });
     tbody.appendChild(tr);
   });
   el.replaceChildren(thead, tbody);
 }
 
-async function openAp(name) {
-  showTab('ap', false);
+function gotoAp(name) { goto('/ap/' + encodeURIComponent(name)); }
+async function renderAp(name) {
+  showTab('ap');
   $('ap-title').textContent = 'AP ' + name;
   $('ap-reasons').replaceChildren(mk('span', { class: 'muted' }, 'Loading…'));
   try {
@@ -336,7 +376,7 @@ async function openAp(name) {
       c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
       c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
       c.tx_retries ?? '-', c.tx_failed ?? '-'
-    ]), (i, row) => openSta(row[0]), {sortable:true, defaultSort:1});
+    ]), (i, row) => gotoSta(row[0]), {sortable:true, defaultSort:1});
     table($('ap-logs'), ['time','event','ifname','message'], (d.logs || []).map(l => [new Date(l.ts_ms).toISOString(), l.event, l.ifname, l.message]));
   } catch(e) { $('ap-reasons').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
@@ -367,7 +407,7 @@ async function loadOverview() {
     const worst = d.top_clients_worst_goodput || [];
     table($('top-clients-goodput'), ['STA','User','AP','Band','Est down','Est up','Signal dBm','Airtime','Active clients'],
       worst.map(c => [c.mac, c.user || '-', c.ap || '-', c.band || '-', fmtBps(c.estimated_downlink_bps), fmtBps(c.estimated_uplink_bps), c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.airtime_utilization_pct != null ? c.airtime_utilization_pct.toFixed(1)+'%' : 'n/a', c.active_clients_on_radio]),
-      (i, row) => openSta(row[0]), {sortable:true, defaultSort:4});
+      (i, row) => gotoSta(row[0]), {sortable:true, defaultSort:4});
     lineChart($('chart-airtime'), d.airtime_series, '#0b6bcb');
     lineChart($('chart-noise'), d.noise_series, '#1a7f37');
     const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
@@ -377,31 +417,108 @@ async function loadOverview() {
     ], fmtBpsAxis);
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
+    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
 
-async function loadClients() {
-  try {
-    const d = await api('/v1/ui/overview');
-    table($('clients-table'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), (i,row)=>openSta(row[0]), {sortable:true, defaultSort:1});
-  } catch(e) { status(e.message,'bad'); }
+// --- Clients tab: one table, two modes (active associations / past 24h).
+// Scaled for very large fleets: datasets are fetched once per mode and
+// cached, filters of 3+ characters are executed server-side (the unfiltered
+// sets are capped), and only the first ROW_CAP rows are rendered.
+const ROW_CAP = 500;
+let clientsMode = 'active';
+let clientsFilter = '';
+let clientsFilterTimer = null;
+let clientsSeq = 0;
+let clientsCache = {};   // mode -> raw unfiltered dataset
+let clientsTotal = {};   // mode -> total clients server-side (may exceed cache)
+
+function initClientsTab() {
+  setClientsMode(clientsMode, { fresh: false });
 }
 
-async function loadClientHistory(btn) {
-  if (btn) btn.disabled = true;
-  try {
-    const d = await api('/v1/ui/sta-history?range=86400');
-    $('client-history-panel').classList.remove('hidden');
-    const stations = d.stations || [];
-    $('client-history-note').textContent = stations.length ? '' : (d.telemetry_error || 'no clients seen in the past 24 hours');
-    table($('client-history-table'), ['STA','User','Outer identity','Last seen'], stations.map(s=>[s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']), (i,row)=>{ $('sta-range').value='86400'; openSta(row[0]); }, {sortable:true, defaultSort:1});
-  } catch(e) { status(e.message,'bad'); }
-  finally { if (btn) btn.disabled = false; }
+async function setClientsMode(mode, opts={}) {
+  clientsMode = mode;
+  try { sessionStorage.setItem('wt-clients-mode', mode); } catch(e) {}
+  document.querySelectorAll('[data-action="clients-mode"]').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  drawClients();
+  if (opts.fresh || !clientsCache[mode]) await loadClientsView();
 }
 
-async function openSta(mac) {
+function historyQuery() { const t = clientsFilter.trim(); return t.length >= 3 ? t : ''; }
+
+// Fetch the rows for the current mode+filter and hand them to drawClients.
+// Server-side search (both modes) keeps lookups working in fleets far larger
+// than the caches; results for a filter never overwrite the base cache.
+async function loadClientsView() {
+  const mode = clientsMode, q = historyQuery();
+  const seq = ++clientsSeq;
+  if (!q && clientsCache[mode]) { drawClients(); return; }
+  try {
+    $('clients-note').textContent = 'loading…';
+    let data, total;
+    if (mode === 'active') {
+      const d = await api('/v1/ui/overview' + (q ? '?q=' + encodeURIComponent(q) : ''));
+      data = d.users || [];
+      total = d.clients_total ?? data.length;
+    } else {
+      const d = await api('/v1/ui/sta-history?range=86400' + (q ? '&q=' + encodeURIComponent(q) : ''));
+      data = d.stations || [];
+      total = data.length;
+      if (!data.length && d.telemetry_error && seq === clientsSeq) { $('clients-note').textContent = d.telemetry_error; return; }
+    }
+    if (seq !== clientsSeq || mode !== clientsMode) return;
+    if (!q) {
+      clientsCache[mode] = data;
+      if (mode === 'active') clientsTotal.active = total;
+    }
+    drawClients(data, total, q);
+  } catch(e) {
+    if (seq === clientsSeq && mode === clientsMode) $('clients-note').textContent = e.message;
+  }
+}
+
+function drawClients(data, total, q) {
+  const active = clientsMode === 'active';
+  if (data === undefined) {
+    if (clientsCache[clientsMode] === undefined) { $('clients-note').textContent = 'loading…'; return; }
+    data = clientsCache[clientsMode] || [];
+    total = active ? (clientsTotal.active ?? data.length) : data.length;
+    q = '';
+  }
+  const cols = active
+    ? ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen']
+    : ['STA','User','Outer identity','Last seen'];
+  let rows = active
+    ? data.map(u => [u.mac, u.user||'-', u.outer_identity||'-', u.ssid||'-', u.band||'-', u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
+    : data.map(s => [s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']);
+  const needle = clientsFilter.trim().toLowerCase();
+  if (needle && needle.length < 3) rows = rows.filter(r => r.some(c => String(c).toLowerCase().includes(needle)));
+  table($('clients-table'), cols, rows, (i, row) => {
+    if (active) gotoSta(row[0]);
+    else gotoSta(row[0], '86400');
+  }, {sortable:true, defaultSort: active ? 1 : 3, maxRows: ROW_CAP});
+  let note = '';
+  if (!data.length) {
+    note = active ? (q ? 'no clients match' : 'no clients connected') : 'no clients seen in the past 24 hours';
+  } else if (rows.length > ROW_CAP) {
+    note = 'showing first ' + ROW_CAP + ' of ' + rows.length + ' — filter to narrow down';
+  } else if (needle && total > rows.length) {
+    note = rows.length + ' match' + (rows.length === 1 ? '' : 'es') + ' (searched ' + total + ')';
+  } else if (needle) {
+    note = rows.length + ' match' + (rows.length === 1 ? '' : 'es');
+  } else if (total > data.length) {
+    note = 'showing ' + data.length + ' most recent of ' + total + ' — filter to narrow down';
+  }
+  $('clients-note').textContent = note;
+}
+
+function gotoSta(mac, range) {
+  if (range) { $('sta-range').value = range; persistUiState(); }
+  goto('/clients/' + encodeURIComponent(mac));
+}
+async function renderSta(mac) {
   activeSta = mac;
   showTab('clients');
   $('sta-detail').classList.remove('hidden');
@@ -937,9 +1054,11 @@ document.addEventListener('click', ev => {
     case 'logout': logout(); break;
     case 'login': login(); break;
     case 'load-overview': loadOverview(); break;
-    case 'show-overview': showTab('overview'); break;
-    case 'load-client-history': loadClientHistory(el); break;
-    case 'open-sta': openSta(activeSta); break;
+    case 'show-overview': goto('/overview'); break;
+    case 'sta-back': goto('/clients'); break;
+    case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
+    case 'clients-refresh': loadClientsView(); break;
+    case 'open-sta': renderSta(activeSta); break;
     case 'toggle-floor-edit': toggleFloorEdit(); break;
     case 'save-floor': saveFloor(); break;
     case 'import-floor': importFloor(); break;
@@ -954,7 +1073,7 @@ document.addEventListener('click', ev => {
     case 'save-profile': saveProfile(); break;
     case 'reset-profile': resetProfile(); break;
     case 'select-floor': selectFloor(el.dataset.floor); break;
-    case 'open-ap': ev.stopPropagation(); openAp(el.dataset.ap || el.textContent); break;
+    case 'open-ap': ev.stopPropagation(); gotoAp(el.dataset.ap || el.textContent); break;
     case 'delete-wall': deleteWall(el.dataset.wallId); break;
     case 'apply-plan': applyPlan(el.dataset.commit === 'true'); break;
   }
@@ -964,7 +1083,7 @@ document.addEventListener('change', ev => {
   if (!el) return;
   switch (el.dataset.change) {
     case 'load-overview': loadOverview(); break;
-    case 'open-sta': openSta(activeSta); break;
+    case 'open-sta': renderSta(activeSta); break;
     case 'load-profile-editor': loadProfileEditor(); break;
     case 'rf-band': refreshRfApOptions(); break;
     case 'wall-profile': overrideWall(el.dataset.wallId, el.value); break;
@@ -973,4 +1092,11 @@ document.addEventListener('change', ev => {
 });
 const lp = $('login-pass');
 if (lp) lp.addEventListener('keydown', ev => { if (ev.key === 'Enter') login(); });
+const cf = $('clients-filter');
+if (cf) cf.addEventListener('input', () => {
+  clientsFilter = cf.value;
+  clearTimeout(clientsFilterTimer);
+  clientsFilterTimer = setTimeout(loadClientsView, 300);
+});
+['ov-range','sta-range'].forEach(id => { const el = $(id); if (el) el.addEventListener('change', persistUiState); });
 boot();

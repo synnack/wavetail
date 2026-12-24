@@ -549,7 +549,22 @@ pub async fn route_ui(
     }
     let tail = &segs[2..];
     match (method, tail) {
-        ("GET", ["overview"]) => json_resp("200 OK", &serde_json::to_value(crate::telemetry::overview(store, now_ms())).unwrap_or_default()),
+        ("GET", ["overview"]) => {
+            let mut v = serde_json::to_value(crate::telemetry::overview(store, now_ms())).unwrap_or_default();
+            // Optional server-side client filter (MAC/user/identity/SSID/AP
+            // substring) so fleets larger than the payload cap stay searchable.
+            if let Some(q) = query_param(query, "q").filter(|q| !q.is_empty()) {
+                let needle = q.to_lowercase();
+                if let Some(users) = v.get_mut("users").and_then(|u| u.as_array_mut()) {
+                    users.retain(|u| {
+                        ["mac", "user", "outer_identity", "ssid", "ipv4", "ipv6", "ap"]
+                            .iter()
+                            .any(|k| u.get(k).and_then(|x| x.as_str()).map(|s| s.to_lowercase().contains(&needle)).unwrap_or(false))
+                    });
+                }
+            }
+            json_resp("200 OK", &v)
+        }
         ("GET", ["dashboard"]) => {
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3600);
             let data = crate::telemetry::dashboard(store, now_ms(), range).await;
@@ -563,7 +578,8 @@ pub async fn route_ui(
         }
         ("GET", ["sta-history"]) => {
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(86_400);
-            let v = crate::telemetry::sta_history(store, range).await;
+            let q = query_param(query, "q").unwrap_or_default();
+            let v = crate::telemetry::sta_history(store, range, &q).await;
             json_resp("200 OK", &v)
         }
         ("GET", ["sta", mac]) => {
@@ -981,6 +997,35 @@ ap "ap1" {
         let v = json(&resp);
         assert!(v["stations"].is_array());
         assert_eq!(v["range_s"], 86_400);
+        // The q filter must be accepted and passed through to the query.
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/sta-history?range=86400&q=02%3A00", b"").await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[tokio::test]
+    async fn overview_route_filters_clients_by_q() {
+        let (mgr, _dir) = manager("ovq");
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:21".into(), field: "identity".into() },
+            serde_json::json!({"radius_user": "alice", "outer_identity": "alice@corp"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:22".into(), field: "ap".into() },
+            serde_json::json!("ap9"),
+            None,
+        );
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let all = json(&route_ui(&backend, "GET", "/v1/ui/overview", b"").await);
+        assert_eq!(all["users"].as_array().unwrap().len(), 2);
+        assert_eq!(all["clients_total"], 2, "unfiltered total exact");
+        let hit = json(&route_ui(&backend, "GET", "/v1/ui/overview?q=alice", b"").await);
+        let macs: Vec<&str> = hit["users"].as_array().unwrap().iter().map(|u| u["mac"].as_str().unwrap()).collect();
+        assert_eq!(macs, vec!["02:00:00:00:00:21"], "q filters by identity: {macs:?}");
+        assert_eq!(hit["clients_total"], 2, "total stays exact even when filtered");
+        let miss = json(&route_ui(&backend, "GET", "/v1/ui/overview?q=nomatch", b"").await);
+        assert_eq!(miss["users"].as_array().unwrap().len(), 0);
     }
 
     #[tokio::test]

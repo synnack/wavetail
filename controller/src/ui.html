@@ -90,18 +90,19 @@
     <div class="panel">
       <div class="toolbar mb8">
         <h2 class="m0">Clients</h2>
-        <button data-action="load-client-history">Past 24 hours</button>
-        <span id="client-history-note" class="muted"></span>
+        <div class="seg" role="group" aria-label="Client list source">
+          <button data-action="clients-mode" data-mode="active">Active</button>
+          <button data-action="clients-mode" data-mode="history">Past 24 hours</button>
+        </div>
+        <input id="clients-filter" type="search" class="w220" placeholder="Filter MAC / user / identity…" aria-label="Filter clients">
+        <button data-action="clients-refresh">Refresh</button>
+        <span id="clients-note" class="muted"></span>
       </div>
       <div class="scroll"><table id="clients-table"></table></div>
     </div>
-    <div class="panel hidden" id="client-history-panel">
-      <h2>Clients seen in the past 24 hours</h2>
-      <div class="scroll"><table id="client-history-table"></table></div>
-    </div>
     <div id="sta-detail" class="hidden">
       <div class="toolbar">
-        <button data-action="show-overview">← Back to overview</button>
+        <button data-action="sta-back">← Back to clients</button>
         <h2 id="sta-title" class="m0"></h2>
         <label>range <select id="sta-range" data-change="open-sta">
           <option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option>
