@@ -2,7 +2,7 @@ diff --git a/mac80211.c b/mac80211.c
 index 084d9cc..5d2046d 100644
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -4,8 +4,23 @@
+@@ -4,8 +4,30 @@
   */
  #include <linux/sched.h>
  #include <linux/of.h>
@@ -16,17 +16,24 @@ index 084d9cc..5d2046d 100644
 +MODULE_PARM_DESC(wifictl_uplink_iface,
 +		 "wifictl: raw split-MAC uplink gretap netdev (bypasses bridge)");
 +
-+char wifictl_raw_bssids[128] = "";
++char wifictl_raw_bssids[1024] = "";
 +module_param_string(wifictl_raw_bssids, wifictl_raw_bssids,
 +		    sizeof(wifictl_raw_bssids), 0644);
 +MODULE_PARM_DESC(wifictl_raw_bssids,
 +		 "wifictl: comma-separated BSSIDs using keyless raw split-MAC forwarding");
++
++char wifictl_keyed_bssids[1024] = "";
++module_param_string(wifictl_keyed_bssids, wifictl_keyed_bssids,
++		    sizeof(wifictl_keyed_bssids), 0644);
++MODULE_PARM_DESC(wifictl_keyed_bssids,
++		 "wifictl: comma-separated controller-keyed BSSIDs (controller is the authenticator; EAPoL + group frames go up raw)");
 +EXPORT_SYMBOL_GPL(wifictl_raw_bssids);
++EXPORT_SYMBOL_GPL(wifictl_keyed_bssids);
 +
  #define CHAN2G(_idx, _freq) {			\
  	.band = NL80211_BAND_2GHZ,		\
  	.center_freq = (_freq),			\
-@@ -1511,22 +1526,179 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+@@ -1511,22 +1532,205 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
  	ieee80211_sta_ps_transition(sta, ps);
  }
  
@@ -46,28 +53,54 @@ index 084d9cc..5d2046d 100644
 +	struct sk_buff *nskb;
 +	struct ethhdr *eth;
 +	u8 src[ETH_ALEN];
-+	int off, len, pos, chunk;
++	int off, len, pos, chunk, hlen;
 +	u16 id;
++	bool keyed, is_eapol;
 +
 +	if (!dev->wifictl_nokey || !ndev || !netif_running(ndev))
 +		return 0;
 +	if (status->flag & RX_FLAG_8023)
 +		return 0;
-+	if (!status->wcid || !status->wcid->sta)
-+		return 0;
 +
 +	hdr = mt76_skb_get_hdr(skb);
-+	if (!ieee80211_is_data(hdr->frame_control) ||
-+	    !ieee80211_has_protected(hdr->frame_control))
++	if (!ieee80211_is_data(hdr->frame_control))
 +		return 0;
-+	if (!wifictl_bssid_is_raw(hdr->addr1))
-+		return 0;
-+
 +	off = (u8 *)hdr - skb->data;
 +	if (off < 0 || off >= skb->len)
 +		return 1;
 +	len = skb->len - off;
 +	ether_addr_copy(src, hdr->addr2);
++
++	/* Controller-keyed BSS detection and EAPoL sniffing. EAPoL rides the
++	 * data path unencrypted; it is only stolen from mac80211 for
++	 * controller-keyed BSSes, where the central controller is the
++	 * authenticator. In plain nokey (shadow) mode hostapd keeps M1-M4. */
++	keyed = wifictl_bssid_is_keyed(hdr->addr1);
++	is_eapol = false;
++	hlen = ieee80211_hdrlen(hdr->frame_control);
++	if (len >= hlen + 8) {
++		const u8 *llc = (const u8 *)hdr + hlen;
++
++		is_eapol = llc[0] == 0xaa && llc[1] == 0xaa && llc[2] == 0x03 &&
++			   llc[3] == 0x00 && llc[4] == 0x00 && llc[5] == 0x00 &&
++			   llc[6] == 0x88 && llc[7] == 0x8e;
++	}
++
++	/* Frames with no station wcid (RA = broadcast) barely occur on a BSS
++	 * AP: uplink group-DA frames arrive PTK-protected with RA = BSSID and
++	 * the client's WCID, so the protected check above already ships them
++	 * raw. Keep the keyed branch for exotic contexts (mesh/WDS). */
++	if (!status->wcid || !status->wcid->sta) {
++		if (!keyed)
++			return 0;
++	}
++
++	/* Ship protected data frames always (the keyless contract); EAPoL
++	 * only for controller-keyed BSSes. */
++	if (!ieee80211_has_protected(hdr->frame_control) && !(is_eapol && keyed))
++		return 0;
++	if (!wifictl_bssid_is_raw(hdr->addr1))
++		return 0;
 +
 +	/* Fast path: reuse the driver RX skb in place (no allocation/copy).
 +	 * The HE radiotap prefix sits in front of the 802.11 header; pull it,
@@ -209,7 +242,7 @@ index 084d9cc..5d2046d 100644
  
  		/* subsequent amsdu frames */
  		while (nskb) {
-@@ -1534,11 +1706,21 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1534,11 +1738,21 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  			nskb = nskb->next;
  			skb->next = NULL;
  
@@ -237,7 +270,7 @@ diff --git a/mt76.h b/mt76.h
 index 273f38e..aac590c 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -33,6 +33,58 @@
+@@ -33,6 +33,74 @@
  #define MT_RX_BUF_SIZE		2048
  #define MT_SKB_HEAD_LEN		256
  
@@ -251,7 +284,12 @@ index 273f38e..aac590c 100644
 +/* Comma-separated list of BSSIDs whose protected data frames use the
 + * keyless split-MAC raw-forwarding path (all other BSSes use normal
 + * mac80211/hardware crypto). */
-+extern char wifictl_raw_bssids[128];
++extern char wifictl_raw_bssids[1024];
++/* Comma-separated list of controller-keyed BSSIDs: the central controller
++ * is the authenticator and owns the keys. The AP ships EAPoL and
++ * GTK-encrypted group frames raw to the controller and holds no keys.
++ * Every keyed BSSID must also be in wifictl_raw_bssids. */
++extern char wifictl_keyed_bssids[1024];
 +
 +static inline int wifictl_hexval(char c)
 +{
@@ -261,9 +299,10 @@ index 273f38e..aac590c 100644
 +	return -1;
 +}
 +
-+static inline bool wifictl_bssid_is_raw(const u8 *addr)
++static inline bool wifictl_list_has_bssid(const char *list, const u8 *addr)
 +{
-+	const char *p = wifictl_raw_bssids;
++	const char *p = list;
++
 +	while (*p) {
 +		while (*p == ',' || *p == ' ' || *p == '\n' || *p == '\t')
 +			p++;
@@ -293,10 +332,20 @@ index 273f38e..aac590c 100644
 +	return false;
 +}
 +
++static inline bool wifictl_bssid_is_raw(const u8 *addr)
++{
++	return wifictl_list_has_bssid(wifictl_raw_bssids, addr);
++}
++
++static inline bool wifictl_bssid_is_keyed(const u8 *addr)
++{
++	return wifictl_list_has_bssid(wifictl_keyed_bssids, addr);
++}
++
  #define MT_MAX_NON_AQL_PKT	16
  #define MT_TXQ_FREE_THR		32
  
-@@ -958,6 +1010,9 @@ struct mt76_dev {
+@@ -958,6 +1026,9 @@ struct mt76_dev {
  
  	struct net_device *napi_dev;
  	struct net_device *tx_napi_dev;
@@ -332,7 +381,7 @@ index 04788db..e5139d1 100644
  	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
  	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
  	ieee80211_hw_set(hw, SUPPORTS_TX_FRAG);
-@@ -1220,6 +1226,290 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
+@@ -1220,6 +1226,308 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
  		mt7986_wmac_disable(dev);
  }
  
@@ -376,9 +425,22 @@ index 04788db..e5139d1 100644
 +	hdr = (struct ieee80211_hdr *)skb->data;
 +	if (skb->len < ieee80211_hdrlen(hdr->frame_control))
 +		goto drop;
-+	if (!ieee80211_is_data(hdr->frame_control) ||
-+	    !ieee80211_has_protected(hdr->frame_control))
++	if (!ieee80211_is_data(hdr->frame_control))
 +		goto drop;
++	if (!ieee80211_has_protected(hdr->frame_control)) {
++		/* EAPoL (M1/M3) is plaintext by definition: accept unprotected
++		 * EAPoL data frames for controller-keyed BSSes (RA = our
++		 * keyed BSSID) alongside the protected data frames the nokey
++		 * path carries. */
++		const u8 *llc = (const u8 *)hdr +
++			ieee80211_hdrlen(hdr->frame_control);
++		bool eapol = skb->len >= (u32)((const u8 *)llc - (const u8 *)hdr) + 8 &&
++			llc[0] == 0xaa && llc[1] == 0xaa && llc[2] == 0x03 &&
++			llc[6] == 0x88 && llc[7] == 0x8e;
++
++		if (!eapol || !wifictl_bssid_is_keyed(hdr->addr1))
++			goto drop;
++	}
 +
 +	rcu_read_lock();
 +	for (i = 0; i < ARRAY_SIZE(mdev->wcid_mask) && !found; i++) {
@@ -500,6 +562,9 @@ index 04788db..e5139d1 100644
 +		dev_kfree_skb(skb);
 +		return RX_HANDLER_CONSUMED;
 +	}
++	/* The gretap receive path already pulled the Ethernet header:
++	 * skb->data points at the inner 802.11 MPDU (mac_header still has the
++	 * eth header), which is exactly what xmit_frame expects. */
 +	skb->dev = dev->mt76.wifictl_netdev;
 +	mt7915_wifictl_xmit_frame(dev, skb);
 +	return RX_HANDLER_CONSUMED;
@@ -533,8 +598,10 @@ index 04788db..e5139d1 100644
 +	}
 +	name[n] = 0;
 +
-+	if (!strcmp(name, wifictl_tunnel_name))
-+		return 0;
++	/* Always clear and re-register: the named gretap device may have been
++	 * deleted and recreated (tunnel-setup teardown/reconcile) while the
++	 * name stayed the same; a name-only early return would leave the
++	 * rx_handler bound to the dead netdev. */
 +	mt7915_wifictl_tunnel_clear();
 +	if (!name[0] || !strcmp(name, "none"))
 +		return 0;
