@@ -4,3 +4,9 @@
     name: wifictl-controller
     daemon_reload: true
     state: restarted
+
+- name: Restart wifictl-ui
+  ansible.builtin.systemd_service:
+    name: wifictl-ui
+    daemon_reload: true
+    state: restarted

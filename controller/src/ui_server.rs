@@ -1,0 +1,401 @@
+//! Standalone browser-facing admin UI server (`wifictl-ui`).
+//!
+//! Runs in its own process, separate from the controller control plane. It
+//! authenticates users (local RBAC sessions; OIDC hooks), serves the static UI,
+//! and reaches the controller only through its strict-mTLS API.
+
+use crate::auth::{AuthState, AuthUser, Role, CSRF_COOKIE, SESSION_COOKIE};
+use crate::remote::RemoteController;
+use crate::{now_ms, StateStore};
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+const MAX_HEADER: usize = 64 * 1024;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
+pub struct UiServer {
+    pub store: Arc<StateStore>,
+    pub remote: Arc<RemoteController>,
+    pub auth: Arc<AuthState>,
+    pub audit_log: Option<PathBuf>,
+    pub oidc: Option<Arc<crate::oidc::OidcClient>>,
+    pub oidc_pending: std::sync::Mutex<HashMap<String, u64>>,
+}
+
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub peer: String,
+}
+
+fn security_headers() -> Vec<(String, String)> {
+    vec![
+        ("X-Content-Type-Options".into(), "nosniff".into()),
+        ("X-Frame-Options".into(), "DENY".into()),
+        ("Referrer-Policy".into(), "no-referrer".into()),
+        ("Content-Security-Policy".into(), "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'".into()),
+        ("Cache-Control".into(), "no-store".into()),
+    ]
+}
+
+pub fn http_response(status: &str, content_type: &str, body: &[u8], extra: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 512);
+    out.extend_from_slice(
+        format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len()).as_bytes()
+    );
+    for (k, v) in security_headers() {
+        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    for (k, v) in extra {
+        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+fn json_response(status: &str, body: &serde_json::Value, extra: &[(String, String)]) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    http_response(status, "application/json", &bytes, extra)
+}
+fn error_json(status: &str, msg: impl Into<String>) -> Vec<u8> {
+    json_response(status, &serde_json::json!({"error": msg.into()}), &[])
+}
+
+fn parse_cookies(header: Option<&String>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(h) = header else { return out };
+    for part in h.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            out.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+pub async fn read_request<R: AsyncReadExt + Unpin>(stream: &mut R, peer: String) -> Result<HttpRequest, String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos; }
+        if buf.len() >= MAX_HEADER { return Err("header too large".into()); }
+        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        if n == 0 { return Err("unexpected eof".into()); }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let header = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header.split("\r\n");
+    let first = lines.next().ok_or("empty request")?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next().ok_or("missing method")?.to_string();
+    let path = parts.next().ok_or("missing path")?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    if content_length > MAX_BODY { return Err("body too large".into()); }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        if n == 0 { return Err("unexpected eof in body".into()); }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Ok(HttpRequest { method, path, headers, body, peer })
+}
+
+fn cookie_header(name: &str, value: &str, max_age: u64, http_only: bool) -> (String, String) {
+    let mut v = format!("{name}={value}; Path=/; Secure; SameSite=Strict; Max-Age={max_age}");
+    if http_only { v.push_str("; HttpOnly"); }
+    ("Set-Cookie".into(), v)
+}
+
+fn clear_cookie(name: &str, http_only: bool) -> (String, String) {
+    cookie_header(name, "", 0, http_only)
+}
+
+fn session_of(req: &HttpRequest, auth: &AuthState) -> Option<crate::auth::Session> {
+    let cookies = parse_cookies(req.headers.get("cookie"));
+    auth.decode_session(cookies.get(SESSION_COOKIE)?)
+}
+
+impl UiServer {
+    fn audit(&self, req: &HttpRequest, actor: &str, status: &str, detail: &str) {
+        let line = format!("{} peer={} actor={} {} {} -> {} {}\n", now_ms(), req.peer, actor, req.method, req.path, status, detail);
+        if let Some(path) = &self.audit_log {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(line.as_bytes());
+                return;
+            }
+        }
+        eprintln!("audit: {}", line.trim_end());
+    }
+
+    async fn handle(&self, req: HttpRequest) -> Vec<u8> {
+        let (path_only, _) = match req.path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (req.path.as_str(), None),
+        };
+        let cookies = parse_cookies(req.headers.get("cookie"));
+        let session = session_of(&req, &self.auth);
+
+        if req.method == "GET" && (path_only == "/ui" || path_only == "/ui/" || path_only == "/") {
+            return http_response("200 OK", "text/html; charset=utf-8", include_bytes!("ui.html"), &[]);
+        }
+        if req.method == "GET" && path_only == "/v1/ui/auth-info" {
+            return json_response("200 OK", &serde_json::json!({
+                "local": true,
+                "oidc": self.oidc.is_some(),
+                "oidc_login": "/v1/ui/oidc/login",
+            }), &[]);
+        }
+        if req.method == "GET" && path_only == "/v1/ui/oidc/login" {
+            let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
+            let mut state_b = [0u8; 16];
+            let mut nonce_b = [0u8; 16];
+            let rng = ring::rand::SystemRandom::new();
+            use ring::rand::SecureRandom;
+            if rng.fill(&mut state_b).is_err() || rng.fill(&mut nonce_b).is_err() {
+                return error_json("500 Internal Server Error", "rng failed");
+            }
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let state = hex(&state_b);
+            let nonce = hex(&nonce_b);
+            {
+                let mut p = self.oidc_pending.lock().unwrap();
+                let now = now_ms();
+                p.retain(|_, exp| *exp > now);
+                p.insert(state.clone(), now + 300_000);
+            }
+            match oidc.authorization_url(&state, &nonce).await {
+                Ok(url) => return http_response("302 Found", "text/plain", b"", &[("Location".into(), url)]),
+                Err(e) => {
+                    self.audit(&req, "-", "502 Bad Gateway", &format!("oidc discovery: {e}"));
+                    return error_json("502 Bad Gateway", e);
+                }
+            }
+        }
+        if req.method == "GET" && path_only == "/v1/ui/oidc/callback" {
+            let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
+            let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut code = None;
+            let mut state = None;
+            for part in query.split('&') {
+                if let Some((k, v)) = part.split_once('=') {
+                    let v = crate::ui::percent_decode_public(v);
+                    match k {
+                        "code" => code = Some(v),
+                        "state" => state = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            let Some(state) = state else { return error_json("400 Bad Request", "missing state"); };
+            let valid = {
+                let mut p = self.oidc_pending.lock().unwrap();
+                let now = now_ms();
+                p.retain(|_, exp| *exp > now);
+                p.remove(&state).is_some()
+            };
+            if !valid { return error_json("400 Bad Request", "invalid or expired state"); }
+            let Some(code) = code else { return error_json("400 Bad Request", "missing code"); };
+            match oidc.exchange(&code).await {
+                Ok(id) => {
+                    let user = AuthUser { username: id.username.clone(), role: id.role };
+                    let Ok(sess) = self.auth.create_session(&user) else { return error_json("500 Internal Server Error", "session failed"); };
+                    let token = self.auth.encode_session(&sess);
+                    let max_age = self.auth.session_ttl_ms / 1000;
+                    let cookies = vec![
+                        cookie_header(SESSION_COOKIE, &token, max_age, true),
+                        cookie_header(CSRF_COOKIE, &sess.csrf, max_age, false),
+                    ];
+                    self.audit(&req, &id.username, "302 Found", "oidc login");
+                    return http_response("302 Found", "text/plain", b"", &[("Location".into(), "/ui".into()), cookies[0].clone(), cookies[1].clone()]);
+                }
+                Err(e) => {
+                    self.audit(&req, "-", "502 Bad Gateway", &format!("oidc exchange: {e}"));
+                    return error_json("502 Bad Gateway", e);
+                }
+            }
+        }
+        if req.method == "POST" && path_only == "/v1/ui/login" {
+            #[derive(serde::Deserialize)]
+            struct Login { username: String, password: String }
+            let login: Login = match serde_json::from_slice(&req.body) {
+                Ok(l) => l,
+                Err(e) => return error_json("400 Bad Request", e.to_string()),
+            };
+            let Some(user) = self.auth.authenticate(&login.username, &login.password) else {
+                self.audit(&req, &login.username, "401 Unauthorized", "login failed");
+                return error_json("401 Unauthorized", "invalid credentials");
+            };
+            let Ok(sess) = self.auth.create_session(&user) else {
+                return error_json("500 Internal Server Error", "session creation failed");
+            };
+            let token = self.auth.encode_session(&sess);
+            let max_age = self.auth.session_ttl_ms / 1000;
+            let cookies = vec![
+                cookie_header(SESSION_COOKIE, &token, max_age, true),
+                cookie_header(CSRF_COOKIE, &sess.csrf, max_age, false),
+            ];
+            self.audit(&req, &user.username, "200 OK", "login");
+            return json_response("200 OK", &serde_json::json!({"ok": true, "username": user.username, "role": user.role.as_str(), "csrf": sess.csrf}), &cookies);
+        }
+        if req.method == "POST" && path_only == "/v1/ui/logout" {
+            let actor = session.as_ref().map(|s| s.username.as_str()).unwrap_or("-");
+            if let Some(s) = &session {
+                if !self.auth.csrf_ok(s, req.headers.get("x-csrf-token").map(|x| x.as_str())) {
+                    return error_json("403 Forbidden", "CSRF token required");
+                }
+            }
+            self.audit(&req, actor, "200 OK", "logout");
+            let cookies = vec![clear_cookie(SESSION_COOKIE, true), clear_cookie(CSRF_COOKIE, false)];
+            return json_response("200 OK", &serde_json::json!({"ok": true}), &cookies);
+        }
+        if req.method == "GET" && path_only == "/v1/ui/me" {
+            let Some(s) = session else { return error_json("401 Unauthorized", "login required"); };
+            return json_response("200 OK", &serde_json::json!({
+                "username": s.username, "role": s.role.as_str(), "csrf": s.csrf,
+            }), &[]);
+        }
+        // Everything else under /v1/ui requires an authenticated session.
+        if !path_only.starts_with("/v1/ui/") {
+            return error_json("404 Not Found", "not found");
+        }
+        let Some(sess) = session else {
+            return error_json("401 Unauthorized", "login required");
+        };
+        let mutating = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        if mutating {
+            if !sess.role.can_write() {
+                self.audit(&req, &sess.username, "403 Forbidden", "role cannot write");
+                return error_json("403 Forbidden", "operator or admin role required");
+            }
+            if !self.auth.csrf_ok(&sess, req.headers.get("x-csrf-token").map(|x| x.as_str())) {
+                self.audit(&req, &sess.username, "403 Forbidden", "csrf");
+                return error_json("403 Forbidden", "CSRF token required");
+            }
+            if path_only == "/v1/ui/rf/apply" {
+                let commit = serde_json::from_slice::<serde_json::Value>(&req.body)
+                    .ok()
+                    .and_then(|v| v.get("commit").and_then(|c| c.as_bool()))
+                    .unwrap_or(false);
+                if commit && !sess.role.can_commit() {
+                    self.audit(&req, &sess.username, "403 Forbidden", "commit requires admin");
+                    return error_json("403 Forbidden", "admin role required to commit");
+                }
+            }
+        }
+        let backend = crate::ui::UiBackend::Remote { store: &self.store, client: &self.remote };
+        let resp = crate::ui::route_ui(&backend, &req.method, &req.path, &req.body).await;
+        let status = String::from_utf8_lossy(&resp).lines().next().unwrap_or("HTTP/1.1 500").to_string();
+        let status = status.strip_prefix("HTTP/1.1 ").unwrap_or(&status).to_string();
+        let detail = if mutating { "mutation" } else { "" };
+        self.audit(&req, &sess.username, &status, detail);
+        resp
+    }
+}
+
+pub async fn run_ui_server(
+    addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    server: Arc<UiServer>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (tcp, peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let server = server.clone();
+        tokio::spawn(async move {
+            let Ok(mut tls) = acceptor.accept(tcp).await else { return; };
+            let req = match read_request(&mut tls, peer.ip().to_string()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let resp = error_json("400 Bad Request", e);
+                    let _ = tls.write_all(&resp).await;
+                    return;
+                }
+            };
+            let resp = server.handle(req).await;
+            let _ = tls.write_all(&resp).await;
+            let _ = tls.flush().await;
+            let _ = tls.shutdown().await;
+        });
+    }
+}
+
+/// Sync the UI process's read cache from the controller state snapshot.
+pub async fn sync_loop(store: Arc<StateStore>, remote: Arc<RemoteController>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        match remote.json("GET", "/v1/state/snapshot", None).await {
+            Ok(v) => {
+                if let Some(arr) = v.get("updates").and_then(|u| u.as_array()) {
+                    for u in arr {
+                        if let Ok(update) = serde_json::from_value::<crate::StateUpdate>(u.clone()) {
+                            store.apply_remote(update);
+                        }
+                    }
+                }
+            }
+            Err(e) => eprintln!("ui state sync error: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{hash_password, User};
+
+    fn auth() -> Arc<AuthState> {
+        let hash = hash_password("pw").unwrap();
+        Arc::new(AuthState::new(vec![
+            User { username: "admin".into(), password_hash: hash.clone(), role: "admin".into(), disabled: false },
+            User { username: "viewer".into(), password_hash: hash, role: "viewer".into(), disabled: false },
+        ], vec![9u8; 32], 60_000).unwrap())
+    }
+
+    #[test]
+    fn cookies_and_security_headers_are_parsed_and_emitted() {
+        let c = parse_cookies(Some(&"a=1; wifictl_session=abc".to_string()));
+        assert_eq!(c.get("a").map(String::as_str), Some("1"));
+        assert_eq!(c.get("wifictl_session").map(String::as_str), Some("abc"));
+        let resp = http_response("200 OK", "text/plain", b"ok", &[]);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("Content-Security-Policy:"));
+        assert!(text.contains("X-Frame-Options: DENY"));
+        assert!(text.contains("X-Content-Type-Options: nosniff"));
+    }
+
+    #[test]
+    fn login_cookie_is_http_only_and_csrf_is_readable() {
+        let (k, v) = cookie_header(SESSION_COOKIE, "tok", 60, true);
+        assert_eq!(k, "Set-Cookie");
+        assert!(v.contains("HttpOnly"));
+        assert!(v.contains("SameSite=Strict"));
+        let (_, cv) = cookie_header(CSRF_COOKIE, "csrf", 60, false);
+        assert!(!cv.contains("HttpOnly"));
+    }
+
+    #[test]
+    fn role_helpers_and_auth_reject_bad_credentials() {
+        let a = auth();
+        assert!(a.authenticate("admin", "pw").is_some());
+        assert!(a.authenticate("viewer", "bad").is_none());
+        assert_eq!(Role::parse("admin").unwrap(), Role::Admin);
+        assert!(!Role::Viewer.can_write());
+    }
+}

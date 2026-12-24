@@ -1,0 +1,259 @@
+//! Web UI authentication primitives: local break-glass accounts with PBKDF2
+//! password hashes, HMAC-signed stateless sessions, CSRF tokens and RBAC.
+
+use ring::constant_time::verify_slices_are_equal;
+use ring::hmac;
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SESSION_COOKIE: &str = "wifictl_session";
+pub const CSRF_COOKIE: &str = "wifictl_csrf";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "viewer" | "readonly" | "read-only" => Ok(Role::Viewer),
+            "operator" | "editor" => Ok(Role::Operator),
+            "admin" | "administrator" => Ok(Role::Admin),
+            other => Err(format!("unknown role '{other}'")),
+        }
+    }
+    pub fn can_write(&self) -> bool {
+        matches!(self, Role::Operator | Role::Admin)
+    }
+    pub fn can_commit(&self) -> bool {
+        matches!(self, Role::Admin)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub username: String,
+    pub password_hash: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+fn default_role() -> String { "viewer".into() }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UsersFile {
+    #[serde(default)]
+    pub users: Vec<User>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub username: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub username: String,
+    pub role: Role,
+    pub expires_ms: u64,
+    pub csrf: String,
+}
+
+pub struct AuthState {
+    users: HashMap<String, User>,
+    secret: Vec<u8>,
+    pub session_ttl_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes { s.push_str(&format!("{:02x}", b)); }
+    s
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 { return Err("odd hex length".into()); }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        out.push(u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "bad hex")?);
+    }
+    Ok(out)
+}
+
+const PBKDF2_ITERATIONS: u32 = 100_000;
+
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    rng.fill(&mut salt).map_err(|_| "rng failed")?;
+    let mut out = [0u8; 32];
+    let iters = NonZeroU32::new(PBKDF2_ITERATIONS).unwrap();
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &mut out);
+    Ok(format!("pbkdf2-sha256${PBKDF2_ITERATIONS}${}${}", hex_encode(&salt), hex_encode(&out)))
+}
+
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    let parts: Vec<&str> = encoded.split('$').collect();
+    if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
+    let Ok(iters) = parts[1].parse::<u32>() else { return false };
+    let Some(iters) = NonZeroU32::new(iters) else { return false };
+    let Ok(salt) = hex_decode(parts[2]) else { return false };
+    let Ok(expected) = hex_decode(parts[3]) else { return false };
+    let mut got = vec![0u8; expected.len()];
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &mut got);
+    verify_slices_are_equal(&got, &expected).is_ok()
+}
+
+pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("users file {}: {e}", path.display()))?;
+    let parsed: UsersFile = toml::from_str(&text).map_err(|e| format!("users file parse: {e}"))?;
+    for u in &parsed.users {
+        if u.username.trim().is_empty() || !u.username.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+            return Err(format!("invalid username '{}'", u.username));
+        }
+        Role::parse(&u.role)?;
+        if !u.password_hash.starts_with("pbkdf2-sha256$") {
+            return Err(format!("user '{}': password_hash must be pbkdf2-sha256$...", u.username));
+        }
+    }
+    Ok(parsed.users)
+}
+
+impl AuthState {
+    pub fn new(users: Vec<User>, secret: Vec<u8>, session_ttl_ms: u64) -> Result<Self, String> {
+        if secret.len() < 32 {
+            return Err("session_secret must be at least 32 bytes".into());
+        }
+        let mut map = HashMap::new();
+        for u in users {
+            if map.insert(u.username.clone(), u).is_some() {
+                return Err("duplicate UI username".into());
+            }
+        }
+        Ok(Self { users: map, secret, session_ttl_ms })
+    }
+
+    pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthUser> {
+        let user = self.users.get(username)?;
+        if user.disabled { return None; }
+        if !verify_password(password, &user.password_hash) { return None; }
+        let role = Role::parse(&user.role).ok()?;
+        Some(AuthUser { username: user.username.clone(), role })
+    }
+
+    fn sign(&self, data: &str) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
+        let tag = hmac::sign(&key, data.as_bytes());
+        hex_encode(tag.as_ref())
+    }
+
+    pub fn create_session(&self, user: &AuthUser) -> Result<Session, String> {
+        let rng = SystemRandom::new();
+        let mut nonce = [0u8; 16];
+        rng.fill(&mut nonce).map_err(|_| "rng failed")?;
+        let expires_ms = now_ms().saturating_add(self.session_ttl_ms);
+        let csrf = hex_encode(&nonce);
+        Ok(Session { username: user.username.clone(), role: user.role, expires_ms, csrf })
+    }
+
+    pub fn encode_session(&self, s: &Session) -> String {
+        let payload = format!("v1.{}.{}.{}.{}", s.username, s.role.as_str(), s.expires_ms, s.csrf);
+        let sig = self.sign(&payload);
+        format!("{payload}.{sig}")
+    }
+
+    pub fn decode_session(&self, token: &str) -> Option<Session> {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 6 || parts[0] != "v1" { return None; }
+        let payload = parts[..5].join(".");
+        let expected = self.sign(&payload);
+        if verify_slices_are_equal(expected.as_bytes(), parts[5].as_bytes()).is_err() { return None; }
+        let expires_ms: u64 = parts[3].parse().ok()?;
+        if expires_ms <= now_ms() { return None; }
+        let role = Role::parse(parts[2]).ok()?;
+        Some(Session {
+            username: parts[1].to_string(),
+            role,
+            expires_ms,
+            csrf: parts[4].to_string(),
+        })
+    }
+
+    pub fn csrf_ok(&self, session: &Session, header: Option<&str>) -> bool {
+        let Some(h) = header else { return false; };
+        !session.csrf.is_empty() && verify_slices_are_equal(session.csrf.as_bytes(), h.as_bytes()).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AuthState {
+        let hash = hash_password("correct horse").unwrap();
+        let users = vec![
+            User { username: "admin".into(), password_hash: hash, role: "admin".into(), disabled: false },
+        ];
+        AuthState::new(users, vec![7u8; 32], 60_000).unwrap()
+    }
+
+    #[test]
+    fn password_hash_verifies_and_rejects_wrong_password() {
+        let h = hash_password("secret").unwrap();
+        assert!(verify_password("secret", &h));
+        assert!(!verify_password("wrong", &h));
+        assert!(!verify_password("secret", "plaintext"));
+    }
+
+    #[test]
+    fn session_is_signed_expiring_and_csrf_checked() {
+        let auth = state();
+        let user = auth.authenticate("admin", "correct horse").unwrap();
+        assert_eq!(user.role, Role::Admin);
+        assert!(auth.authenticate("admin", "bad").is_none());
+        let s = auth.create_session(&user).unwrap();
+        let token = auth.encode_session(&s);
+        let decoded = auth.decode_session(&token).unwrap();
+        assert_eq!(decoded.username, "admin");
+        assert_eq!(decoded.role, Role::Admin);
+        assert!(auth.csrf_ok(&decoded, Some(&decoded.csrf)));
+        assert!(!auth.csrf_ok(&decoded, Some("wrong")));
+        assert!(!auth.csrf_ok(&decoded, None));
+        let mut tampered = token.clone();
+        tampered.push('0');
+        assert!(auth.decode_session(&tampered).is_none());
+        let mut expired = s.clone();
+        expired.expires_ms = 0;
+        let expired_token = auth.encode_session(&expired);
+        assert!(auth.decode_session(&expired_token).is_none());
+    }
+
+    #[test]
+    fn roles_are_ordered_for_rbac() {
+        assert!(Role::Admin.can_write() && Role::Admin.can_commit());
+        assert!(Role::Operator.can_write() && !Role::Operator.can_commit());
+        assert!(!Role::Viewer.can_write());
+        assert!(Role::Admin > Role::Operator && Role::Operator > Role::Viewer);
+    }
+}

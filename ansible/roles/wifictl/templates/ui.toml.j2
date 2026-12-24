@@ -1,0 +1,18 @@
+listen = "[::]:7445"
+cert = "/etc/wifictl/pki/controller.crt"
+key = "/etc/wifictl/pki/controller.key"
+controller_url = "https://{{ wifictl_ip }}:7444"
+controller_cert = "/etc/wifictl/pki/controller.crt"
+controller_key = "/etc/wifictl/pki/controller.key"
+controller_ca = "/etc/wifictl/pki/ca.crt"
+clickhouse_url = "http://[::1]:8123"
+users_file = "/etc/wifictl/ui-users.toml"
+session_secret_file = "/etc/wifictl/ui-session-secret"
+session_ttl_s = 28800
+audit_log = "/var/log/wifictl/ui-audit.log"
+{% if wifictl_oidc_issuer is defined and wifictl_oidc_issuer %}
+oidc_issuer = "{{ wifictl_oidc_issuer }}"
+oidc_client_id = "{{ wifictl_oidc_client_id }}"
+oidc_client_secret = "{{ wifictl_oidc_client_secret }}"
+oidc_redirect_uri = "{{ wifictl_oidc_redirect_uri }}"
+{% endif %}

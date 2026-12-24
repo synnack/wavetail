@@ -199,6 +199,10 @@ pub struct DashboardData {
     pub aps_warning: usize,
     pub aps_offline: usize,
     pub clients_total: usize,
+    pub bandwidth_rx_bps: f64,
+    pub bandwidth_tx_bps: f64,
+    pub bandwidth_total_bps: f64,
+    pub bandwidth_window_s: u64,
     pub clients_2g: usize,
     pub clients_5g: usize,
     pub clients_6g: usize,
@@ -208,6 +212,7 @@ pub struct DashboardData {
     pub ap_status_pie: Vec<PieSlice>,
     pub ap_status: Vec<ApStatusRow>,
     pub top_aps_by_clients: Vec<TopAp>,
+    pub top_aps_by_bandwidth: Vec<TopAp>,
     pub top_aps_by_airtime: Vec<TopAp>,
     pub top_aps_by_noise: Vec<TopAp>,
     pub top_channels_by_airtime: Vec<TopChannel>,
@@ -349,6 +354,62 @@ fn series_query(metric: &str, range_s: u64) -> String {
     )
 }
 
+#[derive(Debug, Clone)]
+struct BandwidthRow {
+    host: String,
+    metric: String,
+    first: f64,
+    last: f64,
+    dt_s: f64,
+}
+
+fn bandwidth_query() -> String {
+    "SELECT host, labels['station'] AS station, metric, \
+        argMin(value, ts) AS first_v, argMax(value, ts) AS last_v, \
+        dateDiff('second', min(ts), max(ts)) AS dt \
+     FROM wifictl.otlp_metrics \
+     WHERE ts > now() - INTERVAL 180 SECOND \
+       AND metric IN ('wlan_station_rx_bytes','wlan_station_tx_bytes') \
+     GROUP BY host, station, metric \
+     HAVING dt > 0 AND last_v >= first_v \
+     LIMIT 5000 FORMAT JSONEachRow".to_string()
+}
+
+fn parse_bandwidth_rows(text: &str) -> Result<Vec<BandwidthRow>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("bandwidth row: {e}"))?;
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let metric = v.get("metric").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let first = as_f64(&v, "first_v").unwrap_or(0.0);
+        let last = as_f64(&v, "last_v").unwrap_or(0.0);
+        let dt_s = as_f64(&v, "dt").unwrap_or(0.0);
+        if host.is_empty() || metric.is_empty() || dt_s <= 0.0 { continue; }
+        out.push(BandwidthRow { host, metric, first, last, dt_s });
+    }
+    Ok(out)
+}
+
+fn bandwidth_rates(rows: &[BandwidthRow]) -> (f64, f64, Vec<TopAp>) {
+    let mut rx = 0.0;
+    let mut tx = 0.0;
+    let mut by_ap: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for r in rows {
+        let bps = ((r.last - r.first).max(0.0) * 8.0) / r.dt_s;
+        if !bps.is_finite() { continue; }
+        if r.metric.ends_with("rx_bytes") { rx += bps; } else if r.metric.ends_with("tx_bytes") { tx += bps; }
+        *by_ap.entry(r.host.clone()).or_default() += bps;
+    }
+    let mut top: Vec<TopAp> = by_ap.into_iter().map(|(ap, value)| TopAp {
+        ap, value, device: None, channel: None, band: None, noise_dbm: None,
+    }).collect();
+    top.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
+    top.truncate(10);
+    (rx, tx, top)
+}
+
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -415,6 +476,10 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         aps_warning: warning,
         aps_offline: offline,
         clients_total: ov.clients_total,
+        bandwidth_rx_bps: 0.0,
+        bandwidth_tx_bps: 0.0,
+        bandwidth_total_bps: 0.0,
+        bandwidth_window_s: 180,
         clients_2g: ov.clients_2g,
         clients_5g: ov.clients_5g,
         clients_6g: ov.clients_6g,
@@ -428,6 +493,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
             value: a["total_clients"].as_u64().unwrap_or(0) as f64,
             device: None, channel: None, band: None, noise_dbm: None,
         }).collect(),
+        top_aps_by_bandwidth: Vec::new(),
         top_aps_by_airtime: Vec::new(),
         top_aps_by_noise: Vec::new(),
         top_channels_by_airtime: Vec::new(),
@@ -468,6 +534,19 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
             Err(e) => out.telemetry_error = Some(e),
         },
         Err(e) => out.telemetry_error = Some(e),
+    }
+    match crate::persist::clickhouse_post(&url, &bandwidth_query()).await {
+        Ok(text) => match parse_bandwidth_rows(&text) {
+            Ok(rows) => {
+                let (rx, tx, top) = bandwidth_rates(&rows);
+                out.bandwidth_rx_bps = rx;
+                out.bandwidth_tx_bps = tx;
+                out.bandwidth_total_bps = rx + tx;
+                out.top_aps_by_bandwidth = top;
+            }
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
     }
     match crate::persist::clickhouse_post(&url, &series_query("wlan_bss_airtime_utilization", range)).await {
         Ok(text) => match parse_time_series_rows(&text) {
@@ -773,6 +852,22 @@ mod tests {
         assert_eq!(pts[1].tx_bps, Some(8_000.0));
         assert_eq!(pts[1].signal_dbm, Some(-57.0));
         assert_eq!(pts[1].expected_bps, Some(123_000_000.0));
+    }
+
+    #[test]
+    fn bandwidth_totals_from_counter_deltas() {
+        let rows = r#"{"host":"ap1","metric":"wlan_station_rx_bytes","first_v":1000,"last_v":4000,"dt":1}
+{"host":"ap1","metric":"wlan_station_tx_bytes","first_v":500,"last_v":1500,"dt":1}
+{"host":"ap2","metric":"wlan_station_rx_bytes","first_v":0,"last_v":1000,"dt":2}"#;
+        let parsed = parse_bandwidth_rows(rows).unwrap();
+        assert_eq!(parsed.len(), 3);
+        let (rx, tx, top) = bandwidth_rates(&parsed);
+        // rx: 3000*8/1 + 1000*8/2 = 24000 + 4000 = 28000; tx: 1000*8/1 = 8000
+        assert!((rx - 28000.0).abs() < 1e-6);
+        assert!((tx - 8000.0).abs() < 1e-6);
+        assert_eq!(top[0].ap, "ap1");
+        assert!((top[0].value - 32000.0).abs() < 1e-6);
+        assert!(bandwidth_query().contains("wlan_station_rx_bytes"));
     }
 
     #[test]

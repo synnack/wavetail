@@ -937,10 +937,6 @@ async fn handle_conn(
                 }
             }
         }
-        Ok((method, path, body)) if path == "/ui" || path == "/ui/" || path.starts_with("/v1/ui") => (
-            crate::ui::route_ui(&store, &config, &method, &path, &body, is_admin).await,
-            false,
-        ),
         Ok((method, path, body)) if path.starts_with("/v1/config") => {
             let resp = route_config(&config, &method, &path, &body, is_admin, cn.as_deref()).await;
             let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");

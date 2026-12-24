@@ -78,29 +78,34 @@ pub fn server_config(
     Ok(Arc::new(cfg))
 }
 
-/// TLS server config for the admin/API listener: verifies a client cert when
-/// one is presented, but permits unauthenticated connections so the browser
-/// UI can be opened without installing a controller certificate. Routes that
-/// need an admin or AP identity still check the peer certificate themselves.
-pub fn api_server_config(
+/// TLS server config for the separate browser-facing UI service. The UI
+/// authenticates users itself (session/OIDC); browser TLS only needs the
+/// server certificate.
+pub fn ui_server_config(
     cert: &Path,
     key: &Path,
-    ca: &Path,
 ) -> Result<Arc<ServerConfig>, String> {
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
-    let roots = Arc::new(load_roots(ca)?);
     let provider = Arc::new(default_provider());
-    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| format!("client verifier: {e}"))?;
     let cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("server protocol versions: {e}"))?
-        .with_client_cert_verifier(verifier)
+        .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("server cert: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+/// Public TLS client config (no client certificate) for OIDC endpoints.
+pub fn public_client_config(ca: &Path) -> Result<Arc<ClientConfig>, String> {
+    let roots = load_roots(ca)?;
+    let provider = Arc::new(default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("client protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
@@ -450,7 +455,7 @@ mod tests {
     async fn api_tls_accepts_client_without_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
-        let server_cfg = api_server_config(&cert, &key, &ca).unwrap();
+        let server_cfg = ui_server_config(&cert, &key).unwrap();
         let acceptor = TlsAcceptor::from(server_cfg);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -476,6 +481,40 @@ mod tests {
         tls.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_tls_requires_client_certificate() {
+        let tmp = tempfile_dir();
+        let (ca, cert, key) = test_certs(&tmp);
+        let server_cfg = server_config(&cert, &key, &ca).unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 4];
+            let _ = tls.read_exact(&mut buf).await;
+        });
+        let roots = load_roots(&ca).unwrap();
+        let provider = Arc::new(default_provider());
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let result = async {
+            let mut tls = connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await?;
+            tls.write_all(b"ping").await?;
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await?;
+            Ok::<(), std::io::Error>(())
+        }.await;
+        assert!(result.is_err(), "strict mTLS listener must reject a client with no certificate");
+        let _ = srv.await;
     }
 
     #[tokio::test]

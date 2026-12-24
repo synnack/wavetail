@@ -80,3 +80,85 @@
     daemon_reload: true
     enabled: true
     state: started
+
+- name: Install wifictl-ui binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wifictl-ui"
+    dest: /usr/local/bin/wifictl-ui
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wifictl-ui
+
+- name: Write wifictl-ui config
+  ansible.builtin.template:
+    src: ui.toml.j2
+    dest: /etc/wifictl/ui.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wifictl-ui
+
+- name: Write wifictl-ui users
+  ansible.builtin.template:
+    src: ui-users.toml.j2
+    dest: /etc/wifictl/ui-users.toml
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart wifictl-ui
+
+- name: Ensure wifictl-ui session secret exists
+  ansible.builtin.shell:
+    cmd: umask 077; [ -s /etc/wifictl/ui-session-secret ] || openssl rand -hex 32 > /etc/wifictl/ui-session-secret
+  args:
+    creates: /etc/wifictl/ui-session-secret
+
+- name: Secure wifictl-ui session secret
+  ansible.builtin.file:
+    path: /etc/wifictl/ui-session-secret
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart wifictl-ui
+
+- name: Create wifictl-ui log directory
+  ansible.builtin.file:
+    path: /var/log/wifictl
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install wifictl-ui systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/wifictl-ui.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=wifictl browser admin UI
+      After=network-online.target wifictl-controller.service
+      Wants=network-online.target wifictl-controller.service
+
+      [Service]
+      ExecStart=/usr/local/bin/wifictl-ui --config /etc/wifictl/ui.toml
+      Restart=on-failure
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      ReadWritePaths=/var/log/wifictl
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart wifictl-ui
+
+- name: Enable and start wifictl-ui service
+  ansible.builtin.systemd_service:
+    name: wifictl-ui
+    daemon_reload: true
+    enabled: true
+    state: started

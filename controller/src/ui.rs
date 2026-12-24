@@ -5,10 +5,137 @@
 //! certificate.
 
 use crate::config::ConfigManager;
+use crate::remote::RemoteController;
 use crate::rf::{self, ApPlacement, ApRfInput, Floorplan, Material, Wall, WallProfile};
 use crate::{now_ms, StateKey, StateStore};
 use serde::Deserialize;
 use std::collections::HashMap;
+
+pub enum UiBackend<'a> {
+    Local { store: &'a StateStore, config: &'a ConfigManager },
+    Remote { store: &'a StateStore, client: &'a RemoteController },
+}
+
+impl<'a> UiBackend<'a> {
+    pub fn store(&self) -> &StateStore {
+        match self { UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => store }
+    }
+    async fn sync_remote(&self) -> Result<(), String> {
+        if let UiBackend::Remote { store, client } = self {
+            let v = client.json("GET", "/v1/state/snapshot", None).await?;
+            if let Some(arr) = v.get("updates").and_then(|u| u.as_array()) {
+                for u in arr {
+                    if let Ok(update) = serde_json::from_value::<crate::StateUpdate>(u.clone()) {
+                        store.apply_remote(update);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn set_state(&self, client: String, field: &str, value: serde_json::Value, ttl_ms: Option<u64>) -> Result<(), String> {
+        match self {
+            UiBackend::Local { store, .. } => {
+                let expires = ttl_ms.map(|t| now_ms().saturating_add(t));
+                store.set_local(StateKey::UserField { client, field: field.into() }, value, expires);
+                Ok(())
+            }
+            UiBackend::Remote { client: rc, .. } => {
+                let body = serde_json::json!({
+                    "key": {"kind": "user_field", "client": client, "field": field},
+                    "value": value,
+                    "ttl_ms": ttl_ms,
+                });
+                rc.json("POST", "/v1/state/set", Some(&body)).await?;
+                self.sync_remote().await
+            }
+        }
+    }
+    async fn clear_state(&self, client: String, field: &str) -> Result<(), String> {
+        match self {
+            UiBackend::Local { store, .. } => {
+                store.set_local(
+                    StateKey::UserField { client, field: field.into() },
+                    serde_json::Value::Null,
+                    Some(now_ms()),
+                );
+                Ok(())
+            }
+            UiBackend::Remote { .. } => self.set_state(client, field, serde_json::Value::Null, Some(0)).await,
+        }
+    }
+    async fn active_text(&self) -> Result<Option<String>, String> {
+        match self {
+            UiBackend::Local { config, .. } => Ok(config.active_text()),
+            UiBackend::Remote { client, .. } => {
+                let v = client.json("GET", "/v1/config/active", None).await?;
+                Ok(v.get("config").and_then(|c| c.as_str()).map(String::from))
+            }
+        }
+    }
+    async fn candidate_text(&self) -> Result<Option<String>, String> {
+        match self {
+            UiBackend::Local { config, .. } => Ok(config.candidate_text()),
+            UiBackend::Remote { client, .. } => {
+                let v = client.json("GET", "/v1/config/candidate", None).await?;
+                Ok(v.get("config").and_then(|c| c.as_str()).map(String::from))
+            }
+        }
+    }
+    async fn set_path(&self, path: &str, value: &str) -> Result<(), String> {
+        match self {
+            UiBackend::Local { config, .. } => config.set_path(path, value).map(|_| ()),
+            UiBackend::Remote { client, .. } => {
+                let body = serde_json::json!({"path": path, "value": value});
+                client.json("POST", "/v1/config/set", Some(&body)).await.map(|_| ())
+            }
+        }
+    }
+    async fn check_candidate(&self) -> Result<(), String> {
+        match self {
+            UiBackend::Local { config, .. } => config.check_candidate().map(|_| ()),
+            UiBackend::Remote { client, .. } => {
+                let body = serde_json::json!({"check_only": true});
+                client.json("POST", "/v1/config/commit", Some(&body)).await.map(|_| ())
+            }
+        }
+    }
+    async fn commit(&self, actor: &str, comment: Option<&str>) -> Result<(), String> {
+        match self {
+            UiBackend::Local { config, .. } => config.commit(actor, comment, None).map(|_| ()),
+            UiBackend::Remote { client, .. } => {
+                let body = serde_json::json!({"comment": comment});
+                client.json("POST", "/v1/config/commit", Some(&body)).await.map(|_| ())
+            }
+        }
+    }
+    async fn compare(&self) -> Result<String, String> {
+        match self {
+            UiBackend::Local { config, .. } => config.compare(),
+            UiBackend::Remote { client, .. } => {
+                let v = client.json("GET", "/v1/config/compare", None).await?;
+                Ok(v.get("diff").and_then(|d| d.as_str()).unwrap_or("").to_string())
+            }
+        }
+    }
+    async fn load_override(&self, text: &str) -> Result<(), String> {
+        match self {
+            UiBackend::Local { config, .. } => config.load_override(text),
+            UiBackend::Remote { client, .. } => {
+                let body = serde_json::json!({"mode": "override", "text": text});
+                client.json("POST", "/v1/config/load", Some(&body)).await.map(|_| ())
+            }
+        }
+    }
+    async fn discard(&self) {
+        match self {
+            UiBackend::Local { config, .. } => config.discard(),
+            UiBackend::Remote { client, .. } => {
+                let _ = client.json("POST", "/v1/config/discard", Some(&serde_json::json!({}))).await;
+            }
+        }
+    }
+}
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -55,27 +182,38 @@ fn split_path_query(path: &str) -> (&str, &str) {
     }
 }
 
+pub fn percent_decode_public(s: &str) -> String { percent_decode(s) }
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for part in query.split('&') {
         if let Some((k, v)) = part.split_once('=') {
-            if k == key {
-                return Some(v.replace("%3A", ":").replace("%3a", ":").to_string());
+            if percent_decode(k) == key {
+                return Some(percent_decode(v));
             }
         }
     }
     None
-}
-
-fn state_set(store: &StateStore, client: String, field: &str, value: serde_json::Value) {
-    store.set_local(StateKey::UserField { client, field: field.into() }, value, None);
-}
-
-fn state_clear(store: &StateStore, client: String, field: &str) {
-    store.set_local(
-        StateKey::UserField { client, field: field.into() },
-        serde_json::Value::Null,
-        Some(now_ms()),
-    );
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, String> {
@@ -101,8 +239,14 @@ fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
         .ok_or_else(|| format!("unknown floor '{floor}'"))
 }
 
-fn save_floor(store: &StateStore, fp: &Floorplan) -> Result<(), String> {
-    rf::save_floorplan(store, fp)
+async fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), String> {
+    fp.validate()?;
+    backend.set_state(
+        format!("floorplan:{}", fp.floor),
+        "config",
+        serde_json::to_value(fp).map_err(|e| e.to_string())?,
+        None,
+    ).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -268,11 +412,10 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
     out
 }
 
-fn apply_plan_to_candidate(cfg: &ConfigManager, plan: &rf::RfPlan, actor: &str, commit: bool) -> Result<serde_json::Value, String> {
-    let previous = cfg.candidate_text();
-    let text = previous.clone().or_else(|| cfg.active_text()).ok_or("no active or candidate configuration")?;
+async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, actor: &str, commit: bool) -> Result<serde_json::Value, String> {
+    let previous = backend.candidate_text().await?;
+    let text = previous.clone().or(backend.active_text().await?).ok_or("no active or candidate configuration")?;
     let fleet = crate::fleet::parse_kdl(&text).map_err(|e| format!("active config parse: {e}"))?;
-    // Validate all changes before mutating the candidate.
     for ch in &plan.changes {
         let Some(ap) = fleet.aps.iter().find(|a| a.name == ch.ap) else {
             return Err(format!("AP '{}' not found in configuration", ch.ap));
@@ -281,71 +424,69 @@ fn apply_plan_to_candidate(cfg: &ConfigManager, plan: &rf::RfPlan, actor: &str, 
             return Err(format!("AP '{}' radio '{}' has no radio-profile", ch.ap, ch.band));
         }
     }
-    let result = (|| -> Result<serde_json::Value, String> {
+    let result = async {
         for ch in &plan.changes {
             let ap = fleet.aps.iter().find(|a| a.name == ch.ap).unwrap();
             let old_name = radio_profile_for_band(&fleet, ap, &ch.band).unwrap();
             let old = fleet.radio_profiles.get(&old_name).cloned().ok_or("missing old radio-profile")?;
             let new_name = format!("auto-{}-{}", ch.ap, ch.band);
             let base = format!("radio-profile.{new_name}");
-            if let Some(hm) = &old.htmode { cfg.set_path(&format!("{base}.htmode"), hm)?; }
-            if let Some(t) = old.txpower { cfg.set_path(&format!("{base}.txpower"), &t.to_string())?; }
-            if let Some(c) = old.channel { cfg.set_path(&format!("{base}.channel"), &c.to_string())?; }
-            if let Some(r) = old.min_rate { cfg.set_path(&format!("{base}.min-rate"), &r.to_string())?; }
-            if let Some(r) = old.basic_rate { cfg.set_path(&format!("{base}.basic-rate"), &r.to_string())?; }
-            if let Some(w) = old.channel_width { cfg.set_path(&format!("{base}.channel-width"), &w.to_string())?; }
-            if let Some(v) = old.ofdma { cfg.set_path(&format!("{base}.ofdma"), if v { "true" } else { "false" })?; }
-            if let Some(v) = old.mu_mimo { cfg.set_path(&format!("{base}.mu-mimo"), if v { "true" } else { "false" })?; }
-            if let Some(v) = old.airtime_fairness { cfg.set_path(&format!("{base}.airtime-fairness"), if v { "true" } else { "false" })?; }
-            if let Some(v) = old.beacon_interval { cfg.set_path(&format!("{base}.beacon-interval"), &v.to_string())?; }
-            if let Some(v) = old.dtim_period { cfg.set_path(&format!("{base}.dtim-period"), &v.to_string())?; }
-            cfg.set_path(&format!("{base}.channel"), &ch.recommended_channel.to_string())?;
+            if let Some(hm) = &old.htmode { backend.set_path(&format!("{base}.htmode"), hm).await?; }
+            if let Some(t) = old.txpower { backend.set_path(&format!("{base}.txpower"), &t.to_string()).await?; }
+            if let Some(c) = old.channel { backend.set_path(&format!("{base}.channel"), &c.to_string()).await?; }
+            if let Some(r) = old.min_rate { backend.set_path(&format!("{base}.min-rate"), &r.to_string()).await?; }
+            if let Some(r) = old.basic_rate { backend.set_path(&format!("{base}.basic-rate"), &r.to_string()).await?; }
+            if let Some(w) = old.channel_width { backend.set_path(&format!("{base}.channel-width"), &w.to_string()).await?; }
+            if let Some(v) = old.ofdma { backend.set_path(&format!("{base}.ofdma"), if v { "true" } else { "false" }).await?; }
+            if let Some(v) = old.mu_mimo { backend.set_path(&format!("{base}.mu-mimo"), if v { "true" } else { "false" }).await?; }
+            if let Some(v) = old.airtime_fairness { backend.set_path(&format!("{base}.airtime-fairness"), if v { "true" } else { "false" }).await?; }
+            if let Some(v) = old.beacon_interval { backend.set_path(&format!("{base}.beacon-interval"), &v.to_string()).await?; }
+            if let Some(v) = old.dtim_period { backend.set_path(&format!("{base}.dtim-period"), &v.to_string()).await?; }
+            backend.set_path(&format!("{base}.channel"), &ch.recommended_channel.to_string()).await?;
             let tx = ch.recommended_txpower_dbm.round() as i32;
-            cfg.set_path(&format!("{base}.txpower"), &tx.to_string())?;
-            cfg.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name)?;
+            backend.set_path(&format!("{base}.txpower"), &tx.to_string()).await?;
+            backend.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name).await?;
         }
-        let check = cfg.check_candidate()?;
-        let _ = check;
+        backend.check_candidate().await?;
         if commit {
-            let outcome = cfg.commit(actor, Some("RF floorplan plan applied"), None)?;
+            backend.commit(actor, Some("RF floorplan plan applied")).await?;
             Ok(serde_json::json!({
                 "status": "committed",
                 "changes": plan.changes.len(),
-                "outcome": outcome,
-                "diff": cfg.compare().unwrap_or_default(),
+                "outcome": {"committed": true},
+                "diff": backend.compare().await.unwrap_or_default(),
             }))
         } else {
             Ok(serde_json::json!({
                 "status": "candidate_updated",
                 "changes": plan.changes.len(),
-                "diff": cfg.compare().unwrap_or_default(),
+                "diff": backend.compare().await.unwrap_or_default(),
             }))
         }
-    })();
+    }.await;
     if result.is_err() {
         if let Some(prev) = previous {
-            let _ = cfg.load_override(&prev);
+            let _ = backend.load_override(&prev).await;
         } else {
-            cfg.discard();
+            backend.discard().await;
         }
     }
     result
 }
 
 pub async fn route_ui(
-    store: &StateStore,
-    cfg: &ConfigManager,
+    backend: &UiBackend<'_>,
     method: &str,
     path: &str,
     body: &[u8],
-    is_admin: bool,
 ) -> Vec<u8> {
-    let _ = is_admin;
+    let store = backend.store();
     let (path_only, query) = split_path_query(path);
-    if method == "GET" && (path_only == "/ui" || path_only == "/ui/") {
+    let decoded_path = percent_decode(path_only);
+    if method == "GET" && (decoded_path == "/ui" || decoded_path == "/ui/") {
         return html_resp(UI_HTML);
     }
-    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    let segs: Vec<&str> = decoded_path.trim_matches('/').split('/').collect();
     // /v1/ui/...
     if segs.len() < 3 || segs[0] != "v1" || segs[1] != "ui" {
         return err_resp("404 Not Found", "unknown ui route");
@@ -377,7 +518,7 @@ pub async fn route_ui(
             };
             mat.id = id.to_string();
             if let Err(e) = rf::validate_material(&mat) { return err_resp("400 Bad Request", e); }
-            state_set(store, format!("material:{id}"), "config", serde_json::to_value(&mat).unwrap_or_default());
+            if let Err(e) = backend.set_state(format!("material:{id}"), "config", serde_json::to_value(&mat).unwrap_or_default(), None).await { return err_resp("502 Bad Gateway", e); }
             json_resp("200 OK", &serde_json::json!({"material": mat}))
         }
         ("GET", ["wall-profiles"]) => {
@@ -393,12 +534,12 @@ pub async fn route_ui(
             prof.name = name.to_string();
             let mats = material_map(store);
             if let Err(e) = rf::validate_profile(&prof, &mats) { return err_resp("400 Bad Request", e); }
-            state_set(store, format!("wallprofile:{name}"), "config", serde_json::to_value(&prof).unwrap_or_default());
+            if let Err(e) = backend.set_state(format!("wallprofile:{name}"), "config", serde_json::to_value(&prof).unwrap_or_default(), None).await { return err_resp("502 Bad Gateway", e); }
             json_resp("200 OK", &serde_json::json!({"profile": prof}))
         }
         ("DELETE", ["wall-profiles", name]) => {
             if !valid_name(name) { return err_resp("400 Bad Request", "invalid profile name"); }
-            state_clear(store, format!("wallprofile:{name}"), "config");
+            if let Err(e) = backend.clear_state(format!("wallprofile:{name}"), "config").await { return err_resp("502 Bad Gateway", e); }
             json_resp("200 OK", &serde_json::json!({"ok": true, "reset": true}))
         }
         ("GET", ["floorplans"]) => {
@@ -437,7 +578,7 @@ pub async fn route_ui(
                 }
             };
             apply_patch(&mut fp, patch);
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("POST", ["floorplans", floor, "import"]) => {
@@ -476,7 +617,7 @@ pub async fn route_ui(
                 if let Some(existing) = fp.as_ref() {
                     new_fp.ap_placements = existing.ap_placements.clone();
                 }
-                if let Err(e) = save_floor(store, &new_fp) { return err_resp("400 Bad Request", e); }
+                if let Err(e) = save_floor(backend, &new_fp).await { return err_resp("400 Bad Request", e); }
                 return json_resp("200 OK", &serde_json::json!({
                     "floorplan": new_fp,
                     "warnings": warnings,
@@ -511,7 +652,7 @@ pub async fn route_ui(
             if let Some(v) = req.default_wall_attenuation_db { new_fp.default_wall_attenuation_db = v; }
             if let Some(v) = req.floor_attenuation_db { new_fp.floor_attenuation_db = v; }
             if let Some(v) = req.z_m { new_fp.z_m = Some(v); }
-            if let Err(e) = save_floor(store, &new_fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &new_fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(new_fp).unwrap_or_default())
         }
         ("POST", ["floorplans", floor, "walls"]) => {
@@ -526,7 +667,7 @@ pub async fn route_ui(
             } else {
                 fp.walls.push(wall.clone());
             }
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::json!({"wall": wall, "floorplan": fp}))
         }
         ("POST", ["floorplans", floor, "walls", id]) | ("PUT", ["floorplans", floor, "walls", id]) => {
@@ -542,7 +683,7 @@ pub async fn route_ui(
             }
             if let Some(start) = patch.get("start") { if let Ok(v) = serde_json::from_value(start.clone()) { wall.start = v; } }
             if let Some(end) = patch.get("end") { if let Ok(v) = serde_json::from_value(end.clone()) { wall.end = v; } }
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("DELETE", ["floorplans", floor, "walls", id]) => {
@@ -551,7 +692,7 @@ pub async fn route_ui(
             let before = fp.walls.len();
             fp.walls.retain(|w| w.id != *id);
             if fp.walls.len() == before { return err_resp("404 Not Found", "wall not found"); }
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("POST", ["floorplans", floor, "aps", ap]) => {
@@ -564,14 +705,14 @@ pub async fn route_ui(
             } else {
                 fp.ap_placements.push(placement.clone());
             }
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::json!({"placement": placement, "floorplan": fp}))
         }
         ("DELETE", ["floorplans", floor, "aps", ap]) => {
             if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
             let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             fp.ap_placements.retain(|p| p.ap != *ap);
-            if let Err(e) = save_floor(store, &fp) { return err_resp("400 Bad Request", e); }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("GET", ["rf", "aps"]) => {
@@ -610,7 +751,7 @@ pub async fn route_ui(
             struct ApplyReq { plan: rf::RfPlan, #[serde(default)] approve: bool, #[serde(default)] commit: bool, #[serde(default)] actor: Option<String> }
             let req: ApplyReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             if !req.approve { return err_resp("400 Bad Request", "explicit approve=true required"); }
-            match apply_plan_to_candidate(cfg, &req.plan, req.actor.as_deref().unwrap_or("ui"), req.commit) {
+            match apply_plan_to_candidate(backend, &req.plan, req.actor.as_deref().unwrap_or("ui"), req.commit).await {
                 Ok(v) => json_resp("200 OK", &v),
                 Err(e) => err_resp("400 Bad Request", e),
             }
@@ -691,18 +832,18 @@ ap "ap1" {
     async fn ui_works_without_client_certificate_and_serves_dashboard() {
         let (mgr, _dir) = manager("auth");
         let store = Arc::new(StateStore::new("controller0"));
-        let overview = route_ui(&store, &mgr, "GET", "/v1/ui/overview", b"", false).await;
+        let overview = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/overview", b"").await;
         assert!(String::from_utf8_lossy(&overview).contains("200 OK"));
-        let dashboard = route_ui(&store, &mgr, "GET", "/v1/ui/dashboard", b"", false).await;
+        let dashboard = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/dashboard", b"").await;
         let dv = json(&dashboard);
         assert!(dv.get("clients_by_band").is_some());
         assert!(dv.get("top_channels_by_airtime").is_some());
-        let page = route_ui(&store, &mgr, "GET", "/ui", b"", false).await;
+        let page = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/ui", b"").await;
         let text = String::from_utf8_lossy(&page);
         assert!(text.contains("text/html"));
         assert!(text.contains("Overview"));
         assert!(text.contains("Floorplan"));
-        let page_admin = route_ui(&store, &mgr, "GET", "/ui", b"", true).await;
+        let page_admin = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/ui", b"").await;
         assert!(String::from_utf8_lossy(&page_admin).contains("200 OK"));
     }
 
@@ -712,47 +853,66 @@ ap "ap1" {
         let store = mgr.store.clone();
         let svg = r#"<svg width="20m" height="10m" viewBox="0 0 200 100"><rect x="10" y="10" width="80" height="40"/><line x1="100" y1="10" x2="100" y2="90"/></svg>"#;
         let body = serde_json::json!({"format":"svg","data":svg,"default_wall_profile":"wood_gypsum"}).to_string();
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/floorplans/1/import", body.as_bytes(), true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/floorplans/1/import", body.as_bytes()).await;
         let v = json(&resp);
         assert_eq!(v["scale_source"], "svg_units");
         let walls = v["floorplan"]["walls"].as_array().unwrap();
         assert!(!walls.is_empty());
         let wid = walls[0]["id"].as_str().unwrap().to_string();
         let upd = serde_json::json!({"profile":"concrete"}).to_string();
-        let resp = route_ui(&store, &mgr, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), upd.as_bytes(), true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), upd.as_bytes()).await;
         assert_eq!(json(&resp)["walls"][0]["profile"], "concrete");
         // Place AP from fleet fallback already at 2,5; ensure gather sees it.
-        let resp = route_ui(&store, &mgr, "GET", "/v1/ui/rf/aps", b"", true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/rf/aps", b"").await;
         let aps = json(&resp);
         assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "ap1" && a["band"] == "5g"));
         let plan_body = serde_json::json!({"step_m": 2.0}).to_string();
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/rf/plan", plan_body.as_bytes(), true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/plan", plan_body.as_bytes()).await;
         let plan = json(&resp);
         assert_eq!(plan["requires_approval"], true);
         // Applying without approval is rejected.
         let apply_body = serde_json::json!({"plan": plan, "approve": false}).to_string();
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/rf/apply", apply_body.as_bytes(), true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
         let apply_body = serde_json::json!({"plan": plan, "approve": true, "commit": false}).to_string();
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/rf/apply", apply_body.as_bytes(), true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
         let applied = json(&resp);
         assert_eq!(applied["status"], "candidate_updated", "{applied}");
         assert!(mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
     }
 
     #[tokio::test]
+    async fn sta_path_accepts_percent_encoded_mac() {
+        let (mgr, _dir) = manager("sta");
+        let store = mgr.store.clone();
+        let mac = "02:00:00:00:00:12";
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        let resp = route_ui(
+            &UiBackend::Local { store: &store, config: &mgr },
+            "GET", "/v1/ui/sta/02%3A00%3A00%3A00%3A00%3A12", b"",
+        ).await;
+        let v = json(&resp);
+        assert_eq!(v["mac"], mac);
+        assert_eq!(v["found"], true);
+        assert!(v["telemetry_error"].as_str().map(|e| !e.contains("invalid MAC")).unwrap_or(true));
+    }
+
+    #[tokio::test]
     async fn wall_profile_and_material_crud_validates() {
         let (mgr, _dir) = manager("crud");
         let store = mgr.store.clone();
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/wall-profiles/custom", br#"{"description":"x","layers":[{"material":"brick","thickness_m":0.2}]}"#, true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/wall-profiles/custom", br#"{"description":"x","layers":[{"material":"brick","thickness_m":0.2}]}"#).await;
         assert!(String::from_utf8_lossy(&resp).contains("200"));
-        let resp = route_ui(&store, &mgr, "GET", "/v1/ui/wall-profiles", b"", true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/wall-profiles", b"").await;
         assert!(json(&resp)["profiles"].as_array().unwrap().iter().any(|p| p["name"] == "custom"));
         let bad = br#"{"description":"x","layers":[{"material":"nope","thickness_m":0.2}]}"#;
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/wall-profiles/bad", bad, true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/wall-profiles/bad", bad).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
         let mat = br#"{"name":"Custom","refractive_index":2.0,"absorption_coefficient_np_per_m":10.0,"conductivity_s_per_m":0}"#;
-        let resp = route_ui(&store, &mgr, "POST", "/v1/ui/materials/custom_mat", mat, true).await;
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/materials/custom_mat", mat).await;
         assert!(String::from_utf8_lossy(&resp).contains("200"));
     }
 }

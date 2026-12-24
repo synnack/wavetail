@@ -569,7 +569,21 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
         assert!(agent.contains(marker), "AP agent radio profile apply missing: {marker}");
     }
     let api = include_str!("../src/api.rs");
-    assert!(api.contains("/v1/ui"), "admin UI routes not wired into API");
+    assert!(!api.contains("/v1/ui"), "UI must be served by the separate wifictl-ui process");
+    let main = include_str!("bin/wifictl-controller.rs");
+    assert!(main.contains("transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);"),
+            "controller API listener must stay strict mTLS");
+    let ui_server = include_str!("../src/ui_server.rs");
+    for marker in ["/v1/ui/login", "wifictl_session", "x-csrf-token", "audit", "Content-Security-Policy"] {
+        assert!(ui_server.contains(marker), "standalone UI server missing: {marker}");
+    }
+    assert!(include_str!("bin/wifictl-ui.rs").contains("RemoteController::new"),
+            "wifictl-ui must talk to controller over mTLS");
+    let auth = include_str!("../src/auth.rs");
+    for marker in ["pbkdf2", "HMAC_SHA256", "wifictl_session", "Role::Admin"] {
+        assert!(auth.contains(marker), "UI auth/RBAC primitive missing: {marker}");
+    }
+    assert!(include_str!("../src/oidc.rs").contains("OidcClient"), "OIDC login support missing");
     let ui = include_str!("../src/ui.rs");
     for marker in ["floorplans", "wall-profiles", "rf/plan", "rf/apply", "approve=true"] {
         assert!(ui.contains(marker), "admin UI backend route missing: {marker}");

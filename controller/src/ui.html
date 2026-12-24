@@ -61,6 +61,13 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .pill.offline { background:#fdecec; color:#b42318; }
 .chart-empty { color:var(--muted); font-size:12px; padding:18px 0; }
 .toolbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+.login-wrap { max-width:360px; margin:80px auto; background:#fff; border:1px solid var(--line); border-radius:8px; padding:24px; box-shadow:0 4px 18px rgba(16,24,40,.08); }
+.login-wrap h2 { margin:0 0 12px; color:#102a43; }
+.login-wrap label { display:block; margin:10px 0; }
+.login-wrap input { width:100%; padding:8px; }
+.login-wrap button { width:100%; padding:8px; margin-top:12px; }
+.login-error { color:var(--bad); font-size:12px; min-height:16px; margin-top:8px; }
+#who { color:var(--muted); font-size:12px; margin-left:auto; }
 </style>
 </head>
 <body>
@@ -73,8 +80,18 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
     <button data-tab="rf">RF Plan</button>
   </nav>
   <span id="status" class="muted"></span>
+  <span id="who"></span>
+  <button id="logout-btn" class="hidden" onclick="logout()">Logout</button>
 </header>
-<main>
+<div id="login-screen" class="login-wrap hidden">
+  <h2>wifictl admin login</h2>
+  <label>Username <input id="login-user" autocomplete="username"></label>
+  <label>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
+  <button class="primary" onclick="login()">Sign in</button>
+  <a id="oidc-link" class="hidden" href="/v1/ui/oidc/login" style="display:block;margin-top:12px;text-align:center">Sign in with OIDC</a>
+  <div id="login-error" class="login-error"></div>
+</div>
+<main id="app-main">
   <section id="tab-overview">
     <div class="toolbar"><button class="primary" onclick="loadOverview()">Refresh dashboard</button><span id="ov-updated" class="muted"></span></div>
     <div class="cards" id="ov-cards"></div>
@@ -84,8 +101,9 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
       <div class="panel"><h2>Clients by SSID</h2><div id="chart-ssid" class="donut-wrap"></div></div>
       <div class="panel"><h2>Clients by VLAN</h2><div id="chart-vlan" class="donut-wrap"></div></div>
     </div>
-    <div class="grid3">
+    <div class="grid4">
       <div class="panel"><h2>Top APs by clients</h2><div id="top-aps-clients"></div></div>
+      <div class="panel"><h2>Top APs by bandwidth</h2><div id="top-aps-bandwidth"></div></div>
       <div class="panel"><h2>Busiest APs (airtime)</h2><div id="top-aps-airtime"></div></div>
       <div class="panel"><h2>Noisiest APs (noise dBm)</h2><div id="top-aps-noise"></div></div>
     </div>
@@ -189,14 +207,62 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = null, currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let csrfToken = '', currentUser = null;
 
 function status(msg, cls='') { const e=$('status'); e.textContent=msg; e.className=cls; }
+function showLogin(msg='') {
+  $('login-screen').classList.remove('hidden');
+  $('app-main').classList.add('hidden');
+  $('logout-btn').classList.add('hidden');
+  $('who').textContent = '';
+  $('login-error').textContent = msg;
+}
+function showApp() {
+  $('login-screen').classList.add('hidden');
+  $('app-main').classList.remove('hidden');
+  $('logout-btn').classList.remove('hidden');
+  $('who').textContent = currentUser ? (currentUser.username + ' (' + currentUser.role + ')') : '';
+}
 async function api(path, opts={}) {
-  const r = await fetch(path, {credentials:'same-origin', headers:{'Content-Type':'application/json', ...(opts.headers||{})}, ...opts});
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers = {'Content-Type':'application/json', ...(opts.headers||{})};
+  if (!['GET','HEAD','OPTIONS'].includes(method) && csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  const r = await fetch(path, {credentials:'same-origin', ...opts, method, headers});
   const text = await r.text();
   let data = null; try { data = JSON.parse(text); } catch(e) {}
+  if (r.status === 401) { showLogin('Please sign in'); throw new Error((data && data.error) || 'login required'); }
   if (!r.ok) throw new Error((data && data.error) || text || ('HTTP '+r.status));
   return data;
+}
+async function boot() {
+  try {
+    const ai = await fetch('/v1/ui/auth-info', {credentials:'same-origin'}).then(r=>r.json()).catch(()=>({oidc:false}));
+    if (ai.oidc) $('oidc-link').classList.remove('hidden');
+    const me = await api('/v1/ui/me');
+    currentUser = {username: me.username, role: me.role};
+    csrfToken = me.csrf || '';
+    showApp();
+    loadOverview();
+  } catch(e) { showLogin(''); }
+}
+async function login() {
+  const username = $('login-user').value.trim();
+  const password = $('login-pass').value;
+  $('login-error').textContent = '';
+  try {
+    const r = await fetch('/v1/ui/login', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({username, password})});
+    const d = await r.json().catch(()=>({}));
+    if (!r.ok) { $('login-error').textContent = d.error || 'login failed'; return; }
+    csrfToken = d.csrf || '';
+    currentUser = {username: d.username, role: d.role};
+    showApp();
+    loadOverview();
+  } catch(e) { $('login-error').textContent = e.message; }
+}
+async function logout() {
+  try { await api('/v1/ui/logout', {method:'POST', body:'{}'}); } catch(e) {}
+  currentUser = null; csrfToken = '';
+  showLogin('Signed out');
 }
 document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#nav button').forEach(x=>x.classList.remove('active'));
@@ -276,9 +342,12 @@ function renderApStatusTable(el, rows) {
 async function loadOverview() {
   try {
     const d = await api('/v1/ui/dashboard?range=3600');
+    const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
     $('ov-cards').innerHTML = [
       ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
-      ['Clients', d.clients_total], ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
+      ['Clients', d.clients_total], ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)],
+      ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
+      ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
       ['Telemetry', d.telemetry_available ? 'ClickHouse' : 'state only'],
     ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
     $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry: ' + d.telemetry_error : '');
@@ -287,6 +356,7 @@ async function loadOverview() {
     donut($('chart-ssid'), d.clients_by_ssid);
     donut($('chart-vlan'), d.clients_by_vlan);
     barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value})), 'clients');
+    barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value})), 'bit/s');
     barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), '%', v=>v>70?'bad':v>40?'warn':'');
     barList($('top-aps-noise'), (d.top_aps_by_noise||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value})), 'dBm');
     barList($('top-channels-airtime'), (d.top_channels_by_airtime||[]).map(x=>({label:x.band+' / ch '+x.channel+' ('+x.hosts+' APs)', value:x.max_airtime})), '%', v=>v>70?'bad':v>40?'warn':'');
@@ -547,7 +617,7 @@ async function applyPlan(commit) {
   } catch(e) { status(e.message,'bad'); }
 }
 
-loadOverview();
+boot();
 </script>
 </body>
 </html>
