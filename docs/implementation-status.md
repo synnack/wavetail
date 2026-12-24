@@ -492,3 +492,39 @@ controllers after changing STA MACs.
 
 Verified: both bands associate with u6plus-01 and ping controller0 through
 the tunnel (2.0–2.9 ms).
+
+## Production hardening: HA, observability, syslog-TLS (2026-12-24)
+
+- **Explicit EVPN ownership/mobility** (`controller/src/evpn.rs`):
+  deterministic attachment/ForwardVia planner, local Type-2 MAC/IP registry
+  reconciliation via `vxclients`, stale-route withdrawal on roaming/failover,
+  and upstream-MAC redirect to the healthy peer VTEP during uplink-only
+  failure. Metrics: `wifictl_evpn_type2_local_routes`,
+  `wifictl_evpn_type2_withdrawals`, `wifictl_evpn_forward_via_clients`,
+  `wifictl_evpn_redirected_upstream_macs`.
+- **Controller HA state fixes**: `owner_epoch` is client-relevant and exposed;
+  AP local endpoints are keyed per controller (`local_endpoint:<controller>`)
+  so BFD reports from both controllers no longer overwrite each other.
+- **BFD/FRR**: Ansible FRR template now renders all inventory AP BFD peers
+  (500 ms tx/rx, multiplier 4). AP agent BFD sessions are keyed by peer
+  address instead of controller ephemeral source port, preventing stale-session
+  table exhaustion across controller restarts. All lab APs report BFD up on
+  both controllers.
+- **Syslog-TLS northbound**: separate `wifictl-syslog` process deployed via
+  Ansible with bounded nonblocking queue, journald JSON -> RFC 5424, mTLS
+  destination config from active `fleet.kdl` (`syslog { ... }`), configurable
+  via `wifictl set syslog ...`; verified live forwarding to a TLS sink.
+- **Prometheus `/metrics`**: expanded for event-network/39C3-style dashboards:
+  host CPU/memory/load/uptime/process/fds/TCP/conntrack and per-interface
+  counters; AP online/warning/offline and client counts by band/SSID/VLAN/AP/
+  suite; radio/channel airtime, noise, TX power, stations, DFS; station signal
+  and expected-throughput histograms, retry/failure aggregates; AP RX/TX bps;
+  telemetry freshness/events; peer session/frames; EVPN/BFD/RADIUS/proxy
+  counters; no per-client MAC labels. Telemetry-backed metrics are cached 10 s
+  and bounded by 2 s query timeouts.
+- **Telemetry collector** interface-array overflow fix deployed to all APs;
+  telemetry runtime libnl dependencies added to the AP Ansible role.
+- **Benchmarks (controller, local x86):** CCMP ~14 Gbps/core, GCMP
+  ~28–36 Gbps/core, StateStore get ~266 ns, TK lookup ~457 ns, downlink
+  recipient lookup ~677 ns. The 10 Gbps/core single-threaded controller target
+  is not blocked by the measured crypto/hot-path costs.
