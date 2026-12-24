@@ -53,7 +53,7 @@ fn static_asset(path_only: &str) -> Option<(&'static str, &'static [u8])> {
     }
 }
 
-const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'";
+const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
 fn security_headers() -> Vec<(String, String)> {
     vec![
@@ -412,6 +412,7 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("Content-Security-Policy:"));
         assert!(text.contains(STRICT_CSP));
+        assert!(text.contains("trusted-types 'none'"));
         assert!(!text.contains("unsafe-inline"));
         assert!(text.contains("X-Frame-Options: DENY"));
         assert!(text.contains("X-Content-Type-Options: nosniff"));
@@ -435,6 +436,10 @@ mod tests {
         assert!(!html.contains("onclick="));
         assert!(!html.contains("onchange="));
         assert!(!html.contains("data:image"));
+        let js = include_str!("ui/ui.js");
+        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "trustedTypes.createPolicy", "createPolicy("] {
+            assert!(!js.contains(sink), "ui.js still uses Trusted Types sink/policy: {sink}");
+        }
         assert!(static_asset("/brand.svg").is_none());
         assert!(static_asset("/brand-lockup-dark.svg/extra").is_none());
         // The page itself must reference the assets so they are actually used.

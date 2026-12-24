@@ -670,6 +670,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     }
     let ui_server_src = include_str!("../src/ui_server.rs");
     assert!(ui_server_src.contains("require-trusted-types-for 'script'"), "strict CSP header missing");
+    assert!(ui_server_src.contains("trusted-types 'none'"), "trusted-types 'none' missing");
     assert!(ui_server_src.contains("\"/ui.css\"") && ui_server_src.contains("\"/ui.js\""), "external UI assets missing");
     assert!(!ui_html.contains("onclick=") && !ui_html.contains("style="), "inline UI styles/handlers must not remain");
     assert!(ui_html.contains("/ui.css") && ui_html.contains("/ui.js"), "external UI assets not referenced");

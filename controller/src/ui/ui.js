@@ -1,10 +1,45 @@
 const $ = id => document.getElementById(id);
-if (window.trustedTypes && window.trustedTypes.createPolicy) {
-  try { window.trustedTypes.createPolicy('default', { createHTML: s => s, createScriptURL: s => s }); } catch (e) {}
-}
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = null, currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let csrfToken = '', currentUser = null;
+
+function mk(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else if (k === 'selected') e.selected = !!v;
+      else if (k === 'disabled') e.disabled = !!v;
+      else e.setAttribute(k, String(v));
+    }
+  }
+  appendKids(e, kids);
+  return e;
+}
+function svgEl(tag, attrs, ...kids) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'text') e.textContent = v;
+      else e.setAttribute(k, String(v));
+    }
+  }
+  appendKids(e, kids);
+  return e;
+}
+function appendKids(el, kids) {
+  for (const k of kids.flat(Infinity)) {
+    if (k === null || k === undefined || k === false) continue;
+    el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+}
+function cardNodes(items) {
+  return items.map(([label, value]) => mk('div', { class: 'card' },
+    mk('div', { class: 'v' }, value), mk('div', { class: 'l' }, label)));
+}
+function emptyNode(msg) { return mk('div', { class: 'chart-empty' }, msg); }
 
 function status(msg, cls='') { const e=$('status'); e.textContent=msg; e.className=cls; }
 function showLogin(msg='') {
@@ -93,14 +128,29 @@ function table(el, headers, rows, onRow, opts={}) {
       return cmp * st.dir;
     });
   }
-  const head = headers.map((h, i) => {
-    if (!opts.sortable) return '<th>' + esc(h) + '</th>';
-    const arrow = st && st.col === i ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
-    return '<th class="sortable" data-col="' + i + '">' + esc(h) + '<span class="sort-arrow">' + arrow + '</span></th>';
-  }).join('');
-  el.innerHTML = '<thead><tr>' + head + '</tr></thead><tbody>' +
-    data.map((r, i) => '<tr class="' + (onRow ? 'clickable' : '') + '" data-i="' + i + '">' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') + '</tbody>';
-  if (onRow) el.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', () => onRow(Number(tr.dataset.i), data[Number(tr.dataset.i)])));
+  const thead = mk('thead');
+  const htr = mk('tr');
+  headers.forEach((h, i) => {
+    if (!opts.sortable) {
+      htr.appendChild(mk('th', null, h));
+    } else {
+      const arrow = st && st.col === i ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
+      htr.appendChild(mk('th', { class: 'sortable', 'data-col': i }, String(h), mk('span', { class: 'sort-arrow' }, arrow)));
+    }
+  });
+  thead.appendChild(htr);
+  const tbody = mk('tbody');
+  data.forEach((r, i) => {
+    const tr = mk('tr', { class: onRow ? 'clickable' : '', 'data-i': i });
+    r.forEach(c => {
+      const td = mk('td');
+      if (c instanceof Node) td.appendChild(c); else td.textContent = String(c ?? '');
+      tr.appendChild(td);
+    });
+    if (onRow) tr.addEventListener('click', () => onRow(i, data[i]));
+    tbody.appendChild(tr);
+  });
+  el.replaceChildren(thead, tbody);
   if (opts.sortable) {
     el.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => {
       const col = Number(th.dataset.col);
@@ -116,47 +166,56 @@ const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#a
 function donut(el, data) {
   data = (data || []).filter(x => (x.value || 0) > 0);
   const total = data.reduce((a,b)=>a+(b.value||0),0);
-  if (!total) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
+  if (!total) { el.replaceChildren(emptyNode('No data')); return; }
   let start = -Math.PI/2;
   const c = 50, r = 40, sw = 14;
-  const segs = data.map((d,i) => {
+  const svg = svgEl('svg', { width: 110, height: 110, viewBox: '0 0 100 100' });
+  data.forEach((d, i) => {
     const frac = d.value / total;
     const end = start + frac * Math.PI * 2;
-    let path;
+    const color = PALETTE[i % PALETTE.length];
     if (frac >= 0.9999) {
-      path = '<circle cx="'+c+'" cy="'+c+'" r="'+r+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
+      svg.appendChild(svgEl('circle', { cx: c, cy: c, r: r, fill: 'none', stroke: color, 'stroke-width': sw }));
     } else {
       const large = frac > 0.5 ? 1 : 0;
       const x1 = c + r*Math.cos(start), y1 = c + r*Math.sin(start);
       const x2 = c + r*Math.cos(end), y2 = c + r*Math.sin(end);
-      path = '<path d="M '+x1.toFixed(2)+' '+y1.toFixed(2)+' A '+r+' '+r+' 0 '+large+' 1 '+x2.toFixed(2)+' '+y2.toFixed(2)+'" fill="none" stroke="'+PALETTE[i%PALETTE.length]+'" stroke-width="'+sw+'"/>';
+      svg.appendChild(svgEl('path', { d: 'M '+x1.toFixed(2)+' '+y1.toFixed(2)+' A '+r+' '+r+' 0 '+large+' 1 '+x2.toFixed(2)+' '+y2.toFixed(2), fill: 'none', stroke: color, 'stroke-width': sw }));
     }
     start = end;
-    return path;
-  }).join('');
-  const legend = data.map((d,i) => '<div><span class="dot dot-'+(i%10)+'"></span>'+esc(d.label)+': <b>'+esc(d.value)+'</b></div>').join('');
-  el.innerHTML = '<svg width="110" height="110" viewBox="0 0 100 100">'+segs+'<text x="50" y="54" text-anchor="middle" font-size="13" fill="#1f2933">'+total+'</text></svg><div class="legend">'+legend+'</div>';
+  });
+  svg.appendChild(svgEl('text', { x: 50, y: 54, 'text-anchor': 'middle', 'font-size': 13, fill: '#1f2933' }, String(total)));
+  const legend = mk('div', { class: 'legend' });
+  data.forEach((d, i) => {
+    legend.appendChild(mk('div', null,
+      mk('span', { class: 'dot dot-' + (i % 10) }), String(d.label) + ': ', mk('b', null, d.value)));
+  });
+  el.replaceChildren(svg, legend);
 }
 
 function barList(el, rows, unit, colorFn) {
   rows = (rows || []).filter(r => typeof r.value === 'number' && isFinite(r.value));
-  if (!rows.length) { el.innerHTML='<div class="chart-empty">No data</div>'; return; }
+  if (!rows.length) { el.replaceChildren(emptyNode('No data')); return; }
   const max = Math.max(...rows.map(r => Math.abs(r.value)), 1e-9);
-  el.innerHTML = rows.map(r => {
+  const nodes = rows.map(r => {
     const pct = Math.min(100, Math.abs(r.value)/max*100);
     const cls = colorFn ? colorFn(r.value) : '';
     const label = r.label || r.ap || '';
     const val = Math.abs(r.value) < 1 ? r.value.toFixed(3) : r.value.toFixed(1);
-    const apAttr = r.ap ? ' data-ap="'+esc(r.ap)+'"' : '';
-    const clickable = r.ap ? ' clickable' : '';
-    return '<div class="bar-row'+clickable+'"'+apAttr+'><div class="bar-label" title="'+esc(label)+'">'+esc(label)+'</div><div class="bar-track"><div class="bar-fill '+cls+'" data-pct="'+pct.toFixed(1)+'"></div></div><div>'+esc(val)+' '+esc(unit||'')+'</div></div>';
-  }).join('');
-  el.querySelectorAll('.bar-fill').forEach(f => { f.style.width = (Number(f.dataset.pct)||0).toFixed(1)+'%'; });
-  el.querySelectorAll('.bar-row[data-ap]').forEach(row => row.addEventListener('click', () => openAp(row.dataset.ap)));
+    const fill = mk('div', { class: 'bar-fill ' + cls });
+    fill.style.width = pct.toFixed(1) + '%';
+    const row = mk('div', { class: 'bar-row' + (r.ap ? ' clickable' : ''), 'data-ap': r.ap || null },
+      mk('div', { class: 'bar-label', title: label }, label),
+      mk('div', { class: 'bar-track' }, fill),
+      mk('div', null, val + ' ' + (unit || '')));
+    if (r.ap) row.addEventListener('click', () => openAp(r.ap));
+    return row;
+  });
+  el.replaceChildren(...nodes);
 }
 
 function lineChart(el, pts, color) {
-  if (!pts || pts.length < 2) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
+  if (!pts || pts.length < 2) { el.replaceChildren(emptyNode('No time-series data')); return; }
   const w=760,h=210,padL=48,padT=16,padB=18;
   const xs = i => padL + i*(w-padL-14)/(pts.length-1);
   const vals = pts.map(p => p.value);
@@ -166,16 +225,20 @@ function lineChart(el, pts, color) {
   const plotH = h - padT - padB;
   const ys = v => padT + (max - v)/span*plotH;
   const d = pts.map((p,i) => (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
-  const grid = [0,0.25,0.5,0.75,1].map(t => {
+  const svg = svgEl('svg', { width: w, height: h, viewBox: '0 0 '+w+' '+h });
+  [0,0.25,0.5,0.75,1].forEach(t => {
     const y = padT + plotH*t;
-    return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+(max-(max-min)*t).toFixed(1)+'</text>';
-  }).join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+'<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2"/><text x="'+(w-14)+'" y="'+(h-6)+'" text-anchor="end" font-size="10" fill="#5b6776">'+pts.length+' points</text></svg>';
+    svg.appendChild(svgEl('line', { x1: padL, y1: y.toFixed(1), x2: w-14, y2: y.toFixed(1), stroke: '#e7ecf2' }));
+    svg.appendChild(svgEl('text', { x: 2, y: (y+4).toFixed(1), 'font-size': 9, fill: '#5b6776' }, (max-(max-min)*t).toFixed(1)));
+  });
+  svg.appendChild(svgEl('path', { d: d, fill: 'none', stroke: color, 'stroke-width': 2 }));
+  svg.appendChild(svgEl('text', { x: w-14, y: h-6, 'text-anchor': 'end', 'font-size': 10, fill: '#5b6776' }, pts.length + ' points'));
+  el.replaceChildren(svg);
 }
 
 function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const pts = series.flatMap(s => s.points || []);
-  if (!pts.length) { el.innerHTML='<div class="chart-empty">No time-series data</div>'; return; }
+  if (!pts.length) { el.replaceChildren(emptyNode('No time-series data')); return; }
   const w=760,h=210,padL=78,padT=16,padB=18;
   const allT = [...new Set(pts.map(p=>p.t_ms))].sort((a,b)=>a-b);
   const xs = t => padL + (allT.length<=1?0:(t-allT[0])/(allT[allT.length-1]-allT[0]))*(w-padL-14);
@@ -187,41 +250,75 @@ function lineChartMulti(el, series, unitFmt, includeZero=true) {
   const span = max - min;
   const plotH = h - padT - padB;
   const ys = v => padT + (max - v) / span * plotH;
-  const grid = [0,0.25,0.5,0.75,1].map(t=>{ const v = max - t*span; const y = padT + t*plotH; const lbl = unitFmt ? unitFmt(v) : v.toFixed(1); return '<line x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(w-14)+'" y2="'+y.toFixed(1)+'" stroke="#e7ecf2"/><text x="2" y="'+(y+4).toFixed(1)+'" font-size="9" fill="#5b6776">'+esc(lbl)+'</text>'; }).join('');
-  const zeroLine = (min < 0 && max > 0) ? '<line x1="'+padL+'" y1="'+ys(0).toFixed(1)+'" x2="'+(w-14)+'" y2="'+ys(0).toFixed(1)+'" stroke="#b8c4d0" stroke-dasharray="3,3"/>' : '';
-  const paths = series.map(s => {
+  const svg = svgEl('svg', { width: w, height: h, viewBox: '0 0 '+w+' '+h });
+  [0,0.25,0.5,0.75,1].forEach(t => {
+    const v = max - t*span;
+    const y = padT + t*plotH;
+    const lbl = unitFmt ? unitFmt(v) : v.toFixed(1);
+    svg.appendChild(svgEl('line', { x1: padL, y1: y.toFixed(1), x2: w-14, y2: y.toFixed(1), stroke: '#e7ecf2' }));
+    svg.appendChild(svgEl('text', { x: 2, y: (y+4).toFixed(1), 'font-size': 9, fill: '#5b6776' }, lbl));
+  });
+  if (min < 0 && max > 0) {
+    svg.appendChild(svgEl('line', { x1: padL, y1: ys(0).toFixed(1), x2: w-14, y2: ys(0).toFixed(1), stroke: '#b8c4d0', 'stroke-dasharray': '3,3' }));
+  }
+  series.forEach(s => {
     const ps = (s.points||[]).slice().sort((a,b)=>a.t_ms-b.t_ms);
-    if (ps.length < 2) return '';
+    if (ps.length < 2) return;
     const d = ps.map((p,i)=>(i?'L':'M')+xs(p.t_ms).toFixed(1)+' '+ys(p.value).toFixed(1)).join(' ');
-    return '<path d="'+d+'" fill="none" stroke="'+s.color+'" stroke-width="2"/>';
-  }).join('');
-  const legend = series.map(s=>'<span class="legend-item"><span class="dot" data-color="'+esc(s.color)+'"></span>'+esc(s.label)+'</span>').join('');
-  el.innerHTML = '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'">'+grid+zeroLine+paths+'</svg><div class="legend">'+legend+'</div>';
-  el.querySelectorAll('.dot[data-color]').forEach(d => { d.style.background = d.dataset.color; });
+    svg.appendChild(svgEl('path', { d: d, fill: 'none', stroke: s.color, 'stroke-width': 2 }));
+  });
+  const legend = mk('div', { class: 'legend' });
+  series.forEach(s => {
+    const dot = mk('span', { class: 'dot' });
+    dot.style.background = s.color;
+    legend.appendChild(mk('span', { class: 'legend-item' }, dot, s.label));
+  });
+  el.replaceChildren(svg, legend);
 }
 
 function renderApStatusTable(el, rows) {
-  el.innerHTML = '<thead><tr><th>AP</th><th>Status</th><th>Model</th><th>Endpoint</th><th>Clients</th><th>Channels</th><th>Max airtime</th><th>Max noise</th><th></th></tr></thead><tbody>' +
-    (rows || []).map(a => '<tr class="clickable" data-ap="'+esc(a.name)+'"><td><span class="ap-link" data-action="open-ap" data-ap="'+esc(a.name)+'">'+esc(a.name)+'</span></td><td><span class="pill '+esc(a.status)+'">'+esc(a.status)+'</span></td><td>'+esc(a.model||'-')+'</td><td>'+esc(a.endpoint||'-')+'</td><td>'+esc(a.clients)+'</td><td>'+esc((a.channels||[]).join(', ')||'-')+'</td><td>'+esc(a.max_airtime!=null?a.max_airtime.toFixed(2):'-')+'</td><td>'+esc(a.max_noise_dbm!=null?a.max_noise_dbm.toFixed(1):'-')+'</td><td><button class="primary" data-action="open-ap" data-ap="'+esc(a.name)+'">Details</button></td></tr>').join('') + '</tbody>';
-  el.querySelectorAll('tbody tr').forEach(tr => tr.addEventListener('click', ev => { if (ev.target.closest('[data-action]')) return; openAp(tr.dataset.ap); }));
+  const thead = mk('thead');
+  thead.appendChild(mk('tr', null, ['AP','Status','Model','Endpoint','Clients','Channels','Max airtime','Max noise',''].map(h => mk('th', null, h))));
+  const tbody = mk('tbody');
+  (rows || []).forEach(a => {
+    const tr = mk('tr', { class: 'clickable', 'data-ap': a.name });
+    tr.appendChild(mk('td', null, mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': a.name }, a.name)));
+    tr.appendChild(mk('td', null, mk('span', { class: 'pill ' + a.status }, a.status)));
+    tr.appendChild(mk('td', null, a.model || '-'));
+    tr.appendChild(mk('td', null, a.endpoint || '-'));
+    tr.appendChild(mk('td', null, a.clients));
+    tr.appendChild(mk('td', null, (a.channels || []).join(', ') || '-'));
+    tr.appendChild(mk('td', null, a.max_airtime != null ? a.max_airtime.toFixed(2) : '-'));
+    tr.appendChild(mk('td', null, a.max_noise_dbm != null ? a.max_noise_dbm.toFixed(1) : '-'));
+    tr.appendChild(mk('td', null, mk('button', { class: 'primary', 'data-action': 'open-ap', 'data-ap': a.name }, 'Details')));
+    tr.addEventListener('click', ev => { if (ev.target.closest('[data-action]')) return; openAp(a.name); });
+    tbody.appendChild(tr);
+  });
+  el.replaceChildren(thead, tbody);
 }
 
 async function openAp(name) {
   showTab('ap', false);
   $('ap-title').textContent = 'AP ' + name;
-  $('ap-reasons').innerHTML = '<span class="muted">Loading…</span>';
+  $('ap-reasons').replaceChildren(mk('span', { class: 'muted' }, 'Loading…'));
   try {
     const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
     const d = await api('/v1/ui/ap/' + encodeURIComponent(name) + '?range=' + encodeURIComponent(range));
-    $('ap-status').innerHTML = '<span class="pill ' + esc(d.status) + '">' + esc(d.status) + '</span>';
+    $('ap-status').replaceChildren(mk('span', { class: 'pill ' + d.status }, d.status));
     const reasons = d.status_reasons || [];
-    $('ap-reasons').innerHTML = reasons.length ? '<ul>' + reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>' : '<span class="ok">No problems detected.</span>';
+    if (reasons.length) {
+      const ul = mk('ul');
+      reasons.forEach(r => ul.appendChild(mk('li', null, r)));
+      $('ap-reasons').replaceChildren(ul);
+    } else {
+      $('ap-reasons').replaceChildren(mk('span', { class: 'ok' }, 'No problems detected.'));
+    }
     const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
-    $('ap-cards').innerHTML = [
+    $('ap-cards').replaceChildren(...cardNodes([
       ['Model', d.model || '-'], ['Endpoint', d.endpoint || '-'], ['Clients', d.clients_count],
       ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
-    ].map(([l,v]) => '<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    ]));
     const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
     lineChartMulti($('ap-chart-bandwidth'), [
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
@@ -241,7 +338,7 @@ async function openAp(name) {
       c.tx_retries ?? '-', c.tx_failed ?? '-'
     ]), (i, row) => openSta(row[0]), {sortable:true, defaultSort:1});
     table($('ap-logs'), ['time','event','ifname','message'], (d.logs || []).map(l => [new Date(l.ts_ms).toISOString(), l.event, l.ifname, l.message]));
-  } catch(e) { $('ap-reasons').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
+  } catch(e) { $('ap-reasons').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
 
 async function loadOverview() {
@@ -249,13 +346,13 @@ async function loadOverview() {
     const range = $('ov-range').value || 21600;
     const d = await api('/v1/ui/dashboard?range=' + encodeURIComponent(range));
     const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
-    $('ov-cards').innerHTML = [
+    $('ov-cards').replaceChildren(...cardNodes([
       ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
       ['Clients', d.clients_total], ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)],
       ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['2.4 GHz', d.clients_2g], ['5 GHz', d.clients_5g], ['6 GHz', d.clients_6g],
       ['Telemetry', d.telemetry_available ? 'online' : 'unavailable'],
-    ].map(([l,v])=>'<div class="card"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div></div>').join('');
+    ]));
     $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry unavailable' : '');
     donut($('chart-ap-status'), d.ap_status_pie);
     donut($('chart-band'), d.clients_by_band);
@@ -292,8 +389,6 @@ async function loadClients() {
   } catch(e) { status(e.message,'bad'); }
 }
 
-// Clients that are no longer connected (their live state is withdrawn after
-// 15 minutes) can still be inspected through the telemetry they left behind.
 async function loadClientHistory(btn) {
   if (btn) btn.disabled = true;
   try {
@@ -311,18 +406,27 @@ async function openSta(mac) {
   showTab('clients');
   $('sta-detail').classList.remove('hidden');
   $('sta-title').textContent = 'STA ' + mac;
-  $('sta-summary').innerHTML = '<span class="muted">Loading…</span>';
-  $('sta-cards').innerHTML = '';
+  $('sta-summary').replaceChildren(mk('span', { class: 'muted' }, 'Loading…'));
+  $('sta-cards').replaceChildren();
   try {
     const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
     const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
-    $('sta-summary').innerHTML = '<table><tbody>' + Object.entries({
+    const summaryTable = mk('table');
+    const tbody = mk('tbody');
+    Object.entries({
       mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
       vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms, last_seen_ms: u.last_seen_ms,
       found: d.found
-    }).map(([k, v]) => '<tr><th>' + esc(k) + '</th><td>' + (k === 'ap' && v ? '<span class="ap-link" data-action="open-ap" data-ap="' + esc(v) + '">' + esc(v) + '</span>' : esc(v ?? '-')) + '</td></tr>').join('') + '</tbody></table>';
+    }).forEach(([k, v]) => {
+      const td = mk('td');
+      if (k === 'ap' && v) td.appendChild(mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': v }, v));
+      else td.textContent = v ?? '-';
+      tbody.appendChild(mk('tr', null, mk('th', null, k), td));
+    });
+    summaryTable.appendChild(tbody);
+    $('sta-summary').replaceChildren(summaryTable);
 
     const telemetry = d.telemetry || [];
     const latestByMetric = {};
@@ -339,7 +443,7 @@ async function openSta(mac) {
     const failed = lastWith('tx_failed') ?? latest('wlan_station_tx_failed')?.value ?? null;
     const connected = latest('wlan_station_connected_time_s')?.value ?? null;
     const ge = d.goodput_estimate || {};
-    $('sta-cards').innerHTML = [
+    $('sta-cards').replaceChildren(...cardNodes([
       ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || (d.goodput_estimate && d.goodput_estimate.band) || '-'], ['VLAN', u.vlan ?? '-'],
       ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
       ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
@@ -365,7 +469,7 @@ async function openSta(mac) {
       ['TX bytes', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes', latest('wlan_station_rx_bytes')?.value ?? '-'],
       ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
       ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
-    ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
+    ]));
 
     const fmtBpsAxis = v => { const a = Math.abs(v); const sg = v < 0 ? '-' : ''; return sg + (a >= 1e9 ? (a/1e9).toFixed(1)+' Gbit/s' : a >= 1e6 ? (a/1e6).toFixed(1)+' Mbit/s' : a >= 1e3 ? (a/1e3).toFixed(1)+' kbit/s' : a.toFixed(0)+' bit/s'); };
     lineChartMulti($('sta-chart-goodput'), [
@@ -403,7 +507,7 @@ async function openSta(mac) {
         new Date(t.ts_ms).toISOString(), telemetry.filter(x => x.metric === t.metric).length
       ]));
     } else {
-      $('sta-telemetry').innerHTML = '<div class="muted">No telemetry samples in selected range.</div>';
+      $('sta-telemetry').replaceChildren(mk('div', { class: 'muted' }, 'No telemetry samples in selected range.'));
     }
     const logs = d.logs || [];
     if (logs.length) {
@@ -411,35 +515,29 @@ async function openSta(mac) {
         new Date(l.ts_ms).toISOString(), l.host, l.event, l.ifname, l.message, JSON.stringify(l.attributes || {})
       ]));
     } else {
-      $('sta-logs').innerHTML = '<div class="muted">No logs in selected range.</div>';
+      $('sta-logs').replaceChildren(mk('div', { class: 'muted' }, 'No logs in selected range.'));
     }
-  } catch(e) { $('sta-summary').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; }
-}
-
-function sparkline(pts) {
-  const w=760,h=180,pad=24;
-  const vals = pts.map(p=>Math.max(p.rx_bps||0,p.tx_bps||0,1));
-  const max = Math.max(...vals,1);
-  const xs = i => pad + i*(w-2*pad)/Math.max(1,pts.length-1);
-  const ys = v => h-pad - (v/max)*(h-2*pad);
-  const line = key => pts.map((p,i)=> (i?'L':'M')+xs(i).toFixed(1)+' '+ys(p[key]||0).toFixed(1)).join(' ');
-  return '<svg width="'+w+'" height="'+h+'" viewBox="0 0 '+w+' '+h+'"><rect width="100%" height="100%" fill="#ffffff"/>'+
-    '<path d="'+line('rx_bps')+'" fill="none" stroke="#4da3ff" stroke-width="2"/>'+
-    '<path d="'+line('tx_bps')+'" fill="none" stroke="#3fb950" stroke-width="2"/>'+
-    '<text x="8" y="16" fill="#5b6776" font-size="11">blue=rx downlink, green=tx uplink, max='+esc((max/1e6).toFixed(2))+' Mbit/s</text></svg>';
+  } catch(e) { $('sta-summary').replaceChildren(mk('span', { class: 'bad' }, e.message)); }
 }
 
 async function loadFloorData() {
   try {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
     floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || []; apInputs = ap.aps || [];
-    $('floors-list').innerHTML = floors.map(f=>'<button data-action="select-floor" data-floor="'+esc(f.floor)+'">'+esc(f.floor)+' '+esc(f.name||'')+'</button>').join(' ') || '<span class="muted">No floors yet.</span>';
-    const opts = profiles.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
-    $('fp-default-profile').innerHTML = '<option value="">(use default attenuation)</option>'+opts;
-    $('wp-select').innerHTML = opts;
-    $('mat-list').innerHTML = materials.map(m=>'<div class="mono">'+esc(m.id)+': n='+esc(m.refractive_index??'-')+' α='+esc(m.absorption_coefficient_np_per_m??'-')+' Np/m σ='+esc(m.conductivity_s_per_m)+'</div>').join('');
+    if (floors.length) {
+      $('floors-list').replaceChildren(...floors.map(f =>
+        mk('button', { 'data-action': 'select-floor', 'data-floor': f.floor }, f.floor + ' ' + (f.name || ''))));
+    } else {
+      $('floors-list').replaceChildren(mk('span', { class: 'muted' }, 'No floors yet.'));
+    }
+    const defOpt = mk('option', { value: '' }, '(use default attenuation)');
+    $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
+    $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
+    $('mat-list').replaceChildren(...materials.map(m =>
+      mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m)));
     const aps = [...new Set(apInputs.map(a=>a.ap))];
-    $('fp-ap-select').innerHTML = aps.map(a=>'<option>'+esc(a)+'</option>').join('') || '<option value="">(no APs with radio profiles)</option>';
+    if (aps.length) $('fp-ap-select').replaceChildren(...aps.map(a => mk('option', null, a)));
+    else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs with radio profiles)'));
     if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
     else if (floors.length) await selectFloor(floors[0].floor);
     else drawFloor();
@@ -486,22 +584,11 @@ function toggleFloorEdit() {
   if (currentFloor) selectFloor(currentFloor); else drawFloor();
 }
 function previewFloorSvg(f) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 ' + f.width_m + ' ' + f.height_m);
-  svg.setAttribute('class', 'fp-preview-svg');
-  const bg = document.createElementNS(ns, 'rect');
-  bg.setAttribute('x', '0'); bg.setAttribute('y', '0');
-  bg.setAttribute('width', f.width_m); bg.setAttribute('height', f.height_m);
-  bg.setAttribute('fill', '#ffffff');
-  svg.appendChild(bg);
+  const svg = svgEl('svg', { viewBox: '0 0 ' + f.width_m + ' ' + f.height_m, class: 'fp-preview-svg' });
+  svg.appendChild(svgEl('rect', { x: 0, y: 0, width: f.width_m, height: f.height_m, fill: '#ffffff' }));
   const sw = Math.max(0.03, Math.min(f.width_m, f.height_m) / 600);
   for (const w of (f.walls || [])) {
-    const line = document.createElementNS(ns, 'line');
-    line.setAttribute('x1', w.start.x); line.setAttribute('y1', w.start.y);
-    line.setAttribute('x2', w.end.x); line.setAttribute('y2', w.end.y);
-    line.setAttribute('stroke', '#334e68'); line.setAttribute('stroke-width', sw);
-    svg.appendChild(line);
+    svg.appendChild(svgEl('line', { x1: w.start.x, y1: w.start.y, x2: w.end.x, y2: w.end.y, stroke: '#334e68', 'stroke-width': sw }));
   }
   return svg;
 }
@@ -542,8 +629,7 @@ async function importFloor() {
       preview.replaceChildren();
       const f0 = r.floors[0];
       if (f0 && f0.svg) preview.appendChild(previewFloorSvg(f0));
-      const info = document.createElement('div'); info.className = 'muted';
-      info.textContent = r.floors.map(f => f.id+': '+f.name+' ('+f.width_m.toFixed(1)+'×'+f.height_m.toFixed(1)+' m, '+f.walls.length+' walls)').join(' | ');
+      const info = mk('div', { class: 'muted' }, r.floors.map(f => f.id+': '+f.name+' ('+f.width_m.toFixed(1)+'×'+f.height_m.toFixed(1)+' m, '+f.walls.length+' walls)').join(' | '));
       preview.appendChild(info);
       $('fp-apply-import').classList.remove('hidden');
     } else {
@@ -575,10 +661,12 @@ function renderWalls(fp) {
     return;
   }
   const rows = (fp.walls||[]).map(w=>{
-    const opts = '<option value="">(floor default)</option>'+profiles.map(p=>'<option value="'+esc(p.name)+'" '+(w.profile===p.name?'selected':'')+'>'+esc(p.name)+'</option>').join('');
-    const sel = '<select data-change="wall-profile" data-wall-id="'+esc(w.id)+'">'+opts+'</select>';
-    const att = '<input type="number" step="0.5" class="w70" value="'+(w.attenuation_db??'')+'" placeholder="profile" data-change="wall-atten" data-wall-id="'+esc(w.id)+'">';
-    return '<tr><td>'+esc(w.id)+'</td><td class="mono">'+esc(w.start.x.toFixed(1)+','+w.start.y.toFixed(1))+' → '+esc(w.end.x.toFixed(1)+','+w.end.y.toFixed(1))+'</td><td>'+sel+'</td><td>'+att+'</td><td><button class="danger" data-action="delete-wall" data-wall-id="'+esc(w.id)+'">×</button></td></tr>';
+    const sel = mk('select', { 'data-change': 'wall-profile', 'data-wall-id': w.id });
+    sel.appendChild(mk('option', { value: '' }, '(floor default)'));
+    profiles.forEach(p => sel.appendChild(mk('option', { value: p.name, selected: w.profile === p.name }, p.name)));
+    const att = mk('input', { type: 'number', step: '0.5', class: 'w70', value: w.attenuation_db ?? '', placeholder: 'profile', 'data-change': 'wall-atten', 'data-wall-id': w.id });
+    const del = mk('button', { class: 'danger', 'data-action': 'delete-wall', 'data-wall-id': w.id }, '×');
+    return [w.id, w.start.x.toFixed(1)+','+w.start.y.toFixed(1)+' → '+w.end.x.toFixed(1)+','+w.end.y.toFixed(1), sel, att, del];
   });
   table($('fp-walls'), ['id','segment m','profile override','atten dB override',''], rows);
 }
@@ -718,21 +806,37 @@ async function planRf() {
 function renderPlan() {
   if (!lastPlan) return;
   const p = lastPlan, s = p.summary;
-  let html = '<div>Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', co-channel pairs '+s.cochannel_pairs_before+' → '+s.cochannel_pairs_after+'</div>';
-  if (!p.changes.length) html += '<div class="ok">No channel/TX-power changes recommended.</div>';
-  else {
-    html += '<table><thead><tr><th>AP</th><th>Band</th><th>Floor</th><th>Channel</th><th>TX dBm</th><th>Reason</th></tr></thead><tbody>'+
-      p.changes.map(c=>'<tr><td>'+esc(c.ap)+'</td><td>'+esc(c.band)+'</td><td>'+esc(c.floor)+'</td><td>'+esc(c.current_channel??'-')+' → '+esc(c.recommended_channel)+'</td><td>'+esc(c.current_txpower_dbm)+' → '+esc(c.recommended_txpower_dbm)+'</td><td>'+esc(c.reason)+'</td></tr>').join('')+'</tbody></table>'+
-      '<button class="primary" data-action="apply-plan" data-commit="false">Approve &amp; write candidate</button> <button data-action="apply-plan" data-commit="true">Approve, write &amp; commit</button>';
+  const nodes = [mk('div', null, 'Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', co-channel pairs '+s.cochannel_pairs_before+' → '+s.cochannel_pairs_after)];
+  if (!p.changes.length) {
+    nodes.push(mk('div', { class: 'ok' }, 'No channel/TX-power changes recommended.'));
+  } else {
+    const tableEl = mk('table');
+    tableEl.appendChild(mk('thead', null, mk('tr', null, ['AP','Band','Floor','Channel','TX dBm','Reason'].map(h => mk('th', null, h)))));
+    const tbody = mk('tbody');
+    p.changes.forEach(c => {
+      tbody.appendChild(mk('tr', null,
+        mk('td', null, c.ap), mk('td', null, c.band), mk('td', null, c.floor),
+        mk('td', null, (c.current_channel ?? '-') + ' → ' + c.recommended_channel),
+        mk('td', null, c.current_txpower_dbm + ' → ' + c.recommended_txpower_dbm),
+        mk('td', null, c.reason)));
+    });
+    tableEl.appendChild(tbody);
+    nodes.push(tableEl);
+    nodes.push(mk('button', { class: 'primary', 'data-action': 'apply-plan', 'data-commit': 'false' }, 'Approve & write candidate'));
+    nodes.push(document.createTextNode(' '));
+    nodes.push(mk('button', { 'data-action': 'apply-plan', 'data-commit': 'true' }, 'Approve, write & commit'));
   }
-  $('rf-plan-result').innerHTML = html; $('rf-plan-result2').innerHTML = html;
+  const nodes2 = nodes.map(n => n.cloneNode(true));
+  $('rf-plan-result').replaceChildren(...nodes);
+  $('rf-plan-result2').replaceChildren(...nodes2);
 }
 async function applyPlan(commit) {
   if (!lastPlan) return;
   try {
     const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true, commit})});
-    $('rf-plan-result').innerHTML += '<pre>'+esc(r.status+'\n'+(r.diff||''))+'</pre>';
-    $('rf-plan-result2').innerHTML = $('rf-plan-result').innerHTML;
+    $('rf-plan-result').appendChild(mk('pre', null, r.status+'\n'+(r.diff||'')));
+    const copy = [...$('rf-plan-result').childNodes].map(n => n.cloneNode(true));
+    $('rf-plan-result2').replaceChildren(...copy);
     status('plan '+r.status);
   } catch(e) { status(e.message,'bad'); }
 }
