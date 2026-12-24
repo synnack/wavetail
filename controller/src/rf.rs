@@ -1893,11 +1893,44 @@ pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
     }
 }
 
-fn channel_width_mhz(ap: &ApRfInput) -> u32 {
-    let h = ap.htmode.as_deref().unwrap_or("").to_ascii_uppercase();
+fn htmode_width_mhz(htmode: Option<&str>) -> u32 {
+    let h = htmode.unwrap_or("").to_ascii_uppercase();
     let digits: String = h.chars().filter(|c| c.is_ascii_digit()).collect();
     let w = digits.parse::<u32>().unwrap_or(20);
     if w >= 320 { 320 } else if w >= 160 { 160 } else if w >= 80 { 80 } else if w >= 40 { 40 } else { 20 }
+}
+
+fn channel_width_mhz(ap: &ApRfInput) -> u32 {
+    let w = htmode_width_mhz(ap.htmode.as_deref());
+    if ap.band == "2g" && w > 40 { 40 } else if ap.band == "5g" && w > 160 { 160 } else { w }
+}
+
+/// Validate a manually chosen channel against the regulatory domain and the
+/// AP's configured channel width.
+pub fn validate_channel_for_width(
+    band: &str, htmode: Option<&str>, country: Option<&str>, ch: u32,
+) -> Result<(), String> {
+    if !valid_channel_number(band, ch) {
+        return Err(format!("channel {ch} is not valid for band {band}"));
+    }
+    let allowed = all_regulatory_channels(band, country);
+    if !allowed.contains(&ch) {
+        return Err(format!(
+            "channel {ch} is not allowed for band {band} in regulatory domain {}",
+            country.unwrap_or("default"),
+        ));
+    }
+    let width = if band == "2g" {
+        htmode_width_mhz(htmode).min(40)
+    } else if band == "5g" {
+        htmode_width_mhz(htmode).min(160)
+    } else {
+        htmode_width_mhz(htmode)
+    };
+    if channel_occupancy_mhz(band, ch, width, country).is_none() {
+        return Err(format!("channel {ch} cannot be used with {width} MHz on band {band}"));
+    }
+    Ok(())
 }
 
 fn max_2g_channel(country: Option<&str>) -> u32 {
@@ -2023,6 +2056,10 @@ pub struct RfChange {
     pub ap: String,
     pub band: String,
     pub floor: String,
+    #[serde(default)]
+    pub htmode: Option<String>,
+    #[serde(default)]
+    pub channel_width_mhz: u32,
     pub current_channel: Option<u32>,
     pub recommended_channel: u32,
     pub current_txpower_dbm: f64,
@@ -2174,6 +2211,8 @@ pub fn plan_channels_and_power_with_override(
                     ap: new.ap.clone(),
                     band: new.band.clone(),
                     floor: new.floor.clone(),
+                    htmode: new.htmode.clone(),
+                    channel_width_mhz: channel_width_mhz(new),
                     current_channel: old.channel,
                     recommended_channel: new.channel.unwrap_or_else(|| {
                         channels_for_ap(new, override_channels).first().copied()
@@ -2250,6 +2289,13 @@ mod tests {
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] };
         let cand = channels_for_ap(&ap80, None);
         assert_eq!(cand, vec![36, 52]);
+        assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 36).is_ok());
+        assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 40).is_ok());
+        assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 100).is_ok());
+        assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 165).is_err());
+        assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 999).is_err());
+        assert!(validate_channel_for_width("2g", Some("HE40"), Some("NL"), 1).is_ok());
+        assert!(validate_channel_for_width("2g", Some("HE20"), Some("NL"), 1).is_ok());
         let ap_cfg = ApRfInput { allowed_channels: vec![36, 100, 116], ..ap80.clone() };
         assert_eq!(channels_for_ap(&ap_cfg, None), vec![36, 100, 116]);
         let mut ov = HashMap::new(); ov.insert("5g".to_string(), vec![52]);
@@ -2268,7 +2314,10 @@ mod tests {
             ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
         ];
         let plan = plan_channels_and_power(&[fp], &profs, &mats, &aps, 2.0, -67.0).unwrap();
-        let ch1 = plan.changes.iter().find(|c| c.ap == "a1").map(|c| c.recommended_channel).unwrap_or(36);
+        let ch1_change = plan.changes.iter().find(|c| c.ap == "a1").unwrap();
+        assert_eq!(ch1_change.htmode.as_deref(), Some("HE80"));
+        assert_eq!(ch1_change.channel_width_mhz, 80);
+        let ch1 = ch1_change.recommended_channel;
         let ch2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(40);
         assert_eq!(channel_overlap_mhz("5g", ch1, 80, Some("NL"), ch2, 80, Some("NL")), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
     }

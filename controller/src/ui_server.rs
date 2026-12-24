@@ -323,15 +323,9 @@ impl UiServer {
                 self.audit(&req, &sess.username, "403 Forbidden", "csrf");
                 return error_json("403 Forbidden", "CSRF token required");
             }
-            if path_only == "/v1/ui/rf/apply" {
-                let commit = serde_json::from_slice::<serde_json::Value>(&req.body)
-                    .ok()
-                    .and_then(|v| v.get("commit").and_then(|c| c.as_bool()))
-                    .unwrap_or(false);
-                if commit && !sess.role.can_commit() {
-                    self.audit(&req, &sess.username, "403 Forbidden", "commit requires admin");
-                    return error_json("403 Forbidden", "admin role required to commit");
-                }
+            if path_only == "/v1/ui/config/commit" && !sess.role.can_commit() {
+                self.audit(&req, &sess.username, "403 Forbidden", "commit requires admin");
+                return error_json("403 Forbidden", "admin role required to commit");
             }
         }
         let backend = crate::ui::UiBackend::Remote { store: &self.store, client: &self.remote };

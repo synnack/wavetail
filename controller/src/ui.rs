@@ -391,6 +391,17 @@ fn radio_profile_for_band(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::
 /// Build per-AP/per-band RF inputs from floorplan placements and live fleet
 /// state. Fleet `floor`/`position` values are used as a fallback when an AP
 /// has not been placed in the floorplan editor yet.
+fn ap_effective_country(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::ApConfig) -> Option<String> {
+    let mut country = None;
+    for g in &ap.groups {
+        if let Some(group) = fleet.groups.get(g) {
+            if group.country.is_some() { country = group.country.clone(); }
+        }
+    }
+    if ap.country.is_some() { country = ap.country.clone(); }
+    country
+}
+
 fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> {
     let snap = store.snapshot(now_ms());
     let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
@@ -485,7 +496,7 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
     out
 }
 
-async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, actor: &str, commit: bool) -> Result<serde_json::Value, String> {
+async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> Result<serde_json::Value, String> {
     let previous = backend.candidate_text().await?;
     let text = previous.clone().or(backend.active_text().await?).ok_or("no active or candidate configuration")?;
     let fleet = crate::fleet::parse_kdl(&text).map_err(|e| format!("active config parse: {e}"))?;
@@ -493,8 +504,17 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, act
         let Some(ap) = fleet.aps.iter().find(|a| a.name == ch.ap) else {
             return Err(format!("AP '{}' not found in configuration", ch.ap));
         };
-        if radio_profile_for_band(&fleet, ap, &ch.band).is_none() {
+        let Some(old_name) = radio_profile_for_band(&fleet, ap, &ch.band) else {
             return Err(format!("AP '{}' radio '{}' has no radio-profile", ch.ap, ch.band));
+        };
+        let old = fleet.radio_profiles.get(&old_name)
+            .ok_or_else(|| format!("AP '{}' radio '{}': missing radio-profile '{}'", ch.ap, ch.band, old_name))?;
+        let htmode = old.htmode.clone().or_else(|| old.channel_width.map(|w| format!("HE{w}")));
+        let country = ap_effective_country(&fleet, ap);
+        crate::rf::validate_channel_for_width(&ch.band, htmode.as_deref(), country.as_deref(), ch.recommended_channel)
+            .map_err(|e| format!("AP '{}' radio '{}': {e}", ch.ap, ch.band))?;
+        if !ch.recommended_txpower_dbm.is_finite() || ch.recommended_txpower_dbm < 0.0 || ch.recommended_txpower_dbm > 33.0 {
+            return Err(format!("AP '{}' radio '{}': txpower {:.1} out of range (0..33 dBm)", ch.ap, ch.band, ch.recommended_txpower_dbm));
         }
     }
     let result = async {
@@ -521,21 +541,11 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, act
             backend.set_path(&format!("ap.{}.radio.{}.radio-profile", ch.ap, ch.band), &new_name).await?;
         }
         backend.check_candidate().await?;
-        if commit {
-            backend.commit(actor, Some("RF floorplan plan applied")).await?;
-            Ok(serde_json::json!({
-                "status": "committed",
-                "changes": plan.changes.len(),
-                "outcome": {"committed": true},
-                "diff": backend.compare().await.unwrap_or_default(),
-            }))
-        } else {
-            Ok(serde_json::json!({
-                "status": "candidate_updated",
-                "changes": plan.changes.len(),
-                "diff": backend.compare().await.unwrap_or_default(),
-            }))
-        }
+        Ok(serde_json::json!({
+            "status": "candidate_updated",
+            "changes": plan.changes.len(),
+            "diff": backend.compare().await.unwrap_or_default(),
+        }))
     }.await;
     if result.is_err() {
         if let Some(prev) = previous {
@@ -979,11 +989,25 @@ pub async fn route_ui(
         }
         ("POST", ["rf", "apply"]) => {
             #[derive(Deserialize)]
-            struct ApplyReq { plan: rf::RfPlan, #[serde(default)] approve: bool, #[serde(default)] commit: bool, #[serde(default)] actor: Option<String> }
+            struct ApplyReq { plan: rf::RfPlan, #[serde(default)] approve: bool }
             let req: ApplyReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             if !req.approve { return err_resp("400 Bad Request", "explicit approve=true required"); }
-            match apply_plan_to_candidate(backend, &req.plan, req.actor.as_deref().unwrap_or("ui"), req.commit).await {
+            match apply_plan_to_candidate(backend, &req.plan).await {
                 Ok(v) => json_resp("200 OK", &v),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
+        ("GET", ["config", "diff"]) => match backend.compare().await {
+            Ok(diff) => json_resp("200 OK", &serde_json::json!({"diff": diff})),
+            Err(e) => err_resp("400 Bad Request", e),
+        },
+        ("POST", ["config", "commit"]) => {
+            #[derive(Deserialize)]
+            struct CommitReq { #[serde(default)] confirm: bool, #[serde(default)] comment: Option<String>, #[serde(default)] actor: Option<String> }
+            let req: CommitReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            if !req.confirm { return err_resp("400 Bad Request", "explicit confirm=true required after reviewing pending changes"); }
+            match backend.commit(req.actor.as_deref().unwrap_or("ui"), req.comment.as_deref()).await {
+                Ok(()) => json_resp("200 OK", &serde_json::json!({"status": "committed"})),
                 Err(e) => err_resp("400 Bad Request", e),
             }
         }
@@ -1248,6 +1272,14 @@ ap "ap1" {
     async fn floorplan_import_wall_override_and_rf_plan_apply() {
         let (mgr, _dir) = manager("rf");
         let store = mgr.store.clone();
+        // Seed AP radio discovery so the planner reads htmode/country from the
+        // resolved AP profile state, as it does on a live controller.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
+            None,
+        );
+        mgr.reload_from_file("test").unwrap();
         let svg = r#"<svg width="20m" height="10m" viewBox="0 0 200 100"><rect x="10" y="10" width="80" height="40"/><line x1="100" y1="10" x2="100" y2="90"/></svg>"#;
         let body = serde_json::json!({"format":"svg","data":svg,"default_wall_profile":"wood_gypsum"}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/floorplans/1/import", body.as_bytes()).await;
@@ -1270,19 +1302,55 @@ ap "ap1" {
         assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "ap1" && a["band"] == "5g"));
         assert!(aps["fleet_aps"].as_array().unwrap().iter().any(|a| a["name"] == "unplaced-ap"),
             "unplaced fleet APs must be offered for placement: {aps}");
-        let plan_body = serde_json::json!({"step_m": 2.0}).to_string();
+        // The plan must read htmode/channel width from the AP profile state.
+        assert_eq!(aps["aps"].as_array().unwrap().iter()
+            .find(|a| a["ap"] == "ap1" && a["band"] == "5g").unwrap()["htmode"], "HE80");
+        let plan_body = serde_json::json!({"step_m": 2.0, "allowed_channels": {"5g": [52]}}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/plan", plan_body.as_bytes()).await;
         let plan = json(&resp);
         assert_eq!(plan["requires_approval"], true);
+        let mut edited = plan.clone();
+        let ch5 = edited["changes"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["ap"] == "ap1" && c["band"] == "5g").expect("plan must include ap1 5g change");
+        assert_eq!(ch5["channel_width_mhz"], 80);
+        assert_eq!(ch5["htmode"], "HE80");
+        assert_eq!(ch5["recommended_channel"], 52);
+        // Invalid manual edits are rejected by the backend.
+        let mut bad = edited.clone();
+        let bad_ch = bad["changes"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["ap"] == "ap1" && c["band"] == "5g").unwrap();
+        bad_ch["recommended_channel"] = serde_json::json!(999);
+        let apply_body = serde_json::json!({"plan": bad, "approve": true}).to_string();
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("400"), "{}", String::from_utf8_lossy(&resp));
         // Applying without approval is rejected.
-        let apply_body = serde_json::json!({"plan": plan, "approve": false}).to_string();
+        let apply_body = serde_json::json!({"plan": edited, "approve": false}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
-        let apply_body = serde_json::json!({"plan": plan, "approve": true, "commit": false}).to_string();
+        // Manual edit of channel/TX power is written to the candidate config,
+        // without committing.
+        let ch5 = edited["changes"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["ap"] == "ap1" && c["band"] == "5g").unwrap();
+        ch5["recommended_channel"] = serde_json::json!(40);
+        ch5["recommended_txpower_dbm"] = serde_json::json!(14.0);
+        let apply_body = serde_json::json!({"plan": edited, "approve": true}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/rf/apply", apply_body.as_bytes()).await;
         let applied = json(&resp);
         assert_eq!(applied["status"], "candidate_updated", "{applied}");
-        assert!(mgr.candidate_text().unwrap().contains("auto-ap1-5g"));
+        let cand = mgr.candidate_text().unwrap();
+        assert!(cand.contains("auto-ap1-5g"), "{cand}");
+        assert!(cand.contains("channel 40"), "{cand}");
+        assert!(cand.contains("txpower 14"), "{cand}");
+        assert!(!mgr.active_text().unwrap().contains("auto-ap1-5g"), "apply must not commit");
+        // Pending diff is available for review before a separate commit.
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/config/diff", b"").await;
+        let diff = json(&resp);
+        assert!(diff["diff"].as_str().unwrap_or("").contains("auto-ap1-5g"), "{diff}");
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/config/commit", br#"{"confirm":false}"#).await;
+        assert!(String::from_utf8_lossy(&resp).contains("400"));
+        let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/config/commit", br#"{"confirm":true,"comment":"edited RF plan"}"#).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        assert!(mgr.active_text().unwrap().contains("auto-ap1-5g"));
     }
 
     #[tokio::test]

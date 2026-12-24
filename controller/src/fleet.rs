@@ -350,7 +350,7 @@ pub fn resolve_ap(
                     profile: profile_name.clone(),
                     device: None,
                     ifname: None,
-                    band: None,
+                    band: Some(band.clone()),
                     bss_index: None,
                     htmode: htmode.clone(),
                     txpower,
@@ -2270,7 +2270,9 @@ ap "a1" {
         apply_fleet(&fleet, &store).unwrap();
         let now = crate::now_ms();
         let p5 = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "profile:default_radio1".into() }, now).unwrap();
+        assert_eq!(p5["band"], "5g");
         assert_eq!(p5["allowed_channels"], serde_json::json!([36, 40, 44, 48, 52, 56, 60, 64]));
+        assert_eq!(p5["htmode"], "HE80");
     }
 
     #[test]
