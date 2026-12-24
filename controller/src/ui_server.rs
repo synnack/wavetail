@@ -87,7 +87,10 @@ fn add_security_headers(mut resp: Vec<u8>) -> Vec<u8> {
     for (k, v) in security_headers() {
         headers.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    resp.splice(pos..pos, headers);
+    // `pos` is the CRLF terminating the last existing header line; insert
+    // after that line terminator and before the blank line, never inside the
+    // `Connection: close` value or before the final CRLF.
+    resp.splice(pos + 2..pos + 2, headers);
     resp
 }
 
@@ -416,6 +419,10 @@ mod tests {
         assert!(!text.contains("unsafe-inline"));
         assert!(text.contains("X-Frame-Options: DENY"));
         assert!(text.contains("X-Content-Type-Options: nosniff"));
+        let (head, body) = text.split_once("\r\n\r\n").expect("http_response terminator");
+        assert_eq!(body, "ok");
+        assert!(head.lines().any(|l| l == "Connection: close"), "Connection header malformed: {head}");
+        assert!(head.lines().skip(1).all(|l| l.contains(':')), "malformed header line: {head}");
     }
 
     #[test]
@@ -458,10 +465,22 @@ mod tests {
 
     #[test]
     fn route_responses_get_security_headers() {
-        let resp = add_security_headers(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}".to_vec());
+        let resp = add_security_headers(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+        );
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains(STRICT_CSP), "route response missing strict CSP");
         assert!(text.contains("X-Frame-Options: DENY"));
+        // Regression: security headers must be inserted as complete header
+        // lines before the blank-line terminator, not into the last header or
+        // into the response body (which broke JSON parsing in the browser).
+        let (head, body) = text.split_once("\r\n\r\n").expect("response terminator");
+        assert_eq!(body, "{}", "response body corrupted: {body:?}");
+        assert!(head.lines().any(|l| l == "Connection: close"), "Connection header corrupted: {head}");
+        assert!(head.lines().any(|l| l == "Content-Type: application/json"));
+        assert!(head.lines().any(|l| l.starts_with("Content-Security-Policy: ")));
+        assert!(!text.contains("closeX-"), "security header concatenated onto Connection");
+        assert_eq!(body.parse::<serde_json::Value>().unwrap(), serde_json::json!({}));
     }
 
     #[test]
