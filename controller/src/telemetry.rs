@@ -1290,6 +1290,81 @@ fn logs_query(mac: &str, range_s: u64, limit: u64) -> String {
     )
 }
 
+/// Clients seen in station telemetry within the window — the way back to
+/// clients that are no longer connected (their live state is withdrawn).
+#[derive(Debug, Clone, Serialize)]
+pub struct StaHistoryRow {
+    pub mac: String,
+    pub last_seen_ms: i64,
+}
+
+fn station_history_query(range_s: u64) -> String {
+    format!(
+        "SELECT labels['station'] AS mac, toUnixTimestamp64Milli(max(ts)) AS last \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND \
+           AND metric LIKE 'wlan_station_%' AND labels['station'] != '' \
+         GROUP BY mac ORDER BY last DESC LIMIT 500 FORMAT JSONEachRow"
+    )
+}
+
+fn parse_station_history_rows(text: &str) -> Result<Vec<StaHistoryRow>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("station history row: {e}"))?;
+        let mac = v.get("mac").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if mac.is_empty() { continue; }
+        let last_seen_ms = as_f64(&v, "last").unwrap_or(0.0) as i64;
+        out.push(StaHistoryRow { mac, last_seen_ms });
+    }
+    Ok(out)
+}
+
+/// Distinct clients seen in the past `range_s` seconds, newest first, with
+/// the still-known usernames from live state where available.
+pub async fn sta_history(store: &StateStore, range_s: u64) -> serde_json::Value {
+    let range = range_s.clamp(60, 30 * 24 * 3600);
+    let mut err = None;
+    let mut stations: Vec<serde_json::Value> = Vec::new();
+    if let Some(url) = clickhouse_url() {
+        match crate::persist::clickhouse_post(&url, &station_history_query(range)).await {
+            Ok(text) => match parse_station_history_rows(&text) {
+                Ok(rows) => {
+                    let at = now_ms();
+                    let names: std::collections::HashMap<String, serde_json::Value> =
+                        crate::users::build_users(store, at)
+                            .into_iter()
+                            .map(|u| {
+                                let mut v = serde_json::Map::new();
+                                if let Some(user) = &u.user { v.insert("user".into(), serde_json::json!(user)); }
+                                if let Some(outer) = &u.outer_identity { v.insert("outer_identity".into(), serde_json::json!(outer)); }
+                                (u.mac, serde_json::Value::Object(v))
+                            })
+                            .collect();
+                    for r in rows {
+                        let mut v = serde_json::json!({
+                            "mac": r.mac,
+                            "last_seen_ms": r.last_seen_ms,
+                        });
+                        if let Some(extra) = names.get(&r.mac) {
+                            if let Some(user) = extra.get("user") { v["user"] = user.clone(); }
+                            if let Some(outer) = extra.get("outer_identity") { v["outer_identity"] = outer.clone(); }
+                        }
+                        stations.push(v);
+                    }
+                }
+                Err(e) => err = Some(e),
+            },
+            Err(e) => err = Some(e),
+        }
+    } else {
+        err = Some("telemetry backend not configured".into());
+    }
+    serde_json::json!({ "stations": stations, "range_s": range, "telemetry_error": err })
+}
+
 fn as_f64(v: &serde_json::Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|x| {
         x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
@@ -1715,6 +1790,30 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_history_query_parses_and_scopes_to_window() {
+        let q = station_history_query(86_400);
+        assert!(q.contains("INTERVAL 86400 SECOND"), "{q}");
+        assert!(q.contains("wlan_station_%"), "{q}");
+        assert!(q.contains("labels['station']"), "{q}");
+        let rows = parse_station_history_rows(
+            "{\"mac\":\"02:00:00:00:00:01\",\"last\":1700000000000}\n\n{\"mac\":\"\",\"last\":1}\n",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].mac, "02:00:00:00:00:01");
+        assert_eq!(rows[0].last_seen_ms, 1_700_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn sta_history_route_returns_empty_without_backend() {
+        let store = StateStore::new("hist");
+        let v = sta_history(&store, 86_400).await;
+        assert_eq!(v["stations"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(v["range_s"], 86_400);
+        assert!(v["telemetry_error"].as_str().is_some(), "missing backend surfaces as telemetry_error");
+    }
 
     #[test]
     fn goodput_estimate_models_overhead_and_multi_client_contention() {
