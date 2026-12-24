@@ -1476,15 +1476,6 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     // Estimate goodput from PHY rate, protocol efficiency and available
     // airtime. The byte-counter delta is measured throughput, not goodput.
     let mut airtime_util: Option<f64> = None;
-    if let Some(ap_name) = detail.user.as_ref().and_then(|u| u.get("ap")).and_then(|v| v.as_str()) {
-        if let Ok(text) = crate::persist::clickhouse_post(&url, &ap_interfaces_query(ap_name)).await {
-            if let Ok(rows) = parse_interfaces_rows(&text) {
-                if !rows.is_empty() {
-                    airtime_util = Some(rows.iter().map(|r| r.airtime).fold(0.0f64, f64::max));
-                }
-            }
-        }
-    }
     let latest_metric = |name: &str| -> Option<f64> {
         detail.telemetry.iter().rev().find_map(|t| {
             if t.get("metric").and_then(|m| m.as_str()) == Some(name) {
@@ -1496,14 +1487,30 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let phy_up = latest_metric("wlan_station_rx_bitrate");
     let expected = latest_metric("wlan_station_expected_throughput");
     let mut band = detail.user.as_ref().and_then(|u| u.get("band")).and_then(|v| v.as_str()).map(String::from);
-    // Count active stations on the same AP radio from telemetry at the same
-    // sample time, rather than stale controller state entries.
+    // Resolve the AP host/device from station telemetry, count active stations
+    // on that radio, and read BSS airtime utilization for the same AP.
     let mut active_counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    let mut station_host: Option<String> = None;
+    let mut station_device: Option<String> = None;
     if let Ok(text) = crate::persist::clickhouse_post(&url, &station_device_query(mac, range)).await {
         if let Some((host, device)) = parse_station_device(&text) {
             if band.is_none() { band = band_from_device(&device); }
+            station_host = Some(host.clone());
+            station_device = Some(device.clone());
             if let Ok(text) = crate::persist::clickhouse_post(&url, &active_clients_query(&host, &device, range)).await {
                 active_counts = parse_active_clients(&text);
+            }
+        }
+    }
+    if let Some(host) = &station_host {
+        if let Ok(text) = crate::persist::clickhouse_post(&url, &ap_interfaces_query(host)).await {
+            if let Ok(rows) = parse_interfaces_rows(&text) {
+                if !rows.is_empty() {
+                    let chosen = station_device.as_deref()
+                        .and_then(|dev| rows.iter().find(|r| r.device == dev))
+                        .or_else(|| rows.iter().max_by(|a, b| a.airtime.partial_cmp(&b.airtime).unwrap_or(std::cmp::Ordering::Equal)));
+                    airtime_util = chosen.map(|r| r.airtime);
+                }
             }
         }
     }
