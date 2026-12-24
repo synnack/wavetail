@@ -271,14 +271,16 @@ function barList(el, rows, unit, colorFn, opts={}) {
 }
 
 // Render width for the time-series charts: the panel's actual content
-// width, so charts fill their panel instead of floating at a fixed 760px.
-// Falls back to 760 when the element is not laid out yet (hidden tab).
-const CHART_MIN_W = 420, CHART_MAX_W = 1600;
+// width, so charts fill their panel exactly. Re-measured on every draw and
+// re-drawn by the ResizeObserver below whenever the panel changes size —
+// that also covers the first layout of a freshly-shown tab (width 0 until
+// then) and window resizes.
+const CHART_MIN_W = 420;
 function chartWidth(el) {
   const host = el.closest('.panel') || el;
   let w = Math.floor(host.getBoundingClientRect().width) - 26; // panel padding
   if (!w || w < CHART_MIN_W) w = CHART_MIN_W;
-  return Math.min(w, CHART_MAX_W);
+  return w;
 }
 
 function lineChart(el, pts, color) {
@@ -304,8 +306,6 @@ function lineChart(el, pts, color) {
   el.replaceChildren(svg);
 }
 
-// Typical sampling interval of a time series — the "normal" spacing that
-// defines what counts as a gap. A mean would be dominated by the gaps
 // Base sampling resolution of a time series: the smallest interval that
 // occurs. A mean (or even a median, once a series has more gaps than
 // samples) gets dominated by the gaps themselves; the minimum is the
@@ -451,8 +451,8 @@ async function renderAp(name) {
 // the new panel width without refetching.
 let lastCharts = []; // {el, draw: () => void}
 function registerChart(el, draw) {
-  lastCharts = lastCharts.filter(c => c.el !== el);
-  lastCharts.push({ el, draw });
+  const known = lastCharts.find(c => c.el === el);
+  if (known) { known.draw = draw; } else { lastCharts.push({ el, draw }); observeChart(el); }
 }
 
 async function loadOverview() {
@@ -1777,19 +1777,14 @@ if (cf) cf.addEventListener('input', () => {
   clientsFilterTimer = setTimeout(loadClientsView, 300);
 });
 ['ov-range','sta-range'].forEach(id => { const el = $(id); if (el) el.addEventListener('change', persistUiState); });
-// Re-render time-series charts at the new panel width on resize.
-let resizeTimer = null;
-let lastInnerW = window.innerWidth;
-window.addEventListener('resize', () => {
-  if (Math.abs(window.innerWidth - lastInnerW) < 24) return; // scrollbar noise
-  lastInnerW = window.innerWidth;
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    for (const c of lastCharts) {
-      // Only re-render charts whose tab is visible; hidden panels measure 0.
-      if (c.el.closest('.hidden') || (c.el.offsetParent === null && c.el.getBoundingClientRect().width < CHART_MIN_W)) continue;
-      c.draw();
-    }
-  }, 200);
-});
+// Re-render charts whenever their container actually changes size: window
+// resizes, a tab becoming visible (0 → real width), font reflow. Draw is
+// cheap (cached dataset) and only fires for real width changes.
+const chartRO = (typeof ResizeObserver !== 'undefined') ? new ResizeObserver(entries => {
+  for (const e of entries) {
+    const c = lastCharts.find(c => c.el === e.target);
+    if (c && e.contentRect.width > CHART_MIN_W) c.draw();
+  }
+}) : null;
+function observeChart(el) { if (chartRO) chartRO.observe(el); }
 boot();

@@ -759,7 +759,10 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     let ui_js_src = include_str!("ui/ui.js");
     assert!(ui_js_src.contains("function pathWithGaps") && ui_js_src.contains("baseInterval"), "chart gap splitting missing");
     assert!(ui_js_src.contains("function chartWidth") && ui_js_src.contains("width: '100%'"), "charts must fill their panel width");
+    assert!(ui_js_src.contains("ResizeObserver"), "charts must re-render when their panel resizes");
     assert!(ui_js_src.contains("{fullScale:true}"), "percent bars must use a fixed 0-100 scale");
+    let telemetry_src = include_str!("../src/telemetry.rs");
+    assert!(telemetry_src.contains("fn normalize_airtime_points"), "overview airtime series must normalize pre-percent samples");
 }
 
 #[test]

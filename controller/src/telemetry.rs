@@ -319,6 +319,18 @@ fn parse_time_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
     Ok(out)
 }
 
+/// Airtime stored before the agent emitted real percents (17c9ed7) is raw
+/// 0..255 ticks; avg() over a window mixing both scales can exceed 100 and
+/// stretches the axis past 100 (the 101.1 legend). Same normalization as
+/// aggregate_radio_series: values above 100 are old-format ticks.
+fn normalize_airtime_points(mut v: Vec<TimePoint>) -> Vec<TimePoint> {
+    for p in &mut v {
+        if p.value > 100.0 { p.value = p.value * 100.0 / 255.0; }
+        if p.value < 0.0 { p.value = 0.0; }
+    }
+    v
+}
+
 fn pie_from_counts(map: std::collections::HashMap<String, u64>) -> Vec<PieSlice> {
     let mut v: Vec<PieSlice> = map.into_iter().map(|(label, value)| PieSlice { label, value }).collect();
     v.sort_by(|a, b| b.value.cmp(&a.value).then(a.label.cmp(&b.label)));
@@ -1182,7 +1194,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
     }
     match crate::persist::clickhouse_post(&url, &series_query("wlan_bss_airtime_utilization", range)).await {
         Ok(text) => match parse_time_series_rows(&text) {
-            Ok(v) => out.airtime_series = v,
+            Ok(v) => out.airtime_series = normalize_airtime_points(v),
             Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
         },
         Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
@@ -1983,6 +1995,25 @@ mod tests {
         ];
         let pts = build_goodput_series(&rows);
         assert_eq!(pts[1].tx_pps, None, "reset must not chart a negative/insane rate");
+    }
+
+    #[test]
+    fn airtime_series_normalizes_pre_percent_raw_samples() {
+        // Old agents emitted 0..255 ticks; avg() over a window mixing raw
+        // and percent samples exceeded 100 (the 101.1 legend). >100 is
+        // rescaled x100/255, <=100 is left alone, negatives clamp.
+        let v = normalize_airtime_points(vec![
+            TimePoint { t_ms: 1000, value: 101.1 },
+            TimePoint { t_ms: 2000, value: 255.0 },
+            TimePoint { t_ms: 3000, value: 87.5 },
+            TimePoint { t_ms: 4000, value: -3.0 },
+        ]);
+        assert!((v[0].value - 101.1 * 100.0 / 255.0).abs() < 1e-9);
+        assert!((v[1].value - 100.0).abs() < 1e-9);
+        assert_eq!(v[2].value, 87.5);
+        assert_eq!(v[3].value, 0.0);
+        let max = v.iter().map(|p| p.value).fold(0.0, f64::max);
+        assert!(max <= 100.0, "axis can no longer stretch past 100: {max}");
     }
 
     #[test]
