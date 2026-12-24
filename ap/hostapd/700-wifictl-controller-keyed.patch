@@ -1,6 +1,8 @@
+diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+index 87c123d..3638615 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -2341,6 +2341,8 @@
+@@ -2341,6 +2341,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
  		bss->start_disabled = atoi(pos);
  	} else if (os_strcmp(buf, "ap_isolate") == 0) {
  		bss->isolate = atoi(pos);
@@ -9,9 +11,11 @@
  	} else if (os_strcmp(buf, "ap_max_inactivity") == 0) {
  		bss->ap_max_inactivity = atoi(pos);
  	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
+diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+index f1729b1..7ffdf68 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -352,6 +352,11 @@
+@@ -352,6 +352,11 @@ struct hostapd_bss_config {
  	int num_deny_mac;
  	int wds_sta;
  	int isolate;
@@ -23,9 +27,11 @@
  	int start_disabled;
  
  	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
+diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
+index 80b6a20..0c71ad9 100644
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -578,7 +578,11 @@
+@@ -578,7 +578,11 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
  	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
  				    elems.supp_op_classes_len);
  
@@ -38,9 +44,35 @@
  		if (ie == NULL || ielen == 0) {
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
+diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index d8ae301..faefcd3 100644
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -4199,6 +4199,11 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+ 		accounting_sta_start(hapd, sta);
+ 	}
+ 
++	/* wifictl: controller-keyed BSS - the controller owns EAP and the
++	 * 4-way handshake over the raw path; hostapd must not start its own
++	 * 802.1X / wpa_auth state machine (the agent authorizes the port on
++	 * the controller's behalf via wifictl_authorize). */
++	if (!hapd->conf->wifictl_controller_keyed) {
+ 	/* Start IEEE 802.1X authentication process for new stations */
+ 	ieee802_1x_new_station(hapd, sta);
+ 	if (reassoc) {
+@@ -4214,6 +4219,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+ 		 * based on the port authorized event. */
+ 		wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);
+ 	}
++	}
+ 
+ 	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
+ 		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
+diff --git a/src/ap/ubus.c b/src/ap/ubus.c
+index 8197fd5..a7aa3e7 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
-@@ -1643,9 +1643,103 @@
+@@ -1643,9 +1643,103 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
  #endif
  
  
