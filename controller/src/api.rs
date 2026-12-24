@@ -170,7 +170,13 @@ fn record_ap_endpoint(
     changed
 }
 
-async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>), String> {
+#[derive(PartialEq)]
+enum ClientPersistence {
+    KeepAlive,
+    Close,
+}
+
+async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>, ClientPersistence), String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -193,10 +199,24 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     let method = parts.next().ok_or("missing method")?.to_string();
     let path = parts.next().ok_or("missing path")?.to_string();
     let mut content_length = 0usize;
+    // HTTP/1.1 defaults to persistent connections; `Connection: close`
+    // (HTTP/1.0 style, sent by the Rust internal clients) keeps the old
+    // one-request-then-shutdown behavior.
+    let mut persistence = if first.ends_with("HTTP/1.0") {
+        ClientPersistence::Close
+    } else {
+        ClientPersistence::KeepAlive
+    };
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().map_err(|_| "bad content-length")?;
+            } else if name.eq_ignore_ascii_case("connection") {
+                persistence = if value.trim().eq_ignore_ascii_case("close") {
+                    ClientPersistence::Close
+                } else {
+                    ClientPersistence::KeepAlive
+                };
             }
         }
     }
@@ -212,7 +232,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
-    Ok((method, path, body))
+    Ok((method, path, body, persistence))
 }
 
 fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>) -> u64 {
@@ -1018,8 +1038,8 @@ async fn route_one(
     is_admin: bool,
     peer_ip: Option<IpAddr>,
     mut changed: bool,
-) -> Result<(Vec<u8>, bool), ()> {
-    let (method, path, body) = match read_request(tls).await {
+) -> Result<(Vec<u8>, bool, ClientPersistence), ()> {
+    let (method, path, body, persistence) = match read_request(tls).await {
         Ok(r) => r,
         Err(_) => return Err(()),
     };
@@ -1049,7 +1069,7 @@ async fn route_one(
     } else {
         (route(store, &method, &path, &body, is_admin, cn, peer_ip).await, false)
     };
-    Ok((response, config_changed || changed))
+    Ok((response, config_changed, persistence))
 }
 
 async fn handle_conn(
@@ -1078,8 +1098,9 @@ async fn handle_conn(
         _ => false,
     };
     // Keep-alive: agents pool connections and send many requests on one TLS
-    // session; each request is answered inline. The loop ends on EOF, an
-    // unreadable/oversized request, or KEEP_ALIVE_IDLE silence.
+    // session; each request is answered inline. The loop ends when the
+    // client asks to close (legacy clients do), on EOF, on an
+    // unreadable/oversized request, or on KEEP_ALIVE_IDLE silence.
     for _ in 0..10_000 {
         match tokio::time::timeout(
             KEEP_ALIVE_IDLE,
@@ -1087,11 +1108,14 @@ async fn handle_conn(
         )
         .await
         {
-            Ok(Ok((response, changed_now))) => {
+            Ok(Ok((response, changed_now, persistence))) => {
                 if tls.write_all(&response).await.is_err() || tls.flush().await.is_err() {
                     break;
                 }
                 changed = changed_now;
+                if persistence == ClientPersistence::Close {
+                    break;
+                }
             }
             _ => break,
         }

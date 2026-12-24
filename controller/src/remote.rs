@@ -71,6 +71,9 @@ impl RemoteController {
             .await
             .map_err(|e| format!("controller TLS: {e}"))?;
         let body_bytes = body.map(|b| b.to_string()).unwrap_or_default();
+        // Framed by Content-Length (no hang risk against a keep-alive
+        // server); Connection: close keeps the server's one-shot path, this
+        // client makes too few calls to profit from pooling.
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_bytes}",
             self.host_header,
@@ -79,22 +82,44 @@ impl RemoteController {
         tls.write_all(req.as_bytes()).await.map_err(|e| format!("controller write: {e}"))?;
         tls.flush().await.map_err(|e| format!("controller flush: {e}"))?;
         let mut resp = Vec::new();
-        match tls.read_to_end(&mut resp).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(e) => return Err(format!("controller read: {e}")),
-        }
-        let text = String::from_utf8_lossy(&resp).to_string();
-        let status = text
+        // Read headers first, then the framed body.
+        let header_end = loop {
+            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let mut chunk = [0u8; 4096];
+            let n = tls.read(&mut chunk).await.map_err(|e| format!("controller read: {e}"))?;
+            if n == 0 {
+                return Err("controller read: unexpected eof in headers".into());
+            }
+            resp.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&resp[..header_end]).to_string();
+        let status = header_text
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
-        let body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_default();
+        let content_length = header_text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        let mut body_buf = resp[header_end + 4..].to_vec();
+        while body_buf.len() < content_length {
+            let mut chunk = [0u8; 4096];
+            let n = tls.read(&mut chunk).await.map_err(|e| format!("controller read: {e}"))?;
+            if n == 0 {
+                break; // server closed early; use what we have
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+        body_buf.truncate(content_length.max(body_buf.len()));
+        let body = String::from_utf8_lossy(&body_buf).to_string();
         Ok((status, body))
     }
 
