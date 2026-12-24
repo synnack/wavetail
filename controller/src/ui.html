@@ -432,8 +432,8 @@ async function openAp(name) {
     table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
     table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
     const clients = d.clients || [];
-    table($('ap-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
-      c.mac, c.user || '-', c.ssid || '-', c.band || '-', c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
+    table($('ap-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
+      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', c.band || '-', c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
       c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
       c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
       c.tx_retries ?? '-', c.tx_failed ?? '-'
@@ -474,7 +474,7 @@ async function loadOverview() {
     ], fmtBpsAxis);
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
+    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), i=>openSta(d.users[i].mac));
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -482,7 +482,7 @@ async function loadOverview() {
 async function loadClients() {
   try {
     const d = await api('/v1/ui/overview');
-    table($('clients-table'), ['STA','User','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), i=>openSta(d.users[i].mac));
+    table($('clients-table'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-',u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-']), i=>openSta(d.users[i].mac));
   } catch(e) { status(e.message,'bad'); }
 }
 
@@ -496,7 +496,7 @@ async function openSta(mac) {
     const d = await api('/v1/ui/sta/'+encodeURIComponent(mac)+'?range=900&limit=2000');
     const u = d.user || {};
     $('sta-summary').innerHTML = '<table><tbody>'+Object.entries({
-      mac:d.mac, user:u.user, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,
+      mac:d.mac, user:u.user, outer_identity:u.outer_identity, ssid:u.ssid, band:u.band, vlan:u.vlan, ipv4:u.ipv4, ipv6:u.ipv6, ap:u.ap,
       owner:u.owner, suite:u.suite, assoc_ms:u.assoc_ms, ipv4_ms:u.ipv4_ms, ipv6_ms:u.ipv6_ms,
     }).map(([k,v])=>'<tr><th>'+esc(k)+'</th><td>'+esc(v??'-')+'</td></tr>').join('')+'</tbody></table>';
     const pts = d.goodput || [];

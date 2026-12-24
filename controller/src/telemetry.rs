@@ -117,6 +117,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
         .map(|u| serde_json::json!({
             "mac": u.mac,
             "user": u.user,
+            "outer_identity": u.outer_identity,
             "ssid": u.ssid,
             "band": u.band,
             "vlan": u.vlan,
@@ -759,7 +760,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         // Still return clients with state-only information.
         for u in &ap_clients {
             out.clients.push(serde_json::json!({
-                "mac": u.mac, "user": u.user, "ssid": u.ssid, "band": u.band,
+                "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
                 "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
                 "last_seen_ms": u.last_seen_ms,
             }));
@@ -778,7 +779,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     for u in &ap_clients {
         let m = station_metrics.get(&u.mac);
         out.clients.push(serde_json::json!({
-            "mac": u.mac, "user": u.user, "ssid": u.ssid, "band": u.band,
+            "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
             "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
             "last_seen_ms": u.last_seen_ms,
             "signal_dbm": m.and_then(|x| x.signal_dbm),
@@ -1238,7 +1239,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         .find(|u| u.mac == mac)
         .map(|u| {
             serde_json::json!({
-                "mac": u.mac, "user": u.user, "ssid": u.ssid, "band": u.band,
+                "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
                 "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "ap": u.ap,
                 "owner": u.owner, "suite": u.suite, "assoc_ms": u.assoc_ms,
                 "first_ipv4_ms": u.first_ipv4_ms, "first_ipv6_ms": u.first_ipv6_ms,
@@ -1440,6 +1441,10 @@ mod tests {
             StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ssid".into() },
             serde_json::json!("lab"), None,
         );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "identity".into() },
+            serde_json::json!({"outer_identity": "anon@example.org", "radius_user": "alice"}), None,
+        );
         let d = dashboard(&store, now_ms(), 3600).await;
         assert_eq!(d.clients_total, 1);
         assert_eq!(d.clients_2g, 0);
@@ -1448,6 +1453,8 @@ mod tests {
         assert!(d.clients_by_ssid.iter().any(|s| s.label == "lab" && s.value == 1));
         assert!(d.ap_status.iter().any(|a| a.name == "ap1" && a.status == "online"));
         assert!(d.ap_status_pie.iter().any(|s| s.label == "online" && s.value == 1));
+        assert_eq!(d.users[0]["outer_identity"], "anon@example.org");
+        assert_eq!(d.users[0]["user"], "alice");
     }
 
     #[test]
