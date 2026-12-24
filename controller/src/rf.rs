@@ -59,12 +59,24 @@ pub struct WallLayer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallPath {
+    /// Fraction of wall area following this layer stack (sum over paths = 1).
+    pub fraction: f64,
+    pub layers: Vec<WallLayer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WallProfile {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub description: String,
     pub layers: Vec<WallLayer>,
+    /// Optional lateral/parallel paths for heterogeneous walls (e.g. periodic
+    /// steel studs in an insulated partition). Empty means `layers` is the
+    /// single full-wall stack.
+    #[serde(default)]
+    pub parallel_paths: Vec<WallPath>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -133,8 +145,9 @@ fn default_materials() -> Vec<Material> {
         itu("gypsum", "Plasterboard / gypsum board", 2.73, 0.0, 0.0085, 0.9395),
         // Mineral-fibre insulation approximated by ITU ceiling board (low-loss porous board).
         itu("rockwool", "Rockwool insulation (ceiling-board approximation)", 1.48, 0.0, 0.0011, 1.0750),
-        // Effective sparse steel framing: not an ITU bulk material.
-        explicit("metal_stud", "Metal stud (effective)", 1.20, 2000.0, 0.0),
+        // Galvanised sheet-steel studs; sparse in the wall plane (see the
+        // metalstud_rockwool_gypsum parallel-path profile).
+        explicit("metal_stud", "Galvanised steel stud (sheet steel)", 1.0, 0.0, 5_000_000.0),
         itu("brick", "Brick", 3.91, 0.0, 0.0238, 0.16),
         itu("concrete", "Concrete", 5.24, 0.0, 0.0462, 0.7822),
         itu("glass", "Glass", 6.31, 0.0, 0.0036, 1.3394),
@@ -147,13 +160,25 @@ fn default_materials() -> Vec<Material> {
 fn default_profiles() -> Vec<WallProfile> {
     let l = |m: &str, t: f64| WallLayer { material: m.into(), thickness_m: t };
     vec![
-        WallProfile { name: "wood_gypsum".into(), description: "Wood stud + gypsum board".into(), layers: vec![l("gypsum", 0.0125), l("wood", 0.09), l("gypsum", 0.0125)] },
-        WallProfile { name: "metalstud_rockwool_gypsum".into(), description: "Metal stud + rockwool + gypsum".into(), layers: vec![l("gypsum", 0.0125), l("rockwool", 0.09), l("metal_stud", 0.001), l("gypsum", 0.0125)] },
-        WallProfile { name: "brick".into(), description: "Solid brick".into(), layers: vec![l("brick", 0.10)] },
-        WallProfile { name: "concrete".into(), description: "Reinforced concrete".into(), layers: vec![l("concrete", 0.20)] },
-        WallProfile { name: "glass".into(), description: "Single glazing".into(), layers: vec![l("glass", 0.006)] },
-        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.00000002), l("glass", 0.006)] },
-        WallProfile { name: "open".into(), description: "Open doorway / no wall".into(), layers: vec![] },
+        WallProfile { name: "wood_gypsum".into(), description: "Wood stud + gypsum board".into(), layers: vec![l("gypsum", 0.0125), l("wood", 0.09), l("gypsum", 0.0125)], parallel_paths: vec![] },
+        // Steel studs at ~600 mm centres (~50-60 mm flange, ~10% of wall
+        // area) with rockwool between and gypsum boards. Modelled as an
+        // area-weighted parallel mix of the insulated cavity path (90%) and
+        // the steel-stud path (10%); a continuous metal sheet is wrong.
+        WallProfile {
+            name: "metalstud_rockwool_gypsum".into(),
+            description: "Steel studs @600mm + rockwool + gypsum (10% stud area)".into(),
+            layers: vec![],
+            parallel_paths: vec![
+                WallPath { fraction: 0.90, layers: vec![l("gypsum", 0.0125), l("rockwool", 0.09), l("gypsum", 0.0125)] },
+                WallPath { fraction: 0.10, layers: vec![l("gypsum", 0.0125), l("metal_stud", 0.0006), l("rockwool", 0.0894), l("gypsum", 0.0125)] },
+            ],
+        },
+        WallProfile { name: "brick".into(), description: "Solid brick".into(), layers: vec![l("brick", 0.10)], parallel_paths: vec![] },
+        WallProfile { name: "concrete".into(), description: "Reinforced concrete".into(), layers: vec![l("concrete", 0.20)], parallel_paths: vec![] },
+        WallProfile { name: "glass".into(), description: "Single glazing".into(), layers: vec![l("glass", 0.006)], parallel_paths: vec![] },
+        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.00000002), l("glass", 0.006)], parallel_paths: vec![] },
+        WallProfile { name: "open".into(), description: "Open doorway / no wall".into(), layers: vec![], parallel_paths: vec![] },
     ]
 }
 
@@ -204,18 +229,42 @@ pub fn validate_profile(profile: &WallProfile, materials: &HashMap<String, Mater
     if profile.name.trim().is_empty() {
         return Err("wall profile name required".into());
     }
-    if profile.layers.len() > 16 {
-        return Err("wall profile has too many layers".into());
-    }
-    for layer in &profile.layers {
-        if !materials.contains_key(&layer.material) {
-            return Err(format!("unknown material '{}'", layer.material));
+    let validate_layers = |layers: &[WallLayer]| -> Result<(), String> {
+        if layers.len() > 16 {
+            return Err("wall profile has too many layers".into());
         }
-        if !(layer.thickness_m.is_finite() && layer.thickness_m >= 0.0 && layer.thickness_m <= 5.0) {
-            return Err(format!("invalid layer thickness {} m", layer.thickness_m));
+        for layer in layers {
+            if !materials.contains_key(&layer.material) {
+                return Err(format!("unknown material '{}'", layer.material));
+            }
+            if !(layer.thickness_m.is_finite() && layer.thickness_m >= 0.0 && layer.thickness_m <= 5.0) {
+                return Err(format!("invalid layer thickness {} m", layer.thickness_m));
+            }
         }
+        Ok(())
+    };
+    if profile.parallel_paths.is_empty() {
+        validate_layers(&profile.layers)
+    } else {
+        if !profile.layers.is_empty() {
+            return Err("wall profile must use either layers or parallel_paths, not both".into());
+        }
+        if profile.parallel_paths.len() > 16 {
+            return Err("wall profile has too many parallel paths".into());
+        }
+        let mut sum = 0.0;
+        for path in &profile.parallel_paths {
+            if !(path.fraction.is_finite() && path.fraction > 0.0 && path.fraction <= 1.0) {
+                return Err(format!("invalid parallel path fraction {}", path.fraction));
+            }
+            sum += path.fraction;
+            validate_layers(&path.layers)?;
+        }
+        if (sum - 1.0).abs() > 1e-6 {
+            return Err(format!("parallel path fractions must sum to 1 (got {sum})"));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn validate_material(m: &Material) -> Result<(), String> {
@@ -257,10 +306,9 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluate a wall profile at one frequency using a multilayer
-/// transmission-line matrix. Returns power transmittance/reflectance and the
-/// remaining absorption; attenuation is -10 log10(T).
-pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material>, freq_hz: f64) -> WallResponse {
+/// Evaluate a single series layer stack at one frequency using a multilayer
+/// transmission-line matrix.
+fn wall_response_layers(layers: &[WallLayer], materials: &HashMap<String, Material>, freq_hz: f64) -> WallResponse {
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
     // identity matrix
@@ -268,7 +316,7 @@ pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material
     let mut b = Cx::new(0.0, 0.0);
     let mut c = Cx::new(0.0, 0.0);
     let mut d = Cx::new(1.0, 0.0);
-    for layer in &profile.layers {
+    for layer in layers {
         let Some(mat) = materials.get(&layer.material) else { continue };
         if layer.thickness_m <= 0.0 { continue; }
         let n = complex_material_n(mat, freq_hz);
@@ -302,6 +350,41 @@ pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material
         transmittance /= s;
         reflectance /= s;
     }
+    let absorption = (1.0 - transmittance - reflectance).max(0.0);
+    let attenuation_db = -10.0 * transmittance.max(1e-12).log10();
+    WallResponse {
+        frequency_mhz: freq_hz / 1e6,
+        transmittance,
+        reflectance,
+        absorption,
+        attenuation_db,
+    }
+}
+
+/// Evaluate a wall profile at one frequency using a multilayer
+/// transmission-line matrix. Heterogeneous profiles with parallel paths are
+/// incoherently area-weighted (T = sum f_i T_i, R = sum f_i R_i), which is
+/// appropriate when the lateral structure (e.g. studs at 600 mm) is large
+/// compared to the wavelength.
+pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material>, freq_hz: f64) -> WallResponse {
+    if profile.parallel_paths.is_empty() {
+        return wall_response_layers(&profile.layers, materials, freq_hz);
+    }
+    let mut transmittance = 0.0;
+    let mut reflectance = 0.0;
+    let mut total_fraction = 0.0;
+    for path in &profile.parallel_paths {
+        let r = wall_response_layers(&path.layers, materials, freq_hz);
+        transmittance += path.fraction * r.transmittance;
+        reflectance += path.fraction * r.reflectance;
+        total_fraction += path.fraction;
+    }
+    if total_fraction > 0.0 {
+        transmittance /= total_fraction;
+        reflectance /= total_fraction;
+    }
+    transmittance = transmittance.clamp(0.0, 1.0);
+    reflectance = reflectance.clamp(0.0, 1.0);
     let absorption = (1.0 - transmittance - reflectance).max(0.0);
     let attenuation_db = -10.0 * transmittance.max(1e-12).log10();
     WallResponse {
@@ -1267,11 +1350,18 @@ fn wall_excess_index(
     // while the imaginary part is set from the full TMM power attenuation so
     // thin conductive/glass layers attenuate correctly on the grid.
     let mut real_excess = 0.0;
-    for layer in &profile.layers {
-        let Some(mat) = materials.get(&layer.material) else { continue };
-        if layer.thickness_m <= 0.0 { continue; }
-        let n = complex_material_n(mat, freq_actual_hz);
-        real_excess += (n.re - 1.0) * layer.thickness_m / h;
+    let paths: Vec<(f64, &[WallLayer])> = if profile.parallel_paths.is_empty() {
+        vec![(1.0, profile.layers.as_slice())]
+    } else {
+        profile.parallel_paths.iter().map(|p| (p.fraction, p.layers.as_slice())).collect()
+    };
+    for (fraction, layers) in paths {
+        for layer in layers {
+            let Some(mat) = materials.get(&layer.material) else { continue };
+            if layer.thickness_m <= 0.0 { continue; }
+            let n = complex_material_n(mat, freq_actual_hz);
+            real_excess += fraction * (n.re - 1.0) * layer.thickness_m / h;
+        }
     }
     let att_db = wall_response(profile, materials, freq_actual_hz).attenuation_db;
     Cx::new(real_excess, -attenuation_to_imag(att_db))
@@ -2255,6 +2345,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metalstud_models_sparse_studs_between_rockwool_and_gypsum() {
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let metal_profile = &profs["metalstud_rockwool_gypsum"];
+        validate_profile(metal_profile, &mats).unwrap();
+        // The profile is two parallel paths (90% insulated cavity, 10% stud),
+        // not a continuous metal layer.
+        assert!(metal_profile.layers.is_empty());
+        assert_eq!(metal_profile.parallel_paths.len(), 2);
+        assert!((metal_profile.parallel_paths.iter().map(|p| p.fraction).sum::<f64>() - 1.0).abs() < 1e-9);
+        let cavity = WallProfile {
+            name: "cavity".into(), description: String::new(),
+            layers: vec![
+                WallLayer { material: "gypsum".into(), thickness_m: 0.0125 },
+                WallLayer { material: "rockwool".into(), thickness_m: 0.09 },
+                WallLayer { material: "gypsum".into(), thickness_m: 0.0125 },
+            ],
+            parallel_paths: vec![],
+        };
+        let sheet = WallProfile {
+            name: "sheet".into(), description: String::new(),
+            layers: vec![
+                WallLayer { material: "gypsum".into(), thickness_m: 0.0125 },
+                WallLayer { material: "metal_stud".into(), thickness_m: 0.0006 },
+                WallLayer { material: "gypsum".into(), thickness_m: 0.0125 },
+            ],
+            parallel_paths: vec![],
+        };
+        assert!(mats["metal_stud"].conductivity_s_per_m > 1e6, "stud material must be steel");
+        for f in [2.437e9, 5.5e9, 6.115e9] {
+            let c = wall_response(&cavity, &mats, f);
+            let m = wall_response(metal_profile, &mats, f);
+            let s = wall_response(&sheet, &mats, f);
+            // ~10% of wall area is opaque stud; the rest is the insulated cavity.
+            assert!(m.attenuation_db > c.attenuation_db,
+                "studs must add some shadowing: cavity {} metal {}", c.attenuation_db, m.attenuation_db);
+            assert!(m.attenuation_db < c.attenuation_db + 1.0,
+                "sparse studs must not add a continuous-sheet loss: cavity {} metal {}", c.attenuation_db, m.attenuation_db);
+            assert!(s.attenuation_db > 30.0, "sheet path should be opaque: {}", s.attenuation_db);
+            assert!((m.transmittance + m.reflectance + m.absorption - 1.0).abs() < 1e-6);
+        }
+        // Validation rejects malformed parallel paths.
+        let mut bad = metal_profile.clone();
+        bad.parallel_paths[0].fraction = 0.5;
+        assert!(validate_profile(&bad, &mats).unwrap_err().contains("sum to 1"));
+        let mut both = metal_profile.clone();
+        both.layers = cavity.layers.clone();
+        assert!(validate_profile(&both, &mats).unwrap_err().contains("either layers or parallel_paths"));
+    }
+
+    #[test]
     fn itu_materials_and_low_e_are_frequency_dependent() {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
@@ -2363,7 +2504,8 @@ mod tests {
             assert!(r.reflectance >= 0.0 && r.reflectance <= 1.0);
             assert!((r.transmittance + r.reflectance + r.absorption - 1.0).abs() < 1e-6);
         }
-        assert!(wood.attenuation_db < metal.attenuation_db, "wood {} metal {}", wood.attenuation_db, metal.attenuation_db);
+        assert!(metal.attenuation_db > 0.0 && metal.attenuation_db < 20.0,
+            "metalstud must not behave like a continuous metal sheet: {}", metal.attenuation_db);
         assert!(brick.attenuation_db < concrete.attenuation_db, "brick {} concrete {}", brick.attenuation_db, concrete.attenuation_db);
         assert!(glass.attenuation_db < lowe.attenuation_db, "glass {} lowe {}", glass.attenuation_db, lowe.attenuation_db);
         // ITU-R P.2040 materials are frequency dependent: glass loss rises with frequency.
@@ -2386,6 +2528,7 @@ mod tests {
         let custom = WallProfile {
             name: "custom".into(), description: String::new(),
             layers: vec![WallLayer { material: "custom".into(), thickness_m: 0.1 }],
+            parallel_paths: vec![],
         };
         let resp = wall_response(&custom, &mats_custom, 5.5e9);
         // absorption alpha=25 Np/m over 0.1 m is >= 10.86 dB, plus interface reflection
@@ -2400,7 +2543,7 @@ mod tests {
         };
         validate_material(&m).unwrap();
         let mut m2 = mats.clone(); m2.insert("m".into(), m);
-        let p = WallProfile { name: "p".into(), description: String::new(), layers: vec![WallLayer { material: "m".into(), thickness_m: 0.1 }] };
+        let p = WallProfile { name: "p".into(), description: String::new(), layers: vec![WallLayer { material: "m".into(), thickness_m: 0.1 }], parallel_paths: vec![] };
         let r = wall_response(&p, &m2, 5.5e9);
         let min_db = 10.0 * (10.0f64 * 0.1).exp().log10();
         assert!(r.attenuation_db >= min_db - 0.05, "{} vs {}", r.attenuation_db, min_db);
@@ -2531,6 +2674,7 @@ mod tests {
         let profile = |name: &str, material: &str| WallProfile {
             name: name.into(), description: String::new(),
             layers: vec![WallLayer { material: material.into(), thickness_m: 0.2 }],
+            parallel_paths: vec![],
         };
         let mut profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         profs.insert("lossless_wall".into(), profile("lossless_wall", "lossless"));
