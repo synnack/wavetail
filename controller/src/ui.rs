@@ -438,6 +438,10 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
     let mut out = Vec::new();
     for (ap, (floor, p)) in placements {
         let profiles = ap_profiles.get(&ap).cloned().unwrap_or_default();
+        let fleet_country = fleet_aps.get(&ap)
+            .and_then(|v| v.get("country"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let mut bands_seen = Vec::new();
         for pf in &profiles {
             let band = pf.get("band").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -447,13 +451,15 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
             let txpower = p.tx_power_dbm.or_else(|| pf.get("txpower").and_then(|v| v.as_i64()).map(|v| v as f64)).unwrap_or(20.0);
             let gain = p.antenna_gain_dbi.unwrap_or(3.0);
             let htmode = pf.get("htmode").and_then(|v| v.as_str()).map(String::from);
+            let country = pf.get("country").and_then(|v| v.as_str()).map(String::from)
+                .or_else(|| fleet_country.clone());
             out.push(ApRfInput {
                 ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
                 height_m: p.height_m,
                 azimuth_deg: p.azimuth_deg.or(p.facing_deg),
                 elevation_deg: p.elevation_deg.or(Some(-90.0)),
                 tx_power_dbm: txpower, antenna_gain_dbi: gain,
-                band, channel, htmode,
+                band, channel, htmode, country,
             });
         }
         if bands_seen.is_empty() {
@@ -466,6 +472,7 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
                     tx_power_dbm: p.tx_power_dbm.unwrap_or(20.0),
                     antenna_gain_dbi: p.antenna_gain_dbi.unwrap_or(3.0),
                     band: band.to_string(), channel: None, htmode: None,
+                    country: fleet_country.clone(),
                 });
             }
         }

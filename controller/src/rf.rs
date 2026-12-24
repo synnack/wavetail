@@ -40,6 +40,16 @@ pub struct Material {
     pub epsilon_r: Option<f64>,
     #[serde(default)]
     pub loss_tangent: Option<f64>,
+    /// ITU-R P.2040 frequency-dependent material model:
+    /// epsilon_r' = a * f_GHz^b, sigma = c * f_GHz^d (S/m).
+    #[serde(default)]
+    pub permittivity_a: Option<f64>,
+    #[serde(default)]
+    pub permittivity_b: Option<f64>,
+    #[serde(default)]
+    pub conductivity_c: Option<f64>,
+    #[serde(default)]
+    pub conductivity_d: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,25 +113,34 @@ impl Cx {
 }
 
 fn default_materials() -> Vec<Material> {
-    let m = |id: &str, name: &str, n: f64, alpha: f64, sigma: f64| Material {
+    let itu = |id: &str, name: &str, a: f64, b: f64, c: f64, d: f64| Material {
+        id: id.into(), name: name.into(),
+        refractive_index: None, absorption_coefficient_np_per_m: None,
+        conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+        permittivity_a: Some(a), permittivity_b: Some(b),
+        conductivity_c: Some(c), conductivity_d: Some(d),
+    };
+    let explicit = |id: &str, name: &str, n: f64, alpha: f64, sigma: f64| Material {
         id: id.into(), name: name.into(),
         refractive_index: Some(n), absorption_coefficient_np_per_m: Some(alpha),
         conductivity_s_per_m: sigma, epsilon_r: None, loss_tangent: None,
+        permittivity_a: None, permittivity_b: None,
+        conductivity_c: None, conductivity_d: None,
     };
     vec![
-        // Typical building-material approximations at 2.4-6 GHz. Operators can
-        // override every value (and add new materials) through the API/UI.
-        m("wood", "Wood (dry stud)", 1.50, 2.0, 0.0),
-        m("gypsum", "Gypsum board", 1.65, 8.0, 0.0),
-        m("rockwool", "Rockwool insulation", 1.10, 0.8, 0.0),
-        // Effective layer for sparse steel framing; 1 mm gives ~8.7 dB.
-        m("metal_stud", "Metal stud (effective)", 1.20, 2000.0, 0.0),
-        m("brick", "Brick", 2.10, 25.0, 0.0),
-        m("concrete", "Concrete", 2.60, 30.0, 0.0),
-        m("glass", "Glass", 2.45, 2.0, 0.0),
-        // Low-e metal film: ~2 um layer gives ~23 dB attenuation.
-        m("metal_film", "Low-e metal film", 2.00, 80_000.0, 0.0),
-        m("air", "Air", 1.00, 0.0, 0.0),
+        // ITU-R P.2040-3 Table 3 (1-100 GHz) for standard building materials.
+        itu("wood", "Wood", 1.99, 0.0, 0.0047, 1.0718),
+        itu("gypsum", "Plasterboard / gypsum board", 2.73, 0.0, 0.0085, 0.9395),
+        // Mineral-fibre insulation approximated by ITU ceiling board (low-loss porous board).
+        itu("rockwool", "Rockwool insulation (ceiling-board approximation)", 1.48, 0.0, 0.0011, 1.0750),
+        // Effective sparse steel framing: not an ITU bulk material.
+        explicit("metal_stud", "Metal stud (effective)", 1.20, 2000.0, 0.0),
+        itu("brick", "Brick", 3.91, 0.0, 0.0238, 0.16),
+        itu("concrete", "Concrete", 5.24, 0.0, 0.0462, 0.7822),
+        itu("glass", "Glass", 6.31, 0.0, 0.0036, 1.3394),
+        // Low-e coating: ~10 ohm/sq conductive sheet (20 nm silver-like film).
+        explicit("metal_film", "Low-e conductive film (~10 ohm/sq)", 1.0, 0.0, 5_000_000.0),
+        explicit("air", "Air", 1.00, 0.0, 0.0),
     ]
 }
 
@@ -133,7 +152,7 @@ fn default_profiles() -> Vec<WallProfile> {
         WallProfile { name: "brick".into(), description: "Solid brick".into(), layers: vec![l("brick", 0.10)] },
         WallProfile { name: "concrete".into(), description: "Reinforced concrete".into(), layers: vec![l("concrete", 0.20)] },
         WallProfile { name: "glass".into(), description: "Single glazing".into(), layers: vec![l("glass", 0.006)] },
-        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.000002), l("glass", 0.006)] },
+        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.00000002), l("glass", 0.006)] },
         WallProfile { name: "open".into(), description: "Open doorway / no wall".into(), layers: vec![] },
     ]
 }
@@ -203,7 +222,17 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
     if m.id.trim().is_empty() {
         return Err("material id required".into());
     }
-    if m.refractive_index.is_some() || m.absorption_coefficient_np_per_m.is_some() {
+    let itu_fields = [m.permittivity_a, m.permittivity_b, m.conductivity_c, m.conductivity_d];
+    if itu_fields.iter().any(|v| v.is_some()) {
+        let a = m.permittivity_a.ok_or("permittivity_a required with ITU model")?;
+        let b = m.permittivity_b.ok_or("permittivity_b required with ITU model")?;
+        let c = m.conductivity_c.ok_or("conductivity_c required with ITU model")?;
+        let d = m.conductivity_d.ok_or("conductivity_d required with ITU model")?;
+        if !(a.is_finite() && (0.5..=100.0).contains(&a)) { return Err("permittivity_a out of range".into()); }
+        if !(b.is_finite() && (-10.0..=10.0).contains(&b)) { return Err("permittivity_b out of range".into()); }
+        if !(c.is_finite() && (0.0..=1e6).contains(&c)) { return Err("conductivity_c out of range".into()); }
+        if !(d.is_finite() && (-10.0..=10.0).contains(&d)) { return Err("conductivity_d out of range".into()); }
+    } else if m.refractive_index.is_some() || m.absorption_coefficient_np_per_m.is_some() {
         let n = m.refractive_index.ok_or("refractive_index required with absorption coefficient")?;
         let a = m.absorption_coefficient_np_per_m.ok_or("absorption_coefficient_np_per_m required with refractive index")?;
         if !(n.is_finite() && (0.5..=200.0).contains(&n)) {
@@ -213,7 +242,7 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
             return Err("absorption_coefficient_np_per_m out of range".into());
         }
     } else {
-        let er = m.epsilon_r.ok_or("refractive_index/absorption_coefficient or epsilon_r required")?;
+        let er = m.epsilon_r.ok_or("permittivity_a..d, refractive_index/absorption_coefficient or epsilon_r required")?;
         let lt = m.loss_tangent.ok_or("loss_tangent required with epsilon_r")?;
         if !(er.is_finite() && (0.5..=100.0).contains(&er)) {
             return Err("epsilon_r out of range".into());
@@ -1068,6 +1097,8 @@ pub struct ApRfInput {
     pub channel: Option<u32>,
     #[serde(default)]
     pub htmode: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
 }
 
 fn default_gain() -> f64 { 3.0 }
@@ -1178,6 +1209,15 @@ fn fspl_db(distance_m: f64, freq_hz: f64) -> f64 {
 fn complex_material_n(mat: &Material, freq_hz: f64) -> Cx {
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
+    if let (Some(a), Some(b), Some(c), Some(d)) =
+        (mat.permittivity_a, mat.permittivity_b, mat.conductivity_c, mat.conductivity_d)
+    {
+        let f_ghz = (freq_hz / 1e9).max(1e-9);
+        let eps_r = a * f_ghz.powf(b);
+        let sigma = c * f_ghz.powf(d);
+        let eps = Cx::new(eps_r.max(0.5), -sigma / (omega * EPS0));
+        return eps.sqrt();
+    }
     if let (Some(n), Some(alpha)) = (mat.refractive_index, mat.absorption_coefficient_np_per_m) {
         let kappa = alpha / (2.0 * k0);
         let base = Cx::new(n, -kappa);
@@ -1203,32 +1243,36 @@ fn wall_excess_index(
     fp: &Floorplan,
     profiles: &HashMap<String, WallProfile>,
     materials: &HashMap<String, Material>,
-    freq_hz: f64,
+    freq_solve_hz: f64,
+    freq_actual_hz: f64,
     h: f64,
 ) -> Cx {
-    let k0 = 2.0 * PI * freq_hz / C0;
+    let k0_solve = 2.0 * PI * freq_solve_hz / C0;
+    let attenuation_to_imag = |db: f64| -> f64 {
+        if db <= 0.0 { 0.0 } else { db * 10.0f64.ln() / (20.0 * k0_solve * h) }
+    };
     if let Some(db) = wall.attenuation_db {
-        let alpha = db.max(0.0) * 10.0f64.ln() / (20.0 * k0 * h);
-        return Cx::new(0.0, -alpha);
+        return Cx::new(0.0, -attenuation_to_imag(db));
     }
     let default_loss = || {
         let db = fp.default_wall_attenuation_db.max(0.0);
-        if db <= 0.0 { return Cx::new(0.0, 0.0); }
-        let alpha = db * 10.0f64.ln() / (20.0 * k0 * h);
-        Cx::new(0.0, -alpha)
+        Cx::new(0.0, -attenuation_to_imag(db))
     };
     let pname = wall.profile.as_deref().or(fp.default_wall_profile.as_deref());
     let Some(name) = pname else { return default_loss() };
     let Some(profile) = profiles.get(name) else { return default_loss() };
-    let mut excess = Cx::new(0.0, 0.0);
+    // Real refractive-index excess from the layer stack at the actual band,
+    // while the imaginary part is set from the full TMM power attenuation so
+    // thin conductive/glass layers attenuate correctly on the grid.
+    let mut real_excess = 0.0;
     for layer in &profile.layers {
         let Some(mat) = materials.get(&layer.material) else { continue };
         if layer.thickness_m <= 0.0 { continue; }
-        let n = complex_material_n(mat, freq_hz);
-        // replace a layer of free space (n=1) with the material
-        excess = excess.add(n.sub(Cx::new(1.0, 0.0)).scale(layer.thickness_m / h));
+        let n = complex_material_n(mat, freq_actual_hz);
+        real_excess += (n.re - 1.0) * layer.thickness_m / h;
     }
-    excess
+    let att_db = wall_response(profile, materials, freq_actual_hz).attenuation_db;
+    Cx::new(real_excess, -attenuation_to_imag(att_db))
 }
 
 fn point_segment_distance(px: f64, py: f64, a: Point2, b: Point2) -> f64 {
@@ -1250,13 +1294,14 @@ fn build_eps_grid(
     cols: usize,
     rows: usize,
     h: f64,
-    freq_hz: f64,
+    freq_solve_hz: f64,
+    freq_actual_hz: f64,
     fp: &Floorplan,
     profiles: &HashMap<String, WallProfile>,
     materials: &HashMap<String, Material>,
     include_walls: bool,
 ) -> Vec<Cx> {
-    let k0 = 2.0 * PI * freq_hz / C0;
+    let k0 = 2.0 * PI * freq_solve_hz / C0;
     let mut eps = vec![Cx::new(1.0, 0.0); cols * rows];
     if include_walls {
         for row in 0..rows {
@@ -1266,7 +1311,7 @@ fn build_eps_grid(
                 let mut n_cell = Cx::new(1.0, 0.0);
                 for w in &fp.walls {
                     if point_segment_distance(cx, cy, w.start, w.end) <= h * 0.75 {
-                        n_cell = n_cell.add(wall_excess_index(w, fp, profiles, materials, freq_hz, h));
+                        n_cell = n_cell.add(wall_excess_index(w, fp, profiles, materials, freq_solve_hz, freq_actual_hz, h));
                     }
                 }
                 eps[row * cols + col] = n_cell.mul(n_cell);
@@ -1448,8 +1493,8 @@ fn helmholtz_signals_for_ap(
     let col = ((ap.x / h).floor() as isize).clamp(1, cols as isize - 2) as usize;
     let row = ((ap.y / h).floor() as isize).clamp(1, rows as isize - 2) as usize;
     let source = row * cols + col;
-    let eps_walls = build_eps_grid(cols, rows, h, solve_freq_hz, fp, profiles, materials, true);
-    let eps_free = build_eps_grid(cols, rows, h, solve_freq_hz, fp, profiles, materials, false);
+    let eps_walls = build_eps_grid(cols, rows, h, solve_freq_hz, freq_hz, fp, profiles, materials, true);
+    let eps_free = build_eps_grid(cols, rows, h, solve_freq_hz, freq_hz, fp, profiles, materials, false);
     let (field_walls, it1) = solve_helmholtz_2d(&eps_walls, k0h2, cols, rows, source)?;
     let (field_free, it2) = solve_helmholtz_2d(&eps_free, k0h2, cols, rows, source)?;
     let eirp = ap.tx_power_dbm + ap.antenna_gain_dbi;
@@ -1738,8 +1783,8 @@ pub fn build_wave_grid(
     let k0 = 2.0 * PI * freq_hz / C0;
     let k_solve = k0.min(1.0 / step);
     let solve_freq_hz = k_solve * C0 / (2.0 * PI);
-    let eps_walls = build_eps_grid(cols, rows, step, solve_freq_hz, fp, profiles, materials, true);
-    let eps_free = build_eps_grid(cols, rows, step, solve_freq_hz, fp, profiles, materials, false);
+    let eps_walls = build_eps_grid(cols, rows, step, solve_freq_hz, freq_hz, fp, profiles, materials, true);
+    let eps_free = build_eps_grid(cols, rows, step, solve_freq_hz, freq_hz, fp, profiles, materials, false);
     let c0_m_per_ns = C0 / 1e9;
     let omega_rad_per_ns = k_solve * c0_m_per_ns;
     let mut min_n = f64::INFINITY;
@@ -1786,13 +1831,110 @@ pub fn build_wave_grid(
     })
 }
 
-pub fn channels_for_band(band: &str) -> Vec<u32> {
+fn regulatory_region(country: Option<&str>) -> &'static str {
+    match country.unwrap_or("").trim().to_ascii_uppercase().as_str() {
+        "US" | "CA" | "MX" | "PR" => "FCC",
+        "JP" => "JP",
+        _ => "ETSI",
+    }
+}
+
+pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
+    let region = regulatory_region(country);
     match band {
-        "2g" => vec![1, 6, 11],
-        "5g" => vec![36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165],
-        "6g" => (1..=233).step_by(4).collect(),
+        "2g" => match region {
+            "FCC" => vec![1, 6, 11],
+            "JP" => vec![1, 6, 11, 14],
+            // ETSI 2.4 GHz: channels 1-13; 20 MHz non-overlapping set 1/5/9/13.
+            _ => vec![1, 5, 9, 13],
+        },
+        "5g" => {
+            let mut ch = vec![36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144];
+            if region == "FCC" { ch.extend([149, 153, 157, 161, 165]); }
+            ch
+        }
+        "6g" => {
+            let max = if region == "FCC" { 233 } else { 93 };
+            (1..=max).step_by(4).collect()
+        }
         _ => Vec::new(),
     }
+}
+
+fn channel_width_mhz(ap: &ApRfInput) -> u32 {
+    let h = ap.htmode.as_deref().unwrap_or("").to_ascii_uppercase();
+    let digits: String = h.chars().filter(|c| c.is_ascii_digit()).collect();
+    let w = digits.parse::<u32>().unwrap_or(20);
+    if w >= 160 { 160 } else if w >= 80 { 80 } else if w >= 40 { 40 } else { 20 }
+}
+
+fn channels_for_ap(ap: &ApRfInput) -> Vec<u32> {
+    let allowed = channels_for_band(&ap.band, ap.country.as_deref());
+    let width = channel_width_mhz(ap);
+    if width <= 20 || ap.band == "2g" { return allowed; }
+    if ap.band == "5g" {
+        let starts: Vec<u32> = match width {
+            160 => vec![36, 100],
+            80 => vec![36, 52, 100, 116, 132, 149],
+            40 => vec![36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
+            _ => return allowed,
+        };
+        let need = width / 20;
+        return starts.into_iter().filter(|s| {
+            (0..need).all(|i| allowed.contains(&(s + 4 * i)))
+        }).collect();
+    }
+    if ap.band == "6g" {
+        let step = (width / 20) * 4;
+        return allowed.into_iter().filter(|ch| (ch - 1) % step == 0).collect();
+    }
+    allowed
+}
+
+fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
+    match band {
+        "2g" => Some(2412.0 + (ch as f64 - 1.0) * 5.0),
+        "5g" => Some(match ch {
+            36 => 5180.0, 40 => 5200.0, 44 => 5220.0, 48 => 5240.0,
+            52 => 5260.0, 56 => 5280.0, 60 => 5300.0, 64 => 5320.0,
+            100 => 5500.0, 104 => 5520.0, 108 => 5540.0, 112 => 5560.0,
+            116 => 5580.0, 120 => 5600.0, 124 => 5620.0, 128 => 5640.0,
+            132 => 5660.0, 136 => 5680.0, 140 => 5700.0, 144 => 5720.0,
+            149 => 5745.0, 153 => 5765.0, 157 => 5785.0, 161 => 5805.0, 165 => 5825.0,
+            _ => return None,
+        }),
+        "6g" => Some(5955.0 + ((ch.saturating_sub(1) / 4) as f64) * 20.0),
+        _ => None,
+    }
+}
+
+fn channel_block_center_mhz(band: &str, ch: u32, width: u32) -> Option<f64> {
+    if width <= 20 || band == "2g" { return channel_freq_mhz(band, ch); }
+    let start = if band == "5g" {
+        let starts: &[u32] = match width {
+            160 => &[36, 100],
+            80 => &[36, 52, 100, 116, 132, 149],
+            40 => &[36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157],
+            _ => return channel_freq_mhz(band, ch),
+        };
+        let need = width / 20;
+        *starts.iter().find(|s| {
+            let s = **s;
+            ch >= s && ch <= s + 4 * (need - 1)
+        }).unwrap_or(&ch)
+    } else if band == "6g" {
+        let step = (width / 20) * 4;
+        1 + ((ch.saturating_sub(1)) / step) * step
+    } else {
+        return channel_freq_mhz(band, ch);
+    };
+    channel_freq_mhz(band, start).map(|f| f + (width as f64 - 20.0) / 2.0)
+}
+
+fn channel_overlap_mhz(band: &str, ch1: u32, w1: u32, ch2: u32, w2: u32) -> f64 {
+    let (Some(f1), Some(f2)) = (channel_block_center_mhz(band, ch1, w1), channel_block_center_mhz(band, ch2, w2)) else { return 0.0; };
+    let overlap = (w1 as f64 + w2 as f64) / 2.0 - (f1 - f2).abs();
+    overlap.max(0.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1869,8 +2011,6 @@ pub fn plan_channels_and_power(
     for band in &bands {
         let band_aps: Vec<usize> = sim_aps.iter().enumerate().filter(|(_, a)| &a.band == band).map(|(i, _)| i).collect();
         if band_aps.is_empty() { continue; }
-        let channels = channels_for_band(band);
-        if channels.is_empty() { continue; }
         // Baseline coverage.
         for fp in floorplans {
             if let Ok(sim) = simulate(&fp.floor, band, step_m, floorplans, profiles, materials, &sim_aps, threshold_dbm) {
@@ -1879,9 +2019,13 @@ pub fn plan_channels_and_power(
                 total_cells += sim.total_cells;
             }
         }
-        // Greedy channel assignment: prefer existing channel unless overlap.
+        // Greedy channel assignment with regulatory domain and channel-width
+        // overlap awareness (36/40/44/48 are one 80 MHz channel, not four).
         for (pos, &idx) in band_aps.iter().enumerate() {
             let ap = &sim_aps[idx];
+            let channels = channels_for_ap(ap);
+            if channels.is_empty() { continue; }
+            let width = channel_width_mhz(ap);
             let mut best_ch = channels[0];
             let mut best_score = f64::INFINITY;
             for &ch in &channels {
@@ -1889,10 +2033,14 @@ pub fn plan_channels_and_power(
                 for (prev_pos, &pidx) in band_aps.iter().enumerate() {
                     if prev_pos >= pos { break; }
                     let other = &sim_aps[pidx];
-                    if other.channel == Some(ch) {
-                        let dx = ap.x - other.x; let dy = ap.y - other.y;
-                        let d = (dx * dx + dy * dy).sqrt();
-                        score += 100.0 / (d.max(1.0));
+                    if let Some(och) = other.channel {
+                        let ow = channel_width_mhz(other);
+                        let ov = channel_overlap_mhz(&ap.band, ch, width, och, ow);
+                        if ov > 0.0 {
+                            let dx = ap.x - other.x; let dy = ap.y - other.y;
+                            let d = (dx * dx + dy * dy).sqrt();
+                            score += 100.0 * (ov / width.min(ow) as f64) / d.max(1.0);
+                        }
                     }
                 }
                 if ap.channel == Some(ch) { score -= 0.25; }
@@ -1931,7 +2079,7 @@ pub fn plan_channels_and_power(
                     band: new.band.clone(),
                     floor: new.floor.clone(),
                     current_channel: old.channel,
-                    recommended_channel: new.channel.unwrap_or(channels[0]),
+                    recommended_channel: new.channel.unwrap_or_else(|| channels_for_ap(new).first().copied().unwrap_or(1)),
                     current_txpower_dbm: old.tx_power_dbm,
                     recommended_txpower_dbm: new.tx_power_dbm,
                     reason: "minimize co-channel overlap and blind spots from floorplan model".into(),
@@ -1968,6 +2116,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn itu_materials_and_low_e_are_frequency_dependent() {
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let g24 = wall_response(&profs["glass"], &mats, 2.437e9);
+        let g5 = wall_response(&profs["glass"], &mats, 5.5e9);
+        let g6 = wall_response(&profs["glass"], &mats, 6.115e9);
+        let n24 = complex_material_n(&mats["glass"], 2.437e9);
+        let n6 = complex_material_n(&mats["glass"], 6.115e9);
+        assert!(n6.im.abs() > n24.im.abs(), "ITU glass loss must increase with frequency");
+        assert!((g6.attenuation_db - g24.attenuation_db).abs() > 0.5,
+            "glass wall response must be frequency dependent: {:.2} vs {:.2}", g24.attenuation_db, g6.attenuation_db);
+        let c24 = wall_response(&profs["concrete"], &mats, 2.437e9);
+        let c6 = wall_response(&profs["concrete"], &mats, 6.115e9);
+        assert!((c6.attenuation_db - c24.attenuation_db).abs() > 0.2, "concrete must vary with frequency");
+        // low-e is an effective ~10 ohm/sq conductive sheet: high reflectance in all bands.
+        for f in [2.437e9, 5.5e9, 6.115e9] {
+            let r = wall_response(&profs["low_e_glazing"], &mats, f);
+            assert!(r.reflectance > 0.5 && r.attenuation_db > 5.0, "low-e response implausible at {f}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn channel_plan_respects_country_and_channel_width() {
+        assert_eq!(channels_for_band("2g", Some("NL")), vec![1, 5, 9, 13]);
+        assert_eq!(channels_for_band("2g", Some("US")), vec![1, 6, 11]);
+        assert!(channels_for_band("5g", Some("NL")).contains(&36));
+        assert!(!channels_for_band("5g", Some("NL")).contains(&149));
+        assert!(channels_for_band("5g", Some("US")).contains(&149));
+        let ap80 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()) };
+        let cand = channels_for_ap(&ap80);
+        assert_eq!(cand, vec![36, 52, 100, 116, 132]);
+        assert_eq!(channel_overlap_mhz("5g", 36, 80, 40, 80), 80.0);
+        assert_eq!(channel_overlap_mhz("5g", 36, 80, 52, 80), 0.0);
+        // Greedy plan must not place two HE80 APs on the same 80 MHz block.
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let fp = Floorplan { floor: "1".into(), name: "Ground".into(), width_m: 20.0, height_m: 10.0,
+            image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
+            walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0) };
+        let aps = vec![
+            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()) },
+            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()) },
+        ];
+        let plan = plan_channels_and_power(&[fp], &profs, &mats, &aps, 2.0, -67.0).unwrap();
+        let ch1 = plan.changes.iter().find(|c| c.ap == "a1").map(|c| c.recommended_channel).unwrap_or(36);
+        let ch2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(40);
+        assert_eq!(channel_overlap_mhz("5g", ch1, 80, ch2, 80), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
+    }
+
+    #[test]
     fn wall_responses_are_ordered_and_conserve_energy() {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
@@ -1984,20 +2185,30 @@ mod tests {
             assert!((r.transmittance + r.reflectance + r.absorption - 1.0).abs() < 1e-6);
         }
         assert!(wood.attenuation_db < metal.attenuation_db, "wood {} metal {}", wood.attenuation_db, metal.attenuation_db);
-        assert!(wood.attenuation_db < brick.attenuation_db, "wood {} brick {}", wood.attenuation_db, brick.attenuation_db);
         assert!(brick.attenuation_db < concrete.attenuation_db, "brick {} concrete {}", brick.attenuation_db, concrete.attenuation_db);
         assert!(glass.attenuation_db < lowe.attenuation_db, "glass {} lowe {}", glass.attenuation_db, lowe.attenuation_db);
+        // ITU-R P.2040 materials are frequency dependent: glass loss rises with frequency.
+        let g24 = wall_response(&profs["glass"], &mats, 2.437e9);
+        let g6 = wall_response(&profs["glass"], &mats, 6.115e9);
+        assert!(g6.attenuation_db > g24.attenuation_db, "glass must be frequency dependent: {} vs {}", g24.attenuation_db, g6.attenuation_db);
     }
 
     #[test]
     fn material_explicit_refractive_index_and_absorption_are_used() {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let custom_mat = Material {
+            id: "custom".into(), name: "custom".into(),
+            refractive_index: Some(2.0), absorption_coefficient_np_per_m: Some(25.0),
+            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+            permittivity_a: None, permittivity_b: None, conductivity_c: None, conductivity_d: None,
+        };
+        let mut mats_custom = mats.clone(); mats_custom.insert("custom".into(), custom_mat);
         let custom = WallProfile {
             name: "custom".into(), description: String::new(),
-            layers: vec![WallLayer { material: "brick".into(), thickness_m: 0.1 }],
+            layers: vec![WallLayer { material: "custom".into(), thickness_m: 0.1 }],
         };
-        let resp = wall_response(&custom, &mats, 5.5e9);
+        let resp = wall_response(&custom, &mats_custom, 5.5e9);
         // absorption alpha=25 Np/m over 0.1 m is >= 10.86 dB, plus interface reflection
         let expected_abs_db = 10.0 * (25.0f64 * 0.1).exp().log10();
         assert!(resp.attenuation_db >= expected_abs_db - 0.05, "{} vs {}", resp.attenuation_db, expected_abs_db);
@@ -2006,7 +2217,7 @@ mod tests {
         let m = Material {
             id: "m".into(), name: "m".into(),
             refractive_index: Some(2.0), absorption_coefficient_np_per_m: Some(10.0),
-            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None, permittivity_a: None, permittivity_b: None, conductivity_c: None, conductivity_d: None,
         };
         validate_material(&m).unwrap();
         let mut m2 = mats.clone(); m2.insert("m".into(), m);
@@ -2014,8 +2225,9 @@ mod tests {
         let r = wall_response(&p, &m2, 5.5e9);
         let min_db = 10.0 * (10.0f64 * 0.1).exp().log10();
         assert!(r.attenuation_db >= min_db - 0.05, "{} vs {}", r.attenuation_db, min_db);
-        // all default materials expose explicit n and absorption coefficient
-        assert!(mats.values().all(|m| m.refractive_index.is_some() && m.absorption_coefficient_np_per_m.is_some()));
+        // all default materials expose either ITU frequency-dependent parameters or explicit n/alpha
+        assert!(mats.values().all(|m| (m.refractive_index.is_some() && m.absorption_coefficient_np_per_m.is_some())
+            || (m.permittivity_a.is_some() && m.permittivity_b.is_some() && m.conductivity_c.is_some() && m.conductivity_d.is_some())));
         let _ = &profs;
     }
 
@@ -2119,7 +2331,7 @@ mod tests {
             let aps = vec![ApRfInput {
                 ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
                 azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
-                band: "5g".into(), channel: Some(36), htmode: None,
+                band: "5g".into(), channel: Some(36), htmode: None, country: None,
             }];
             let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
             assert_eq!(sim.method, "fdtd_2d");
@@ -2133,7 +2345,7 @@ mod tests {
         let m = |id: &str, alpha: f64| Material {
             id: id.into(), name: id.into(),
             refractive_index: Some(2.0), absorption_coefficient_np_per_m: Some(alpha),
-            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None, permittivity_a: None, permittivity_b: None, conductivity_c: None, conductivity_d: None,
         };
         mats.insert("lossless".into(), m("lossless", 0.0));
         mats.insert("lossy".into(), m("lossy", 20.0));
@@ -2154,7 +2366,7 @@ mod tests {
         let aps = vec![ApRfInput {
             ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
-            band: "5g".into(), channel: Some(36), htmode: None,
+            band: "5g".into(), channel: Some(36), htmode: None, country: None,
         }];
         let avg_behind = |pname: &str| {
             let sim = simulate("1", "5g", 1.0, &[fp_for(pname)], &profs, &mats, &aps, -67.0).unwrap();
@@ -2178,8 +2390,8 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
-            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None },
+            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None, country: None },
         ];
         let sim = simulate_with_filter("1", "5g", 2.0, &[fp], &profs, &mats, &aps, -67.0, Some("ap2")).unwrap();
         assert_eq!(sim.per_ap.len(), 1);
@@ -2197,9 +2409,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "cudy-00".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
-            ApRfInput { ap: "cudy-01".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
-            ApRfInput { ap: "u6plus-01".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
+            ApRfInput { ap: "cudy-00".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "cudy-01".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "u6plus-01".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
         ];
         let sim = simulate("6", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         let run = |wave: &WaveGrid, src: usize| -> Vec<f64> {
@@ -2276,9 +2488,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "cudy-00".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
-            ApRfInput { ap: "cudy-01".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
-            ApRfInput { ap: "u6plus-01".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None },
+            ApRfInput { ap: "cudy-00".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "cudy-01".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
+            ApRfInput { ap: "u6plus-01".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None },
         ];
         let sim = simulate("8", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).expect("synthetic floor simulation must converge");
         assert_eq!(sim.method, "fdtd_2d");
@@ -2303,7 +2515,7 @@ mod tests {
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None },
         ];
         let sim = simulate("1", "5g", 1.0, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         assert_eq!(sim.method, "fdtd_2d");

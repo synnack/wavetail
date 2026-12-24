@@ -704,8 +704,12 @@ async function loadFloorData() {
     const defOpt = mk('option', { value: '' }, '(use default attenuation)');
     $('fp-default-profile').replaceChildren(defOpt, ...profiles.map(p => mk('option', { value: p.name }, p.name)));
     $('wp-select').replaceChildren(...profiles.map(p => mk('option', { value: p.name }, p.name)));
-    $('mat-list').replaceChildren(...materials.map(m =>
-      mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m)));
+    $('mat-list').replaceChildren(...materials.map(m => {
+      if (m.permittivity_a != null) {
+        return mk('div', { class: 'mono' }, m.id + ': ITU εr=' + m.permittivity_a + '·f^' + m.permittivity_b + ' σ=' + m.conductivity_c + '·f^' + m.conductivity_d + ' S/m');
+      }
+      return mk('div', { class: 'mono' }, m.id + ': n=' + (m.refractive_index ?? '-') + ' α=' + (m.absorption_coefficient_np_per_m ?? '-') + ' Np/m σ=' + m.conductivity_s_per_m);
+    }));
     const prevAp = $('fp-ap-select') ? $('fp-ap-select').value : '';
     const apNames = [...new Set([
       ...fleetAps.map(a => a.name || a),
