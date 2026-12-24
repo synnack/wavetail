@@ -14,6 +14,33 @@ trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \
   ap/agent/tests/arp_snoop_test.c ap/agent/src/arp_snoop_pkt.c
 "$arp_tmp"
+echo "== UI chart gap-splitting (pathWithGaps) =="
+node -e '
+const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
+const m = src.match(/function baseInterval[\s\S]*?\n}\n/);
+const m2 = src.match(/function pathWithGaps[\s\S]*?\n}\n/);
+if (!m || !m2) throw new Error("chart gap helpers missing");
+eval(m[0]); eval(m2[0]);
+const count = d => (d.match(/M/g)||[]).length;
+const X = p => p.t_ms/1000, Y = p => p.value;
+let d;
+const dense = [0,10,20,30,40].map((t,i)=>({t_ms: 1000+t, value: i}));
+d = pathWithGaps(dense, X, Y);
+if (count(d) !== 1) throw new Error("dense: "+d);
+const gappy = [{t_ms:0,value:1},{t_ms:30000,value:2},{t_ms:60000,value:3},{t_ms:660000,value:4},{t_ms:690000,value:5}];
+d = pathWithGaps(gappy, X, Y);
+if (count(d) !== 2) throw new Error("gappy: "+d);
+const singles = [{t_ms:0,value:1},{t_ms:10000,value:2},{t_ms:600000,value:3},{t_ms:1200000,value:4},{t_ms:1230000,value:5}];
+d = pathWithGaps(singles, X, Y);
+if (count(d) !== 4 || !/M600\.0 3\.0 M/.test(d)) throw new Error("singles: "+d);
+const even = [0,5000,10000,15000].map(t=>({t_ms:t,value:1}));
+if (count(pathWithGaps(even, X, Y)) !== 1) throw new Error("even");
+const jit = [0,5000,10500,15500,20000].map(t=>({t_ms:t,value:1}));
+if (count(pathWithGaps(jit, X, Y)) !== 1) throw new Error("jitter");
+const mixed = [0,10000,30000,40000,60000].map(t=>({t_ms:t,value:1}));
+if (count(pathWithGaps(mixed, X, Y)) !== 1) throw new Error("mixed");
+console.log("chart gap tests OK");
+'
 echo "== Floorplan import worker tests =="
 if [ -x /opt/wifictl-floorplan-venv/bin/python ]; then
   /opt/wifictl-floorplan-venv/bin/python controller/worker/test_worker.py

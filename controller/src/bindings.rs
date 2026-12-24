@@ -753,6 +753,11 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(ui_server_src.contains("\"/ui.css\"") && ui_server_src.contains("\"/ui.js\""), "external UI assets missing");
     assert!(!ui_html.contains("onclick=") && !ui_html.contains("style="), "inline UI styles/handlers must not remain");
     assert!(ui_html.contains("/ui.css") && ui_html.contains("/ui.js"), "external UI assets not referenced");
+    // Charts must break lines at telemetry gaps instead of bridging them.
+    let unit = include_str!("../../tests/unit.sh");
+    assert!(unit.contains("pathWithGaps"), "chart gap test missing from unit.sh");
+    let ui_js_src = include_str!("ui/ui.js");
+    assert!(ui_js_src.contains("function pathWithGaps") && ui_js_src.contains("baseInterval"), "chart gap splitting missing");
 }
 
 #[test]
