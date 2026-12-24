@@ -1081,7 +1081,6 @@ pub struct GoodputEstimate {
     pub estimated_downlink_bps: Option<f64>,
     pub estimated_uplink_bps: Option<f64>,
     pub driver_expected_bps: Option<f64>,
-    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1415,7 +1414,6 @@ pub fn estimate_goodput(
         estimated_downlink_bps: phy_down.map(|r| r * eff_down.unwrap_or(0.0) * per_client),
         estimated_uplink_bps: phy_up.map(|r| r * eff_up.unwrap_or(0.0) * per_client),
         driver_expected_bps: expected,
-        note: "Optimistic upper-bound estimate: assumes clean channel, full A-MPDU, no retries, no TCP/ACK or management airtime, and available airtime from BSS utilization only.".into(),
     }
 }
 

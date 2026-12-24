@@ -595,7 +595,7 @@ async function openSta(mac) {
       ['TX bytes', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes', latest('wlan_station_rx_bytes')?.value ?? '-'],
       ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
       ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
-    ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('') + (ge.note ? '<div class="muted" style="margin-top:8px">' + esc(ge.note) + '</div>' : '');
+    ].map(([l, v]) => '<div class="card"><div class="v">' + esc(v) + '</div><div class="l">' + esc(l) + '</div></div>').join('');
 
     const fmtBpsAxis = v => { const a = Math.abs(v); const sg = v < 0 ? '-' : ''; return sg + (a >= 1e9 ? (a/1e9).toFixed(1)+' Gbit/s' : a >= 1e6 ? (a/1e6).toFixed(1)+' Mbit/s' : a >= 1e3 ? (a/1e3).toFixed(1)+' kbit/s' : a.toFixed(0)+' bit/s'); };
     lineChartMulti($('sta-chart-goodput'), [
