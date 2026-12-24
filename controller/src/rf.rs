@@ -1208,6 +1208,9 @@ pub struct PlannedAp {
     pub name: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// AP group(s) whose SSIDs, allowed channels and site/country apply.
+    #[serde(default)]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub radios: Vec<PlannedRadio>,
 }
@@ -1215,6 +1218,7 @@ pub struct PlannedAp {
 pub fn validate_planned_ap(ap: &PlannedAp) -> Result<(), String> {
     if ap.name.trim().is_empty() { return Err("planned AP name required".into()); }
     if ap.radios.is_empty() { return Err("planned AP requires at least one radio".into()); }
+    if ap.groups.is_empty() { return Err("planned AP requires an ap-group".into()); }
     let mut bands = std::collections::HashSet::new();
     for r in &ap.radios {
         if !matches!(r.band.as_str(), "2g" | "5g" | "6g") {
@@ -2281,6 +2285,8 @@ fn channel_overlap_mhz(
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChannelObservation {
     #[serde(default)]
+    pub host: String,
+    #[serde(default)]
     pub band: String,
     #[serde(default)]
     pub channel: u32,
@@ -2355,40 +2361,26 @@ fn cochannel_pairs(aps: &[ApRfInput]) -> usize {
 /// Compute channel/TX-power recommendations using the floorplan model.
 /// This is deterministic and does not modify configuration; callers can
 /// require explicit approval before applying changes to a candidate config.
-fn history_lookup(observations: &[ChannelObservation]) -> HashMap<(String, u32), ChannelObservation> {
-    let mut out: HashMap<(String, u32), ChannelObservation> = HashMap::new();
+fn history_lookup(observations: &[ChannelObservation]) -> HashMap<(String, u32), Vec<ChannelObservation>> {
+    let mut out: HashMap<(String, u32), Vec<ChannelObservation>> = HashMap::new();
     for o in observations {
         if o.channel == 0 || o.band.is_empty() { continue; }
-        let key = (o.band.clone(), o.channel);
-        let e = out.entry(key).or_insert_with(|| ChannelObservation {
-            band: o.band.clone(), channel: o.channel, frequency_mhz: o.frequency_mhz,
-            noise_dbm: None, not_ours_util_pct: None,
-            noise_samples: 0, airtime_samples: 0,
-        });
-        if let Some(n) = o.noise_dbm {
-            e.noise_dbm = Some(e.noise_dbm.map(|v| v.max(n)).unwrap_or(n));
-        }
-        if let Some(u) = o.not_ours_util_pct {
-            e.not_ours_util_pct = Some(e.not_ours_util_pct.map(|v| v.max(u)).unwrap_or(u));
-        }
-        e.noise_samples += o.noise_samples;
-        e.airtime_samples += o.airtime_samples;
+        out.entry((o.band.clone(), o.channel)).or_default().push(o.clone());
     }
     out
 }
 
-/// Aggregate long-term interference for a candidate channel/width. Returns
-/// `(penalty, worst_noise_dbm, worst_not_ours_pct)`. Wider channels aggregate
-/// all 20 MHz subchannels they occupy (worst subchannel wins).
+/// Aggregate long-term interference for a candidate channel/width, weighted
+/// toward observations from the AP itself and nearby APs (area-aware).
+/// Returns `(penalty, worst_noise_dbm, worst_not_ours_pct)`.
 fn channel_history_penalty(
-    history: &HashMap<(String, u32), ChannelObservation>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
+    ap: &ApRfInput,
+    positions: &HashMap<String, (String, f64, f64, f64)>,
     band: &str, ch: u32, width: u32, country: Option<&str>,
 ) -> (f64, Option<f64>, Option<f64>) {
     let mut subs: Vec<u32> = Vec::new();
     if band == "2g" {
-        // Survey entries on 2.4 GHz exist every 5 MHz; include every survey
-        // centre inside the occupied 20/40 MHz span (overlapping-channel
-        // interference matters here).
         let Some((low, high)) = channel_occupancy_mhz("2g", ch, width, country) else {
             return (0.0, None, None);
         };
@@ -2405,24 +2397,55 @@ fn channel_history_penalty(
     } else {
         subs.push(ch);
     }
+    let ap_pos = positions.get(&ap.ap).cloned().unwrap_or_else(|| (ap.floor.clone(), ap.x, ap.y, 0.0));
     let mut noise: Option<f64> = None;
     let mut util: Option<f64> = None;
+    let mut noise_pen = 0.0f64;
+    let mut util_pen = 0.0f64;
     for sc in subs {
-        if let Some(o) = history.get(&(band.to_string(), sc)) {
+        let Some(list) = history.get(&(band.to_string(), sc)) else { continue; };
+        for o in list {
+            let weight = if o.host.is_empty() || o.host == ap.ap {
+                1.0
+            } else if let Some((floor, x, y, z)) = positions.get(&o.host) {
+                let z_ap = positions.get(&ap.ap).map(|p| p.3).unwrap_or(0.0);
+                let dz = z_ap - *z;
+                let d = (((ap.x - x).powi(2) + (ap.y - y).powi(2) + dz * dz).sqrt()).max(0.5);
+                let _ = floor;
+                (-d / 20.0).exp()
+            } else {
+                0.5
+            };
+            if weight < 0.05 { continue; }
             if let Some(n) = o.noise_dbm {
                 if (-110.0..=-20.0).contains(&n) {
                     noise = Some(noise.map(|v| v.max(n)).unwrap_or(n));
+                    noise_pen = noise_pen.max((n + 95.0).max(0.0) * 1.5 * weight);
                 }
             }
             if let Some(u) = o.not_ours_util_pct {
                 let u = u.clamp(0.0, 100.0);
                 util = Some(util.map(|v| v.max(u)).unwrap_or(u));
+                util_pen = util_pen.max(u * weight);
             }
         }
     }
-    let noise_penalty = noise.map(|n| (n + 95.0).max(0.0) * 1.5).unwrap_or(0.0);
-    let util_penalty = util.unwrap_or(0.0) * 1.0;
-    (noise_penalty + util_penalty, noise, util)
+    let _ = ap_pos;
+    (noise_pen + util_pen, noise, util)
+}
+
+fn ap_is_neighbor(a: &ApRfInput, b: &ApRfInput, z_map: &HashMap<String, f64>) -> bool {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dxy = (dx * dx + dy * dy).sqrt();
+    let dz = (z_map.get(&a.floor).copied().unwrap_or(0.0) - z_map.get(&b.floor).copied().unwrap_or(0.0)).abs();
+    if dz < 1.0 {
+        dxy <= 20.0
+    } else if dz <= 4.5 {
+        dxy <= 10.0
+    } else {
+        false
+    }
 }
 
 pub fn plan_channels_and_power(
@@ -2464,6 +2487,13 @@ pub fn plan_channels_and_power_with_override(
     let mut total_cells = 0usize;
     let mut covered_before = 0usize;
     let mut covered_after = 0usize;
+    let floor_z: HashMap<String, f64> = floorplans.iter().map(|f| {
+        let z = f.z_m.unwrap_or_else(|| floor_number(f) * 3.6);
+        (f.floor.clone(), z)
+    }).collect();
+    let host_positions: HashMap<String, (String, f64, f64, f64)> = sim_aps.iter().map(|a| {
+        (a.ap.clone(), (a.floor.clone(), a.x, a.y, floor_z.get(&a.floor).copied().unwrap_or(0.0)))
+    }).collect();
     for band in &bands {
         let band_aps: Vec<usize> = sim_aps.iter().enumerate().filter(|(_, a)| &a.band == band).map(|(i, _)| i).collect();
         if band_aps.is_empty() { continue; }
@@ -2497,12 +2527,23 @@ pub fn plan_channels_and_power_with_override(
                         );
                         if ov > 0.0 {
                             let dx = ap.x - other.x; let dy = ap.y - other.y;
-                            let d = (dx * dx + dy * dy).sqrt();
-                            score += 100.0 * (ov / width.min(ow) as f64) / d.max(1.0);
+                            let dz = floor_z.get(&ap.floor).copied().unwrap_or(0.0)
+                                - floor_z.get(&other.floor).copied().unwrap_or(0.0);
+                            let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let ratio = ov / width.min(ow) as f64;
+                            if ap_is_neighbor(ap, other, &floor_z) {
+                                if ch == och {
+                                    score += 1_000_000.0;
+                                } else {
+                                    score += 5000.0 * ratio + 1000.0 * ratio / d.max(1.0);
+                                }
+                            } else {
+                                score += 100.0 * ratio / d.max(1.0);
+                            }
                         }
                     }
                 }
-                let (hist_penalty, _, _) = channel_history_penalty(&history, &ap.band, ch, width, ap.country.as_deref());
+                let (hist_penalty, _, _) = channel_history_penalty(&history, ap, &host_positions, &ap.band, ch, width, ap.country.as_deref());
                 score += hist_penalty;
                 if ap.channel == Some(ch) { score -= 0.25; }
                 if score < best_score { best_score = score; best_ch = ch; }
@@ -2523,7 +2564,15 @@ pub fn plan_channels_and_power_with_override(
                     for fp in floorplans {
                         if let Ok(sim) = simulate(&fp.floor, band, step_m, floorplans, profiles, materials, &sim_aps, threshold_dbm) {
                             score += sim.blind_cells as f64 * 1000.0;
-                            score += sim.points.iter().filter(|pt| pt.signal_dbm.map(|s| s > -35.0).unwrap_or(false)).count() as f64 * 0.5;
+                            // Keep a healthy coverage margin; only penalize
+                            // really excessive near-field signal.
+                            let weak = sim.points.iter()
+                                .filter(|pt| pt.signal_dbm.map(|s| s < threshold_dbm + 12.0).unwrap_or(true))
+                                .count() as f64;
+                            let hot = sim.points.iter()
+                                .filter(|pt| pt.signal_dbm.map(|s| s > -25.0).unwrap_or(false))
+                                .count() as f64;
+                            score += weak * 4.0 + hot * 0.02;
                         }
                     }
                     if score < best_score { best_score = score; best_power = p; }
@@ -2531,6 +2580,21 @@ pub fn plan_channels_and_power_with_override(
                 sim_aps[idx].tx_power_dbm = best_power;
             }
         }
+    }
+    // Keep 2.4 GHz from dominating band steering: cap 2.4 GHz TX power
+    // relative to the same AP's 5 GHz TX power so clients prefer 5 GHz.
+    for idx in 0..sim_aps.len() {
+        if sim_aps[idx].band != "2g" { continue; }
+        let ap_name = sim_aps[idx].ap.clone();
+        if let Some(i5) = sim_aps.iter().position(|a| a.ap == ap_name && a.band == "5g") {
+            let max_2g = (sim_aps[i5].tx_power_dbm - 5.0).max(5.0);
+            if sim_aps[idx].tx_power_dbm > max_2g {
+                sim_aps[idx].tx_power_dbm = max_2g;
+            }
+        }
+    }
+    for band in &bands {
+        let band_aps: Vec<usize> = sim_aps.iter().enumerate().filter(|(_, a)| &a.band == band).map(|(i, _)| i).collect();
         for &idx in &band_aps {
             let old = &before_plan[idx];
             let new = &sim_aps[idx];
@@ -2541,7 +2605,7 @@ pub fn plan_channels_and_power_with_override(
                         .unwrap_or(1)
                 });
                 let (_, hist_noise, hist_util) = channel_history_penalty(
-                    &history, &new.band, rec_ch, channel_width_mhz(new), new.country.as_deref());
+                    &history, new, &host_positions, &new.band, rec_ch, channel_width_mhz(new), new.country.as_deref());
                 let mut reason = "minimize co-channel overlap and blind spots from floorplan model".to_string();
                 if hist_noise.is_some() || hist_util.is_some() {
                     reason.push_str("; long-term");
@@ -2756,9 +2820,9 @@ mod tests {
         let clean = plan_channels_and_power_with_override(&[fp.clone()], &profs, &mats, &[ap2.clone()], 2.0, -67.0, Some(&ov), &[], 0).unwrap();
         assert_eq!(clean.changes[0].recommended_channel, 1);
         let obs = vec![
-            ChannelObservation { band: "2g".into(), channel: 1, frequency_mhz: 2412,
+            ChannelObservation { host: String::new(), band: "2g".into(), channel: 1, frequency_mhz: 2412,
                 noise_dbm: Some(-70.0), not_ours_util_pct: Some(60.0), noise_samples: 100, airtime_samples: 100 },
-            ChannelObservation { band: "2g".into(), channel: 5, frequency_mhz: 2432,
+            ChannelObservation { host: String::new(), band: "2g".into(), channel: 5, frequency_mhz: 2432,
                 noise_dbm: Some(-92.0), not_ours_util_pct: Some(2.0), noise_samples: 100, airtime_samples: 100 },
         ];
         let dirty = plan_channels_and_power_with_override(&[fp.clone()], &profs, &mats, &[ap2], 2.0, -67.0, Some(&ov), &obs, 7).unwrap();
@@ -2773,10 +2837,52 @@ mod tests {
             allowed_channels: vec![36, 52] };
         let mut ov5 = HashMap::new();
         ov5.insert("5g".to_string(), vec![36, 52]);
-        let obs5 = vec![ChannelObservation { band: "5g".into(), channel: 40, frequency_mhz: 5200,
+        let obs5 = vec![ChannelObservation { host: String::new(), band: "5g".into(), channel: 40, frequency_mhz: 5200,
             noise_dbm: Some(-72.0), not_ours_util_pct: Some(50.0), noise_samples: 100, airtime_samples: 100 }];
         let p80 = plan_channels_and_power_with_override(&[fp], &profs, &mats, &[ap80], 2.0, -67.0, Some(&ov5), &obs5, 7).unwrap();
         assert_eq!(p80.changes[0].recommended_channel, 52, "subchannel 40 interference must penalize the 36-48 HE80 block");
+    }
+
+    #[test]
+    fn neighboring_aps_never_share_a_channel_and_2g_is_not_too_loud() {
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0) };
+        let aps = vec![
+            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
+                allowed_channels: vec![36, 52] },
+            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 16.0, y: 10.0, height_m: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
+                allowed_channels: vec![36, 52] },
+        ];
+        let obs = vec![ChannelObservation { host: String::new(), band: "5g".into(), channel: 36, frequency_mhz: 5180,
+            noise_dbm: Some(-70.0), not_ours_util_pct: Some(50.0), noise_samples: 100, airtime_samples: 100 }];
+        let plan = plan_channels_and_power_with_override(&[fp.clone()], &profs, &mats, &aps, 2.0, -67.0, None, &obs, 7).unwrap();
+        let c1 = plan.changes.iter().find(|c| c.ap == "a1").map(|c| c.recommended_channel).unwrap_or(36);
+        let c2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(52);
+        assert_ne!(c1, c2, "neighboring APs must never share a channel");
+        // 2.4 GHz power is capped relative to the same AP's 5 GHz power.
+        let aps2 = vec![
+            ApRfInput { ap: "dual".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
+                allowed_channels: vec![1, 5, 9, 13] },
+            ApRfInput { ap: "dual".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
+                allowed_channels: vec![36, 52] },
+        ];
+        let plan2 = plan_channels_and_power_with_override(&[fp], &profs, &mats, &aps2, 4.0, -67.0, None, &[], 0).unwrap();
+        let tx2 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "2g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
+        let tx5 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "5g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
+        assert!(tx2 <= tx5 - 5.0 + 0.01, "2.4GHz must not dominate 5GHz: tx2={tx2} tx5={tx5}");
     }
 
     #[test]

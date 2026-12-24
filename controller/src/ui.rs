@@ -302,6 +302,11 @@ fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
         .ok_or_else(|| format!("unknown floor '{floor}'"))
 }
 
+async fn current_fleet(backend: &UiBackend<'_>) -> Option<crate::fleet::FleetConfig> {
+    let text = backend.candidate_text().await.ok().flatten().or(backend.active_text().await.ok().flatten())?;
+    crate::fleet::parse_kdl(&text).ok()
+}
+
 async fn default_site_name(backend: &UiBackend<'_>) -> String {
     if let Ok(Some(text)) = backend.active_text().await {
         if let Ok(f) = crate::fleet::parse_kdl(&text) {
@@ -472,7 +477,7 @@ fn planned_ap_map(store: &StateStore) -> HashMap<String, PlannedAp> {
     out
 }
 
-fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> {
+fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&crate::fleet::FleetConfig>) -> Vec<ApRfInput> {
     let snap = store.snapshot(now_ms());
     let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
     let mut ap_profiles: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
@@ -520,6 +525,25 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
     let mut out = Vec::new();
     for (ap, (floor, p)) in placements {
         if let Some(pa) = planned.get(&ap) {
+            let mut allowed: HashMap<String, Vec<u32>> = HashMap::new();
+            let mut site_name: Option<String> = None;
+            if let Some(fleet) = fleet {
+                for gname in &pa.groups {
+                    if let Some(g) = fleet.groups.get(gname) {
+                        if let Some(s) = &g.site { site_name = Some(s.clone()); }
+                        for (band, list) in [("2g", &g.allowed_channels_2g), ("5g", &g.allowed_channels_5g), ("6g", &g.allowed_channels_6g)] {
+                            if !list.is_empty() { allowed.insert(band.to_string(), list.clone()); }
+                        }
+                    }
+                }
+            }
+            let country = fleet.and_then(|f| {
+                if let Some(s) = site_name.as_ref().and_then(|n| f.sites.get(n)) {
+                    s.country.clone()
+                } else if f.sites.len() == 1 {
+                    f.sites.values().next().and_then(|s| s.country.clone())
+                } else { None }
+            });
             for r in &pa.radios {
                 out.push(ApRfInput {
                     ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
@@ -529,7 +553,8 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan]) -> Vec<ApRfInput> 
                     tx_power_dbm: p.tx_power_dbm.or(r.tx_power_dbm).unwrap_or(20.0),
                     antenna_gain_dbi: p.antenna_gain_dbi.or(r.antenna_gain_dbi).unwrap_or(3.0),
                     band: r.band.clone(), channel: r.channel, htmode: r.htmode.clone(),
-                    country: r.country.clone(), allowed_channels: r.allowed_channels.clone(),
+                    country: country.clone(),
+                    allowed_channels: allowed.get(&r.band).cloned().unwrap_or_default(),
                 });
             }
             continue;
@@ -1068,13 +1093,16 @@ pub async fn route_ui(
         }
         ("GET", ["rf", "aps"]) => {
             let floors = floor_map(store);
-            let aps = gather_ap_inputs(store, &floors);
+            let fleet = current_fleet(backend).await;
+            let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             let fleet_aps: Vec<serde_json::Value> = crate::users::build_aps(store, now_ms())
                 .into_iter()
                 .map(|a| serde_json::json!({"name": a.name, "model": a.model, "endpoint": a.endpoint}))
                 .collect();
             let planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
-            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps}))
+            let mut groups: Vec<String> = fleet.as_ref().map(|f| f.groups.keys().cloned().collect()).unwrap_or_default();
+            groups.sort();
+            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps, "groups": groups}))
         }
         ("GET", ["planned-aps"]) => {
             let mut planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
@@ -1088,6 +1116,16 @@ pub async fn route_ui(
             if let Err(e) = rf::validate_planned_ap(&pa) { return err_resp("400 Bad Request", e); }
             if crate::users::build_aps(store, now_ms()).iter().any(|a| a.name == pa.name) {
                 return err_resp("400 Bad Request", format!("AP '{}' already exists in fleet", pa.name));
+            }
+            let fleet = current_fleet(backend).await;
+            if let Some(f) = fleet.as_ref() {
+                for g in &pa.groups {
+                    if !f.groups.contains_key(g) {
+                        return err_resp("400 Bad Request", format!("planned AP '{}': unknown ap-group '{}'", pa.name, g));
+                    }
+                }
+            } else {
+                return err_resp("400 Bad Request", "no active fleet configuration to resolve ap-groups");
             }
             let v = match serde_json::to_value(&pa) { Ok(v) => v, Err(e) => return err_resp("400 Bad Request", e.to_string()) };
             if let Err(e) = backend.set_state(format!("planned_ap:{}", pa.name), "config", v, None).await {
@@ -1160,7 +1198,8 @@ pub async fn route_ui(
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
-            let aps = gather_ap_inputs(store, &floors);
+            let fleet = current_fleet(backend).await;
+            let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             match rf::simulate_with_filter(&req.floor, &req.band, req.step_m.unwrap_or(2.0), &floors, &profiles, &mats, &aps, req.threshold_dbm.unwrap_or(-67.0), req.ap.as_deref()) {
                 Ok(sim) => json_resp("200 OK", &serde_json::to_value(sim).unwrap_or_default()),
                 Err(e) => err_resp("400 Bad Request", e),
@@ -1173,7 +1212,8 @@ pub async fn route_ui(
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
-            let aps = gather_ap_inputs(store, &floors);
+            let fleet = current_fleet(backend).await;
+            let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             match rf::build_wave_grid(&req.floor, &req.band, req.step_m.unwrap_or(1.0), &floors, &profiles, &mats, &aps, req.ap.as_deref()) {
                 Ok(w) => json_resp("200 OK", &serde_json::to_value(w).unwrap_or_default()),
                 Err(e) => err_resp("400 Bad Request", e),
@@ -1202,7 +1242,8 @@ pub async fn route_ui(
             let floors = floor_map(store);
             let profiles = profile_map(store);
             let mats = material_map(store);
-            let aps = gather_ap_inputs(store, &floors);
+            let fleet = current_fleet(backend).await;
+            let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             let history_days = req.history_days.unwrap_or(7).clamp(1, 30);
             let observations = crate::telemetry::rf_channel_observations(history_days).await.unwrap_or_default();
             match rf::plan_channels_and_power_with_override(
@@ -1508,14 +1549,14 @@ ap "ap1" {
         let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", bad.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
         // HT (11n) planned radios are accepted too, not only HE.
-        let ht = serde_json::json!({"name":"planned-ht","radios":[
+        let ht = serde_json::json!({"name":"planned-ht","groups":["g"],"radios":[
             {"band":"2g","htmode":"HT40","country":"NL","tx_power_dbm":20.0,"allowed_channels":[1,5,9,13]}
         ]}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", ht.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let resp = route_ui(&backend, "DELETE", "/v1/ui/planned-aps/planned-ht", b"").await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let pa = serde_json::json!({"name":"planned-01","radios":[
+        let pa = serde_json::json!({"name":"planned-01","groups":["g"],"radios":[
             {"band":"2g","htmode":"HE40","country":"NL","tx_power_dbm":20.0,"allowed_channels":[1,5,9,13]},
             {"band":"5g","htmode":"HE80","country":"NL","tx_power_dbm":20.0,"allowed_channels":[36,52]}
         ]}).to_string();

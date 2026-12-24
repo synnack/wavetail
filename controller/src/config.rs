@@ -573,10 +573,27 @@ fn set_kdl_arg(node: &mut KdlNode, idx: usize, value: KdlValue) {
 fn new_kdl_node(name: &str) -> KdlNode {
     let mut n = KdlNode::new(name);
     if let Some(fmt) = n.format_mut() {
-        fmt.before_children = "".into();
+        fmt.before_children = " ".into();
         fmt.trailing = "\n".into();
     }
     n
+}
+
+fn ensure_children(node: &mut KdlNode) -> &mut KdlDocument {
+    let parent_indent = node
+        .format()
+        .map(|f| f.leading.strip_prefix('\n').unwrap_or(&f.leading).to_string())
+        .unwrap_or_default();
+    if node.children().is_none() {
+        let mut d = KdlDocument::new();
+        d.set_format(kdl::KdlDocumentFormat { leading: String::new(), trailing: parent_indent });
+        node.set_children(d);
+    } else if let Some(d) = node.children_mut().as_mut() {
+        if d.format().is_none() {
+            d.set_format(kdl::KdlDocumentFormat { leading: String::new(), trailing: parent_indent });
+        }
+    }
+    node.children_mut().as_mut().unwrap()
 }
 
 fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
@@ -592,7 +609,7 @@ fn push_kdl_child(children: &mut KdlDocument, mut node: KdlNode) {
     };
     if let Some(fmt) = node.format_mut() {
         fmt.leading = leading;
-        fmt.before_children = String::new();
+        fmt.before_children = " ".into();
         fmt.trailing = "\n".into();
     }
     children.nodes_mut().push(node);
@@ -607,7 +624,7 @@ fn set_kdl_field(node: &mut KdlNode, prop: &str, raw: &str) -> Result<(), String
     }
     let mut child = new_kdl_node(prop);
     child.push(KdlEntry::new(value));
-    let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+    let children = ensure_children(node);
     push_kdl_child(children, child);
     Ok(())
 }
@@ -652,12 +669,12 @@ fn ensure_container_node<'a>(
         if let Some(fmt) = c.format_mut() {
             fmt.leading = "\n".into();
         }
-        c.set_children(KdlDocument::new());
+        let _ = ensure_children(&mut c);
         doc.nodes_mut().push(c);
     }
     {
         let cont = doc.get_mut(container).unwrap();
-        let children = cont.children_mut().get_or_insert_with(KdlDocument::new);
+        let children = ensure_children(cont);
         if !children.nodes().iter().any(|n| {
             n.name().value() == child_name && kdl_node_ident(n).as_deref() == Some(ident)
         }) {
@@ -768,7 +785,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     KdlValue::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+                let children = ensure_children(node);
                 if let Some(u) = children.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "uci" && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str())
                 }) {
@@ -791,7 +808,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 if !matches!(band.as_str(), "2g" | "5g" | "6g") {
                     return Err(format!("unknown band '{band}'"));
                 }
-                let children = node.children_mut().get_or_insert_with(KdlDocument::new);
+                let children = ensure_children(node);
                 let existing = children.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "radio"
                         && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
@@ -806,7 +823,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     push_kdl_child(children, c);
                     children.nodes_mut().last_mut().unwrap()
                 };
-                let rchildren = child.children_mut().get_or_insert_with(KdlDocument::new);
+                let rchildren = ensure_children(child);
                 if segs.len() == 5 && segs[4] == "ssid" {
                     let ssid = raw.trim().trim_matches('"').trim_matches('\'');
                     if !rchildren.nodes().iter().any(|n| {
@@ -890,7 +907,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     KdlValue::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                let children = ensure_children(ap);
                 if let Some(u) = children.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "uci" && n.get(0).and_then(|v| v.as_string()) == Some(key.as_str())
                 }) {
@@ -914,7 +931,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     return Err(format!("unknown band '{band}'"));
                 }
                 let ap = ensure_root_ap(doc, &segs[1])?;
-                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                let children = ensure_children(ap);
                 let existing = children.nodes_mut().iter_mut().find(|n| {
                     n.name().value() == "radio"
                         && n.get(0).and_then(|v| v.as_string()) == Some(band.as_str())
@@ -929,7 +946,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     push_kdl_child(children, c);
                     children.nodes_mut().last_mut().unwrap()
                 };
-                let rchildren = child.children_mut().get_or_insert_with(KdlDocument::new);
+                let rchildren = ensure_children(child);
                 if segs.len() == 5 && segs[4] == "ssid" {
                     let ssid = raw.trim().trim_matches('"').trim_matches('\'');
                     if !rchildren.nodes().iter().any(|n| {
@@ -990,7 +1007,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     return Err("usage: set ap <name> ap-group <group>".into());
                 }
                 let group = raw.trim().trim_matches('"').trim_matches('\'');
-                let children = ap.children_mut().get_or_insert_with(KdlDocument::new);
+                let children = ensure_children(ap);
                 if !children.nodes().iter().any(|n| {
                     n.name().value() == "ap-group"
                         && n.get(0).and_then(|v| v.as_string()) == Some(group)
@@ -2297,6 +2314,7 @@ ap "ap1" {
         let text = set_config_path(&text, "ap.ap1.floor", "2").unwrap();
         let text = set_config_path(&text, "ap.ap1.position", "3.5,4.5").unwrap();
         assert!(!text.contains("{\n\n") && !text.contains("\n\n    "), "{text}");
+        assert!(text.contains("\n    radio \"5g\" {\n        channel 52\n        txpower 14\n    }"), "{text}");
         let fleet = parse_fleet_text(&text).unwrap();
         let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
         assert_eq!(ap.floor.as_deref(), Some("2"));
