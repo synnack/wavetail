@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = null, currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let floors = [], profiles = [], materials = [], apInputs = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let csrfToken = '', currentUser = null;
 
 function mk(tag, attrs, ...kids) {
@@ -591,6 +591,19 @@ function toggleFloorEdit() {
   if (currentFloor) selectFloor(currentFloor); else drawFloor();
 }
 function previewFloorSvg(f) {
+  if (f.svg) {
+    try {
+      const doc = new DOMParser().parseFromString(f.svg, 'image/svg+xml');
+      const root = doc.documentElement;
+      if (root && root.tagName.toLowerCase() === 'svg') {
+        const svg = document.importNode(root, true);
+        svg.setAttribute('class', 'fp-preview-svg');
+        svg.removeAttribute('width');
+        svg.removeAttribute('height');
+        return svg;
+      }
+    } catch (e) {}
+  }
   const svg = svgEl('svg', { viewBox: '0 0 ' + f.width_m + ' ' + f.height_m, class: 'fp-preview-svg' });
   svg.appendChild(svgEl('rect', { x: 0, y: 0, width: f.width_m, height: f.height_m, fill: '#ffffff' }));
   const sw = Math.max(0.03, Math.min(f.width_m, f.height_m) / 600);
@@ -770,11 +783,13 @@ function drawFloor(fp) {
   const overlay = () => {
     if (drawFloor.token !== token) return;
     drawRfHeatmap(ctx, fp, pad, scale);
-    for (const w of fp.walls) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 6;
-      ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
-      ctx.strokeStyle = '#334e68'; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+    if (!fp.image_svg) {
+      for (const w of fp.walls) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+        ctx.strokeStyle = '#334e68'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(tx(w.start.x),ty(w.start.y)); ctx.lineTo(tx(w.end.x),ty(w.end.y)); ctx.stroke();
+      }
     }
     if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); const p = measurePts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }
     if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=3; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); const p = wallPts[1] || placeSelectedAp.pos; if (p) ctx.lineTo(tx(p.x),ty(p.y)); ctx.stroke(); ctx.setLineDash([]); }

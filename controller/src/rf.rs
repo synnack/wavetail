@@ -480,15 +480,60 @@ fn parse_svg_length_m(s: &str) -> Option<f64> {
     let num: f64 = t[..split].trim().parse().ok()?;
     let unit = t[split..].trim();
     let factor = match unit {
-        "m" | "" => 1.0,
+        "m" => 1.0,
         "mm" => 0.001,
         "cm" => 0.01,
         "km" => 1000.0,
         "ft" | "'" => 0.3048,
         "in" | "\"" => 0.0254,
+        "pt" => 0.0254 / 72.0,
+        "pc" => 0.0254 / 6.0,
         _ => return None,
     };
     Some(num * factor)
+}
+
+fn parse_svg_unitless_px(s: &str) -> Option<f64> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix("px").unwrap_or(&t).trim();
+    if t.is_empty() { return None; }
+    if t.chars().any(|c| c.is_ascii_alphabetic() || c == '%') { return None; }
+    t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_svg_paint_luminance(s: &str) -> Option<f64> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "none" || t == "transparent" || t.starts_with("url(") { return None; }
+    if let Some(hex) = t.strip_prefix('#') {
+        let (r, g, b) = match hex.len() {
+            3 => {
+                let p = |i: usize| u8::from_str_radix(&hex[i..i+1].repeat(2), 16).ok().map(|v| v as f64 / 255.0);
+                (p(0)?, p(1)?, p(2)?)
+            }
+            6 => {
+                let p = |i: usize| u8::from_str_radix(&hex[i..i+2], 16).ok().map(|v| v as f64 / 255.0);
+                (p(0)?, p(2)?, p(4)?)
+            }
+            _ => return None,
+        };
+        return Some((r + g + b) / 3.0);
+    }
+    if let Some(rest) = t.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
+        let vals: Vec<f64> = rest.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| x.trim_end_matches('%').parse::<f64>().ok())
+            .map(|v| (v / 255.0).clamp(0.0, 1.0))
+            .collect();
+        if vals.len() == 3 { return Some((vals[0] + vals[1] + vals[2]) / 3.0); }
+    }
+    match t.as_str() {
+        "black" => Some(0.0),
+        "white" => Some(1.0),
+        "gray" | "grey" => Some(0.5),
+        "dimgray" | "dimgrey" | "darkgray" | "darkgrey" => Some(0.4),
+        "silver" | "lightgray" | "lightgrey" => Some(0.75),
+        _ => None,
+    }
 }
 
 fn parse_svg_points_attr(tag: &str) -> Vec<Point2> {
@@ -591,6 +636,103 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
         }
     }
     segs
+}
+
+/// Extract wall geometry while preferring filled architectural wall blocks.
+/// Many CAD exports draw walls as dark filled rectangles; use their long-axis
+/// centerline as the RF wall segment and ignore light furniture/annotation
+/// strokes. If no such wall blocks are present, fall back to line/path tracing.
+fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Point2, Point2)> {
+    let mut filled: Vec<(Point2, Point2)> = Vec::new();
+    let mut fallback: Vec<(Point2, Point2)> = Vec::new();
+    let mut i = 0usize;
+    let bytes = svg.as_bytes();
+    while let Some(rel) = svg[i..].find('<') {
+        let start = i + rel + 1;
+        let Some(end_rel) = svg[start..].find('>') else { break };
+        let end = start + end_rel;
+        let tag = &svg[start..end];
+        if tag.trim_start().starts_with('/') || tag.trim_start().starts_with('?') || tag.trim_start().starts_with('!') {
+            i = end + 1;
+            if i >= bytes.len() { break; }
+            continue;
+        }
+        let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
+        match name.as_str() {
+            "rect" => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    parse_f(attr(tag, "x")).or(Some(0.0)), parse_f(attr(tag, "y")).or(Some(0.0)),
+                    parse_f(attr(tag, "width")), parse_f(attr(tag, "height")),
+                ) {
+                    if w > 0.0 && h > 0.0 {
+                        let fill_lum = match attr(tag, "fill") {
+                            None => Some(0.0), // SVG default fill is black
+                            Some(v) => parse_svg_paint_luminance(&v),
+                        };
+                        let stroke_lum = attr(tag, "stroke").and_then(|v| parse_svg_paint_luminance(&v));
+                        let is_background = w >= view.2 * 0.98 && h >= view.3 * 0.98
+                            && fill_lum.map(|l| l > 0.85).unwrap_or(false) && stroke_lum.is_none();
+                        if !is_background {
+                            if let Some(l) = fill_lum {
+                                if l < 0.45 {
+                                    let (a, b) = if w >= h {
+                                        (Point2 { x, y: y + h / 2.0 }, Point2 { x: x + w, y: y + h / 2.0 })
+                                    } else {
+                                        (Point2 { x: x + w / 2.0, y }, Point2 { x: x + w / 2.0, y: y + h })
+                                    };
+                                    add_seg(&mut filled, a, b);
+                                    i = end + 1;
+                                    if i >= bytes.len() { break; }
+                                    continue;
+                                }
+                            }
+                            if let Some(l) = stroke_lum {
+                                if l < 0.45 {
+                                    let a = Point2 { x, y };
+                                    let b = Point2 { x: x + w, y };
+                                    let c = Point2 { x: x + w, y: y + h };
+                                    let d = Point2 { x, y: y + h };
+                                    add_seg(&mut fallback, a.clone(), b.clone());
+                                    add_seg(&mut fallback, b.clone(), c.clone());
+                                    add_seg(&mut fallback, c.clone(), d.clone());
+                                    add_seg(&mut fallback, d, a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "line" => {
+                if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    parse_f(attr(tag, "x1")), parse_f(attr(tag, "y1")),
+                    parse_f(attr(tag, "x2")), parse_f(attr(tag, "y2")),
+                ) {
+                    add_seg(&mut fallback, Point2 { x: x1, y: y1 }, Point2 { x: x2, y: y2 });
+                }
+            }
+            "polyline" | "polygon" => {
+                let pts = parse_svg_points_attr(tag);
+                for w in pts.windows(2) { add_seg(&mut fallback, w[0].clone(), w[1].clone()); }
+                if name == "polygon" && pts.len() > 2 {
+                    add_seg(&mut fallback, pts[pts.len() - 1].clone(), pts[0].clone());
+                }
+            }
+            "path" => {
+                if let Some(d) = attr(tag, "d") { fallback.extend(parse_path_d(&d)); }
+            }
+            _ => {}
+        }
+        i = end + 1;
+        if i >= bytes.len() { break; }
+    }
+    if filled.len() >= 3 {
+        // Keep each architectural wall panel distinct (assembly/thickness
+        // transitions are meaningful), without merging collinear segments.
+        filled
+    } else {
+        fallback.extend(filled);
+        merge_collinear_segments(fallback)
+    }
 }
 
 fn extract_svg_segments(svg: &str) -> Vec<(Point2, Point2)> {
@@ -736,7 +878,15 @@ fn scan_dimension_text(svg: &str) -> Vec<f64> {
 /// Import an SVG floorplan: extract line geometry, merge collinear walls and
 /// estimate scale from explicit units, viewBox/width-height or dimension text.
 pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Option<f64>, explicit_height_m: Option<f64>) -> Result<SvgTrace, String> {
-    let segs = extract_svg_segments(svg);
+    let vb = find_svg_viewbox(svg);
+    let (view_min_x, view_min_y, view_w, view_h) = if let Some(v) = vb {
+        (v.0, v.1, v.2, v.3)
+    } else {
+        let w = attr(svg, "width").and_then(|s| parse_svg_unitless_px(&s)).unwrap_or(0.0);
+        let h = attr(svg, "height").and_then(|s| parse_svg_unitless_px(&s)).unwrap_or(0.0);
+        (0.0, 0.0, w, h)
+    };
+    let segs = extract_svg_wall_segments(svg, (view_min_x, view_min_y, view_w, view_h));
     let mut min_x = f64::INFINITY; let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY; let mut max_y = f64::NEG_INFINITY;
     for (a, b) in &segs {
@@ -745,28 +895,25 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
             min_y = min_y.min(p.y); max_y = max_y.max(p.y);
         }
     }
-    let (view_w, view_h) = if let Some(vb) = find_svg_viewbox(svg) {
-        (vb.2, vb.3)
-    } else {
-        let w = attr(svg, "width").and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok()).unwrap_or(0.0);
-        let h = attr(svg, "height").and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok()).unwrap_or(0.0);
-        (w, h)
-    };
     let unit_w = if max_x.is_finite() && max_x > min_x { max_x - min_x } else { view_w };
     let unit_h = if max_y.is_finite() && max_y > min_y { max_y - min_y } else { view_h };
     let mut warnings = Vec::new();
     let (scale, source, confidence) = if let Some(s) = explicit_scale.filter(|s| *s > 0.0 && s.is_finite()) {
         (s, "explicit".to_string(), 1.0)
+    } else if let Some(w_m) = explicit_width_m.filter(|v| *v > 0.0) {
+        let denom = if view_w > 0.0 { view_w } else { unit_w };
+        if denom > 0.0 { (w_m / denom, "explicit_width".to_string(), 1.0) }
+        else { (0.02, "assumed".to_string(), 0.1) }
+    } else if let Some(h_m) = explicit_height_m.filter(|v| *v > 0.0) {
+        let denom = if view_h > 0.0 { view_h } else { unit_h };
+        if denom > 0.0 { (h_m / denom, "explicit_height".to_string(), 1.0) }
+        else { (0.02, "assumed".to_string(), 0.1) }
     } else {
         let svg_w_m = attr(svg, "width").and_then(|s| parse_svg_length_m(&s));
         let svg_h_m = attr(svg, "height").and_then(|s| parse_svg_length_m(&s));
-        if let Some(w_m) = explicit_width_m.filter(|v| *v > 0.0) {
-            if unit_w > 0.0 { (w_m / unit_w, "explicit_width".to_string(), 1.0) }
-            else { (0.02, "assumed".to_string(), 0.1) }
-        } else if let Some(h_m) = explicit_height_m.filter(|v| *v > 0.0) {
-            if unit_h > 0.0 { (h_m / unit_h, "explicit_height".to_string(), 1.0) }
-            else { (0.02, "assumed".to_string(), 0.1) }
-        } else if let Some(w_m) = svg_w_m {
+        let px_w = attr(svg, "width").and_then(|s| parse_svg_unitless_px(&s));
+        let px_h = attr(svg, "height").and_then(|s| parse_svg_unitless_px(&s));
+        if let Some(w_m) = svg_w_m {
             let denom = if view_w > 0.0 { view_w } else { unit_w };
             if denom > 0.0 { (w_m / denom, "svg_units".to_string(), 0.95) }
             else { (0.02, "assumed".to_string(), 0.1) }
@@ -774,6 +921,19 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
             let denom = if view_h > 0.0 { view_h } else { unit_h };
             if denom > 0.0 { (h_m / denom, "svg_units".to_string(), 0.95) }
             else { (0.02, "assumed".to_string(), 0.1) }
+        } else if vb.is_some() && (px_w.is_some() || px_h.is_some()) {
+            // Unitless SVG dimensions are pixels. CAD floorplan exports use a
+            // 10 mm/px sheet convention; keep the full sheet instead of
+            // interpreting 3200 px as 3200 metres.
+            let width_m = px_w.map(|p| p * 0.01).or_else(|| px_h.map(|p| p * 0.01 * view_w / view_h.max(1e-9))).unwrap_or(0.0);
+            let denom = if view_w > 0.0 { view_w } else { unit_w };
+            if width_m > 0.0 && denom > 0.0 {
+                warnings.push("unitless SVG size assumed at 10 mm/px; calibrate scale if needed".into());
+                (width_m / denom, "svg_px_10mm".to_string(), 0.5)
+            } else { (0.02, "assumed".to_string(), 0.1) }
+        } else if vb.is_some() {
+            warnings.push("SVG has no physical units; assuming viewBox units are millimetres".into());
+            (0.001, "svg_viewbox_mm".to_string(), 0.4)
         } else {
             let dims = scan_dimension_text(svg);
             if let Some(d) = dims.first().copied() {
@@ -788,15 +948,17 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
             }
         }
     };
-    let width_m = explicit_width_m.unwrap_or_else(|| unit_w.max(view_w) * scale);
-    let height_m = explicit_height_m.unwrap_or_else(|| unit_h.max(view_h) * scale);
+    let width_m = explicit_width_m.unwrap_or_else(|| if view_w > 0.0 { view_w * scale } else { unit_w * scale });
+    let height_m = explicit_height_m.unwrap_or_else(|| if view_h > 0.0 { view_h * scale } else { unit_h * scale });
     if width_m <= 0.0 || height_m <= 0.0 {
         return Err("could not determine floorplan dimensions".into());
     }
+    let origin_x = if vb.is_some() { view_min_x } else if min_x.is_finite() { min_x } else { 0.0 };
+    let origin_y = if vb.is_some() { view_min_y } else if min_y.is_finite() { min_y } else { 0.0 };
     let mut walls = Vec::new();
     for (idx, (a, b)) in segs.into_iter().enumerate() {
-        let start = Point2 { x: (a.x - min_x) * scale, y: (a.y - min_y) * scale };
-        let end = Point2 { x: (b.x - min_x) * scale, y: (b.y - min_y) * scale };
+        let start = Point2 { x: (a.x - origin_x) * scale, y: (a.y - origin_y) * scale };
+        let end = Point2 { x: (b.x - origin_x) * scale, y: (b.y - origin_y) * scale };
         walls.push(Wall { id: format!("w{}", idx + 1), start, end, profile: None, attenuation_db: None });
     }
     if walls.is_empty() {
@@ -1603,6 +1765,42 @@ mod tests {
         assert!((tr.scale_m_per_unit - 0.1).abs() < 1e-9);
         assert!((tr.width_m - 20.0).abs() < 1e-6);
         assert!(tr.walls.len() >= 4);
+    }
+
+    #[test]
+    fn synthetic_office_stack_svgs_match_full_sheet_truth() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/wavetail-stacked-offices");
+        let mut svgs: Vec<_> = std::fs::read_dir(base.join("svg")).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("svg"))
+            .collect();
+        svgs.sort();
+        assert_eq!(svgs.len(), 9, "synthetic office stack fixtures missing");
+        for path in svgs {
+            let svg = std::fs::read_to_string(&path).unwrap();
+            let truth_name = path.file_stem().unwrap().to_string_lossy().to_string() + ".json";
+            let truth_path = base.join("truth").join(truth_name);
+            let truth: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&truth_path).unwrap()).unwrap();
+            let tr = trace_svg(&svg, None, None, None).unwrap();
+            assert!((tr.width_m - 32.0).abs() < 1e-6, "{} width {}", path.display(), tr.width_m);
+            assert!((tr.height_m - 22.0).abs() < 1e-6, "{} height {}", path.display(), tr.height_m);
+            assert!((tr.scale_m_per_unit - 0.001).abs() < 1e-9, "{} scale {}", path.display(), tr.scale_m_per_unit);
+            let truth_walls = truth["wall_segments"].as_array().unwrap();
+            assert_eq!(tr.walls.len(), truth_walls.len(), "{} wall count", path.display());
+            let mut got: Vec<[i64; 4]> = tr.walls.iter().map(|w| [
+                (w.start.x * 1000.0).round() as i64, (w.start.y * 1000.0).round() as i64,
+                (w.end.x * 1000.0).round() as i64, (w.end.y * 1000.0).round() as i64,
+            ]).collect();
+            let mut want: Vec<[i64; 4]> = truth_walls.iter().map(|w| {
+                let c = w["centerline_mm"].as_array().unwrap();
+                let p0 = c[0].as_array().unwrap(); let p1 = c[1].as_array().unwrap();
+                [p0[0].as_i64().unwrap(), p0[1].as_i64().unwrap(), p1[0].as_i64().unwrap(), p1[1].as_i64().unwrap()]
+            }).collect();
+            got.sort(); want.sort();
+            assert_eq!(got, want, "{} wall centerlines differ from truth", path.display());
+        }
     }
 
     #[test]

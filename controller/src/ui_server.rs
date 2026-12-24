@@ -450,6 +450,10 @@ mod tests {
         for marker in ["rf-legend", "rf-ap-overlay", "rf-summary"] {
             assert!(html.contains(marker), "ui.html missing RF overlay element: {marker}");
         }
+        assert!(html.contains("id=\"fp-floor\" size=\"8\" placeholder=\"0\" value=\"0\""), "default floor id must be 0");
+        assert!(js.contains("currentFloor = '0'"), "default current floor must be 0");
+        assert!(js.contains("DOMParser"), "floorplan preview must render the sanitized SVG");
+        assert!(js.contains("if (!fp.image_svg)"), "imported SVG background must not be obscured by traced wall overlay");
         for marker in ["drawRfHeatmap", "imageSmoothingEnabled", "rfColor", "refreshRfApOptions"] {
             assert!(js.contains(marker), "ui.js missing RF overlay behavior: {marker}");
         }

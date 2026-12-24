@@ -1,0 +1,130 @@
+{
+  "building": "WaveTail Office Stack",
+  "units": "mm",
+  "origin": "top left of sheet; x east, y south; z up",
+  "extent_mm": [
+    32000,
+    22000
+  ],
+  "footprint_centerline_bounds_mm": [
+    1600,
+    1600,
+    30400,
+    19600
+  ],
+  "raster_px": [
+    3200,
+    2200
+  ],
+  "mm_per_pixel": 10,
+  "floor_to_floor_mm": 3600,
+  "stair_center_mm": [
+    4000,
+    16800
+  ],
+  "lift_center_mm": [
+    7700,
+    18100
+  ],
+  "floors": [
+    {
+      "level": 0,
+      "elevation_mm": 0,
+      "layout": "open-plan",
+      "files": {
+        "svg": "svg/00-open-plan.svg",
+        "png": "png/00-open-plan.png",
+        "jpeg": "jpeg/00-open-plan.jpg",
+        "truth": "truth/00-open-plan.json"
+      }
+    },
+    {
+      "level": 1,
+      "elevation_mm": 3600,
+      "layout": "open-plan",
+      "files": {
+        "svg": "svg/01-open-plan.svg",
+        "png": "png/01-open-plan.png",
+        "jpeg": "jpeg/01-open-plan.jpg",
+        "truth": "truth/01-open-plan.json"
+      }
+    },
+    {
+      "level": 2,
+      "elevation_mm": 7200,
+      "layout": "open-plan",
+      "files": {
+        "svg": "svg/02-open-plan.svg",
+        "png": "png/02-open-plan.png",
+        "jpeg": "jpeg/02-open-plan.jpg",
+        "truth": "truth/02-open-plan.json"
+      }
+    },
+    {
+      "level": 3,
+      "elevation_mm": 10800,
+      "layout": "glass-offices",
+      "files": {
+        "svg": "svg/03-glass-offices.svg",
+        "png": "png/03-glass-offices.png",
+        "jpeg": "jpeg/03-glass-offices.jpg",
+        "truth": "truth/03-glass-offices.json"
+      }
+    },
+    {
+      "level": 4,
+      "elevation_mm": 14400,
+      "layout": "glass-offices",
+      "files": {
+        "svg": "svg/04-glass-offices.svg",
+        "png": "png/04-glass-offices.png",
+        "jpeg": "jpeg/04-glass-offices.jpg",
+        "truth": "truth/04-glass-offices.json"
+      }
+    },
+    {
+      "level": 5,
+      "elevation_mm": 18000,
+      "layout": "glass-offices",
+      "files": {
+        "svg": "svg/05-glass-offices.svg",
+        "png": "png/05-glass-offices.png",
+        "jpeg": "jpeg/05-glass-offices.jpg",
+        "truth": "truth/05-glass-offices.json"
+      }
+    },
+    {
+      "level": 6,
+      "elevation_mm": 21600,
+      "layout": "thin-frame",
+      "files": {
+        "svg": "svg/06-thin-frame.svg",
+        "png": "png/06-thin-frame.png",
+        "jpeg": "jpeg/06-thin-frame.jpg",
+        "truth": "truth/06-thin-frame.json"
+      }
+    },
+    {
+      "level": 7,
+      "elevation_mm": 25200,
+      "layout": "thin-frame",
+      "files": {
+        "svg": "svg/07-thin-frame.svg",
+        "png": "png/07-thin-frame.png",
+        "jpeg": "jpeg/07-thin-frame.jpg",
+        "truth": "truth/07-thin-frame.json"
+      }
+    },
+    {
+      "level": 8,
+      "elevation_mm": 28800,
+      "layout": "thin-frame",
+      "files": {
+        "svg": "svg/08-thin-frame.svg",
+        "png": "png/08-thin-frame.png",
+        "jpeg": "jpeg/08-thin-frame.jpg",
+        "truth": "truth/08-thin-frame.json"
+      }
+    }
+  ]
+}

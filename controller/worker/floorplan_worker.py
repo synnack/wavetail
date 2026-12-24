@@ -52,6 +52,102 @@ def parse_length_m(s):
     return None if f is None else v * f
 
 
+def parse_physical_length_m(s):
+    if not s:
+        return None
+    m = re.match(r'^\s*([0-9.+\-eE]+)\s*([a-zA-Z]+)\s*$', str(s))
+    if not m:
+        return None
+    try:
+        v = float(m.group(1))
+    except ValueError:
+        return None
+    u = m.group(2).lower()
+    factors = {'m': 1.0, 'mm': 0.001, 'cm': 0.01, 'km': 1000.0,
+               'in': 0.0254, 'ft': 0.3048, 'pt': 0.0254 / 72.0, 'pc': 0.0254 / 6.0}
+    f = factors.get(u)
+    return None if f is None else v * f
+
+
+def parse_unitless_px(s):
+    if not s:
+        return None
+    t = str(s).strip().lower()
+    if t.endswith('px'):
+        t = t[:-2].strip()
+    if not t or any(c.isalpha() or c == '%' for c in t):
+        return None
+    try:
+        v = float(t)
+        return v if math.isfinite(v) and v > 0 else None
+    except ValueError:
+        return None
+
+
+def parse_paint_luminance(s):
+    if not s:
+        return None
+    t = str(s).strip().lower()
+    if t in ('none', 'transparent') or t.startswith('url('):
+        return None
+    if t.startswith('#'):
+        h = t[1:]
+        try:
+            if len(h) == 3:
+                vals = [int(h[i]*2, 16) / 255.0 for i in range(3)]
+            elif len(h) == 6:
+                vals = [int(h[i:i+2], 16) / 255.0 for i in (0, 2, 4)]
+            else:
+                return None
+            return sum(vals) / 3.0
+        except ValueError:
+            return None
+    if t.startswith('rgb(') and t.endswith(')'):
+        try:
+            vals = [float(x.strip().rstrip('%')) / 255.0 for x in t[4:-1].split(',') if x.strip()]
+            if len(vals) == 3:
+                return sum(max(0.0, min(1.0, v)) for v in vals) / 3.0
+        except ValueError:
+            return None
+    return {'black': 0.0, 'white': 1.0, 'gray': 0.5, 'grey': 0.5,
+            'darkgray': 0.4, 'darkgrey': 0.4, 'silver': 0.75}.get(t)
+
+
+def extract_svg_wall_segments(text, view, warnings):
+    """Prefer dark filled architectural wall blocks (centerline segments)."""
+    vx, vy, vw, vh = view
+    filled = []
+    token_re = re.compile(r'<(/?)([A-Za-z0-9_:.-]+)([^>]*)>', re.S)
+    for m in token_re.finditer(text):
+        if m.group(1):
+            continue
+        name = local_name(m.group(2))
+        if name != 'rect':
+            continue
+        attrs = m.group(3)
+        try:
+            x = float(attr(attrs, 'x') or 0); y = float(attr(attrs, 'y') or 0)
+            w = float(attr(attrs, 'width') or 0); h = float(attr(attrs, 'height') or 0)
+        except ValueError:
+            continue
+        if not (math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0):
+            continue
+        fill_attr = attr(attrs, 'fill')
+        fill_lum = 0.0 if fill_attr is None else parse_paint_luminance(fill_attr)
+        stroke_lum = parse_paint_luminance(attr(attrs, 'stroke'))
+        is_bg = w >= vw * 0.98 and h >= vh * 0.98 and fill_lum is not None and fill_lum > 0.85 and stroke_lum is None
+        if is_bg:
+            continue
+        if fill_lum is not None and fill_lum < 0.45:
+            if w >= h:
+                filled.append(((x, y + h / 2.0), (x + w, y + h / 2.0)))
+            else:
+                filled.append(((x + w / 2.0, y), (x + w / 2.0, y + h)))
+    if len(filled) >= 3:
+        return filled
+    return parse_svg_geometry(text, warnings)
+
+
 def attr(tag, name):
     m = re.search(r'\b' + re.escape(name) + r'\s*=\s*(["\'])(.*?)\1', tag, re.I | re.S)
     return m.group(2) if m else None
@@ -235,7 +331,7 @@ def parse_svg_geometry(text, warnings):
     return segs
 
 
-def make_floor(floor_id, name, elevation, segs, warnings, background=None, width_m=None, height_m=None, scale=1.0, scale_source='assumed', confidence=0.1, material_hints=None):
+def make_floor(floor_id, name, elevation, segs, warnings, background=None, width_m=None, height_m=None, scale=1.0, scale_source='assumed', confidence=0.1, material_hints=None, crop=True):
     clean = []
     for a, b in segs[:MAX_WALLS * 4]:
         if all(math.isfinite(v) for v in (a[0], a[1], b[0], b[1])) and (a[0]-b[0])**2 + (a[1]-b[1])**2 > 1e-10:
@@ -252,6 +348,10 @@ def make_floor(floor_id, name, elevation, segs, warnings, background=None, width
         minx = miny = 0.0
         maxx = width_m or 10.0
         maxy = height_m or 10.0
+    if not crop:
+        minx = miny = 0.0
+        maxx = width_m if width_m is not None else maxx
+        maxy = height_m if height_m is not None else maxy
     w = (maxx - minx) if width_m is None else width_m
     h = (maxy - miny) if height_m is None else height_m
     if not (w > 0): w = 10.0
@@ -319,32 +419,68 @@ def detect_image_dims(data):
 def import_svg(path, options, warnings):
     data = open(path, 'rb').read()
     text = data.decode('utf-8', 'replace')
-    segs = parse_svg_geometry(text, warnings)
+    floor_id = str(options.get('floor_id') or '0')
+    vb = re.search(r'<svg[^>]*\bviewBox\s*=\s*["\']([^"\']+)', text, re.I)
+    view = (0.0, 0.0, 0.0, 0.0)
+    if vb:
+        try:
+            vals = [float(x) for x in re.split(r'[ ,]+', vb.group(1).strip()) if x]
+            if len(vals) == 4:
+                view = (vals[0], vals[1], vals[2], vals[3])
+        except ValueError:
+            pass
+    if view[2] <= 0 or view[3] <= 0:
+        mw = re.search(r'<svg[^>]*\bwidth\s*=\s*["\']([^"\']+)', text, re.I)
+        mh = re.search(r'<svg[^>]*\bheight\s*=\s*["\']([^"\']+)', text, re.I)
+        view = (0.0, 0.0, parse_unitless_px(mw.group(1) if mw else '') or 0.0,
+                parse_unitless_px(mh.group(1) if mh else '') or 0.0)
+    segs = extract_svg_wall_segments(text, view, warnings)
     w = options.get('width_m')
     h = options.get('height_m')
     scale = options.get('scale_m_per_unit')
     scale_source = 'explicit'
     conf = 1.0
+    mw = re.search(r'<svg[^>]*\bwidth\s*=\s*["\']([^"\']+)', text, re.I)
+    mh = re.search(r'<svg[^>]*\bheight\s*=\s*["\']([^"\']+)', text, re.I)
+    w_attr = mw.group(1) if mw else None
+    h_attr = mh.group(1) if mh else None
     if not scale:
-        m = re.search(r'<svg[^>]*\bwidth\s*=\s*["\']([^"\']+)', text, re.I)
-        wm = parse_length_m(m.group(1)) if m else None
-        if wm and w:
-            scale = w / max(1e-9, max((max(a[0],b[0]) for a,b in segs), default=1) - min((min(a[0],b[0]) for a,b in segs), default=0))
+        if w:
+            denom = view[2] if view[2] > 0 else max((max(a[0], b[0]) for a, b in segs), default=1) - min((min(a[0], b[0]) for a, b in segs), default=0)
+            scale = w / max(1e-9, denom)
             scale_source = 'explicit_width'
-        elif wm:
-            vb = re.search(r'<svg[^>]*\bviewBox\s*=\s*["\']([^"\']+)', text, re.I)
-            denom = None
-            if vb:
-                try: denom = float(vb.group(1).replace(',', ' ').split()[2])
-                except Exception: denom = None
-            scale = wm / denom if denom else 0.001
-            scale_source = 'svg_units'
-            conf = 0.9
+        elif h:
+            denom = view[3] if view[3] > 0 else max((max(a[1], b[1]) for a, b in segs), default=1) - min((min(a[1], b[1]) for a, b in segs), default=0)
+            scale = h / max(1e-9, denom)
+            scale_source = 'explicit_height'
         else:
-            scale = 0.01; scale_source = 'assumed'; conf = 0.1
-            warn(warnings, 'SVG has no physical units; calibrate scale in review')
-    scaled = [((a[0]*scale, a[1]*scale), (b[0]*scale, b[1]*scale)) for a, b in segs]
-    floor = make_floor('1', 'Floor 1', 0.0, scaled, warnings, width_m=w, height_m=h, scale=scale, scale_source=scale_source, confidence=conf)
+            wm = parse_physical_length_m(w_attr)
+            hm = parse_physical_length_m(h_attr)
+            px_w = parse_unitless_px(w_attr)
+            px_h = parse_unitless_px(h_attr)
+            if wm:
+                scale = wm / view[2] if view[2] > 0 else 0.001
+                scale_source, conf = 'svg_units', 0.95
+            elif hm:
+                scale = hm / view[3] if view[3] > 0 else 0.001
+                scale_source, conf = 'svg_units', 0.95
+            elif view[2] > 0 and view[3] > 0 and (px_w or px_h):
+                width_m = (px_w * 0.01) if px_w else (px_h * 0.01 * view[2] / view[3])
+                scale = width_m / view[2]
+                scale_source, conf = 'svg_px_10mm', 0.5
+                warn(warnings, 'unitless SVG size assumed at 10 mm/px; calibrate scale if needed')
+            elif view[2] > 0 and view[3] > 0:
+                scale, scale_source, conf = 0.001, 'svg_viewbox_mm', 0.4
+                warn(warnings, 'SVG has no physical units; assuming viewBox units are millimetres')
+            else:
+                scale, scale_source, conf = 0.01, 'assumed', 0.1
+                warn(warnings, 'SVG has no physical units; calibrate scale in review')
+    origin_x, origin_y = view[0], view[1]
+    scaled = [(((a[0]-origin_x)*scale, (a[1]-origin_y)*scale), ((b[0]-origin_x)*scale, (b[1]-origin_y)*scale)) for a, b in segs]
+    width_m = w if w else (view[2] * scale if view[2] > 0 else (max((max(a[0],b[0]) for a,b in scaled), default=10.0)))
+    height_m = h if h else (view[3] * scale if view[3] > 0 else (max((max(a[1],b[1]) for a,b in scaled), default=10.0)))
+    elevation = float(options.get('elevation_m') or 0.0)
+    floor = make_floor(floor_id, options.get('name') or ('Floor ' + floor_id), elevation, scaled, warnings, width_m=width_m, height_m=height_m, scale=scale, scale_source=scale_source, confidence=conf, crop=False)
     return [floor]
 
 
@@ -381,7 +517,9 @@ def import_pdf(path, options, warnings):
                     scale, source, conf = 0.001, 'assumed', 0.1
                     warn(warnings, 'PDF vector page has no physical units; calibrate scale in review')
                 scaled = [((a[0]*scale, a[1]*scale), (b[0]*scale, b[1]*scale)) for a, b in segs]
-                return [make_floor(str(page), f'PDF page {page}', 0.0, scaled, warnings, width_m=options.get('width_m'), height_m=options.get('height_m'), scale=scale, scale_source=source, confidence=conf)]
+                fid = str(options.get('floor_id') or '0')
+                elevation = float(options.get('elevation_m') or 0.0)
+                return [make_floor(fid, options.get('name') or f'PDF page {page}', elevation, scaled, warnings, width_m=options.get('width_m'), height_m=options.get('height_m'), scale=scale, scale_source=source, confidence=conf)]
         # Raster fallback: render PNG and embed as background; user traces/calibrates.
         if not shutil.which('pdftoppm'):
             fail('PDF backend requires pdftocairo/pdftoppm (poppler-utils)')
@@ -402,7 +540,9 @@ def import_pdf(path, options, warnings):
         scale = options.get('scale_m_per_unit') or (width_m / pw)
         warn(warnings, 'PDF is raster/scanned; walls need manual tracing and scale calibration')
         b64 = base64.b64encode(data).decode('ascii')
-        return [make_floor(str(page), f'PDF page {page}', 0.0, [], warnings, background=('image/png', b64), width_m=width_m, height_m=height_m, scale=scale, scale_source='raster_assumed', confidence=0.1)]
+        fid = str(options.get('floor_id') or '0')
+        elevation = float(options.get('elevation_m') or 0.0)
+        return [make_floor(fid, options.get('name') or f'PDF page {page}', elevation, [], warnings, background=('image/png', b64), width_m=width_m, height_m=height_m, scale=scale, scale_source='raster_assumed', confidence=0.1)]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -436,7 +576,7 @@ def import_dxf(path, options, warnings):
             k = m.group(1).lstrip('+')
         else:
             m = re.search(r'(?i)(-?[0-9]+)[^0-9]*(?:floor|level|storey|story)', layer or '')
-            k = m.group(1).lstrip('+') if m else '1'
+            k = m.group(1).lstrip('+') if m else '0'
         if k not in by_floor and len(by_floor) >= 64:
             return '1'
         return k
@@ -618,7 +758,7 @@ def _import_ifc_open(path, options, warnings):
                     if floors:
                         cont = next(iter(floors))
                     else:
-                        fid = '1'; floors['_'] = {'id': fid, 'name': 'IFC Storey', 'elev': 0.0, 'segs': [], 'hints': {}}; cont = '_'
+                        fid = '0'; floors['_'] = {'id': fid, 'name': 'IFC Storey', 'elev': 0.0, 'segs': [], 'hints': {}}; cont = '_'
                 f = floors[cont]
                 xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
                 cx = sum(xs)/len(xs); cy = sum(ys)/len(ys)
@@ -659,13 +799,15 @@ def import_raster(path, options, warnings):
     if not dims:
         fail('unsupported raster image (need PNG/JPEG)')
     pw, ph = dims
-    width_m = options.get('width_m') or 10.0
-    height_m = options.get('height_m') or (width_m * ph / max(1, pw))
+    width_m = options.get('width_m') or (pw * 0.01)
+    height_m = options.get('height_m') or (ph * 0.01 if not options.get('width_m') else (width_m * ph / max(1, pw)))
     scale = options.get('scale_m_per_unit') or (width_m / pw)
     mime = 'image/png' if data[:8] == b'\x89PNG\r\n\x1a\n' else 'image/jpeg'
     b64 = base64.b64encode(data).decode('ascii')
-    warn(warnings, 'raster image imported as background; trace walls and calibrate scale in review')
-    return [make_floor('1', 'Floor 1', 0.0, [], warnings, background=(mime, b64), width_m=width_m, height_m=height_m, scale=scale, scale_source='raster_assumed', confidence=0.1)]
+    warn(warnings, 'raster image imported as background at assumed 10 mm/px; trace walls and calibrate scale in review')
+    fid = str(options.get('floor_id') or '0')
+    elevation = float(options.get('elevation_m') or 0.0)
+    return [make_floor(fid, options.get('name') or ('Floor ' + fid), elevation, [], warnings, background=(mime, b64), width_m=width_m, height_m=height_m, scale=scale, scale_source='raster_assumed', confidence=0.1)]
 
 
 def main():

@@ -708,6 +708,13 @@ pub async fn route_ui(
                 let mut payload = serde_json::to_value(&req).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("format".into(), serde_json::json!(format));
+                    let opts = obj.entry("options".to_string()).or_insert_with(|| serde_json::json!({}));
+                    if !opts.is_object() { *opts = serde_json::json!({}); }
+                    if let Some(map) = opts.as_object_mut() {
+                        map.insert("floor_id".into(), serde_json::json!(floor));
+                        if let Some(z) = req.z_m { map.insert("elevation_m".into(), serde_json::json!(z)); }
+                        if let Some(name) = req.name.clone() { map.insert("name".into(), serde_json::json!(name)); }
+                    }
                 }
                 match backend.import_floorplan(payload.to_string().as_bytes()).await {
                     Ok(v) => return json_resp("200 OK", &v),
@@ -1041,6 +1048,31 @@ ap "ap1" {
         assert!((fp.width_m - 20.0).abs() < 1e-9);
         assert_eq!(fp.scale_source, "manual_measure");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn synthetic_office_svg_import_keeps_full_sheet_and_truth_walls() {
+        let (mgr, _dir) = manager("office-svg");
+        let store = mgr.store.clone();
+        let svg = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/wavetail-stacked-offices/svg/00-open-plan.svg")
+        ).unwrap();
+        let body = serde_json::json!({"format":"svg","data":svg}).to_string();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/import", body.as_bytes()).await;
+        let v = json(&resp);
+        assert_eq!(v["scale_source"], "svg_px_10mm", "{v}");
+        let fp = v["floorplan"].clone();
+        assert_eq!(fp["floor"], "0");
+        assert!((fp["width_m"].as_f64().unwrap() - 32.0).abs() < 1e-6);
+        assert!((fp["height_m"].as_f64().unwrap() - 22.0).abs() < 1e-6);
+        assert_eq!(fp["walls"].as_array().unwrap().len(), 71);
+        assert!(fp["image_svg"].as_str().unwrap().starts_with("<svg"));
+        let bg = route_ui(&backend, "GET", "/v1/ui/floorplans/0/background", b"").await;
+        let bg_text = String::from_utf8_lossy(&bg);
+        assert!(bg_text.contains("200 OK") && bg_text.contains("image/svg+xml"), "{bg_text}");
+        assert!(bg_text.contains("<path"), "original SVG background must be preserved");
     }
 
     #[tokio::test]

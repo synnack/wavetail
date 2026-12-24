@@ -1,0 +1,2031 @@
+{
+  "floor": 6,
+  "elevation_mm": 21600,
+  "wall_segments": [
+    {
+      "id": "w001",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          1600
+        ],
+        [
+          2250,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1600,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w002",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          2250,
+          1600
+        ],
+        [
+          5750,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        2250,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w003",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          5750,
+          1600
+        ],
+        [
+          6400,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        5750,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w004",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          6400,
+          1600
+        ],
+        [
+          7050,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6400,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w005",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          7050,
+          1600
+        ],
+        [
+          10550,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        7050,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w006",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          10550,
+          1600
+        ],
+        [
+          11200,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        10550,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w007",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          11200,
+          1600
+        ],
+        [
+          11850,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11200,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w008",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          11850,
+          1600
+        ],
+        [
+          15350,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11850,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w009",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          15350,
+          1600
+        ],
+        [
+          16000,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        15350,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w010",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          16000,
+          1600
+        ],
+        [
+          16650,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        16000,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w011",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          16650,
+          1600
+        ],
+        [
+          20150,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        16650,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w012",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          20150,
+          1600
+        ],
+        [
+          20800,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20150,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w013",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          20800,
+          1600
+        ],
+        [
+          21450,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20800,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w014",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          21450,
+          1600
+        ],
+        [
+          24950,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        21450,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w015",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          24950,
+          1600
+        ],
+        [
+          25600,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        24950,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w016",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          25600,
+          1600
+        ],
+        [
+          26250,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        25600,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w017",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          26250,
+          1600
+        ],
+        [
+          29750,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        26250,
+        1586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w018",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          29750,
+          1600
+        ],
+        [
+          30400,
+          1600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        29750,
+        1420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w019",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          19600
+        ],
+        [
+          2250,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1600,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w020",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          2250,
+          19600
+        ],
+        [
+          5750,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        2250,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w021",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          5750,
+          19600
+        ],
+        [
+          6400,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        5750,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w022",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          6400,
+          19600
+        ],
+        [
+          7050,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6400,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w023",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          7050,
+          19600
+        ],
+        [
+          10550,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        7050,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w024",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          10550,
+          19600
+        ],
+        [
+          11200,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        10550,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w025",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          11200,
+          19600
+        ],
+        [
+          11850,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11200,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w026",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          11850,
+          19600
+        ],
+        [
+          15350,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11850,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w027",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          15350,
+          19600
+        ],
+        [
+          16000,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        15350,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w028",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          16000,
+          19600
+        ],
+        [
+          16650,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        16000,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w029",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          16650,
+          19600
+        ],
+        [
+          20150,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        16650,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w030",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          20150,
+          19600
+        ],
+        [
+          20800,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20150,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w031",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          20800,
+          19600
+        ],
+        [
+          21450,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20800,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w032",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          21450,
+          19600
+        ],
+        [
+          24950,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        21450,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w033",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          24950,
+          19600
+        ],
+        [
+          25600,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        24950,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w034",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          25600,
+          19600
+        ],
+        [
+          26250,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        25600,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w035",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          26250,
+          19600
+        ],
+        [
+          29750,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        26250,
+        19586.0,
+        3500,
+        28
+      ]
+    },
+    {
+      "id": "w036",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          29750,
+          19600
+        ],
+        [
+          30400,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        29750,
+        19420.0,
+        650,
+        360
+      ]
+    },
+    {
+      "id": "w037",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          1600
+        ],
+        [
+          1600,
+          2250
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        1600,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w038",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          1600,
+          2250
+        ],
+        [
+          1600,
+          4550
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1586.0,
+        2250,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w039",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          4550
+        ],
+        [
+          1600,
+          5200
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        4550,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w040",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          5200
+        ],
+        [
+          1600,
+          5850
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        5200,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w041",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          1600,
+          5850
+        ],
+        [
+          1600,
+          8150
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1586.0,
+        5850,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w042",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          8150
+        ],
+        [
+          1600,
+          8800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        8150,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w043",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          8800
+        ],
+        [
+          1600,
+          9450
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        8800,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w044",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          1600,
+          9450
+        ],
+        [
+          1600,
+          11750
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1586.0,
+        9450,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w045",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          11750
+        ],
+        [
+          1600,
+          12400
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        11750,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w046",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          12400
+        ],
+        [
+          1600,
+          13050
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        12400,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w047",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          1600,
+          13050
+        ],
+        [
+          1600,
+          15350
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1586.0,
+        13050,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w048",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          15350
+        ],
+        [
+          1600,
+          16000
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        15350,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w049",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          16000
+        ],
+        [
+          1600,
+          16650
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        16000,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w050",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          1600,
+          16650
+        ],
+        [
+          1600,
+          18950
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1586.0,
+        16650,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w051",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          1600,
+          18950
+        ],
+        [
+          1600,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1420.0,
+        18950,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w052",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          1600
+        ],
+        [
+          30400,
+          2250
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        1600,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w053",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          30400,
+          2250
+        ],
+        [
+          30400,
+          4550
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30386.0,
+        2250,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w054",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          4550
+        ],
+        [
+          30400,
+          5200
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        4550,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w055",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          5200
+        ],
+        [
+          30400,
+          5850
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        5200,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w056",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          30400,
+          5850
+        ],
+        [
+          30400,
+          8150
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30386.0,
+        5850,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w057",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          8150
+        ],
+        [
+          30400,
+          8800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        8150,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w058",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          8800
+        ],
+        [
+          30400,
+          9450
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        8800,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w059",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          30400,
+          9450
+        ],
+        [
+          30400,
+          11750
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30386.0,
+        9450,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w060",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          11750
+        ],
+        [
+          30400,
+          12400
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        11750,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w061",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          12400
+        ],
+        [
+          30400,
+          13050
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        12400,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w062",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          30400,
+          13050
+        ],
+        [
+          30400,
+          15350
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30386.0,
+        13050,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w063",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          15350
+        ],
+        [
+          30400,
+          16000
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        15350,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w064",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          16000
+        ],
+        [
+          30400,
+          16650
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        16000,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w065",
+      "assembly": "ext-glass",
+      "thickness_mm": 28,
+      "centerline_mm": [
+        [
+          30400,
+          16650
+        ],
+        [
+          30400,
+          18950
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30386.0,
+        16650,
+        28,
+        2300
+      ]
+    },
+    {
+      "id": "w066",
+      "assembly": "outer",
+      "thickness_mm": 360,
+      "centerline_mm": [
+        [
+          30400,
+          18950
+        ],
+        [
+          30400,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        30220.0,
+        18950,
+        360,
+        650
+      ]
+    },
+    {
+      "id": "w067",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          1600,
+          14200
+        ],
+        [
+          5000,
+          14200
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1600,
+        14100.0,
+        3400,
+        200
+      ]
+    },
+    {
+      "id": "w068",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          6000,
+          14200
+        ],
+        [
+          6400,
+          14200
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6000,
+        14100.0,
+        400,
+        200
+      ]
+    },
+    {
+      "id": "w069",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          6400,
+          14200
+        ],
+        [
+          6400,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6300.0,
+        14200,
+        200,
+        5400
+      ]
+    },
+    {
+      "id": "w070",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          6400,
+          16600
+        ],
+        [
+          7200,
+          16600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6400,
+        16500.0,
+        800,
+        200
+      ]
+    },
+    {
+      "id": "w071",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          8200,
+          16600
+        ],
+        [
+          9000,
+          16600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        8200,
+        16500.0,
+        800,
+        200
+      ]
+    },
+    {
+      "id": "w072",
+      "assembly": "core",
+      "thickness_mm": 200,
+      "centerline_mm": [
+        [
+          9000,
+          16600
+        ],
+        [
+          9000,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        8900.0,
+        16600,
+        200,
+        3000
+      ]
+    },
+    {
+      "id": "w073",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          6400,
+          1600
+        ],
+        [
+          6400,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6362.5,
+        1600,
+        75.0,
+        4200
+      ]
+    },
+    {
+      "id": "w074",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          11200,
+          1600
+        ],
+        [
+          11200,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11162.5,
+        1600,
+        75.0,
+        4200
+      ]
+    },
+    {
+      "id": "w075",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          16000,
+          1600
+        ],
+        [
+          16000,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        15962.5,
+        1600,
+        75.0,
+        4200
+      ]
+    },
+    {
+      "id": "w076",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          20800,
+          1600
+        ],
+        [
+          20800,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20762.5,
+        1600,
+        75.0,
+        4200
+      ]
+    },
+    {
+      "id": "w077",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          1600,
+          5800
+        ],
+        [
+          2250,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        1600,
+        5762.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w078",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          3250,
+          5800
+        ],
+        [
+          6400,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        3250,
+        5762.5,
+        3150,
+        75.0
+      ]
+    },
+    {
+      "id": "w079",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          6400,
+          5800
+        ],
+        [
+          7050,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        6400,
+        5762.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w080",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          8050,
+          5800
+        ],
+        [
+          11200,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        8050,
+        5762.5,
+        3150,
+        75.0
+      ]
+    },
+    {
+      "id": "w081",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          11200,
+          5800
+        ],
+        [
+          11850,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        11200,
+        5762.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w082",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          12850,
+          5800
+        ],
+        [
+          16000,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        12850,
+        5762.5,
+        3150,
+        75.0
+      ]
+    },
+    {
+      "id": "w083",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          16000,
+          5800
+        ],
+        [
+          16650,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        16000,
+        5762.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w084",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          17650,
+          5800
+        ],
+        [
+          20800,
+          5800
+        ]
+      ],
+      "bbox_xywh_mm": [
+        17650,
+        5762.5,
+        3150,
+        75.0
+      ]
+    },
+    {
+      "id": "w085",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          20800,
+          15600
+        ],
+        [
+          20800,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20762.5,
+        15600,
+        75.0,
+        4000
+      ]
+    },
+    {
+      "id": "w086",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          25600,
+          15600
+        ],
+        [
+          25600,
+          19600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        25562.5,
+        15600,
+        75.0,
+        4000
+      ]
+    },
+    {
+      "id": "w087",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          20800,
+          15600
+        ],
+        [
+          21450,
+          15600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        20800,
+        15562.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w088",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          22450,
+          15600
+        ],
+        [
+          25600,
+          15600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        22450,
+        15562.5,
+        3150,
+        75.0
+      ]
+    },
+    {
+      "id": "w089",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          25600,
+          15600
+        ],
+        [
+          26250,
+          15600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        25600,
+        15562.5,
+        650,
+        75.0
+      ]
+    },
+    {
+      "id": "w090",
+      "assembly": "partition",
+      "thickness_mm": 75.0,
+      "centerline_mm": [
+        [
+          27250,
+          15600
+        ],
+        [
+          30400,
+          15600
+        ]
+      ],
+      "bbox_xywh_mm": [
+        27250,
+        15562.5,
+        3150,
+        75.0
+      ]
+    }
+  ],
+  "openings": [
+    {
+      "kind": "stair",
+      "axis": "h",
+      "fixed_mm": 14200,
+      "start_mm": 5000,
+      "end_mm": 6000
+    },
+    {
+      "kind": "lift",
+      "axis": "h",
+      "fixed_mm": 16600,
+      "start_mm": 7200,
+      "end_mm": 8200
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 5800,
+      "start_mm": 2250,
+      "end_mm": 3250
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 5800,
+      "start_mm": 7050,
+      "end_mm": 8050
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 5800,
+      "start_mm": 11850,
+      "end_mm": 12850
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 5800,
+      "start_mm": 16650,
+      "end_mm": 17650
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 15600,
+      "start_mm": 21450,
+      "end_mm": 22450
+    },
+    {
+      "kind": "interior",
+      "axis": "h",
+      "fixed_mm": 15600,
+      "start_mm": 26250,
+      "end_mm": 27250
+    }
+  ],
+  "assemblies": {
+    "core": {
+      "kind": "concrete shaft wall",
+      "layers": [
+        {
+          "material": "concrete",
+          "thickness_mm": 200
+        }
+      ],
+      "thickness_mm": 200
+    },
+    "ext-glass": {
+      "kind": "exterior low-E insulating glass unit",
+      "coating": "low-E on cavity-facing surface of outer pane (#2)",
+      "layers": [
+        {
+          "material": "glass",
+          "thickness_mm": 6
+        },
+        {
+          "material": "argon cavity",
+          "thickness_mm": 16
+        },
+        {
+          "material": "glass",
+          "thickness_mm": 6
+        }
+      ],
+      "thickness_mm": 28
+    },
+    "outer": {
+      "kind": "opaque exterior wall",
+      "layers": [
+        {
+          "material": "brick",
+          "thickness_mm": 100
+        },
+        {
+          "material": "insulated cavity",
+          "thickness_mm": 120
+        },
+        {
+          "material": "blockwork",
+          "thickness_mm": 125
+        },
+        {
+          "material": "plaster",
+          "thickness_mm": 15
+        }
+      ],
+      "thickness_mm": 360
+    },
+    "partition": {
+      "kind": "thin framed partition",
+      "layers": [
+        {
+          "material": "gypsum board",
+          "thickness_mm": 12.5
+        },
+        {
+          "material": "steel stud cavity with mineral wool",
+          "thickness_mm": 50
+        },
+        {
+          "material": "gypsum board",
+          "thickness_mm": 12.5
+        }
+      ],
+      "thickness_mm": 75.0
+    }
+  },
+  "groups_mm": [
+    28,
+    75.0,
+    200,
+    360
+  ]
+}

@@ -1,0 +1,9 @@
+# WaveTail office stack
+
+Select the nine files in ONE of svg/, png/ or jpeg/ in ascending filename order. 00 is ground; floors 01–08 ascend in steps of 3.6 m. All files occupy the same uncropped 32 × 22 m sheet, 3200 × 2200 px (10 mm/px); the 5 m bar spans 500 px. Use identical XY origins and no per-floor auto-cropping. The floor outline, stair and lift coincide. stack.json supplies ordered paths, physical scale, elevations, and two shared registration anchors. It is a fixture manifest, not an importer-specific project file.
+
+00–02: open offices (kantoortuinen) with desk islands; 01–02 also have enclosed glazed rooms. 03–05: perimeter glass offices, thick opaque façade sections and exterior glazing. 06–08: thin framed partitions. Exterior low-E glazing appears on all nine floors, interspersed with opaque piers. The ground entry is opaque. Interior and exterior glass have separate assemblies. Vertical lines through façade glazing at the ends of spans are transitions to opaque piers; no detailed window frames are modeled.
+
+Use truth/ only for evaluation. Each wall/panel has a nominal thickness, assembly key, centerline and painted bounds in mm. Each assembly lists material layers and thicknesses; layer totals match drawn thickness. The glazing thickness measures the glass unit, excluding its mounting frame. At this scale 12 mm interior glass is just 1.2 pixels wide. Use SVG as the geometric reference when checking raster imports. Door gaps and furniture are excluded from wall groups. Low-E coating is metadata: thickness alone cannot identify it. No calibrated RF losses, antennas, slabs, or 3D geometry are supplied; floor elevations support registration.
+
+Synthetic fixtures. Anyone may use, copy, modify, redistribute and sublicense these drawings and annotations for any purpose, including commercially, without attribution. Provided as-is.

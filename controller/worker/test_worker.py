@@ -28,16 +28,52 @@ class WorkerTests(unittest.TestCase):
         res, model = run_worker('svg', 'a.svg', svg)
         self.assertTrue(res['ok'])
         self.assertEqual(len(model['floors']), 1)
+        self.assertEqual(model['floors'][0]['id'], '0')
         self.assertEqual(model['floors'][0]['width_m'], 10.0)
         self.assertEqual(len(model['floors'][0]['walls']), 2)
         self.assertNotIn('<script', model['floors'][0]['svg'].lower())
+
+    def test_synthetic_office_svg_fixture_full_sheet_and_walls(self):
+        base = os.path.join(HERE, '..', '..', 'tests', 'wavetail-stacked-offices')
+        svg_path = os.path.join(base, 'svg', '00-open-plan.svg')
+        truth_path = os.path.join(base, 'truth', '00-open-plan.json')
+        data = open(svg_path, 'rb').read()
+        res, model = run_worker('svg', '00-open-plan.svg', data)
+        self.assertTrue(res['ok'], res)
+        floor = model['floors'][0]
+        truth = json.load(open(truth_path))
+        self.assertEqual(floor['id'], '0')
+        self.assertAlmostEqual(floor['width_m'], 32.0, places=5)
+        self.assertAlmostEqual(floor['height_m'], 22.0, places=5)
+        self.assertAlmostEqual(floor['scale_m_per_unit'], 0.001, places=9)
+        self.assertEqual(len(floor['walls']), len(truth['wall_segments']))
+        first = floor['walls'][0]
+        c = truth['wall_segments'][0]['centerline_mm']
+        self.assertAlmostEqual(first['start']['x'], c[0][0] / 1000.0, places=5)
+        self.assertAlmostEqual(first['start']['y'], c[0][1] / 1000.0, places=5)
+        self.assertAlmostEqual(first['end']['x'], c[1][0] / 1000.0, places=5)
+        self.assertAlmostEqual(first['end']['y'], c[1][1] / 1000.0, places=5)
 
     def test_raster_background(self):
         png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
         res, model = run_worker('raster', 'a.png', png, {'width_m': 5.0})
         self.assertTrue(res['ok'])
+        self.assertEqual(model['floors'][0]['id'], '0')
         self.assertIn('data:image/png;base64,', model['floors'][0]['svg'])
         self.assertTrue(any('raster' in w for w in model['source']['warnings']))
+
+    def test_synthetic_office_raster_fixtures_keep_full_sheet(self):
+        base = os.path.join(HERE, '..', '..', 'tests', 'wavetail-stacked-offices')
+        for sub, name in [('png', '00-open-plan.png'), ('jpeg', '00-open-plan.jpg')]:
+            with open(os.path.join(base, sub, name), 'rb') as f:
+                data = f.read()
+            res, model = run_worker('raster', name, data)
+            self.assertTrue(res['ok'], res)
+            floor = model['floors'][0]
+            self.assertEqual(floor['id'], '0')
+            self.assertAlmostEqual(floor['width_m'], 32.0, places=5)
+            self.assertAlmostEqual(floor['height_m'], 22.0, places=5)
+            self.assertIn('data:image/', floor['svg'])
 
     def test_pdf_vector_and_raster_fallback(self):
         d = tempfile.mkdtemp(prefix='fp-pdf-bin-')
