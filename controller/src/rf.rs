@@ -24,13 +24,22 @@ pub struct Material {
     #[serde(default)]
     pub id: String,
     pub name: String,
-    /// Real relative permittivity.
-    pub epsilon_r: f64,
-    /// Dielectric loss tangent.
-    pub loss_tangent: f64,
-    /// Bulk conductivity (S/m), used for metal studs/films.
+    /// Real part of the complex refractive index n (dimensionless).
+    #[serde(default)]
+    pub refractive_index: Option<f64>,
+    /// Power absorption coefficient alpha in Np/m. With n_c = n - j*kappa,
+    /// kappa = alpha / (2*k0) and intensity decays as exp(-alpha*z).
+    #[serde(default)]
+    pub absorption_coefficient_np_per_m: Option<f64>,
+    /// Optional extra bulk conductivity (S/m), for conductive layers/films.
     #[serde(default)]
     pub conductivity_s_per_m: f64,
+    /// Legacy/alternative relative permittivity fields; used only when the
+    /// explicit refractive_index/absorption coefficient pair is absent.
+    #[serde(default)]
+    pub epsilon_r: Option<f64>,
+    #[serde(default)]
+    pub loss_tangent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,16 +103,25 @@ impl Cx {
 }
 
 fn default_materials() -> Vec<Material> {
+    let m = |id: &str, name: &str, n: f64, alpha: f64, sigma: f64| Material {
+        id: id.into(), name: name.into(),
+        refractive_index: Some(n), absorption_coefficient_np_per_m: Some(alpha),
+        conductivity_s_per_m: sigma, epsilon_r: None, loss_tangent: None,
+    };
     vec![
-        Material { id: "wood".into(), name: "Wood".into(), epsilon_r: 2.2, loss_tangent: 0.03, conductivity_s_per_m: 0.0 },
-        Material { id: "gypsum".into(), name: "Gypsum board".into(), epsilon_r: 2.8, loss_tangent: 0.02, conductivity_s_per_m: 0.0 },
-        Material { id: "rockwool".into(), name: "Rockwool".into(), epsilon_r: 1.25, loss_tangent: 0.01, conductivity_s_per_m: 0.0 },
-        Material { id: "metal_stud".into(), name: "Metal stud (effective)".into(), epsilon_r: 1.0, loss_tangent: 0.0, conductivity_s_per_m: 30.0 },
-        Material { id: "brick".into(), name: "Brick".into(), epsilon_r: 4.5, loss_tangent: 0.05, conductivity_s_per_m: 0.0 },
-        Material { id: "concrete".into(), name: "Concrete".into(), epsilon_r: 6.0, loss_tangent: 0.08, conductivity_s_per_m: 0.0 },
-        Material { id: "glass".into(), name: "Glass".into(), epsilon_r: 6.0, loss_tangent: 0.02, conductivity_s_per_m: 0.0 },
-        Material { id: "metal_film".into(), name: "Low-e metal film".into(), epsilon_r: 1.0, loss_tangent: 0.0, conductivity_s_per_m: 250_000.0 },
-        Material { id: "air".into(), name: "Air".into(), epsilon_r: 1.0, loss_tangent: 0.0, conductivity_s_per_m: 0.0 },
+        // Typical building-material approximations at 2.4-6 GHz. Operators can
+        // override every value (and add new materials) through the API/UI.
+        m("wood", "Wood (dry stud)", 1.50, 2.0, 0.0),
+        m("gypsum", "Gypsum board", 1.65, 8.0, 0.0),
+        m("rockwool", "Rockwool insulation", 1.10, 0.8, 0.0),
+        // Effective layer for sparse steel framing; 1 mm gives ~8.7 dB.
+        m("metal_stud", "Metal stud (effective)", 1.20, 2000.0, 0.0),
+        m("brick", "Brick", 2.10, 25.0, 0.0),
+        m("concrete", "Concrete", 2.60, 30.0, 0.0),
+        m("glass", "Glass", 2.45, 2.0, 0.0),
+        // Low-e metal film: ~2 um layer gives ~23 dB attenuation.
+        m("metal_film", "Low-e metal film", 2.00, 80_000.0, 0.0),
+        m("air", "Air", 1.00, 0.0, 0.0),
     ]
 }
 
@@ -185,13 +203,26 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
     if m.id.trim().is_empty() {
         return Err("material id required".into());
     }
-    if !(m.epsilon_r.is_finite() && m.epsilon_r >= 0.5 && m.epsilon_r <= 100.0) {
-        return Err("epsilon_r out of range".into());
+    if m.refractive_index.is_some() || m.absorption_coefficient_np_per_m.is_some() {
+        let n = m.refractive_index.ok_or("refractive_index required with absorption coefficient")?;
+        let a = m.absorption_coefficient_np_per_m.ok_or("absorption_coefficient_np_per_m required with refractive index")?;
+        if !(n.is_finite() && (0.5..=200.0).contains(&n)) {
+            return Err("refractive_index out of range".into());
+        }
+        if !(a.is_finite() && (0.0..=1e9).contains(&a)) {
+            return Err("absorption_coefficient_np_per_m out of range".into());
+        }
+    } else {
+        let er = m.epsilon_r.ok_or("refractive_index/absorption_coefficient or epsilon_r required")?;
+        let lt = m.loss_tangent.ok_or("loss_tangent required with epsilon_r")?;
+        if !(er.is_finite() && (0.5..=100.0).contains(&er)) {
+            return Err("epsilon_r out of range".into());
+        }
+        if !(lt.is_finite() && (0.0..=10.0).contains(&lt)) {
+            return Err("loss_tangent out of range".into());
+        }
     }
-    if !(m.loss_tangent.is_finite() && m.loss_tangent >= 0.0 && m.loss_tangent <= 10.0) {
-        return Err("loss_tangent out of range".into());
-    }
-    if !(m.conductivity_s_per_m.is_finite() && m.conductivity_s_per_m >= 0.0 && m.conductivity_s_per_m <= 1e9) {
+    if !(m.conductivity_s_per_m.is_finite() && (0.0..=1e9).contains(&m.conductivity_s_per_m)) {
         return Err("conductivity out of range".into());
     }
     Ok(())
@@ -211,9 +242,7 @@ pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material
     for layer in &profile.layers {
         let Some(mat) = materials.get(&layer.material) else { continue };
         if layer.thickness_m <= 0.0 { continue; }
-        let eps_im = mat.epsilon_r * mat.loss_tangent + mat.conductivity_s_per_m / (omega * EPS0);
-        let eps = Cx::new(mat.epsilon_r, -eps_im);
-        let n = eps.sqrt(); // relative refractive index (mu_r = 1)
+        let n = complex_material_n(mat, freq_hz);
         let phi = n.scale(k0 * layer.thickness_m);
         let cs = phi.cos();
         let sn = phi.sin();
@@ -221,8 +250,8 @@ pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material
         // layer matrix: [[cos, -j sin / n], [-j n sin, cos]]
         let j = Cx::new(0.0, 1.0);
         let la = cs;
-        let lb = j.mul(sn).div(n).scale(-1.0);
-        let lc = j.mul(sn).mul(n).scale(-1.0);
+        let lb = j.mul(sn).div(n);
+        let lc = j.mul(sn).mul(n);
         let ld = cs;
         let na = a.mul(la).add(b.mul(lc));
         let nb = a.mul(lb).add(b.mul(ld));
@@ -914,8 +943,22 @@ fn fspl_db(distance_m: f64, freq_hz: f64) -> f64 {
 
 fn complex_material_n(mat: &Material, freq_hz: f64) -> Cx {
     let omega = 2.0 * PI * freq_hz;
-    let eps_im = mat.epsilon_r * mat.loss_tangent + mat.conductivity_s_per_m / (omega * EPS0);
-    Cx::new(mat.epsilon_r, -eps_im).sqrt()
+    let k0 = omega / C0;
+    if let (Some(n), Some(alpha)) = (mat.refractive_index, mat.absorption_coefficient_np_per_m) {
+        let kappa = alpha / (2.0 * k0);
+        let base = Cx::new(n, -kappa);
+        if mat.conductivity_s_per_m > 0.0 {
+            // Add bulk conductivity loss as an imaginary permittivity term.
+            let eps_im = mat.conductivity_s_per_m / (omega * EPS0);
+            let eps = Cx::new(n * n - kappa * kappa, -2.0 * n * kappa - eps_im);
+            return eps.sqrt();
+        }
+        return base;
+    }
+    let er = mat.epsilon_r.unwrap_or(1.0);
+    let lt = mat.loss_tangent.unwrap_or(0.0);
+    let eps_im = er * lt + mat.conductivity_s_per_m / (omega * EPS0);
+    Cx::new(er, -eps_im).sqrt()
 }
 
 /// Excess complex refractive index per unit cell thickness contributed by a
@@ -1479,6 +1522,36 @@ mod tests {
         assert!(wood.attenuation_db < brick.attenuation_db, "wood {} brick {}", wood.attenuation_db, brick.attenuation_db);
         assert!(brick.attenuation_db < concrete.attenuation_db, "brick {} concrete {}", brick.attenuation_db, concrete.attenuation_db);
         assert!(glass.attenuation_db < lowe.attenuation_db, "glass {} lowe {}", glass.attenuation_db, lowe.attenuation_db);
+    }
+
+    #[test]
+    fn material_explicit_refractive_index_and_absorption_are_used() {
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let custom = WallProfile {
+            name: "custom".into(), description: String::new(),
+            layers: vec![WallLayer { material: "brick".into(), thickness_m: 0.1 }],
+        };
+        let resp = wall_response(&custom, &mats, 5.5e9);
+        // absorption alpha=25 Np/m over 0.1 m is >= 10.86 dB, plus interface reflection
+        let expected_abs_db = 10.0 * (25.0f64 * 0.1).exp().log10();
+        assert!(resp.attenuation_db >= expected_abs_db - 0.05, "{} vs {}", resp.attenuation_db, expected_abs_db);
+        assert!(resp.transmittance > 0.0 && resp.transmittance < 1.0);
+        // custom material n=2, alpha=10: validate and response
+        let m = Material {
+            id: "m".into(), name: "m".into(),
+            refractive_index: Some(2.0), absorption_coefficient_np_per_m: Some(10.0),
+            conductivity_s_per_m: 0.0, epsilon_r: None, loss_tangent: None,
+        };
+        validate_material(&m).unwrap();
+        let mut m2 = mats.clone(); m2.insert("m".into(), m);
+        let p = WallProfile { name: "p".into(), description: String::new(), layers: vec![WallLayer { material: "m".into(), thickness_m: 0.1 }] };
+        let r = wall_response(&p, &m2, 5.5e9);
+        let min_db = 10.0 * (10.0f64 * 0.1).exp().log10();
+        assert!(r.attenuation_db >= min_db - 0.05, "{} vs {}", r.attenuation_db, min_db);
+        // all default materials expose explicit n and absorption coefficient
+        assert!(mats.values().all(|m| m.refractive_index.is_some() && m.absorption_coefficient_np_per_m.is_some()));
+        let _ = &profs;
     }
 
     #[test]

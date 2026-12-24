@@ -741,7 +741,7 @@ ap "ap1" {
         let bad = br#"{"description":"x","layers":[{"material":"nope","thickness_m":0.2}]}"#;
         let resp = route_ui(&store, &mgr, "POST", "/v1/ui/wall-profiles/bad", bad, true).await;
         assert!(String::from_utf8_lossy(&resp).contains("400"));
-        let mat = br#"{"name":"Custom","epsilon_r":3.0,"loss_tangent":0.02,"conductivity_s_per_m":0}"#;
+        let mat = br#"{"name":"Custom","refractive_index":2.0,"absorption_coefficient_np_per_m":10.0,"conductivity_s_per_m":0}"#;
         let resp = route_ui(&store, &mgr, "POST", "/v1/ui/materials/custom_mat", mat, true).await;
         assert!(String::from_utf8_lossy(&resp).contains("200"));
     }

@@ -237,7 +237,7 @@ async function loadFloorData() {
     const opts = profiles.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
     $('fp-default-profile').innerHTML = '<option value="">(use default attenuation)</option>'+opts;
     $('wp-select').innerHTML = opts;
-    $('mat-list').innerHTML = materials.map(m=>'<div class="mono">'+esc(m.id)+': εr='+esc(m.epsilon_r)+' tanδ='+esc(m.loss_tangent)+' σ='+esc(m.conductivity_s_per_m)+'</div>').join('');
+    $('mat-list').innerHTML = materials.map(m=>'<div class="mono">'+esc(m.id)+': n='+esc(m.refractive_index??'-')+' α='+esc(m.absorption_coefficient_np_per_m??'-')+' Np/m σ='+esc(m.conductivity_s_per_m)+'</div>').join('');
     const aps = [...new Set(apInputs.map(a=>a.ap))];
     $('fp-ap-select').innerHTML = aps.map(a=>'<option>'+esc(a)+'</option>').join('') || '<option value="">(no APs with radio profiles)</option>';
     if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
