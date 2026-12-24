@@ -464,7 +464,10 @@ fn emit_radio_metrics(out: &mut String, text: &str) {
         let Some(band) = band_from_freq(freq) else { continue };
         if channel <= 0 { continue; }
         let channel_s = channel.to_string();
-        let airtime = ch_f64(&v, "airtime");
+        let airtime = ch_f64(&v, "airtime").map(|a| {
+            let pct = if a > 100.0 { a * 100.0 / 255.0 } else { a };
+            pct.clamp(0.0, 100.0)
+        });
         let noise = ch_f64(&v, "noise").filter(|n| *n < 0.0 && *n > -130.0);
         let txpower = ch_f64(&v, "txpower");
         let stations = ch_f64(&v, "stations").unwrap_or(0.0);
@@ -820,6 +823,14 @@ mod tests {
         assert!(out.contains("wifictl_station_signal_dbm_bucket"));
         assert!(out.contains("wifictl_station_expected_throughput_bps_bucket"));
         assert!(!out.contains("02:aa:bb:cc:dd:ee"), "station MAC must not become a Prometheus label");
+    }
+
+    #[test]
+    fn airtime_255_is_clamped_to_100_percent() {
+        let radio = r#"{"ap":"ap1","device":"w5v100","channel":36,"freq":5180,"airtime":255,"noise":-92,"txpower":20,"stations":3,"dfs_cac":0}"#;
+        let mut out = String::new();
+        emit_radio_metrics(&mut out, radio);
+        assert!(out.contains("wifictl_ap_radio_airtime_utilization{ap=\"ap1\",device=\"w5v100\",band=\"5g\",channel=\"36\"} 100"));
     }
 
     #[test]

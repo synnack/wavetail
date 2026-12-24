@@ -1560,9 +1560,15 @@ static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 		if (a[AT_BUSY])
 			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_busy_ms", mctx->dev, NULL,
 					 (double)blobmsg_get_u64(a[AT_BUSY]));
-		if (a[AT_UTIL])
-			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_utilization", mctx->dev, NULL,
-					 (double)blobmsg_get_u16(a[AT_UTIL]));
+		if (a[AT_UTIL]) {
+			/* hostapd channel_utilization is normalized 0..255
+			 * (iface->channel_utilization = busy * 255 / total);
+			 * expose a real 0..100 percentage. */
+			double util = (double)blobmsg_get_u16(a[AT_UTIL]) * 100.0 / 255.0;
+			if (util < 0.0) util = 0.0;
+			if (util > 100.0) util = 100.0;
+			emit_ubus_metric(mctx->stream, "wlan_bss_airtime_utilization", mctx->dev, NULL, util);
+		}
 	}
 	if (tb[ST_DFS]) {
 		enum { DFS_CAC, DFS_ACTIVE, DFS_LEFT, __DFS_MAX };

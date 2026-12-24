@@ -588,6 +588,7 @@ fn telemetry_collector_bounds_interface_array() {
     let src = include_str!("../../ap/telemetry/src/node_exp.c");
     assert!(src.contains("WIFICTL_MAX_IFACES"), "interface count bound missing");
     assert!(src.contains("ctx->if_count >= WIFICTL_MAX_IFACES"), "list_interface_handler overflow guard missing");
+    assert!(src.contains("* 100.0 / 255.0"), "hostapd 0..255 airtime utilization must be converted to percent");
 }
 
 #[test]

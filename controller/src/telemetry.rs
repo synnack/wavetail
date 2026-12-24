@@ -260,6 +260,14 @@ struct InterfaceMetric {
     noise: f64,
 }
 
+/// hostapd reports channel utilization normalized to 0..255, while our UI
+/// and metrics use percent. New telemetry rows are already converted; this
+/// also repairs old rows (values > 100) in ClickHouse.
+fn normalize_airtime_pct(v: f64) -> f64 {
+    let pct = if v > 100.0 { v * 100.0 / 255.0 } else { v };
+    pct.clamp(0.0, 100.0)
+}
+
 fn band_for_freq(freq: f64) -> Option<String> {
     if (2400.0..2500.0).contains(&freq) { Some("2g".into()) }
     else if (4900.0..5925.0).contains(&freq) { Some("5g".into()) }
@@ -278,7 +286,7 @@ fn parse_interfaces_rows(text: &str) -> Result<Vec<InterfaceMetric>, String> {
         if host.is_empty() || device.is_empty() { continue; }
         let channel = as_f64(&v, "channel").unwrap_or(0.0) as i64;
         let freq = as_f64(&v, "freq").unwrap_or(0.0);
-        let airtime = as_f64(&v, "airtime").unwrap_or(0.0);
+        let airtime = normalize_airtime_pct(as_f64(&v, "airtime").unwrap_or(0.0));
         let noise = as_f64(&v, "noise").unwrap_or(-100.0);
         out.push(InterfaceMetric { host, device, channel, freq_mhz: freq, airtime, noise });
     }
@@ -648,9 +656,10 @@ fn aggregate_radio_series(series: Vec<RadioSeries>, use_max: bool) -> Vec<RadioS
         let Some(label) = radio_label(&s.device) else { continue; };
         let ent = grouped.entry(label).or_default();
         for p in s.points {
-            let e = ent.entry(p.t_ms).or_insert((if use_max { p.value } else { 0.0 }, 0));
+            let value = if use_max { normalize_airtime_pct(p.value) } else { p.value };
+            let e = ent.entry(p.t_ms).or_insert((if use_max { value } else { 0.0 }, 0));
             if use_max {
-                e.0 = e.0.max(p.value);
+                e.0 = e.0.max(value);
             } else {
                 e.0 += p.value;
                 e.1 += 1;
@@ -952,7 +961,7 @@ fn parse_latest_bss_airtime(text: &str) -> std::collections::HashMap<(String, St
             let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
             let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("");
             if let Some(a) = as_f64(&v, "airtime") {
-                out.insert((host.to_string(), device.to_string()), a);
+                out.insert((host.to_string(), device.to_string()), normalize_airtime_pct(a));
             }
         }
     }
@@ -1830,6 +1839,21 @@ mod tests {
         let pie = pie_from_counts(m);
         assert_eq!(pie[0].label, "5g");
         assert_eq!(pie[0].value, 3);
+    }
+
+    #[test]
+    fn airtime_255_normalization_to_percent() {
+        assert_eq!(normalize_airtime_pct(255.0), 100.0);
+        assert!((normalize_airtime_pct(127.5) - 50.0).abs() < 1e-9);
+        assert_eq!(normalize_airtime_pct(12.5), 12.5);
+        assert_eq!(normalize_airtime_pct(-5.0), 0.0);
+        let rows = parse_interfaces_rows(
+            r#"{"host":"ap1","device":"w5v0","channel":36,"freq":5180,"airtime":255,"noise":-90}"#,
+        ).unwrap();
+        assert_eq!(rows[0].airtime, 100.0);
+        let r = parse_radio_series_rows(r#"{"t_ms":60000,"device":"w5v100","v":255}"#).unwrap();
+        let series = aggregate_radio_series(r, true);
+        assert_eq!(series[0].points[0].value, 100.0);
     }
 
     #[test]
