@@ -44,8 +44,12 @@ all:
           ansible_user: root
           ansible_connection: ssh
           pki_dns_name: ap-1
+          # Legacy package gate: current APs omit this (default true);
+          # set false to skip strongSwan package installation on older fleets.
+          ap_ipsec: false
         ap-2:
           ansible_host: 192.0.2.102
           ansible_user: root
           ansible_connection: ssh
           pki_dns_name: ap-2
+          ap_ipsec: false

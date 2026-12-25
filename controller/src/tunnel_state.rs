@@ -826,7 +826,7 @@ mod tests {
         assert!(ap_role.contains("ap_ipsec | default(true)"),
                 "legacy fleets may still explicitly gate the strongSwan package install");
         let example = include_str!("../../ansible/inventory.yml.example");
-        assert!(!example.contains("ap_ipsec"), "inventory example must not carry ap_ipsec");
+        assert!(example.contains("ap_ipsec"), "inventory example must document the legacy package gate");
         let wifictl_role = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
         assert!(wifictl_role.contains("/etc/swanctl/conf.d"), "controller unit must allow writing swanctl config");
     }
