@@ -1060,17 +1060,27 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let site = doc.get_mut("site").ok_or("missing site node")?;
             remove_kdl_property(site, &segs[1])
         }
+        "syslog" => {
+            if segs.len() > 2 {
+                return Err("usage: delete syslog [<property>]".into());
+            }
+            if segs.len() == 1 {
+                let before = doc.nodes().len();
+                doc.nodes_mut().retain(|n| n.name().value() != "syslog");
+                if doc.nodes().len() == before {
+                    return Err("missing syslog node".into());
+                }
+                return Ok(());
+            }
+            let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
+            remove_kdl_property(node, &segs[1])
+        }
         "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" => {
             let (container, child) = match first {
                 "ssid-profile" => ("ssid-profiles", "ssid-profile"),
                 "radio-profile" => ("radio-profiles", "radio-profile"),
                 "vlan" => ("vlans", "vlan"),
-                "syslog" => {
-            if segs.len() != 2 { return Err("usage: delete syslog <property>".into()); }
-            let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
-            return remove_kdl_property(node, &segs[1]);
-        }
-        "ui-user" => ("ui-users", "ui-user"),
+                "ui-user" => ("ui-users", "ui-user"),
                 _ => ("ap-groups", "ap-group"),
             };
             if segs.len() < 2 {
@@ -2289,6 +2299,20 @@ ap "ap1" {
         assert!(text.contains("password-hash"), "{text}");
         let deleted = delete_config_path(&text, "ui-user.admin").unwrap();
         assert!(!deleted.contains("password-hash"), "{deleted}");
+    }
+
+    #[test]
+    fn delete_syslog_node_and_property() {
+        let text = "syslog {\n    enabled #true\n    host \"h\"\n    facility \"local0\"\n}\n";
+        // Property delete keeps the node and the other keys.
+        let no_host = delete_config_path(text, "syslog.host").unwrap();
+        assert!(no_host.contains("syslog") && !no_host.contains("host "), "{no_host}");
+        assert!(no_host.contains("facility"), "{no_host}");
+        // Whole-node delete removes the root entirely.
+        let gone = delete_config_path(text, "syslog").unwrap();
+        assert!(!gone.contains("syslog"), "{gone}");
+        // Deleting a missing node errors, not panics.
+        assert!(delete_config_path("site \"s\" {\n}\n", "syslog").is_err());
     }
 
     #[test]
