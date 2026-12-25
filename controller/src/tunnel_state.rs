@@ -153,10 +153,101 @@ fn vici_terminate(ike: &str) -> Result<(), String> {
     Ok(())
 }
 
+const SWANCTL_CONF: &str = "/etc/swanctl/conf.d/wifictl.conf";
+const IPSEC_PSK: &str = "wifictl-ipsec-psk";
+
+fn ipsec_conn_name(ap: &str) -> String { format!("ap-{ap}") }
+fn ipsec_child_name(ap: &str) -> String { format!("vxlan-{ap}") }
+
+fn safe_ipsec_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn ipsec_ts(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v) => format!("{v}/32"),
+        std::net::IpAddr::V6(v) => format!("[{v}]/128"),
+    }
+}
+
+/// Render the controller-side strongSwan transport-mode config for every AP
+/// whose fleet desired state has ap-ipsec enabled. The AP side renders its
+/// matching ctl-0/ctl-1 config via tunnel-setup ipsec-config.
+fn render_ipsec_config(entries: &[(String, String, String)]) -> String {
+    let mut valid: Vec<(String, std::net::IpAddr, std::net::IpAddr)> = Vec::new();
+    for (name, endpoint, local) in entries {
+        if !safe_ipsec_name(name) {
+            eprintln!("tunnel-state: skipping invalid IPsec AP name '{name}'");
+            continue;
+        }
+        let Ok(remote) = endpoint.parse::<std::net::IpAddr>() else {
+            eprintln!("tunnel-state: skipping invalid IPsec endpoint '{endpoint}' for {name}");
+            continue;
+        };
+        let Ok(local_ip) = local.parse::<std::net::IpAddr>() else {
+            eprintln!("tunnel-state: skipping invalid local IPsec address '{local}' for {name}");
+            continue;
+        };
+        valid.push((name.clone(), remote, local_ip));
+    }
+    valid.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("connections {\n");
+    for (name, remote, local_ip) in &valid {
+        let conn = ipsec_conn_name(name);
+        let child = ipsec_child_name(name);
+        out.push_str(&format!(
+            "  {conn} {{\n    version = 2\n    local_addrs = {local_ip}\n    remote_addrs = {remote}\n    proposals = aes128gcm16-prfsha256-modp2048\n    local {{ auth = psk }}\n    remote {{ auth = psk }}\n    children {{\n      {child} {{\n        local_ts = {}\n        remote_ts = {}\n        mode = transport\n        esp_proposals = aes128gcm16\n        start_action = trap\n        dpd_action = restart\n      }}\n    }}\n  }}\n",
+            ipsec_ts(*local_ip), ipsec_ts(*remote)
+        ));
+    }
+    out.push_str("}\nsecrets {\n");
+    for (name, _, _) in &valid {
+        out.push_str(&format!(
+            "  ike-{name} {{\n    id-1 = %any\n    secret = \"{IPSEC_PSK}\"\n  }}\n"
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn parse_ipsec_conn_names(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if !t.starts_with("ap-") { return None; }
+            let name = t.split_whitespace().next()?.to_string();
+            if name.starts_with("ap-") && safe_ipsec_name(name.strip_prefix("ap-").unwrap_or("")) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn write_ipsec_config(content: &str) -> Result<Option<String>, String> {
+    let old = std::fs::read_to_string(SWANCTL_CONF).unwrap_or_default();
+    if old == content {
+        return Ok(None);
+    }
+    if let Some(parent) = std::path::Path::new(SWANCTL_CONF).parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = format!("{SWANCTL_CONF}.tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("write {tmp}: {e}"))?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640));
+    std::fs::rename(&tmp, SWANCTL_CONF).map_err(|e| format!("rename {SWANCTL_CONF}: {e}"))?;
+    Ok(Some(old))
+}
+
 /// Load connection definitions and credentials from the swanctl conf dir,
 /// then initiate the tunnel SAs. Errors are non-fatal for reconcile: the
 /// loop re-runs and retries.
-fn vici_provision() -> Result<(), String> {
+fn vici_provision(children: &[String]) -> Result<(), String> {
     let mut cli = Client::connect(VICI_SOCKET).map_err(|e| e.to_string())?;
     // load-all re-reads creds + conns in one shot (strongSwan >= 5.9)
     let resp = cli.call("load-all", &Message::new()).or_else(|_| {
@@ -166,11 +257,61 @@ fn vici_provision() -> Result<(), String> {
         cli2.call("load-conns", &Message::new()).map_err(|e| e.to_string())
     })?;
     let _ = resp;
-    for child in ["vxlan-0", "vxlan-1"] {
+    for child in children {
         let req = Message::new().kv_str("child", child);
         let _ = cli.call("initiate", &req).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Reconcile controller-side IPsec configuration and SAs from fleet desired
+/// state. Ansible only installs strongSwan; configuration is owned here.
+fn apply_ipsec_config(store: &StateStore, my_lan_ip: &str, charon: bool) {
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+    let mut active_names: Vec<String> = Vec::new();
+    let mut active_children: Vec<String> = Vec::new();
+    for (client, _, ipsec, endpoint, _, local) in desired_state(store) {
+        if !ipsec { continue; }
+        let name = client.strip_prefix("ap:").unwrap_or(&client).to_string();
+        let local = if local.is_empty() { my_lan_ip.to_string() } else { local };
+        if !safe_ipsec_name(&name)
+            || endpoint.parse::<std::net::IpAddr>().is_err()
+            || local.parse::<std::net::IpAddr>().is_err()
+        {
+            continue;
+        }
+        entries.push((name.clone(), endpoint, local));
+        active_names.push(ipsec_conn_name(&name));
+        active_children.push(ipsec_child_name(&name));
+    }
+    let content = render_ipsec_config(&entries);
+    let old = match write_ipsec_config(&content) {
+        Ok(old) => old,
+        Err(e) => {
+            eprintln!("tunnel-state: IPsec config write failed: {e}");
+            return;
+        }
+    };
+    if !charon {
+        if !entries.is_empty() {
+            eprintln!("tunnel-state: ap_ipsec desired but charon is down — kernel sweep will run");
+        }
+        return;
+    }
+    if let Some(ref old) = old {
+        for name in parse_ipsec_conn_names(old) {
+            if !active_names.contains(&name) {
+                if let Err(e) = vici_terminate(&name) {
+                    eprintln!("tunnel-state: vici terminate {name}: {e}");
+                }
+            }
+        }
+    }
+    if !entries.is_empty() || old.is_some() {
+        if let Err(e) = vici_provision(&active_children) {
+            eprintln!("tunnel-state: vici provision failed: {e}");
+        }
+    }
 }
 
 /// Sweep kernel xfrm state when charon is gone but kernel state remains.
@@ -379,20 +520,8 @@ fn bridge_port_vlan(port: &str, vid: u16) {
     run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
 }
 
-fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], charon: bool) -> Result<(), String> {
+fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) -> Result<(), String> {
     let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
-    // Any IPsec is per-AP global; provision/terminate via vici.
-    let any_ipsec = aps.iter().any(|a| a.ipsec);
-    match (any_ipsec, charon) {
-        (true, true) => { if let Err(e) = vici_provision() { eprintln!("tunnel-state: vici provision failed: {e}"); } }
-        (false, true) => {
-            let _ = vici_terminate("ctl-0");
-            let _ = vici_terminate("ctl-1");
-        }
-        _ => {}
-    }
-    if !charon { sweep_orphaned_xfrm(); }
-
     // Ensure VLAN-aware bridge exists.
     if !std::path::Path::new("/sys/class/net/br100").exists() {
         run_cmd("ip link add br100 type bridge");
@@ -536,9 +665,11 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans], ch
 
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     let charon = charon_alive();
+    apply_ipsec_config(store, my_lan_ip, charon);
+    if !charon { sweep_orphaned_xfrm(); }
     let ap_vlans = desired_state_vlans(store);
     if !ap_vlans.is_empty() {
-        return reconcile_vlans(store, my_lan_ip, &ap_vlans, charon);
+        return reconcile_vlans(store, my_lan_ip, &ap_vlans);
     }
     let desired = desired_state(store);
 
@@ -605,35 +736,14 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
             ensure_vxlan_fdb(&ap_ips);
         }
 
-        // Phase 2: IPsec — provision or terminate via vici.
-        // Per-AP ipsec: provision if ANY AP wants it (SAs are per-controller-
-        // pair, shared by all APs behind the same tunnels).
-        let any_ipsec = desired.iter().any(|(_, _, i, _, _, _)| *i);
-        match (any_ipsec, charon) {
-            (true, true) => {
-                if let Err(e) = vici_provision() {
-                    eprintln!("tunnel-state: vici provision failed: {e}");
-                }
-            }
-            (true, false) => {
-                eprintln!("tunnel-state: ap_ipsec desired but charon is down — kernel sweep will run");
-            }
-            (false, true) => {
-                if let Err(e) = vici_terminate("ctl-0") { eprintln!("vici terminate ctl-0: {e}"); }
-                if let Err(e) = vici_terminate("ctl-1") { eprintln!("vici terminate ctl-1: {e}"); }
-            }
-            (false, false) => {}
-        }
+        // Phase 2: IPsec is reconciled globally before the mode-specific path.
 
         // Phase 3: nomaster old devices from the bridge (graceful)
         if !mode.uses_vxlan() && has_vxlan {
             run_cmd("ip link set vxlan100 nomaster 2>/dev/null");
         }
 
-        // Phase 4: orphaned kernel xfrm (charon gone, state remains)
-        if !charon {
-            sweep_orphaned_xfrm();
-        }
+        // Phase 4: orphaned kernel xfrm is swept before mode-specific work.
 
         // Phase 5: delete old devices
         if !mode.uses_vxlan() && has_vxlan {
@@ -682,6 +792,44 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_renders_ipsec_config_from_desired_state() {
+        let cfg = render_ipsec_config(&[
+            ("ap2".into(), "10.0.0.43".into(), "10.0.0.44".into()),
+            ("ap1".into(), "2001:db8::43".into(), "2001:db8::44".into()),
+            ("bad name".into(), "10.0.0.45".into(), "10.0.0.44".into()),
+            ("badip".into(), "not-an-ip".into(), "10.0.0.44".into()),
+        ]);
+        assert!(cfg.contains("  ap-ap1 {"), "{cfg}");
+        assert!(cfg.contains("  ap-ap2 {"), "{cfg}");
+        assert!(cfg.contains("vxlan-ap1 {"), "{cfg}");
+        assert!(cfg.contains("local_addrs = 2001:db8::44"), "{cfg}");
+        assert!(cfg.contains("remote_addrs = 10.0.0.43"), "{cfg}");
+        assert!(cfg.contains("local_ts = 10.0.0.44/32"), "{cfg}");
+        assert!(cfg.contains("remote_ts = [2001:db8::43]/128"), "{cfg}");
+        assert!(cfg.contains("secret = \"wifictl-ipsec-psk\""), "{cfg}");
+        assert!(!cfg.contains("bad name"), "{cfg}");
+        assert!(!cfg.contains("badip"), "{cfg}");
+        let names = parse_ipsec_conn_names(&cfg);
+        assert_eq!(names, vec!["ap-ap1".to_string(), "ap-ap2".to_string()]);
+    }
+
+    #[test]
+    fn controller_ipsec_config_is_not_ansible_configuration() {
+        let ipsec_role = include_str!("../../ansible/roles/ipsec/tasks/main.yml");
+        assert!(ipsec_role.contains("strongswan"), "ipsec role must install strongSwan");
+        assert!(!ipsec_role.contains("wifictl.conf"), "IPsec connections are generated by wifictl");
+        assert!(!ipsec_role.contains("ap_ipsec"), "IPsec policy belongs in fleet config");
+        let ap_role = include_str!("../../ansible/roles/ap/tasks/main.yml");
+        assert!(ap_role.contains("strongswan-default"), "AP packages must be installed for current fleet");
+        assert!(ap_role.contains("ap_ipsec | default(true)"),
+                "legacy fleets may still explicitly gate the strongSwan package install");
+        let example = include_str!("../../ansible/inventory.yml.example");
+        assert!(!example.contains("ap_ipsec"), "inventory example must not carry ap_ipsec");
+        let wifictl_role = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+        assert!(wifictl_role.contains("/etc/swanctl/conf.d"), "controller unit must allow writing swanctl config");
+    }
 
     #[test]
     fn mode_predicates() {

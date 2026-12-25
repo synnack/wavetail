@@ -83,8 +83,10 @@ docs remain the target architecture.
 - Binding expiry now runs in the controller's periodic loop
   (`expire_interval_s`, default 30 s; `binding_max_age_s`, default 1800 s),
   removing stale FDB/neighbor entries when an AP stops re-reporting.
-- Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
-  default false for local breakout/basic VXLAN tunneling). Enabled on
+- Optional IPsec transport mode per AP (`ap-ipsec` in fleet config;
+  default false for local breakout/basic VXLAN tunneling). Ansible installs
+  strongSwan packages; the controller and agent generate the swanctl
+  connection configuration from desired state. Enabled on
   `ap-1` to both controllers via strongSwan IKEv2 PSK
   (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs are
   `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
@@ -145,7 +147,7 @@ docs remain the target architecture.
   the intermediate OpenWrt and finally the custom sysupgrade image was applied
   via SSH (`sysupgrade -n`). It is fully managed like `ap-1`: cert, mTLS
   telemetry/agent, WPA2 lab/EAP SSIDs, NTP, VXLAN + BFD to both controllers;
-  IPsec intentionally disabled (`ap_ipsec: false`). The old `stock_aps`
+  IPsec intentionally disabled in fleet config (`ap-ipsec #false`). The old `stock_aps`
   inventory entry was replaced by `ap-2` in `aps`.
 
 ## Known gaps / next work
@@ -461,8 +463,8 @@ all tunnels green (0.7–1.6 ms RTT).
 
 Also fixed in the inventory: ap-1's stale `ansible_host` (.43 → .36,
 DHCP lease changed after the factory reset minted a new DUID) and
-`ap_ipsec: false` (the factory image lacks the xfrm kernel modules; IPsec
-stays off until the custom image re-adds them). EAPoL sniffing interfaces are
+IPsec disabled in fleet config (`ap-ipsec #false`; the factory image lacks
+the xfrm kernel modules, so IPsec stays off until the custom image re-adds them). EAPoL sniffing interfaces are
 now derived by the agent from the desired-state `bss.runtime` (split-MAC BSSes),
 so no `eapol_iface` inventory/config variable is needed.
 

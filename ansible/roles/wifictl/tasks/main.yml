@@ -22,6 +22,14 @@
     group: root
     mode: "0750"
 
+- name: Create swanctl drop-in directory
+  ansible.builtin.file:
+    path: /etc/swanctl/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
 - name: Install wifictl-controller binary
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../controller/target/release/wifictl-controller"
@@ -76,7 +84,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
-      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d
 
       [Install]
       WantedBy=multi-user.target

@@ -138,7 +138,9 @@
     # GCM instead of the safexcel async engine. The safexcel module otherwise
     # wins the equal-priority tie and adds async/IRQ overhead per packet.
     rm -f /etc/modules.d/90-crypto-hw-safexcel
-  when: (hostvars[inventory_hostname].ap_ipsec | default(false) | bool)
+  # Current fleet omits ap_ipsec and gets the packages installed; legacy
+  # inventories can still explicitly set ap_ipsec: false to skip them.
+  when: (hostvars[inventory_hostname].ap_ipsec | default(true) | bool)
 
 - name: Enable bridge netfilter so hardware flow offload sees bridged local-breakout flows
   ansible.builtin.raw: |
