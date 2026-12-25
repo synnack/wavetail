@@ -1,0 +1,147 @@
+# WaveTail (wifictl)
+
+WaveTail is a lightweight, open-source Wi-Fi controller and access-point fleet
+management platform built around OpenWrt, hostapd/mac80211 and a Rust control
+plane. It manages controller and AP configuration as code, provisions encrypted
+overlays, authenticates clients through RADIUS/RadSec, and provides live
+telemetry, floorplan modelling and RF planning from a single web interface.
+
+The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
+baseline) and scales from a single controller to an optional active/active pair
+without a witness or quorum node. APs run a small C agent and C telemetry
+collector; no heavyweight agent stack or runtime is required on the AP.
+
+## Supported features
+
+### Controller and control plane
+
+- Rust controller with an in-memory versioned state store, TTL expiry, local
+  ClickHouse persistence and mTLS peer synchronisation between two controllers.
+- Single-controller operation or an optional two-controller active/active pair
+  with BFD-based failure detection and peer state sync. No third witness or
+  quorum cluster.
+- mTLS control plane for agents and administrators, with certificate roles for
+  controllers, APs and UI users.
+- RADIUS/RadSec proxy in front of FreeRADIUS: UDP auth/accounting and RadSec
+  listeners, shared-secret re-signing, Message-Authenticator handling,
+  User-Password re-encryption, MS-MPPE key decryption/re-encryption, PMK/PMKID
+  capture and AP-facing key delivery.
+- EVPN/FRR Type-2 MAC/IP binding registry with BFD, VXLAN/GRE overlays and
+  binding expiry when an AP stops reporting.
+- Declarative KDL fleet configuration with sites, per-site regulatory country,
+  AP groups, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
+  planned (unprovisioned) APs and configuration history.
+- Web UI and CLI for live state, configuration editing/commit review, client
+  lookup, telemetry dashboards and RF planning. UI assets comply with a strict
+  Content-Security-Policy and support local accounts or OIDC.
+- Ansible provisioning for controllers; AP preparation is limited to bootstrap
+  and driver/package setup. AP inventory and configuration are owned by the AP
+  agent.
+
+### AP agent and data plane
+
+- OpenWrt AP agent applying desired-state configuration through UCI, including
+  SSIDs, encryption, VLANs, per-radio settings and RADIUS/DAS parameters.
+- Agent-reported hardware/radio inventory, binding/neighbour reporting, BFD
+  health and event reporting over mTLS.
+- Per-profile forwarding modes: local breakout, plain GRE, split-MAC GRE and
+  VXLAN, including per-VLAN tunnel devices and controller/AP overlay routing.
+- Controller-keyed BSS support: the controller terminates the 4-way handshake
+  and key delivery, with patched hostapd/mt76 support for keyed BSSes.
+- Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
+  neighbour APs and per-client PMK-R1 coordination.
+- EVPN client binding reporting from APs and controller-side proxy ARP/ND,
+  DHCPv4/DHCPv6 relay and IPv6 RA relay. APs stay L2 bridges and do not emit
+  router advertisements; IPv6 is preserved as a first-class protocol.
+- Optional per-AP IPsec transport mode between APs and controllers.
+
+### Telemetry and observability
+
+- C telemetry collector using libnl and hostapd ubus to export station, radio,
+  BSS, airtime, channel, noise and event data as OTLP over mTLS.
+- Vector ingest into ClickHouse with bounded disk buffers, TTLs and rollups.
+- Live and historical dashboards: AP status, clients, bandwidth, airtime,
+  noise, per-radio series, per-client goodput estimates and events.
+- Stacked associations-per-SSID time series next to bandwidth history.
+- Long-term active-channel history for channel planning and interference
+  analysis, with per-host/area weighting and AP survey filtering.
+- Syslog forwarding over TLS to an external collector and structured RADIUS
+  accounting ingestion.
+
+### Floorplan and RF planning
+
+- Floorplan import worker (SVG, DXF, PDF, IFC) with editable walls, openings,
+  holes and AP placement/orientation in the UI.
+- Frequency-dependent material models based on ITU-R P.2040-3, including
+  realistic gypsum/rockwool/stud wall constructions and conductive low-e film.
+- Physics-based RF coverage using an FDTD run with complex refractive index and
+  absorption, plus the Helmholtz solver; coverage maps and wave animation are
+  derived from the same simulation.
+- Multi-floor propagation with slab counting and floor openings.
+- RF planner that uses site country, channel width/overlap, AP-group allowed
+  channels, CAC-aware defaults and long-term interference history.
+- Neighbour-aware channel assignment (neighbours never share a channel),
+  non-neighbour channel reuse, area-weighted interference avoidance and TX power
+  optimisation with cross-band balance to avoid 2.4 GHz overpowering 5 GHz.
+- Planned APs with group/site inheritance, HT/VHT/HE/EHT mode support and
+  editable plan review/commit flow.
+
+### Deployment and tooling
+
+- Ansible roles for controller installation (base, PKI, RADIUS, ClickHouse,
+  Vector, wifictl, EVPN, IPsec) and a minimal AP bootstrap role.
+- Reproducible AP apk builds via `ap/build-package.sh` using an OpenWrt SDK.
+- Example inventory at `ansible/inventory.yml.example`; keep real inventory
+  local and out of version control.
+- Virtual STA simulator (`wifictl-sta-sim`) and network-namespace test helpers
+  for scale and protocol testing.
+- Rust unit/integration tests, host-compiled C packet tests, proxy integration
+  tests and lab end-to-end scripts.
+
+## Use cases
+
+- **Home, lab and small office:** one controller and one or more OpenWrt APs
+  with local breakout or encrypted overlay, simple PSK/EAP SSIDs and a compact
+  monitoring UI.
+- **Multi-floor office, hotel, school or campus:** per-site regulatory settings,
+  multiple SSIDs/VLANs, EVPN/FRR overlays, RADIUS/RadSec authentication, fast
+  roaming, floorplan RF planning and neighbour-aware channel/power planning.
+- **High-density deployments:** AP-group allowed-channel policies, CAC-aware
+  channel selection, long-term interference history, per-client goodput and
+  airtime visibility, and conservative power planning.
+- **Fleet operations and troubleshooting:** live client/AP state, historical
+  telemetry, event/syslog correlation, configuration history and floorplan
+  coverage/wave inspection.
+- **Migration and staging:** planned AP placeholders allow RF planning before
+  hardware is installed; AP hardware/radio inventory is reported by the agent
+  rather than hardcoded in deployment files.
+
+## Not yet implemented / future work
+
+- **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
+  Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
+  are not yet implemented end-to-end.
+- **Captive portal and advanced policy:** guest/captive portals, Passpoint/
+  Hotspot 2.0, OWE, PPSK, dynamic VLAN/role assignment, ACLs, QoS/rate limits
+  and per-client bandwidth policy.
+- **WIDS/WIPS and spectrum analysis:** rogue/evil-twin/deauth detection and
+  dedicated spectrum monitoring; serving APs do not perform continuous
+  off-channel scans.
+- **Client positioning and closed-loop tuning:** client beacon-report
+  positioning and autonomous, event-driven live TX-power tuning; the RF planner
+  currently produces reviewed plans rather than unattended changes.
+- **Traffic visibility:** DPI/application classification is intentionally out
+  of scope; NetFlow/IPFIX/SNMP and packet capture tooling are not designed yet.
+- **Northbound automation API:** a complete external API, webhooks and
+  third-party integrations beyond the current admin API/CLI.
+- **Zero-touch provisioning and upgrades:** automated AP replacement/ZTP,
+  hitless single-AP upgrades and fleet-scale image rollout workflows; initial
+  OpenWrt conversion and recovery remain manual/serial/TFTP work.
+- **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
+  tunneled/IPsec throughput; the current controller data plane is CPU-bound.
+- **Large clusters and tenancy:** more than two controllers, multi-tenancy and
+  cross-site central management.
+- **Long-term external retention:** shipping telemetry/logs to external
+  ClickHouse or S3-compatible storage beyond the local controller disk budget.
+- **Certificate-based IPsec IKE authentication:** the lab uses IKEv2 PSK;
+  certificate-based IKE auth and rotation remain to be finished.

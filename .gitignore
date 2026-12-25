@@ -1,2 +1,5 @@
 ap/out/
 controller/target/
+
+ansible/inventory.yml
+AGENTS.md
