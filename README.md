@@ -142,8 +142,8 @@ collector; no heavyweight agent stack or runtime is required on the AP.
 - **On-demand packet capture:** temporary, targeted capture for incident
   debugging is a to-do; continuous traffic mirroring is not planned.
 - **Traffic visibility:** DPI/application classification is intentionally out
-  of scope. NetFlow/IPFIX and SNMP export will not be supported — flow
-  accounting belongs to the wired infrastructure that carries the traffic.
+  of scope, as are NetFlow/IPFIX and SNMP export — flow accounting belongs to
+  the wired infrastructure that carries the traffic.
 - **Northbound automation API:** a complete external API, webhooks and
   third-party integrations beyond the current admin API/CLI.
 - **Zero-touch provisioning and upgrades:** automated AP replacement/ZTP,
@@ -151,9 +151,11 @@ collector; no heavyweight agent stack or runtime is required on the AP.
   OpenWrt conversion and recovery remain manual/serial/TFTP work.
 - **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
   tunneled/IPsec throughput; the current controller data plane is CPU-bound.
-- **More than two controllers:** untested. The BGP/EVPN control plane would
-  mesh fine, but the split-MAC tunnel offload currently has exactly two peer
-  slots, so >2-controller fleets need dataplane work first.
+- **More than two controllers per site:** untested beyond a pair, but not
+  architecturally capped — the BGP/EVPN control plane meshes N controllers and
+  each AP dual-homes to exactly two of them; the two-peer limit is per AP
+  tunnel (by design, not a defect), so larger controller sets need no dataplane
+  changes.
 - **Multi-site on one controller pair:** out of scope. The config model has
   sites, but one deployment is one trust and blast-radius domain; running
   unrelated sites on a shared controller pair couples their failure domains
