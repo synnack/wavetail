@@ -502,6 +502,17 @@ pub fn handle_eap_response(
                 map.remove(&client);
             }
             let mut out = Vec::new();
+            // RFC 3579: an Access-Accept for EAP carries the EAP-Success
+            // EAP-Message. Relay it before M1 so the supplicant completes
+            // EAP cleanly (required by PEAP/TTLS and more robust than
+            // relying on the EAPOL-Key lower-layer-success shortcut).
+            let mut eap_out = Vec::new();
+            for a in resp.get_all(ATTR_EAP_MESSAGE) {
+                eap_out.extend_from_slice(a);
+            }
+            if !eap_out.is_empty() {
+                out.push(eapol_frame(&client, &bssid, &eap_out));
+            }
             if let Some(m1) = crate::ptk::handle_assoc_keyed(store, ap_cn, &client, iface, now) {
                 out.push(m1);
             }
@@ -1218,6 +1229,7 @@ mod eap_relay_tests {
             attrs: Vec::new(),
         };
         resp.add(ATTR_USER_NAME, b"walter".to_vec());
+        resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]); // EAP-Success (RFC 3579)
         let recv = vec![0x11u8; 32];
         let send = vec![0x22u8; 32];
         crate::radius::replace_mppe_keys(&mut resp, SECRET, req_auth, &recv, &send);
@@ -1374,6 +1386,15 @@ mod eap_relay_tests {
             serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
             None,
         );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:cudy-00".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
 
         // 1) Client identity response enters the relay
         let eap = eap_identity_resp(1, "walter");
@@ -1392,11 +1413,19 @@ mod eap_relay_tests {
         let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4]; // EAP-Response/MD5
         let out2 = submit(&store, "cudy-00", "w2v5", CLIENT, BSSID, md5_resp);
         srv.join().unwrap();
+        // Access-Accept carries EAP-Success: relay it before M1 so any EAP
+        // method (TLS, PEAPv0/MSCHAPv2, TTLS/GTC/PAP) completes cleanly.
+        assert_eq!(out2.len(), 2, "expected EAP-Success then M1");
+        assert_eq!(&out2[0][24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        assert_eq!(out2[0][32], 2); // EAPoL version
+        assert_eq!(out2[0][33], 0); // EAPoL type EAP
+        assert_eq!(out2[0][36], 3); // EAP Success
+        assert_eq!(out2[1][33], 3); // EAPoL-Key M1 follows
         // PMK captured into state, keyed by (client, ssid)
         let pmk = store.get(
             &crate::StateKey::Pmk {
                 client: crate::splitmac::mac_str(&CLIENT),
-                pmkid: String::new(),
+                pmkid: "wifictl-eap".into(),
             },
             crate::now_ms(),
         );
