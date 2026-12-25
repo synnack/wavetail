@@ -334,13 +334,14 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
 
 #[test]
 fn agent_sniffs_eapol_on_multiple_radios() {
-    // Split-MAC needs TKs for both 2G and 5G clients; the agent must parse a
-    // comma-separated eapol_iface list and create one monitor per phy.
+    // Split-MAC needs TKs for both 2G and 5G clients; the agent must derive
+    // the EAPoL monitor interfaces from the desired-state BSS table and create
+    // one monitor per phy.
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("#define MAX_EAPOL 16"), "multi-BSS eapol array missing");
     assert!(src.contains("eapol_append_splitmac_ifaces"), "bss.runtime splitmac eapol discovery missing");
     assert!(src.contains("/etc/wifictl/bss.runtime"), "eapol must read desired-state BSS table");
-    assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol_iface parse missing");
+    assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
     assert!(src.contains(r#"\"iface\":\"%s\""#), "eapol report must include reporting iface");
     assert!(src.contains("eapol_attach_filter"), "monitor socket filter missing");
@@ -351,6 +352,10 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     assert!(src.contains("eapol_idle_cb"), "monitor idle timer missing");
     assert!(src.contains("iface_has_station"), "monitor idle check missing");
     assert!(src.contains("/etc/init.d/firewall reload"), "flowtable refresh after BSS create missing");
+    let tmpl = include_str!("../../ansible/roles/ap/templates/agent.conf.j2");
+    assert!(!tmpl.contains("eapol_iface"), "eapol interfaces must not be an Ansible/inventory variable");
+    let example = include_str!("../../ansible/inventory.yml.example");
+    assert!(!example.contains("eapol_iface"), "inventory example must not carry eapol_iface");
 }
 
 #[test]

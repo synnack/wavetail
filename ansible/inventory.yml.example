@@ -45,11 +45,9 @@ all:
           ansible_connection: ssh
           pki_dns_name: ap-1
           ap_ipsec: false
-          eapol_iface: w2v102,w5v102
         ap-2:
           ansible_host: 192.0.2.102
           ansible_user: root
           ansible_connection: ssh
           pki_dns_name: ap-2
           ap_ipsec: false
-          eapol_iface: phy1-ap0

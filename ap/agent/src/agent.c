@@ -227,7 +227,6 @@ struct config {
 	char *ca;
 	int poll_interval_s;
 	char *binding_iface;
-	char *eapol_iface;
 	char *binding_exclude_ips;
 	bool report_bindings;
 	bool apply_profile;
@@ -314,7 +313,6 @@ static int load_config(const char *path, struct config *cfg)
 {
 	cfg->poll_interval_s = 30;
 	cfg->binding_iface = strdup("br100");
-	cfg->eapol_iface = NULL;
 	cfg->binding_exclude_ips = strdup("");
 	cfg->report_bindings = true;
 	cfg->apply_profile = true;
@@ -363,7 +361,6 @@ static int load_config(const char *path, struct config *cfg)
 		else if (!strcmp(k, "ca")) cfg->ca = strdup(buf);
 		else if (!strcmp(k, "poll_interval_s")) cfg->poll_interval_s = atoi(buf);
 		else if (!strcmp(k, "binding_iface")) cfg->binding_iface = strdup(buf);
-		else if (!strcmp(k, "eapol_iface")) cfg->eapol_iface = strdup(buf);
 		else if (!strcmp(k, "hostname")) cfg->hostname = strdup(buf);
 		else if (!strcmp(k, "binding_exclude_ips")) cfg->binding_exclude_ips = strdup(buf);
 		else if (!strcmp(k, "report_bindings")) cfg->report_bindings = parse_bool(buf);
@@ -2539,7 +2536,7 @@ static bool eapol_mon_name_for(const char *iface, char *mon, size_t monlen)
 	return true;
 }
 
-static bool eapol_iface_in_list(const char *list, const char *iface)
+static bool eapol_list_has_iface(const char *list, const char *iface)
 {
 	size_t n = strlen(iface);
 	const char *p = list;
@@ -2570,7 +2567,7 @@ static void eapol_append_splitmac_ifaces(char *list, size_t len)
 		if (sscanf(line, "%15s %*d %*s %*s %d", ifname, &splitmac) != 2)
 			continue;
 		if (!splitmac || !ifname[0]) continue;
-		if (eapol_iface_in_list(list, ifname)) continue;
+		if (eapol_list_has_iface(list, ifname)) continue;
 		size_t cur = strlen(list);
 		if (cur + 1 + strlen(ifname) >= len) continue;
 		if (cur) list[cur++] = ',';
@@ -2587,9 +2584,7 @@ static void poll_eapol(void)
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
 		g_eapol_init = true;
 	}
-	char list[512];
-	snprintf(list, sizeof(list), "%s",
-		 (g_cfg.eapol_iface && *g_cfg.eapol_iface) ? g_cfg.eapol_iface : "");
+	char list[512] = "";
 	eapol_append_splitmac_ifaces(list, sizeof(list));
 	if (!list[0]) return;
 	char *save = NULL;
@@ -3533,9 +3528,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ubus unavailable\n");
 		return 1;
 	}
-	fprintf(stderr, "agent starting: controllers=%d eapol_iface=%s bfd=%d\n",
+	fprintf(stderr, "agent starting: controllers=%d bfd=%d\n",
 		g_cfg.controller_count,
-		g_cfg.eapol_iface ? g_cfg.eapol_iface : "(null)",
 		g_cfg.bfd_enabled);
 	apply_flow_offloading();
 	ubus_add_uloop(g_ubus);

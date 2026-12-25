@@ -462,10 +462,9 @@ all tunnels green (0.7–1.6 ms RTT).
 Also fixed in the inventory: ap-1's stale `ansible_host` (.43 → .36,
 DHCP lease changed after the factory reset minted a new DUID) and
 `ap_ipsec: false` (the factory image lacks the xfrm kernel modules; IPsec
-stays off until the custom image re-adds them). `eapol_iface: phy1-ap0`
-added for all APs — the EAPoL sniffer was silently disabled everywhere
-(empty config value → poll_eapol returns early), which would have broken
-gre-mode PTK acquisition.
+stays off until the custom image re-adds them). EAPoL sniffing interfaces are
+now derived by the agent from the desired-state `bss.runtime` (split-MAC BSSes),
+so no `eapol_iface` inventory/config variable is needed.
 
 ### STA testing via a dedicated network namespace (2026-12-20)
 
