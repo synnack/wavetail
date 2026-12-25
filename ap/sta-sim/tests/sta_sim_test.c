@@ -185,15 +185,15 @@ static int mic_ok(const uint8_t *frame, int len, const uint8_t kck[16],
 	uint8_t work[1600], want[16];
 	memcpy(work, frame, (size_t)len);
 	uint8_t have[16];
-	memcpy(have, work + 14 + 81, 16);
-	memset(work + 14 + 81, 0, 16);
+	memcpy(have, work + 34 + 81, 16);
+	memset(work + 34 + 81, 0, 16);
 	if (algo == SIM_MIC_SHA1) {
 		uint8_t digest[20];
 		unsigned int l = 0;
-		HMAC(EVP_sha1(), kck, 16, work + 14, len - 14, digest, &l);
+		HMAC(EVP_sha1(), kck, 16, work + 34, len - 34, digest, &l);
 		memcpy(want, digest, 16);
 	} else {
-		cmac16(kck, work + 14, len - 14, want);
+		cmac16(kck, work + 34, len - 34, want);
 	}
 	return memcmp(want, have, 16) == 0;
 }
@@ -306,9 +306,9 @@ static void test_mgmt(void)
 	}
 	CHECK(rsn && rsn[1] == 20, "rsn ie present");
 	/* RSN IE: [id][len][ver 2][group 4][cnt 2][pairwise 4]... */
-	CHECK(rsn && memcmp(rsn + 10, "\x00\x0f\xac\x04", 4) == 0,
+	CHECK(rsn && memcmp(rsn + 4, "\x00\x0f\xac\x04", 4) == 0,
 	      "psk2 advertises CCMP-128");
-	CHECK(rsn && (rsn[18] & 0x40) == 0, "psk2 does not set MFPC");
+	CHECK(rsn && (rsn[2 + 18] & 0x40) == 0, "psk2 does not set MFPC");
 
 	n = sim_build_assoc_req(&c, BSSID, SIM_SUITE_PSK3, SSID, out, sizeof(out));
 	rsn = NULL;
@@ -316,9 +316,9 @@ static void test_mgmt(void)
 		if (out[i] == 0x30) { rsn = out + i; break; }
 		i += 2 + out[i + 1];
 	}
-	CHECK(rsn && memcmp(rsn + 10, "\x00\x0f\xac\x08", 4) == 0,
+	CHECK(rsn && memcmp(rsn + 4, "\x00\x0f\xac\x08", 4) == 0,
 	      "psk3 advertises GCMP-128");
-	CHECK(rsn && (rsn[18] & 0x40) != 0, "psk3 sets MFPC");
+	CHECK(rsn && (rsn[2 + 18] & 0x40) != 0, "psk3 sets MFPC");
 }
 
 static void test_data_cipher(int suite)
@@ -364,11 +364,22 @@ static void test_handshake(int suite)
 			     air, n, reply, sizeof(reply));
 	CHECK(n > 0, "m1 produces m2");
 	CHECK(c.state == SIM_SENT_M2, "state after m1");
-	CHECK(be16(reply + 14 + 5) == (0x0002 | 0x0008 | 0x0100),
+	CHECK(be16(reply + 34 + 5) == (0x0002 | 0x0008 | 0x0100),
 	      "m2 key_info = ver2|pairwise|mic");
-	CHECK(be16(reply + 14 + 15) == 100, "m2 echoes m1 replay counter");
-	CHECK(be16(reply + 14 + 7) == 16, "m2 key length 16");
+	CHECK(be16(reply + 34 + 15) == 100, "m2 echoes m1 replay counter");
+	CHECK(be16(reply + 34 + 7) == 16, "m2 key length 16");
 	CHECK(mic_ok(reply, n, c.kck, SIM_MIC_CMAC), "m2 mic verifies (cmac)");
+
+	/* M1 retransmit: same replay counter -> fresh M2, same SNonce */
+	uint8_t snonce_before[32];
+	memcpy(snonce_before, c.snonce, 32);
+	n = build_m1(&c, 100, anonce, buf, sizeof(buf));
+	n = wrap_data(&c, buf, n, air, sizeof(air));
+	n = sim_handle_frame(&c, BSSID, (sim_suite_t)suite, SSID, PASS,
+			     air, n, reply, sizeof(reply));
+	CHECK(n > 0, "m1 retransmit produces m2");
+	CHECK(memcmp(c.snonce, snonce_before, 32) == 0,
+	      "m1 retransmit keeps snonce");
 
 	uint8_t gtk[16];
 	for (int i = 0; i < 16; i++) gtk[i] = (uint8_t)(0xa0 + i);
@@ -378,9 +389,9 @@ static void test_handshake(int suite)
 			     air, n, reply, sizeof(reply));
 	CHECK(n > 0, "m3 produces m4");
 	CHECK(c.state == SIM_CONNECTED, "state after m3 (tk live)");
-	CHECK(be16(reply + 14 + 5) == (0x0002 | 0x0008 | 0x0100 | 0x0200),
+	CHECK(be16(reply + 34 + 5) == (0x0002 | 0x0008 | 0x0100 | 0x0200),
 	      "m4 key_info = ver2|pairwise|mic|secure");
-	CHECK(be16(reply + 14 + 15) == 101, "m4 echoes m3 replay counter");
+	CHECK(be16(reply + 34 + 15) == 101, "m4 echoes m3 replay counter");
 	CHECK(mic_ok(reply, n, c.kck, SIM_MIC_CMAC), "m4 mic verifies");
 	CHECK(c.gtk_len == 16 && memcmp(c.gtk, gtk, 16) == 0,
 	      "gtk unwrapped from m3 kde");

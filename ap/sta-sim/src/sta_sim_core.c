@@ -238,6 +238,27 @@ static int aes_kw_unwrap(const uint8_t kek[16], const uint8_t *in, int inlen,
 	return ok ? len : 0;
 }
 
+/* Wrap an ethernet-format EAPoL frame (dst,src,0x888e,pkt) into a to-DS
+ * 802.11 data frame (a1=bssid, a2=SA, a3=DA) with SNAP encoding. */
+static int wrap_eapol_80211(const struct sim_client *c, const uint8_t bssid[6],
+			    const uint8_t *eth, int elen,
+			    uint8_t *out, int outsz)
+{
+	int plen = elen - 14; /* EAPoL packet after dst/src/type */
+	if (elen < 14 || plen < 0 || outsz < 34 + plen) return 0;
+	put16le(out, 0x0288);            /* QoS data, to-DS */
+	memset(out + 2, 0, 2);
+	memcpy(out + 4, bssid, 6);       /* a1 = BSSID */
+	memcpy(out + 10, c->mac, 6);     /* a2 = SA */
+	memcpy(out + 16, eth, 6);        /* a3 = DA */
+	put16le(out + 22, (uint16_t)(c->seq << 4));
+	put16le(out + 24, 0);            /* QoS TID 0 */
+	memcpy(out + 26, "\xaa\xaa\x03\x00\x00\x00", 6);
+	out[32] = 0x88; out[33] = 0x8e;
+	memcpy(out + 34, eth + 14, (size_t)plen); /* EAPoL packet */
+	return 34 + plen;
+}
+
 /* Extract the GTK from M3 key data. The controller (ptk.rs build_eapol_m3)
  * wraps the WHOLE KDE blob (rsn_ie || gtk_kde, zero-padded) with AES-KW;
  * hostapd does the same for ver-2 descriptors. After unwrapping, scan for
@@ -292,7 +313,7 @@ int sim_build_assoc_req(const struct sim_client *c, const uint8_t bssid[6],
 {
 	size_t slen = strlen(ssid);
 	if (slen > 32) slen = 32;
-	size_t need = 28 + 2 + slen + 2 + 22;
+	size_t need = 28 + 2 + slen + 2 + 22 + 2 + 8 + 2 + 4;
 	if ((int)need > outsz) return 0;
 	put16le(out, 0x0000);            /* assoc request */
 	memset(out + 2, 0, 2);
@@ -305,16 +326,24 @@ int sim_build_assoc_req(const struct sim_client *c, const uint8_t bssid[6],
 	uint8_t *p = out + 28;
 	*p++ = 0; *p++ = (uint8_t)slen;  /* SSID IE */
 	memcpy(p, ssid, slen); p += slen;
-	/* RSN IE: ver 1, group cipher, 1 pairwise, AKM PSK, capabilities */
+	/* Supported Rates + Extended (mandatory rates for both bands) */
+	*p++ = 1; *p++ = 8;
+	memcpy(p, (const uint8_t[]){0x82, 0x84, 0x0b, 0x96, 0x0c, 0x12, 0x18, 0x24}, 8);
+	p += 8;
+	*p++ = 50; *p++ = 4;
+	memcpy(p, (const uint8_t[]){0x30, 0x48, 0x60, 0x6c}, 4); /* 24,36,48,54 */
+	p += 4;
+	/* RSN IE: ver 1, group cipher, 1 pairwise, 1 AKM (PSK), capabilities */
 	*p++ = 0x30; *p++ = 20;
 	put16le(p, 1); p += 2;
 	static const uint8_t ccmp[] = {0x00, 0x0f, 0xac, 0x04};
 	static const uint8_t gcmp[] = {0x00, 0x0f, 0xac, 0x08};
 	const uint8_t *cipher = (suite == SIM_SUITE_PSK3) ? gcmp : ccmp;
 	memcpy(p, cipher, 4); p += 4;
-	put16le(p, 1); p += 2;
+	put16le(p, 1); p += 2;                       /* pairwise count */
 	memcpy(p, cipher, 4); p += 4;
-	memcpy(p, (const uint8_t[]){0x00, 0x0f, 0xac, 0x02}, 4); p += 4;
+	put16le(p, 1); p += 2;                       /* AKM count */
+	memcpy(p, (const uint8_t[]){0x00, 0x0f, 0xac, 0x02}, 4); p += 4; /* PSK */
 	put16le(p, suite == SIM_SUITE_PSK3 ? 0x0040 : 0x0000); p += 2; /* MFPC */
 	return (int)(p - out);
 }
@@ -655,17 +684,28 @@ static int handle_eapol(struct sim_client *c, const uint8_t bssid[6],
 	if (elen < EAPOL_BODY + kdlen) return 0;
 
 	if (!(key_info & 0x0100)) {
-		/* M1: ACK set, no MIC, no SECURE */
+		/* M1: ACK set, no MIC, no SECURE. A retransmitted M1 (same
+		 * replay counter) while we're waiting for M3 must be answered
+		 * with a fresh M2 — same SNonce, idempotent. */
 		if (!(key_info & 0x0080) || (key_info & 0x0200)) return 0;
-		if (replay <= c->replay && c->state != SIM_IDLE) return 0;
-		memcpy(c->anonce, e + 17, 32);
-		c->replay = replay;
-		if (RAND_bytes(c->snonce, 32) != 1) return 0;
-		sim_derive_ptk(c->pmk, bssid, c->mac, c->anonce, c->snonce,
-			       c->kck, c->kek, c->tk);
-		c->state = SIM_SENT_M2;
-		time(&c->state_time);
-		return sim_build_m2(c, bssid, reply, rsz);
+		int resend = replay == c->replay && c->state == SIM_SENT_M2;
+		if (!resend) {
+			if (replay <= c->replay && c->state != SIM_IDLE)
+				return 0;
+			memcpy(c->anonce, e + 17, 32);
+			c->replay = replay;
+			if (RAND_bytes(c->snonce, 32) != 1) return 0;
+			sim_derive_ptk(c->pmk, bssid, c->mac, c->anonce,
+				       c->snonce, c->kck, c->kek, c->tk);
+			c->state = SIM_SENT_M2;
+			time(&c->state_time);
+		}
+		{
+			uint8_t eth[1600];
+			int en = sim_build_m2(c, bssid, eth, sizeof(eth));
+			if (en <= 0) return 0;
+			return wrap_eapol_80211(c, bssid, eth, en, reply, rsz);
+		}
 	}
 
 	/* M3: ACK | MIC | SECURE (+ encrypted KDE); descriptor ver in low bits */
@@ -699,7 +739,12 @@ static int handle_eapol(struct sim_client *c, const uint8_t bssid[6],
 	c->sent_m4 = 1;
 	c->state = SIM_CONNECTED;
 	time(&c->state_time);
-	return sim_build_m4(c, bssid, reply, rsz);
+	{
+		uint8_t eth[1600];
+		int en = sim_build_m4(c, bssid, eth, sizeof(eth));
+		if (en <= 0) return 0;
+		return wrap_eapol_80211(c, bssid, eth, en, reply, rsz);
+	}
 }
 
 /* l3: decrypted payload (SNAP already stripped). peer: the requester's MAC
@@ -708,11 +753,27 @@ static int handle_plain(struct sim_client *c, const uint8_t bssid[6],
 			const uint8_t *l3, int n, const uint8_t peer[6],
 			uint8_t *reply, int rsz)
 {
+	(void)peer;
 	if (n < 20) return 0;
 	uint8_t ver = l3[0] >> 4;
 	if (ver == 4) {
 		int ihl = (l3[0] & 0xf) * 4;
 		if (ihl < 20 || n < ihl) return 0;
+		/* ARP for our address -> reply (payload = raw ARP frame) */
+		if (n >= ihl + 28 && l3[9] == 0 && be16(l3 + ihl + 6) == 1 &&
+		    memcmp(l3 + ihl + 24, c->spa, 4) == 0 && c->spa[0]) {
+			uint8_t rp[28];
+			put16be(rp, 1); put16be(rp + 2, 0x0800);
+			rp[4] = 6; rp[5] = 4;
+			put16be(rp + 6, 2);            /* reply */
+			memcpy(rp + 8, c->mac, 6);
+			memcpy(rp + 14, c->spa, 4);
+			memcpy(rp + 18, l3 + ihl + 8, 6);  /* sender MAC */
+			memcpy(rp + 24, l3 + ihl + 14, 4); /* sender IP */
+			return enc_data(c->tk, c->use_gcmp, 0x4188, bssid,
+					c->mac, peer, ++c->pn, 0x0806, rp,
+					28, reply, rsz);
+		}
 		if (l3[9] == 1 && !memcmp(l3 + 16, c->spa, 4)) {
 			/* ICMP to our address: answer echo requests */
 			const uint8_t *icmp = l3 + ihl;
@@ -773,6 +834,37 @@ static int handle_plain(struct sim_client *c, const uint8_t bssid[6],
 	if (ver != 6 || n < 48 || l3[6] != 58) return 0;
 	const uint8_t *icmp = l3 + 40;
 	int ilen = n - 40;
+	if (icmp[0] == 135) { /* neighbor solicitation for our address */
+		/* target address at icmp+8; match our lladdr (or RA-derived) */
+		int match = 0;
+		if (ilen >= 24) {
+			if (memcmp(icmp + 8, c->lladdr, 16) == 0) match = 1;
+			else if (c->ra_prefix_len &&
+				 !memcmp(icmp + 8, c->ra_prefix, 8) &&
+				 !memcmp(icmp + 12, c->lladdr + 8, 4))
+				match = 1; /* SLAAC addr: prefix + iid */
+		}
+		if (match) {
+			uint8_t rp[96];
+			memcpy(rp, l3, 40);           /* IPv6 hdr */
+			memcpy(rp + 24, icmp + 8, 16); /* dst = target */
+			memcpy(rp + 8, c->lladdr, 16); /* src = our ll */
+			uint8_t *na = rp + 40;
+			na[0] = 136;                   /* neighbor advertisement */
+			na[1] = 0;
+			na[4] = 0xe0;                  /* R,S,O flags */
+			memset(na + 5, 0, 3);
+			memcpy(na + 8, icmp + 8, 16);  /* target */
+			na[24] = 2; na[25] = 1;        /* TLLA option */
+			memcpy(na + 26, c->mac, 6);
+			memset(na + 32, 0, 4);
+			put16be(na + 2, icmpv6_cksum(rp + 8, rp + 24, na, 32));
+			return enc_data(c->tk, c->use_gcmp, 0x4188, bssid,
+					c->mac, peer, ++c->pn, 0x86dd, rp,
+					72, reply, rsz);
+		}
+		return 0;
+	}
 	if (icmp[0] == 134) { /* RA: record a PIO if present */
 		int off = 16;
 		while (off + 2 <= ilen) {
@@ -845,8 +937,8 @@ int sim_handle_frame(struct sim_client *c, const uint8_t bssid[6],
 		return 0;
 	if (stype == 0xb) { /* auth response */
 		if (len < 30) return 0;
-		if (be16(frame + 24) == 0 && be16(frame + 26) == 2 &&
-		    be16(frame + 28) == 0) {
+		if (le16(frame + 24) == 0 && le16(frame + 26) == 2 &&
+		    le16(frame + 28) == 0) {
 			c->state = SIM_ASSOC_SENT;
 			time(&c->state_time);
 			return sim_build_assoc_req(c, bssid, suite, ssid,
@@ -854,8 +946,8 @@ int sim_handle_frame(struct sim_client *c, const uint8_t bssid[6],
 		}
 	} else if (stype == 1) { /* assoc response */
 		if (len < 30) return 0;
-		if (be16(frame + 26) == 0) {
-			c->aid = (uint16_t)(be16(frame + 28) & 0x3fff);
+		if (le16(frame + 26) == 0) {
+			c->aid = (uint16_t)(le16(frame + 28) & 0x3fff);
 			c->state = SIM_WAIT_M1;
 			time(&c->state_time);
 		}
