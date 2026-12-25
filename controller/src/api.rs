@@ -291,7 +291,7 @@ fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>
     epoch
 }
 
-async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
+pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }

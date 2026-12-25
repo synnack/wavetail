@@ -299,7 +299,6 @@ pub fn find_ie<'a>(key_data: &'a [u8], tag: u8) -> Option<&'a [u8]> {
 /// (version 0, AES-CMAC MIC); SAE also uses version 0; WPA3-EAP uses 3;
 /// WPA2-EAP/PSK uses 2.
 pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
-    let sae = enc.contains("sae") || enc.contains("wpa3");
     if ft {
         if let Some(sel) = ft_akm {
             if sel == AKM_FT_SAE {

@@ -1007,3 +1007,30 @@ fn controller_keyed_ft_and_okc_are_wired() {
     assert!(!patch.contains("wifictl_ft_key"),
             "hostapd should use its own FT implementation, not a custom key hook");
 }
+
+#[test]
+fn emulated_agent_raw_frame_roaming_tests_cover_ft_and_okc() {
+    let tests = include_str!("roaming_tests.rs");
+    for marker in [
+        "emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa",
+        "emulated_keyed_ft_eap_roam_uses_msk_xxkey",
+        "emulated_keyed_ft_sae_roam_uses_reported_sae_pmk",
+        "emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid",
+        "emulated_non_keyed_ft_and_okc_roam",
+        "raw_uplink_eapol",
+        "take_injected_eapol",
+        "\"/v1/agent/tk\"",
+        "\"/v1/agent/xxkey\"",
+        "handle_raw_eapol_frame",
+    ] {
+        assert!(tests.contains(marker), "emulated roaming test marker missing: {marker}");
+    }
+    let dp = include_str!("dataplane.rs");
+    assert!(dp.contains("pub(crate) fn handle_raw_eapol_frame"),
+            "raw EAPoL frame dispatcher must be directly testable");
+    assert!(dp.contains("pub(crate) fn take_test_raw_frames"),
+            "test dataplane must capture injected raw M1/M3 frames");
+    let api = include_str!("api.rs");
+    assert!(api.contains("pub(crate) async fn route"),
+            "agent API routes must be callable by emulated-agent tests");
+}

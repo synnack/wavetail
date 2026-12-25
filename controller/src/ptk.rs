@@ -2989,7 +2989,7 @@ fn eapol_mic(kck: &[u8], frame_mic_zeroed: &[u8]) -> [u8; 16] {
 /// key len(2), replay(8), nonce(32), IV(16), RSC(8), key id(8), MIC(16),
 /// key data len(2), key data.
 #[allow(clippy::too_many_arguments)]
-fn build_eapol_key(
+pub(crate) fn build_eapol_key(
     key_info: u16,
     key_len: u16,
     replay_counter: u64,
@@ -3097,16 +3097,26 @@ pub fn build_eapol_m3(
     }
     let wrapped = aes_key_wrap(kek, &kdes)?;
     let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x1000 | (descriptor_ver as u16);
-    Ok(build_eapol_key(
+    let mut out = build_eapol_key(
         key_info,
         16,
         replay_counter,
         anonce,
         &wrapped,
-        Some(kck),
+        None,
         client,
         bssid,
-    ))
+    );
+    // MIC algorithm follows the key descriptor version: version 2 is
+    // HMAC-SHA1; version 3 (WPA3/FT-EAP/FT-PSK) and version 0 for SAE/FT-SAE
+    // use AES-128-CMAC.
+    let mic = if descriptor_ver == 3 || descriptor_ver == 0 {
+        aes_cmac(kck, &out[14..])
+    } else {
+        eapol_mic(kck, &out[14..])
+    };
+    out[14 + 81..14 + 97].copy_from_slice(&mic);
+    Ok(out)
 }
 
 /// Controller-keyed BSS registry for an AP: UserField

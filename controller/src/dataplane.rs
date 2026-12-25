@@ -380,10 +380,89 @@ pub static EAPOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
 
 /// Hand a raw 802.11 MPDU (M1/M3 for a controller-keyed BSS) to the
 /// dataplane for injection. No-op until spawn() has run (and in tests).
+#[cfg(test)]
+thread_local! {
+    static TEST_RAW_FRAMES: std::cell::RefCell<Vec<Vec<u8>>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Drain raw 802.11 frames injected by the controller during a test on this
+/// thread (M1/M3/EAP-Request frames). Lets tests emulate AP agents and raw
+/// frame injection without opening sockets.
+#[cfg(test)]
+pub(crate) fn take_test_raw_frames() -> Vec<Vec<u8>> {
+    TEST_RAW_FRAMES.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
 pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
+    #[cfg(test)]
+    TEST_RAW_FRAMES.with(|f| f.borrow_mut().push(raw_80211.clone()));
     if let Some(tx) = EAPOL_TX.get() {
         let _ = tx.send(raw_80211);
     }
+}
+
+/// Handle an unprotected EAPoL raw 802.11 uplink frame for a controller-keyed
+/// BSS (EAPOL-Start, EAP relay, EAPOL-Key M2). Returns Ok(false) when the
+/// frame is not EAPoL (caller continues to the protected data path).
+pub(crate) fn handle_raw_eapol_frame(
+    store: &StateStore,
+    full: &[u8],
+) -> Result<bool, String> {
+    let Some((ta, ra, typ, eapol)) =
+        crate::eap_relay::parse_eapol_frame_from_80211(full)
+    else {
+        return Ok(false);
+    };
+    let keyed = crate::eap_relay::find_keyed_ap_by_bssid(store, &ra);
+    match typ {
+        1 => {
+            if keyed.is_some() {
+                crate::ptk::invalidate_client_handshake(
+                    store,
+                    &splitmac::mac_str(&ta),
+                );
+                crate::eap_relay::reset_session(&ta);
+                if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
+                    send_raw_client_frame(out);
+                }
+            }
+        }
+        0 => {
+            if let Some((ap_cn, iface)) = keyed {
+                for out in crate::eap_relay::submit(
+                    store,
+                    &ap_cn,
+                    &iface,
+                    ta,
+                    ra,
+                    eapol[4..].to_vec(),
+                ) {
+                    send_raw_client_frame(out);
+                }
+            }
+        }
+        3 => {
+            if let Some((ap_cn, iface)) = keyed {
+                let resp = crate::ptk::handle_eapol(
+                    store,
+                    &ap_cn,
+                    &ta,
+                    &ra,
+                    &eapol,
+                    Some(&iface),
+                )?;
+                if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!(
+                        "eapol-key from {}: {resp}",
+                        splitmac::mac_str(&ta)
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
 }
 
 pub fn spawn(store: Arc<StateStore>) {
@@ -609,90 +688,15 @@ pub fn spawn(store: Arc<StateStore>) {
                     } else {
                         raw
                     };
-                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames)
-                    // ride the raw path for the EAP relay — never reaches
-                    // the decrypt path (no TK exists yet at auth time). This
-                    // must be checked before uplink_client_mac(), which
-                    // requires the Protected bit that EAPoL never has.
-                    if let Some((ta, ra, typ, eapol)) =
-                        crate::eap_relay::parse_eapol_frame_from_80211(full)
-                    {
-                        let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&shared.store, &ra);
-                        match typ {
-                            1 => {
-                                // EAPOL-Start: answer with EAP-Request/Identity
-                                // so the supplicant doesn't time out waiting
-                                // for the next assoc-poll-driven trigger.
-                                if keyed.is_some() {
-                                    crate::ptk::invalidate_client_handshake(
-                                        &shared.store,
-                                        &splitmac::mac_str(&ta),
-                                    );
-                                    crate::eap_relay::reset_session(&ta);
-                                    if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
-                                        send_raw_client_frame(out);
-                                    }
-                                }
-                                continue;
-                            }
-                            0 => {
-                                // EAP packet (Response/Identity, challenge
-                                // response, ...) -> relay towards FreeRADIUS.
-                                if let Some((ap_cn, iface)) = keyed {
-                                    for out in crate::eap_relay::submit(
-                                        &shared.store,
-                                        &ap_cn,
-                                        &iface,
-                                        ta,
-                                        ra,
-                                        eapol[4..].to_vec(),
-                                    ) {
-                                        send_raw_client_frame(out);
-                                    }
-                                }
-                                continue;
-                            }
-                            3 => {
-                                // EAPOL-Key M2 from a controller-keyed client:
-                                // verify the KCK MIC, store the TK, inject M3.
-                                // The uplink steal already delivered the frame
-                                // here, so don't depend on the AP-side monitor
-                                // sniffer (which is shared per phy).
-                                if let Some((ap_cn, iface)) = keyed {
-                                    match crate::ptk::handle_eapol(
-                                        &shared.store,
-                                        &ap_cn,
-                                        &ta,
-                                        &ra,
-                                        &eapol,
-                                        Some(&iface),
-                                    ) {
-                                        Ok(resp) => {
-                                            if resp.get("ok").and_then(|v| v.as_bool())
-                                                != Some(true)
-                                            {
-                                                log_err(
-                                                    &shared,
-                                                    format_args!(
-                                                        "eapol-key from {}: {}",
-                                                        splitmac::mac_str(&ta),
-                                                        resp
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        Err(e) => log_err(
-                                            &shared,
-                                            format_args!(
-                                                "eapol-key from {}: {e}",
-                                                splitmac::mac_str(&ta)
-                                            ),
-                                        ),
-                                    }
-                                }
-                                continue;
-                            }
-                            _ => continue,
+                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames
+                    // and EAPOL-Key M2) ride the raw path before the
+                    // protected-only decrypt path.
+                    match handle_raw_eapol_frame(&shared.store, full) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            log_err(&shared, format_args!("{e}"));
+                            continue;
                         }
                     }
                     let Some(client_mac) = splitmac::uplink_client_mac(full) else {
