@@ -81,7 +81,7 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #include "neighbor_db.h"
  #include "wps_hostapd.h"
  #include "sta_info.h"
-@@ -1643,9 +1646,305 @@ hostapd_bss_get_sta_ies(struct ubus_cont
+@@ -1643,9 +1646,320 @@ hostapd_bss_get_sta_ies(struct ubus_cont
  #endif
  
  
@@ -241,12 +241,25 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +	sta = ap_get_sta(hapd, addr);
 +	if (!sta)
 +		return UBUS_STATUS_NOT_FOUND;
++#ifdef CONFIG_SAE
 +	if (sta->sae && sta->sae->pmk_len >= PMK_LEN) {
 +		pmk = sta->sae->pmk;
 +		pmk_len = sta->sae->pmk_len;
-+	} else if (sta->wpa_sm && sta->wpa_sm->xxkey_len >= PMK_LEN) {
++	} else
++#endif /* CONFIG_SAE */
++#ifdef CONFIG_IEEE80211R_AP
++	if (sta->wpa_sm && sta->wpa_sm->xxkey_len >= PMK_LEN) {
 +		pmk = sta->wpa_sm->xxkey;
 +		pmk_len = sta->wpa_sm->xxkey_len;
++	} else
++#endif /* CONFIG_IEEE80211R_AP */
++	if (sta->wpa_sm) {
++		int len = 0;
++		const u8 *sm_pmk = wpa_auth_get_pmk(sta->wpa_sm, &len);
++		if (sm_pmk && len >= PMK_LEN) {
++			pmk = sm_pmk;
++			pmk_len = (size_t) len;
++		}
 +	}
 +	if (!pmk || pmk_len > PMK_LEN_MAX)
 +		return UBUS_STATUS_NOT_FOUND;
@@ -286,8 +299,10 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +		akm = sta->wpa_sm->wpa_key_mgmt;
 +		ft = wpa_key_mgmt_ft(akm) ? 1 : 0;
 +	}
++#ifdef CONFIG_SAE
 +	if (sta->sae)
 +		sae = 1;
++#endif /* CONFIG_SAE */
 +	blob_buf_init(&b, 0);
 +	blobmsg_add_u8(&b, "ft", ft);
 +	blobmsg_add_u8(&b, "sae", sae);

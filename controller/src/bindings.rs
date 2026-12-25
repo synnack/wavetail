@@ -1004,11 +1004,28 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "wifictl_pmksa_del", "wifictl_pmksa_add",
         "Derived PMK-R1 from controller PMKSA",
         "WPA_KEY_MGMT_FT", "wpa_auth_pmksa_remove",
+        "#ifdef CONFIG_SAE", "#ifdef CONFIG_IEEE80211R_AP",
+        "wpa_auth_get_pmk",
     ] {
         assert!(patch.contains(marker), "hostapd controller-keyed FT hook missing: {marker}");
     }
+    // The ubus hook must build across OpenWrt hostapd variants: mini/basic
+    // have no CONFIG_SAE and mini has no CONFIG_IEEE80211R_AP, so accesses
+    // to sta->sae and sta->wpa_sm->xxkey must stay behind those guards.
+    assert!(patch.contains("#endif /* CONFIG_SAE */") &&
+            patch.contains("#endif /* CONFIG_IEEE80211R_AP */"),
+            "hostapd ubus patch must guard optional SAE/FT struct members");
     assert!(!patch.contains("wifictl_ft_key"),
             "hostapd should use its own FT implementation, not a custom key hook");
+}
+
+#[test]
+fn agent_https_request_accepts_null_out_len() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("if (out_len) *out_len = strlen(resp_body);"),
+            "https_request callers such as report_ap_info pass NULL out_len");
+    assert!(agent.contains("setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY"),
+            "agent HTTPS sockets must disable Nagle for low-latency key lookups");
 }
 
 #[test]

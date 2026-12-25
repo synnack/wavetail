@@ -1425,6 +1425,10 @@ static int tcp_connect_bounded(const char *host, const char *port)
 	for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
 		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (sfd < 0) continue;
+		/* Small HTTPS header/body writes must not wait on Nagle +
+		 * delayed-ACK (~40ms) per request. */
+		int nodelay = 1;
+		setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 		/* Keep TLS handshake segments below a 1500-MTU underlay so a
 		 * large ClientHello (OpenSSL PQ key share) can still reach the
 		 * controller before the underlay MTU has been applied. */
@@ -1623,7 +1627,7 @@ static char *https_request(const char *url, const char *method, const char *path
 		}
 		pc->last_use = time(NULL);
 		if (!reuse_ok) pool_close(idx);
-		*out_len = strlen(resp_body);
+		if (out_len) *out_len = strlen(resp_body);
 		return resp_body;
 	}
 	return NULL;
@@ -4080,7 +4084,9 @@ static void upload_pstore(void)
 
 int main(int argc, char **argv)
 {
-	const char *config_path = (argc > 1) ? argv[1] : "/etc/wifictl/agent.conf";
+	const bool bench = argc >= 5 && !strcmp(argv[1], "--pmksa-bench");
+	const char *config_path = bench ? argv[2] :
+		((argc > 1) ? argv[1] : "/etc/wifictl/agent.conf");
 	if (load_config(config_path, &g_cfg) < 0) {
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
@@ -4090,6 +4096,36 @@ int main(int argc, char **argv)
 	if (!g_ubus) {
 		fprintf(stderr, "ubus unavailable\n");
 		return 1;
+	}
+	if (bench) {
+		/* Measure the cache-miss key-service path from the AP:
+		 * agent HTTPS lookup -> hostapd PMKSA install. Delete any
+		 * existing PMKSA entry before each timed iteration so every
+		 * sample is a real cache miss. */
+		const char *iface = argv[3];
+		const char *mac = argv[4];
+		int iters = (argc > 5) ? atoi(argv[5]) : 10;
+		if (!safe_ft_token(iface) || iters <= 0 || iters > 100) {
+			fprintf(stderr, "usage: wifictl-agent --pmksa-bench <config> <iface> <mac> [iters]\n");
+			return 2;
+		}
+		g_pmksa_n = 0;
+		snprintf(g_pmksa_ifnames[g_pmksa_n++], sizeof(g_pmksa_ifnames[0]), "%s", iface);
+		for (int i = 0; i < iters; i++) {
+			pmksa_del(iface, mac);
+			g_ondemand_pmksa_n = 0;
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			fetch_pmksa_on_demand(iface, mac);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
+				+ (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+			printf("pmksa_bench iter=%d ok=%d total_ms=%.3f\n",
+			       i, g_ondemand_pmksa_n > 0 ? 1 : 0, ms);
+			fflush(stdout);
+		}
+		pmksa_del(iface, mac);
+		return 0;
 	}
 	fprintf(stderr, "agent starting: controllers=%d bfd=%d\n",
 		g_cfg.controller_count,
