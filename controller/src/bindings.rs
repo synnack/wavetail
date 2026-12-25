@@ -909,3 +909,32 @@ fn keyed_path_audit_hardening_present() {
         assert!(mt76.contains(marker), "mt76 audit hardening missing: {marker}");
     }
 }
+
+#[test]
+fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
+    let ft = include_str!("../src/ft.rs");
+    for marker in [
+        "neighbor_aps", "ft_peer_config", "apply_profile_peers",
+        "refresh_peers_for_ap", "on_client_assoc", "rrb_key_hex", "r0kh_id",
+        "r0kh", "r1kh", "controller_keyed",
+    ] {
+        assert!(ft.contains(marker), "controller FT coordinator marker missing: {marker}");
+    }
+    let api = include_str!("../src/api.rs");
+    for marker in ["/v1/agent/bss", "apply_profile_peers", "on_client_assoc"] {
+        assert!(api.contains(marker), "controller FT API marker missing: {marker}");
+    }
+    let fleet = include_str!("../src/fleet.rs");
+    assert!(fleet.contains("pub ft: bool"), "ssid-profile FT flag missing");
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "/v1/agent/bss", "ieee80211r='1'", "mobility_domain='%s'",
+        "ft_psk_generate_local='0'", "pmk_r1_push='1'", "ft_iface='%s'",
+        "nasid='%s'", "uci add_list wireless.%s.%s=",
+    ] {
+        assert!(agent.contains(marker), "agent FT RRB wiring marker missing: {marker}");
+    }
+    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+    assert!(!patch.contains("wifictl_ft_key"),
+            "hostapd already has FT RRB; no custom FT ubus patch needed");
+}

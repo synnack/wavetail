@@ -65,6 +65,34 @@ static bool ifname_is_keyed(const char *ifname)
 	return false;
 }
 
+/* 802.11r FT-enabled BSS ifnames (non-controller-keyed). */
+static char g_ft_ifnames[16][32];
+static int g_ft_n;
+
+static bool ifname_is_ft(const char *ifname)
+{
+	if (!ifname)
+		return false;
+	for (int j = 0; j < g_ft_n; j++)
+		if (!strcmp(g_ft_ifnames[j], ifname))
+			return true;
+	return false;
+}
+
+static bool safe_ft_token(const char *s)
+{
+	size_t n;
+	if (!s || !(n = strlen(s)) || n > 48)
+		return false;
+	for (const char *p = s; *p; p++) {
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' ||
+		      *p == '.'))
+			return false;
+	}
+	return true;
+}
+
 
 #define MAX_PENDING_ASSOC 8
 static struct { char ifname[IFNAMSIZ]; char mac[18]; } g_pending_assoc[MAX_PENDING_ASSOC];
@@ -435,6 +463,12 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			/* Report new associations promptly so PSK clients get M1
 			 * without waiting for the 30s poll; the controller ignores
 			 * the report if EAP is already in flight or just completed. */
+			assoc_schedule_post(ifname, addr);
+		}
+		if (ifname && addr && !strcmp(method, "assoc") &&
+		    !ifname_is_keyed(ifname) && ifname_is_ft(ifname)) {
+			/* Non-keyed FT BSS: report every association promptly so
+			 * the controller reevaluates floorplan FT peers. */
 			assoc_schedule_post(ifname, addr);
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
@@ -2731,6 +2765,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	int ngre = 0;
 	char keyed_ifnames[16][32];
 	int nkeyed = 0;
+	char ft_ifnames[16][32];
+	int nft = 0;
 	char wait_ifnames[32][32];
 	int nwait = 0;
 
@@ -2781,6 +2817,9 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
 		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
+		bool ft = json_get_bool_or(pf, "ft", false) && !controller_keyed;
+		const char *ft_md = json_get_string(pf, "mobility_domain");
+		const char *ft_r0 = json_get_string(pf, "r0kh_id");
 		if (!sec || !safe_ifaces(sec) || !ifname || !safe_ifaces(ifname) ||
 		    !device || !safe_ifaces(device) || !ssid || !safe_value(ssid) ||
 		    !enc || !safe_value(enc) || !key || !safe_value(key))
@@ -2799,6 +2838,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (controller_keyed && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
 			snprintf(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), "%s", ifname);
 			nkeyed++;
+		}
+		if (ft && nft < (int)(sizeof(ft_ifnames) / sizeof(ft_ifnames[0]))) {
+			snprintf(ft_ifnames[nft], sizeof(ft_ifnames[nft]), "%s", ifname);
+			nft++;
 		}
 		if (fb && tm && safe_value(tm))
 			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
@@ -2840,6 +2883,52 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.wifictl_controller_keyed", sec);
 		}
 		(void)system(cmd);
+		/* 802.11r FT: hostapd's built-in FT RRB pushes/pulls PMK-R1
+		 * between the floorplan-neighbor R0KH/R1KH peers supplied by
+		 * the controller. The AP does not fork hostapd for FT. */
+		const char *ft_iface = json_get_string(pf, "ft_iface");
+		json_object *r0kh_arr = NULL, *r1kh_arr = NULL;
+		bool have_r0kh = json_object_object_get_ex(pf, "r0kh", &r0kh_arr) &&
+			r0kh_arr && json_object_get_type(r0kh_arr) == json_type_array;
+		bool have_r1kh = json_object_object_get_ex(pf, "r1kh", &r1kh_arr) &&
+			r1kh_arr && json_object_get_type(r1kh_arr) == json_type_array;
+		if (ft && ft_md && safe_ft_token(ft_md) && ft_r0 && safe_ft_token(ft_r0) &&
+		    ft_iface && safe_ft_token(ft_iface) && have_r0kh && have_r1kh) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.ieee80211r='1' && "
+				"uci set wireless.%s.mobility_domain='%s' && "
+				"uci set wireless.%s.ft_psk_generate_local='0' && "
+				"uci set wireless.%s.ft_over_ds='0' && "
+				"uci set wireless.%s.pmk_r1_push='1' && "
+				"uci set wireless.%s.ft_iface='%s' && "
+				"uci set wireless.%s.nasid='%s' && "
+				"uci -q delete wireless.%s.r0kh; "
+				"uci -q delete wireless.%s.r1kh",
+				sec, sec, ft_md, sec, sec, sec, sec, ft_iface, sec, ft_r0,
+				sec, sec);
+			(void)system(cmd);
+			for (int li = 0; li < 2; li++) {
+				json_object *arr = li ? r1kh_arr : r0kh_arr;
+				const char *opt = li ? "r1kh" : "r0kh";
+				size_t ln = json_object_array_length(arr);
+				for (size_t k = 0; k < ln && k < 64; k++) {
+					const char *val = json_object_get_string(json_object_array_get_idx(arr, k));
+					if (!val || !*val || !safe_value(val) || strlen(val) > 200)
+						continue;
+					snprintf(cmd, sizeof(cmd),
+						"uci add_list wireless.%s.%s='%s'",
+						sec, opt, val);
+					if (system(cmd) != 0)
+						fprintf(stderr, "multi profile %s %s list apply failed\n", sec, opt);
+				}
+			}
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"for opt in ieee80211r mobility_domain ft_psk_generate_local "
+				"ft_over_ds pmk_r1_push ft_iface nasid r1_key_holder r0kh r1kh; do "
+				"uci -q delete wireless.%s.$opt; done", sec);
+			(void)system(cmd);
+		}
 		/* Local breakout uses the agent's local-breakout proxy daemon for
 		 * ARP/ND suppression and exact-copy per-client RA + DHCPv4
 		 * broadcast-reply relay. Do not enable hostapd proxy_arp/DGAF
@@ -2953,6 +3042,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * Give netifd/ubus a moment to register the new devices first. */
 	sleep(1);
 	(void)system("/etc/init.d/firewall reload 2>/dev/null");
+	g_ft_n = 0;
+	for (int j = 0; j < nft; j++) {
+		if (g_ft_n < (int)(sizeof(g_ft_ifnames) / sizeof(g_ft_ifnames[0]))) {
+			snprintf(g_ft_ifnames[g_ft_n], sizeof(g_ft_ifnames[g_ft_n]),
+				 "%s", ft_ifnames[j]);
+			g_ft_n++;
+		}
+	}
 	/* 48 MACs max (32 GRE + 16 keyed) * 18 chars = 864 — size for the
 	 * worst case so the strncat chains cannot overflow. */
 	char raw[1024] = "";
@@ -3037,6 +3134,45 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/keyed",
 							   body, (size_t)off, g_cfg.cert, g_cfg.key,
 							   g_cfg.ca, &rlen);
+				if (resp) {
+					free(resp);
+					break;
+				}
+			}
+		}
+	}
+	/* Report every BSS netdev MAC to the controller so 802.11r can build
+	 * hostapd R0KH/R1KH peer lists for floorplan neighbors. */
+	{
+		char body[4096];
+		int off = 0;
+		off += snprintf(body + off, sizeof(body) - (size_t)off, "[");
+		int count = 0;
+		for (int j = 0; j < nwait && off < (int)sizeof(body); j++) {
+			char mac[32];
+			if (read_iface_mac(wait_ifnames[j], mac, sizeof(mac)) != 0)
+				continue;
+			unsigned int m[6];
+			char extra[2];
+			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+				continue;
+			int n = snprintf(body + off, sizeof(body) - (size_t)off,
+					 "%s{\"ifname\":\"%s\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\"}",
+					 count ? "," : "", wait_ifnames[j],
+					 m[0], m[1], m[2], m[3], m[4], m[5]);
+			if (n <= 0 || n >= (int)sizeof(body) - off)
+				break;
+			off += n;
+			count++;
+		}
+		if (count > 0 && off < (int)sizeof(body)) {
+			off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
+			for (int c = 0; c < g_cfg.controller_count && off < (int)sizeof(body); c++) {
+				size_t rlen = 0;
+				char *resp = https_request(g_cfg.controllers[c], "POST",
+							   "/v1/agent/bss", body, (size_t)off,
+							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
 				if (resp) {
 					free(resp);
 					break;

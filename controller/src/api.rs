@@ -78,6 +78,13 @@ struct KeyedBssReport {
 }
 
 #[derive(Debug, Deserialize)]
+struct BssReport {
+    ifname: String,
+    mac: String,
+}
+
+
+#[derive(Debug, Deserialize)]
 struct BfdReportRequest {
     peer: String,
     up: bool,
@@ -405,9 +412,12 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert("ifaces".into(), serde_json::json!(iface));
                         }
+                        crate::ft::apply_profile_peers(store, cn, &mut v, at);
                         profiles.push(v);
                     } else if field == "profile" {
-                        profile = update.value;
+                        let mut v = update.value;
+                        crate::ft::apply_profile_peers(store, cn, &mut v, at);
+                        profile = v;
                     } else if field == "ap_info" {
                         ap_info = update.value;
                     }
@@ -804,10 +814,60 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     }
                 }
             }
+            // 802.11r: every association report recomputes this client's
+            // floorplan neighbors and replaces the preprovisioned PMK-R1
+            // set on those APs. Controller-keyed BSSes need no neighbor keys.
+            if let Some(iface) = req.iface.as_deref() {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "iface".into() },
+                    serde_json::json!(iface),
+                    expires,
+                );
+                crate::ft::on_client_assoc(
+                    store,
+                    cn,
+                    iface,
+                    &req.mac,
+                    req.new_assoc,
+                    now_ms(),
+                );
+            }
             response(
                 "200 OK",
                 &serde_json::json!({"ok": true, "mac": req.mac, "owner": owner, "owner_epoch": owner_epoch, "m1_sent": m1_sent}),
             )
+        }
+        ("POST", "/v1/agent/bss") => {
+            // Agent reports every BSS netdev MAC after a profile apply, so
+            // the controller can build hostapd R0KH/R1KH FT peer lists.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: Vec<BssReport> = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let mut map = serde_json::Map::new();
+            for b in req {
+                if b.ifname.is_empty() || b.ifname.len() > 32
+                    || b.ifname.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                {
+                    continue;
+                }
+                let Ok(mac) = crate::ha::parse_mac(&b.mac) else {
+                    continue;
+                };
+                map.insert(b.ifname, serde_json::json!(crate::splitmac::mac_str(&mac)));
+            }
+            let count = map.len();
+            let now = now_ms();
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{cn}"), field: "bss_map".into() },
+                serde_json::Value::Object(map),
+                Some(now + 24 * 3600 * 1000),
+            );
+            crate::ft::recompute_for_ap(store, cn, now);
+            response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
         }
         ("POST", "/v1/agent/keyed") => {
             // Agent reports its controller-keyed BSSes (ifname → BSS MAC)
@@ -1977,4 +2037,77 @@ ap "ap1" {
         assert!(!json_body(&cand)["config"].as_str().unwrap().contains("psk-public"));
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn ft_peer_config_is_injected_into_desired_profiles() {
+        let store = StateStore::new("ft-api");
+        for (ap, ifname, mac) in [
+            ("ap1", "w2v5", "02:00:00:00:11:01"),
+            ("ap2", "w2v5", "02:00:00:00:11:02"),
+        ] {
+            store.set_local(
+                StateKey::UserField {
+                    client: format!("ap:{ap}"),
+                    field: "profile:default_radio0".into(),
+                },
+                serde_json::json!({
+                    "ifaces": "default_radio0",
+                    "ifname": ifname,
+                    "profile_name": "ft-psk",
+                    "ssid": "ft-ssid",
+                    "encryption": "psk2",
+                    "key": "k",
+                    "ft": true,
+                }),
+                None,
+            );
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+            let body = serde_json::json!([{"ifname": ifname, "mac": mac}]).to_string();
+            let resp = route(&store, "POST", "/v1/agent/bss", body.as_bytes(), false, Some(ap), None).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&resp));
+        }
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F1".into(),
+            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![
+                crate::rf::ApPlacement {
+                    ap: "ap1".into(), x: 5.0, y: 5.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap2".into(), x: 10.0, y: 5.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None,
+                },
+            ],
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let body = json_body(&desired);
+        let p = &body["profiles"][0];
+        assert_eq!(p["mobility_domain"], crate::ft::mobility_domain_hex("ft-ssid"));
+        assert_eq!(p["r0kh_id"], "ap1-w2v5");
+        assert_eq!(p["ft_iface"], "br100");
+        assert_eq!(p["r1kh"].as_array().unwrap().len(), 1);
+        assert!(p["r1kh"][0].as_str().unwrap().contains("02:00:00:00:11:02"));
+        // Association refreshes peer config state for the anchor and neighbor.
+        let assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:30", "vlan": 5, "band": "2g",
+            "iface": "w2v5", "authorized": false, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        assert!(store.get(
+            &StateKey::UserField { client: "ap:ap2".into(), field: "ft_peer:w2v5".into() },
+            now_ms(),
+        ).is_some());
+    }
+
 }

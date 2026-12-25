@@ -15,6 +15,7 @@ pub mod eap_relay;
 pub mod evpn;
 pub mod fleet;
 pub mod floorplan_import;
+pub mod ft;
 pub mod ha;
 pub mod metrics;
 pub mod proxy;
@@ -92,16 +93,17 @@ fn client_relevant_key(key: &StateKey) -> bool {
                 return true;
             }
             if client.starts_with("ap:") {
-                return matches!(field.as_str(), "endpoint" | "fleet" | "pair")
+                return matches!(field.as_str(), "endpoint" | "fleet" | "pair" | "bss_map")
                     || field.starts_with("profile:")
-                    || field.starts_with("bfd:");
+                    || field.starts_with("bfd:")
+                    || field.starts_with("ft_peer:");
             }
             let is_mac = client.split(':').count() == 6
                 && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
             is_mac
                 && matches!(
                     field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
+                    "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
                 )
         }
         StateKey::Pmk { .. } => false,

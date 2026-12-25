@@ -95,6 +95,10 @@ pub struct SsidProfileConfig {
     pub vlan: Option<u16>,
     /// Honor RADIUS Tunnel-Private-Group-ID (dynamic VLAN).
     pub dynamic_vlan: bool,
+    /// Enable 802.11r Fast BSS Transition (FT-EAP/FT-PSK/FT-SAE). The
+    /// controller distributes mobility domain/R0KH/R1KH peers so hostapd's
+    /// built-in FT RRB pushes PMK-R1 to floorplan neighbors.
+    pub ft: bool,
     /// Controller-keyed BSS: the central controller is the authenticator
     /// (PMK/PTK never reach the AP; requires the patched hostapd + mt76
     /// keyed lists and the M1/M3 builders in ptk.rs). Only valid for
@@ -638,13 +642,14 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
+    let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(false);
     let controller_keyed = node_field_bool(node, &["controller-keyed"])?.unwrap_or(false);
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
                 | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
-                | "controller-keyed" => {}
+                | "ft" | "ieee80211r" | "controller-keyed" => {}
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -665,6 +670,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
             radius_secret,
             vlan,
             dynamic_vlan,
+            ft,
             controller_keyed,
         },
     ))
@@ -1289,6 +1295,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if p.dynamic_vlan {
                 push_stmt_bool(&mut pc, "dynamic-vlan", true);
             }
+            if p.ft {
+                push_stmt_bool(&mut pc, "ft", true);
+            }
             n.set_children(pc);
             children.nodes_mut().push(n);
         }
@@ -1721,6 +1730,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if profile_cfg.dynamic_vlan { p.insert("dynamic_vlan".into(), serde_json::json!(true)); }
             if profile_cfg.controller_keyed {
                 p.insert("controller_keyed".into(), serde_json::json!(true));
+            }
+            if profile_cfg.ft {
+                p.insert("ft".into(), serde_json::json!(true));
             }
             if let Some(dev) = &binding.device { p.insert("device".into(), serde_json::json!(dev)); }
             if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
@@ -2529,6 +2541,54 @@ ap "a1" {
         assert_eq!(gre5["device"], "radio1");
         assert_eq!(gre5["band"], "5g");
         assert_eq!(gre5["bss_index"], 1);
+    }
+
+    #[test]
+    fn ft_profile_flag_resolves_and_renders_controller_coordination_fields() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+ssid-profiles {
+    ssid-profile "ft-psk" {
+        ssid "ft-ssid"
+        encryption "psk2"
+        key "k"
+        ft #true
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        radio "2g" {
+            ssid "ft-psk"
+        }
+    }
+}
+ap "ap1" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        assert!(fleet.ssid_profiles["ft-psk"].ft);
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("ft #true"), "{rendered}");
+        let store = Arc::new(StateStore::new("ft-fleet"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"}]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let prof = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: "profile:default_radio0".into(),
+                },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(prof["ft"], true);
     }
 
     #[test]

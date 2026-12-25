@@ -1,0 +1,662 @@
+//! 802.11r Fast BSS Transition neighbor coordination.
+//!
+//! Hostapd already implements the FT key hierarchy and the R0KH/R1KH remote
+//! request broker (RRB): on a full association the anchor AP derives PMK-R0
+//! and pushes per-target PMK-R1 keys to its configured R1KH peers, and a
+//! target AP can pull PMK-R1 from a configured R0KH. The controller therefore
+//! does not fork or patch hostapd for FT; it supplies each AP with:
+//! - a consistent mobility domain per SSID,
+//! - a unique R0KH-ID (`nas_identifier`) per BSS,
+//! - the shared RRB key,
+//! - the R0KH peer list (for pull) and the R1KH peer list (floorplan
+//!   neighbors for push),
+//! - the L2 interface (`ft_iface`, the overlay bridge) hostapd uses for RRB.
+//!
+//! Neighbor sets are recomputed from the floorplan (and the same-AP other
+//! radios) on every association and whenever an AP reports its BSS MAC map.
+//! Controller-keyed BSSes are handled centrally and need no AP-side FT keys.
+
+use crate::{StateKey, StateStore};
+use ring::digest;
+use std::collections::HashMap;
+
+fn hex_encode(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+/// Mobility domain: deterministic 4-byte ID shared by every AP serving the
+/// same SSID.
+pub fn mobility_domain(ssid: &str) -> [u8; 4] {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"wifictl-ft-mdid:");
+    ctx.update(ssid.as_bytes());
+    let d = ctx.finish();
+    [d.as_ref()[0], d.as_ref()[1], d.as_ref()[2], d.as_ref()[3]]
+}
+
+pub fn mobility_domain_hex(ssid: &str) -> String {
+    hex_encode(&mobility_domain(ssid))
+}
+
+/// Shared FT RRB protection key for an SSID (32 bytes, hex-encoded). Hostapd
+/// accepts a 64-hex-char key directly; every AP in the mobility domain gets
+/// the same value over the mTLS control channel.
+pub fn rrb_key_hex(ssid: &str) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"wifictl-ft-rrb-key:");
+    ctx.update(ssid.as_bytes());
+    hex_encode(ctx.finish().as_ref())
+}
+
+/// R0KH-ID (`nas_identifier`) for one BSS. Must be 1..=48 octets and unique
+/// per BSS (hostapd's recommendation).
+pub fn r0kh_id(ap_cn: &str, iface: &str) -> String {
+    let mut s = format!("{ap_cn}-{iface}");
+    if s.len() > 48 {
+        s.truncate(48);
+    }
+    s
+}
+
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut n = 0;
+    for p in s.split(':') {
+        if n >= 6 || p.len() != 2 {
+            return None;
+        }
+        out[n] = u8::from_str_radix(p, 16).ok()?;
+        n += 1;
+    }
+    (n == 6).then_some(out)
+}
+
+fn mac_str(m: &[u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        m[0], m[1], m[2], m[3], m[4], m[5]
+    )
+}
+
+#[derive(Clone, Debug)]
+struct ProfileInfo {
+    ssid: String,
+    profile_name: String,
+    tunnel_mode: String,
+    ft: bool,
+    controller_keyed: bool,
+}
+
+fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
+    let ssid = v.get("ssid")?.as_str()?.to_string();
+    Some(ProfileInfo {
+        ssid,
+        profile_name: v
+            .get("profile_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tunnel_mode: v
+            .get("tunnel_mode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ft: v.get("ft").and_then(|x| x.as_bool()).unwrap_or(false),
+        controller_keyed: v
+            .get("controller_keyed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+fn find_profile(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
+    let ap_key = format!("ap:{ap_cn}");
+    for u in store.snapshot(at) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        if client != &ap_key || !field.starts_with("profile:") {
+            continue;
+        }
+        let matches = u.value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+            || u.value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
+        if matches {
+            return profile_from_value(&u.value);
+        }
+    }
+    None
+}
+
+fn profiles_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(String, ProfileInfo)> {
+    let ap_key = format!("ap:{ap_cn}");
+    let mut out = Vec::new();
+    for u in store.snapshot(at) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        if client != &ap_key || !field.starts_with("profile:") {
+            continue;
+        }
+        let Some(iface) = u.value.get("ifname").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(p) = profile_from_value(&u.value) {
+            out.push((iface.to_string(), p));
+        }
+    }
+    out
+}
+
+fn bss_map_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> HashMap<String, [u8; 6]> {
+    let mut out = HashMap::new();
+    let key = StateKey::UserField {
+        client: format!("ap:{ap_cn}"),
+        field: "bss_map".into(),
+    };
+    if let Some(v) = store.get(&key, at) {
+        if let Some(obj) = v.as_object() {
+            for (ifname, mac) in obj {
+                if let Some(m) = mac.as_str().and_then(parse_mac) {
+                    out.insert(ifname.clone(), m);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn same_profile(a: &ProfileInfo, b: &ProfileInfo) -> bool {
+    if !a.profile_name.is_empty() && !b.profile_name.is_empty() {
+        a.profile_name == b.profile_name
+    } else {
+        a.ssid == b.ssid
+    }
+}
+
+fn floor_number(fp: &crate::rf::Floorplan) -> f64 {
+    let digits: String = fp
+        .floor
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(0.0)
+}
+
+/// Load AP positions from floorplan placements, with fleet floor/position as
+/// fallback (same rule as the RF/UI planner).
+fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f64, f64)> {
+    let floors = crate::rf::load_floorplans(store, at);
+    let floor_z: HashMap<String, f64> = floors
+        .iter()
+        .map(|f| {
+            (
+                f.floor.clone(),
+                f.z_m.unwrap_or_else(|| floor_number(f) * 3.6),
+            )
+        })
+        .collect();
+    let mut out = HashMap::new();
+    for fp in &floors {
+        let z = floor_z.get(&fp.floor).copied().unwrap_or(0.0);
+        for p in &fp.ap_placements {
+            out.insert(p.ap.clone(), (fp.floor.clone(), p.x, p.y, z));
+        }
+    }
+    for u in store.snapshot(at) {
+        let StateKey::UserField { client, field } = &u.key else {
+            continue;
+        };
+        let Some(ap) = client.strip_prefix("ap:") else {
+            continue;
+        };
+        if field != "fleet" || out.contains_key(ap) {
+            continue;
+        }
+        let floor = u.value.get("floor").and_then(|v| v.as_str()).unwrap_or("");
+        if floor.is_empty() {
+            continue;
+        }
+        let pos = u.value.get("position").and_then(|v| v.as_str()).unwrap_or("");
+        let parts: Vec<&str> = pos
+            .split(|c: char| c == ',' || c == ' ')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) else {
+            continue;
+        };
+        let z = floor_z
+            .get(floor)
+            .copied()
+            .unwrap_or_else(|| floor.parse::<f64>().unwrap_or(0.0) * 3.6);
+        out.insert(ap.to_string(), (floor.to_string(), x, y, z));
+    }
+    out
+}
+
+fn are_neighbors(a: &(String, f64, f64, f64), b: &(String, f64, f64, f64)) -> bool {
+    let dx = a.1 - b.1;
+    let dy = a.2 - b.2;
+    let dxy = (dx * dx + dy * dy).sqrt();
+    let dz = (a.3 - b.3).abs();
+    if dz < 1.0 {
+        dxy <= 20.0
+    } else if dz <= 4.5 {
+        dxy <= 10.0
+    } else {
+        false
+    }
+}
+
+/// Floorplan neighbors of an AP (excluding itself), matching the RF planner's
+/// neighbor rule (same floor <=20 m, adjacent floor <=10 m).
+pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
+    let pos = ap_positions(store, at);
+    let Some(anchor) = pos.get(ap_cn) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, p) in &pos {
+        if name == ap_cn {
+            continue;
+        }
+        if are_neighbors(anchor, p) {
+            out.push(name.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn set_if_changed(
+    store: &StateStore,
+    key: StateKey,
+    value: serde_json::Value,
+    expires: Option<u64>,
+    at: u64,
+) {
+    if store.get(&key, at).as_ref() == Some(&value) {
+        return;
+    }
+    store.set_local(key, value, expires);
+}
+
+/// Build the hostapd FT peer configuration for one BSS, or None when the
+/// profile is not FT-enabled / is controller-keyed.
+pub fn ft_peer_config(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<serde_json::Value> {
+    let profile = find_profile(store, ap_cn, iface, at)?;
+    if !profile.ft || profile.controller_keyed {
+        return None;
+    }
+    let md = mobility_domain_hex(&profile.ssid);
+    let key = rrb_key_hex(&profile.ssid);
+    let self_r0 = r0kh_id(ap_cn, iface);
+    let neighbors = neighbor_aps(store, ap_cn, at);
+    let neighbor_set: std::collections::HashSet<&str> =
+        neighbors.iter().map(|s| s.as_str()).collect();
+
+    let mut r0kh: Vec<String> = Vec::new();
+    let mut r1kh: Vec<String> = Vec::new();
+    let mut all_aps: Vec<String> = Vec::new();
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
+                if let Some(ap) = client.strip_prefix("ap:") {
+                    all_aps.push(ap.to_string());
+                }
+            }
+        }
+    }
+    all_aps.sort();
+    all_aps.dedup();
+    for peer_ap in all_aps {
+        let map = bss_map_for_ap(store, &peer_ap, at);
+        for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
+            if !peer_prof.ft || peer_prof.controller_keyed || !same_profile(&profile, &peer_prof) {
+                continue;
+            }
+            let Some(bssid) = map.get(&peer_iface).copied() else {
+                continue;
+            };
+            let bstr = mac_str(&bssid);
+            if peer_ap == ap_cn && peer_iface == iface {
+                continue;
+            }
+            // Every BSS in the mobility domain is a potential R0KH for pull.
+            r0kh.push(format!(
+                "{bstr} {} {key}",
+                r0kh_id(&peer_ap, &peer_iface)
+            ));
+            // Push targets: floorplan neighbors plus other radios on this AP.
+            if neighbor_set.contains(peer_ap.as_str()) || peer_ap == ap_cn {
+                // hostapd defaults r1_key_holder to the BSS own address.
+                r1kh.push(format!("{bstr} {bstr} {key}"));
+            }
+        }
+    }
+    r0kh.sort();
+    r1kh.sort();
+    let ft_iface = if profile.tunnel_mode == "local_breakout" {
+        "br-lan"
+    } else {
+        "br100"
+    };
+    Some(serde_json::json!({
+        "mobility_domain": md,
+        "r0kh_id": self_r0,
+        "rrb_key": key,
+        "ft_iface": ft_iface,
+        "r0kh": r0kh,
+        "r1kh": r1kh,
+    }))
+}
+
+/// Insert the current FT peer configuration into a resolved desired-state
+/// profile object. Non-FT and controller-keyed profiles get no FT fields.
+pub fn apply_profile_peers(
+    store: &StateStore,
+    ap_cn: &str,
+    profile: &mut serde_json::Value,
+    at: u64,
+) {
+    let Some(obj) = profile.as_object_mut() else {
+        return;
+    };
+    let iface = obj.get("ifname").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let cfg = if iface.is_empty() {
+        None
+    } else {
+        ft_peer_config(store, ap_cn, &iface, at)
+    };
+    match cfg {
+        Some(cfg) => {
+            for field in ["mobility_domain", "r0kh_id", "rrb_key", "ft_iface", "r0kh", "r1kh"] {
+                if let Some(v) = cfg.get(field) {
+                    obj.insert(field.to_string(), v.clone());
+                }
+            }
+        }
+        None => {
+            for field in ["mobility_domain", "r0kh_id", "rrb_key", "ft_iface", "r0kh", "r1kh"] {
+                obj.remove(field);
+            }
+        }
+    }
+}
+
+/// Recompute and store the peer configuration for all FT profiles of an AP.
+/// Returns true if any stored value changed.
+pub fn refresh_peers_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> bool {
+    let mut changed = false;
+    let profiles = profiles_for_ap(store, ap_cn, at);
+    let mut expected_fields = std::collections::HashSet::new();
+    for (iface, _) in &profiles {
+        expected_fields.insert(format!("ft_peer:{iface}"));
+    }
+    for (iface, _) in &profiles {
+        let key = StateKey::UserField {
+            client: format!("ap:{ap_cn}"),
+            field: format!("ft_peer:{iface}"),
+        };
+        match ft_peer_config(store, ap_cn, iface, at) {
+            Some(cfg) => {
+                let prev = store.get(&key, at);
+                if prev.as_ref() != Some(&cfg) {
+                    changed = true;
+                    store.set_local(key, cfg, Some(at + 24 * 3600 * 1000));
+                }
+            }
+            None => {
+                if store.get(&key, at).is_some() {
+                    changed = true;
+                    store.set_local(key, serde_json::Value::Null, Some(at));
+                }
+            }
+        }
+    }
+    // Drop stale ft_peer fields (profile removed / iface renamed).
+    let stale: Vec<StateKey> = store
+        .snapshot(at)
+        .into_iter()
+        .filter_map(|u| match u.key {
+            StateKey::UserField { client, field }
+                if client == format!("ap:{ap_cn}")
+                    && field.starts_with("ft_peer:")
+                    && !expected_fields.contains(&field) =>
+            {
+                Some(StateKey::UserField { client, field })
+            }
+            _ => None,
+        })
+        .collect();
+    for key in stale {
+        changed = true;
+        store.set_local(key, serde_json::Value::Null, Some(at));
+    }
+    changed
+}
+
+/// Called on every association report: reevaluate the anchor AP's floorplan
+/// neighbors and refresh the RRB peer configuration on the anchor and its
+/// neighbors (hostapd pushes PMK-R1 to the configured R1KH list on 4WH).
+pub fn on_client_assoc(
+    store: &StateStore,
+    ap_cn: &str,
+    _iface: &str,
+    _client_s: &str,
+    _new_assoc: bool,
+    at: u64,
+) {
+    let mut aps = vec![ap_cn.to_string()];
+    aps.extend(neighbor_aps(store, ap_cn, at));
+    for ap in aps {
+        refresh_peers_for_ap(store, &ap, at);
+    }
+}
+
+/// Recompute peers for an AP and its floorplan neighbors after its BSS MAC
+/// map changes.
+pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
+    on_client_assoc(store, ap_cn, "", "", false, at);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> StateStore {
+        StateStore::new("ft-test")
+    }
+
+    fn profile(store: &StateStore, ap: &str, iface: &str, ssid: &str, enc: &str, ft: bool, keyed: bool) {
+        store.set_local(
+            StateKey::UserField {
+                client: format!("ap:{ap}"),
+                field: format!("profile:default_{iface}"),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": iface,
+                "profile_name": ssid,
+                "ssid": ssid,
+                "encryption": enc,
+                "key": "k",
+                "ft": ft,
+                "controller_keyed": keyed,
+            }),
+            None,
+        );
+    }
+
+    fn bss(store: &StateStore, ap: &str, iface: &str, mac: &str) {
+        let key = StateKey::UserField {
+            client: format!("ap:{ap}"),
+            field: "bss_map".into(),
+        };
+        let mut map = store
+            .get(&key, crate::now_ms())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        map.insert(iface.into(), serde_json::json!(mac));
+        store.set_local(key, serde_json::Value::Object(map), None);
+    }
+
+    fn place(store: &StateStore, floor: &str, z: f64, ap: &str, x: f64, y: f64) {
+        let fp_key = crate::rf::floorplan_key(floor);
+        let mut fp = store
+            .get(&fp_key, crate::now_ms())
+            .and_then(|v| serde_json::from_value::<crate::rf::Floorplan>(v).ok())
+            .unwrap_or(crate::rf::Floorplan {
+                floor: floor.into(),
+                site: "s".into(),
+                holes: vec![],
+                name: floor.into(),
+                width_m: 100.0,
+                height_m: 100.0,
+                image_svg: None,
+                scale_m_per_unit: 1.0,
+                scale_source: String::new(),
+                scale_confidence: 1.0,
+                walls: vec![],
+                ap_placements: vec![],
+                default_wall_profile: None,
+                default_wall_attenuation_db: 3.0,
+                floor_attenuation_db: 12.0,
+                z_m: Some(z),
+            });
+        fp.ap_placements.push(crate::rf::ApPlacement {
+            ap: ap.into(),
+            x,
+            y,
+            height_m: 3.0,
+            facing_deg: None,
+            azimuth_deg: None,
+            elevation_deg: None,
+            tx_power_dbm: None,
+            antenna_gain_dbi: None,
+        });
+        crate::rf::save_floorplan(store, &fp).unwrap();
+    }
+
+    #[test]
+    fn ft_ids_and_rrb_key_are_deterministic() {
+        assert_eq!(mobility_domain_hex("s"), mobility_domain_hex("s"));
+        assert_ne!(mobility_domain_hex("s1"), mobility_domain_hex("s2"));
+        assert_eq!(rrb_key_hex("s").len(), 64);
+        assert_eq!(rrb_key_hex("s"), rrb_key_hex("s"));
+        assert_ne!(rrb_key_hex("s1"), rrb_key_hex("s2"));
+        assert_eq!(r0kh_id("ap1", "w2v5"), "ap1-w2v5");
+        assert_ne!(r0kh_id("ap1", "w2v5"), r0kh_id("ap1", "w5v5"));
+    }
+
+    #[test]
+    fn peer_config_targets_floorplan_neighbors_only() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "psk2", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "psk2", true, false);
+        profile(&s, "ap3", "w2v5", "ssid", "psk2", true, false);
+        profile(&s, "far", "w2v5", "ssid", "psk2", true, false);
+        profile(&s, "otherssid", "w2v5", "other", "psk2", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:01:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:01:02");
+        bss(&s, "ap3", "w2v5", "02:00:00:00:01:03");
+        bss(&s, "far", "w2v5", "02:00:00:00:01:04");
+        bss(&s, "otherssid", "w2v5", "02:00:00:00:01:05");
+        place(&s, "1", 0.0, "ap1", 10.0, 10.0);
+        place(&s, "1", 0.0, "ap2", 16.0, 10.0);
+        place(&s, "1", 0.0, "ap3", 4.0, 10.0);
+        place(&s, "1", 0.0, "far", 70.0, 10.0);
+        place(&s, "1", 0.0, "otherssid", 12.0, 10.0);
+        // Seed fleet entries so the AP list is known.
+        for ap in ["ap1", "ap2", "ap3", "far", "otherssid"] {
+            s.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        let now = crate::now_ms();
+        let cfg = ft_peer_config(&s, "ap1", "w2v5", now).expect("ft config");
+        assert_eq!(cfg["mobility_domain"], mobility_domain_hex("ssid"));
+        assert_eq!(cfg["r0kh_id"], "ap1-w2v5");
+        assert_eq!(cfg["rrb_key"], rrb_key_hex("ssid"));
+        let r1 = cfg["r1kh"].as_array().unwrap();
+        assert_eq!(r1.len(), 2, "r1kh must be ap2+ap3 neighbors: {cfg}");
+        assert!(r1.iter().any(|x| x.as_str().unwrap().contains("02:00:00:00:01:02")));
+        assert!(r1.iter().any(|x| x.as_str().unwrap().contains("02:00:00:00:01:03")));
+        assert!(!r1.iter().any(|x| x.as_str().unwrap().contains("01:04")),
+            "far AP is not a neighbor");
+        assert!(!r1.iter().any(|x| x.as_str().unwrap().contains("01:05")),
+            "different SSID must not be an FT peer");
+        let r0 = cfg["r0kh"].as_array().unwrap();
+        assert!(r0.len() >= 3, "r0kh list covers all same-SSID BSSes: {cfg}");
+        assert!(r0.iter().any(|x| x.as_str().unwrap().contains("02:00:00:00:01:04")));
+        assert!(!r0.iter().any(|x| x.as_str().unwrap().contains("01:05")));
+    }
+
+    #[test]
+    fn controller_keyed_and_non_ft_profiles_get_no_peer_config() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "psk2", true, true);
+        profile(&s, "ap1b", "w5v5", "ssid2", "psk2", false, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:02:01");
+        bss(&s, "ap1b", "w5v5", "02:00:00:00:02:02");
+        assert!(ft_peer_config(&s, "ap1", "w2v5", crate::now_ms()).is_none());
+        assert!(ft_peer_config(&s, "ap1b", "w5v5", crate::now_ms()).is_none());
+    }
+
+    #[test]
+    fn association_refreshes_peer_config_state() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "sae", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "sae", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:03:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:03:02");
+        place(&s, "1", 0.0, "ap1", 1.0, 1.0);
+        place(&s, "1", 0.0, "ap2", 2.0, 1.0);
+        for ap in ["ap1", "ap2"] {
+            s.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        let now = crate::now_ms();
+        on_client_assoc(&s, "ap1", "w2v5", "02:00:00:00:00:30", true, now);
+        let v = s
+            .get(
+                &StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: "ft_peer:w2v5".into(),
+                },
+                now,
+            )
+            .expect("anchor ft_peer state refreshed on association");
+        assert!(v["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("03:02")));
+        assert!(s
+            .get(
+                &StateKey::UserField {
+                    client: "ap:ap2".into(),
+                    field: "ft_peer:w2v5".into(),
+                },
+                now,
+            )
+            .is_some(),
+            "neighbor peer config also refreshed");
+    }
+}
