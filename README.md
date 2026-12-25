@@ -121,9 +121,12 @@ collector; no heavyweight agent stack or runtime is required on the AP.
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
   Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
   are not yet implemented end-to-end.
-- **Captive portal and advanced client policy:** guest/captive portals, OWE,
-  PPSK, dynamic VLAN/role assignment, ACLs, QoS and per-client rate limits.
-  Hotspot 2.0 / Passpoint (ANQP, interworking) is out of scope; the one
+- **Captive portal and advanced client policy:** guest/captive portals, OWE
+  (enhanced open), PPSK, dynamic VLAN/role assignment, ACLs, QoS and
+  per-client rate limits. Open/unencrypted (none) SSIDs are likewise not yet
+  supported in the raw split-MAC path — the tunnel modes assume WPA2/WPA3
+  pairwise keys for the CCMP data path. Hotspot 2.0 / Passpoint (ANQP,
+  interworking) is out of scope; the one
   802.11u behaviour we rely on — DGAF-style multicast restriction so clients
   do not drown in neighbour-network chatter — is already handled by the AP
   data plane (BUM suppression) and the agent/controller RA and DHCP proxies.
