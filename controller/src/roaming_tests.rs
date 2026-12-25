@@ -1071,3 +1071,60 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     assert_eq!(resp["pmksa"]["pmkid"], hex(&want_ft));
     assert_eq!(resp["pmksa"]["akmp"], WPA_KEY_MGMT_FT_IEEE8021X);
 }
+
+
+#[tokio::test]
+async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
+    let store = StateStore::new("roam-scale");
+    set_profile(&store, AP1, "wpa2", "", false, true, false);
+    set_profile(&store, AP2, "wpa2", "", false, true, false);
+    place_aps(&store);
+    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(&BSSID2) }]);
+    call(&store, AP2, "POST", "/v1/agent/bss", &bss_body).await;
+    let pmk = [0x44u8; 32];
+    store.set_local(
+        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        json!({"pmk": hex(&pmk), "msk": ""}),
+        None,
+    );
+    // Simulate fleet-scale client state plus many PMK records.
+    for i in 0..20_000u32 {
+        let mac = format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}",
+            (i >> 24) as u8, (i >> 16) as u8, (i >> 8) as u8, i as u8);
+        store.set_local(
+            StateKey::UserField { client: mac.clone(), field: "last_seen".into() },
+            json!(i),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac, field: "ipv4".into() },
+            json!("10.0.0.1"),
+            None,
+        );
+    }
+    for i in 0..5_000u32 {
+        let mac = format!("02:01:{:02x}:{:02x}:{:02x}:{:02x}",
+            (i >> 24) as u8, (i >> 16) as u8, (i >> 8) as u8, i as u8);
+        store.set_local(
+            StateKey::Pmk { client: mac, pmkid: format!("ssid-{i}") },
+            json!({"pmk": hex(&pmk), "msk": ""}),
+            None,
+        );
+    }
+    let body = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let t0 = std::time::Instant::now();
+    let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
+    let elapsed = t0.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(5),
+            "fleet-scale on-demand lookup took {:?}, want <5ms", elapsed);
+    assert_eq!(resp["pmksa"]["pmk"], hex(&pmk));
+    // Unknown client still takes the client-only PMK index path, not a full
+    // state snapshot.
+    let body_unknown = json!({ "mac": "02:00:00:00:00:99", "iface": IFACE });
+    let t0 = std::time::Instant::now();
+    let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body_unknown).await;
+    let elapsed = t0.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(5),
+            "fleet-scale unknown-client lookup took {:?}, want <5ms", elapsed);
+    assert!(resp["pmksa"].is_null());
+}

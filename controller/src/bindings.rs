@@ -1023,6 +1023,7 @@ fn emulated_agent_raw_frame_roaming_tests_cover_ft_and_okc() {
         "non_keyed_roam_for_mode",
         "neighbor_key_distribution_is_limited_to_floorplan_neighbors",
         "on_demand_pmksa_fetch_is_target_bound_and_under_5ms",
+        "on_demand_lookup_stays_under_5ms_at_fleet_scale",
         "raw_uplink_eapol",
         "take_injected_eapol",
         "\"/v1/agent/tk\"",

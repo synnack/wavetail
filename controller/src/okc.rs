@@ -103,17 +103,12 @@ fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option
         }
     }
     let mut best: Option<(crate::Version, Vec<u8>)> = None;
-    for u in store.snapshot(at) {
-        if let StateKey::Pmk { client, .. } = &u.key {
-            if client != client_s {
-                continue;
-            }
-            if let Some(pmk) = u.value.get("pmk").and_then(|x| x.as_str()).and_then(hex_decode) {
-                if pmk.len() == 32 {
-                    let newer = best.as_ref().map(|(v, _)| u.version > *v).unwrap_or(true);
-                    if newer {
-                        best = Some((u.version.clone(), pmk));
-                    }
+    for u in store.pmk_updates_for_client(client_s, at) {
+        if let Some(pmk) = u.value.get("pmk").and_then(|x| x.as_str()).and_then(hex_decode) {
+            if pmk.len() == 32 {
+                let newer = best.as_ref().map(|(v, _)| u.version > *v).unwrap_or(true);
+                if newer {
+                    best = Some((u.version.clone(), pmk));
                 }
             }
         }

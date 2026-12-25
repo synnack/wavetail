@@ -139,37 +139,23 @@ pub(crate) fn profile_for(store: &StateStore, ap_cn: &str, iface: &str, at: u64)
 }
 
 fn find_profile(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
-    let ap_key = format!("ap:{ap_cn}");
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
-            continue;
-        };
-        if client != &ap_key || !field.starts_with("profile:") {
-            continue;
-        }
-        let matches = u.value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
-            || u.value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
+        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
         if matches {
-            return profile_from_value(&u.value);
+            return profile_from_value(&value);
         }
     }
     None
 }
 
 fn profiles_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(String, ProfileInfo)> {
-    let ap_key = format!("ap:{ap_cn}");
     let mut out = Vec::new();
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
+        let Some(iface) = value.get("ifname").and_then(|v| v.as_str()) else {
             continue;
         };
-        if client != &ap_key || !field.starts_with("profile:") {
-            continue;
-        }
-        let Some(iface) = u.value.get("ifname").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if let Some(p) = profile_from_value(&u.value) {
+        if let Some(p) = profile_from_value(&value) {
             out.push((iface.to_string(), p));
         }
     }
@@ -351,18 +337,7 @@ pub(crate) fn okc_targets(
     let neighbors = neighbor_aps(store, ap_cn, at);
     let neighbor_set: std::collections::HashSet<&str> =
         neighbors.iter().map(|s| s.as_str()).collect();
-    let mut all_aps: Vec<String> = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client, field } = &u.key {
-            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
-                if let Some(ap) = client.strip_prefix("ap:") {
-                    all_aps.push(ap.to_string());
-                }
-            }
-        }
-    }
-    all_aps.sort();
-    all_aps.dedup();
+    let all_aps = store.ap_names();
     let mut targets = Vec::new();
     for peer_ap in all_aps {
         if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
@@ -401,18 +376,7 @@ pub(crate) fn keyed_targets(
     let neighbors = neighbor_aps(store, ap_cn, at);
     let neighbor_set: std::collections::HashSet<&str> =
         neighbors.iter().map(|s| s.as_str()).collect();
-    let mut all_aps: Vec<String> = Vec::new();
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client, field } = &u.key {
-            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
-                if let Some(ap) = client.strip_prefix("ap:") {
-                    all_aps.push(ap.to_string());
-                }
-            }
-        }
-    }
-    all_aps.sort();
-    all_aps.dedup();
+    let all_aps = store.ap_names();
     let mut targets = Vec::new();
     for peer_ap in all_aps {
         if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {

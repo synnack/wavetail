@@ -4853,24 +4853,19 @@ fn lookup_radius_pmk(
         }
     }
     let mut best: Option<(crate::Version, [u8; 32])> = None;
-    for update in store.snapshot(at_ms) {
-        if let StateKey::Pmk { client: c, .. } = &update.key {
-            if c != client {
-                continue;
-            }
-            if let Some(pmk) = update
-                .value
-                .get("pmk")
-                .and_then(|p| p.as_str())
-                .and_then(parse_pmk_hex)
-            {
-                let newer = best
-                    .as_ref()
-                    .map(|(v, _)| update.version > *v)
-                    .unwrap_or(true);
-                if newer {
-                    best = Some((update.version.clone(), pmk));
-                }
+    for update in store.pmk_updates_for_client(client, at_ms) {
+        if let Some(pmk) = update
+            .value
+            .get("pmk")
+            .and_then(|p| p.as_str())
+            .and_then(parse_pmk_hex)
+        {
+            let newer = best
+                .as_ref()
+                .map(|(v, _)| update.version > *v)
+                .unwrap_or(true);
+            if newer {
+                best = Some((update.version.clone(), pmk));
             }
         }
     }

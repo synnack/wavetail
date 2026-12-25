@@ -128,6 +128,11 @@ pub struct StateStore {
     /// rekey/reassociation instead of serving the previous session's TK.
     tk_mutation_seq: AtomicU64,
     client_entries: DashMap<StateKey, StoredValue>,
+    /// Index of AP-scoped fields (profiles/bss maps/PMKSA lists) so key
+    /// lookups on the roaming fast path do not scan all client state.
+    ap_entries: DashMap<StateKey, StoredValue>,
+    /// Index of PMK records for client-only fallback lookup at fleet scale.
+    pmk_entries: DashMap<StateKey, StoredValue>,
 }
 
 impl StateStore {
@@ -142,6 +147,8 @@ impl StateStore {
             client_mutation_seq: AtomicU64::new(0),
             tk_mutation_seq: AtomicU64::new(0),
             client_entries: DashMap::new(),
+            ap_entries: DashMap::new(),
+            pmk_entries: DashMap::new(),
         }
     }
 
@@ -208,6 +215,28 @@ impl StateStore {
                 );
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
+            if let StateKey::UserField { client, .. } = &update.key {
+                if client.starts_with("ap:") {
+                    self.ap_entries.insert(
+                        update.key.clone(),
+                        StoredValue {
+                            value: update.value.clone(),
+                            version: update.version.clone(),
+                            expires_at_ms: update.expires_at_ms,
+                        },
+                    );
+                }
+            }
+            if matches!(&update.key, StateKey::Pmk { .. }) {
+                self.pmk_entries.insert(
+                    update.key.clone(),
+                    StoredValue {
+                        value: update.value.clone(),
+                        version: update.version.clone(),
+                        expires_at_ms: update.expires_at_ms,
+                    },
+                );
+            }
         }
         should_apply
     }
@@ -255,6 +284,72 @@ impl StateStore {
         })
     }
 
+    /// AP-scoped user fields with a given prefix (profiles, bss_map, etc).
+    pub fn ap_user_fields(
+        &self,
+        ap_cn: &str,
+        field_prefix: &str,
+        at_ms: u64,
+    ) -> Vec<(String, serde_json::Value)> {
+        let want = format!("ap:{ap_cn}");
+        let mut out = Vec::new();
+        for entry in self.ap_entries.iter() {
+            let StateKey::UserField { client, field } = entry.key() else {
+                continue;
+            };
+            if client != &want || !field.starts_with(field_prefix) {
+                continue;
+            }
+            if let Some(exp) = entry.expires_at_ms {
+                if exp <= at_ms {
+                    continue;
+                }
+            }
+            out.push((field.clone(), entry.value.clone()));
+        }
+        out
+    }
+
+    /// Distinct AP names present in AP-scoped state.
+    pub fn ap_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in self.ap_entries.iter() {
+            if let StateKey::UserField { client, .. } = entry.key() {
+                if let Some(ap) = client.strip_prefix("ap:") {
+                    out.push(ap.to_string());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// PMK records for one client (fallback lookup without scanning all state).
+    pub fn pmk_updates_for_client(&self, client: &str, at_ms: u64) -> Vec<StateUpdate> {
+        let mut out = Vec::new();
+        for entry in self.pmk_entries.iter() {
+            let StateKey::Pmk { client: c, .. } = entry.key() else {
+                continue;
+            };
+            if c != client {
+                continue;
+            }
+            if let Some(exp) = entry.expires_at_ms {
+                if exp <= at_ms {
+                    continue;
+                }
+            }
+            out.push(StateUpdate {
+                key: entry.key().clone(),
+                value: entry.value.clone(),
+                version: entry.version.clone(),
+                expires_at_ms: entry.expires_at_ms,
+            });
+        }
+        out
+    }
+
     /// Snapshot only client/proxy/AP relevant entries. This keeps the proxy
     /// slow path off the full telemetry/PMK state map at fleet scale.
     pub fn client_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
@@ -285,6 +380,8 @@ impl StateStore {
             .collect();
         for k in &keys {
             self.map.remove(k);
+            self.ap_entries.remove(k);
+            self.pmk_entries.remove(k);
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -339,6 +436,8 @@ impl StateStore {
             .collect();
         for k in &keys {
             self.map.remove(k);
+            self.ap_entries.remove(k);
+            self.pmk_entries.remove(k);
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
