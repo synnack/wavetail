@@ -121,17 +121,29 @@ collector; no heavyweight agent stack or runtime is required on the AP.
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
   Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
   are not yet implemented end-to-end.
-- **Captive portal and advanced policy:** guest/captive portals, Passpoint/
-  Hotspot 2.0, OWE, PPSK, dynamic VLAN/role assignment, ACLs, QoS/rate limits
-  and per-client bandwidth policy.
-- **WIDS/WIPS and spectrum analysis:** rogue/evil-twin/deauth detection and
-  dedicated spectrum monitoring; serving APs do not perform continuous
-  off-channel scans.
+- **Captive portal and advanced client policy:** guest/captive portals, OWE,
+  PPSK, dynamic VLAN/role assignment, ACLs, QoS and per-client rate limits.
+  Hotspot 2.0 / Passpoint (ANQP, interworking) is out of scope; the one
+  802.11u behaviour we rely on — DGAF-style multicast restriction so clients
+  do not drown in neighbour-network chatter — is already handled by the AP
+  data plane (BUM suppression) and the agent/controller RA and DHCP proxies.
+- **Router functions:** the controller does not create uplink/WAN interfaces
+  and is not the L3 gateway for client subnets — no inter-VLAN routing;
+  default gateways and routing stay with the existing wired router. AP uplink
+  interfaces are likewise not provisioned; bootstrap assumes the wired side
+  already reaches the controllers.
+- **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection
+  and dedicated spectrum monitoring add little at the target scale, and
+  serving APs do not perform continuous off-channel scans. Probe/telemetry
+  visibility covers the operational basics.
 - **Client positioning and closed-loop tuning:** client beacon-report
   positioning and autonomous, event-driven live TX-power tuning; the RF planner
   currently produces reviewed plans rather than unattended changes.
+- **On-demand packet capture:** temporary, targeted capture for incident
+  debugging is a to-do; continuous traffic mirroring is not planned.
 - **Traffic visibility:** DPI/application classification is intentionally out
-  of scope; NetFlow/IPFIX/SNMP and packet capture tooling are not designed yet.
+  of scope. NetFlow/IPFIX and SNMP export will not be supported — flow
+  accounting belongs to the wired infrastructure that carries the traffic.
 - **Northbound automation API:** a complete external API, webhooks and
   third-party integrations beyond the current admin API/CLI.
 - **Zero-touch provisioning and upgrades:** automated AP replacement/ZTP,
@@ -139,9 +151,20 @@ collector; no heavyweight agent stack or runtime is required on the AP.
   OpenWrt conversion and recovery remain manual/serial/TFTP work.
 - **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
   tunneled/IPsec throughput; the current controller data plane is CPU-bound.
-- **Large clusters and tenancy:** more than two controllers, multi-tenancy and
-  cross-site central management.
-- **Long-term external retention:** shipping telemetry/logs to external
-  ClickHouse or S3-compatible storage beyond the local controller disk budget.
-- **Certificate-based IPsec IKE authentication:** the lab uses IKEv2 PSK;
-  certificate-based IKE auth and rotation remain to be finished.
+- **More than two controllers:** untested. The BGP/EVPN control plane would
+  mesh fine, but the split-MAC tunnel offload currently has exactly two peer
+  slots, so >2-controller fleets need dataplane work first.
+- **Multi-site on one controller pair:** out of scope. The config model has
+  sites, but one deployment is one trust and blast-radius domain; running
+  unrelated sites on a shared controller pair couples their failure domains
+  for little gain. A separate management plane above controller pairs
+  (multi-site planning, pooled long-term retention, fleet-wide orchestration)
+  is a possible future project — not designed, and deliberately kept out of
+  the controller itself.
+- **Long-term external retention:** on-box ClickHouse retention is bounded by
+  design; longer-term/archival retention is delegated to the existing
+  syslog-TLS forwarder and the Prometheus `/metrics` endpoint feeding external
+  storage. A bulk historical export to ClickHouse/S3 is not planned.
+- **Certificate-based IPsec IKE authentication:** certificate IKEv2 was
+  implemented once and reverted (`532709c` → `aa688df`); deployment uses PSK
+  with per-deployment secrets. Certificate auth plus rotation is future work.
