@@ -112,7 +112,7 @@ const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile",
 const SITE_PROPS: &[&str] = &["name", "country"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
-    "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "controller-keyed",
+    "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
 ];
 const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
@@ -615,7 +615,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",
             "okc" => "Enable Opportunistic Key Caching (PMKSA distribution to neighbor APs)",
-            "controller-keyed" => "Controller owns EAP and 4-way handshake keys",
+            "client-isolation" => "Block direct client-to-client traffic inside this BSS",
             "htmode" => "HT/VHT/HE/EHT mode and channel width (e.g. HE80)",
             "channel" => "Primary channel number",
             "channel-width" => "Channel width in MHz (20/40/80/160/320)",

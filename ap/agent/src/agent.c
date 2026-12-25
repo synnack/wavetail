@@ -3310,6 +3310,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
 		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
+		bool client_isolation = json_get_bool_or(pf, "client_isolation", false);
 		bool ft = json_get_bool_or(pf, "ft", false);
 		bool okc = json_get_bool_or(pf, "okc", false);
 		const char *ft_md = json_get_string(pf, "mobility_domain");
@@ -3453,21 +3454,29 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (tm && !strcmp(tm, "local_breakout")) {
 			snprintf(cmd, sizeof(cmd),
 				"uci set wireless.%s.network='lan'; "
-				"uci set wireless.%s.isolate='1'; "
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
 				"uci -q delete wireless.%s.hs20; "
 				"uci -q delete wireless.%s.disable_dgaf",
-				sec, sec, sec, sec, sec, sec);
+				sec, sec, sec, sec, sec);
 		} else {
 			snprintf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.network; "
-				"uci -q delete wireless.%s.isolate; "
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
 				"uci -q delete wireless.%s.hs20; "
 				"uci -q delete wireless.%s.disable_dgaf",
-				sec, sec, sec, sec, sec, sec);
+				sec, sec, sec, sec, sec);
+		}
+		(void)system(cmd);
+		/* Client isolation is an explicit profile property, independent
+		 * of tunnel mode: off unless requested. */
+		if (client_isolation) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.isolate='1'", sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.isolate", sec);
 		}
 		(void)system(cmd);
 		/* Clear any RADIUS/DAS options a previous profile on this slot

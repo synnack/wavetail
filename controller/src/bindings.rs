@@ -412,7 +412,10 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("delete wireless.%s.hs20"), "stale hostapd HS20 config cleanup missing");
     assert!(src.contains("delete wireless.%s.disable_dgaf"), "stale hostapd DGAF conversion cleanup missing");
     assert!(src.contains("set wireless.%s.network='lan'"), "local breakout bridge network missing");
-    assert!(src.contains("set wireless.%s.isolate='1'"), "local breakout hostapd isolate required for hairpin");
+    assert!(src.contains("client_isolation") &&
+            src.contains("set wireless.%s.isolate='1'") &&
+            src.contains("delete wireless.%s.isolate"),
+            "client isolation must be an explicit, uniform profile option");
     assert!(src.contains("lb_proxy_tick();"), "local breakout ARP/ND proxy tick not started");
     assert!(src.contains("static void lb_timer_cb"), "local breakout proxy timer missing");
     let lb = include_str!("../../ap/agent/src/lb_proxy_agent.c");

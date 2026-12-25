@@ -111,12 +111,9 @@ pub struct SsidProfileConfig {
     pub ft: bool,
     /// Enable Opportunistic Key Caching (PMKSA distribution to neighbor APs).
     pub okc: bool,
-    /// Controller-keyed BSS: the central controller is the authenticator
-    /// (PMK/PTK never reach the AP; requires the patched hostapd + mt76
-    /// keyed lists and the M1/M3 builders in ptk.rs). Only valid for
-    /// tunnel-mode gre (raw split-MAC path) PSK profiles today; enterprise
-    /// profiles additionally need the EAP relay.
-    pub controller_keyed: bool,
+    /// Client-to-client isolation inside the BSS. Off by default; must be
+    /// explicitly requested and applies identically to every tunnel mode.
+    pub client_isolation: bool,
 }
 
 /// AP group: per-band SSID profile assignment + shared AP policy.
@@ -658,13 +655,13 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     // `okc #false` remain as debugging overrides.
     let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(true);
     let okc = node_field_bool(node, &["okc"])?.unwrap_or(true);
-    let controller_keyed = node_field_bool(node, &["controller-keyed"])?.unwrap_or(false);
+    let client_isolation = node_field_bool(node, &["client-isolation"])?.unwrap_or(false);
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
                 | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
-                | "ft" | "ieee80211r" | "okc" | "controller-keyed" => {}
+                | "ft" | "ieee80211r" | "okc" | "client-isolation" => {}
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -687,7 +684,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
             dynamic_vlan,
             ft,
             okc,
-            controller_keyed,
+            client_isolation,
         },
     ))
 }
@@ -1366,6 +1363,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if !p.okc {
                 push_stmt_bool(&mut pc, "okc", false);
             }
+            if p.client_isolation {
+                push_stmt_bool(&mut pc, "client-isolation", true);
+            }
             n.set_children(pc);
             children.nodes_mut().push(n);
         }
@@ -1796,7 +1796,12 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
             if profile_cfg.dynamic_vlan { p.insert("dynamic_vlan".into(), serde_json::json!(true)); }
-            if profile_cfg.controller_keyed {
+            if profile_cfg.client_isolation {
+                p.insert("client_isolation".into(), serde_json::json!(true));
+            }
+            // Raw split-MAC (gre) is always controller-keyed: the controller
+            // owns EAP/4WH and the data crypto, so this is not a profile knob.
+            if effective_mode == "gre" {
                 p.insert("controller_keyed".into(), serde_json::json!(true));
             }
             if profile_cfg.ft {
@@ -2704,6 +2709,86 @@ ap "ap1" {
             .unwrap();
         assert_eq!(prof["ft"], true);
         assert_eq!(prof["okc"], true);
+        assert!(prof.get("client_isolation").is_none());
+        assert!(prof.get("controller_keyed").is_none());
+    }
+
+    #[test]
+    fn gre_implies_controller_keyed_and_client_isolation_is_explicit() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+vlans {
+    vlan 5 {
+        tunnel-mode "local_breakout"
+    }
+    vlan 102 {
+        tunnel-mode "gre"
+        subnet "10.255.102.0/24"
+    }
+}
+ssid-profiles {
+    ssid-profile "raw" {
+        ssid "raw-ssid"
+        encryption "psk2"
+        key "k"
+        vlan 102
+    }
+    ssid-profile "isolated" {
+        ssid "iso-ssid"
+        encryption "psk2"
+        key "k"
+        vlan 5
+        client-isolation #true
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        radio "2g" {
+            ssid "raw"
+            ssid "isolated"
+        }
+    }
+}
+ap "ap1" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        assert!(!fleet.ssid_profiles["raw"].client_isolation);
+        assert!(fleet.ssid_profiles["isolated"].client_isolation);
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("client-isolation #true"), "{rendered}");
+        assert!(!rendered.contains("controller-keyed"), "{rendered}");
+        let store = Arc::new(StateStore::new("raw-fleet"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"}]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let raw = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: "profile:wifictl_2g_102".into(),
+                },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(raw["controller_keyed"], true);
+        let iso = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: "profile:wifictl_2g_5".into(),
+                },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(iso["client_isolation"], true);
+        assert!(iso.get("controller_keyed").is_none());
     }
 
     #[test]
