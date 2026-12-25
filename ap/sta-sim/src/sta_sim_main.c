@@ -24,6 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Optional client-MAC base override (-M). NULL = derive from the BSSID. */
+const uint8_t *mac_base = NULL;
+
 static struct sim_client g_clients[SIM_MAX_CLIENTS];
 static int g_nclients = 32;
 static uint8_t g_bssid[6];
@@ -194,10 +197,15 @@ static void drive(int fd, int idx, uint64_t now)
 int main(int argc, char **argv)
 {
 	int ch;
-	while ((ch = getopt(argc, argv, "i:b:s:p:n:r:k:m:h")) != -1) {
+	while ((ch = getopt(argc, argv, "i:b:s:p:n:r:k:m:M:h")) != -1) {
 		switch (ch) {
 		case 'i': snprintf(g_iface, IFNAMSIZ, "%s", optarg); break;
 		case 'b': parse_mac(optarg, g_bssid); break;
+		case 'M': {
+			static uint8_t base[6];
+			if (parse_mac(optarg, base) == 6) mac_base = base;
+			break;
+		}
 		case 's': snprintf(g_ssid, SIM_SSID_MAX, "%s", optarg); break;
 		case 'p': snprintf(g_pass, SIM_PASS_MAX, "%s", optarg); break;
 		case 'n': g_nclients = atoi(optarg); break;
@@ -245,7 +253,8 @@ int main(int argc, char **argv)
 
 	g_boot = time(NULL);
 	for (int i = 0; i < g_nclients; i++) {
-		sim_client_init(&g_clients[i], g_bssid, i, g_suite, g_pass, g_ssid);
+		sim_client_init(&g_clients[i], g_bssid, i, g_suite, g_pass, g_ssid,
+				      mac_base);
 		g_clients[i].mic = g_mic_algo;
 	}
 	fprintf(stderr, "wifictl-sta-sim: %d clients, %s (%s) on %s -> "

@@ -222,7 +222,7 @@ int sim_build_m4(struct sim_client *c, const uint8_t bssid[6],
 			       NULL, 0, c->mic, c->kck, bssid, c->mac);
 }
 
-/* AES-128 key wrap (RFC 3394): unwrap the GTK KDE from M3. */
+/* AES-128 key wrap (RFC 3394) — unwrap the GTK KDE from M3. */
 static int aes_kw_unwrap(const uint8_t kek[16], const uint8_t *in, int inlen,
 			 uint8_t *out, int outsz)
 {
@@ -236,6 +236,37 @@ static int aes_kw_unwrap(const uint8_t kek[16], const uint8_t *in, int inlen,
 	}
 	EVP_CIPHER_CTX_free(ctx);
 	return ok ? len : 0;
+}
+
+/* Extract the GTK from M3 key data. The controller (ptk.rs build_eapol_m3)
+ * wraps the WHOLE KDE blob (rsn_ie || gtk_kde, zero-padded) with AES-KW;
+ * hostapd does the same for ver-2 descriptors. After unwrapping, scan for
+ * the GTK KDE: 0xdd len 00:0f:ac:01 [keyid] [reserved] gtk. */
+static int extract_gtk(const uint8_t kek[16], const uint8_t *kd, int kdlen,
+		       uint8_t *gtk, int gsz)
+{
+	uint8_t unw[1600];
+	int ulen = aes_kw_unwrap(kek, kd, kdlen, unw, sizeof(unw));
+	const uint8_t *s = kd;
+	int slen = kdlen;
+	if (ulen > 0) { /* scan the unwrapped blob first */
+		s = unw;
+		slen = ulen;
+	}
+	for (int i = 0; i + 8 <= slen; i++) {
+		if (memcmp(s + i, "\x00\x0f\xac\x01", 4) == 0) {
+			/* i points at the OUI inside a KDE: [dd][len] OUI...
+			 * [keyid][reserved] gtk. Length comes from the KDE
+			 * header, not the rest of the buffer (padding!). */
+			if (i >= 2 && s[i - 2] != 0xdd) continue;
+			int glen = i >= 2 ? s[i - 1] - 6 : slen - i - 6;
+			if (glen > 0 && glen <= gsz) {
+				memcpy(gtk, s + i + 6, (size_t)glen);
+				return glen;
+			}
+		}
+	}
+	return 0;
 }
 
 /* ---- mgmt frames ---- */
@@ -578,17 +609,32 @@ int sim_build_rs(struct sim_client *c, const uint8_t bssid[6],
 }
 
 void sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,
-		     sim_suite_t suite, const char *pass, const char *ssid)
+		     sim_suite_t suite, const char *pass, const char *ssid,
+		     const uint8_t mac_base[6])
 {
 	memset(c, 0, sizeof(*c));
-	uint16_t salt = (uint16_t)(time(NULL) ^ ((uintptr_t)c >> 4));
-	c->mac[0] = 0x02;                         /* locally administered */
-	c->mac[1] = (uint8_t)(salt >> 8);
-	c->mac[2] = (uint8_t)salt;
-	c->mac[3] = 0;
-	c->mac[4] = (uint8_t)i;
-	c->mac[5] = 0x99;
-	(void)bssid;
+	/* Deterministic, collision-free client MAC: 02 (locally administered)
+	 * || last 3 bytes of the BSSID || 16-bit client index. Two BSSes on
+	 * the same phy have consecutive BSSIDs (differ in the last octet),
+	 * different phys differ earlier — so distinct BSSes never produce
+	 * overlapping ranges. For two instances against the SAME BSS, set a
+	 * distinct base with -M (mac_base). */
+	if (mac_base) {
+		memcpy(c->mac, mac_base, 6);
+		c->mac[4] = (uint8_t)i;
+		c->mac[5] = (uint8_t)(i >> 8);
+	} else {
+		c->mac[0] = 0x02;
+		c->mac[1] = bssid[3];
+		c->mac[2] = bssid[4];
+		c->mac[3] = bssid[5];
+		c->mac[4] = (uint8_t)i;
+	}
+	c->mac[5] = (uint8_t)i;
+	/* never the BSSID itself (index 0 would equal bssid[3..5] + 0 only if
+	 * the BSSID's first byte is 0x02 and bytes 1..2 are 0 — harmless, but
+	 * shift the range anyway) */
+	if (!memcmp(c->mac, bssid, 6)) c->mac[5] = (uint8_t)(i + 1);
 	c->dhcp_xid = 0xc1de0000u | (uint32_t)i;
 	c->use_gcmp = (suite == SIM_SUITE_PSK3);
 	sim_linklocal(c->mac, c->lladdr);
@@ -622,7 +668,7 @@ static int handle_eapol(struct sim_client *c, const uint8_t bssid[6],
 		return sim_build_m2(c, bssid, reply, rsz);
 	}
 
-	/* M3: ACK | MIC | SECURE (+ encrypted KDE) */
+	/* M3: ACK | MIC | SECURE (+ encrypted KDE); descriptor ver in low bits */
 	if ((key_info & 0x0380) != 0x0380) return 0;
 	uint8_t work[1600];
 	if (EAPOL_BODY + kdlen > (int)sizeof(work)) return 0;
@@ -640,18 +686,14 @@ static int handle_eapol(struct sim_client *c, const uint8_t bssid[6],
 		c->mic = other;
 	}
 	c->replay = replay;
-	/* GTK KDE: scan for 00:0F:AC:01 then key-id byte, then wrapped key */
-	const uint8_t *kd = work + 99;
-	for (int i = 0; i + 7 <= kdlen; i++) {
-		if (!memcmp(kd + i, "\x00\x0f\xac\x01", 4)) {
-			uint8_t gtk[32];
-			int n = aes_kw_unwrap(c->kek, kd + i + 5, kdlen - i - 5,
-					      gtk, sizeof(gtk));
-			if (n > 0 && n <= 32) {
-				memcpy(c->gtk, gtk, (size_t)n);
-				c->gtk_len = n;
-			}
-			break;
+	/* GTK KDE: the whole key-data blob is AES-KW wrapped; unwrap, then
+	 * scan for 00:0f:ac:01 (keyid + reserved follow, then the GTK). */
+	if (kdlen > 0) {
+		uint8_t gtk[64];
+		int n = extract_gtk(c->kek, work + 99, kdlen, gtk, sizeof(gtk));
+		if (n > 0 && n <= (int)sizeof(c->gtk)) {
+			memcpy(c->gtk, gtk, (size_t)n);
+			c->gtk_len = n;
 		}
 	}
 	c->sent_m4 = 1;

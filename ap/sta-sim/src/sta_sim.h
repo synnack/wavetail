@@ -156,6 +156,7 @@ int sim_handle_frame(struct sim_client *c, const uint8_t bssid[6],
 
 /* ---- identity ---- */
 void sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,
-		     sim_suite_t suite, const char *pass, const char *ssid);
+		     sim_suite_t suite, const char *pass, const char *ssid,
+		     const uint8_t mac_base[6]);
 
 #endif

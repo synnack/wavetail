@@ -111,17 +111,30 @@ static int build_m1(struct sim_client *c, uint64_t replay,
 static int build_m3(struct sim_client *c, uint64_t replay, const uint8_t *gtk,
 		    int gtk_len, int mic_algo, uint8_t *out, int outsz)
 {
-	uint8_t kd[64];
+	/* Controller-style (ptk.rs build_eapol_m3): the WHOLE key-data blob
+	 * (rsn_ie || gtk_kde, zero-padded to 8) is AES-KW wrapped. */
+	uint8_t kd[128];
 	int kdlen = 0;
 	if (gtk) {
-		/* GTK KDE: [DD][len][00-0F-AC:01][key id][AES-KW wrapped] */
-		kd[0] = 0xdd;
-		kd[2] = 0x00; kd[3] = 0x0f; kd[4] = 0xac; kd[5] = 0x01;
-		kd[6] = 0x00; /* key id 0 */
-		int len = aes_kw_wrap(c->kek, gtk, gtk_len, kd + 7);
-		kd[1] = (uint8_t)(len + 5);
-		kdlen = 7 + len;
-	}	int total = 14 + 99 + kdlen;
+		memcpy(kd + kdlen,
+		       "\x30\x14\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04"
+		       "\x01\x00\x00\x0f\xac\x02\x00\x00", 22); /* RSN IE */
+		kdlen += 22;
+		kd[kdlen++] = 0xdd;                       /* GTK KDE */
+		kd[kdlen++] = (uint8_t)(4 + 2 + gtk_len);
+		kd[kdlen++] = 0x00; kd[kdlen++] = 0x0f;
+		kd[kdlen++] = 0xac; kd[kdlen++] = 0x01;
+		kd[kdlen++] = 0x00;                       /* key id 0 */
+		kd[kdlen++] = 0x00;                       /* reserved */
+		memcpy(kd + kdlen, gtk, (size_t)gtk_len);
+		kdlen += gtk_len;
+		while (kdlen % 8) kd[kdlen++] = 0;        /* AES-KW padding */
+		uint8_t wrapped[128];
+		int wlen = aes_kw_wrap(c->kek, kd, kdlen, wrapped);
+		memcpy(kd, wrapped, (size_t)wlen);
+		kdlen = wlen;
+	}
+	int total = 14 + 99 + kdlen;
 	if (total > outsz) return 0;
 	memset(out, 0, (size_t)total);
 	memcpy(out, c->mac, 6);
@@ -216,7 +229,7 @@ static int ap_data(const struct sim_client *c, const uint8_t *l3, int l3len,
 static void test_keys(void)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 0, SIM_SUITE_PSK2, PASS, SSID);
+	sim_client_init(&c, BSSID, 0, SIM_SUITE_PSK2, PASS, SSID, NULL);
 	uint8_t pmk2[32];
 	sim_derive_pmk(PASS, SSID, pmk2);
 	CHECK(memcmp(pmk2, c.pmk, 32) == 0, "pmk derived at init");
@@ -238,12 +251,43 @@ static void test_keys(void)
 	sim_linklocal(mac, ll);
 	CHECK(ll[0] == 0xfe && ll[1] == 0x80 && memcmp(ll + 8, iid, 8) == 0,
 	      "link-local from eui-64");
+
+	/* client MACs: deterministic per BSS, no overlap across BSSes */
+	const uint8_t bss_a[6] = {0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x50}; /* phy0 */
+	const uint8_t bss_b[6] = {0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x51}; /* phy0 #2 */
+	const uint8_t bss_c[6] = {0x6e, 0x63, 0xf8, 0x51, 0xda, 0x40}; /* phy1 */
+	struct sim_client ca[8], cb[8], cc[8];
+	for (int i = 0; i < 8; i++) {
+		sim_client_init(&ca[i], bss_a, i, SIM_SUITE_PSK2, PASS, SSID, NULL);
+		sim_client_init(&cb[i], bss_b, i, SIM_SUITE_PSK2, PASS, SSID, NULL);
+		sim_client_init(&cc[i], bss_c, i, SIM_SUITE_PSK2, PASS, SSID, NULL);
+	}
+	int collide = 0;
+	for (int i = 0; i < 8; i++)
+		for (int j = 0; j < 8; j++)
+			if (!memcmp(ca[i].mac, cb[j].mac, 6) ||
+			    !memcmp(ca[i].mac, cc[j].mac, 6) ||
+			    !memcmp(cb[i].mac, cc[j].mac, 6))
+				collide = 1;
+	CHECK(!collide, "no MAC overlap across 3 BSSes");
+	CHECK(!memcmp(ca[0].mac, "\x02\x51\xd9\x50\x00\x00", 6) &&
+	      ca[0].mac[5] == 0, "client mac = 02 || bss[3..5] || i");
+	CHECK(memcmp(ca[0].mac, bss_a, 6) != 0, "client mac != bssid");
+	/* 256 clients of one BSS stay unique */
+	int dup = 0;
+	struct sim_client big[SIM_MAX_CLIENTS];
+	for (int i = 0; i < SIM_MAX_CLIENTS; i++)
+		sim_client_init(&big[i], bss_a, i, SIM_SUITE_PSK2, PASS, SSID, NULL);
+	for (int i = 0; i < SIM_MAX_CLIENTS && !dup; i++)
+		for (int j = i + 1; j < SIM_MAX_CLIENTS; j++)
+			if (!memcmp(big[i].mac, big[j].mac, 6)) { dup = 1; break; }
+	CHECK(!dup, "256 clients of one BSS all unique");
 }
 
 static void test_mgmt(void)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 6, SIM_SUITE_PSK2, PASS, SSID);
+	sim_client_init(&c, BSSID, 6, SIM_SUITE_PSK2, PASS, SSID, NULL);
 	uint8_t out[2400];
 
 	int n = sim_build_auth_req(c.mac, BSSID, 0, out, sizeof(out));
@@ -280,7 +324,7 @@ static void test_mgmt(void)
 static void test_data_cipher(int suite)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 5, (sim_suite_t)suite, PASS, SSID);
+	sim_client_init(&c, BSSID, 5, (sim_suite_t)suite, PASS, SSID, NULL);
 	uint8_t tk[16];
 	for (int i = 0; i < 16; i++) tk[i] = (uint8_t)i;
 	memcpy(c.tk, tk, 16);
@@ -307,7 +351,7 @@ static void test_data_cipher(int suite)
 static void test_handshake(int suite)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 3, (sim_suite_t)suite, PASS, SSID);
+	sim_client_init(&c, BSSID, 3, (sim_suite_t)suite, PASS, SSID, NULL);
 	c.mic = SIM_MIC_CMAC;
 	uint8_t buf[2400], reply[2400];
 
@@ -343,7 +387,7 @@ static void test_handshake(int suite)
 
 	/* controller-flavoured M3 (HMAC-SHA1) also verifies */
 	struct sim_client c2;
-	sim_client_init(&c2, BSSID, 4, (sim_suite_t)suite, PASS, SSID);
+	sim_client_init(&c2, BSSID, 4, (sim_suite_t)suite, PASS, SSID, NULL);
 	c2.mic = SIM_MIC_CMAC;
 	int n1 = build_m1(&c2, 100, anonce, buf, sizeof(buf));
 	n1 = wrap_data(&c2, buf, n1, air, sizeof(air));
@@ -359,7 +403,7 @@ static void test_handshake(int suite)
 
 	/* bad MIC is rejected */
 	struct sim_client c3;
-	sim_client_init(&c3, BSSID, 5, (sim_suite_t)suite, PASS, SSID);
+	sim_client_init(&c3, BSSID, 5, (sim_suite_t)suite, PASS, SSID, NULL);
 	c3.mic = SIM_MIC_CMAC;
 	n1 = build_m1(&c3, 100, anonce, buf, sizeof(buf));
 	n1 = wrap_data(&c3, buf, n1, air, sizeof(air));
@@ -407,7 +451,7 @@ static int send_dhcp_reply(struct sim_client *c, uint8_t msgtype,
 static void test_dhcp(void)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 7, SIM_SUITE_PSK2, PASS, SSID);
+	sim_client_init(&c, BSSID, 7, SIM_SUITE_PSK2, PASS, SSID, NULL);
 	uint8_t tk[16];
 	for (int i = 0; i < 16; i++) tk[i] = (uint8_t)(15 - i);
 	memcpy(c.tk, tk, 16);
@@ -482,7 +526,7 @@ static void test_dhcp(void)
 static void test_icmp(void)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 8, SIM_SUITE_PSK2, PASS, SSID);
+	sim_client_init(&c, BSSID, 8, SIM_SUITE_PSK2, PASS, SSID, NULL);
 	uint8_t tk[16];
 	for (int i = 0; i < 16; i++) tk[i] = (uint8_t)((i * 7) & 0xff);
 	memcpy(c.tk, tk, 16);
@@ -550,7 +594,7 @@ static void test_icmp(void)
 static void test_ra(void)
 {
 	struct sim_client c;
-	sim_client_init(&c, BSSID, 9, SIM_SUITE_PSK2, PASS, SSID);
+	sim_client_init(&c, BSSID, 9, SIM_SUITE_PSK2, PASS, SSID, NULL);
 	uint8_t tk[16];
 	for (int i = 0; i < 16; i++) tk[i] = (uint8_t)((i * 3) & 0xff);
 	memcpy(c.tk, tk, 16);
