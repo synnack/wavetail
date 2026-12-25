@@ -1,17 +1,28 @@
-# WaveTail (wifictl)
+# Wavetail
 
 WaveTail is a lightweight, open-source Wi-Fi controller and access-point fleet
 management platform built around OpenWrt, hostapd/mac80211 and a Rust control
-plane. It manages controller and AP configuration as code, provisions encrypted
-overlays, authenticates clients through RADIUS/RadSec, and provides live
-telemetry, floorplan modelling and RF planning from a single web interface.
+plane, and in raw mode, a high speed rust data plane. It manages controller 
+and AP configuration as code, provisions encrypted overlays, authenticates 
+clients through RADIUS/RadSec, and provides live telemetry, floorplan modelling
+and RF planning from a single web interface.
 
 The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
-baseline) and scales from a single controller to an optional active/active pair
-without a witness or quorum node. APs run a small C agent and C telemetry
-collector; no heavyweight agent stack or runtime is required on the AP.
+baseline) and scales from a single controller to 10 controllers. APs run a small 
+C agent and C telemetry collector; no heavyweight agent stack or runtime is 
+required on the AP.
 
-## Supported features
+# Key Architecture & Features
+
+- High-Speed Rust Dataplane: Processes raw 802.11 data frames directly on central controllers for maximum throughput and low latency.
+- Dual-Controller Redundancy: Every Access Point maintains active connections to two controllers simultaneously for seamless failover and high availability.
+- Flexible Traffic Forwarding: Supports both local breakout at the AP and centralized tunneling back to the controllers.
+- BGP EVPN/VXLAN Core: Controllers interconnect via EVPN/VXLAN using FRR, keeping the core scalable and synchronized.
+- Zero-Broadcast Edge Bridging: Eliminate broadcast storms over the air and across tunnels. Wavetail handles Proxy ARP, Proxy NDP, Proxy DHCP, and per-client unicast Router Advertisements (RA)—cloning the upstream RA with dedicated per-client timers. This allows simple Layer 2/Layer 3 VM bridging on the controller without exposing complex EVPN configurations to external networks.
+- OpenWrt Native: Lightweight agent integration built specifically to unlock enterprise-grade capabilities on OpenWrt hardware.
+
+
+## Supported features (more technical)
 
 ### Controller and control plane
 
