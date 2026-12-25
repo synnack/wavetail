@@ -14,6 +14,8 @@ pub struct RemoteController {
     host_header: String,
     server_name: String,
     connector: TlsConnector,
+    /// Optional `Authorization: Bearer` value (API-key clients).
+    auth: Option<String>,
 }
 
 fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
@@ -51,6 +53,21 @@ impl RemoteController {
             host_header,
             server_name,
             connector: TlsConnector::from(cfg),
+            auth: None,
+        })
+    }
+
+    /// Client authenticated by bearer API key instead of a certificate.
+    pub fn new_api_key(api_url: &str, ca: &Path, api_key: &str) -> Result<Self, String> {
+        let (host, port, host_header, server_name) = parse_https_url(api_url)?;
+        let cfg = crate::transport::client_config_no_cert(ca)?;
+        Ok(Self {
+            host,
+            port,
+            host_header,
+            server_name,
+            connector: TlsConnector::from(cfg),
+            auth: Some(format!("Bearer {api_key}")),
         })
     }
 
@@ -74,8 +91,9 @@ impl RemoteController {
         // Framed by Content-Length (no hang risk against a keep-alive
         // server); Connection: close keeps the server's one-shot path, this
         // client makes too few calls to profit from pooling.
+        let auth = self.auth.as_ref().map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_bytes}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_bytes}",
             self.host_header,
             body_bytes.len()
         );

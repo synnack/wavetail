@@ -142,6 +142,19 @@ pub fn client_config(
     Ok(Arc::new(cfg))
 }
 
+/// TLS client config with server verification only (no client certificate):
+/// used by API-key authenticated clients such as the MCP bridge.
+pub fn client_config_no_cert(ca: &Path) -> Result<Arc<ClientConfig>, String> {
+    let roots = load_roots(ca)?;
+    let provider = Arc::new(default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("client protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
     let body = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

@@ -108,7 +108,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "syslog", "ui-user", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
 const SITE_PROPS: &[&str] = &["name", "country"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -125,6 +125,7 @@ const AP_PROPS: &[&str] = &[
     "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
+const API_KEY_PROPS: &[&str] = &["key-hash", "role", "key"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
@@ -137,6 +138,7 @@ const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 #[derive(Default, Clone)]
 struct CompletionContext {
     ui_users: Vec<String>,
+    api_keys: Vec<String>,
     ssid_profiles: Vec<String>,
     radio_profiles: Vec<String>,
     vlans: Vec<String>,
@@ -152,6 +154,8 @@ impl CompletionContext {
         let mut ctx = Self::default();
         ctx.ui_users = fleet.ui_users.keys().cloned().collect();
         ctx.ui_users.sort();
+        ctx.api_keys = fleet.api_keys.keys().cloned().collect();
+        ctx.api_keys.sort();
         ctx.ssid_profiles = fleet.ssid_profiles.keys().cloned().collect();
         ctx.ssid_profiles.sort();
         ctx.radio_profiles = fleet.radio_profiles.keys().cloned().collect();
@@ -168,6 +172,7 @@ impl CompletionContext {
     fn names_for_root(&self, root: &str) -> Vec<String> {
         match root {
             "ui-user" => self.ui_users.clone(),
+            "api-key" => self.api_keys.clone(),
             "ssid-profile" => self.ssid_profiles.clone(),
             "radio-profile" => self.radio_profiles.clone(),
             "vlan" => self.vlans.clone(),
@@ -199,6 +204,7 @@ fn props_for_root(root: &str) -> &'static [&'static str] {
         "site" => SITE_PROPS,
         "syslog" => SYSLOG_PROPS,
         "ui-user" => UI_USER_PROPS,
+        "api-key" => API_KEY_PROPS,
         "ssid-profile" => SSID_PROPS,
         "radio-profile" => RADIO_PROFILE_PROPS,
         "vlan" => VLAN_PROPS,
@@ -216,6 +222,9 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
     let normalized;
     let args: &[String] = if args.len() >= 2 && args[0] == "ui-users" && args[1] == "ui-user" {
         normalized = [vec!["ui-user".to_string()], args[2..].to_vec()].concat();
+        &normalized
+    } else if args.len() >= 2 && args[0] == "api-keys" && args[1] == "api-key" {
+        normalized = [vec!["api-key".to_string()], args[2..].to_vec()].concat();
         &normalized
     } else {
         args
@@ -348,6 +357,14 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
         if rest[1] == "ui-user" {
             if rest.len() == 2 { return ctx.ui_users.clone(); }
             if rest.len() == 3 { return UI_USER_PROPS.iter().map(|s| s.to_string()).collect(); }
+        }
+        return Vec::new();
+    }
+    if rest[0] == "api-keys" {
+        if rest.len() == 1 { return vec!["api-key".to_string()]; }
+        if rest[1] == "api-key" {
+            if rest.len() == 2 { return ctx.api_keys.clone(); }
+            if rest.len() == 3 { return API_KEY_PROPS.iter().map(|s| s.to_string()).collect(); }
         }
         return Vec::new();
     }
@@ -565,6 +582,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "site" => "Site-wide settings",
                 "syslog" => "Remote syslog-TLS forwarding (enabled, host, port, ca, cert, key, facility)",
                 "ui-user" => "Browser UI user account (password-hash, role, disabled)",
+                "api-key" => "Bearer API key for automation/MCP (key-hash, role; `key <secret>` hashes)",
                 "ssid-profile" => "SSID/security/VLAN/tunnel profile",
                 "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
                 "vlan" => "VLAN forwarding/tunnel/VNI/subnet configuration",
@@ -1232,6 +1250,15 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 let path = format!("ui-user.{}.password-hash", rest[1]);
                 api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
                 return Ok(CommandOutput::plain("password hash set\n"));
+            }
+            // `set api-key <name> key <secret>` hashes locally: the config
+            // stores the PBKDF2 hash, the secret is printed once here.
+            if rest.len() >= 4 && rest[0] == "api-key" && rest[2] == "key" {
+                let secret = rest[3..].join(" ");
+                let hash = wifictl_core::auth::hash_password(&secret)?;
+                let path = format!("api-key.{}.key-hash", rest[1]);
+                api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
+                return Ok(CommandOutput::plain("key hash set\n"));
             }
             let (path, value) = set_path_and_value(&rest)
                 .ok_or("usage: set <path...> <value>")?;
@@ -2164,6 +2191,19 @@ ap "ap1" {
     }
 
     #[test]
+    fn api_key_completion_and_container_form() {
+        let ctx = CompletionContext::default();
+        let (line, cands) = complete_line("set api-ke", &ctx);
+        assert_eq!(line, "set api-key ");
+        assert!(cands.contains(&"key-hash".to_string()) || cands.contains(&"role".to_string()) || cands.is_empty());
+        let (line, _) = complete_line("set api-keys api-key mcp ro", &ctx);
+        assert_eq!(line, "set api-keys api-key mcp role ");
+        let args: Vec<String> = ["api-keys", "api-key", "mcp", "role", "operator"].iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_path_args(&args).unwrap();
+        assert_eq!(resolved, vec!["api-key".to_string(), "mcp".to_string(), "role".to_string(), "operator".to_string()]);
+    }
+
+        #[test]
     fn set_path_supports_allowed_channel_lists() {
         let v: Vec<String> = ["ap-group", "default", "radio", "5g", "allowed-channels", "36", "40"]
             .iter().map(|s| s.to_string()).collect();

@@ -18,6 +18,7 @@ pub mod floorplan_import;
 pub mod ft;
 pub mod ft_keys;
 pub mod ha;
+pub mod mcp;
 pub mod metrics;
 pub mod proxy;
 pub mod proxy_io;

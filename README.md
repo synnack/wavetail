@@ -43,7 +43,13 @@ required on the AP.
   AP groups, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
   planned (unprovisioned) APs and configuration history.
 - Web UI and CLI for live state, configuration editing/commit review, client
-  lookup, telemetry dashboards and RF planning. UI assets comply with a strict
+  lookup, telemetry dashboards and RF planning.
+- Bearer API keys (`api-key` in fleet config, PBKDF2-hashed, read-only
+  `viewer` or read-write `operator`) for automation against the HTTPS API,
+  including read-only JSON state/telemetry/log endpoints under `/v1/read/`.
+- MCP server (`wifictl-mcp`, stdio JSON-RPC) exposing the configuration, live
+  state, telemetry aggregates and logs as MCP tools for LLM agents, authentic
+  via API key. UI assets comply with a strict
   Content-Security-Policy and support local accounts or OIDC.
 - Ansible provisioning for controllers; AP preparation is limited to bootstrap
   and driver/package setup. AP inventory and configuration are owned by the AP
@@ -96,6 +102,19 @@ required on the AP.
   optimisation with cross-band balance to avoid 2.4 GHz overpowering 5 GHz.
 - Planned APs with group/site inheritance, HT/VHT/HE/EHT mode support and
   editable plan review/commit flow.
+
+API keys and MCP:
+
+```sh
+# on the controller (admin cert via CLI): create a key and commit it
+wifictl configure
+wifictl set api-key mcp key $(openssl rand -hex 16)   # prints/uses the secret once
+wifictl set api-key mcp role operator                  # or viewer for read-only
+wifictl commit
+
+# MCP (stdio) against the read API:
+wifictl-mcp --url https://controller:7444 --key <secret> --ca /etc/wifictl/pki/ca.crt
+```
 
 ### Deployment and tooling
 

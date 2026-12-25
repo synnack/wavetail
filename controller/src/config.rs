@@ -170,6 +170,17 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             return Err(format!("ui-user '{name}': password-hash must be a pbkdf2-sha256$... hash"));
         }
     }
+    for (name, k) in &fleet.api_keys {
+        if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+            return Err(format!("api-key '{name}': invalid name"));
+        }
+        if !["viewer", "operator"].contains(&k.role.as_str()) {
+            return Err(format!("api-key '{name}': role must be viewer or operator, not '{}'", k.role));
+        }
+        if !k.key_hash.starts_with("pbkdf2-sha256$") || k.key_hash.split('$').count() != 4 {
+            return Err(format!("api-key '{name}': key-hash must be a pbkdf2-sha256$... hash"));
+        }
+    }
     for (name, rp) in &fleet.radio_profiles {
         if let Some(hm) = &rp.htmode {
             if hm.trim().is_empty() {
@@ -763,6 +774,16 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "ui-users", "ui-user", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
+        "api-key" => {
+            if segs.len() != 3 {
+                return Err("usage: set api-key <name> <property> <value>".into());
+            }
+            if !["key-hash", "role"].contains(&segs[2].as_str()) {
+                return Err(format!("api-key: unknown property '{}'", segs[2]));
+            }
+            let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1], false)?;
+            set_kdl_property(node, &segs[2], raw)
+        }
         "vlan" => {
             if segs.len() < 3 {
                 return Err("usage: set vlan <id> <property> <value>".into());
@@ -1075,12 +1096,13 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
             remove_kdl_property(node, &segs[1])
         }
-        "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" => {
+        "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" | "api-key" => {
             let (container, child) = match first {
                 "ssid-profile" => ("ssid-profiles", "ssid-profile"),
                 "radio-profile" => ("radio-profiles", "radio-profile"),
                 "vlan" => ("vlans", "vlan"),
                 "ui-user" => ("ui-users", "ui-user"),
+                "api-key" => ("api-keys", "api-key"),
                 _ => ("ap-groups", "ap-group"),
             };
             if segs.len() < 2 {
@@ -1411,6 +1433,18 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     }
                 }
             }
+            "api-keys" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "api-key" { continue; }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["api-key".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() { emit_set_leaf(&mut out, &parent, c)?; }
+                        }
+                    }
+                }
+            }
             "ssid-profiles" => {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
@@ -1511,7 +1545,7 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     }
                 }
             }
-            "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" => {
+            "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" | "api-key" => {
                 let root = node.name().value().to_string();
                 let Some(ident) = kdl_node_ident(node) else { continue };
                 let parent = vec![root, ident];
@@ -2313,6 +2347,29 @@ ap "ap1" {
         assert!(!gone.contains("syslog"), "{gone}");
         // Deleting a missing node errors, not panics.
         assert!(delete_config_path("site \"s\" {\n}\n", "syslog").is_err());
+    }
+
+    #[test]
+    fn api_key_set_delete_and_display_roundtrip() {
+        let text = "site \"s\" {\n}\n";
+        let t = set_config_path(text, "api-key.mcp.key-hash", "pbkdf2-sha256$100000$aa$bb").unwrap();
+        let t = set_config_path(&t, "api-key.mcp.role", "operator").unwrap();
+        assert!(t.contains("api-keys") && t.contains("api-key"), "{t}");
+        assert!(t.contains("pbkdf2-sha256$100000$aa$bb"), "{t}");
+        let fleet = crate::fleet::parse_kdl(&t).unwrap();
+        validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.api_keys["mcp"].role, "operator");
+        // The display/set conversion must reproduce it as set commands.
+        let cmds = render_set_commands(&t).unwrap();
+        assert!(cmds.contains("set api-key mcp key-hash"), "{cmds}");
+        assert!(cmds.contains("set api-key mcp role operator"), "{cmds}");
+        // Property and whole-node delete.
+        let no_role = delete_config_path(&t, "api-key.mcp.role").unwrap();
+        assert!(!no_role.contains("operator"), "{no_role}");
+        let gone = delete_config_path(&t, "api-key.mcp").unwrap();
+        assert!(!gone.contains("mcp") && !gone.contains("key-hash"), "{gone}");
+        // Deleting an absent property errors cleanly.
+        assert!(delete_config_path(&t, "api-key.mcp.host").is_err());
     }
 
     #[test]

@@ -216,7 +216,9 @@ enum ClientPersistence {
     Close,
 }
 
-async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -> Result<(String, String, Vec<u8>, ClientPersistence), String> {
+async fn read_request(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+) -> Result<(String, String, Vec<u8>, ClientPersistence, Vec<(String, String)>), String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -239,6 +241,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     let method = parts.next().ok_or("missing method")?.to_string();
     let path = parts.next().ok_or("missing path")?.to_string();
     let mut content_length = 0usize;
+    let mut headers: Vec<(String, String)> = Vec::new();
     // HTTP/1.1 defaults to persistent connections; `Connection: close`
     // (HTTP/1.0 style, sent by the Rust internal clients) keeps the old
     // one-request-then-shutdown behavior.
@@ -249,6 +252,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
     };
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().map_err(|_| "bad content-length")?;
             } else if name.eq_ignore_ascii_case("connection") {
@@ -272,7 +276,7 @@ async fn read_request(stream: &mut tokio_rustls::server::TlsStream<TcpStream>) -
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
-    Ok((method, path, body, persistence))
+    Ok((method, path, body, persistence, headers))
 }
 
 fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>) -> u64 {
@@ -1405,6 +1409,145 @@ async fn route_config(
     }
 }
 
+/// Extract a bearer API key from request headers (`Authorization: Bearer`
+/// or `X-Api-Key`).
+fn api_bearer(headers: &[(String, String)]) -> Option<String> {
+    for (k, v) in headers {
+        if k == "authorization" {
+            let t = v.trim();
+            if let Some(rest) = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")) {
+                let secret = rest.trim();
+                if !secret.is_empty() { return Some(secret.to_string()); }
+            }
+        }
+        if k == "x-api-key" {
+            let secret = v.trim();
+            if !secret.is_empty() { return Some(secret.to_string()); }
+        }
+    }
+    None
+}
+
+/// Authenticate a bearer API key against the active fleet config. Returns
+/// `(name, role)` on success. Verification is PBKDF2 (same scheme as UI
+/// passwords); keys are small in number and requests infrequent.
+fn api_key_auth(cfg: &ConfigManager, headers: &[(String, String)]) -> Option<(String, crate::auth::Role)> {
+    let secret = api_bearer(headers)?;
+    let text = cfg.active_text()?;
+    let fleet = crate::fleet::parse_kdl(&text).ok()?;
+    for (name, k) in &fleet.api_keys {
+        if crate::auth::verify_password(&secret, &k.key_hash) {
+            let role = crate::auth::Role::parse(&k.role).ok()?;
+            return Some((name.clone(), role));
+        }
+    }
+    None
+}
+
+/// Which routes a bearer API key may touch. viewer = read-only; operator =
+/// the full configuration API (view + candidate/commit workflow).
+fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
+    let read_only = path.starts_with("/v1/read/")
+        || path == "/v1/config/active"
+        || path == "/v1/config/candidate"
+        || path == "/v1/config/compare";
+    let _ = read_only;
+    match role {
+        crate::auth::Role::Viewer => method == "GET" && read_only,
+        // operator: the read surface plus the full configuration workflow
+        _ => path.starts_with("/v1/read/") || path.starts_with("/v1/config/"),
+    }
+}
+
+/// Read-only JSON state for API-key/MCP clients. Read-only by construction:
+/// no key material beyond what the UI already shows, bounded result sizes.
+async fn route_read(store: &std::sync::Arc<StateStore>, cfg: &ConfigManager, path: &str) -> Vec<u8> {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let q = |key: &str| {
+        query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == key).map(|(_, v)| v.to_string())
+    };
+    match route {
+        "/v1/read/config" => response(
+            "200 OK",
+            &serde_json::json!({"config": cfg.active_text(), "candidate": cfg.candidate_text()}),
+        ),
+        "/v1/read/status" => {
+            let at = now_ms();
+            let aps = crate::users::build_aps(store, at);
+            let mut users: Vec<serde_json::Value> = crate::users::build_users(store, at)
+                .into_iter()
+                .take(500)
+                .filter_map(|u| serde_json::to_value(&u).ok())
+                .collect();
+            for u in users.iter_mut() {
+                if let Some(o) = u.as_object_mut() { o.remove("tk"); }
+            }
+            response("200 OK", &serde_json::json!({ "aps": aps, "clients": users }))
+        }
+        "/v1/read/client" => {
+            let Some(mac) = q("mac").filter(|m| crate::ha::parse_mac(m).is_ok()) else {
+                return error_response("400 Bad Request", "mac query parameter required");
+            };
+            let at = now_ms();
+            let mut obj = serde_json::Map::new();
+            for u in store.snapshot(at) {
+                if let StateKey::UserField { client, field } = &u.key {
+                    if client.eq_ignore_ascii_case(&mac) {
+                        let mut v = u.value.clone();
+                        if field == "tk" {
+                            if let Some(o) = v.as_object_mut() { o.remove("tk"); }
+                        }
+                        obj.insert(field.clone(), v);
+                    }
+                }
+            }
+            response("200 OK", &serde_json::Value::Object(obj))
+        }
+        "/v1/read/telemetry" => {
+            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);
+            let d = crate::telemetry::dashboard(store, now_ms(), minutes * 60).await;
+            match serde_json::to_value(&d) {
+                Ok(mut v) => {
+                    if let Some(o) = v.as_object_mut() { o.remove("users"); }
+                    response("200 OK", &v)
+                }
+                Err(e) => error_response("500 Internal Server Error", e.to_string()),
+            }
+        }
+        "/v1/read/logs" => {
+            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);
+            let limit: u64 = q("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 200);
+            let Some(url) = crate::telemetry::clickhouse_url() else {
+                return response("200 OK", &serde_json::json!({"logs": [], "telemetry_error": "telemetry backend not configured"}));
+            };
+            let mut filter = String::new();
+            if let Some(qs) = q("q").filter(|s| !s.is_empty()) {
+                let esc = qs.replace('\\', "\\\\").replace('\'', "\\'");
+                filter = format!(" AND message LIKE '%{esc}%'");
+            }
+            let sql = format!(
+                "SELECT toUnixTimestamp64Milli(ts) AS t, host, event, ifname, message \
+                 FROM wifictl.otlp_logs \
+                 WHERE ts > now() - INTERVAL {minutes} MINUTE{filter} \
+                 ORDER BY ts DESC LIMIT {limit} FORMAT JSONEachRow"
+            );
+            match crate::persist::clickhouse_post(&url, &sql).await {
+                Ok(text) => {
+                    let mut logs = Vec::new();
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.is_empty() { continue; }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) { logs.push(v); }
+                    }
+                    response("200 OK", &serde_json::json!({ "logs": logs }))
+                }
+                Err(e) => response("200 OK", &serde_json::json!({ "logs": [], "telemetry_error": e })),
+            }
+        }
+        _ => error_response("404 Not Found", "unknown read route"),
+    }
+}
+
 /// How long a kept-alive connection may sit idle before the server closes
 /// it; the agent reuses connections continuously, browsers occasionally.
 const KEEP_ALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1419,11 +1562,24 @@ async fn route_one(
     peer_ip: Option<IpAddr>,
     mut changed: bool,
 ) -> Result<(Vec<u8>, bool, ClientPersistence), ()> {
-    let (method, path, body, persistence) = match read_request(tls).await {
+    let (method, path, body, persistence, headers) = match read_request(tls).await {
         Ok(r) => r,
         Err(_) => return Err(()),
     };
-    let (response, config_changed) = if path == "/v1/admin/reload" && method == "POST" {
+    // Bearer API-key auth (automation/MCP): viewer keys get the read-only
+    // surface, operator keys the full configuration workflow. Certificate
+    // identity (cn) takes precedence when present.
+    let api_auth = api_key_auth(config, &headers);
+    let api_actor = api_auth.as_ref().map(|(n, _)| format!("api-key:{n}"));
+    let (response, config_changed) = if path.starts_with("/v1/read/") {
+        if cn.is_none() && api_auth.is_none() {
+            (error_response("403 Forbidden", "client certificate or API key required"), false)
+        } else if method != "GET" {
+            (error_response("405 Method Not Allowed", "read routes are GET only"), false)
+        } else {
+            (route_read(store, config, &path).await, false)
+        }
+    } else if path == "/v1/admin/reload" && method == "POST" {
         if !is_admin {
             (error_response("403 Forbidden", "controller certificate required"), false)
         } else {
@@ -1437,6 +1593,22 @@ async fn route_one(
                 ),
                 Err(e) => (error_response("400 Bad Request", e), false),
             }
+        }
+    } else if let (true, Some(actor), Some(_role)) = (cn.is_none(), api_actor.as_ref(), api_auth.as_ref()) {
+        // Bearer-authenticated request: operator keys run the config
+        // workflow; anything else was already filtered by api_role_allows.
+        if !api_role_allows(_role.1, &method, &path) {
+            (error_response("403 Forbidden", "api key role does not permit this route"), false)
+        } else if path.starts_with("/v1/config") {
+            let resp = route_config(config, &method, &path, &body, true, Some(actor)).await;
+            let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
+            let changed = ok && (path == "/v1/config/commit"
+                || path == "/v1/config/rollback"
+                || path == "/v1/config/git/pull"
+                || path == "/v1/config/confirm");
+            (resp, changed)
+        } else {
+            (error_response("404 Not Found", "unknown route"), false)
         }
     } else if path.starts_with("/v1/config") {
         let resp = route_config(config, &method, &path, &body, is_admin, cn).await;
@@ -2388,6 +2560,71 @@ ap "ap1" {
             now_ms(),
         ).unwrap();
         assert_eq!(aft, serde_json::json!(true));
+    }
+
+    #[test]
+    fn api_key_bearerParsing_roles_and_read_routes() {
+        let hdrs = vec![
+            ("authorization".to_string(), "Bearer wfk_abc".to_string()),
+            ("x-api-key".to_string(), "wfk_alt".to_string()),
+        ];
+        assert_eq!(api_bearer(&hdrs).as_deref(), Some("wfk_abc"));
+        assert_eq!(api_bearer(&[("x-api-key".into(), "wfk_alt".into())]).as_deref(), Some("wfk_alt"));
+        assert_eq!(api_bearer(&[]), None);
+        assert_eq!(api_bearer(&[("authorization".into(), "Basic zzz".into())]), None);
+        // viewer: GET reads only
+        assert!(api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/read/status"));
+        assert!(api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/config/active"));
+        assert!(!api_role_allows(crate::auth::Role::Viewer, "POST", "/v1/config/set"));
+        assert!(!api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/config/log"));
+        // operator: reads + full config workflow
+        assert!(api_role_allows(crate::auth::Role::Operator, "POST", "/v1/config/set"));
+        assert!(api_role_allows(crate::auth::Role::Operator, "POST", "/v1/config/commit"));
+        assert!(api_role_allows(crate::auth::Role::Operator, "GET", "/v1/read/logs?q=x"));
+        assert!(!api_role_allows(crate::auth::Role::Operator, "POST", "/v1/agent/client"));
+    }
+
+    #[tokio::test]
+    async fn read_routes_serve_status_client_and_logs() {
+        let store = std::sync::Arc::new(StateStore::new("read"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"model":"t","radios":[]}), None,
+        );
+        let mac = "02:00:00:00:00:42";
+        store.set_local(StateKey::UserField { client: mac.into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: mac.into(), field: "ssid".into() }, serde_json::json!("lab"), None);
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "tk".into() },
+            serde_json::json!({"tk":"aabb","kck_verified":true}), None,
+        );
+        let (cfg, _dir) = manager("read-api");
+        let resp = route_read(&store, &cfg, "/v1/read/status").await;
+        let body = json_body(&resp);
+        assert!(body["aps"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{body}");
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        let resp = route_read(&store, &cfg, "/v1/read/client?mac=02:00:00:00:00:42").await;
+        let body = json_body(&resp);
+        assert_eq!(body["ap"], "ap1");
+        assert_eq!(body["ssid"], "lab");
+        // tk object exposed, raw key bytes stripped.
+        assert!(body["tk"].get("tk").is_none(), "{body}");
+        assert_eq!(body["tk"]["kck_verified"], true);
+        let bad = route_read(&store, &cfg, "/v1/read/client").await;
+        assert!(String::from_utf8_lossy(&bad).contains("400"));
+        // logs without a backend degrade to an explicit telemetry_error.
+        let saved = crate::telemetry::clickhouse_url();
+        crate::telemetry::set_clickhouse_url(None);
+        let resp = route_read(&store, &cfg, "/v1/read/logs?minutes=5").await;
+        let body = json_body(&resp);
+        assert!(body["telemetry_error"].is_string(), "{body}");
+        crate::telemetry::set_clickhouse_url(saved);
+        let unknown = route_read(&store, &cfg, "/v1/read/nope").await;
+        assert!(String::from_utf8_lossy(&unknown).contains("404"));
     }
 
 }
