@@ -2,7 +2,7 @@ use crate::radius::{
     capture_pmk_from_accept, extract_msk, replace_mppe_keys, sign_request_authenticator,
     sign_response_authenticator, verify_message_authenticator, verify_request_authenticator,
     verify_response_authenticator, Packet, ACCESS_ACCEPT, ACCESS_CHALLENGE, ACCESS_REJECT,
-    ACCESS_REQUEST, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE,
+    ACCESS_REQUEST, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE, ATTR_CALLING_STATION_ID,
 };
 use crate::StateStore;
 use std::net::SocketAddr;
@@ -97,6 +97,9 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 if let Ok(Some((recv, send))) = extract_msk(&resp, &proxy.upstream_secret, &req_auth) {
                     if let Err(e) = capture_pmk_from_accept(&resp, &packet, &proxy.upstream_secret, &req_auth, &proxy.store) {
                         eprintln!("radius: key capture error: {e}");
+                    }
+                    if let Some(client) = packet.get_string(ATTR_CALLING_STATION_ID) {
+                        crate::okc::on_pmk_available(&proxy.store, &client, crate::now_ms());
                     }
                     replace_mppe_keys(&mut resp, &proxy.ap_secret, &req_auth, &recv, &send);
                 }

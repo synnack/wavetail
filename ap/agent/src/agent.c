@@ -44,9 +44,16 @@ static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
-		       bool force, bool new_assoc);
+		       bool force, bool new_assoc, bool ft, unsigned akm);
 static void assoc_schedule_post(const char *ifname, const char *mac);
 static const char *json_get_string(json_object *obj, const char *key);
+static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t tklen,
+			  char *suite, size_t suitelen, char *aa, size_t aalen);
+static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
+			  const char *suite, const char *aa);
+static bool sta_uses_ft(const char *iface, const char *mac);
+static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm);
+static void report_sta_pmk(const char *iface, const char *mac);
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
@@ -65,9 +72,24 @@ static bool ifname_is_keyed(const char *ifname)
 	return false;
 }
 
-/* 802.11r FT-enabled BSS ifnames (non-controller-keyed). */
+/* 802.11r FT-enabled BSS ifnames. */
 static char g_ft_ifnames[16][32];
 static int g_ft_n;
+
+/* SAE-enabled BSS ifnames (hostapd owns SAE auth; its PMK is reported to the
+ * controller for SAE/FT-SAE key tracking and controller-keyed FT-SAE). */
+static char g_sae_ifnames[16][32];
+static int g_sae_n;
+
+static bool ifname_is_sae(const char *ifname)
+{
+	if (!ifname)
+		return false;
+	for (int j = 0; j < g_sae_n; j++)
+		if (!strcmp(g_sae_ifnames[j], ifname))
+			return true;
+	return false;
+}
 
 static bool ifname_is_ft(const char *ifname)
 {
@@ -106,9 +128,26 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 	assoc_post_armed = false;
 	int n = g_pending_assoc_n;
 	g_pending_assoc_n = 0;
-	for (int i = 0; i < n; i++)
-		post_assoc(g_pending_assoc[i].ifname, g_pending_assoc[i].mac,
-			   false, true, true);
+	for (int i = 0; i < n; i++) {
+		const char *ifname = g_pending_assoc[i].ifname;
+		const char *mac = g_pending_assoc[i].mac;
+		bool tk_reported = false;
+		if (ifname_is_keyed(ifname)) {
+			char tk[33], suite[8], aa[18];
+			if (query_sta_key(ifname, mac, tk, sizeof(tk), suite,
+					  sizeof(suite), aa, sizeof(aa))) {
+				post_keyed_tk(ifname, mac, tk, suite, aa);
+				tk_reported = true;
+			}
+		}
+		bool ft = false;
+		unsigned akm = 0;
+		if (ifname_is_keyed(ifname))
+			(void)sta_key_info(ifname, mac, &ft, &akm);
+		post_assoc(ifname, mac, tk_reported, true, true, ft, akm);
+		if (ifname_is_sae(ifname))
+			report_sta_pmk(ifname, mac);
+	}
 }
 
 static void assoc_schedule_post(const char *ifname, const char *mac)
@@ -208,6 +247,144 @@ static void run_authorize(const char *resp)
 	json_object_put(root);
 }
 
+
+/* Apply controller-provided OKC/FT PMKSA entries to hostapd via the standard
+ * PMKSA_ADD control-interface command, and remove entries that disappeared
+ * from the desired state (PMKSA_DEL via the patched ubus method). Runs on
+ * every desired poll; unchanged entries are not re-applied. */
+struct applied_pmksa {
+	char iface[32];
+	char mac[18];
+	char pmk[65];
+	char pmkid[33];
+};
+static struct applied_pmksa g_pmksa_applied[128];
+static int g_pmksa_applied_n;
+
+static bool pmksa_same(const struct applied_pmksa *a, const char *iface,
+		       const char *mac, const char *pmk, const char *pmkid)
+{
+	return !strcmp(a->iface, iface) && !strcasecmp(a->mac, mac) &&
+	       !strcmp(a->pmk, pmk) && !strcmp(a->pmkid, pmkid);
+}
+
+static void pmksa_del(const char *iface, const char *mac)
+{
+	if (!iface || !safe_ft_token(iface) || !mac)
+		return;
+	char cmd[256];
+	snprintf(cmd, sizeof(cmd),
+		 "ubus call hostapd.%s wifictl_pmksa_del '{\"addr\":\"%s\"}' 2>/dev/null",
+		 iface, mac);
+	(void)system(cmd);
+}
+
+static void run_pmksa(const char *resp)
+{
+	json_object *root, *arr;
+	if (!resp || !*resp)
+		return;
+	root = json_tokener_parse(resp);
+	if (!root)
+		return;
+	if (!json_object_object_get_ex(root, "pmksa", &arr) ||
+	    json_object_get_type(arr) != json_type_array) {
+		json_object_put(root);
+		return;
+	}
+	bool keep[128] = {0};
+	size_t n = json_object_array_length(arr);
+	for (size_t i = 0; i < n && i < 128; i++) {
+		json_object *e = json_object_array_get_idx(arr, i);
+		const char *iface = json_get_string(e, "iface");
+		const char *mac = json_get_string(e, "mac");
+		const char *pmk = json_get_string(e, "pmk");
+		const char *pmkid = json_get_string(e, "pmkid");
+		unsigned int m[6];
+		char extra[2], cmac[18];
+		if (!iface || !safe_ft_token(iface) || !mac ||
+		    sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+		    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+		    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+			continue;
+		if (!pmk || strlen(pmk) != 64 || !pmkid || strlen(pmkid) != 32)
+			continue;
+		bool hex_ok = true;
+		for (const char *p = pmk; *p; p++)
+			if (!isxdigit((unsigned char)*p)) hex_ok = false;
+		for (const char *p = pmkid; *p; p++)
+			if (!isxdigit((unsigned char)*p)) hex_ok = false;
+		if (!hex_ok)
+			continue;
+		json_object *o = NULL;
+		int akmp = 1, expires = 43200;
+		if (json_object_object_get_ex(e, "akmp", &o) && o)
+			akmp = json_object_get_int(o);
+		if (json_object_object_get_ex(e, "expires_s", &o) && o)
+			expires = json_object_get_int(o);
+		if (expires <= 0 || expires > 86400)
+			expires = 43200;
+		if (akmp <= 0)
+			akmp = 1;
+		snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+			 m[0], m[1], m[2], m[3], m[4], m[5]);
+		int found = -1;
+		for (int j = 0; j < g_pmksa_applied_n; j++) {
+			if (pmksa_same(&g_pmksa_applied[j], iface, cmac, pmk, pmkid)) {
+				found = j;
+				break;
+			}
+		}
+		if (found >= 0) {
+			keep[found] = true;
+			continue;
+		}
+		char cmd[512];
+		snprintf(cmd, sizeof(cmd),
+			 "/usr/sbin/hostapd_cli -i %s PMKSA_ADD %s %s %s %d %d 2>/dev/null",
+			 iface, cmac, pmkid, pmk, expires, akmp);
+		if (system(cmd) != 0) {
+			fprintf(stderr, "pmksa add %s on %s failed\n", cmac, iface);
+			continue;
+		}
+		/* Replace an older entry for the same (iface, mac) in our cache. */
+		int slot = -1;
+		for (int j = 0; j < g_pmksa_applied_n; j++) {
+			if (!strcmp(g_pmksa_applied[j].iface, iface) &&
+			    !strcasecmp(g_pmksa_applied[j].mac, cmac)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot < 0 && g_pmksa_applied_n < 128)
+			slot = g_pmksa_applied_n++;
+		if (slot >= 0) {
+			snprintf(g_pmksa_applied[slot].iface,
+				 sizeof(g_pmksa_applied[slot].iface), "%s", iface);
+			snprintf(g_pmksa_applied[slot].mac,
+				 sizeof(g_pmksa_applied[slot].mac), "%s", cmac);
+			snprintf(g_pmksa_applied[slot].pmk,
+				 sizeof(g_pmksa_applied[slot].pmk), "%s", pmk);
+			snprintf(g_pmksa_applied[slot].pmkid,
+				 sizeof(g_pmksa_applied[slot].pmkid), "%s", pmkid);
+			keep[slot] = true;
+		}
+	}
+	/* Remove stale entries that are no longer in the desired set. */
+	int w = 0;
+	for (int j = 0; j < g_pmksa_applied_n; j++) {
+		if (!keep[j]) {
+			pmksa_del(g_pmksa_applied[j].iface, g_pmksa_applied[j].mac);
+			continue;
+		}
+		if (w != j)
+			g_pmksa_applied[w] = g_pmksa_applied[j];
+		w++;
+	}
+	g_pmksa_applied_n = w;
+	json_object_put(root);
+}
 
 static void post_bfd_state(const char *ip, bool up);
 static void report_ap_info(void);
@@ -453,8 +630,16 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		if (ifname && addr &&
 		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
 			/* Port-authorized transition: report immediately (bypass the
-			 * poll dedup) so the controller stops re-sending M1. */
-			post_assoc(ifname, addr, true, true, false);
+			 * poll dedup) so the controller stops re-sending M1. For a
+			 * controller-keyed FT reassociation hostapd derived the
+			 * target-BSS TK; hand it to the controller first. */
+			if (ifname_is_keyed(ifname)) {
+				char tk[33], suite[8], aa[18];
+				if (query_sta_key(ifname, addr, tk, sizeof(tk), suite,
+						  sizeof(suite), aa, sizeof(aa)))
+					post_keyed_tk(ifname, addr, tk, suite, aa);
+			}
+			post_assoc(ifname, addr, true, true, false, false, 0);
 		}
 		if (ifname && addr && !strcmp(method, "assoc") && ifname_is_keyed(ifname)) {
 			/* Report new associations promptly so PSK clients get M1
@@ -621,7 +806,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		post_assoc(cc->iface, mac,
 			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false,
-			   false, false);
+			   false, false, false, 0);
 		if (!client_rrm_capable(c[C_RRM]))
 			continue;
 		int32_t signal = c[C_SIGNAL] ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
@@ -1703,8 +1888,155 @@ static int ifname_vlan(const char *ifname)
 	return vlan;
 }
 
+static bool ubus_call_json(const char *iface, const char *method, const char *mac,
+			   char *out, size_t outlen)
+{
+	unsigned int m[6];
+	char extra[2], cmac[18];
+	if (!iface || !safe_ft_token(iface) || !method || !out || outlen < 8)
+		return false;
+	if (!mac || sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return false;
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	char cmd[256];
+	snprintf(cmd, sizeof(cmd),
+		 "ubus call hostapd.%s %s '{\"addr\":\"%s\"}' 2>/dev/null",
+		 iface, method, cmac);
+	FILE *fp = popen(cmd, "r");
+	if (!fp)
+		return false;
+	size_t n = fread(out, 1, outlen - 1, fp);
+	out[n] = 0;
+	int rc = pclose(fp);
+	return rc == 0 && n > 0;
+}
+
+static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t tklen,
+			  char *suite, size_t suitelen, char *aa, size_t aalen)
+{
+	char buf[1024];
+	if (!tk || tklen < 33 || !suite || suitelen < 8 || !aa || aalen < 18)
+		return false;
+	if (!ubus_call_json(iface, "wifictl_sta_key", mac, buf, sizeof(buf)))
+		return false;
+	json_object *root = json_tokener_parse(buf);
+	if (!root)
+		return false;
+	const char *t = json_get_string(root, "tk");
+	const char *s = json_get_string(root, "suite");
+	const char *a = json_get_string(root, "aa");
+	bool ok = t && strlen(t) == 32 && s && a && strlen(a) == 17;
+	if (ok) {
+		for (const char *p = t; *p; p++)
+			if (!isxdigit((unsigned char)*p)) ok = false;
+		if (strcmp(s, "ccmp") && strcmp(s, "gcmp"))
+			ok = false;
+		for (const char *p = a; *p; p++)
+			if (!isxdigit((unsigned char)*p) && *p != ':') ok = false;
+	}
+	if (ok) {
+		snprintf(tk, tklen, "%s", t);
+		snprintf(suite, suitelen, "%s", s);
+		snprintf(aa, aalen, "%s", a);
+	}
+	json_object_put(root);
+	return ok;
+}
+
+static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
+			  const char *suite, const char *aa)
+{
+	if (!ifname || !safe_ft_token(ifname) || !mac || !tk || !suite || !aa)
+		return;
+	char body[320];
+	int n = snprintf(body, sizeof(body),
+			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"tk\":\"%s\",\"suite\":\"%s\",\"aa\":\"%s\"}",
+			 mac, ifname, tk, suite, aa);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	for (int c = 0; c < g_cfg.controller_count; c++) {
+		size_t rlen = 0;
+		char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/tk",
+					   body, (size_t)n, g_cfg.cert, g_cfg.key,
+					   g_cfg.ca, &rlen);
+		if (resp) {
+			fprintf(stderr, "keyed tk reported %s on %s\n", mac, ifname);
+			free(resp);
+			break;
+		}
+	}
+}
+
+static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm)
+{
+	char buf[512];
+	if (ft)
+		*ft = false;
+	if (akm)
+		*akm = 0;
+	if (!ubus_call_json(iface, "wifictl_sta_info", mac, buf, sizeof(buf)))
+		return false;
+	json_object *root = json_tokener_parse(buf);
+	if (!root)
+		return false;
+	json_object *o = NULL;
+	if (ft && json_object_object_get_ex(root, "ft", &o) && o)
+		*ft = json_object_get_boolean(o) != 0;
+	if (akm && json_object_object_get_ex(root, "akm", &o) && o)
+		*akm = (unsigned)json_object_get_int64(o);
+	json_object_put(root);
+	return true;
+}
+
+static bool sta_uses_ft(const char *iface, const char *mac)
+{
+	bool ft = false;
+	(void)sta_key_info(iface, mac, &ft, NULL);
+	return ft;
+}
+
+static void report_sta_pmk(const char *iface, const char *mac)
+{
+	char buf[1024];
+	if (!iface || !safe_ft_token(iface) || !mac)
+		return;
+	if (!ubus_call_json(iface, "wifictl_sta_pmk", mac, buf, sizeof(buf)))
+		return;
+	json_object *root = json_tokener_parse(buf);
+	if (!root)
+		return;
+	const char *pmk = json_get_string(root, "pmk");
+	bool ok = pmk && strlen(pmk) == 64;
+	if (ok)
+		for (const char *p = pmk; *p; p++)
+			if (!isxdigit((unsigned char)*p)) ok = false;
+	if (ok) {
+		char body[256];
+		int n = snprintf(body, sizeof(body),
+				 "{\"mac\":\"%s\",\"iface\":\"%s\",\"xxkey\":\"%s\"}",
+				 mac, iface, pmk);
+		if (n > 0 && n < (int)sizeof(body)) {
+			for (int c = 0; c < g_cfg.controller_count; c++) {
+				size_t rlen = 0;
+				char *resp = https_request(g_cfg.controllers[c], "POST",
+							   "/v1/agent/xxkey", body, (size_t)n,
+							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+				if (resp) {
+					free(resp);
+					break;
+				}
+			}
+		}
+	}
+	json_object_put(root);
+}
+
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
-		       bool force, bool new_assoc)
+		       bool force, bool new_assoc, bool ft, unsigned akm)
 {
 	if (!ifname || !mac || !*mac)
 		return;
@@ -1748,11 +2080,19 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	if (vlan < 0)
 		return;
 	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
-	char body[384];
+	char ft_field[64] = "";
+	if (new_assoc && ifname_is_keyed(ifname)) {
+		if (akm)
+			snprintf(ft_field, sizeof(ft_field), ",\"ft\":%s,\"akm\":%u",
+				 ft ? "true" : "false", akm);
+		else
+			snprintf(ft_field, sizeof(ft_field), ",\"ft\":%s", ft ? "true" : "false");
+	}
+	char body[512];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s}",
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s}",
 			 mac, vlan, band, ifname, authorized ? "true" : "false",
-			 new_assoc ? ",\"new_assoc\":true" : "");
+			 new_assoc ? ",\"new_assoc\":true" : "", ft_field);
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
@@ -2762,6 +3102,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	int nkeyed = 0;
 	char ft_ifnames[16][32];
 	int nft = 0;
+	char sae_ifnames[16][32];
+	int nsae = 0;
 	char wait_ifnames[32][32];
 	int nwait = 0;
 
@@ -2812,7 +3154,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
 		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
-		bool ft = json_get_bool_or(pf, "ft", false) && !controller_keyed;
+		bool ft = json_get_bool_or(pf, "ft", false);
+		bool okc = json_get_bool_or(pf, "okc", false);
 		const char *ft_md = json_get_string(pf, "mobility_domain");
 		const char *ft_r0 = json_get_string(pf, "r0kh_id");
 		if (!sec || !safe_ifaces(sec) || !ifname || !safe_ifaces(ifname) ||
@@ -2837,6 +3180,11 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (ft && nft < (int)(sizeof(ft_ifnames) / sizeof(ft_ifnames[0]))) {
 			snprintf(ft_ifnames[nft], sizeof(ft_ifnames[nft]), "%s", ifname);
 			nft++;
+		}
+		if (strstr(enc, "sae") &&
+		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
+			snprintf(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), "%s", ifname);
+			nsae++;
 		}
 		if (fb && tm && safe_value(tm))
 			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
@@ -2876,6 +3224,17 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		} else {
 			snprintf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wifictl_controller_keyed", sec);
+		}
+		(void)system(cmd);
+		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
+		 * cache, and controller-keyed FT preloads XXKey PMKSA entries via
+		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
+		if (ft || (okc && !controller_keyed)) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.auth_cache='1'", sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.auth_cache", sec);
 		}
 		(void)system(cmd);
 		/* 802.11r FT: hostapd's built-in FT RRB pushes/pulls PMK-R1
@@ -3019,6 +3378,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
 	}
+	/* hostapd restarts on wifi reconf and loses all PMKSA cache entries. */
+	g_pmksa_applied_n = 0;
 	/* Wait briefly for the BSS netdevs to appear, then tell mt7915 which
 	 * BSSIDs are keyless/raw split-MAC. */
 	for (int t = 0; t < 50; t++) {
@@ -3043,6 +3404,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(g_ft_ifnames[g_ft_n], sizeof(g_ft_ifnames[g_ft_n]),
 				 "%s", ft_ifnames[j]);
 			g_ft_n++;
+		}
+	}
+	g_sae_n = 0;
+	for (int j = 0; j < nsae; j++) {
+		if (g_sae_n < (int)(sizeof(g_sae_ifnames) / sizeof(g_sae_ifnames[0]))) {
+			snprintf(g_sae_ifnames[g_sae_n], sizeof(g_sae_ifnames[g_sae_n]),
+				 "%s", sae_ifnames[j]);
+			g_sae_n++;
 		}
 	}
 	/* 48 MACs max (32 GRE + 16 keyed) * 18 chars = 864 — size for the
@@ -3180,6 +3549,31 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	return 0;
 }
 
+/* Hash only the profile/configuration portion of desired state. Volatile
+ * per-client sections (authorize actions and OKC/FT PMKSA entries) are
+ * consumed on every poll without triggering a wifi reconf. */
+static uint64_t desired_profile_hash(const char *body)
+{
+	json_object *root = json_tokener_parse(body);
+	if (!root)
+		return fnv1a(body);
+	json_object *copy = json_object_new_object();
+	if (!copy) {
+		json_object_put(root);
+		return fnv1a(body);
+	}
+	json_object_object_foreach(root, key, val) {
+		if (!strcmp(key, "authorize") || !strcmp(key, "pmksa"))
+			continue;
+		json_object_object_add(copy, key, json_object_get(val));
+	}
+	const char *s = json_object_to_json_string(copy);
+	uint64_t h = s ? fnv1a(s) : fnv1a(body);
+	json_object_put(copy);
+	json_object_put(root);
+	return h;
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -3192,12 +3586,13 @@ static void poll_desired(void)
 			fprintf(stderr, "desired GET failed: %s\n", g_cfg.controllers[i]);
 			continue;
 		}
-		uint64_t hash = fnv1a(body);
+		uint64_t hash = desired_profile_hash(body);
 		if (g_profile_checked && hash == g_last_profile_hash) {
 			/* Authorize actions ride every desired poll so a
 			 * controller-side M3 completion reaches the AP fast
 			 * even when nothing else in the desired state changed. */
 			run_authorize(body);
+			run_pmksa(body);
 			json_object *root = json_tokener_parse(body);
 			if (root) {
 				apply_controller_uplinks(root);
@@ -3207,6 +3602,7 @@ static void poll_desired(void)
 			return;
 		}
 		run_authorize(body);
+		run_pmksa(body);
 		json_object *root = json_tokener_parse(body);
 		free(body);
 		if (!root)

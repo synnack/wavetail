@@ -532,7 +532,7 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(api.contains("eap_active || (fresh_tk && tk_age_ms < 1000)"),
             "new_assoc must not disturb an in-flight or just-completed EAP handshake");
     assert!(src.contains("\\\"new_assoc\\\":true"), "agent report must carry new_assoc flag");
-    assert!(src.contains("post_assoc(ifname, addr, true, true, false)"),
+    assert!(src.contains("post_assoc(ifname, addr, true, true, false, false, 0)"),
             "sta-authorized event must bypass the poll dedup");
     let api = include_str!("../src/api.rs");
     assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
@@ -943,4 +943,67 @@ fn ft_eap_psk_sae_neighbor_preprovisioning_is_wired() {
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
     assert!(!patch.contains("wifictl_ft_key"),
             "hostapd already has FT RRB; no custom FT ubus patch needed");
+}
+
+#[test]
+fn controller_keyed_ft_and_okc_are_wired() {
+    let ft = include_str!("../src/ft.rs");
+    assert!(ft.contains("pub fn keyed_r0kh_id"),
+            "controller-keyed FT shared R0KH-ID helper missing");
+    assert!(ft.contains("pub fn mobility_domain(ssid: &str) -> [u8; 2]"),
+            "802.11r MDID must be 2 octets (4 hex chars for hostapd)");
+    assert!(ft.contains("fn keyed_targets"),
+            "controller-keyed FT PMKSA target resolution missing");
+    let keys = include_str!("../src/ft_keys.rs");
+    for marker in [
+        "derive_pmk_r0", "derive_pmk_r1", "derive_ft_ptk", "rsn_pmkid",
+        "parse_rsn_ie", "key_descriptor_version", "ftie", "mdie", "tie",
+    ] {
+        assert!(keys.contains(marker), "FT key helper missing: {marker}");
+    }
+    let ptk = include_str!("../src/ptk.rs");
+    for marker in [
+        "keyed_rsn_ie_for", "assoc_ft", "ft pmkr1name mismatch",
+        "derive_ft_ptk", "ft_keys::ftie", "ft_keys::mdie",
+        "eapol_key_data", "build_eapol_m1_pmkid",
+    ] {
+        assert!(ptk.contains(marker), "controller FT handshake wiring missing: {marker}");
+    }
+    let okc = include_str!("../src/okc.rs");
+    for marker in [
+        "update_keyed_pmksa", "desired_pmksa", "akmp_for_keyed_ft",
+        "derive_pmkid", "prune(", "on_pmk_available",
+    ] {
+        assert!(okc.contains(marker), "OKC wiring missing: {marker}");
+    }
+    let api = include_str!("../src/api.rs");
+    for marker in [
+        "\"/v1/agent/tk\"", "\"/v1/agent/xxkey\"", "assoc_ft",
+        "update_keyed_pmksa", "invalidate_client_handshake_keep_pmk",
+        "\"pmksa\": crate::okc::desired_pmksa",
+    ] {
+        assert!(api.contains(marker), "controller API FT/OKC marker missing: {marker}");
+    }
+    let fleet = include_str!("../src/fleet.rs");
+    assert!(fleet.contains("pub okc: bool"), "ssid-profile OKC flag missing");
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "run_pmksa", "PMKSA_ADD", "wifictl_pmksa_del", "g_pmksa_applied",
+        "query_sta_key", "post_keyed_tk", "report_sta_pmk",
+        "wifictl_sta_info", "wifictl_sta_pmk", "g_sae_ifnames",
+        "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm)",
+        "desired_profile_hash",
+    ] {
+        assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
+    }
+    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+    for marker in [
+        "wifictl_sta_key", "wifictl_sta_pmk", "wifictl_sta_info",
+        "wifictl_pmksa_del", "Derived PMK-R1 from controller PMKSA",
+        "WPA_KEY_MGMT_FT", "wpa_auth_pmksa_remove",
+    ] {
+        assert!(patch.contains(marker), "hostapd controller-keyed FT hook missing: {marker}");
+    }
+    assert!(!patch.contains("wifictl_ft_key"),
+            "hostapd should use its own FT implementation, not a custom key hook");
 }

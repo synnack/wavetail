@@ -69,6 +69,12 @@ struct ClientAssocRequest {
     /// new association must discard any previous session's TK/M1 state.
     #[serde(default)]
     new_assoc: bool,
+    /// Client selected an 802.11r FT AKM in its association RSN IE.
+    #[serde(default)]
+    ft: Option<bool>,
+    /// Hostapd WPA_KEY_MGMT_* bitmask for the client's selected AKM.
+    #[serde(default)]
+    akm: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +87,24 @@ struct KeyedBssReport {
 struct BssReport {
     ifname: String,
     mac: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyedTkReport {
+    mac: String,
+    iface: String,
+    tk: String,
+    #[serde(default)]
+    aa: Option<String>,
+    #[serde(default)]
+    suite: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XxKeyReport {
+    mac: String,
+    iface: String,
+    xxkey: String,
 }
 
 
@@ -523,6 +547,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     // to its own keyed BSSes and sets the mac80211 authorized
                     // flag via the patched hostapd's ubus method.
                     "authorize": authorize,
+                    "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     "controller_uplinks": controller_uplinks,
                 }),
             )
@@ -718,6 +743,20 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 serde_json::json!(now_ms()),
                 expires,
             );
+            if req.new_assoc || req.ft.is_some() {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "assoc_ft".into() },
+                    serde_json::json!(req.ft.unwrap_or(false)),
+                    expires,
+                );
+            }
+            if req.new_assoc || req.akm.is_some() {
+                store.set_local(
+                    StateKey::UserField { client: req.mac.clone(), field: "assoc_akm".into() },
+                    serde_json::json!(req.akm.unwrap_or(0)),
+                    expires,
+                );
+            }
             let pair: Option<Vec<String>> = store
                 .get(
                     &StateKey::UserField { client: format!("ap:{ap_id}"), field: "pair".into() },
@@ -776,6 +815,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     }
                 }
                 let eap_active = crate::eap_relay::session_active(&client_mac);
+                let assoc_ft = req.ft.unwrap_or(false);
                 let mut skip_m1 = false;
                 if req.new_assoc {
                     if is_keyed && is_psk {
@@ -784,15 +824,27 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                         crate::ptk::invalidate_client_handshake(&store, &req.mac);
                         crate::eap_relay::reset_session(&client_mac);
                     } else if is_keyed {
-                        // Keyed EAP: EAPOL-Start normally already started the
-                        // exchange. Only clear stale state and send an
+                        // Keyed EAP/SAE: EAPOL-Start normally already started
+                        // the exchange. Only clear stale state and send an
                         // identity request if no EAP exchange is in flight and
                         // no just-completed TK exists; otherwise a delayed
                         // new_assoc report would race EAP and wipe the new TK.
+                        // FT initial associations run EAP/SAE fresh; non-FT
+                        // EAP keeps a same-SSID cached RADIUS PMK so OKC
+                        // clients can complete M1/M2 without re-running EAP.
                         if eap_active || (fresh_tk && tk_age_ms < 1000) {
                             skip_m1 = true;
-                        } else {
+                        } else if assoc_ft {
                             crate::ptk::invalidate_client_handshake(&store, &req.mac);
+                            crate::eap_relay::reset_session(&client_mac);
+                        } else {
+                            let ssid = crate::ptk::find_ap_profile(
+                                &store, cn, Some(iface), now,
+                            )
+                            .map(|(s, _, _)| s);
+                            crate::ptk::invalidate_client_handshake_keep_pmk(
+                                &store, &req.mac, ssid.as_deref(),
+                            );
                             crate::eap_relay::reset_session(&client_mac);
                         }
                     }
@@ -824,6 +876,14 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                     expires,
                 );
                 crate::ft::on_client_assoc(
+                    store,
+                    cn,
+                    iface,
+                    &req.mac,
+                    req.new_assoc,
+                    now_ms(),
+                );
+                crate::okc::on_client_assoc(
                     store,
                     cn,
                     iface,
@@ -867,7 +927,131 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
                 Some(now + 24 * 3600 * 1000),
             );
             crate::ft::recompute_for_ap(store, cn, now);
+            crate::okc::recompute_for_ap(store, cn, now);
             response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
+        }
+        ("POST", "/v1/agent/tk") => {
+            // Controller-keyed FT: hostapd derived the target-BSS PTK/TK
+            // during FT reassociation; the agent reports it so the controller
+            // dataplane decrypts/encrypts with the per-target-BSS TK.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: KeyedTkReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Ok(mac) = crate::ha::parse_mac(&req.mac) else {
+                return error_response("400 Bad Request", "invalid mac");
+            };
+            let now = now_ms();
+            let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, &req.iface, now) else {
+                return error_response("400 Bad Request", "not a controller-keyed BSS");
+            };
+            let tk_bytes = match crate::okc::hex_decode(&req.tk) {
+                Some(v) if v.len() == 16 => v,
+                _ => return error_response("400 Bad Request", "invalid tk"),
+            };
+            let mut tk = [0u8; 16];
+            tk.copy_from_slice(&tk_bytes);
+            if let Some(aa) = req.aa.as_deref() {
+                let aa_bytes = crate::ha::parse_mac(aa).ok().or_else(|| {
+                    crate::okc::hex_decode(aa).and_then(|v| {
+                        if v.len() == 6 {
+                            let mut m = [0u8; 6];
+                            m.copy_from_slice(&v);
+                            Some(m)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                match aa_bytes {
+                    Some(m) if m == bssid => {}
+                    Some(_) => return error_response("400 Bad Request", "aa mismatch"),
+                    None => return error_response("400 Bad Request", "invalid aa"),
+                }
+            }
+            let suite = match req.suite.as_deref() {
+                Some("gcmp") => "gcmp",
+                _ => "ccmp",
+            };
+            let ssid = crate::ptk::find_ap_profile(store, cn, Some(&req.iface), now)
+                .map(|(s, _, _)| s)
+                .unwrap_or_default();
+            let mac_s = crate::splitmac::mac_str(&mac);
+            let bssid_s = crate::splitmac::mac_str(&bssid);
+            crate::ptk::store_tk(store, &mac_s, &bssid_s, &ssid, true, &tk, &[0u8; 16], suite);
+            response("200 OK", &serde_json::json!({"ok": true}))
+        }
+        ("POST", "/v1/agent/xxkey") => {
+            // Agent reports the SAE PMK (XXKey) from hostapd after SAE auth.
+            // For controller-keyed FT-SAE this seeds the PMKSA/PMK-R0
+            // material on every keyed BSS of the SSID; for non-keyed SAE it
+            // lets the controller track the derived TK and OKC PMKSA.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: XxKeyReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Ok(mac) = crate::ha::parse_mac(&req.mac) else {
+                return error_response("400 Bad Request", "invalid mac");
+            };
+            let now = now_ms();
+            let Some(profile) = crate::ft::profile_for(store, cn, &req.iface, now) else {
+                return error_response("400 Bad Request", "unknown profile/iface");
+            };
+            let is_sae = profile.encryption.to_ascii_lowercase().contains("sae");
+            if !(profile.controller_keyed && profile.ft) && !is_sae {
+                return error_response("400 Bad Request", "not an SAE/FT BSS");
+            }
+            let Some(xxkey) = crate::okc::hex_decode(&req.xxkey) else {
+                return error_response("400 Bad Request", "invalid xxkey");
+            };
+            if xxkey.len() != 32 {
+                return error_response("400 Bad Request", "invalid xxkey length");
+            }
+            let mac_s = crate::splitmac::mac_str(&mac);
+            let xxkey_hex: String = xxkey.iter().map(|b| format!("{b:02x}")).collect();
+            store.set_local(
+                StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
+                serde_json::json!({
+                    "ssid": profile.ssid,
+                    "xxkey": xxkey_hex,
+                    "ap": cn,
+                    "iface": req.iface,
+                    "at_ms": now,
+                }),
+                Some(now + 24 * 3600 * 1000),
+            );
+            if is_sae {
+                // SAE PMK is the XXKey itself; store as the client's PMK so
+                // both the normal SAE PTK path and the FT PMK-R0 path work.
+                store.set_local(
+                    StateKey::Pmk {
+                        client: mac_s.clone(),
+                        pmkid: profile.ssid.clone(),
+                    },
+                    serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
+                    Some(now + 24 * 3600 * 1000),
+                );
+                crate::okc::on_pmk_available(store, &mac_s, now);
+            }
+            if profile.controller_keyed && profile.ft {
+                crate::okc::update_keyed_pmksa(store, &mac_s, now);
+            }
+            let mut m1_sent = false;
+            if profile.controller_keyed {
+                if let Some(f) = crate::ptk::handle_assoc_keyed(
+                    store, cn, &mac, &req.iface, now,
+                ) {
+                    crate::dataplane::send_raw_client_frame(f);
+                    m1_sent = true;
+                }
+            }
+            response("200 OK", &serde_json::json!({"ok": true, "m1_sent": m1_sent}))
         }
         ("POST", "/v1/agent/keyed") => {
             // Agent reports its controller-keyed BSSes (ifname → BSS MAC)
@@ -2108,6 +2292,75 @@ ap "ap1" {
             &StateKey::UserField { client: "ap:ap2".into(), field: "ft_peer:w2v5".into() },
             now_ms(),
         ).is_some());
+    }
+
+    #[tokio::test]
+    async fn keyed_ft_tk_and_xxkey_routes_wire_target_bss_keys() {
+        let store = StateStore::new("keyed-ft-api");
+        let bss = r#"[{"ifname":"w2v5","mac":"02:00:00:00:20:01"}]"#;
+        let r = route(&store, "POST", "/v1/agent/bss", bss.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let keyed = r#"[{"ifname":"w2v5","mac":"02:00:00:00:20:01"}]"#;
+        let r = route(&store, "POST", "/v1/agent/keyed", keyed.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5", "ssid": "ft-sae",
+                "encryption": "sae", "key": "k", "ft": true, "okc": true,
+                "controller_keyed": true,
+            }),
+            None,
+        );
+        // Target-BSS TK reported by the agent after hostapd FT reassociation.
+        let tk_body = serde_json::json!({
+            "mac": "02:00:00:00:00:60", "iface": "w2v5",
+            "tk": "ab".repeat(16), "suite": "gcmp", "aa": "02:00:00:00:20:01",
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/tk", tk_body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let tk = crate::splitmac::lookup_tk(&store, "02:00:00:00:00:60", now_ms()).expect("TK");
+        assert_eq!(tk.aa, [0x02, 0, 0, 0, 0x20, 0x01]);
+        assert_eq!(tk.suite, "gcmp");
+        // AA mismatch is rejected (wrong BSS binding).
+        let bad = serde_json::json!({
+            "mac": "02:00:00:00:00:60", "iface": "w2v5",
+            "tk": "cd".repeat(16), "suite": "ccmp", "aa": "02:00:00:00:20:02",
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/tk", bad.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 400"), "{}", String::from_utf8_lossy(&r));
+
+        // SAE PMK reported by the agent: stored for SAE/FT-SAE derivation and
+        // used to build the initial M1 on a controller-keyed SAE BSS.
+        let xx = serde_json::json!({
+            "mac": "02:00:00:00:00:61", "iface": "w2v5", "xxkey": "55".repeat(32),
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/xxkey", xx.as_bytes(), false, Some("ap1"), None).await;
+        let body = json_body(&r);
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["m1_sent"], true, "keyed SAE PMK must trigger M1: {body}");
+        let pmk = store.get(
+            &StateKey::Pmk { client: "02:00:00:00:00:61".into(), pmkid: "ft-sae".into() },
+            now_ms(),
+        ).expect("SAE PMK stored");
+        assert_eq!(pmk["pmk"], "55".repeat(32));
+        let m1 = store.get(
+            &StateKey::UserField { client: "eapol:02:00:00:00:00:61".into(), field: "m1".into() },
+            now_ms(),
+        ).expect("M1 recorded");
+        assert_eq!(m1["bssid"], "02:00:00:00:20:01");
+        // Association with ft=true records the FT AKM selection.
+        let assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:62", "vlan": 5, "band": "2g",
+            "iface": "w2v5", "authorized": false, "new_assoc": true, "ft": true,
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let aft = store.get(
+            &StateKey::UserField { client: "02:00:00:00:00:62".into(), field: "assoc_ft".into() },
+            now_ms(),
+        ).unwrap();
+        assert_eq!(aft, serde_json::json!(true));
     }
 
 }

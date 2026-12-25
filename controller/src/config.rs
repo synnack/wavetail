@@ -521,7 +521,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "min-rate", "basic-rate", "channel-width", "beacon-interval", "port",
     ];
     let bool_props = [
-        "tagged", "dynamic-vlan", "ft", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
+        "tagged", "dynamic-vlan", "ft", "okc", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
         "disabled", "enabled",
     ];
     if string_props.contains(&prop) {

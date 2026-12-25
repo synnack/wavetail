@@ -498,6 +498,7 @@ pub fn handle_eap_response(
             {
                 eprintln!("eap-relay: key capture error: {e}");
             }
+            crate::okc::on_pmk_available(store, &client_s, now);
             if let Ok(mut map) = sessions().lock() {
                 map.remove(&client);
             }

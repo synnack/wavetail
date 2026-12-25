@@ -185,6 +185,16 @@ pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Extract the EAPOL-Key Key Data field (big-endian length at offset 97).
+pub fn eapol_key_data(eapol: &[u8]) -> Option<&[u8]> {
+    if eapol.len() < 99 || eapol[1] != 3 || eapol[4] != 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([eapol[97], eapol[98]]) as usize;
+    let end = 99usize.checked_add(len)?;
+    (end <= eapol.len()).then(|| &eapol[99..end])
+}
+
 /// 802.11 KDF-SHA256 (hostapd sha256_prf_bits): HMAC-SHA256 over
 /// counter_le16 || label || data || length_bits_le16.
 pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
@@ -2884,42 +2894,68 @@ pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
 
 /// RSN IE hostapd advertises for a controller-keyed BSS profile. M3 Key
 /// Data must carry this exact IE (wpa_supplicant compares it byte-for-byte
-/// with the beacon's RSN IE). Keyed profiles are WPA2 (wpa2/psk2) today:
-/// CCMP group/pairwise, WMM replay-counter capability (0x000c), no PMF.
-pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
-    let akm: [u8; 4] = if enc.contains("sae") {
-        [0x00, 0x0f, 0xac, 0x08] // SAE
-    } else if enc.contains("wpa3") {
-        [0x00, 0x0f, 0xac, 0x05] // WPA-EAP-SHA256
-    } else if enc.contains("psk") && !enc.contains("eap") {
-        [0x00, 0x0f, 0xac, 0x02] // PSK
+/// with the beacon's RSN IE, except for the FT PMKR1Name insertion). When
+/// `ft` is set the AP advertises both the profile's base AKM and the paired
+/// FT AKM, in the same order OpenWrt's hostapd config generator emits them.
+pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8> {
+    use crate::ft_keys::*;
+    let sae_or_wpa3 = enc.contains("sae") || enc.contains("wpa3");
+    let mut akms = Vec::new();
+    if enc.contains("sae") && enc.contains("mixed") {
+        akms.push(AKM_SAE);
+        if ft {
+            akms.push(AKM_FT_SAE);
+        }
+        akms.push(AKM_PSK);
+        akms.push(AKM_PSK_SHA256);
+        if ft {
+            akms.push(AKM_FT_PSK);
+        }
+    } else if enc.contains("wpa3-mixed") {
+        akms.push(AKM_8021X_SHA256);
+        if ft {
+            akms.push(AKM_FT_8021X);
+        }
+        akms.push(AKM_8021X);
     } else {
-        [0x00, 0x0f, 0xac, 0x01] // 802.1X
-    };
-    if enc.contains("sae") || enc.contains("wpa3") {
-        // Pairwise CCMP+GCMP, PMF required (MFPC|MFPR), BIP-CMAC-128 group
-        // management cipher.
-        let mut ie = vec![
-            0x30, 0x1e, 0x01, 0x00,
-            0x00, 0x0f, 0xac, 0x04, // group CCMP
-            0x02, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x00, 0x0f, 0xac, 0x08,
-            0x01, 0x00,
-        ];
-        ie.extend_from_slice(&akm);
-        ie.extend_from_slice(&[0xcc, 0x00]); // RSN cap: WMM + MFPC + MFPR
-        ie.extend_from_slice(&[0x01, 0x00, 0x00, 0x0f, 0xac, 0x06]); // BIP-CMAC-128
-        ie
-    } else {
-        let mut ie = vec![
-            0x30, 0x14, 0x01, 0x00,
-            0x00, 0x0f, 0xac, 0x04, // group CCMP
-            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, // pairwise CCMP
-            0x01, 0x00,
-        ];
-        ie.extend_from_slice(&akm);
-        ie.extend_from_slice(&[0x0c, 0x00]); // RSN cap: 16 PTKSA replay counters (WMM)
-        ie
+        akms.push(base_akm_selector(enc));
+        if ft {
+            akms.push(ft_akm_selector(enc));
+        }
     }
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0x01, 0x00]); // RSN version
+    payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // group CCMP
+    if sae_or_wpa3 {
+        payload.extend_from_slice(&[0x02, 0x00]); // pairwise count 2
+        payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // CCMP
+        payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x08]); // GCMP
+    } else {
+        payload.extend_from_slice(&[0x01, 0x00]); // pairwise count 1
+        payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // CCMP
+    }
+    payload.extend_from_slice(&(akms.len() as u16).to_le_bytes());
+    for a in akms {
+        payload.extend_from_slice(&[0x00, 0x0f, 0xac, a]);
+    }
+    if sae_or_wpa3 {
+        payload.extend_from_slice(&[0xcc, 0x00]); // WMM/PTKSA + MFPC|MFPR
+    } else {
+        payload.extend_from_slice(&[0x0c, 0x00]); // WMM/PTKSA
+    }
+    if let Some(pmkid) = pmkid {
+        payload.extend_from_slice(&[0x01, 0x00]);
+        payload.extend_from_slice(pmkid);
+    }
+    let mut ie = Vec::with_capacity(2 + payload.len());
+    ie.push(0x30);
+    ie.push(payload.len() as u8);
+    ie.extend_from_slice(&payload);
+    ie
+}
+
+pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
+    keyed_rsn_ie_for(enc, false, None)
 }
 
 /// IGTK KDE per 802.11-2020 / hostapd `ieee80211w_kde_add`: selector
@@ -3002,12 +3038,31 @@ pub fn build_eapol_m1(
     replay_counter: u64,
     descriptor_ver: u8,
 ) -> Vec<u8> {
+    build_eapol_m1_pmkid(client, bssid, anonce, replay_counter, descriptor_ver, None)
+}
+
+/// M1 with an optional PMKID KDE (RSN_KEY_DATA_PMKID 00:0f:ac:04). Including
+/// the target-BSS PMKID lets an OKC-capable client use its cached PMKSA and
+/// skip a full EAP exchange; clients without a cached PMKSA fall back to EAP.
+pub fn build_eapol_m1_pmkid(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    anonce: &[u8; 32],
+    replay_counter: u64,
+    descriptor_ver: u8,
+    pmkid: Option<&[u8; 16]>,
+) -> Vec<u8> {
+    let mut kde = Vec::new();
+    if let Some(pmkid) = pmkid {
+        kde.extend_from_slice(&[0xdd, 0x14, 0x00, 0x0f, 0xac, 0x04]);
+        kde.extend_from_slice(pmkid);
+    }
     build_eapol_key(
         0x0008 | 0x0080 | (descriptor_ver as u16),
         16,
         replay_counter,
         anonce,
-        &[],
+        &kde,
         None,
         client,
         bssid,
@@ -3155,6 +3210,46 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
     }
 }
 
+/// Like [`invalidate_client_handshake`], but preserves a cached RADIUS PMK
+/// matching `ssid` (or an empty-SSID record) so controller-keyed OKC can send
+/// an M1 with PMKID and accept M2 from a client using its cached PMKSA.
+/// A full EAP fallback (EAPOL-Start) still uses the clearing variant.
+pub fn invalidate_client_handshake_keep_pmk(
+    store: &StateStore,
+    client: &str,
+    ssid: Option<&str>,
+) {
+    let now = crate::now_ms();
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "tk".into() },
+        serde_json::json!({"kck_verified": false, "at_ms": now}),
+        Some(now + 60_000),
+    );
+    store.set_local(
+        StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
+        serde_json::json!({"at_ms": 0}),
+        Some(now + 60_000),
+    );
+    let keys: Vec<StateKey> = store
+        .snapshot(now)
+        .into_iter()
+        .filter_map(|u| match &u.key {
+            StateKey::Pmk { client: c, pmkid } if c == client => {
+                let keep = ssid.map(|s| pmkid == s || pmkid.is_empty()).unwrap_or(false);
+                if keep { None } else { Some(u.key) }
+            }
+            _ => None,
+        })
+        .collect();
+    for key in keys {
+        store.set_local(
+            key,
+            serde_json::json!({"pmk": "", "invalidated_at_ms": now}),
+            Some(now + 60_000),
+        );
+    }
+}
+
 /// Timestamp of the last M1 sent/recorded for this client (0 if none).
 pub fn m1_at_ms(store: &StateStore, client: &str, at: u64) -> u64 {
     store
@@ -3178,8 +3273,23 @@ pub fn handle_assoc_keyed(
     let client_s = mac_str(client);
     let bssid_s = mac_str(&bssid);
     let (ssid, psk, enc) = find_ap_profile(store, ap_cn, Some(iface), now)?;
-    let pmk: [u8; 32] = if enc.contains("psk") && !enc.contains("eap") {
+    let is_psk = enc.contains("psk") && !enc.contains("eap");
+    let is_sae = enc.contains("sae");
+    let assoc_ft = store
+        .get(
+            &StateKey::UserField { client: client_s.clone(), field: "assoc_ft".into() },
+            now,
+        )
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pmk: [u8; 32] = if is_psk {
         pmk_from_psk(&psk, &ssid)
+    } else if is_sae {
+        // SAE PMK is reported by the agent after hostapd completes SAE auth.
+        match lookup_radius_pmk(store, &client_s, &ssid, now) {
+            Some(p) => p,
+            None => return None,
+        }
     } else {
         // Enterprise: EAP-Request/Identity goes out first; M1 only after the
         // relay's Access-Accept has captured the PMK. Without a captured PMK
@@ -3190,6 +3300,36 @@ pub fn handle_assoc_keyed(
         }
         lookup_radius_pmk(store, &client_s, &ssid, now)?
     };
+    let assoc_akm = store
+        .get(
+            &StateKey::UserField { client: client_s.clone(), field: "assoc_akm".into() },
+            now,
+        )
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    // OKC: for enterprise profiles advertise the target-BSS PMKID in M1 so a
+    // client with a cached PMKSA can respond with M2 directly instead of
+    // starting EAP. Clients without a cached PMKSA ignore M1 and fall back to
+    // EAPOL-Start/full EAP. FT clients use the FT protocol in M2/M3 and do
+    // not expect an OKC PMKID in M1.
+    let okc_pmkid = if !is_psk && !is_sae && !assoc_ft {
+        let akmp = if assoc_akm != 0 {
+            if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256 != 0 {
+                crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256
+            } else if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X != 0 {
+                crate::ft_keys::WPA_KEY_MGMT_IEEE8021X
+            } else {
+                crate::okc::akmp_for_encryption(&enc)
+            }
+        } else {
+            crate::okc::akmp_for_encryption(&enc)
+        };
+        Some(crate::okc::derive_pmkid(&pmk, &bssid, client, akmp))
+    } else {
+        None
+    };
+    let descriptor_ver =
+        crate::ft_keys::key_descriptor_version_for_akm(&enc, assoc_ft, assoc_akm);
     // Reuse a very recent M1 (same ANonce/replay counter) so repeated
     // association polls or an Access-Accept/poll race don't rotate the
     // ANonce while the client is answering the previous M1.
@@ -3216,7 +3356,9 @@ pub fn handle_assoc_keyed(
                         }
                     }
                     if ok {
-                        let m1 = build_eapol_m1(client, &bssid, &anonce, rc, 2);
+                        let m1 = build_eapol_m1_pmkid(
+                            client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
+                        );
                         return Some(eapol_eth_to_80211(&m1));
                     }
                 }
@@ -3253,7 +3395,7 @@ pub fn handle_assoc_keyed(
         }),
         Some(now + 300_000),
     );
-    let m1 = build_eapol_m1(client, &bssid, &anonce, rc, 2);
+    let m1 = build_eapol_m1_pmkid(client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref());
     Some(eapol_eth_to_80211(&m1))
 }
 
@@ -4830,20 +4972,93 @@ pub fn handle_eapol(
             .map(|(_, _, e)| e.clone())
             .unwrap_or_default();
         let ver = ek.key_info & 7;
+        // 802.11r: if the client selected an FT AKM, derive PMK-R0/R1 and the
+        // FT PTK instead of the normal PMK-to-PTK expansion. This applies to
+        // both controller-keyed BSSes (we build M3) and AP-authenticated BSSes
+        // (hostapd builds M3; we still record the verified TK).
+        struct FtCtx {
+            r0kh_id: Vec<u8>,
+            md: [u8; 2],
+            pmk_r1_name: [u8; 16],
+        }
+        let mut ft_ctx: Option<FtCtx> = None;
+        let profile = iface.and_then(|i| crate::ft::profile_for(store, ap_cn, i, now));
+        let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or(false)
+            || crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
+                .map(|p| p.ft)
+                .unwrap_or(false);
+        let mut ft_ptk: Option<[u8; 64]> = None;
+        if ft_profile {
+            if let Some(kd) = eapol_key_data(frame) {
+                if let Some(rsn_elem) = crate::ft_keys::find_ie(kd, 48) {
+                    if let Some(rsn) = crate::ft_keys::parse_rsn_ie(rsn_elem) {
+                        if let Some(ft_sel) = rsn
+                            .akms
+                            .iter()
+                            .copied()
+                            .find(|&a| crate::ft_keys::is_ft_akm_selector(a))
+                        {
+                            let (ssid, psk, _) = ssid_and_psk.as_ref().unwrap();
+                            let xxkey: Vec<u8> = if ft_sel == crate::ft_keys::AKM_FT_PSK {
+                                pmk_from_psk(psk, ssid).to_vec()
+                            } else if ft_sel == crate::ft_keys::AKM_FT_SAE {
+                                crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
+                                    .unwrap_or_else(|| pmk.to_vec())
+                            } else {
+                                crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
+                                    .unwrap_or_else(|| pmk.to_vec())
+                            };
+                            let keyed = profile.as_ref().map(|p| p.controller_keyed).unwrap_or(false)
+                                || bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
+                            let r0kh_id: Vec<u8> = if keyed {
+                                crate::ft::keyed_r0kh_id(ssid).into_bytes()
+                            } else {
+                                let iface_s = iface.unwrap_or("");
+                                let cfg = crate::ft::ft_peer_config(store, ap_cn, iface_s, now);
+                                cfg.and_then(|c| c.get("r0kh_id").and_then(|v| v.as_str()).map(String::from))
+                                    .unwrap_or_else(|| crate::ft::r0kh_id(ap_cn, iface_s))
+                                    .into_bytes()
+                            };
+                            let md = crate::ft::mobility_domain(ssid);
+                            let bssid_mac = bssid_mac(&bssid);
+                            if let Some((pmk_r0, pmk_r0_name)) =
+                                crate::ft_keys::derive_pmk_r0(&xxkey, ssid, &md, &r0kh_id, &src)
+                            {
+                                let (pmk_r1, pmk_r1_name) =
+                                    crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, &src);
+                                if !rsn.pmkids.iter().any(|p| p == &pmk_r1_name) {
+                                    return Ok(report(false, "ft pmkr1name mismatch"));
+                                }
+                                let ptk = crate::ft_keys::derive_ft_ptk(
+                                    &pmk_r1, &snonce, &anonce, &bssid_mac, &src,
+                                );
+                                ft_ptk = Some(ptk);
+                                ft_ctx = Some(FtCtx { r0kh_id, md, pmk_r1_name });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Key descriptor version 3 (AES-128-CMAC / KDF-SHA256) is used by
         // WPA3 and WPA2-SHA256 AKMs; WPA2 enterprise uses version 2
-        // (HMAC-SHA1). Prefer the per-frame descriptor version over the
-        // profile string so mixed WPA2/WPA3 BSSes work for both clients.
+        // (HMAC-SHA1). Version 0 (AKM-defined) with SAE/FT-SAE also uses
+        // AES-CMAC. Prefer the per-frame descriptor version over the profile
+        // string so mixed WPA2/WPA3 BSSes work for both clients.
+        let sae_akm = enc.contains("sae") || ft_ctx.is_some();
         let sha256_akm = ver == 3
+            || (ver == 0 && sae_akm)
             || enc.contains("sae")
             || (ver != 2 && (enc.contains("wpa3") || enc.contains("sha256")));
-        let ptk = if sha256_akm {
+        let ptk = if let Some(ptk) = ft_ptk {
+            ptk
+        } else if sha256_akm {
             derive_ptk_sha256(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
         } else {
             derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
         };
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let mic_verified = if ver == 3 {
+        let mic_verified = if ver == 3 || (ver == 0 && (enc.contains("sae") || ft_ctx.is_some())) {
             verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
         } else if sha256_akm {
             verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
@@ -5038,16 +5253,39 @@ pub fn handle_eapol(
                 serde_json::json!(rc),
                 Some(now + 300_000),
             );
-            let rsn_ie = keyed_rsn_ie(&enc);
+            let mut rsn_ie = keyed_rsn_ie_for(
+                &enc,
+                ft_ctx.is_some(),
+                ft_ctx.as_ref().map(|c| &c.pmk_r1_name),
+            );
+            if enc.contains("sae") {
+                // OpenWrt enables SAE H2E (sae_pwe=2) on SAE BSSes, so hostapd
+                // advertises RSNXE with the SAE-H2E capability in beacons and
+                // M3. Supplicants reject M3 if RSNXE differs from the beacon.
+                rsn_ie.extend_from_slice(&[0xf4, 0x01, 0x20]);
+            }
+            if let Some(ctx) = &ft_ctx {
+                rsn_ie.extend_from_slice(&crate::ft_keys::mdie(&ctx.md));
+            }
             // hostapd only includes the IGTK KDE when PMF is negotiated
             // (the agent sets ieee80211w=2 for wpa3/sae profiles).
-            let extra = if enc.contains("sae") || enc.contains("wpa3") {
+            let mut extra = if enc.contains("sae") || enc.contains("wpa3") {
                 igtk_kde(&igtk, 0, &ipn)
             } else {
                 Vec::new()
             };
+            if let Some(ctx) = &ft_ctx {
+                extra.extend_from_slice(&crate::ft_keys::ftie(
+                    &ctx.r0kh_id,
+                    &bssid_mac(&bssid),
+                    None,
+                    None,
+                ));
+                extra.extend_from_slice(&crate::ft_keys::tie(1, 20_000));
+                extra.extend_from_slice(&crate::ft_keys::tie(2, 10_000));
+            }
             if let Ok(m3) = build_eapol_m3(
-                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc, 2,
+                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc, ver as u8,
             ) {
                 crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
             }
@@ -5726,4 +5964,365 @@ mod socket_lifecycle_tests2 {
         }
         println!("MOCK LOG now: {}", mock.auth_log.lock().unwrap().len());
     }
+}
+
+#[cfg(test)]
+mod ft_controller_tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+
+    const AP: &str = "ap1";
+    const IFACE: &str = "w2v5";
+    const SSID: &str = "ft-ssid";
+    const CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0x51];
+    const BSSID: [u8; 6] = [0x02, 0, 0, 0, 0, 0x52];
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn setup(enc: &str, keyed: bool, ft: bool, key: &str) -> StateStore {
+        let s = StateStore::new("ft-ctrl-test");
+        s.set_local(
+            StateKey::UserField { client: format!("ap:{AP}"), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": IFACE,
+                "ssid": SSID,
+                "encryption": enc,
+                "key": key,
+                "ft": ft,
+                "okc": ft,
+                "controller_keyed": keyed,
+            }),
+            None,
+        );
+        if keyed {
+            s.set_local(
+                StateKey::UserField { client: format!("ap:{AP}"), field: "keyed_bss".into() },
+                serde_json::json!({ IFACE: mac_str(&BSSID) }),
+                None,
+            );
+        }
+        s
+    }
+
+    fn rsn_ft_ie(akm: u8, pmkid: &[u8; 16]) -> Vec<u8> {
+        let mut p = vec![0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00];
+        p.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, akm]);
+        p.extend_from_slice(&[0x0c, 0x00, 0x01, 0x00]);
+        p.extend_from_slice(pmkid);
+        let mut ie = vec![0x30, p.len() as u8];
+        ie.extend_from_slice(&p);
+        ie
+    }
+
+    fn build_m2(ver: u8, rc: u64, snonce: &[u8; 32], kd: &[u8], kck: &[u8; 16]) -> Vec<u8> {
+        let mut eth = build_eapol_key(
+            0x0008 | 0x0100 | ver as u16,
+            16,
+            rc,
+            snonce,
+            kd,
+            None,
+            &BSSID,
+            &CLIENT,
+        );
+        let eapol = &mut eth[14..];
+        let mic = if ver == 3 || ver == 0 {
+            aes_cmac(kck, eapol)
+        } else {
+            eapol_mic(kck, eapol)
+        };
+        eapol[81..97].copy_from_slice(&mic);
+        eth[14..].to_vec()
+    }
+
+    fn expected_ptk(
+        xxkey: &[u8],
+        keyed: bool,
+        r0kh_override: Option<&str>,
+        anonce: &[u8; 32],
+        snonce: &[u8; 32],
+    ) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+        let md = crate::ft::mobility_domain(SSID);
+        let r0kh = r0kh_override
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if keyed {
+                    crate::ft::keyed_r0kh_id(SSID)
+                } else {
+                    crate::ft::r0kh_id(AP, IFACE)
+                }
+            });
+        let (r0, r0n) =
+            crate::ft_keys::derive_pmk_r0(xxkey, SSID, &md, r0kh.as_bytes(), &CLIENT).unwrap();
+        let (r1, r1n) = crate::ft_keys::derive_pmk_r1(&r0, &r0n, &BSSID, &CLIENT);
+        let ptk = crate::ft_keys::derive_ft_ptk(&r1, snonce, anonce, &BSSID, &CLIENT);
+        (
+            ptk[0..16].try_into().unwrap(),
+            ptk[16..32].try_into().unwrap(),
+            ptk[32..48].try_into().unwrap(),
+            r1n,
+        )
+    }
+
+    fn verify_ft_m2(
+        enc: &str,
+        keyed: bool,
+        ft_akm: u8,
+        xxkey: &[u8],
+        ver: u8,
+        r0kh_override: Option<&str>,
+    ) {
+        let key = "ft-passphrase-123";
+        let s = setup(enc, keyed, true, key);
+        let now = crate::now_ms();
+        let pmk = if ft_akm == crate::ft_keys::AKM_FT_PSK {
+            pmk_from_psk(key, SSID)
+        } else {
+            [0x44u8; 32]
+        };
+        if ft_akm == crate::ft_keys::AKM_FT_8021X {
+            let mut msk = Vec::new();
+            msk.extend_from_slice(&pmk);
+            msk.extend_from_slice(xxkey);
+            s.set_local(
+                StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+                serde_json::json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
+                None,
+            );
+        } else if ft_akm == crate::ft_keys::AKM_FT_SAE {
+            s.set_local(
+                StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+                serde_json::json!({"pmk": hex(xxkey), "msk": ""}),
+                None,
+            );
+        }
+        s.set_local(
+            StateKey::UserField { client: mac_str(&CLIENT), field: "assoc_ft".into() },
+            serde_json::json!(true),
+            None,
+        );
+        let m1_raw = if keyed {
+            handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).expect("M1")
+        } else {
+            // Non-keyed hostapd owns M1; seed the recorded M1 state.
+            let anonce = [0x11u8; 32];
+            s.set_local(
+                StateKey::UserField { client: format!("eapol:{}", mac_str(&CLIENT)), field: "m1".into() },
+                serde_json::json!({
+                    "bssid": mac_str(&BSSID),
+                    "anonce": hex(&anonce),
+                    "client": mac_str(&CLIENT),
+                    "rc": 1u64,
+                    "at_ms": now,
+                }),
+                None,
+            );
+            eapol_eth_to_80211(&build_eapol_m1(&CLIENT, &BSSID, &anonce, 1, ver))
+        };
+        let m1 = &m1_raw[32..];
+        let ek = EapolKey::parse(m1).unwrap();
+        assert_eq!((ek.key_info & 7) as u8, ver, "descriptor version");
+        assert_eq!(eapol_key_data(m1).unwrap().len(), 0, "FT M1 has no OKC PMKID");
+        let anonce = ek.nonce;
+        let rc = u64::from_be_bytes(ek.replay);
+        let snonce = [0x22u8; 32];
+        let (kck, _kek, tk, r1n) =
+            expected_ptk(xxkey, keyed, r0kh_override, &anonce, &snonce);
+        let kd = rsn_ft_ie(ft_akm, &r1n);
+        let m2 = build_m2(ver, rc, &snonce, &kd, &kck);
+        let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).expect("TK");
+        assert_eq!(got.tk, tk);
+        assert_eq!(got.aa, BSSID);
+        if keyed {
+            assert_eq!(got.suite, "ccmp");
+        }
+    }
+
+    #[test]
+    fn keyed_ft_psk_initial_m1_m2_m3_derives_target_tk() {
+        let key = "ft-passphrase-123";
+        let xxkey = pmk_from_psk(key, SSID);
+        verify_ft_m2("psk2", true, crate::ft_keys::AKM_FT_PSK, &xxkey, 3, None);
+    }
+
+    #[test]
+    fn keyed_ft_eap_uses_msk_xxkey_and_cmac() {
+        let xxkey = [0x77u8; 32];
+        verify_ft_m2("wpa2", true, crate::ft_keys::AKM_FT_8021X, &xxkey, 3, None);
+    }
+
+    #[test]
+    fn keyed_ft_sae_uses_akm_defined_cmac_and_gcmp() {
+        let pmk = [0x55u8; 32];
+        verify_ft_m2("sae", true, crate::ft_keys::AKM_FT_SAE, &pmk, 0, None);
+    }
+
+    #[test]
+    fn non_keyed_ft_uses_unique_r0kh_id_not_keyed_shared_id() {
+        let xxkey = [0x77u8; 32];
+        verify_ft_m2("wpa2", false, crate::ft_keys::AKM_FT_8021X, &xxkey, 3, None);
+        // Prove the unique per-BSS R0KH-ID changes the derived TK.
+        let shared = expected_ptk(&xxkey, true, None, &[0x11; 32], &[0x22; 32]);
+        let unique = expected_ptk(&xxkey, false, None, &[0x11; 32], &[0x22; 32]);
+        assert_ne!(shared.2, unique.2);
+    }
+
+    #[test]
+    fn ft_m2_with_wrong_pmkr1name_is_rejected() {
+        let key = "ft-passphrase-123";
+        let xxkey = pmk_from_psk(key, SSID);
+        let s = setup("psk2", true, true, key);
+        let now = crate::now_ms();
+        s.set_local(
+            StateKey::UserField { client: mac_str(&CLIENT), field: "assoc_ft".into() },
+            serde_json::json!(true),
+            None,
+        );
+        let m1_raw = handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).unwrap();
+        let ek = EapolKey::parse(&m1_raw[32..]).unwrap();
+        let anonce = ek.nonce;
+        let rc = u64::from_be_bytes(ek.replay);
+        let snonce = [0x22u8; 32];
+        let (kck, _kek, _tk, _r1n) =
+            expected_ptk(&xxkey, true, None, &anonce, &snonce);
+        let bad = [0xabu8; 16];
+        let kd = rsn_ft_ie(crate::ft_keys::AKM_FT_PSK, &bad);
+        let m2 = build_m2(3, rc, &snonce, &kd, &kck);
+        let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["detail"], "ft pmkr1name mismatch");
+    }
+
+    #[test]
+    fn keyed_ft_m3_contains_ft_ies_and_pmkid() {
+        let pmkid = [0x99u8; 16];
+        let rsn = keyed_rsn_ie_for("wpa2", true, Some(&pmkid));
+        let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
+        assert_eq!(info.akms, vec![1, 3]);
+        assert_eq!(info.pmkids, vec![pmkid]);
+        let rsn_sae = keyed_rsn_ie_for("sae", true, Some(&pmkid));
+        let info = crate::ft_keys::parse_rsn_ie(&rsn_sae).unwrap();
+        assert_eq!(info.akms, vec![8, 9]);
+        assert_eq!(info.pmkids, vec![pmkid]);
+        // FTIE/MDIE/TIE layout matches hostapd.
+        let md = [0x12, 0x34];
+        assert_eq!(crate::ft_keys::mdie(&md), vec![54, 3, 0x12, 0x34, 0]);
+        let r1 = [2u8, 0, 0, 0, 0, 2];
+        let ftie = crate::ft_keys::ftie(b"wifictl-1234", &r1, None, None);
+        assert_eq!(ftie[0], 55);
+        assert_eq!(ftie[2..4], [0, 0]); // MIC control
+        assert_eq!(&ftie[84..90], &[1, 6, 2, 0, 0, 0]);
+        assert_eq!(&ftie[92..95], &[3, 12, b'w']);
+        let tie = crate::ft_keys::tie(1, 20_000);
+        assert_eq!(tie, vec![56, 5, 1, 0x20, 0x4e, 0, 0]);
+    }
+
+    #[test]
+    fn keyed_okc_m1_advertises_target_pmkid_and_m2_verifies() {
+        let s = setup("wpa2", true, false, "");
+        let now = crate::now_ms();
+        let pmk = [0x33u8; 32];
+        s.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+            serde_json::json!({"pmk": hex(&pmk), "msk": hex(&[pmk, [0x44u8; 32]].concat())}),
+            None,
+        );
+        let m1_raw = handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).expect("M1");
+        let m1 = &m1_raw[32..];
+        let ek = EapolKey::parse(m1).unwrap();
+        let kd = eapol_key_data(m1).unwrap();
+        let want = crate::okc::derive_pmkid(
+            &pmk,
+            &BSSID,
+            &CLIENT,
+            crate::okc::akmp_for_encryption("wpa2"),
+        );
+        assert_eq!(&kd[..6], &[0xdd, 0x14, 0x00, 0x0f, 0xac, 0x04]);
+        assert_eq!(&kd[6..22], &want);
+        let snonce = [0x22u8; 32];
+        let ptk = derive_ptk(&pmk, &BSSID, &CLIENT, &ek.nonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let rsn = vec![
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac,
+            0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x01, 0x0c, 0x00,
+        ];
+        let m2 = build_m2(2, u64::from_be_bytes(ek.replay), &snonce, &rsn, &kck);
+        let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).unwrap();
+        assert_eq!(got.tk, ptk[32..48]);
+    }
+
+    #[test]
+    fn keyed_okc_keep_pmk_preserves_only_same_ssid_and_clears_tk() {
+        let s = StateStore::new("okc-keep");
+        let now = crate::now_ms();
+        let c = mac_str(&CLIENT);
+        store_tk(&s, &c, &mac_str(&BSSID), SSID, true, &[1u8; 16], &[2u8; 16], "ccmp");
+        s.set_local(
+            StateKey::Pmk { client: c.clone(), pmkid: SSID.into() },
+            serde_json::json!({"pmk": hex(&[0x55u8; 32])}),
+            None,
+        );
+        s.set_local(
+            StateKey::Pmk { client: c.clone(), pmkid: "other-ssid".into() },
+            serde_json::json!({"pmk": hex(&[0x66u8; 32])}),
+            None,
+        );
+        invalidate_client_handshake_keep_pmk(&s, &c, Some(SSID));
+        assert!(lookup_radius_pmk(&s, &c, SSID, now).is_some());
+        assert!(s
+            .get(&StateKey::Pmk { client: c.clone(), pmkid: "other-ssid".into() }, now)
+            .and_then(|v| v.get("pmk").and_then(|p| p.as_str()).map(String::from))
+            .unwrap_or_default()
+            .is_empty());
+        let tk = s.get(&StateKey::UserField { client: c.clone(), field: "tk".into() }, now).unwrap();
+        assert_eq!(tk["kck_verified"], false);
+    }
+    #[test]
+    fn mixed_keyed_m1_descriptor_version_follows_client_akm() {
+        let s = setup("wpa3-mixed", true, false, "");
+        let now = crate::now_ms();
+        let pmk = [0x33u8; 32];
+        s.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+            serde_json::json!({"pmk": hex(&pmk), "msk": ""}),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: mac_str(&CLIENT), field: "assoc_akm".into() },
+            serde_json::json!(crate::ft_keys::WPA_KEY_MGMT_IEEE8021X),
+            None,
+        );
+        let m1 = handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).expect("M1");
+        let ek = EapolKey::parse(&m1[32..]).unwrap();
+        assert_eq!(ek.key_info & 7, 2, "WPA2-EAP client on mixed profile uses ver 2");
+        // Force a fresh M1 by clearing the m1 tombstone timestamp.
+        s.set_local(
+            StateKey::UserField { client: format!("eapol:{}", mac_str(&CLIENT)), field: "m1".into() },
+            serde_json::json!({"at_ms": 0}),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: mac_str(&CLIENT), field: "assoc_akm".into() },
+            serde_json::json!(crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256),
+            None,
+        );
+        let m1 = handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now + 1).expect("M1");
+        let ek = EapolKey::parse(&m1[32..]).unwrap();
+        assert_eq!(ek.key_info & 7, 3, "WPA3-EAP-SHA256 client uses ver 3");
+        let rsn = keyed_rsn_ie_for("wpa3-mixed", false, None);
+        let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
+        assert_eq!(info.akms, vec![5, 1]);
+        let rsn_ft = keyed_rsn_ie_for("wpa3-mixed", true, None);
+        let info = crate::ft_keys::parse_rsn_ie(&rsn_ft).unwrap();
+        assert_eq!(info.akms, vec![5, 3, 1]);
+    }
+
 }

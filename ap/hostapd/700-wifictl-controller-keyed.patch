@@ -1,8 +1,7 @@
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
-index 87c123d..3638615 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -2341,6 +2341,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
+@@ -2339,6 +2339,8 @@ static int hostapd_config_fill(struct ho
  		bss->start_disabled = atoi(pos);
  	} else if (os_strcmp(buf, "ap_isolate") == 0) {
  		bss->isolate = atoi(pos);
@@ -12,7 +11,6 @@ index 87c123d..3638615 100644
  		bss->ap_max_inactivity = atoi(pos);
  	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
 diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
-index f1729b1..7ffdf68 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
 @@ -352,6 +352,11 @@ struct hostapd_bss_config {
@@ -28,10 +26,9 @@ index f1729b1..7ffdf68 100644
  
  	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
 diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
-index 80b6a20..0c71ad9 100644
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -578,7 +578,11 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
+@@ -568,7 +568,15 @@ int hostapd_notif_assoc(struct hostapd_d
  	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
  				    elems.supp_op_classes_len);
  
@@ -40,15 +37,18 @@ index 80b6a20..0c71ad9 100644
 +	 * runs the 4-way handshake over the raw path. hostapd must not start
 +	 * its own state machine (no EAP, no M1-M4, no deauth-on-timeout,
 +	 * because none of it is ever initialized for this STA). */
-+	if (hapd->conf->wpa && !hapd->conf->wifictl_controller_keyed) {
++	if (hapd->conf->wpa &&
++	    (!hapd->conf->wifictl_controller_keyed ||
++	     (hapd->conf->wpa_key_mgmt & WPA_KEY_MGMT_FT) ||
++	     !(hapd->conf->wpa_key_mgmt &
++	       (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)))) {
  		if (ie == NULL || ielen == 0) {
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
-index d8ae301..faefcd3 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4199,6 +4199,11 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4168,6 +4168,11 @@ void hostapd_new_assoc_sta(struct hostap
  		accounting_sta_start(hapd, sta);
  	}
  
@@ -60,7 +60,7 @@ index d8ae301..faefcd3 100644
  	/* Start IEEE 802.1X authentication process for new stations */
  	ieee802_1x_new_station(hapd, sta);
  	if (reassoc) {
-@@ -4214,6 +4219,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4183,6 +4188,7 @@ void hostapd_new_assoc_sta(struct hostap
  		 * based on the port authorized event. */
  		wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);
  	}
@@ -69,10 +69,19 @@ index d8ae301..faefcd3 100644
  	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
  		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
-index 8197fd5..a7aa3e7 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
-@@ -1643,9 +1643,103 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
+@@ -13,6 +13,9 @@
+ #include "common/ieee802_11_defs.h"
+ #include "common/hw_features_common.h"
+ #include "hostapd.h"
++#include "wpa_auth.h"
++#include "wpa_auth_i.h"
++#include "common/sae.h"
+ #include "neighbor_db.h"
+ #include "wps_hostapd.h"
+ #include "sta_info.h"
+@@ -1643,9 +1646,256 @@ hostapd_bss_get_sta_ies(struct ubus_cont
  #endif
  
  
@@ -166,6 +175,151 @@ index 8197fd5..a7aa3e7 100644
 +	return 0;
 +}
 +
++static void wifictl_hex_encode(const u8 *src, size_t len, char *dst)
++{
++	static const char hex[] = "0123456789abcdef";
++	size_t i;
++	for (i = 0; i < len; i++) {
++		dst[i * 2] = hex[(src[i] >> 4) & 0xf];
++		dst[i * 2 + 1] = hex[src[i] & 0xf];
++	}
++	dst[len * 2] = '\0';
++}
++
++static const struct blobmsg_policy wifictl_sta_key_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wifictl_sta_key(struct ubus_context *ctx, struct ubus_object *obj,
++			    struct ubus_request_data *req, const char *method,
++			    struct blob_attr *msg)
++{
++	struct blob_attr *tb[1];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN];
++	char tk_hex[WPA_TK_MAX_LEN * 2 + 1];
++	char aa_hex[ETH_ALEN * 2 + 1];
++	const char *suite = "ccmp";
++
++	blobmsg_parse(wifictl_sta_key_policy, 1, tb, blob_data(msg), blob_len(msg));
++	if (!tb[0] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	sta = ap_get_sta(hapd, addr);
++	if (!sta || !sta->wpa_sm || !sta->wpa_sm->PTK_valid ||
++	    sta->wpa_sm->PTK.tk_len == 0)
++		return UBUS_STATUS_NOT_FOUND;
++	if (sta->wpa_sm->pairwise == WPA_CIPHER_GCMP)
++		suite = "gcmp";
++	wifictl_hex_encode(sta->wpa_sm->PTK.tk, sta->wpa_sm->PTK.tk_len, tk_hex);
++	wifictl_hex_encode(hapd->own_addr, ETH_ALEN, aa_hex);
++	blob_buf_init(&b, 0);
++	blobmsg_add_string(&b, "tk", tk_hex);
++	blobmsg_add_string(&b, "suite", suite);
++	blobmsg_add_string(&b, "aa", aa_hex);
++	ubus_send_reply(ctx, req, b.head);
++	return 0;
++}
++
++static int
++hostapd_bss_wifictl_sta_pmk(struct ubus_context *ctx, struct ubus_object *obj,
++			    struct ubus_request_data *req, const char *method,
++			    struct blob_attr *msg)
++{
++	struct blob_attr *tb[1];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN];
++	const u8 *pmk = NULL;
++	size_t pmk_len = 0;
++	char hex[PMK_LEN_MAX * 2 + 1];
++
++	blobmsg_parse(wifictl_sta_key_policy, 1, tb, blob_data(msg), blob_len(msg));
++	if (!tb[0] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	sta = ap_get_sta(hapd, addr);
++	if (!sta)
++		return UBUS_STATUS_NOT_FOUND;
++	if (sta->sae && sta->sae->pmk_len >= PMK_LEN) {
++		pmk = sta->sae->pmk;
++		pmk_len = sta->sae->pmk_len;
++	} else if (sta->wpa_sm && sta->wpa_sm->xxkey_len >= PMK_LEN) {
++		pmk = sta->wpa_sm->xxkey;
++		pmk_len = sta->wpa_sm->xxkey_len;
++	}
++	if (!pmk || pmk_len > PMK_LEN_MAX)
++		return UBUS_STATUS_NOT_FOUND;
++	wifictl_hex_encode(pmk, pmk_len, hex);
++	blob_buf_init(&b, 0);
++	blobmsg_add_string(&b, "pmk", hex);
++	blobmsg_add_u32(&b, "len", (uint32_t) pmk_len);
++	ubus_send_reply(ctx, req, b.head);
++	return 0;
++}
++
++static const struct blobmsg_policy wifictl_sta_info_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wifictl_sta_info(struct ubus_context *ctx,
++			     struct ubus_object *obj,
++			     struct ubus_request_data *req,
++			     const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[1];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	struct sta_info *sta;
++	u8 addr[ETH_ALEN];
++	int ft = 0, sae = 0;
++	u32 akm = 0;
++
++	blobmsg_parse(wifictl_sta_info_policy, 1, tb, blob_data(msg),
++		      blob_len(msg));
++	if (!tb[0] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	sta = ap_get_sta(hapd, addr);
++	if (!sta)
++		return UBUS_STATUS_NOT_FOUND;
++	if (sta->wpa_sm) {
++		akm = sta->wpa_sm->wpa_key_mgmt;
++		ft = wpa_key_mgmt_ft(akm) ? 1 : 0;
++	}
++	if (sta->sae)
++		sae = 1;
++	blob_buf_init(&b, 0);
++	blobmsg_add_u8(&b, "ft", ft);
++	blobmsg_add_u8(&b, "sae", sae);
++	blobmsg_add_u32(&b, "akm", akm);
++	ubus_send_reply(ctx, req, b.head);
++	return 0;
++}
++
++static const struct blobmsg_policy wifictl_pmksa_del_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++};
++
++static int
++hostapd_bss_wifictl_pmksa_del(struct ubus_context *ctx,
++			      struct ubus_object *obj,
++			      struct ubus_request_data *req,
++			      const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[1];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	u8 addr[ETH_ALEN];
++
++	blobmsg_parse(wifictl_pmksa_del_policy, 1, tb, blob_data(msg),
++		      blob_len(msg));
++	if (!tb[0] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (!hapd->wpa_auth)
++		return UBUS_STATUS_NOT_FOUND;
++	wpa_auth_pmksa_remove(hapd->wpa_auth, addr);
++	return 0;
++}
++
  static const struct ubus_method bss_methods[] = {
  	UBUS_METHOD_NOARG("reload", hostapd_bss_reload),
  	UBUS_METHOD_NOARG("get_clients", hostapd_bss_get_clients),
@@ -173,6 +327,59 @@ index 8197fd5..a7aa3e7 100644
 +		    wifictl_authorize_policy),
 +	UBUS_METHOD("wifictl_group_key", hostapd_bss_wifictl_group_key,
 +		    wifictl_group_key_policy),
++	UBUS_METHOD("wifictl_sta_key", hostapd_bss_wifictl_sta_key,
++		    wifictl_sta_key_policy),
++	UBUS_METHOD("wifictl_sta_pmk", hostapd_bss_wifictl_sta_pmk,
++		    wifictl_sta_key_policy),
++	UBUS_METHOD("wifictl_sta_info", hostapd_bss_wifictl_sta_info,
++		    wifictl_sta_info_policy),
++	UBUS_METHOD("wifictl_pmksa_del", hostapd_bss_wifictl_pmksa_del,
++		    wifictl_pmksa_del_policy),
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -3284,6 +3284,41 @@ static int wpa_ft_process_auth_req(struc
+ 		goto pmk_r1_derived;
+ 	}
+ 
++	/* wifictl controller-keyed FT: the controller preloads the XXKey as a
++	 * PMKSA entry via PMKSA_ADD. Derive PMK-R0/R1 from that entry so a
++	 * keyless AP can still run the FT authentication protocol. */
++	{
++		struct rsn_pmksa_cache_entry *pmksa;
++		u8 pmk_r0[PMK_LEN], pmk_r0_name[WPA_PMK_NAME_LEN];
++
++		pmksa = wpa_auth_pmksa_get(sm->wpa_auth, sm->addr, NULL);
++		if (pmksa && pmksa->pmk_len == PMK_LEN &&
++		    wpa_derive_pmk_r0(pmksa->pmk, pmksa->pmk_len,
++				      conf->ssid, conf->ssid_len,
++				      conf->mobility_domain,
++				      conf->r0_key_holder,
++				      conf->r0_key_holder_len,
++				      sm->addr, pmk_r0, pmk_r0_name,
++				      sm->wpa_key_mgmt) == 0 &&
++		    os_memcmp_const(pmk_r0_name, parse.rsn_pmkid,
++				    WPA_PMK_NAME_LEN) == 0 &&
++		    wpa_derive_pmk_r1(pmk_r0, PMK_LEN, pmk_r0_name,
++				      conf->r1_key_holder, sm->addr,
++				      pmk_r1, pmk_r1_name) == 0) {
++			pmk_r1_len = PMK_LEN;
++			pairwise = sm->pairwise;
++			os_memset(&vlan, 0, sizeof(vlan));
++			identity = NULL;
++			identity_len = 0;
++			radius_cui = NULL;
++			radius_cui_len = 0;
++			session_timeout = 0;
++			wpa_printf(MSG_DEBUG,
++				   "FT: Derived PMK-R1 from controller PMKSA");
++			goto pmk_r1_derived;
++		}
++	}
++
+ 	if (wpa_ft_pull_pmk_r1(sm, ies, ies_len, parse.rsn_pmkid) < 0) {
+ 		wpa_printf(MSG_DEBUG,
+ 			   "FT: Did not have matching PMK-R1 and either unknown or blocked R0KH-ID or NAK from R0KH");

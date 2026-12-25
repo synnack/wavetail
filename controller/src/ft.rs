@@ -30,12 +30,12 @@ fn hex_encode(b: &[u8]) -> String {
 
 /// Mobility domain: deterministic 4-byte ID shared by every AP serving the
 /// same SSID.
-pub fn mobility_domain(ssid: &str) -> [u8; 4] {
+pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"wifictl-ft-mdid:");
     ctx.update(ssid.as_bytes());
     let d = ctx.finish();
-    [d.as_ref()[0], d.as_ref()[1], d.as_ref()[2], d.as_ref()[3]]
+    [d.as_ref()[0], d.as_ref()[1]]
 }
 
 pub fn mobility_domain_hex(ssid: &str) -> String {
@@ -45,6 +45,13 @@ pub fn mobility_domain_hex(ssid: &str) -> String {
 /// Shared FT RRB protection key for an SSID (32 bytes, hex-encoded). Hostapd
 /// accepts a 64-hex-char key directly; every AP in the mobility domain gets
 /// the same value over the mTLS control channel.
+/// Shared R0KH-ID for controller-keyed FT BSSes of one SSID. Hostapd
+/// derives PMK-R0 from the XXKey and this ID on each target BSS, so no
+/// neighbor AP key preprovisioning or RRB exchange is needed.
+pub fn keyed_r0kh_id(ssid: &str) -> String {
+    format!("wifictl-{}", mobility_domain_hex(ssid))
+}
+
 pub fn rrb_key_hex(ssid: &str) -> String {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"wifictl-ft-rrb-key:");
@@ -83,12 +90,15 @@ fn mac_str(m: &[u8; 6]) -> String {
 }
 
 #[derive(Clone, Debug)]
-struct ProfileInfo {
-    ssid: String,
-    profile_name: String,
-    tunnel_mode: String,
-    ft: bool,
-    controller_keyed: bool,
+pub(crate) struct ProfileInfo {
+    pub ssid: String,
+    pub profile_name: String,
+    pub tunnel_mode: String,
+    pub encryption: String,
+    pub key: String,
+    pub ft: bool,
+    pub okc: bool,
+    pub controller_keyed: bool,
 }
 
 fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
@@ -105,12 +115,27 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
+        encryption: v
+            .get("encryption")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        key: v
+            .get("key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
         ft: v.get("ft").and_then(|x| x.as_bool()).unwrap_or(false),
+        okc: v.get("okc").and_then(|x| x.as_bool()).unwrap_or(false),
         controller_keyed: v
             .get("controller_keyed")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
     })
+}
+
+pub(crate) fn profile_for(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
+    find_profile(store, ap_cn, iface, at)
 }
 
 fn find_profile(store: &StateStore, ap_cn: &str, iface: &str, at: u64) -> Option<ProfileInfo> {
@@ -291,6 +316,96 @@ fn set_if_changed(
     store.set_local(key, value, expires);
 }
 
+/// Resolve the anchor profile and same-SSID target BSSes (floorplan neighbors
+/// plus other radios on the same AP) for OKC PMKSA distribution.
+pub(crate) fn okc_targets(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<(ProfileInfo, Vec<(String, String, [u8; 6], ProfileInfo)>)> {
+    let profile = find_profile(store, ap_cn, iface, at)?;
+    if !profile.okc || profile.controller_keyed {
+        return None;
+    }
+    let neighbors = neighbor_aps(store, ap_cn, at);
+    let neighbor_set: std::collections::HashSet<&str> =
+        neighbors.iter().map(|s| s.as_str()).collect();
+    let mut all_aps: Vec<String> = Vec::new();
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
+                if let Some(ap) = client.strip_prefix("ap:") {
+                    all_aps.push(ap.to_string());
+                }
+            }
+        }
+    }
+    all_aps.sort();
+    all_aps.dedup();
+    let mut targets = Vec::new();
+    for peer_ap in all_aps {
+        if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
+            continue;
+        }
+        let map = bss_map_for_ap(store, &peer_ap, at);
+        for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
+            if !peer_prof.okc || peer_prof.controller_keyed || !same_profile(&profile, &peer_prof) {
+                continue;
+            }
+            if peer_ap == ap_cn && peer_iface == iface {
+                continue;
+            }
+            let Some(bssid) = map.get(&peer_iface).copied() else {
+                continue;
+            };
+            targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
+        }
+    }
+    Some((profile, targets))
+}
+
+/// All controller-keyed BSSes in the same SSID/profile as the anchor. Used
+/// to preload the controller-held XXKey/PMKSA into hostapd so a target
+/// controller-keyed AP can run the FT authentication protocol.
+pub(crate) fn keyed_targets(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<(ProfileInfo, Vec<(String, String, [u8; 6], ProfileInfo)>)> {
+    let profile = find_profile(store, ap_cn, iface, at)?;
+    if !profile.controller_keyed || !profile.ft {
+        return None;
+    }
+    let mut all_aps: Vec<String> = Vec::new();
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "fleet" || field.starts_with("profile:") || field == "bss_map" {
+                if let Some(ap) = client.strip_prefix("ap:") {
+                    all_aps.push(ap.to_string());
+                }
+            }
+        }
+    }
+    all_aps.sort();
+    all_aps.dedup();
+    let mut targets = Vec::new();
+    for peer_ap in all_aps {
+        let map = bss_map_for_ap(store, &peer_ap, at);
+        for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
+            if !peer_prof.controller_keyed || !peer_prof.ft || !same_profile(&profile, &peer_prof) {
+                continue;
+            }
+            let Some(bssid) = map.get(&peer_iface).copied() else {
+                continue;
+            };
+            targets.push((peer_ap.clone(), peer_iface, bssid, peer_prof));
+        }
+    }
+    Some((profile, targets))
+}
+
 /// Build the hostapd FT peer configuration for one BSS, or None when the
 /// profile is not FT-enabled / is controller-keyed.
 pub fn ft_peer_config(
@@ -300,11 +415,30 @@ pub fn ft_peer_config(
     at: u64,
 ) -> Option<serde_json::Value> {
     let profile = find_profile(store, ap_cn, iface, at)?;
-    if !profile.ft || profile.controller_keyed {
+    if !profile.ft {
         return None;
     }
     let md = mobility_domain_hex(&profile.ssid);
     let key = rrb_key_hex(&profile.ssid);
+    if profile.controller_keyed {
+        // Controller-keyed FT: all keyed APs of the SSID share one R0KH-ID
+        // so the target can derive the same PMK-R0 from the controller-held
+        // XXKey/PMKSA; no neighbor R0KH/R1KH lists are needed.
+        let shared_r0 = keyed_r0kh_id(&profile.ssid);
+        let ft_iface = if profile.tunnel_mode == "local_breakout" {
+            "br-lan"
+        } else {
+            "br100"
+        };
+        return Some(serde_json::json!({
+            "mobility_domain": md,
+            "r0kh_id": shared_r0,
+            "rrb_key": key,
+            "ft_iface": ft_iface,
+            "r0kh": Vec::<String>::new(),
+            "r1kh": Vec::<String>::new(),
+        }));
+    }
     let self_r0 = r0kh_id(ap_cn, iface);
     let neighbors = neighbor_aps(store, ap_cn, at);
     let neighbor_set: std::collections::HashSet<&str> =
@@ -610,14 +744,19 @@ mod tests {
     }
 
     #[test]
-    fn controller_keyed_and_non_ft_profiles_get_no_peer_config() {
+    fn controller_keyed_ft_uses_shared_r0kh_and_non_ft_gets_none() {
         let s = store();
         profile(&s, "ap1", "w2v5", "ssid", "psk2", true, true);
         profile(&s, "ap1b", "w5v5", "ssid2", "psk2", false, false);
         bss(&s, "ap1", "w2v5", "02:00:00:00:02:01");
         bss(&s, "ap1b", "w5v5", "02:00:00:00:02:02");
-        assert!(ft_peer_config(&s, "ap1", "w2v5", crate::now_ms()).is_none());
-        assert!(ft_peer_config(&s, "ap1b", "w5v5", crate::now_ms()).is_none());
+        let now = crate::now_ms();
+        let cfg = ft_peer_config(&s, "ap1", "w2v5", now).expect("keyed ft config");
+        assert_eq!(cfg["r0kh_id"], keyed_r0kh_id("ssid"));
+        assert_eq!(cfg["mobility_domain"], mobility_domain_hex("ssid"));
+        assert_eq!(cfg["r0kh"].as_array().unwrap().len(), 0);
+        assert_eq!(cfg["r1kh"].as_array().unwrap().len(), 0);
+        assert!(ft_peer_config(&s, "ap1b", "w5v5", now).is_none());
     }
 
     #[test]

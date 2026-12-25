@@ -16,6 +16,7 @@ pub mod evpn;
 pub mod fleet;
 pub mod floorplan_import;
 pub mod ft;
+pub mod ft_keys;
 pub mod ha;
 pub mod metrics;
 pub mod proxy;
@@ -25,6 +26,7 @@ mod proxy_integration_tests;
 pub mod ptk;
 pub mod peer;
 pub mod oidc;
+pub mod okc;
 pub mod persist;
 pub mod radius;
 pub mod radius_proxy;
@@ -96,14 +98,15 @@ fn client_relevant_key(key: &StateKey) -> bool {
                 return matches!(field.as_str(), "endpoint" | "fleet" | "pair" | "bss_map")
                     || field.starts_with("profile:")
                     || field.starts_with("bfd:")
-                    || field.starts_with("ft_peer:");
+                    || field.starts_with("ft_peer:")
+                    || field.starts_with("pmksa:");
             }
             let is_mac = client.split(':').count() == 6
                 && client.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
             is_mac
                 && matches!(
                     field.as_str(),
-                    "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk"
+                    "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk" | "ft_xxkey" | "assoc_ft" | "assoc_akm"
                 )
         }
         StateKey::Pmk { .. } => false,

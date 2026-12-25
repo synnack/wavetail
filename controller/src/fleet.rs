@@ -99,6 +99,8 @@ pub struct SsidProfileConfig {
     /// controller distributes mobility domain/R0KH/R1KH peers so hostapd's
     /// built-in FT RRB pushes PMK-R1 to floorplan neighbors.
     pub ft: bool,
+    /// Enable Opportunistic Key Caching (PMKSA distribution to neighbor APs).
+    pub okc: bool,
     /// Controller-keyed BSS: the central controller is the authenticator
     /// (PMK/PTK never reach the AP; requires the patched hostapd + mt76
     /// keyed lists and the M1/M3 builders in ptk.rs). Only valid for
@@ -643,13 +645,14 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
     let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(false);
+    let okc = node_field_bool(node, &["okc"])?.unwrap_or(false);
     let controller_keyed = node_field_bool(node, &["controller-keyed"])?.unwrap_or(false);
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
                 | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
-                | "ft" | "ieee80211r" | "controller-keyed" => {}
+                | "ft" | "ieee80211r" | "okc" | "controller-keyed" => {}
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -671,6 +674,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
             vlan,
             dynamic_vlan,
             ft,
+            okc,
             controller_keyed,
         },
     ))
@@ -1298,6 +1302,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if p.ft {
                 push_stmt_bool(&mut pc, "ft", true);
             }
+            if p.okc {
+                push_stmt_bool(&mut pc, "okc", true);
+            }
             n.set_children(pc);
             children.nodes_mut().push(n);
         }
@@ -1733,6 +1740,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             }
             if profile_cfg.ft {
                 p.insert("ft".into(), serde_json::json!(true));
+            }
+            if profile_cfg.okc || profile_cfg.ft {
+                p.insert("okc".into(), serde_json::json!(true));
             }
             if let Some(dev) = &binding.device { p.insert("device".into(), serde_json::json!(dev)); }
             if let Some(ifn) = &binding.ifname { p.insert("ifname".into(), serde_json::json!(ifn)); }
