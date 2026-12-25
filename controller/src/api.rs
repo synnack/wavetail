@@ -338,6 +338,32 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             );
             response("200 OK", &serde_json::json!({"ok": true, "healthy": req.healthy}))
         }
+        ("POST", "/v1/agent/ap-info") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let value: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            if !value.is_object() || !value.get("radios").map(|r| r.is_array()).unwrap_or(false) {
+                return error_response("400 Bad Request", "ap_info must contain radios[]");
+            }
+            let key = StateKey::UserField { client: format!("ap:{cn}"), field: "ap_info".into() };
+            let at = now_ms();
+            if store.get(&key, at).as_ref() != Some(&value) {
+                store.set_local(key, value, None);
+                if let Some(text) = store.get(
+                    &StateKey::UserField { client: "fleet".into(), field: "active".into() },
+                    at,
+                ).and_then(|v| v.as_str().map(String::from)) {
+                    if let Ok(fleet) = crate::fleet::parse_kdl(&text) {
+                        let _ = crate::fleet::apply_fleet(&fleet, store);
+                    }
+                }
+            }
+            response("200 OK", &serde_json::json!({"ok": true}))
+        }
         ("GET", "/v1/agent/desired") => {
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
@@ -1564,6 +1590,57 @@ mod desired_state_tests {
         assert_eq!(json["owner_epoch"], 2);
         let epoch = store.get(&StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "owner_epoch".into() }, now_ms()).unwrap();
         assert_eq!(epoch, serde_json::json!(2));
+    }
+
+    #[tokio::test]
+    async fn agent_ap_info_report_resolves_profiles() {
+        let store = StateStore::new("controller0");
+        let cfg = r#"site "lab" {
+    country "NL"
+}
+radio-profiles {
+    radio-profile "r5" {
+        htmode "HE80"
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        radio "5g" {
+            ssid "p"
+            radio-profile "r5"
+        }
+    }
+}
+ap "a1" {
+    site "lab"
+    ap-group "g"
+}
+"#;
+        store.set_local(
+            StateKey::UserField { client: "fleet".into(), field: "active".into() },
+            serde_json::json!(cfg),
+            None,
+        );
+        let body = serde_json::json!({"model":"test","radios":[{"phy":"phy24","band":"5g","uci_section":"radio0"}]}).to_string();
+        let resp = route(&store, "POST", "/v1/agent/ap-info", body.as_bytes(), false, Some("a1"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let now = crate::now_ms();
+        let info = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "ap_info".into() }, now).unwrap();
+        assert_eq!(info["model"], "test");
+        let prof = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "profile:default_radio0".into() }, now)
+            .expect("agent ap_info must trigger profile resolution");
+        assert_eq!(prof["band"], "5g");
+        assert_eq!(prof["htmode"], "HE80");
+        let bad = route(&store, "POST", "/v1/agent/ap-info", br#"{"model":"x"}"#, false, Some("a1"), None).await;
+        assert!(String::from_utf8_lossy(&bad).contains("400"));
     }
 
     #[tokio::test]

@@ -263,7 +263,11 @@ pub fn resolve_ap(
     let mut bindings: Vec<Binding> = Vec::new();
 
     for (phy, band, uci_section) in discovered_radios {
-        let radio_idx = phy.strip_prefix("phy").unwrap_or(phy);
+        // Prefer the stable UCI radio section suffix over the phy index:
+        // phys renumber across module reloads, radio0/radio1 do not.
+        let radio_idx = uci_section.strip_prefix("radio")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| phy.strip_prefix("phy").unwrap_or(phy));
         // Prefer the AP-reported uci section (stable across phy renumbering);
         // fall back to radio{phy index} for older agents that don't send it.
         let uci_device: String = if uci_section.is_empty() {
@@ -1519,7 +1523,7 @@ fn effective_ap_settings(
 /// Apply an already-parsed fleet config to the derived per-AP state. This does
 /// not touch the canonical active-config record; callers (config manager) own
 /// that. Hardware facts still come from `ap_info` in the store.
-pub fn apply_fleet(fleet: &FleetConfig, store: &Arc<StateStore>) -> Result<usize, String> {
+pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, String> {
     // Compute deterministic AP -> controller-pair assignment when the
     // controller topology is known. Each AP gets at most two tunnels,
     // balanced across up to 10 controllers.

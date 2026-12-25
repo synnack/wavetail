@@ -33,6 +33,7 @@ endef
 define Package/wifictl-agent/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/wifictl
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifictl-agent $(1)/usr/sbin/
+	$(INSTALL_BIN) ../../ap-info.sh $(1)/usr/sbin/wifictl-ap-info
 	$(INSTALL_BIN) ./files/etc/init.d/wifictl-agent $(1)/etc/init.d/
 	$(INSTALL_CONF) ./files/etc/config/wifictl-agent $(1)/etc/config/
 	$(INSTALL_CONF) ./files/etc/wifictl/agent.conf $(1)/etc/wifictl/

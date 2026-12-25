@@ -21,6 +21,10 @@ mkdir -p "$stage/usr/sbin" "$stage/etc/init.d" "$stage/etc/config" "$stage/etc/w
 cp "$root/ap/$pkg/files/etc/init.d/$name" "$stage/etc/init.d/"
 cp "$root/ap/$pkg/files/etc/config/$name" "$stage/etc/config/"
 cp "$root/ap/$pkg/files/etc/wifictl/$conf" "$stage/etc/wifictl/"
+if [ "$pkg" = agent ]; then
+  cp "$root/ap/ap-info.sh" "$stage/usr/sbin/wifictl-ap-info"
+  chmod 755 "$stage/usr/sbin/wifictl-ap-info"
+fi
 chmod 755 "$stage/usr/sbin/$name" "$stage/etc/init.d/$name"
 chmod 644 "$stage/etc/wifictl/$conf" "$stage/etc/config/$name"
 "$sdk/staging_dir/host/bin/apk" mkpkg \

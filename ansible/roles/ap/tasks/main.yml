@@ -169,16 +169,6 @@
     /etc/init.d/network reload 2>/dev/null || true
     /etc/init.d/firewall reload 2>/dev/null || true
 
-- name: Collect ap_info JSON from AP (hardware/radio inventory)
-  ansible.builtin.script: "{{ playbook_dir }}/../ap/ap-info.sh"
-  register: ap_info_json
-  changed_when: false
-
-- name: Push ap_info to controller registry
-  ansible.builtin.raw: /usr/local/bin/wifictl set-field ap:{{ inventory_hostname }} ap_info '{{ ap_info_json.stdout | trim }}'
-  delegate_to: "{{ groups['controllers'][0] }}"
-  changed_when: true
-
 - name: APs are L2 bridges, not IPv6 routers (no RA/DHCPv6/ULA)
   ansible.builtin.raw: |
     rm -f /etc/sysctl.d/99-wifictl-ipv6.conf

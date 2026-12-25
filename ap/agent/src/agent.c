@@ -182,6 +182,7 @@ static void run_authorize(const char *resp)
 
 
 static void post_bfd_state(const char *ip, bool up);
+static void report_ap_info(void);
 
 /* Per-AP client tracking (beacon policy): sized for a triple-radio AP
  * (3 x 256 associated clients = 768) plus headroom; dual-radio APs simply
@@ -3285,6 +3286,7 @@ static void desired_timer_cb(struct uloop_timeout *timer)
 	if (++reassert_counter >= 10) {
 		reassert_counter = 0;
 		reassert_tunnel_mode();
+		report_ap_info();
 	}
 	// If a client just associated, flush bindings on a short timer so the
 	// controller learns the new STA within ~2s instead of 30s.
@@ -3301,6 +3303,28 @@ static void bindings_fast_cb(struct uloop_timeout *timer)
 {
 	(void)timer;
 	poll_bindings();
+}
+
+/* Report hardware/radio inventory to the controller. Inventory belongs to
+ * the agent (not Ansible); the helper emits the ap_info JSON from sysfs/UCI/iw. */
+static void report_ap_info(void)
+{
+	if (!g_cfg.controller_count) return;
+	FILE *p = popen("/usr/sbin/wifictl-ap-info 2>/dev/null", "r");
+	if (!p) return;
+	static char buf[131072];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, p);
+	pclose(p);
+	if (n == 0) return;
+	buf[n] = 0;
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) buf[--n] = 0;
+	if (n < 2 || buf[0] != '{') return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/ap-info",
+					   buf, n, g_cfg.cert, g_cfg.key, g_cfg.ca, NULL);
+		if (!resp) fprintf(stderr, "ap_info report failed: %s\n", g_cfg.controllers[i]);
+		free(resp);
+	}
 }
 
 /* ---- pstore crash-log upload ----
@@ -3406,6 +3430,7 @@ int main(int argc, char **argv)
 	/* Crash-log upload after the agent is fully up; every request is
 	 * bounded (5s connect + 5s r/w) so a dead controller cannot wedge it. */
 	upload_pstore();
+	report_ap_info();
 	uloop_run();
 	return 0;
 }

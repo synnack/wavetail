@@ -22,11 +22,68 @@ for phy in /sys/class/ieee80211/phy*; do
     [ -n "$freq" ] && break
   done
   # Find uci wifi-iface sections bound to this phy's radio (device field)
-  # The device name in uci (radio0/radio1) maps to phy0/phy1 by order, but the
-  # reliable path is: for each wifi-device section, get its `path` and match with
-  # the devid from sysfs.
-  # phy index maps to radio index on OpenWrt: phy0→radio0, phy1→radio1, etc.
-  radio_section="radio${p#phy}"
+  # The device name in uci (radio0/radio1) maps to phy0/phy1 by ORDER of the
+  # wifi-device sections, NOT by phy index — after a module reload phys renumber
+  # (phy2/phy3) while the uci sections stay radio0/radio1. The robust link is the
+  # band: find this phy's band from its frequency, then match the uci
+  # wifi-device section whose `band` (or hwmode) agrees.
+  # Derive band from the phy's supported frequencies (iw phy phyN info) — works
+  # even when no interface is up (down radios have no channel to sniff).
+  band=""
+  first_freq=$(iw phy "$p" info 2>/dev/null | sed -n '/Frequencies:/,/bitrate/p' | sed -n 's/.*\* \([0-9][0-9][0-9][0-9]\).*MHz.*/\1/p' | head -1)
+  [ -n "$first_freq" ] && band=$first_freq
+  [ -z "$band" ] && [ -n "$freq" ] && band=$freq
+  radioband=""
+  if [ -n "$band" ]; then
+    case "$band" in
+      24*|25*) radioband="2g" ;;
+      4*|5[0-8]*) radioband="5g" ;;
+      59*|6*|7*) radioband="6g" ;;
+    esac
+  fi
+  # Find the uci wifi-device section for this phy. Phys renumber across module
+  # reloads while uci sections keep their names, so position mapping breaks.
+  # The reliable link is the device path: ubus network.wireless status maps each
+  # radio section to config.path (".../18000000.wifi", ".../18000000.wifi+1")
+  # and the phy's sysfs device basename is the same string. Match on that.
+  radio_section=""
+  # Primary: match by band (the uci wifi-device section's `band` is authoritative
+  # and unique per band on single/dual-radio devices). Phys renumber across module
+  # reloads; uci sections don't.
+  if [ -n "$radioband" ]; then
+    for wsec in $(uci -q show wireless 2>/dev/null | grep "=wifi-device" | cut -d= -f1 | cut -d. -f2); do
+      wband=$(uci -q get wireless.$wsec.band 2>/dev/null)
+      whw=$(uci -q get wireless.$wsec.hwmode 2>/dev/null)
+      wwant=""
+      case "$wband" in
+        2g|5g|6g) wwant="$wband" ;;
+      esac
+      if [ -z "$wwant" ]; then
+        case "$whw" in
+          11g|11b|11ng|11bg) wwant="2g" ;;
+          11a|11na|11ac) wwant="5g" ;;
+          11ax) wwant="6g" ;;
+        esac
+      fi
+      if [ "$wwant" = "$radioband" ]; then
+        radio_section="$wsec"
+        break
+      fi
+    done
+  fi
+  # Fallback: ubus path suffix match (for multi-radio-same-band devices).
+  if [ -z "$radio_section" ]; then
+    for wsec in $(ubus call network.wireless status 2>/dev/null | grep -o '"[a-z0-9_]*": {' | tr -d '": {'); do
+      [ "$wsec" = "config" ] && continue
+      ubus_path=$(ubus call network.wireless status 2>/dev/null | awk -v sec="\"$wsec\"" 'BEGIN{p=0} $0 ~ sec {p=1} p && /"path"/ {print; exit}')
+      ubus_path=${ubus_path#*path}
+      ubus_path=${ubus_path#*: *\"}
+      ubus_path=${ubus_path%%\"*}
+      case "$ubus_path" in
+        */"$devid"|"$devid") radio_section="$wsec"; break ;;
+      esac
+    done
+  fi
   ifaces_json=""
   if [ -n "$radio_section" ]; then
     for sec in $(uci -q show wireless 2>/dev/null | grep "=wifi-iface" | cut -d= -f1 | cut -d. -f2); do
@@ -39,15 +96,7 @@ for phy in /sys/class/ieee80211/phy*; do
       if [ -z "$ifaces_json" ]; then ifaces_json="$iface_entry"; else ifaces_json="$ifaces_json,$iface_entry"; fi
     done
   fi
-  # Derive band from frequency: 2.4GHz ~2400-2500, 5GHz ~4900-5900, 6GHz ~5955-7135
-  radioband=""
-  if [ -n "$band" ]; then
-    case "$band" in
-      24*|25*) radioband="2g" ;;
-      4*|5[0-8]*) radioband="5g" ;;
-      59*|6*|7*) radioband="6g" ;;
-    esac
-  fi
+  [ -z "$radio_section" ] && radio_section="radio${p#phy}"
   # Radio down (no channel)? Fall back to the uci band hint.
   if [ -z "$radioband" ] && [ -n "$radio_section" ]; then
     radioband=$(uci -q get wireless.$radio_section.band 2>/dev/null)
