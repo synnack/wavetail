@@ -146,6 +146,10 @@ wifictl-mcp --url https://controller:7444 --key <secret> --ca /etc/wifictl/pki/c
   hardware is installed; AP hardware/radio inventory is reported by the agent
   rather than hardcoded in deployment files.
 
+## To investigate
+
+- Airtime fairness.
+
 ## Not yet implemented / future work
 
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
