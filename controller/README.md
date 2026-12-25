@@ -4,10 +4,10 @@ Rust controller core. Configuration is a TOML file (default
 `/etc/wifictl/controller.toml`); use `--config <path>` to override.
 
 ```toml
-controller_id = "controller0"
-listen = "10.255.5.44:7443"
-peer = "10.255.5.45:7443"
-peer_name = "controller1.synnack.net"
+controller_id = "controller-a"
+listen = "<controller-a-address>:7443"
+peer = "<controller-b-address>:7443"
+peer_name = "controller-b.example"
 cert = "/etc/wifictl/pki/controller.crt"
 key = "/etc/wifictl/pki/controller.key"
 ca = "/etc/wifictl/pki/ca.crt"

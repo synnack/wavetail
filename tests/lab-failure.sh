@@ -2,9 +2,9 @@
 # Failure-injection tests against the deployed lab.
 # Verifies: BFD failover, FreeRADIUS spool/catch-up, controller restart key retention.
 set -u
-CTL0="${CTL0:-controller0.synnack.net}"
-CTL1="${CTL1:-controller1.synnack.net}"
-AP="${AP:-10.255.5.43}"
+CTL0="${CTL0:-controller-a.example.net}"
+CTL1="${CTL1:-controller-b.example.net}"
+AP="${AP:-192.0.2.101}"
 SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-/tmp/opencode/known_hosts}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$SSH_KNOWN_HOSTS")
 run() { local host="$1"; shift; ssh "${SSH_OPTS[@]}" "root@$host" "$@"; }
@@ -35,7 +35,7 @@ fi
 acct_before="$(run "$CTL0" 'clickhouse-client --query "SELECT count() FROM wifictl.radius_accounting"')"
 run "$CTL0" 'systemctl stop vector' >/dev/null 2>&1
 sleep 1
-run "$CTL0" 'printf "User-Name = wifictl-test\nAcct-Status-Type = Start\nAcct-Session-Id = fail-inject\nCalling-Station-Id = aa:bb:cc:dd:ee:ff\n" | radclient -x 10.255.5.44:1813 acct wifictl-ap-secret >/dev/null 2>&1'
+run "$CTL0" 'printf "User-Name = wifictl-test\nAcct-Status-Type = Start\nAcct-Session-Id = fail-inject\nCalling-Station-Id = aa:bb:cc:dd:ee:ff\n" | radclient -x 192.0.2.10:1813 acct wifictl-ap-secret >/dev/null 2>&1'
 sleep 2
 run "$CTL0" 'systemctl start vector' >/dev/null 2>&1
 caught_up=0

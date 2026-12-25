@@ -146,9 +146,9 @@ not a reduced feature list. Verify model revisions/firmware in the lab.
 
 | Device | SoC / RAM / flash | Radios | OpenWrt | Target |
 |---|---|---|---|---|
-| Ubiquiti U6+ | MT7981A 2x Cortex-A53 1.3 GHz / 256 MB / 16 MB NOR + 4 GB eMMC | 2x2 Wi-Fi 6, 2.4 + 5 GHz, **no 6 GHz**; 1x 1GbE; 802.3af/at | Supported in current 25.12.x (and 24.10.x) builds | Full feature target; enough CPU/RAM for lightweight agent/collector. |
-| Compex MMZ558 (WPJ558-class) | QCA9558 700 MHz MIPS / 128 MB / 16 MB NOR | 3x3 802.11n 2.4 GHz + QCA9880 3x3 802.11ac 5 GHz; 2x 1GbE; PoE | `compex_wpj558-16m` profile in 25.12.x; verify exact board variant | Full feature target with lite agent; 16 MB flash/CPU are hard constraints. |
-| EnGenius ESR1750 | QCA9558 720 MHz MIPS / 256 MB / 16 MB NOR | 3x3 802.11n 2.4 GHz + QCA9880 3x3 802.11ac 5 GHz; 5x 1GbE; 12 VDC, no PoE | `engenius_esr1750` profile in 25.12.x | Full feature target with lite agent; more RAM than MMZ558. |
+| Reference Wi-Fi 6 AP | MT7981A 2x Cortex-A53 1.3 GHz / 256 MB / 16 MB NOR + 4 GB eMMC | 2x2 Wi-Fi 6, 2.4 + 5 GHz, **no 6 GHz**; 1x 1GbE; 802.3af/at | Supported in current 25.12.x (and 24.10.x) builds | Full feature target; enough CPU/RAM for lightweight agent/collector. |
+| Legacy MIPS AP (16 MB flash) | QCA9558 700 MHz MIPS / 128 MB / 16 MB NOR | 3x3 802.11n 2.4 GHz + QCA9880 3x3 802.11ac 5 GHz; 2x 1GbE; PoE | vendor OpenWrt profile in 25.12.x; verify exact board variant | Full feature target with lite agent; 16 MB flash/CPU are hard constraints. |
+| Legacy MIPS AP (more RAM) | QCA9558 720 MHz MIPS / 256 MB / 16 MB NOR | 3x3 802.11n 2.4 GHz + QCA9880 3x3 802.11ac 5 GHz; 5x 1GbE; 12 VDC, no PoE | vendor OpenWrt profile in 25.12.x | Full feature target with lite agent; more RAM than legacy MIPS AP (16 MB flash). |
 
 Platform support is current in 25.12.x for all three; that means base OpenWrt images
 exist, not that every feature (11r/FT, SAE/PMF, beacon reports, VXLAN/tc) works
@@ -168,7 +168,7 @@ Future 6 GHz target requirements:
   RNR in Beacon + Probe Response.
 - PoE (802.3at/bt class 4/5) and enough RAM/flash for the lightweight agent.
 - No assumption of vendor IPsec offload: benchmark ~600 Mbps IPsec for a
-  dual-band U6+ (150 + 450) and ~1 GbE practical (~940 Mbps; radio sum ~1,050)
+  dual-band reference AP (150 + 450) and ~1 GbE practical (~940 Mbps; radio sum ~1,050)
   for a triple-band AP with the baseline kernel crypto path. 1 GbE is sufficient;
   2.5 GbE is optional.
 - Installation/recovery path must work at fleet scale (no per-device bootloader
@@ -220,7 +220,7 @@ the AP model (6 GHz AP mode, RNR in Beacon + Probe Response, ~600 Mbps dual-band
   reports, 11k and VXLAN/tc still need validation per driver/firmware. Test
   WPA3, RadSec, VXLAN, IPsec, BUM drop, RA conversion, and 1500 MTU on each
   model.
-- **Initial OpenWrt install is manual/bench work** for U6+ and old APs.
+- **Initial OpenWrt install is manual/bench work** for reference AP and old APs.
 - **Deployment:** build an OpenWrt base image with our C packages baked in via
   ImageBuilder; no Python/Ansible runtime needed on APs. Ansible is for
   controllers; AP config/upgrades go through the controller agent (or SSH raw
@@ -251,9 +251,9 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 | `vxlan` — AP decrypts with hw crypto (CCMP, or GCMP where supported); plain (unencrypted) VXLAN to controller; ~7 μs/pkt; controller routes; ProxyARP/NDP on controller |
 | `ipsec+vxlan` — AP decrypts with hw crypto; plaintext VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (remote/untrusted underlay); controller routes; ProxyARP/NDP on controller |
 | `gre` — AP forwards raw encrypted 802.11 frames in GRE (no hw decrypt, no TK install on AP); controller derives PTK from PMK and decrypts; AP CPU ~2 μs; PN managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK); controller routes after decrypt; ProxyARP/NDP after decrypt; **enables GCMP/WPA3 on old MIPS APs that lack hw GCMP** — the AP just does GRE, the controller does AES-GCM in software |
-| 1500-byte inner MTU over outer MTU >=1492; jumbo optional | U6+/6 GHz with IPsec/VXLAN: outer fragmentation/reassembly; old APs no IPsec. |
+| 1500-byte inner MTU over outer MTU >=1492; jumbo optional | reference AP/6 GHz with IPsec/VXLAN: outer fragmentation/reassembly; old APs no IPsec. |
 
-Fit constraints on old APs (MMZ558/ESR1750) — likely fits, but measure:
+Fit constraints on old APs (legacy MIPS AP (16 MB flash)/legacy MIPS AP (more RAM)) — likely fits, but measure:
 
 - **16 MB NOR flash is probably enough with a custom image, not obviously a
   blocker.** OpenWrt kernel + ath10k firmware + full wpad/hostapd + iw/ubus/uci +
@@ -263,7 +263,7 @@ Fit constraints on old APs (MMZ558/ESR1750) — likely fits, but measure:
   Rust + LuCI + heavy packages; with the C/shared-lib design, budget the actual
   image and verify. Flash becomes tight mainly with LuCI/opkg packages/static
   binaries.
-- **RAM is the tighter old-AP limit:** MMZ558 has 128 MB (ESR1750 256 MB);
+- **RAM is the tighter old-AP limit:** legacy MIPS AP (16 MB flash) has 128 MB (legacy MIPS AP (more RAM) 256 MB);
   hostapd/ath10k firmware, VXLAN, BFD, agent/TLS and telemetry buffers compete.
   Avoid large caches/collectors; test 100 clients/radio.
 - **CPU is the other real limit:** single-core 700 MHz MIPS; no IPsec required,
@@ -277,7 +277,7 @@ Fit constraints on old APs (MMZ558/ESR1750) — likely fits, but measure:
   VXLAN endpoints and register client MAC/IP/IPv6 bindings to the controller over
   mTLS; the controller is the EVPN speaker/registry (FRR + FDB/Type-2 routes)
   and maps client -> AP/VTEP. APs do not need BGP/EVPN.
-- **U6+:** 4 GB eMMC / 256 MB RAM / dual A53 makes the full agent/IPsec/VXLAN
+- **reference AP:** 4 GB eMMC / 256 MB RAM / dual A53 makes the full agent/IPsec/VXLAN
   feasible; 16 MB NOR is mostly bootloader/firmware, OpenWrt uses eMMC overlay.
 - **6 GHz target (triple-band):** must meet the same lightweight agent + RNR +
   ~1 GbE practical IPsec (~940 Mbps; radio sum ~1,050) constraints; 1 GbE is
@@ -301,12 +301,12 @@ Low-end AP-specific risks to validate early:
   breakout or jumbo. CPU cost on MIPS.
 - **No IPsec on old APs:** remote/untrusted underlay traffic is plain VXLAN
   unless IPsec is terminated elsewhere or local breakout is used.
-- **128 MB RAM (MMZ558):** hostapd/ath10k + VXLAN + BFD + C agent/TLS/telemetry
+- **128 MB RAM (legacy MIPS AP (16 MB flash)):** hostapd/ath10k + VXLAN + BFD + C agent/TLS/telemetry
   buffers may be tight at 100 clients/radio.
 - **No A/B / no spares:** serial/TFTP only; a failed upgrade can take out the
   only coverage AP.
 - **40k rejoin / 1s target and 100 clients/radio:** old MIPS CPU/TLS/FT may not
-  meet high-density burst targets; load-test separately from U6+.
+  meet high-density burst targets; load-test separately from reference AP.
 
 ## 4. Architecture
 
@@ -336,7 +336,7 @@ Low-end AP-specific risks to validate early:
                  |              |              |
               +--v--+        +--v--+        +--v--+
               | AP  |        | AP  |        | AP  |
-              | U6+ |        | U6+ |        | old |
+              | reference AP |        | reference AP |        | old |
               +-----+        +-----+        +-----+
 ```
 
@@ -566,7 +566,7 @@ controller or that it pushes keys to APs by itself.
   expect some roam-back; take the old AP/radio down for the upgrade. Health
   gates: reachable, radios up, client reconnect/auth success, telemetry flowing,
   no reboot loop.
-- Rollback is model-dependent. U6+ dual-partition behavior must be verified;
+- Rollback is model-dependent. reference AP dual-partition behavior must be verified;
   old 16 MB APs need TFTP/serial recovery if an upgrade fails. Spares are out of
   scope, so recovery images and conservative canary/soak are mandatory; routine
   deployment is image/package + controller agent/Ansible, not serial/TFTP.
@@ -830,16 +830,16 @@ controller or that it pushes keys to APs by itself.
     and does not preserve the 1500-byte client MTU requirement.
 - **VXLAN is not encrypted.** Use IPsec/IKEv2 (strongSwan) or WireGuard.
 - **IPsec per AP tiering:**
-  - **Old MIPS APs (MMZ558/ESR1750):** do **not** need to re-encrypt with
+  - **Old MIPS APs (legacy MIPS AP (16 MB flash)/legacy MIPS AP (more RAM)):** do **not** need to re-encrypt with
     IPsec. Use local breakout or plain VXLAN over a trusted underlay, or
     terminate IPsec elsewhere; do not load strongSwan on them.
   - **Per-radio sizing:** ~150 Mbps for 2.4 GHz, ~450 Mbps for 5 GHz VHT80;
     6 GHz benchmark and budget >=450 Mbps (HE160 may be higher). So dual-band
-    U6+ target ~600 Mbps (150+450); triple-band radio sum ~1,050 Mbps
+    reference AP target ~600 Mbps (150+450); triple-band radio sum ~1,050 Mbps
     (150+450+450), practical target ~1 GbE line rate (~940 Mbps). **1 GbE is
     sufficient; 2.5 GbE optional.** Test with `iperf3`, AES-GCM ESP, inner
     1500-byte IPv4/IPv6 MTU over outer path MTU >=1492, CPU headroom and loss.
-  - **U6+ (MediaTek MT7981A):** has an EIP97 crypto engine, but mainline
+  - **reference AP (MediaTek MT7981A):** has an EIP97 crypto engine, but mainline
     OpenWrt `crypto-safexcel`/offload support has had reliability issues. Treat
     ARMv8 Crypto Extensions software IPsec as the baseline and benchmark; do
     not depend on EIP97 offload until proven stable on this image.
@@ -847,7 +847,7 @@ controller or that it pushes keys to APs by itself.
     no vendor NSS IPsec offload; NSS/QSDK offload is out-of-tree/community and
     support varies by firmware. Baseline is ARMv8 CE software IPsec; benchmark
     ~1 GbE practical (~940 Mbps; radio sum ~1,050) on the selected triple-band
-    model (~600 Mbps for dual-band U6+). Do not assume offload.
+    model (~600 Mbps for dual-band reference AP). Do not assume offload.
 - **Aggregate note:** 400 APs x ~600-1,000 Mbps = 240-400 Gbps if all APs max
   out (typical is ~40 Gbps at 1 Mbps/client). The controller data plane must
   scale with VPP/DPDK or dedicated data-plane VMs; the 4 GiB/40 GiB control
@@ -889,7 +889,7 @@ controller or that it pushes keys to APs by itself.
   survivor. For simultaneous per-flow paths, use anycast VTEP + EVPN anycast
   gateway and test state/convergence carefully. Do not use VRRP active/standby
   for forwarding if active/active is required.
-- **BFD with APs:** APs need a BFD peer to each controller. U6+ can run FRR
+- **BFD with APs:** APs need a BFD peer to each controller. reference AP can run FRR
   `bfdd` or a small BFD responder; old APs should use a tiny BFD responder in
   the agent rather than pulling in FRR. BFD detects failure; the AP must also
   withdraw/redirect the VXLAN/IPsec path. Use BFD + IKE DPD/WireGuard keepalive
@@ -1173,7 +1173,7 @@ Remaining to validate/decide:
 
 1. Which affordable 6 GHz OpenWrt PoE AP can be installed/recovered at fleet
    scale, and can it meet 6 GHz AP-mode, RNR, and ~1 GbE practical IPsec targets?
-2. Can U6+ sustain ~600 Mbps IPsec (triple-band ~1 GbE practical / ~1,050 radio
+2. Can reference AP sustain ~600 Mbps IPsec (triple-band ~1 GbE practical / ~1,050 radio
    sum) with mainline OpenWrt crypto (ARMv8 CE vs EIP97 offload) with acceptable
    CPU/latency?
 3. Does 40 GiB hold 5-minute per-client quality rollups for 30 days at 80k
@@ -1210,8 +1210,8 @@ Remaining to validate/decide:
   APs may lack eBPF/tc performance for BUM handling; unicast RA moves RA work to
   the controller.
 - **IPsec throughput:** typical load is ~1 Mbps/client, so ~40 Gbps for 40k
-  clients (some APs higher), not 240-400 Gbps; ~600 Mbps/AP (U6+) and ~1 GbE
-  practical/AP (triple-band) are worst-case per-AP targets. U6+ and future
+  clients (some APs higher), not 240-400 Gbps; ~600 Mbps/AP (reference AP) and ~1 GbE
+  practical/AP (triple-band) are worst-case per-AP targets. reference AP and future
   triple-band APs are CPU-bound on ARMv8 CE software crypto;
   VPP/DPDK is the later 40 Gbps scale path and FRR EVPN -> VPP integration is
   not turnkey.

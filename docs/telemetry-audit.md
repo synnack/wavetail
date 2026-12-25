@@ -1,6 +1,6 @@
 # AP telemetry audit: `ap_node_exporter` -> `wifictl-telemetry`
 
-Status: rewrite implemented in `ap/telemetry` and deployed on `u6plus-01`; see `docs/implementation-status.md` for verified gaps. Source reviewed: `EventInfra/ap_node_exporter`
+Status: rewrite implemented in `ap/telemetry` and deployed on `ap-1`; see `docs/implementation-status.md` for verified gaps. Source reviewed: `EventInfra/ap_node_exporter`
 (`node_exp.c`, `nl80211.h`, old LEDE Makefile), copied as reference only.
 Target: separate OpenWrt apk `wifictl-telemetry` in C, read-only collector,
 OTLP over mTLS push, single-process event loop, dynamic shared OpenSSL/libnl.
@@ -65,4 +65,4 @@ OTLP over mTLS push, single-process event loop, dynamic shared OpenSSL/libnl.
   mTLS to both controllers; buffers/retries bounded.
 - Beacon-report request/blacklist/all-clients policy works via ubus with control
   agent; no continuous polling in high density.
-- Measure CPU/RAM/flash on U6+ and 16 MB MIPS; verify no DHCP/DNS server.
+- Measure CPU/RAM/flash on reference AP and 16 MB MIPS; verify no DHCP/DNS server.

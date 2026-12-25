@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verify AP desired-state profile distribution/apply/restore over mTLS.
 set -u
-CTL0="${CTL0:-controller0.synnack.net}"
-AP="${AP:-10.255.5.43}"
+CTL0="${CTL0:-controller-a.example.net}"
+AP="${AP:-192.0.2.101}"
 SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-/tmp/opencode/known_hosts}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$SSH_KNOWN_HOSTS")
 run() { local host="$1"; shift; ssh "${SSH_OPTS[@]}" "root@$host" "$@"; }
@@ -20,13 +20,13 @@ profile() {
 # fleet.toml; the legacy single "profile" field is only a fallback.
 field="profile:default_radio0"
 cleanup() {
-  run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:u6plus-01 $field '$(profile "$orig_ssid")'" >/dev/null 2>&1 || true
+  run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:ap1 $field '$(profile "$orig_ssid")'" >/dev/null 2>&1 || true
   run "$AP" '/etc/init.d/wifictl-agent restart' >/dev/null 2>&1 || true
   sleep 8
 }
 trap cleanup EXIT
 
-run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:u6plus-01 $field '$(profile "$test_ssid")'" >/dev/null
+run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:ap1 $field '$(profile "$test_ssid")'" >/dev/null
 run "$AP" '/etc/init.d/wifictl-agent restart' >/dev/null 2>&1
 ok=0
 for _ in $(seq 1 20); do
@@ -38,7 +38,7 @@ done
 live="$(run "$AP" 'iw dev 2>/dev/null' || true)"
 if grep -Fq "ssid $test_ssid" <<<"$live"; then pass "hostapd live SSID updated"; else fail "hostapd live SSID not updated"; fi
 
-run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:u6plus-01 $field '$(profile "$orig_ssid")'" >/dev/null
+run "$CTL0" "/usr/local/bin/wifictlctl set-field ap:ap1 $field '$(profile "$orig_ssid")'" >/dev/null
 run "$AP" '/etc/init.d/wifictl-agent restart' >/dev/null 2>&1
 ok=0
 for _ in $(seq 1 20); do

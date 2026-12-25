@@ -25,8 +25,9 @@
       # so the pair converges fast after boot or a clock jump.
       makestep 0.1 -1
       peer {{ groups['controllers'] | difference([inventory_hostname]) | first }} iburst minpoll 1 maxpoll 3
-      allow 10.255.0.0/16
-      allow 2a10:3781:3ec7::/48
+      {% for net in ntp_allow_networks | default([]) %}
+      allow {{ net }}
+      {% endfor %}
   notify: restart chrony
 
 - name: Enable chrony

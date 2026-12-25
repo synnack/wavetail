@@ -26,9 +26,9 @@
     uci -q get system.ntp >/dev/null 2>&1 || uci set system.ntp=timeserver
     uci -q set system.ntp.enabled=1
     uci -q delete system.ntp.server
-    uci -q add_list system.ntp.server=10.255.5.44
-    uci -q add_list system.ntp.server=10.255.5.45
-    uci -q add_list system.ntp.server=ntp0.nl.net
+    {% for srv in ntp_servers | default([]) %}
+    uci -q add_list system.ntp.server={{ srv }}
+    {% endfor %}
     uci -q commit system
     /etc/init.d/sysntpd restart 2>/dev/null || /etc/init.d/sysntpd start 2>/dev/null || true
 

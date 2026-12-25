@@ -141,7 +141,7 @@ fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> 
         ip[12..16].copy_from_slice(&[0, 0, 0, 0]);
         ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
     } else {
-        ip[12..16].copy_from_slice(&[10, 255, 100, 1]);
+        ip[12..16].copy_from_slice(&[10, 0, 100, 1]);
         ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
     }
     let udp = &mut ip[20..];
@@ -305,7 +305,7 @@ fn mdns_frame(src_mac: [u8; 6], dst_mac: [u8; 6], dport: u16) -> Vec<u8> {
     ip[2..4].copy_from_slice(&((20 + 8 + 12) as u16).to_be_bytes());
     ip[8] = 64;
     ip[9] = 17;
-    ip[12..16].copy_from_slice(&[10, 255, 100, 10]);
+    ip[12..16].copy_from_slice(&[10, 0, 100, 10]);
     ip[16..20].copy_from_slice(&[224, 0, 0, 251]);
     let udp = &mut ip[20..];
     udp[0..2].copy_from_slice(&dport.to_be_bytes());
@@ -582,10 +582,10 @@ fn ownership_takeover_emits_garp_and_unsolicited_na_on_wired_side() {
     set_pair(&store, "ap2", &["controller1", "controller0"]);
     let mac_s = "02:00:00:00:00:01";
     let mac = mac_bytes(mac_s);
-    let ip4 = [10, 255, 100, 201];
-    let ip6 = [0x2a, 0x10, 0x37, 0x81, 0x3e, 0xc7, 0, 5,
-               0, 0, 0, 0xff, 0xfe, 0, 0, 1];
-    set_client_ip(&store, mac_s, "ap1", 100, Some("10.255.100.201"), Some("2a10:3781:3ec7:5:0:ff:fe00:1"));
+    let ip4 = [10, 0, 100, 201];
+    let ip6 = [0x20, 0x01, 0x0d, 0xb8, 0x01, 0, 0, 0,
+               0, 0, 0, 0, 0, 0, 0, 1];
+    set_client_ip(&store, mac_s, "ap1", 100, Some("10.0.100.201"), Some("2001:db8:100::1"));
     let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
     let mut c1 = Sim::new("controller1", &["controller0", "controller1"], &[(100, "router0")], store.clone());
     let _ = c0.clear();
@@ -633,7 +633,7 @@ fn ownership_takeover_emits_garp_and_unsolicited_na_on_wired_side() {
     assert!(c1.clear().is_empty(), "old proxy must not announce after recovery");
 
     // Roaming changes owner to controller1; controller1 announces.
-    set_client_ip(&store, mac_s, "ap2", 100, Some("10.255.100.201"), Some("2a10:3781:3ec7:5:0:ff:fe00:1"));
+    set_client_ip(&store, mac_s, "ap2", 100, Some("10.0.100.201"), Some("2001:db8:100::1"));
     c0.sync();
     c1.sync();
     let caps1 = c1.clear();
@@ -646,7 +646,7 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     set_store_base(&store, &["controller0", "controller1"]);
     set_pair(&store, "ap1", &["controller0", "controller1"]);
     let mac_s = "02:00:00:00:00:01";
-    set_client_ip(&store, mac_s, "ap1", 100, Some("10.255.100.201"), None);
+    set_client_ip(&store, mac_s, "ap1", 100, Some("10.0.100.201"), None);
     let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
     let first = c0.clear();
     assert_eq!(first.len(), 1, "initial IPv4 binding announces one GARP");
@@ -657,7 +657,7 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     // A newly learned IPv6 binding is announced with unsolicited NA only.
     store.set_local(
         StateKey::UserField { client: mac_s.into(), field: "ipv6".into() },
-        serde_json::json!("2a10:3781:3ec7:5:0:ff:fe00:1"),
+        serde_json::json!("2001:db8:100::1"),
         None,
     );
     c0.sync();
@@ -670,7 +670,7 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     // No wired port for the VLAN means no announcement frame is emitted.
     let mut no_wired = Sim::new("controller0", &["controller0", "controller1"], &[], store.clone());
     let _ = no_wired.clear();
-    set_client_ip(&store, mac_s, "ap1", 101, Some("10.255.101.201"), None);
+    set_client_ip(&store, mac_s, "ap1", 101, Some("10.0.101.201"), None);
     no_wired.sync();
     assert!(no_wired.clear().is_empty(), "missing wired VLAN port must skip announcement");
 }
@@ -682,8 +682,8 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     set_pair(&store, "ap1", &["controller0", "controller1"]);
     let mac1_s = "02:00:00:00:00:01";
     let mac2_s = "02:00:00:00:00:02";
-    set_client_ip(&store, mac1_s, "ap1", 100, Some("10.255.100.201"), None);
-    set_client_ip(&store, mac2_s, "ap1", 100, Some("10.255.100.202"), None);
+    set_client_ip(&store, mac1_s, "ap1", 100, Some("10.0.100.201"), None);
+    set_client_ip(&store, mac2_s, "ap1", 100, Some("10.0.100.202"), None);
     for mac in [mac1_s, mac2_s] {
         store.set_local(
             StateKey::UserField { client: mac.into(), field: "owner".into() },
@@ -714,7 +714,7 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     let mac1 = mac_bytes(mac1_s);
     let mac2 = mac_bytes(mac2_s);
     // Populate client_ifaces for mac2.
-    let arp = arp_request(mac2, [10, 255, 100, 202], [10, 255, 100, 1]);
+    let arp = arp_request(mac2, [10, 0, 100, 202], [10, 0, 100, 1]);
     let _ = sim.client("tun2", 100, &arp);
     let mdns_dst = [0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb];
     // Wireless (5g) -> wired + wireless peer on same AP/VLAN.
@@ -734,7 +734,7 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     let store2 = Arc::new(StateStore::new("controller0"));
     set_store_base(&store2, &["controller0", "controller1"]);
     set_pair(&store2, "ap1", &["controller0", "controller1"]);
-    set_client_ip(&store2, mac1_s, "ap1", 100, Some("10.255.100.201"), None);
+    set_client_ip(&store2, mac1_s, "ap1", 100, Some("10.0.100.201"), None);
     store2.set_local(
         StateKey::UserField { client: mac1_s.into(), field: "owner".into() },
         serde_json::json!("controller0"),
@@ -880,13 +880,13 @@ fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     set_store_base(&store, &["controller0", "controller1"]);
     set_pair(&store, "ap1", &["controller0", "controller1"]);
     let mac1 = mac_bytes("02:00:00:00:00:01");
-    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.255.100.10"), Some("2001:db8:100::10"));
+    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.0.100.10"), Some("2001:db8:100::10"));
     let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
     let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
     let router_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     // Wired-to-wireless ARP request: reply goes back on wired port preserving
     // the wireless client's real MAC.
-    let req = arp_request(router_mac, [10, 255, 100, 1], [10, 255, 100, 10]);
+    let req = arp_request(router_mac, [10, 0, 100, 1], [10, 0, 100, 10]);
     let caps = sim.router(100, &req);
     let rep = one(&caps, "router0");
     assert_eq!(&rep[6..12], &mac1);
@@ -911,7 +911,7 @@ fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     // Wireless/AP-side ARP request: reply goes back on tunnel port preserving
     // client MAC; AP tunnel-port learning off prevents FDB poisoning.
     let ap_mac = [0x02, 0, 0, 0, 0, 0xaa];
-    let req = arp_request(ap_mac, [10, 255, 100, 43], [10, 255, 100, 10]);
+    let req = arp_request(ap_mac, [10, 0, 100, 43], [10, 0, 100, 10]);
     let caps = sim.client("tun100", 100, &req);
     let rep = one(&caps, "tun100");
     assert_eq!(&rep[6..12], &mac1);
@@ -923,7 +923,7 @@ fn unknown_broadcast_and_multicast_are_not_proxied() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
     set_pair(&store, "ap1", &["controller0", "controller1"]);
-    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.255.100.10"), None);
+    set_client_ip(&store, "02:00:00:00:00:01", "ap1", 100, Some("10.0.100.10"), None);
     let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
     let client_mac = mac_bytes("02:00:00:00:00:01");
     // Generic broadcast/multicast/unknown unicast frames are ignored by the

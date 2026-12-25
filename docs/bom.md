@@ -56,13 +56,13 @@ Sizing rules:
   known clients, with zero RA throttling; known unicast RA refreshes/replies
   pass. DHCP relay/proxy and ARP/ND proxy are required so clients still work.
 - PoE:
-  - U6+: 802.3af/at, ~9 W max.
-  - Compex MMZ558: verify 802.3af/at vs passive PoE requirement.
-  - ESR1750: 12 VDC adapter, not PoE; plan power outlets/injectors.
+  - reference Wi-Fi 6 AP: 802.3af/at, ~9 W max.
+  - legacy MIPS AP: verify 802.3af/at vs passive PoE requirement.
+  - legacy MIPS AP (more RAM): 12 VDC adapter, not PoE; plan power outlets/injectors.
 - 6 GHz is required, but a stable, affordable OpenWrt PoE 6 GHz AP with working
   RNR is not yet a safe out-of-the-box assumption. The future 6 GHz target is
   still to be selected; require AP-mode 6 GHz, PoE, RNR, fleet-scale install/
-  recovery, and ~1 GbE practical IPsec for triple-band (~600 Mbps for U6+);
+  recovery, and ~1 GbE practical IPsec for triple-band (~600 Mbps for reference Wi-Fi 6 AP);
   1 GbE is sufficient, 2.5 GbE optional. Old MIPS APs are exempt from IPsec.
 - No Vector, Beats/Filebeat, Logstash, or OTel Collector on APs. Use a tiny
   OpenWrt-native collector/agent; test flash/RAM on 16 MB models.
@@ -108,7 +108,7 @@ Sizing rules:
   ingest); Grafana optional. Scale/retention: 400 dual-radio APs, 100 clients/
   radio, raw 11k 15 min prod/7 days dev, quality rollups 30 days.
 - FreeRADIUS with RadSec; FRR for EVPN/BFD; strongSwan or WireGuard. IPsec
-  ~600 Mbps per U6+ / ~1 GbE practical per triple-band AP (radio sum ~1,050 =
+  ~600 Mbps per reference Wi-Fi 6 AP / ~1 GbE practical per triple-band AP (radio sum ~1,050 =
   150 + 450 per higher band); 1 GbE sufficient; old MIPS APs exempt.
 - VPP optional for data-plane offload (1-2 extra vCPU, small memory budget);
   validate EVPN/VPP integration and the 40 Gbps scale path before relying on it.

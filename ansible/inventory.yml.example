@@ -1,0 +1,55 @@
+# Copy this file to ansible/inventory.yml and replace the placeholders.
+# The example addresses use the documentation ranges 192.0.2.0/24 and
+# 2001:db8::/48; do not commit your real inventory.
+all:
+  vars:
+    # Three-octet prefix for the controller/AP overlay data network.
+    wifictl_tunnel_prefix: "192.0.2.100"
+  children:
+    controllers:
+      vars:
+        # Subnets allowed to query the controller NTP service.
+        ntp_allow_networks:
+          - 192.0.2.0/24
+          - 2001:db8::/48
+      hosts:
+        controller-a:
+          ansible_host: controller-a.example.net
+          ansible_user: root
+          pki_dns_name: controller-a.example.net
+          wifictl_ip: 192.0.2.10
+          wifictl_hostname: controller-a.example.net
+          underlay_mtu: 9000
+          wifictl_peer: "controller-b.example.net:7443"
+          wifictl_peer_name: controller-b.example.net
+        controller-b:
+          ansible_host: controller-b.example.net
+          ansible_user: root
+          pki_dns_name: controller-b.example.net
+          wifictl_ip: 192.0.2.11
+          wifictl_hostname: controller-b.example.net
+          underlay_mtu: 9000
+          wifictl_peer: "controller-a.example.net:7443"
+          wifictl_peer_name: controller-a.example.net
+    aps:
+      vars:
+        # NTP servers pushed to the APs (controller addresses and/or external).
+        ntp_servers:
+          - 192.0.2.10
+          - 192.0.2.11
+          - time.example.net
+      hosts:
+        ap-1:
+          ansible_host: 192.0.2.101
+          ansible_user: root
+          ansible_connection: ssh
+          pki_dns_name: ap-1
+          ap_ipsec: false
+          eapol_iface: w2v102,w5v102
+        ap-2:
+          ansible_host: 192.0.2.102
+          ansible_user: root
+          ansible_connection: ssh
+          pki_dns_name: ap-2
+          ap_ipsec: false
+          eapol_iface: phy1-ap0

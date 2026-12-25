@@ -3487,7 +3487,7 @@ mod eap_relay_tests {
             &client,
             &bssid,
             "ssid",
-            "wilco@synnack.net",
+            "user@example.org",
             &eap,
             None,
             b"secret",
@@ -3510,7 +3510,7 @@ mod eap_relay_tests {
     #[test]
     fn enterprise_keyed_bss_without_pmk_sends_identity_request() {
         let store = StateStore::new("eap-start");
-        let cn = "cudy-00";
+        let cn = "ap2";
         store.set_local(
             StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
             serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
@@ -3710,7 +3710,7 @@ mod eap_relay_tests {
         crate::eap_relay::init(cfg);
 
         let store = Arc::new(StateStore::new("e2e-keyed"));
-        let cn = "cudy-00";
+        let cn = "ap2";
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let client_s = "02:00:00:00:00:01";
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -3737,7 +3737,7 @@ mod eap_relay_tests {
         assert_eq!(f[33], 0, "EAPoL type 0 (EAP), not EAPOL-Key");
 
         // 2. Client EAP-Response/Identity -> Access-Challenge comes back.
-        let eap_resp = eap_identity_resp(1, "wilco@synnack.net");
+        let eap_resp = eap_identity_resp(1, "user@example.org");
         let raw = eapol_80211(&client, &bssid, &eap_resp);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
@@ -3856,7 +3856,7 @@ mod eap_relay_tests {
         // 6. Retransmit: client resends the identical EAP-Response →
         //    byte-identical RADIUS replay (server dedupes).
         let rclient = [0x02u8, 0, 0, 0, 0, 4];
-        let retrans_eap = eap_identity_resp(1, "retransmit@synnack.net");
+        let retrans_eap = eap_identity_resp(1, "retransmit@example.org");
         let raw = eapol_80211(&rclient, &bssid, &retrans_eap);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap.clone());
@@ -3876,7 +3876,7 @@ mod eap_relay_tests {
             let pkt = Packet::parse(&log[first_len]).unwrap();
             assert_eq!(
                 pkt.get_string(crate::radius::ATTR_USER_NAME).as_deref(),
-                Some("retransmit@synnack.net")
+                Some("retransmit@example.org")
             );
         }
 
@@ -4245,7 +4245,7 @@ mod tests {
     #[test]
     fn handle_assoc_keyed_triggers_m1_for_psk_bss() {
         let store = StateStore::new("m1-test");
-        let cn = "cudy-00";
+        let cn = "ap2";
         // Keyed BSS registry: ifname -> BSS MAC.
         store.set_local(
             StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
@@ -4308,7 +4308,7 @@ mod tests {
     #[test]
     fn keyed_m2_yields_m3_and_gtk_state() {
         let store = StateStore::new("m3-test");
-        let cn = "cudy-00";
+        let cn = "ap2";
         store.set_local(
             StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
             serde_json::json!({"phy0-ap0": "02:00:00:00:00:02"}),
@@ -4414,7 +4414,7 @@ mod tests {
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
         // No keyed_bss registry: shadow mode.
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio0".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "wifictl-lab", "encryption": "psk2",
                                "key": "hunter2"}),
@@ -4440,7 +4440,7 @@ mod tests {
         let m2 = build_eapol_key(
             0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client,
         );
-        let r = handle_eapol(&store, "u6plus-01", &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
+        let r = handle_eapol(&store, "ap1", &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert!(r.get("gtk").is_none(), "shadow mode must not emit gtk: {r}");
         assert!(
             store
@@ -4617,7 +4617,7 @@ mod tests {
         let store = StateStore::new("test");
         let now = crate::now_ms();
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio0".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
             serde_json::json!({
                 "ifaces": "default_radio0",
                 "ssid": "wifictl-lab",
@@ -4627,7 +4627,7 @@ mod tests {
             None,
         );
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:default_radio1".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio1".into() },
             serde_json::json!({
                 "ifaces": "default_radio1",
                 "ssid": "wifictl-lab-5g",
@@ -4636,9 +4636,9 @@ mod tests {
             }),
             None,
         );
-        let p0 = find_ap_profile(&store, "u6plus-01", Some("phy0-ap0"), now).unwrap();
+        let p0 = find_ap_profile(&store, "ap1", Some("phy0-ap0"), now).unwrap();
         assert_eq!(p0.0, "wifictl-lab");
-        let p1 = find_ap_profile(&store, "u6plus-01", Some("phy1-ap0"), now).unwrap();
+        let p1 = find_ap_profile(&store, "ap1", Some("phy1-ap0"), now).unwrap();
         assert_eq!(p1.0, "wifictl-lab-5g");
     }
 
@@ -4652,7 +4652,7 @@ mod tests {
         ] {
             store.set_local(
                 StateKey::UserField {
-                    client: "ap:u6plus-01".into(),
+                    client: "ap:ap1".into(),
                     field: format!("profile:wifictl_5g_{ifname}"),
                 },
                 serde_json::json!({
@@ -4665,7 +4665,7 @@ mod tests {
                 None,
             );
         }
-        let p = find_ap_profile(&store, "u6plus-01", Some("w5v102"), now).unwrap();
+        let p = find_ap_profile(&store, "ap1", Some("w5v102"), now).unwrap();
         assert_eq!(p.0, "wifictl-gre-5g");
         assert_eq!(p.1, "gre-key");
     }
@@ -5484,7 +5484,7 @@ mod enterprise_eap_tests {
         let now = crate::now_ms();
         store.set_local(
             StateKey::UserField {
-                client: "ap:u6plus-01".into(),
+                client: "ap:ap1".into(),
                 field: "profile:wifictl_5g_102_1".into(),
             },
             serde_json::json!({
@@ -5512,7 +5512,7 @@ mod enterprise_eap_tests {
         let ssid = "wifictl-eap-gre-5g";
         let store = setup_store(profile_enc, ssid, &pmk);
         let m1 = eapol_key(0x0088 | descriptor_ver, &anonce, &[]);
-        let r1 = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+        let r1 = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1,
                               Some("w5v102_1")).unwrap();
         assert_eq!(r1["ok"], true, "{r1}");
         assert_eq!(r1["detail"], "m1 recorded");
@@ -5530,7 +5530,7 @@ mod enterprise_eap_tests {
             hmac_sha1_16(&kck, &m2)
         };
         m2[81..97].copy_from_slice(&mic);
-        let r2 = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+        let r2 = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2,
                               Some("w5v102_1")).unwrap();
         assert_eq!(r2["ok"], true, "{r2}");
         assert_eq!(r2["detail"], "ptk derived and tk stored");
@@ -5567,7 +5567,7 @@ mod enterprise_eap_tests {
         let psk = "wifictl-lab-test-key";
         store.set_local(
             StateKey::UserField {
-                client: "ap:u6plus-01".into(),
+                client: "ap:ap1".into(),
                 field: "profile:wifictl_2g_102".into(),
             },
             serde_json::json!({
@@ -5589,7 +5589,7 @@ mod enterprise_eap_tests {
         let anonce = [0x11u8; 32];
         let snonce = [0x22u8; 32];
         let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
-        let r1 = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+        let r1 = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1,
                               Some("w2v102")).unwrap();
         assert_eq!(r1["ok"], true, "{r1}");
         let ptk = derive_ptk(&pmk, &BSSID, &CLIENT, &anonce, &snonce);
@@ -5597,7 +5597,7 @@ mod enterprise_eap_tests {
         let mut m2 = eapol_key(0x0108 | 2, &snonce, &rsn_ie(4, 2));
         let mic = hmac_sha1_16(&kck, &m2);
         m2[81..97].copy_from_slice(&mic);
-        let r2 = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+        let r2 = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2,
                               Some("w2v102")).unwrap();
         assert_eq!(r2["ok"], true, "{r2}");
         assert_eq!(r2["detail"], "ptk derived and tk stored");
@@ -5610,7 +5610,7 @@ mod enterprise_eap_tests {
         let now = crate::now_ms();
         // Group M1: key type bit 3 clear, ACK set, MIC clear.
         let gm1 = eapol_key(0x0080 | 3, &[0u8; 32], &[]);
-        let r = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &gm1,
+        let r = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &gm1,
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["detail"], "eapol noted (not M1/M2)");
         let m1_key = StateKey::UserField {
@@ -5623,7 +5623,7 @@ mod enterprise_eap_tests {
         // Group M2: key type bit 3 clear, ACK clear, MIC set.
         let mut gm2 = eapol_key(0x0100 | 3, &[0x22u8; 32], &rsn_ie(4, 5));
         gm2[81..97].fill(0x55);
-        let r = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &gm2,
+        let r = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &gm2,
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["detail"], "eapol noted (not M1/M2)");
         assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), now).is_none());
@@ -5636,11 +5636,11 @@ mod enterprise_eap_tests {
         let snonce = [0x22u8; 32];
         let store = setup_store("wpa2", "wifictl-eap-gre-5g", &pmk);
         let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
-        let _ = handle_eapol(&store, "u6plus-01", &BSSID, &CLIENT, &m1,
+        let _ = handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1,
                              Some("w5v102_1")).unwrap();
         let mut m2 = eapol_key(0x0108 | 2, &snonce, &rsn_ie(4, 1));
         m2[81..97].fill(0x5a);
-        let r = handle_eapol(&store, "u6plus-01", &CLIENT, &BSSID, &m2,
+        let r = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2,
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["ok"], false);
         assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)");

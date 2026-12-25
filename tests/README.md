@@ -9,7 +9,7 @@
   tests for DHCPv4, DHCPv6/OtherConfig DNS, exact-copy RA relay, ownership
   failures, roaming, controller uplink-down, and AP tunnel/BFD-down.
 - `tests/lab-e2e.sh` — end-to-end checks against the deployed lab
-  (`controller0`, `controller1`, `u6plus-01`, `cudy-00`): services, EVPN BGP, BFD, VXLAN
+  (`controller-a`, `controller-b`, `ap-1`, `ap-2`): services, EVPN BGP, BFD, VXLAN
   ping, AP telemetry ingestion to both controllers, peer state sync, RADIUS
   PAP/accounting/EAP-TLS through the controller proxy, PMK capture, and
   structured FreeRADIUS accounting ingest to ClickHouse.

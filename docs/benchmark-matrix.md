@@ -1,15 +1,15 @@
 # Benchmark matrix — 4 STAs, all tunnel modes, IPsec off/on
 
-Platform: u6plus-01 (AP, WED=N) ↔ controller0 only (single-controller datapath).
+Platform: AP-1 (WED=N) ↔ controller-A only (single-controller datapath).
 Wifi: 2G = HE40, 5G = HE80, DTIM 5, min_rate 24.
-Method: 4 client STAs simultaneously (cd00-2g/5g, cd01-2g/5g), iperf3 `-t 10 -O 2 -P 4` per radio,
+Method: 4 client STAs simultaneously (client-A 2g/5g, client-B 2g/5g), iperf3 `-t 10 -O 2 -P 4` per radio,
 UP = client→server, DOWN = client←server (`-R`). Rates in **Mbit/s** (iperf3 `[SUM]`).
-Clients: cd00 2g=10.255.100.210, 5g=10.255.100.211; cd01 2g=10.255.100.212, 5g=10.255.100.213.
-local_breakout: clients on VLAN 5 via DHCP, target controller0 10.255.5.44; tunnel modes target 10.255.100.44.
+Clients: client-A and client-B on 2g and 5g.
+local_breakout: clients on VLAN 5 via DHCP, target controller-A underlay; tunnel modes target controller-A overlay.
 
 ## IPsec OFF
 
-| Mode | UP cd00-2g | UP cd00-5g | UP cd01-2g | UP cd01-5g | **UP agg** | DOWN cd00-2g | DOWN cd00-5g | DOWN cd01-2g | DOWN cd01-5g | **DOWN agg** |
+| Mode | UP client-A-2g | UP client-A-5g | UP client-B-2g | UP client-B-5g | **UP agg** | DOWN client-A-2g | DOWN client-A-5g | DOWN client-B-2g | DOWN client-B-5g | **DOWN agg** |
 |---|---|---|---|---|---|---|---|---|---|---|
 | local_breakout | 191 | 164 | 179 | 240 | **774** | 48.4 | 269 | 48.7 | 285 | **651** |
 | vxlan | 159 | 152 | 155 | 161 | **627** | 53.8 | 174 | 52.3 | 176 | **476** |
@@ -18,7 +18,7 @@ local_breakout: clients on VLAN 5 via DHCP, target controller0 10.255.5.44; tunn
 
 ## IPsec ON (ESP transport, aes256-sha256)
 
-| Mode | UP cd00-2g | UP cd00-5g | UP cd01-2g | UP cd01-5g | **UP agg** | DOWN cd00-2g | DOWN cd00-5g | DOWN cd01-2g | DOWN cd01-5g | **DOWN agg** |
+| Mode | UP client-A-2g | UP client-A-5g | UP client-B-2g | UP client-B-5g | **UP agg** | DOWN client-A-2g | DOWN client-A-5g | DOWN client-B-2g | DOWN client-B-5g | **DOWN agg** |
 |---|---|---|---|---|---|---|---|---|---|---|
 | local_breakout | 199 | 219 | 172 | 205 | **795** | 54.2 | 294 | 55.1 | 285 | **688** |
 | vxlan | 68.9 | 65.8 | 84.3 | 132 | **351** | 38.0 | 60.1 | 39.7 | 64.9 | **203** |
@@ -27,7 +27,7 @@ local_breakout: clients on VLAN 5 via DHCP, target controller0 10.255.5.44; tunn
 
 ## IPsec ON (ESP transport, aes128gcm16, rfc4106-gcm-aes-ce)
 
-| Mode | UP cd00-2g | UP cd00-5g | UP cd01-2g | UP cd01-5g | **UP agg** | DOWN cd00-2g | DOWN cd00-5g | DOWN cd01-2g | DOWN cd01-5g | **DOWN agg** |
+| Mode | UP client-A-2g | UP client-A-5g | UP client-B-2g | UP client-B-5g | **UP agg** | DOWN client-A-2g | DOWN client-A-5g | DOWN client-B-2g | DOWN client-B-5g | **DOWN agg** |
 |---|---|---|---|---|---|---|---|---|---|---|
 | local_breakout | 199 | 219 | 172 | 205 | **795** | 54.2 | 294 | 55.1 | 285 | **688** |
 | vxlan | 76.3 | 110 | 75.7 | 91.2 | **353** | 37.1 | 66.4 | 43.2 | 54.1 | **201** |

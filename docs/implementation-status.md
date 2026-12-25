@@ -8,7 +8,7 @@ docs remain the target architecture.
 ### Controllers (`controller0`, `controller1`)
 
 - Debian 13, Ansible-managed, OpenSSL CA on both controllers, controller leaf
-  certs (20y, random serials), AP leaf cert `u6plus-01` (20y, random serial,
+  certs (20y, random serials), AP leaf cert `ap-1` (20y, random serial,
   clientAuth), mTLS peer links on `:7443`.
 - Rust `wifictl-controller`:
   - in-memory `DashMap` live state with versioned LWW, TTL expiry, peer
@@ -42,27 +42,27 @@ docs remain the target architecture.
   transforms to ClickHouse metrics/logs, FreeRADIUS detail file reduced and
   parsed by VRL into `radius_accounting` (plus raw `radius_detail_lines`),
   disk buffers.
-- NTP: APs sync from `controller0.synnack.net` / `controller1.synnack.net`
+- NTP: APs sync from `controller0.example` / `controller1.example`
   (IPv6 AAAA = the controllers EUI-64 addresses, resolved via DNS — never
   hardcode ::44-style invented addresses; the controllers run SLAAC).
   Controllers run chrony with `makestep 0.1 -1` + mutual `peer`, and
-  `allow 10.255.0.0/16` + `allow 2a10:3781:3ec7::/48` so APs can query.
-  `ntp0.nl.net` remains as last-resort fallback.
+  `allow <controller-lan-v4>` + `allow <controller-lan-v6>` so APs can query.
+  `ntp-fallback.example` remains as last-resort fallback.
 - FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
-  (AS 65000, iBGP over `10.255.5.44`/`10.255.5.45`), VXLAN VNI 100 on
+  (AS 65000, iBGP over `<underlay-prefix>.44`/`<underlay-prefix>.45`), VXLAN VNI 100 on
   `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
   entries programmed on both controllers.
-- AP VXLAN data plane validated on `u6plus-01`: Ansible AP role installs
+- AP VXLAN data plane validated on `ap-1`: Ansible AP role installs
   `kmod-vxlan`/`ip-full`/`ip-bridge` and a persistent `/etc/init.d/wifictl-vxlan`
   service (VNI 100, static flood FDB entries to both controller VTEPs,
-  `br100` IPs `10.255.100.43/44/45`); AP pings both controllers over VXLAN,
+  `br100` IPs `<overlay-prefix>.43/44/45`); AP pings both controllers over VXLAN,
   including a 1472-byte payload.
 - The desired-state profile schema now includes RADIUS/DAS fields
   (`auth_server`, `auth_port`, `auth_secret`, `acct_server`, `acct_port`,
   `acct_secret`, `dae_client`, `dae_port`, `dae_secret`); `apply_profile`
   sets them via UCI on the target BSS, so the controller fully configures
   hostapd (SSID/encryption/key + RADIUS auth/acct + DAS) for enterprise
-  BSSes through the same mTLS channel. Verified live on `cudy-00`.
+  BSSes through the same mTLS channel. Verified live on `ap-2`.
 - The AP VXLAN/bridge interface names and VNI are per-AP variables now
   (`ap_bridge`, `ap_vxlan_if`, `ap_vni`, `ap_binding_iface`), defaulting to
   `br100`/`vxlan100`/100 so per-site layouts can differ without forking
@@ -85,16 +85,16 @@ docs remain the target architecture.
   removing stale FDB/neighbor entries when an AP stops re-reporting.
 - Optional IPsec transport mode per AP (`ap_ipsec: true` inventory flag;
   default false for local breakout/basic VXLAN tunneling). Enabled on
-  `u6plus-01` to both controllers via strongSwan IKEv2 PSK
+  `ap-1` to both controllers via strongSwan IKEv2 PSK
   (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs are
   `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
   (including VXLAN UDP 4789), and xfrm packet counters advance during VXLAN
   ping. Public-area/remote APs can enable it; throughput/CPU tuning and
   certificate-based IKE auth are still pending (lab uses a shared PSK).
 
-### AP `u6plus-01` (`10.255.5.43`)
+### AP `ap-1` (`<underlay-prefix>.43`)
 
-- OpenWrt 25.12.6, hostname `u6plus-01`, DHCP client, no dnsmasq/odhcpd, no
+- OpenWrt 25.12.6, hostname `ap-1`, DHCP client, no dnsmasq/odhcpd, no
   listeners on 53/67/547.
 - Lab Wi-Fi enabled (`wifictl-lab` / `wifictl-lab-5g`, WPA2 PSK) to exercise
   nl80211/ubus collection.
@@ -110,10 +110,10 @@ docs remain the target architecture.
     endpoint), bounded event queue (256), idempotent `event_id`;
   - verified events/metrics in ClickHouse on both controllers.
 - `wifictl-agent` apk (C, separate from telemetry), now deployed on
-  `cudy-00` and `cudy-01` (both OpenWrt 25.12.6, managed in the `aps`
-  inventory group, IPsec disabled per-AP). `cudy-01` (`10.255.5.35`) was
-  converted identically to `cudy-00`: stock 2.2.6 → intermediate → device
-  initramfs → custom sysupgrade, then the standard AP role. Note: cudy-01's
+  `ap-2` and `ap-3` (both OpenWrt 25.12.6, managed in the `aps`
+  inventory group, IPsec disabled per-AP). `ap-3` (`<underlay-prefix>.35`) was
+  converted identically to `ap-2`: stock 2.2.6 → intermediate → device
+  initramfs → custom sysupgrade, then the standard AP role. Note: ap-3's
   apk needed `kmod-vxlan`/`ip-full`/`ip-bridge` pushed manually (kmods feed
   HTTPS fetch fails from the AP network; packages were pushed over SSH) —
   the AP role's apk install path should eventually handle kmods feed
@@ -129,7 +129,7 @@ docs remain the target architecture.
   - mTLS desired-state poll (`/v1/agent/desired` using AP cert) and basic WiFi
     profile apply via UCI (`ifaces`, `ssid`, `encryption`, `key`, `enabled`)
     with rollback on apply failure. Verified SSID change and restore on
-    `u6plus-01`. Full profile/radio model, health gates, and broader rollback
+    `ap-1`. Full profile/radio model, health gates, and broader rollback
     are still pending;
   - enterprise BSS configured for hostapd RADIUS DAS (`radius_das_port=3799`,
     controller0 client/secret); `wifictl disconnect` sends RFC 5176
@@ -139,14 +139,14 @@ docs remain the target architecture.
 - Reproducible standalone apk build script:
   `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
 
-- `cudy-00` at `10.255.5.33` (Cudy AP3000 Outdoor v1) now provisioned on
-  OpenWrt 25.12.6: stock firmware 2.2.6 accepted the Cudy-signed intermediate
-  image from the Cudy Google Drive, then the device-initramfs was flashed from
+- `ap-2` at `<underlay-prefix>.33` (outdoor Wi-Fi 6 AP) now provisioned on
+  OpenWrt 25.12.6: stock firmware 2.2.6 accepted the vendor-signed intermediate
+  image from the vendor Google Drive, then the device-initramfs was flashed from
   the intermediate OpenWrt and finally the custom sysupgrade image was applied
-  via SSH (`sysupgrade -n`). It is fully managed like `u6plus-01`: cert, mTLS
+  via SSH (`sysupgrade -n`). It is fully managed like `ap-1`: cert, mTLS
   telemetry/agent, WPA2 lab/EAP SSIDs, NTP, VXLAN + BFD to both controllers;
   IPsec intentionally disabled (`ap_ipsec: false`). The old `stock_aps`
-  inventory entry was replaced by `cudy-00` in `aps`.
+  inventory entry was replaced by `ap-2` in `aps`.
 
 ## Known gaps / next work
 
@@ -162,7 +162,7 @@ docs remain the target architecture.
   RADIUS to the controller proxy as an interim).
 - Hostapd `get_clients` station metrics/events not yet exercised with a real
   associated client; beacon-report policy not yet exercised with a client.
-- U6+ has a lab WPA2-Enterprise SSID (`wifictl-eap`) pointing at the controller
+- reference AP has a lab WPA2-Enterprise SSID (`wifictl-eap`) pointing at the controller
   RADIUS auth/acct proxy; EAP-TLS was verified with `eapol_test` directly
   against the proxy, not yet through hostapd with a real Wi-Fi client.
   FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
@@ -183,7 +183,7 @@ docs remain the target architecture.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
   replace with per-AP secrets/real upstream before production.
-- mt76 on U6+ reports huge `iw survey` busy/RX/TX counters (same values from
+- mt76 on reference AP reports huge `iw survey` busy/RX/TX counters (same values from
   `iw survey dump`); likely driver/kernel counter issue, not parser. Investigate
   or derive utilization from hostapd/other counters.
 - OpenWrt SDK full `make package/...` still triggers kmod build; use
@@ -204,7 +204,7 @@ docs remain the target architecture.
 
 ## Data plane benchmark (2026-12-20)
 
-iperf3 5s between the AP (u6plus-01, mt7981/mt7915, 1 GbE) and the controller
+iperf3 5s between the AP (ap-1, mt7981/mt7915, 1 GbE) and the controller
 over the tunnel:
 
 | Mode | AP→Controller | Notes |
@@ -333,7 +333,7 @@ This keeps us 100% on mainline while getting PPE offloading for GRE.
 
 ## AP stability
 
-u6plus-01 reboots every 5-15 minutes when running multiple tunnel modes
+ap-1 reboots every 5-15 minutes when running multiple tunnel modes
 simultaneously (239 MB RAM, 4 tunnels + bridges + agent + telemetry).
 The mt7915e WARNING in napi context appears consistently before crashes.
 Reducing to a single active tunnel mode (the production configuration)
@@ -352,7 +352,7 @@ the image build configuration, not an intentional choice. The fix:
   country code (which was similarly missing from the chip, breaking
   DFS channels and 160MHz)
 
-Controllers already have global IPv6 (2a10:3781:3ec7:5::/64) and use
+Controllers already have global IPv6 (<controller-v6-prefix>/64) and use
 `[::1]` for loopback services. When DNS entries are created, they
 should be AAAA-only.
 
@@ -379,7 +379,7 @@ The full provisioning pipeline (what the controller must automate) is
 documented in this section and should be implemented as a
 "provision-ap" playbook step.
 
-### u6plus-01 recovery root causes (2026-12-20)
+### ap-1 recovery root causes (2026-12-20)
 
 Two silent failure modes caused the entire "VXLAN is broken" saga:
 
@@ -408,13 +408,13 @@ Also fixed while re-provisioning:
   uci "Invalid argument" and rolling back.
 - The AP's DHCP lease moved .43 → .36 after `network restart`; fleet.toml
   `mgmt_ip` updated. The br100 tunnel IP follows the last octet, so it is now
-  10.255.100.36, and controller FDB entries must point at the new underlay IP.
+  <overlay-prefix>.36, and controller FDB entries must point at the new underlay IP.
 
 ### Syslog → ClickHouse via the OTLP channel (2026-12-20)
 
 AP syslog previously existed only in logd's RAM ring: invisible from the
 controller and lost on reboot — precisely where failure-mode forensics
-happens (the u6plus-01 recovery was entirely logread-over-SSH).
+happens (the ap-1 recovery was entirely logread-over-SSH).
 
 `wifictl-telemetry` now tails it natively over ubus (no `logread` child
 process, no plaintext `syslogd -R`):
@@ -436,17 +436,17 @@ process, no plaintext `syslogd -R`):
 Verified: `logger` line on the AP → ClickHouse row within one cycle, on all
 three APs, with correct hostnames.
 
-### cudy-00 tunnel "failure": STA test IP overlapped the tunnel subnet (2026-12-20)
+### ap-2 tunnel "failure": STA test IP overlapped the tunnel subnet (2026-12-20)
 
-cudy-00's vxlan100 was healthy; pings failed because `sta1` (the STA client
-iface used for the VHE160 stress test) held 10.255.100.210/24 — the same
-subnet as br100's 10.255.100.33/24. Two kernel routes for 10.255.100.0/24,
+ap-2's vxlan100 was healthy; pings failed because `sta1` (the STA client
+iface used for the VHE160 stress test) held <overlay-prefix>.210/24 — the same
+subnet as br100's <overlay-prefix>.33/24. Two kernel routes for <overlay-prefix>.0/24,
 sta1's listed first → the AP's own tunnel traffic went out the STA link and
 died (vxlan100 TX didn't even increment during a ping). Fixed by flushing
 the IP from sta1; nothing in uci re-adds it.
 
-**Rule: STA test addresses must never overlap 10.255.100.0/24** (the AP
-tunnel subnet). When the STA tests resume, use e.g. 10.255.200.0/24 on the
+**Rule: STA test addresses must never overlap <overlay-prefix>.0/24** (the AP
+tunnel subnet). When the STA tests resume, use e.g. <test-prefix>.0/24 on the
 sta ifaces, or add a /32 route via br100 for the controller endpoints.
 
 ### Provisioning must rebuild packages first (2026-12-20)
@@ -459,7 +459,7 @@ BEFORE `ansible-playbook`, so the packages carry the current source.
 Both apks rebuilt with today's fixes and reinstalled on all three APs;
 all tunnels green (0.7–1.6 ms RTT).
 
-Also fixed in the inventory: u6plus-01's stale `ansible_host` (.43 → .36,
+Also fixed in the inventory: ap-1's stale `ansible_host` (.43 → .36,
 DHCP lease changed after the factory reset minted a new DUID) and
 `ap_ipsec: false` (the factory image lacks the xfrm kernel modules; IPsec
 stays off until the custom image re-adds them). `eapol_iface: phy1-ap0`
@@ -469,9 +469,9 @@ gre-mode PTK acquisition.
 
 ### STA testing via a dedicated network namespace (2026-12-20)
 
-cudy-00 doubles as AP-under-test and STA traffic source; the two roles
-conflicted (10.255.100.0/24 on both br100 and sta1, plus channel-36 airtime
-contention with u6plus-01's 5G). `tests/sta-netns.sh` now separates them:
+ap-2 doubles as AP-under-test and STA traffic source; the two roles
+conflicted (<overlay-prefix>.0/24 on both br100 and sta1, plus channel-36 airtime
+contention with ap-1's 5G). `tests/sta-netns.sh` now separates them:
 
 - fresh STA ifaces per band (sta-2g on phy0, sta-5g on phy1) with unique
   MACs — reusing the AP iface's MAC makes SIOCSIFFLAGS fail with
@@ -479,10 +479,10 @@ contention with u6plus-01's 5G). `tests/sta-netns.sh` now separates them:
 - the whole wiphy moves via `iw phy phyN set netns name sta-ns` (per-iface
   `ip link set NETNS` fails with EINVAL on this kernel — the wiphy is the
   unit of netns membership)
-- wpa_supplicants run inside the ns; a veth pair (10.255.101.0/24) gives
-  control access; client IPs are 10.255.100.210/211 in the ns's own table,
+- wpa_supplicants run inside the ns; a veth pair (<test-prefix>.0/24) gives
+  control access; client IPs are <overlay-prefix>.210/211 in the ns's own table,
   so br100 keeps .33/24 with no route conflict
-- pinned BSSIDs point at u6plus-01 (.51/.52), NOT cudy-00's own APs, else
+- pinned BSSIDs point at ap-1 (.51/.52), NOT ap-2's own APs, else
   the STA loopbacks to its own host
 
 **Gotcha learned the hard way**: controllers hold PERMANENT ARP entries for
@@ -490,7 +490,7 @@ the old STA MACs (02:aa:bb:cc:dd:0x from earlier tests) — they blackhole
 traffic to the new STAs silently. `ip neigh del <ip> dev br100` on the
 controllers after changing STA MACs.
 
-Verified: both bands associate with u6plus-01 and ping controller0 through
+Verified: both bands associate with ap-1 and ping controller0 through
 the tunnel (2.0–2.9 ms).
 
 ## Production hardening: HA, observability, syslog-TLS (2026-12-24)

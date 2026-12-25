@@ -2227,7 +2227,7 @@ vlans {
     vlan 100 {
         tunnel-mode "vxlan"
         vni 5000
-        subnet "10.255.100.0/24"
+        subnet "10.0.100.0/24"
     }
 }
 
@@ -2267,7 +2267,7 @@ ap "ap1" {
         assert!(parse_fleet_text(&bad_id).unwrap_err().contains("out of range"));
         let unknown_vlan = multi.replace("        vlan 100", "        vlan 999");
         assert!(parse_fleet_text(&unknown_vlan).unwrap_err().contains("unknown vlan"));
-        let bad_subnet = multi.replace("subnet \"10.255.100.0/24\"", "subnet \"not-a-subnet\"");
+        let bad_subnet = multi.replace("subnet \"10.0.100.0/24\"", "subnet \"not-a-subnet\"");
         assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
         let missing_vlan = multi.replace("        vlan 100\n", "");
         assert!(parse_fleet_text(&missing_vlan).is_ok());

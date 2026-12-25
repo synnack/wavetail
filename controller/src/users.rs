@@ -288,10 +288,10 @@ mod tests {
     fn user_table_aggregates_binding_radius_tk_vlan_and_timings() {
         let store = StateStore::new("controller0");
         let mac = "02:00:00:00:00:11";
-        put(&store, "ap:u6plus-01", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "vlan": 102}));
-        put(&store, mac, "ap", json!("u6plus-01"));
+        put(&store, "ap:ap1", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "vlan": 102}));
+        put(&store, mac, "ap", json!("ap1"));
         put(&store, mac, "owner", json!("controller0"));
-        put(&store, mac, "ipv4", json!("10.255.100.10"));
+        put(&store, mac, "ipv4", json!("10.0.100.10"));
         put(&store, mac, "first_ipv4", json!(1_250u64));
         put(&store, mac, "first_ipv6", json!(1_600u64));
         put(&store, mac, "last_seen", json!(2_000u64));
@@ -309,8 +309,8 @@ mod tests {
         assert_eq!(r.user.as_deref(), Some("alice"));
         assert_eq!(r.ssid.as_deref(), Some("wifictl-gre-5g"));
         assert_eq!(r.vlan, Some(102));
-        assert_eq!(r.ipv4.as_deref(), Some("10.255.100.10"));
-        assert_eq!(r.ap.as_deref(), Some("u6plus-01"));
+        assert_eq!(r.ipv4.as_deref(), Some("10.0.100.10"));
+        assert_eq!(r.ap.as_deref(), Some("ap1"));
         assert_eq!(r.owner.as_deref(), Some("controller0"));
         assert_eq!(r.suite.as_deref(), Some("ccmp"));
         assert_eq!(r.ipv4_ms, Some(250));
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn user_table_omits_non_clients_and_handles_missing_timing() {
         let store = StateStore::new("controller0");
-        put(&store, "ap:u6plus-01", "ap_info", json!({"radios": []}));
+        put(&store, "ap:ap1", "ap_info", json!({"radios": []}));
         put(&store, "02:00:00:00:00:22", "ipv6", json!("2001:db8::22"));
         let rows = build_users(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
@@ -333,21 +333,21 @@ mod tests {
     #[test]
     fn aps_table_lists_ap_model_endpoint_and_per_radio_clients() {
         let store = StateStore::new("controller0");
-        put(&store, "ap:u6plus-01", "endpoint", json!("10.255.5.43"));
-        put(&store, "ap:u6plus-01", "pair", json!(["controller0", "controller1"]));
-        put(&store, "ap:u6plus-01", "fleet", json!({"groups": ["dev-multimode"]}));
-        put(&store, "ap:u6plus-01", "ap_info", json!({"model": "Ubiquiti UniFi 6 Plus", "radios": [{"phy": "phy0"}]}));
-        put(&store, "ap:u6plus-01", "profile:wifictl_2g_102", json!({"ssid": "wifictl-gre-2g", "band": "2g", "vlan": 102}));
-        put(&store, "ap:u6plus-01", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "band": "5g", "vlan": 102}));
+        put(&store, "ap:ap1", "endpoint", json!("10.0.0.43"));
+        put(&store, "ap:ap1", "pair", json!(["controller0", "controller1"]));
+        put(&store, "ap:ap1", "fleet", json!({"groups": ["dev-multimode"]}));
+        put(&store, "ap:ap1", "ap_info", json!({"model": "Test AP", "radios": [{"phy": "phy0"}]}));
+        put(&store, "ap:ap1", "profile:wifictl_2g_102", json!({"ssid": "wifictl-gre-2g", "band": "2g", "vlan": 102}));
+        put(&store, "ap:ap1", "profile:wifictl_5g_102", json!({"ssid": "wifictl-gre-5g", "band": "5g", "vlan": 102}));
         let m1 = "02:00:00:00:00:01";
         put(&store, m1, "tk", json!({"tk": "aa", "ssid": "wifictl-gre-2g", "suite": "ccmp", "at_ms": 1000u64}));
         let m2 = "02:00:00:00:00:02";
         put(&store, m2, "tk", json!({"tk": "bb", "ssid": "wifictl-gre-5g", "suite": "ccmp", "at_ms": 1000u64}));
         let rows = build_aps(&store, crate::now_ms());
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "u6plus-01");
-        assert_eq!(rows[0].model.as_deref(), Some("Ubiquiti UniFi 6 Plus"));
-        assert_eq!(rows[0].endpoint.as_deref(), Some("10.255.5.43"));
+        assert_eq!(rows[0].name, "ap1");
+        assert_eq!(rows[0].model.as_deref(), Some("Test AP"));
+        assert_eq!(rows[0].endpoint.as_deref(), Some("10.0.0.43"));
         assert_eq!(rows[0].clients_2g, 1);
         assert_eq!(rows[0].clients_5g, 1);
         assert_eq!(rows[0].total_clients, 2);

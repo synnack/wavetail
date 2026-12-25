@@ -19,8 +19,9 @@ PATH=/usr/sbin:/sbin:/usr/bin:/bin
 export PATH
 
 detect_ip() {
-    local ip=""
-    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
+    local ip="" gw=""
+    gw=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "via") { print $(i+1); exit }}')
+    [ -n "$gw" ] && ip=$(ip -4 route get "$gw" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
     [ -n "$ip" ] || ip=$(ip -4 addr show dev br-lan 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1)
     [ -n "$ip" ] || ip=$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1)
     if [ -z "$ip" ]; then
@@ -75,6 +76,31 @@ link_has_local() {
     return 1
 }
 
+overlay_prefix() {
+    if [ -n "${WIFICTL_OVERLAY_PREFIX:-}" ]; then
+        echo "$WIFICTL_OVERLAY_PREFIX"
+        return
+    fi
+    if [ -r /etc/wifictl/agent.conf ]; then
+        local ip
+        ip=$(sed -n 's/^[[:space:]]*binding_exclude_ips[[:space:]]*=[[:space:]]*"\([^,"]*\).*/\1/p' /etc/wifictl/agent.conf | head -1)
+        if [ -n "$ip" ]; then
+            echo "${ip%.*}"
+            return
+        fi
+    fi
+    if [ -r /etc/wifictl/vlans.runtime ]; then
+        local subnet
+        subnet=$(awk 'NF >= 5 && $5 != "-" { print $5; exit }' /etc/wifictl/vlans.runtime)
+        if [ -n "$subnet" ]; then
+            subnet="${subnet%/*}"
+            echo "${subnet%.*}"
+            return
+        fi
+    fi
+    echo ""
+}
+
 ensure_bridge() {
     ip link show br100 >/dev/null 2>&1 || {
         ip link add br100 type bridge
@@ -83,8 +109,10 @@ ensure_bridge() {
     # Ensure the tunnel IP exists on the bridge
     MYIP=$(detect_ip)
     [ -n "$MYIP" ] || return 1
-    ip addr show dev br100 | grep -q "10.255.100.${MYIP##*.}/24" || \
-        ip addr add "10.255.100.${MYIP##*.}/24" dev br100 2>/dev/null
+    PREFIX=$(overlay_prefix)
+    [ -n "$PREFIX" ] || { echo "tunnel-setup: cannot determine overlay prefix" >&2; return 1; }
+    ip addr show dev br100 | grep -q "${PREFIX}.${MYIP##*.}/24" || \
+        ip addr add "${PREFIX}.${MYIP##*.}/24" dev br100 2>/dev/null
     # netifd sets the bridge MTU (jumbo for split-MAC A-MSDU) but does not
     # propagate it to the underlay port; keep eth0 in sync with br-lan,
     # clamped to the port driver's maxmtu (mt7981 GMAC caps at 2030).
@@ -264,7 +292,7 @@ cleanup_extras() {
 
 
 vlan_host_ip() {
-    # subnet e.g. 10.255.101.0/24, host last octet from MYIP
+    # subnet e.g. <network>/24, host last octet from MYIP
     local subnet="$1"
     local net="${subnet%/*}"
     local pfx="${subnet#*/}"

@@ -6,7 +6,7 @@ Before=frr.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge; ip link set br100 up; ip link show vxclients >/dev/null 2>&1 || ip link add vxclients type dummy; ip link set vxclients master br100; ip link set vxclients up; ip addr replace 10.255.100.{{ ansible_facts.default_ipv4.address.split(".")[3] }}/24 dev br100; ip link show vxlan100 >/dev/null 2>&1 || ip link add vxlan100 type vxlan id 100 local {{ ansible_facts.default_ipv4.address }} dstport 4789 nolearning; ip link set vxlan100 master br100; ip link set vxlan100 up; {% for ap in groups["aps"] | default([]) %}bridge fdb show dev vxlan100 | grep -q "dst {{ hostvars[ap].ansible_host }}" || bridge fdb append 00:00:00:00:00:00 dst {{ hostvars[ap].ansible_host }} dev vxlan100; {% endfor %}'
+ExecStart=/bin/sh -c 'ip link show br100 >/dev/null 2>&1 || ip link add br100 type bridge; ip link set br100 up; ip link show vxclients >/dev/null 2>&1 || ip link add vxclients type dummy; ip link set vxclients master br100; ip link set vxclients up; ip addr replace {{ wifictl_tunnel_prefix }}.{{ ansible_facts.default_ipv4.address.split(".")[3] }}/24 dev br100; ip link show vxlan100 >/dev/null 2>&1 || ip link add vxlan100 type vxlan id 100 local {{ ansible_facts.default_ipv4.address }} dstport 4789 nolearning; ip link set vxlan100 master br100; ip link set vxlan100 up; {% for ap in groups["aps"] | default([]) %}bridge fdb show dev vxlan100 | grep -q "dst {{ hostvars[ap].ansible_host }}" || bridge fdb append 00:00:00:00:00:00 dst {{ hostvars[ap].ansible_host }} dev vxlan100; {% endfor %}'
 
 [Install]
 WantedBy=multi-user.target

@@ -4,15 +4,15 @@
 # controller's tunnel devices to match. Runs as a systemd timer or on boot.
 #
 # Modes and their controller-side requirements:
-#   vxlan:     br100 bridge + vxlan100 (id 100, dstport 4789) + IP 10.255.100.44/24
-#   gre-plain: gre-36 standalone (local <my-ip>, remote <ap-ip>) + IP 10.255.100.44/24
+#   vxlan:     br100 bridge + vxlan100 (id 100, dstport 4789) + overlay IP
+#   gre-plain: gre-36 standalone (local <my-ip>, remote <ap-ip>) + overlay IP
 #   gre:       same as gre-plain
 #   local_breakout: nothing (the controller is not in the data path)
 #
 # The script is idempotent — it creates what's missing, removes what's stale.
 # It derives the AP's IP from the fleet's mgmt_ip field.
 
-MY_LAN_IP=$(ip -4 addr show eth0 | grep -oE '10\.255\.5\.[0-9]+' | head -1)
+MY_LAN_IP=$(ip -4 -o addr show eth0 | awk '{split($4,a,"/"); print a[1]; exit}')
 FLEET=/etc/wifictl/fleet.toml
 
 # Parse fleet.toml: get the AP's mgmt_ip and the default profile's tunnel_mode
@@ -21,7 +21,16 @@ FLEET=/etc/wifictl/fleet.toml
 # groups. For simplicity: use the first profile's tunnel_mode.
 AP_IP=$(grep 'mgmt_ip' "$FLEET" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
 TUNNEL_MODE=$(grep 'tunnel_mode' "$FLEET" | head -1 | grep -oE '"[a-z_]+"' | tr -d '"')
-MY_TUNNEL_IP="10.255.100.${MY_LAN_IP##*.}"
+OVERLAY_PREFIX="${WIFICTL_OVERLAY_PREFIX:-}"
+if [ -z "$OVERLAY_PREFIX" ] && [ -r "$FLEET" ]; then
+    SUBNET=$(grep -oE 'subnet "[0-9.]+/[0-9]+"' "$FLEET" | head -1 | sed -E 's/.*"([0-9.]+)\/.*/\1/')
+    [ -n "$SUBNET" ] && OVERLAY_PREFIX="${SUBNET%.*}"
+fi
+if [ -z "$OVERLAY_PREFIX" ]; then
+    echo "controller-tunnel-state: set WIFICTL_OVERLAY_PREFIX or configure a vlan subnet" >&2
+    exit 1
+fi
+MY_TUNNEL_IP="${OVERLAY_PREFIX}.${MY_LAN_IP##*.}"
 
 echo "controller-tunnel-state: my_ip=$MY_LAN_IP ap_ip=$AP_IP mode=$TUNNEL_MODE tunnel_ip=$MY_TUNNEL_IP"
 

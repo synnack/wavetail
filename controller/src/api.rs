@@ -577,7 +577,7 @@ async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_adm
             let Some(ip) = stored_ip else {
                 return error_response("400 Bad Request", "ipv4 or ipv6 required");
             };
-            // The AP's identity is its certificate CN (e.g. "u6plus-01") —
+            // The AP's identity is its certificate CN (e.g. "ap1") —
             // stable across DHCP changes, unlike its current IP. Admin/CLI
             // binding-add supplies the AP's endpoint IP instead, so resolve
             // that to the configured AP name before assigning ownership.
@@ -1334,7 +1334,7 @@ mod tests {
     async fn floorplan_import_route_requires_admin_and_runs_worker() {
         let store = StateStore::new("controller0");
         let body = br#"{"format":"svg","filename":"a.svg","data_base64":"PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMG0iIGhlaWdodD0iNW0iIHZpZXdCb3g9IjAgMCAxMDAgNTAiPjxsaW5lIHgxPSIwIiB5MT0iMCIgeDI9IjEwMCIgeTI9IjAiLz48L3N2Zz4="}"#;
-        let denied = route(&store, "POST", "/v1/floorplan/import", body, false, Some("u6plus-01"), None).await;
+        let denied = route(&store, "POST", "/v1/floorplan/import", body, false, Some("ap1"), None).await;
         assert!(String::from_utf8_lossy(&denied).contains("403"));
         let ok = route(&store, "POST", "/v1/floorplan/import", body, true, Some("controller0"), None).await;
         let text = String::from_utf8_lossy(&ok);
@@ -1349,7 +1349,7 @@ mod tests {
             StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
             serde_json::json!("10.0.0.1"), None,
         );
-        let denied = route(&store, "GET", "/metrics", b"", false, Some("u6plus-01"), None).await;
+        let denied = route(&store, "GET", "/metrics", b"", false, Some("ap1"), None).await;
         assert!(status(&denied).contains("403"));
         let ok = route(&store, "GET", "/metrics", b"", true, Some("controller0"), None).await;
         let text = String::from_utf8_lossy(&ok);
@@ -1370,7 +1370,7 @@ mod tests {
     async fn state_routes_require_controller_cert() {
         let store = StateStore::new("controller0");
         let set_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"},"value":"ap1"}"#;
-        let denied = route(&store, "POST", "/v1/state/set", set_body, false, Some("u6plus-01"), None).await;
+        let denied = route(&store, "POST", "/v1/state/set", set_body, false, Some("ap1"), None).await;
         assert!(status(&denied).contains("403"));
         let ok = route(&store, "POST", "/v1/state/set", set_body, true, Some("controller0"), None).await;
         assert!(status(&ok).contains("200"));
@@ -1389,7 +1389,7 @@ mod tests {
         );
         let _ = update;
         let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
-        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("u6plus-01"), None).await;
+        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("ap1"), None).await;
         assert!(status(&resp).contains("200"));
         assert_eq!(body_json(&resp)["value"]["pmk"], "00");
     }
@@ -1403,11 +1403,11 @@ mod agent_tests {
     async fn ap_gets_own_desired_profile_only() {
         let store = StateStore::new("controller0");
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile".into() },
             serde_json::json!({"ssid": "wifictl-lab", "encryption": "psk2", "key": "secret"}),
             None,
         );
-        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("u6plus-01"), None).await;
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK"));
         assert!(text.contains("wifictl-lab"));
@@ -1471,50 +1471,50 @@ mod http_tests {
     #[test]
     fn agent_connection_records_endpoint() {
         let store = StateStore::new("ctl");
-        let ip: IpAddr = "10.255.5.43".parse().unwrap();
-        let local: IpAddr = "10.255.5.44".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", ip, Some(local)));
-        assert!(!record_ap_endpoint(&store, "u6plus-01", ip, Some(local)));
+        let ip: IpAddr = "10.0.0.43".parse().unwrap();
+        let local: IpAddr = "10.0.0.44".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "ap1", ip, Some(local)));
+        assert!(!record_ap_endpoint(&store, "ap1", ip, Some(local)));
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                &StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
                 now_ms(),
             )
             .unwrap();
-        assert_eq!(v, "10.255.5.43");
+        assert_eq!(v, "10.0.0.43");
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint:ctl".into() },
+                &StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:ctl".into() },
                 now_ms(),
             )
             .unwrap();
-        assert_eq!(v, "10.255.5.44");
+        assert_eq!(v, "10.0.0.44");
         let ip6: IpAddr = "2001:db8::43".parse().unwrap();
         let local6: IpAddr = "2001:db8::44".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", ip6, Some(local6)));
+        assert!(record_ap_endpoint(&store, "ap1", ip6, Some(local6)));
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                &StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
                 now_ms(),
             )
             .unwrap();
         assert_eq!(v, "2001:db8::43");
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint:ctl".into() },
+                &StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:ctl".into() },
                 now_ms(),
             )
             .unwrap();
         assert_eq!(v, "2001:db8::44");
-        let mapped: IpAddr = "::ffff:10.255.5.44".parse().unwrap();
-        assert!(record_ap_endpoint(&store, "u6plus-01", mapped, None));
+        let mapped: IpAddr = "::ffff:10.0.0.44".parse().unwrap();
+        assert!(record_ap_endpoint(&store, "ap1", mapped, None));
         let v = store
             .get(
-                &StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+                &StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
                 now_ms(),
             )
             .unwrap();
-        assert_eq!(v, "10.255.5.44");
+        assert_eq!(v, "10.0.0.44");
     }
 
     #[test]
@@ -1539,13 +1539,13 @@ mod desired_state_tests {
     async fn binding_assigns_deterministic_client_owner() {
         let store = StateStore::new("ctl");
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "pair".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
             serde_json::json!(["controller0", "controller1"]),
             None,
         );
-        let body = br#"{"mac":"02:00:00:00:00:02","ipv4":"10.255.100.50"}"#;
-        let peer: std::net::IpAddr = "10.255.5.43".parse().unwrap();
-        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("u6plus-01"), Some(peer)).await;
+        let body = br#"{"mac":"02:00:00:00:00:02","ipv4":"10.0.100.50"}"#;
+        let peer: std::net::IpAddr = "10.0.0.43".parse().unwrap();
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("ap1"), Some(peer)).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["owner"], "controller1");
@@ -1572,7 +1572,7 @@ mod desired_state_tests {
             serde_json::json!(false),
             None,
         );
-        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("u6plus-01"), Some(peer)).await;
+        let resp = route(&store, "POST", "/v1/agent/binding", body, false, Some("ap1"), Some(peer)).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["owner"], "controller1");
@@ -1772,18 +1772,18 @@ ap "a1" {
         let store = StateStore::new("keyed-api");
         // Register a keyed BSS.
         let body = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
-        let resp = route(&store, "POST", "/v1/agent/keyed", body, false, Some("cudy-00"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/keyed", body, false, Some("ap2"), None).await;
         assert!(resp.starts_with(b"HTTP/1.1 200"), "keyed registry: {}", String::from_utf8_lossy(&resp));
         // Associate: keyed BSS + PSK profile -> M1 injected (channel not
         // initialized in tests: send_raw_client_frame no-ops) and reported.
         store.set_local(
-            StateKey::UserField { client: "ap:cudy-00".into(), field: "profile:default_radio0".into() },
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
                                "ssid": "wifictl-keyed", "encryption": "psk2", "key": "hunter2"}),
             None,
         );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
-        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], true, "keyed assoc must trigger M1: {json}");
@@ -1805,14 +1805,14 @@ ap "a1" {
             None,
         );
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
-        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false, "fresh TK must suppress poll M1 rotation: {json}");
         // New association: a previous session's TK is invalidated and a
         // fresh M1 is sent even though the old TK was KCK-verified.
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
-        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], true, "new association must send M1: {json}");
@@ -1823,13 +1823,13 @@ ap "a1" {
         assert_eq!(old_tk["kck_verified"], false, "old TK must be invalidated on new association");
         // Already-authorized client: no fresh M1 on the poll (would rekey).
         let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","authorized":true}"#;
-        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("cudy-00"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false, "authorized client must not get a fresh M1: {json}");
         // Unkeyed AP: no M1.
         let body = br#"{"mac":"02:00:00:00:00:09","vlan":100,"band":"2g","iface":"phy0-ap0"}"#;
-        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("u6plus-01"), None).await;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap1"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false);
@@ -1868,8 +1868,8 @@ ap "a1" {
     async fn desired_includes_controller_uplink_health_by_ip() {
         let store = StateStore::new("ctl");
         for (cid, ip, healthy) in [
-            ("controller0", "10.255.5.44", false),
-            ("controller1", "10.255.5.45", true),
+            ("controller0", "10.0.0.44", false),
+            ("controller1", "10.0.0.45", true),
         ] {
             store.set_local(
                 StateKey::UserField { client: format!("controller:{cid}"), field: "local_ip".into() },
@@ -1885,8 +1885,8 @@ ap "a1" {
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let body: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
-        assert_eq!(body["controller_uplinks"]["10.255.5.44"], serde_json::json!(false));
-        assert_eq!(body["controller_uplinks"]["10.255.5.45"], serde_json::json!(true));
+        assert_eq!(body["controller_uplinks"]["10.0.0.44"], serde_json::json!(false));
+        assert_eq!(body["controller_uplinks"]["10.0.0.45"], serde_json::json!(true));
     }
 
     #[tokio::test]

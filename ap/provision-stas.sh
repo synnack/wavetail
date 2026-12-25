@@ -1,8 +1,6 @@
 #!/bin/sh
 # Provision 4 STA ifaces across both cudys, inside netns, with unique MACs.
-# cd00 (19d9): .210 (2g) / .211 (5g) — MACs 02:00:00:00:00:10 / :11
-# cd01 (18ef): .212 (2g) / .213 (5g) — MACs 02:00:00:00:00:12 / :13
-# Usage: provision-stas.sh <2g-ip> <5g-ip> <2g-mac> <5g-mac>
+# Usage: provision-stas.sh <2g-ip> <5g-ip> <2g-mac> <5g-mac> [controller-overlay-ip]
 set -x
 IP=/usr/libexec/ip-full
 IP_2G="$1"; IP_5G="$2"; MAC_2G="$3"; MAC_5G="$4"
@@ -58,5 +56,8 @@ $IP netns exec ns-5g wpa_supplicant -Dnl80211 -i sta-5g -c /tmp/wpa-5g.conf -B -
 sleep 10
 echo "=== 2g link:"; $IP netns exec ns-2g iw dev sta-2g link | head -3
 echo "=== 5g link:"; $IP netns exec ns-5g iw dev sta-5g link | head -3
-echo "=== 2g ping ctl0:"; $IP netns exec ns-2g ping -c 2 -W 3 10.255.100.44 2>&1 | tail -1
-echo "=== 5g ping ctl0:"; $IP netns exec ns-5g ping -c 2 -W 3 10.255.100.44 2>&1 | tail -1
+CTL_TUNNEL_IP="${5:-${CTL_TUNNEL_IP:-}}"
+if [ -n "$CTL_TUNNEL_IP" ]; then
+  echo "=== 2g ping controller:"; $IP netns exec ns-2g ping -c 2 -W 3 "$CTL_TUNNEL_IP" 2>&1 | tail -1
+  echo "=== 5g ping controller:"; $IP netns exec ns-5g ping -c 2 -W 3 "$CTL_TUNNEL_IP" 2>&1 | tail -1
+fi

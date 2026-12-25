@@ -21,7 +21,7 @@ With `options mt7915e wifictl_nokey=Y`:
 
 - `999-wifictl-nokey.patch` — the mt7915 patch (7 lines of effect)
 - Built via OpenWrt 25.12.6 SDK as `kmod-mt7915e` replacement
-- Test: cudy-00 (sta1, 5 GHz) associated to u6plus-01 (wifictl-lab-5g)
+- Test: AP-B (sta1, 5 GHz) associated to AP-A (wifictl-lab-5g)
 
 ## Follow-up (controller side, no AP changes)
 

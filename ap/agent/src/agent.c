@@ -1819,7 +1819,7 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	char cmd[512];
 
 	// Determine controller IPs from agent config. URLs look like
-	// "https://10.255.5.44:7444" or "https://[2001:db8::44]:7444" —
+	// "https://controller.example:7444" or "https://[<ipv6-address>]:7444" —
 	// strip scheme, brackets and port. DNS names are fine too.
 	static char ip1[128], ip2[128];
 	controller_host_from_url(g_cfg.controllers[0], ip1, sizeof(ip1));
@@ -1936,7 +1936,7 @@ static void apply_mtu(int mtu)
 		"  uci commit network; "
 		"  /sbin/service network reload 2>/dev/null; "
 		"  for i in 1 2 3 4 5 6 7 8 9 10; do "
-		"    [ -r /sys/class/net/br-lan/mtu ] && ip -4 route get 1.1.1.1 >/dev/null 2>&1 && break; "
+		"    [ -r /sys/class/net/br-lan/mtu ] && ip -4 route show default 2>/dev/null | grep -q . && break; "
 		"    sleep 1; "
 		"  done; "
 		"fi; "

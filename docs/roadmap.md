@@ -9,7 +9,7 @@ there is no witness/quorum node.
 
 Goal: find out what the APs can actually do before committing to the design.
 
-For each AP model (U6+, MMZ558, ESR1750), record:
+For each AP model (reference AP, legacy MIPS AP (16 MB flash), legacy MIPS AP (more RAM)), record:
 
 - OpenWrt release/image, kernel, available flash/RAM after install.
 - `iw list`, `iw phy`, hostapd build options, driver/firmware version.
@@ -33,7 +33,7 @@ For each AP model (U6+, MMZ558, ESR1750), record:
 - BUM-drop feasibility on each AP: drop broadcast/unknown-unicast/multicast;
   convert only RA to unicast; forward known unicast RA refreshes/replies;
   zero RA throttling under load; DHCP/ARP/ND proxy behavior.
-- IPsec throughput on U6+ (~600 Mbps = 150+450) and triple-band 6 GHz AP
+- IPsec throughput on reference AP (~600 Mbps = 150+450) and triple-band 6 GHz AP
   (~1 GbE practical = ~940 Mbps; radio sum ~1,050 = 150+450+450) tunneled traffic
   per AP with inner 1500-byte IPv4/IPv6 MTU over outer MTU >=1492, AES-GCM, CPU
   headroom. 1 GbE is sufficient for triple-band; 2.5 GbE optional. Old MIPS APs
@@ -115,7 +115,7 @@ VM absent.
   disabled for high density), BTM, BFD, EVPN bindings. Prefer OpenWrt-native/C
   pieces on 16 MB APs; use a small Rust binary only where it fits and adds
   value.
-- OpenWrt ImageBuilder base images with C packages baked in for U6+ and legacy
+- OpenWrt ImageBuilder base images with C packages baked in for reference AP and legacy
   APs; no Python/Ansible runtime on APs. Ansible/controller agent handles
   config/upgrades; bench-flash/serial/TFTP only for initial stock conversion and
   brick recovery.
@@ -231,7 +231,7 @@ requests do not cause disconnect; rollback is a single policy toggle.
   no AP-to-AP broadcast dependency. Test ubus `rrm_beacon_req`/`beacon-report`
   policy: low-SNR every 15 min, 3-strike blacklist, optional all-clients mode
   off in high density.
-- Measure throughput/CPU on U6+ and old APs; test controller failure and
+- Measure throughput/CPU on reference AP and old APs; test controller failure and
   1500-byte inner IPv4/IPv6 MTU over a 1500-byte underlay with IPsec/VXLAN
   (remote AP), including outer fragmentation/reassembly. No client MTU change
   is acceptable.
@@ -268,7 +268,7 @@ alternative to the Debian playbooks. Not a blocker for the current build.
 
 ## Minimum test matrix
 
-| Area | U6+ | MMZ558 | ESR1750 |
+| Area | reference AP | legacy MIPS AP (16 MB flash) | legacy MIPS AP (more RAM) |
 |---|---|---|---|
 | OpenWrt install/upgrade/recovery | required | required | required |
 | AP agent/collector size/RAM | required | required | required |
@@ -283,7 +283,7 @@ alternative to the Debian playbooks. Not a blocker for the current build.
 | Active/active forwarding | required | test | test |
 | Underlay IPv4/IPv6, MTU 1492, no L2 assumption | required | required | required |
 | 1500 MTU IPv4/IPv6 over IPsec/VXLAN | required | required | required |
-| IPsec ~600 Mbps U6+ / ~1 GbE triple-band | required | not required | not required |
+| IPsec ~600 Mbps reference AP / ~1 GbE triple-band | required | not required | not required |
 | BUM drop + RA-only unicast, no throttling | required | required | required |
 | RNR + 11k neighbor reports from controller | required | required | required |
 | Sampled beacon reports -> position estimate | required | test | test |

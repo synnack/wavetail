@@ -2217,9 +2217,9 @@ ap "ap1" {
             "user": "alice",
             "ssid": "wifictl-gre-5g",
             "vlan": 102,
-            "ipv4": "10.255.100.10",
+            "ipv4": "10.0.100.10",
             "ipv6": "2001:db8::10",
-            "ap": "u6plus-01",
+            "ap": "ap1",
             "owner": "controller0",
             "ipv4_ms": 250,
             "ipv6_ms": 600,
@@ -2232,7 +2232,7 @@ ap "ap1" {
         assert!(hidden.contains("alice"), "{hidden}");
         assert!(hidden.contains("wifictl-gre-5g"), "{hidden}");
         assert!(hidden.contains("102"), "{hidden}");
-        assert!(hidden.contains("10.255.100.10"), "{hidden}");
+        assert!(hidden.contains("10.0.100.10"), "{hidden}");
         assert!(hidden.contains("250"), "{hidden}");
         assert!(!hidden.contains("aabbccddeeff"), "{hidden}");
         let shown = render_users_table(&users, true);
@@ -2245,9 +2245,9 @@ ap "ap1" {
     #[test]
     fn renders_aps_table_with_per_radio_counts() {
         let aps = vec![serde_json::json!({
-            "name": "u6plus-01",
-            "model": "Ubiquiti UniFi 6 Plus",
-            "endpoint": "10.255.5.43",
+            "name": "ap1",
+            "model": "Test AP",
+            "endpoint": "10.0.0.43",
             "clients_2g": 1,
             "clients_5g": 2,
             "clients_6g": 0,
@@ -2257,9 +2257,9 @@ ap "ap1" {
         assert!(out.contains("AP"), "{out}");
         assert!(out.contains("MODEL"), "{out}");
         assert!(out.contains("ENDPOINT"), "{out}");
-        assert!(out.contains("u6plus-01"), "{out}");
-        assert!(out.contains("Ubiquiti UniFi 6 Plus"), "{out}");
-        assert!(out.contains("10.255.5.43"), "{out}");
+        assert!(out.contains("ap1"), "{out}");
+        assert!(out.contains("Test AP"), "{out}");
+        assert!(out.contains("10.0.0.43"), "{out}");
         assert!(out.contains("TOTAL"), "{out}");
         assert_eq!(render_aps_table(&[]), "(none)\n");
     }
@@ -2267,8 +2267,8 @@ ap "ap1" {
     #[test]
     fn parses_ipv4_and_bracketed_ipv6_api_urls() {
         assert_eq!(
-            parse_https_hostport("https://10.255.5.44:7444").unwrap(),
-            ("10.255.5.44", 7444)
+            parse_https_hostport("https://10.0.0.44:7444").unwrap(),
+            ("10.0.0.44", 7444)
         );
         assert_eq!(
             parse_https_hostport("https://[2001:db8::44]:7444").unwrap(),

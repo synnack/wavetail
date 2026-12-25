@@ -128,7 +128,7 @@ fn run_cmd(cmd: &str) -> (bool, String) {
 pub fn discover_lan_ip() -> Option<String> {
     let output = Command::new("sh")
         .arg("-c")
-        .arg("ip -4 addr show eth0 | grep -oE '10\\.255\\.5\\.[0-9]+' | head -1")
+        .arg("ip -4 -o addr show eth0 | awk '{split($4,a,\"/\"); print a[1]; exit}'")
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -698,33 +698,33 @@ mod tests {
     fn desired_vlans_from_state() {
         let store = crate::StateStore::new("test");
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
             serde_json::json!({"ap_ipsec":false}),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
-            serde_json::json!("10.255.5.43"),
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
-            serde_json::json!("10.255.5.44"),
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            serde_json::json!("10.0.0.44"),
             None,
         );
         store.set_local(
             crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
-            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false,"subnet":"10.255.102.0/24"}),
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false,"subnet":"10.0.102.0/24"}),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:wifictl_5g_102".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_5g_102".into() },
             serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_5g_102"}),
             None,
         );
         let aps = desired_state_vlans(&store);
         assert_eq!(aps.len(), 1);
-        assert_eq!(aps[0].endpoint, "10.255.5.43");
+        assert_eq!(aps[0].endpoint, "10.0.0.43");
         assert_eq!(aps[0].vlans.len(), 1);
         assert_eq!(aps[0].vlans[0].id, 102);
         assert!(aps[0].vlans[0].mode.is_splitmac());
@@ -734,18 +734,18 @@ mod tests {
     fn desired_vlans_collects_all_modes_sorted() {
         let store = crate::StateStore::new("test");
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
             serde_json::json!({"ap_ipsec":false}),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
-            serde_json::json!("10.255.5.43"),
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
-            serde_json::json!("10.255.5.44"),
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            serde_json::json!("10.0.0.44"),
             None,
         );
         for (vid, mode, vni) in [
@@ -763,7 +763,7 @@ mod tests {
             );
             store.set_local(
                 crate::StateKey::UserField {
-                    client: "ap:u6plus-01".into(),
+                    client: "ap:ap1".into(),
                     field: format!("profile:wifictl_5g_{vid}"),
                 },
                 serde_json::json!({"vlan":vid,"tunnel_mode":mode,"ifaces":format!("wifictl_5g_{vid}")}),
@@ -783,23 +783,23 @@ mod tests {
     #[test]
     fn vlan_host_ip_uses_controller_last_octet() {
         assert_eq!(
-            vlan_host_ip("10.255.102.0/24", 44),
-            Some(("10.255.102.44".to_string(), 24))
+            vlan_host_ip("10.0.102.0/24", 44),
+            Some(("10.0.102.44".to_string(), 24))
         );
-        assert_eq!(vlan_host_ip("10.255.102.0/16", 44), None);
+        assert_eq!(vlan_host_ip("10.0.102.0/16", 44), None);
         assert_eq!(vlan_host_ip("bad", 44), None);
     }
 
     #[test]
     fn ipv6_endpoint_tags_and_underlay_addresses() {
-        assert_eq!(endpoint_tag("10.255.5.43"), "43");
+        assert_eq!(endpoint_tag("10.0.0.43"), "43");
         assert_eq!(endpoint_tag("2001:db8::43"), "0043");
         assert_eq!(endpoint_tag("2001:db8::1:2:3:4"), "0004");
-        assert_ne!(endpoint_tag("10.255.5.43"), endpoint_tag("2001:db8::43"));
+        assert_ne!(endpoint_tag("10.0.0.43"), endpoint_tag("2001:db8::43"));
         assert!(remote_present("gretap remote 2001:db8::43 local 2001:db8::44", "2001:db8::43"));
         assert!(remote_present("gretap remote [2001:db8::43] local [2001:db8::44]", "2001:db8::43"));
         assert!(local_present("gretap remote 2001:db8::43 local 2001:db8::44", "2001:db8::44"));
-        assert_eq!(overlay_octet("10.255.5.44", "controller0"), 44);
+        assert_eq!(overlay_octet("10.0.0.44", "controller0"), 44);
         assert_eq!(overlay_octet("2001:db8::44", "controller1"), 45);
     }
 
@@ -807,17 +807,17 @@ mod tests {
     fn desired_vlans_use_ipv6_endpoint_and_local_endpoint() {
         let store = crate::StateStore::new("test");
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "fleet".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
             serde_json::json!({"ap_ipsec":false}),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "endpoint".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
             serde_json::json!("2001:db8::43"),
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "local_endpoint".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
             serde_json::json!("2001:db8::44"),
             None,
         );
@@ -827,7 +827,7 @@ mod tests {
             None,
         );
         store.set_local(
-            crate::StateKey::UserField { client: "ap:u6plus-01".into(), field: "profile:wifictl_2g_102".into() },
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_2g_102".into() },
             serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_2g_102"}),
             None,
         );

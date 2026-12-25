@@ -1380,7 +1380,7 @@ mod eap_relay_tests {
         // Registry: the BSS must be a known keyed BSS for the M1 path.
         store.set_local(
             crate::StateKey::UserField {
-                client: "ap:cudy-00".into(),
+                client: "ap:ap2".into(),
                 field: "keyed_bss".into(),
             },
             serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
@@ -1388,7 +1388,7 @@ mod eap_relay_tests {
         );
         store.set_local(
             crate::StateKey::UserField {
-                client: "ap:cudy-00".into(),
+                client: "ap:ap2".into(),
                 field: "profile:default_radio0".into(),
             },
             serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
@@ -1398,7 +1398,7 @@ mod eap_relay_tests {
 
         // 1) Client identity response enters the relay
         let eap = eap_identity_resp(1, "walter");
-        let out = submit(&store, "cudy-00", "w2v5", CLIENT, BSSID, eap.clone());
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap.clone());
         // Relay must forward the server's EAP-Request/Identity to the client
         assert_eq!(out.len(), 1, "challenge EAPoL injected");
         // Session recorded with the server State for round 2
@@ -1411,7 +1411,7 @@ mod eap_relay_tests {
         // 2) Client answers the challenge (EAP-Response/MD5) -> Access-Accept
         //    path: PMK captured, session closed, M1 queued for the keyed BSS.
         let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4]; // EAP-Response/MD5
-        let out2 = submit(&store, "cudy-00", "w2v5", CLIENT, BSSID, md5_resp);
+        let out2 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, md5_resp);
         srv.join().unwrap();
         // Access-Accept carries EAP-Success: relay it before M1 so any EAP
         // method (TLS, PEAPv0/MSCHAPv2, TTLS/GTC/PAP) completes cleanly.

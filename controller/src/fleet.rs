@@ -25,7 +25,7 @@ pub struct VlanConfig {
     pub tunnel_mode: String,
     pub vni: Option<u32>,
     pub tagged: Option<bool>,
-    /// Optional controller/AP data subnet (e.g. "10.255.101.0/24").
+    /// Optional controller/AP data subnet (e.g. "10.0.101.0/24").
     pub subnet: Option<String>,
 }
 
@@ -1970,11 +1970,11 @@ vlans {
     vlan 100 {
         tunnel-mode "vxlan"
         vni 5000
-        subnet "10.255.100.0/24"
+        subnet "10.0.100.0/24"
     }
     vlan 102 {
         tunnel-mode "gre"
-        subnet "10.255.102.0/24"
+        subnet "10.0.102.0/24"
     }
 }
 
@@ -2521,7 +2521,7 @@ ap "a1" {
         assert_eq!(v100["vlan"], 100);
         assert_eq!(v100["vni"], 5000, "VNI must come from fleet.toml, not VLAN id");
         assert_eq!(v100["tunnel_mode"], "vxlan");
-        assert_eq!(v100["subnet"], "10.255.100.0/24");
+        assert_eq!(v100["subnet"], "10.0.100.0/24");
 
         let gre5 = store
             .get(
@@ -2604,15 +2604,15 @@ vlans {
     vlan 100 {
         tunnel-mode "vxlan"
         vni 100
-        subnet "10.255.100.0/24"
+        subnet "10.0.100.0/24"
     }
     vlan 101 {
         tunnel-mode "gre-plain"
-        subnet "10.255.101.0/24"
+        subnet "10.0.101.0/24"
     }
     vlan 102 {
         tunnel-mode "gre"
-        subnet "10.255.102.0/24"
+        subnet "10.0.102.0/24"
     }
 }
 
@@ -2621,28 +2621,28 @@ ssid-profiles {
         ssid "eap2-local"
         encryption "wpa2"
         vlan 5
-        radius-server "10.255.5.44"
+        radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
     }
     ssid-profile "eap3-vxlan" {
         ssid "eap3-vxlan"
         encryption "wpa3"
         vlan 100
-        radius-server "10.255.5.44"
+        radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
     }
     ssid-profile "eap2-greplain" {
         ssid "eap2-greplain"
         encryption "wpa2"
         vlan 101
-        radius-server "10.255.5.44"
+        radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
     }
     ssid-profile "eap3-gre" {
         ssid "eap3-gre"
         encryption "wpa3"
         vlan 102
-        radius-server "10.255.5.44"
+        radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
     }
     ssid-profile "psk-2g" {
@@ -2705,10 +2705,10 @@ ap "test-ap" {
             assert_eq!(p["tunnel_mode"], mode);
             assert_eq!(p["splitmac"], splitmac);
             assert_eq!(p["key"], "");
-            assert_eq!(p["auth_server"], "10.255.5.44");
+            assert_eq!(p["auth_server"], "10.0.0.44");
             assert_eq!(p["auth_secret"], "wifictl-ap-secret");
-            assert_eq!(p["acct_server"], "10.255.5.44");
-            assert_eq!(p["dae_client"], "10.255.5.44");
+            assert_eq!(p["acct_server"], "10.0.0.44");
+            assert_eq!(p["dae_client"], "10.0.0.44");
         }
     }
 
@@ -2743,7 +2743,7 @@ ap "test-ap" {
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa3");
             assert_eq!(p.vlan, Some(vlan));
-            assert_eq!(p.radius_server, "10.255.5.44");
+            assert_eq!(p.radius_server, "10.0.0.44");
             assert_eq!(p.radius_secret, "wifictl-ap-secret");
         }
         for (name, vlan, ssid) in [
@@ -2756,7 +2756,7 @@ ap "test-ap" {
             assert_eq!(p.ssid, ssid);
             assert_eq!(p.encryption, "wpa2");
             assert_eq!(p.vlan, Some(vlan));
-            assert_eq!(p.radius_server, "10.255.5.44");
+            assert_eq!(p.radius_server, "10.0.0.44");
             assert_eq!(p.radius_secret, "wifictl-ap-secret");
         }
         assert!(!fleet.ssid_profiles.contains_key("lab-eap"));
@@ -2764,7 +2764,7 @@ ap "test-ap" {
         assert_eq!(default.profiles_2g.len(), 1);
         assert_eq!(default.profiles_5g.len(), 1);
 
-        let ap = fleet.aps.iter().find(|a| a.name == "u6plus-01").unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
         let discovered = vec![
             ("phy0".to_string(), "2g".to_string(), "".to_string()),
             ("phy1".to_string(), "5g".to_string(), "".to_string()),
@@ -2805,7 +2805,7 @@ ap "test-ap" {
 
         let store = Arc::new(StateStore::new("test"));
         store.set_local(
-            StateKey::UserField { client: "ap:u6plus-01".into(), field: "ap_info".into() },
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
             serde_json::json!({"radios":[
                 {"phy":"phy0","band":"2g"},
                 {"phy":"phy1","band":"5g"}
@@ -2817,7 +2817,7 @@ ap "test-ap" {
         let eap = store
             .get(
                 &StateKey::UserField {
-                    client: "ap:u6plus-01".into(),
+                    client: "ap:ap1".into(),
                     field: "profile:wifictl_2g_5_1".into(),
                 },
                 now,
@@ -2826,15 +2826,15 @@ ap "test-ap" {
         assert_eq!(eap["ssid"], "wifictl-eap-local-2g");
         assert_eq!(eap["encryption"], "wpa3");
         assert_eq!(eap["key"], "");
-        assert_eq!(eap["radius_server"], "10.255.5.44");
+        assert_eq!(eap["radius_server"], "10.0.0.44");
         assert_eq!(eap["radius_secret"], "wifictl-ap-secret");
-        assert_eq!(eap["auth_server"], "10.255.5.44");
+        assert_eq!(eap["auth_server"], "10.0.0.44");
         assert_eq!(eap["auth_port"], "1812");
         assert_eq!(eap["auth_secret"], "wifictl-ap-secret");
-        assert_eq!(eap["acct_server"], "10.255.5.44");
+        assert_eq!(eap["acct_server"], "10.0.0.44");
         assert_eq!(eap["acct_port"], "1813");
         assert_eq!(eap["acct_secret"], "wifictl-ap-secret");
-        assert_eq!(eap["dae_client"], "10.255.5.44");
+        assert_eq!(eap["dae_client"], "10.0.0.44");
         assert_eq!(eap["dae_port"], "3799");
         assert_eq!(eap["dae_secret"], "wifictl-ap-secret");
         assert_eq!(eap["ifname"], "w2v5_1");
@@ -2842,7 +2842,7 @@ ap "test-ap" {
         let eap_gre = store
             .get(
                 &StateKey::UserField {
-                    client: "ap:u6plus-01".into(),
+                    client: "ap:ap1".into(),
                     field: "profile:wifictl_2g_102_1".into(),
                 },
                 now,

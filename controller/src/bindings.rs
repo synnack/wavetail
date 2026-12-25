@@ -185,7 +185,7 @@ fn agent_mtu_sets_eth0_and_bounds_tls_mss() {
     assert!(src.contains("maxmtu"), "apply_mtu must clamp to the port maxmtu");
     assert!(src.contains("/sys/class/net/br-lan/mtu"), "apply_mtu must verify live br-lan MTU");
     assert!(src.contains("ip link set br-lan mtu"), "apply_mtu must re-assert br-lan MTU");
-    assert!(src.contains("ip -4 route get 1.1.1.1"), "apply_mtu must wait for IPv4 after reload");
+    assert!(src.contains("ip -4 route show default"), "apply_mtu must wait for IPv4 after reload");
     assert!(src.contains("tunnel setup failed"), "failed tunnel setup must be retried");
     assert!(src.contains("TCP_MAXSEG"), "HTTPS socket must bound TCP MSS");
 }
@@ -275,9 +275,10 @@ fn controller_retries_tunnel_reconcile_after_boot() {
 }
 
 #[test]
-fn controller_lan_ip_discovery_regex_matches_lab_subnet() {
+fn controller_lan_ip_discovery_is_not_hardcoded_to_a_subnet() {
     let ts = include_str!("../src/tunnel_state.rs");
-    assert!(ts.contains(r"10\\.255\\.5\\.[0-9]+"), "discover_lan_ip regex must match 10.255.5.x");
+    assert!(ts.contains("ip -4 -o addr show eth0"), "discover_lan_ip must read eth0 addresses generically");
+    assert!(!ts.contains("10\\.255\\.5"), "discover_lan_ip must not hardcode a site subnet");
 }
 
 #[test]
