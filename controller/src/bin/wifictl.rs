@@ -134,6 +134,17 @@ const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
 const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
+const TUNNEL_MODES: &[&str] = &["gre-raw-crypted", "gre-decrypted", "vxlan", "local-breakout"];
+const ENCRYPTION_MODES: &[&str] = &["psk2", "wpa2", "wpa3", "sae"];
+const UI_ROLES: &[&str] = &["viewer", "operator", "admin"];
+const API_KEY_ROLES: &[&str] = &["viewer", "operator"];
+const BOOL_VALUES: &[&str] = &["true", "false"];
+const CHANNEL_WIDTHS: &[&str] = &["20", "40", "80", "160", "320"];
+const HTMODES: &[&str] = &[
+    "HT20", "HT40", "VHT20", "VHT40", "VHT80", "VHT160",
+    "HE20", "HE40", "HE80", "HE160", "EHT20", "EHT40", "EHT80", "EHT160", "EHT320",
+];
+const DATA_RATES: &[&str] = &["6", "9", "12", "18", "24", "36", "48", "54"];
 
 #[derive(Default, Clone)]
 struct CompletionContext {
@@ -348,7 +359,122 @@ fn resolve_command_tokens(args: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
+fn is_bool_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "tagged" | "dynamic-vlan" | "ft" | "okc" | "client-isolation" |
+        "ap-ipsec" | "ofdma" | "mu-mimo" | "airtime-fairness" |
+        "disabled" | "enabled"
+    )
+}
+
+fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
+    match prop {
+        "tunnel-mode" => TUNNEL_MODES.to_vec(),
+        "encryption" => ENCRYPTION_MODES.to_vec(),
+        "role" => {
+            if root == "api-key" { API_KEY_ROLES.to_vec() } else { UI_ROLES.to_vec() }
+        }
+        "channel-width" => CHANNEL_WIDTHS.to_vec(),
+        "htmode" => HTMODES.to_vec(),
+        "min-rate" | "basic-rate" => DATA_RATES.to_vec(),
+        _ if is_bool_prop(prop) => BOOL_VALUES.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
+    match prop {
+        "tunnel-mode" => match opt {
+            "gre-raw-crypted" => "Raw 802.11 frames encrypted by the client; all crypto on controllers, APs need not be trusted",
+            "gre-decrypted" => "GRE tunnel; plaintext unless ap-ipsec is enabled",
+            "vxlan" => "VXLAN tunnel; plaintext unless ap-ipsec is enabled",
+            "local-breakout" => "Bridge directly to the local Ethernet port; never encrypted",
+            _ => "Tunnel mode",
+        },
+        "encryption" => match opt {
+            "psk2" => "WPA2-Personal (PSK, CCMP)",
+            "wpa2" => "WPA2-Enterprise (802.1X, CCMP)",
+            "wpa3" => "WPA3-Enterprise (802.1X, CCMP/GCMP, PMF required)",
+            "sae" => "WPA3-Personal / SAE (CCMP/GCMP, PMF required)",
+            _ => "Wireless encryption mode",
+        },
+        "role" => match opt {
+            "viewer" => "Read-only access",
+            "operator" => "Read/write access",
+            "admin" => "Administrator access",
+            _ => "Role",
+        },
+        "channel-width" => "Channel width in MHz",
+        "htmode" => "HT/VHT/HE/EHT mode and channel width",
+        "min-rate" | "basic-rate" => "Rate in Mbps",
+        _ if is_bool_prop(prop) => match opt {
+            "true" => "Enable",
+            "false" => "Disable",
+            _ => "Boolean value",
+        },
+        _ => "Available value",
+    }
+}
+
+/// If `tokens` ends at a `set` value position, return (root, property).
+fn active_value_context(tokens: &[&str]) -> Option<(&'static str, String)> {
+    if tokens.is_empty() || unique_prefix(tokens[0], COMMANDS).ok() != Some("set") {
+        return None;
+    }
+    let rest = &tokens[1..];
+    if rest.is_empty() {
+        return None;
+    }
+    if rest[0] == "ui-users" && rest.len() >= 2 && rest[1] == "ui-user" {
+        if rest.len() >= 4 {
+            let prop = unique_prefix(rest[3], UI_USER_PROPS).ok()?;
+            return Some(("ui-user", prop.to_string()));
+        }
+        return None;
+    }
+    if rest[0] == "api-keys" && rest.len() >= 2 && rest[1] == "api-key" {
+        if rest.len() >= 4 {
+            let prop = unique_prefix(rest[3], API_KEY_PROPS).ok()?;
+            return Some(("api-key", prop.to_string()));
+        }
+        return None;
+    }
+    let root = unique_prefix(rest[0], ROOTS).ok()?;
+    if root == "site" {
+        if rest.len() >= 2 {
+            let prop = unique_prefix(rest[1], SITE_PROPS).ok()?;
+            return Some(("site", prop.to_string()));
+        }
+        return None;
+    }
+    if root == "syslog" {
+        if rest.len() >= 2 {
+            let prop = unique_prefix(rest[1], SYSLOG_PROPS).ok()?;
+            return Some(("syslog", prop.to_string()));
+        }
+        return None;
+    }
+    let props = props_for_root(root);
+    if rest.len() >= 3 && rest[2] != "radio" {
+        let prop = unique_prefix(rest[2], props).ok()?;
+        return Some((root, prop.to_string()));
+    }
+    if (root == "ap-group" || root == "ap") && rest.len() >= 5 && rest[2] == "radio" {
+        let prop = unique_prefix(rest[4], RADIO_CHILDREN).ok()?;
+        return Some((root, prop.to_string()));
+    }
+    None
+}
+
+fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -> Vec<String> {
+    if root == "ap" && prop == "ap-group" {
+        return ctx.ap_groups.clone();
+    }
+    value_options_for(root, prop).iter().map(|s| s.to_string()).collect()
+}
+
+fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) -> Vec<String> {
     if rest.is_empty() {
         return ROOTS.iter().map(|s| s.to_string()).collect();
     }
@@ -357,6 +483,10 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
         if rest[1] == "ui-user" {
             if rest.len() == 2 { return ctx.ui_users.clone(); }
             if rest.len() == 3 { return UI_USER_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if with_values && rest.len() == 4 {
+                let Ok(prop) = unique_prefix(rest[3], UI_USER_PROPS) else { return Vec::new(); };
+                return value_options_with_context("ui-user", prop, ctx);
+            }
         }
         return Vec::new();
     }
@@ -365,6 +495,10 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
         if rest[1] == "api-key" {
             if rest.len() == 2 { return ctx.api_keys.clone(); }
             if rest.len() == 3 { return API_KEY_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if with_values && rest.len() == 4 {
+                let Ok(prop) = unique_prefix(rest[3], API_KEY_PROPS) else { return Vec::new(); };
+                return value_options_with_context("api-key", prop, ctx);
+            }
         }
         return Vec::new();
     }
@@ -378,10 +512,21 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
         return ctx.names_for_root(root);
     }
     if root == "site" {
+        if with_values && rest.len() == 2 {
+            let Ok(prop) = unique_prefix(rest[1], SITE_PROPS) else { return Vec::new(); };
+            return value_options_with_context("site", prop, ctx);
+        }
         return Vec::new();
     }
     if root == "syslog" {
-        return if rest.len() == 1 { SYSLOG_PROPS.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
+        if rest.len() == 1 {
+            return SYSLOG_PROPS.iter().map(|s| s.to_string()).collect();
+        }
+        if with_values && rest.len() == 2 {
+            let Ok(prop) = unique_prefix(rest[1], SYSLOG_PROPS) else { return Vec::new(); };
+            return value_options_with_context("syslog", prop, ctx);
+        }
+        return Vec::new();
     }
     let props = props_for_root(root);
     if rest.len() == 2 {
@@ -406,8 +551,8 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext) -> Vec<String> {
         }
         return Vec::new();
     }
-    if root == "ap" && prop == "ap-group" && rest.len() == 3 {
-        return ctx.ap_groups.clone();
+    if with_values && rest.len() == 3 {
+        return value_options_with_context(root, prop, ctx);
     }
     Vec::new()
 }
@@ -460,7 +605,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             }
             COMMIT_OPTS.iter().map(|s| s.to_string()).collect()
         }
-        "set" | "delete" => path_completion(rest, ctx),
+        "set" | "delete" => path_completion(rest, ctx, cmd == "set"),
         "ap" => {
             if rest.is_empty() {
                 ctx.aps.clone()
@@ -539,6 +684,11 @@ fn command_description(cmd: &str) -> &'static str {
 }
 
 fn option_description(tokens: &[&str], opt: &str) -> &'static str {
+    if let Some((root, prop)) = active_value_context(tokens) {
+        if value_options_for(root, &prop).iter().any(|v| *v == opt) {
+            return value_description(root, &prop, opt);
+        }
+    }
     let first = tokens.first().copied().unwrap_or("");
     if first == "show" {
         return match opt {
@@ -665,7 +815,13 @@ fn help_text(line: &str, ctx: &CompletionContext) -> String {
     }
     let options = completion_options(&tokens, ctx);
     if options.is_empty() {
-        out.push_str(&format!("No further options. Try 'help' or '?' at the start.\n"));
+        if let Some((_root, prop)) = active_value_context(&tokens) {
+            out.push_str(&format!("Value for '{}': {}\n", prop,
+                option_description(&tokens, &prop)));
+            out.push_str("Enter a value.\n");
+        } else {
+            out.push_str("No further options. Try 'help' or '?' at the start.\n");
+        }
         return out;
     }
     out.push_str(&format!("Options for '{}':\n", tokens.join(" ")));
@@ -2335,6 +2491,45 @@ ap "ap1" {
         );
         let d = split_args("show configuration|grep 'foo|bar'");
         assert_eq!(d, vec!["show", "configuration", "|", "grep", "foo|bar"]);
+    }
+
+    #[test]
+    fn tunnel_mode_completion_and_help_describe_modes() {
+        let ctx = CompletionContext::default();
+        let (line, cands) = complete_line("set vlan 100 tunnel-mode ", &ctx);
+        assert_eq!(line, "set vlan 100 tunnel-mode ");
+        for m in TUNNEL_MODES {
+            assert!(cands.contains(&m.to_string()), "missing {m}: {cands:?}");
+        }
+        let (line, cands) = complete_line("set vlan 100 tunnel-mode gre-r", &ctx);
+        assert_eq!(line, "set vlan 100 tunnel-mode gre-raw-crypted ");
+        assert!(cands.is_empty());
+        let h = help_text("set vlan 100 tunnel-mode", &ctx);
+        assert!(h.contains("gre-raw-crypted") && h.contains("gre-decrypted"), "{h}");
+        assert!(h.contains("vxlan") && h.contains("local-breakout"), "{h}");
+        assert!(h.contains("all crypto on controllers"), "{h}");
+        assert!(h.contains("plaintext unless ap-ipsec is enabled"), "{h}");
+        assert!(!h.contains("No further options"), "{h}");
+    }
+
+    #[test]
+    fn value_completions_cover_roles_booleans_and_encryption() {
+        let ctx = CompletionContext::default();
+        let (line, _) = complete_line("set ui-user admin role o", &ctx);
+        assert_eq!(line, "set ui-user admin role operator ");
+        let (line, _) = complete_line("set api-key mcp role a", &ctx);
+        assert_eq!(line, "set api-key mcp role a");
+        let (line, cands) = complete_line("set api-key mcp role ", &ctx);
+        assert_eq!(line, "set api-key mcp role ");
+        assert_eq!(cands, vec!["viewer".to_string(), "operator".to_string()]);
+        let (line, _) = complete_line("set ssid-profile p ft t", &ctx);
+        assert_eq!(line, "set ssid-profile p ft true ");
+        let (line, _) = complete_line("set ssid-profile p encryption wpa", &ctx);
+        assert_eq!(line, "set ssid-profile p encryption wpa");
+        let h = help_text("set ssid-profile p encryption", &ctx);
+        assert!(h.contains("psk2") && h.contains("wpa3") && h.contains("sae"), "{h}");
+        let h = help_text("set vlan 100 subnet", &ctx);
+        assert!(h.contains("Value for 'subnet'") && h.contains("VLAN subnet CIDR") && !h.contains("No further options"), "{h}");
     }
 
     #[test]
