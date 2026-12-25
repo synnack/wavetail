@@ -93,6 +93,31 @@ pub fn server_config(
     Ok(Arc::new(cfg))
 }
 
+/// API server TLS: client certificates are verified when presented, but
+/// unauthenticated TLS is accepted so bearer API-key clients (MCP) and the
+/// browser-facing flows can connect; authorization happens per route.
+pub fn api_server_config(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+) -> Result<Arc<ServerConfig>, String> {
+    let certs = load_certs(cert)?;
+    let key = load_key(key)?;
+    let roots = Arc::new(load_roots(ca)?);
+    let provider = Arc::new(default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| format!("client verifier: {e}"))?;
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("server protocol versions: {e}"))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("server cert: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
 /// TLS server config for the separate browser-facing UI service. The UI
 /// authenticates users itself (session/OIDC); browser TLS only needs the
 /// server certificate.

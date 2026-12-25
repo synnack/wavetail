@@ -167,7 +167,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let acceptor = TlsAcceptor::from(server_cfg);
     let connector = TlsConnector::from(client_cfg);
 
-    let api_acceptor = TlsAcceptor::from(transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
+    let api_acceptor = TlsAcceptor::from(transport::api_server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
 
     let joined = Arc::new(AtomicBool::new(false));
     let server_store = store.clone();
