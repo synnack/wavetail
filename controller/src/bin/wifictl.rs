@@ -607,7 +607,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "country" => "Regulatory country code",
             "ssid" => "SSID profile reference or SSID value",
             "encryption" => "Wireless encryption mode (psk2, wpa2, sae, wpa3, ...)",
-            "tunnel-mode" => "Tunnel mode (local_breakout, vxlan, gre, gre-plain, ipsec)",
+            "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
             "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",

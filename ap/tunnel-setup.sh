@@ -7,7 +7,9 @@
 #   tunnel-setup teardown
 #   tunnel-setup vxlan <ctl1> <ctl2> [vni]
 #   tunnel-setup ipsec <ctl1> <ctl2> [vni]
-#   tunnel-setup gre   <ctl1> <ctl2>
+#   tunnel-setup gre-raw-crypted <ctl1> <ctl2>
+#   tunnel-setup gre-decrypted   <ctl1> <ctl2>
+#   tunnel-setup local-breakout
 #
 # Design: the bridge (br100) and its IP are NEVER touched — only tunnel
 # devices are created/destroyed. The vxlan MAC is preserved so ARP entries
@@ -137,7 +139,7 @@ ensure_bridge() {
     done
 }
 
-# Plain tunnel modes (vxlan/gre-plain) bridge the AP's wifi netdevs into br100:
+# Plain tunnel modes (vxlan/gre-decrypted) bridge the AP's wifi netdevs into br100:
 # the AP decrypts 802.11 in hardware and forwards plain 802.3 frames.
 attach_wifi_bridge() {
     for w in $(ls /sys/class/net/ | grep -- '^phy[0-9]*-ap'); do
@@ -273,16 +275,16 @@ gre_matches() {
 
 # Remove interfaces that don't belong to the desired mode
 cleanup_extras() {
-    local keep="$1" # vxlan|gre|gre-plain
+    local keep="$1" # vxlan|gre-raw-crypted|gre-decrypted|local-breakout
     case "$keep" in
         vxlan)
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
             ;;
-        gre|gre-plain)
+        gre-raw-crypted|gre|gre-decrypted|gre-plain)
             ip link del vxlan100 2>/dev/null
             ;;
-        local_breakout)
+        local-breakout|local_breakout)
             ip link del vxlan100 2>/dev/null
             ip link del gre100 2>/dev/null
             ip link del gre101 2>/dev/null
@@ -321,7 +323,7 @@ configure_local_breakout_ports() {
     [ -r /etc/wifictl/bss.runtime ] || return 0
     while read -r ifname vid mode sec splitmac; do
         [ -n "$ifname" ] || continue
-        [ "$mode" = "local_breakout" ] || continue
+        [ "$mode" = "local-breakout" ] || [ "$mode" = "local_breakout" ] || continue
         [ -e "/sys/class/net/$ifname" ] || continue
         have=1
         ip link set "$ifname" master br-lan 2>/dev/null || true
@@ -346,7 +348,7 @@ configure_local_breakout_ports() {
         name=$(basename "$p")
         is_local=0
         while read -r ifname vid mode sec splitmac; do
-            [ "$mode" = "local_breakout" ] && [ "$ifname" = "$name" ] && is_local=1
+            { [ "$mode" = "local-breakout" ] || [ "$mode" = "local_breakout" ]; } && [ "$ifname" = "$name" ] && is_local=1
         done < /etc/wifictl/bss.runtime
         [ "$is_local" = "1" ] && continue
         [ -w "$p/learning" ] && echo 1 > "$p/learning" 2>/dev/null || true
@@ -555,7 +557,7 @@ case "$1" in
                     fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                     ;;
-                gre-plain)
+                gre-decrypted|gre-plain)
                     dev="gre${vid}"
                     if [ "$L2TUN" = "1" ] && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
                         echo none > "/sys/class/net/l2tun${vid}/inject" 2>/dev/null || true
@@ -574,7 +576,7 @@ case "$1" in
                     fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                     ;;
-                gre)
+                gre-raw-crypted|gre)
                     dev="gre${vid}"
                     if [ "$L2TUN" = "1" ] && l2tun_dev "l2tun${vid}" gre "$vid" 0 "$CTL1" "$CTL2"; then
                         echo none > "/sys/class/net/l2tun${vid}/decap" 2>/dev/null || true
@@ -612,7 +614,7 @@ case "$1" in
                         bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                         set_rps_cpu1 wifictl0
                         # Keep NAPI/TX threads schedulable on both cores:
-                        # local_breakout/plain modes need CPU1 for the upper
+                        # local-breakout/gre-decrypted modes need CPU1 for the upper
                         # stack path, not just split-MAC's wifictl0 backlog.
                         for d in /proc/[0-9]*; do
                             c=$(cat "$d/comm" 2>/dev/null) || continue
@@ -622,7 +624,7 @@ case "$1" in
                         done
                     fi
                     ;;
-                local_breakout)
+                local-breakout|local_breakout)
                     ;;
             esac
             if [ "$subnet" != "-" ] && [ -n "$subnet" ]; then
@@ -642,11 +644,11 @@ case "$1" in
         while read -r ifname vid mode sec splitmac; do
             [ -n "$ifname" ] || continue
             [ -e "/sys/class/net/$ifname" ] || continue
-            if [ "$mode" = "local_breakout" ]; then
+            if [ "$mode" = "local-breakout" ] || [ "$mode" = "local_breakout" ]; then
                 ip link set "$ifname" master br-lan 2>/dev/null || true
                 ip link set "$ifname" up
                 set_rps_cpu1 "$ifname"
-            elif [ "$mode" = "gre" ]; then
+            elif [ "$mode" = "gre-raw-crypted" ] || [ "$mode" = "gre" ]; then
                 ip link set "$ifname" up
             else
                 ip link set "$ifname" master br100 2>/dev/null || true
@@ -668,14 +670,14 @@ case "$1" in
             while read -r vid mode vni tagged subnet; do
                 case "$mode" in
                     vxlan) { [ "$name" = "vxlan${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
-                    gre|gre-plain) { [ "$name" = "gre${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
+                    gre-raw-crypted|gre|gre-decrypted|gre-plain) { [ "$name" = "gre${vid}" ] || [ "$name" = "l2tun${vid}" ]; } && keep=1 ;;
                 esac
             done < /etc/wifictl/vlans.runtime
             [ "$keep" = "1" ] || ip link del "$name" 2>/dev/null || true
         done
         ;;
-    local_breakout)
-        cleanup_extras local_breakout
+    local-breakout|local_breakout)
+        cleanup_extras local-breakout
         # Local breakout: client frames egress the AP's local LAN (VLAN 5).
         # The wifi ifaces belong to br-lan, not the tunnel bridge.
         ip link set wifictl0 nomaster 2>/dev/null
@@ -711,8 +713,8 @@ case "$1" in
         disable_unknown_unicast_flood
         disable_tunnel_learning
         ;;
-    gre)
-        cleanup_extras gre
+    gre-raw-crypted|gre)
+        cleanup_extras gre-raw-crypted
         CTL1="${2:-}"; CTL2="${3:-}"
         UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
         [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
@@ -722,7 +724,7 @@ case "$1" in
         # reboot. If WED is enabled, warn the operator.
         if [ -f /sys/module/mt7915e/parameters/wed_enable ] && \
            grep -q "^Y$" /sys/module/mt7915e/parameters/wed_enable 2>/dev/null; then
-            echo "tunnel-setup: WARNING: WED is enabled; gre mode on mt7915 requires wed_enable=N" >&2
+            echo "tunnel-setup: WARNING: WED is enabled; gre-raw-crypted mode on mt7915 requires wed_enable=N" >&2
         fi
 
         if gre_matches "$CTL1" "$CTL2"; then
@@ -752,8 +754,8 @@ case "$1" in
         disable_unknown_unicast_flood
         disable_tunnel_learning
         ;;
-    gre-plain)
-        cleanup_extras gre
+    gre-decrypted|gre-plain)
+        cleanup_extras gre-decrypted
         # Same datapath as vxlan (AP decrypts, plaintext in tunnel) but with
         # GRE encapsulation (~24 bytes overhead vs ~50 for VXLAN).
         CTL1="${2:-}"; CTL2="${3:-}"
@@ -836,7 +838,7 @@ CONF
         chown root:root /etc/swanctl/conf.d/wifictl.conf 2>/dev/null || true
         ;;
     *)
-        echo "usage: $0 {teardown|vxlan|ipsec|ipsec-config|gre|gre-plain} ..." >&2
+        echo "usage: $0 {teardown|vxlan|ipsec|ipsec-config|gre-raw-crypted|gre-decrypted|local-breakout} ..." >&2
         exit 1
         ;;
 esac

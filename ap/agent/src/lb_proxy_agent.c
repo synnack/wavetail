@@ -351,7 +351,8 @@ static int refresh_local_ifaces(void)
 			if (sscanf(line, "%63s %d %63s %63s %d",
 				   ifname, &vid, mode, sec, &splitmac) < 3)
 				continue;
-			if (strcmp(mode, "local_breakout") != 0)
+			if (strcmp(mode, "local-breakout") != 0 &&
+			    strcmp(mode, "local_breakout") != 0)
 				continue;
 			int idx = (int)if_nametoindex(ifname);
 			if (idx <= 0)
@@ -716,7 +717,7 @@ static void open_lb_sockets(void)
 				    sizeof(lb_dhcp_bpf) / sizeof(lb_dhcp_bpf[0]));
 	g_sockets_open = (g_arp_fd >= 0 || g_nd_fd >= 0 || g_dhcp_fd >= 0);
 	fprintf(stderr,
-		"lb_proxy: local_breakout ifaces=%d br-lan=%d arp=%d nd=%d dhcp=%d ok=%d/%d/%d\n",
+		"lb_proxy: local-breakout ifaces=%d br-lan=%d arp=%d nd=%d dhcp=%d ok=%d/%d/%d\n",
 		g_lb_ifindex_count, g_br_ifindex,
 		g_arp_fd, g_nd_fd, g_dhcp_fd, a, n, d);
 }

@@ -415,7 +415,7 @@ pub fn ft_peer_config(
         // so the target can derive the same PMK-R0 from the controller-held
         // XXKey/PMKSA; no neighbor R0KH/R1KH lists are needed.
         let shared_r0 = keyed_r0kh_id(&profile.ssid);
-        let ft_iface = if profile.tunnel_mode == "local_breakout" {
+        let ft_iface = if profile.tunnel_mode == "local-breakout" {
             "br-lan"
         } else {
             "br100"
@@ -475,7 +475,7 @@ pub fn ft_peer_config(
     }
     r0kh.sort();
     r1kh.sort();
-    let ft_iface = if profile.tunnel_mode == "local_breakout" {
+    let ft_iface = if profile.tunnel_mode == "local-breakout" {
         "br-lan"
     } else {
         "br100"

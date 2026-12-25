@@ -10,7 +10,7 @@ Key properties:
 
 - Flow selection uses only the inner **L2 source MAC** (6 bytes).
   - `gre` raw split-MAC: client MAC is the Ethernet source set by mt76.
-  - `gre-plain` and `vxlan`: client MAC is the inner Ethernet source.
+  - `gre-decrypted` and `vxlan`: client MAC is the inner Ethernet source.
   - No IP 5-tuple or decrypted payload is needed.
 - Two peers per tunnel device: `peer0` / `peer1`.
   - Both active: deterministic FNV hash of the source MAC selects one peer,
@@ -24,7 +24,7 @@ Key properties:
   by GRE key/VNI and delivered before the stock `ip_gre`/`vxlan` tunnel
   netdevs and `gro_cells` NAPI path.  The hooks do not register the GRE
   protocol slot or bind UDP port 4789, so stock modules may stay loaded.
-- Plain (`gre-plain`/`vxlan`) decapsulated frames enter the bridge through
+- Plain (`gre-decrypted`/`vxlan`) decapsulated frames enter the bridge through
   the `l2tun` netdev.  For raw split-MAC (`gre`), the `inject` attribute
   points at `wifictl0` and inner 0x88B5 Ethernet frames are queued directly
   to the mt76 raw downlink netdev with `dev_queue_xmit()`, bypassing the

@@ -465,7 +465,16 @@ struct client_state {
 };
 
 static struct config g_cfg;
-static char g_active_tunnel_mode[32] = "local_breakout";
+static char g_active_tunnel_mode[32] = "local-breakout";
+
+static const char *canonical_tunnel_mode(const char *mode)
+{
+	if (!mode) return "";
+	if (!strcmp(mode, "local_breakout")) return "local-breakout";
+	if (!strcmp(mode, "gre")) return "gre-raw-crypted";
+	if (!strcmp(mode, "gre-plain")) return "gre-decrypted";
+	return mode;
+}
 static struct ubus_context *g_ubus;
 static struct ubus_subscriber g_sub;
 static struct iface_entry g_ifaces[MAX_IFACES];
@@ -1879,7 +1888,7 @@ rollback:
 static int tunnel_setup_for_mode(const char *mode, bool teardown_first);
 
 /// Set up or tear down tunnel interfaces based on tunnel_mode.
-/// Modes: local_breakout (no tunnel), vxlan, ipsec, gre.
+/// Modes: local-breakout (no tunnel), vxlan, gre-decrypted, gre-raw-crypted.
 static int apply_tunnel_mode(const char *mode)
 {
 	if (strcmp(g_active_tunnel_mode, mode) != 0)
@@ -2308,6 +2317,7 @@ static void controller_host_from_url(const char *url, char *out, size_t outlen)
 static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 {
 	char cmd[512];
+	mode = canonical_tunnel_mode(mode);
 
 	// Determine controller IPs from agent config. URLs look like
 	// "https://controller.example:7444" or "https://[<ipv6-address>]:7444" —
@@ -2324,17 +2334,17 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	if (strcmp(mode, "multi") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
-	} else if (strcmp(mode, "local_breakout") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local_breakout");
+	} else if (strcmp(mode, "local-breakout") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local-breakout");
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "vxlan") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup vxlan 100 %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
-	} else if (strcmp(mode, "gre-plain") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-plain %s %s", ip1, ip2);
+	} else if (strcmp(mode, "gre-decrypted") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-decrypted %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
-	} else if (strcmp(mode, "gre") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre %s %s", ip1, ip2);
+	} else if (strcmp(mode, "gre-raw-crypted") == 0) {
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-raw-crypted %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
 	}
 
@@ -3292,7 +3302,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *ssid = json_get_string(pf, "ssid");
 		const char *enc = json_get_string(pf, "encryption");
 		const char *key = json_get_string(pf, "key");
-		const char *tm = json_get_string(pf, "tunnel_mode");
+		const char *tm = canonical_tunnel_mode(json_get_string(pf, "tunnel_mode"));
 		const char *country = json_get_string(pf, "country");
 		const char *auth_server = json_get_string(pf, "auth_server");
 		const char *auth_port = json_get_string(pf, "auth_port");
@@ -3323,7 +3333,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		ndes++;
 		snprintf(wait_ifnames[nwait], sizeof(wait_ifnames[nwait]), "%s", ifname);
 		nwait++;
-		if (tm && !strcmp(tm, "gre")) {
+		if (tm && !strcmp(tm, "gre-raw-crypted")) {
 			snprintf(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), "%s", ifname);
 			ngre++;
 		}
@@ -3451,7 +3461,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * broadcast-reply relay. Do not enable hostapd proxy_arp/DGAF
 		 * conversion (it converts DHCP/NA to all stations). Tunneled SSIDs
 		 * keep normal bridge/manual wiring. */
-		if (tm && !strcmp(tm, "local_breakout")) {
+		if (tm && !strcmp(tm, "local-breakout")) {
 			snprintf(cmd, sizeof(cmd),
 				"uci set wireless.%s.network='lan'; "
 				"uci -q delete wireless.%s.proxy_arp; "
@@ -3802,9 +3812,9 @@ static void poll_desired(void)
 		int rc = 0;
 		/* One tunnel per AP today; pick the most demanding mode among
 		 * the AP's profiles so security is never silently downgraded:
-		 * ipsec > gre > vxlan > local_breakout. */
+		 * ipsec > gre-raw-crypted > vxlan > gre-decrypted > local-breakout. */
 		int best_rank = -1;
-		static const char *const rank_names[] = { "local_breakout", "vxlan", "gre-plain", "gre" };
+		static const char *const rank_names[] = { "local-breakout", "vxlan", "gre-decrypted", "gre-raw-crypted" };
 		char mode[32] = "";
 		if (have_profiles && have_vlans) {
 			rc = apply_profiles_multi(root, profiles_arr, vlans_obj);
@@ -3844,12 +3854,12 @@ static void poll_desired(void)
 				apply_radio_opts(ifaces ? ifaces : "", pf);
 				if (one != 0)
 					rc = one;
-				const char *tm = json_get_string(pf, "tunnel_mode");
+				const char *tm = canonical_tunnel_mode(json_get_string(pf, "tunnel_mode"));
 				if (tm && *tm) {
 					int r = -1;
 					for (int ri = 0; ri < 4; ri++)
 						if (strcmp(rank_names[ri], tm) == 0) { r = ri; break; }
-					if (r < 0) r = 0; /* unknown → local_breakout */
+					if (r < 0) r = 0; /* unknown → local-breakout */
 					if (r > best_rank) {
 						best_rank = r;
 						snprintf(mode, sizeof(mode), "%s", rank_names[r]);
@@ -3877,7 +3887,7 @@ static void poll_desired(void)
 					   NULL, NULL, NULL,
 					   NULL, NULL, NULL,
 					   NULL, NULL, NULL, country, enabled);
-			const char *tm = json_get_string(profile, "tunnel_mode");
+			const char *tm = canonical_tunnel_mode(json_get_string(profile, "tunnel_mode"));
 			if (tm && *tm) {
 				int r = -1;
 				for (int ri = 0; ri < 4; ri++)

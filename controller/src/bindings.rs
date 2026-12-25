@@ -226,7 +226,7 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     let src = include_str!("../../ap/l2tun/l2tun.c");
     assert!(src.contains("L2TUN_MODE_GRE"), "GRE tunnel mode missing");
     assert!(src.contains("L2TUN_MODE_VXLAN"), "VXLAN tunnel mode missing");
-    assert!(src.contains("ETH_P_TEB"), "GRE TEB (raw/gre-plain) missing");
+    assert!(src.contains("ETH_P_TEB"), "GRE TEB (gre-raw-crypted/gre-decrypted) missing");
     assert!(src.contains("vxlan"), "VXLAN template missing");
     assert!(src.contains("src_mac"), "L2 source-MAC key missing");
     assert!(src.contains("h & 1"), "dual-peer L2 hash selection missing");
@@ -607,7 +607,7 @@ fn agent_enables_flow_offloading_by_default() {
 fn tunnel_setup_multi_is_vlan_aware() {
     let script = include_str!("../../ap/tunnel-setup.sh");
     let multi = script.split("\n    multi)").nth(1).unwrap_or("");
-    let multi = multi.split("\n    local_breakout)").next().unwrap_or("");
+    let multi = multi.split("\n    local-breakout|local_breakout)").next().unwrap_or("");
     assert!(!multi.is_empty(), "multi branch missing");
     assert!(multi.contains("vlan_filtering 1"), "br100 must be VLAN-aware");
     assert!(multi.contains("ip link set br100 mtu 9000"), "split-MAC bridge MTU missing");

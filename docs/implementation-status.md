@@ -211,7 +211,7 @@ over the tunnel:
 
 | Mode | AP→Controller | Notes |
 |---|---|---|
-| local_breakout | N/A | no tunnel |
+| local-breakout | N/A | no tunnel |
 | vxlan (plain) | 263 Mbit/s | 189 retransmits |
 | ipsec+vxlan | 262 Mbit/s | 81 retransmits |
 | gre | AP crash-loops | driver/firmware interaction |
@@ -236,7 +236,7 @@ manager can select the right algorithm per client.
 |---|---|---|---|
 | raw (no tunnel) | 500 Mbit/s | 459 Mbit/s | none |
 | gre (encrypted) | 698 Mbit/s | 638 Mbit/s | AP: no CCMP, GRE encap only |
-| gre-plain (decrypted) | 701 Mbit/s | — | AP: hw CCMP + GRE encap |
+| gre-decrypted (decrypted) | 701 Mbit/s | — | AP: hw CCMP + GRE encap |
 | vxlan (decrypted) | 676 Mbit/s | 356 Mbit/s | AP: hw CCMP + VXLAN encap |
 | ipsec+vxlan | 638 Mbit/s | 369 Mbit/s | AP: hw CCMP + VXLAN + IPsec |
 
@@ -269,7 +269,7 @@ Benchmark without WED (mt7981, 4 parallel iperf3 streams, 8s):
 With WED enabled (earlier measurements): vxlan 330, ipsec 330 — WED has
 no effect on tunnel throughput (it only offloads wifi↔eth0 direct bridging),
 but it destabilizes gre mode. Recommendation: WED off unless the deployment
-is exclusively local_breakout.
+is exclusively local-breakout.
 
 ## Tunnel throughput optimization path (2026-12-20)
 

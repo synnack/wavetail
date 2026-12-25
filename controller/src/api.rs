@@ -2228,7 +2228,7 @@ ap "a1" {
         );
         store.set_local(
             StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_102".into() },
-            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"tunnel_mode":"gre","ssid":"gr","encryption":"psk2","key":"k"}),
+            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"tunnel_mode":"gre-raw-crypted","ssid":"gr","encryption":"psk2","key":"k"}),
             None,
         );
         for vid in [100, 102, 999] {

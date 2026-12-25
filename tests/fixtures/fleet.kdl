@@ -6,9 +6,9 @@
 // never derived from the VLAN id.
 //
 // Tunnel modes per VLAN:
-//   "local_breakout" — AP bridges directly; no controller in data path
-//   "gre" — AP forwards raw encrypted 802.11 frames in GRE (split-MAC)
-//   "gre-plain" — AP decrypts with hw CCMP; plaintext 802.3 frames in GRE
+//   "local-breakout" — AP bridges directly; no controller in data path
+//   "gre-raw-crypted" — AP forwards raw encrypted 802.11 frames in GRE (split-MAC)
+//   "gre-decrypted" — AP decrypts with hw CCMP; plaintext 802.3 frames in GRE
 //   "vxlan" — AP decrypts with hw CCMP; plaintext 802.3 frames in VXLAN
 //
 // ap-ipsec (per-AP) is a GLOBAL underlay flag, independent of VLAN mode.
@@ -31,7 +31,7 @@ radio-profiles {
 // --- VLANs: forwarding domains + per-VLAN tunnel settings ---
 vlans {
     vlan 5 {
-        tunnel-mode "local_breakout"
+        tunnel-mode "local-breakout"
         tagged #false
     }
     vlan 100 {
@@ -40,11 +40,11 @@ vlans {
         subnet "10.0.100.0/24"
     }
     vlan 101 {
-        tunnel-mode "gre-plain"
+        tunnel-mode "gre-decrypted"
         subnet "10.0.101.0/24"
     }
     vlan 102 {
-        tunnel-mode "gre"
+        tunnel-mode "gre-raw-crypted"
         subnet "10.0.102.0/24"
     }
 }

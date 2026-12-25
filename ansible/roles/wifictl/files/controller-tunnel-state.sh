@@ -5,9 +5,9 @@
 #
 # Modes and their controller-side requirements:
 #   vxlan:     br100 bridge + vxlan100 (id 100, dstport 4789) + overlay IP
-#   gre-plain: gre-36 standalone (local <my-ip>, remote <ap-ip>) + overlay IP
-#   gre:       same as gre-plain
-#   local_breakout: nothing (the controller is not in the data path)
+#   gre-decrypted:   gre-36 standalone (local <my-ip>, remote <ap-ip>) + overlay IP
+#   gre-raw-crypted: same as gre-decrypted on the controller side
+#   local-breakout:  nothing (the controller is not in the data path)
 #
 # The script is idempotent — it creates what's missing, removes what's stale.
 # It derives the AP's IP from the fleet's mgmt_ip field.
@@ -20,7 +20,7 @@ FLEET=/etc/wifictl/fleet.toml
 # future work). The tunnel_mode comes from the profiles referenced by the AP's
 # groups. For simplicity: use the first profile's tunnel_mode.
 AP_IP=$(grep 'mgmt_ip' "$FLEET" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')
-TUNNEL_MODE=$(grep 'tunnel_mode' "$FLEET" | head -1 | grep -oE '"[a-z_]+"' | tr -d '"')
+TUNNEL_MODE=$(grep 'tunnel_mode' "$FLEET" | head -1 | grep -oE '"[a-z0-9_-]+"' | tr -d '"')
 OVERLAY_PREFIX="${WIFICTL_OVERLAY_PREFIX:-}"
 if [ -z "$OVERLAY_PREFIX" ] && [ -r "$FLEET" ]; then
     SUBNET=$(grep -oE 'subnet "[0-9.]+/[0-9]+"' "$FLEET" | head -1 | sed -E 's/.*"([0-9.]+)\/.*/\1/')
@@ -51,7 +51,7 @@ case "$TUNNEL_MODE" in
     # Remove stale gre device if present
     ip link del gre-36 2>/dev/null
     ;;
-  gre-plain|gre)
+  gre-decrypted|gre-plain|gre-raw-crypted|gre)
     # Ensure: gre-36 standalone with tunnel IP + route to the client subnet
     if ! ip link show gre-36 >/dev/null 2>&1; then
       ip link add gre-36 type gretap local "$MY_LAN_IP" remote "$AP_IP"
@@ -62,7 +62,7 @@ case "$TUNNEL_MODE" in
     ip link del vxlan100 2>/dev/null
     ip link del br100 2>/dev/null
     ;;
-  local_breakout)
+  local-breakout|local_breakout)
     # No tunnel needed — clean up
     ip link del vxlan100 2>/dev/null
     ip link del br100 2>/dev/null

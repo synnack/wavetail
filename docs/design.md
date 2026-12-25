@@ -247,7 +247,7 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 
 | **Four data plane modes per SSID** (tunnel_mode in profile): |
 | Data plane modes per SSID (tunnel_mode in profile): |
-| `local_breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP or upstream router handles ARP/ND |
+| `local-breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP or upstream router handles ARP/ND |
 | `vxlan` — AP decrypts with hw crypto (CCMP, or GCMP where supported); plain (unencrypted) VXLAN to controller; ~7 μs/pkt; controller routes; ProxyARP/NDP on controller |
 | `ipsec+vxlan` — AP decrypts with hw crypto; plaintext VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (remote/untrusted underlay); controller routes; ProxyARP/NDP on controller |
 | `gre` — AP forwards raw encrypted 802.11 frames in GRE (no hw decrypt, no TK install on AP); controller derives PTK from PMK and decrypts; AP CPU ~2 μs; PN managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK); controller routes after decrypt; ProxyARP/NDP after decrypt; **enables GCMP/WPA3 on old MIPS APs that lack hw GCMP** — the AP just does GRE, the controller does AES-GCM in software |

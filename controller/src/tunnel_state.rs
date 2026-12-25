@@ -24,10 +24,10 @@ pub enum TunnelMode {
 impl TunnelMode {
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
-            "local_breakout" => Some(Self::LocalBreakout),
+            "local-breakout" | "local_breakout" => Some(Self::LocalBreakout),
             "vxlan" => Some(Self::Vxlan),
-            "gre-plain" => Some(Self::GrePlain),
-            "gre" => Some(Self::Gre),
+            "gre-decrypted" | "gre-plain" => Some(Self::GrePlain),
+            "gre-raw-crypted" | "gre" => Some(Self::Gre),
             _ => None,
         }
     }
@@ -110,7 +110,7 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
         let Some(ap_ip) = endpoints.get(&client).cloned() else { continue };
         if ap_ip.is_empty() { continue; }
         let local_ip = local_endpoints.get(&client).cloned().unwrap_or_default();
-        // Default when no profile specifies a mode: local_breakout
+        // Default when no profile specifies a mode: local-breakout
         let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
         result.push((client, mode, ipsec, ap_ip, mtu, local_ip));
     }
@@ -838,7 +838,7 @@ mod tests {
         assert!(TunnelMode::Gre.uses_bridge() && TunnelMode::Gre.is_splitmac());
         assert!(!TunnelMode::GrePlain.is_splitmac());
         assert!(!TunnelMode::LocalBreakout.uses_gre());
-        assert!(TunnelMode::from_str("gre-plain").is_some());
+        assert!(TunnelMode::from_str("gre-decrypted").is_some());
         assert!(TunnelMode::from_str("bogus").is_none());
     }
 
@@ -862,12 +862,12 @@ mod tests {
         );
         store.set_local(
             crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
-            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false,"subnet":"10.0.102.0/24"}),
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","tagged":false,"subnet":"10.0.102.0/24"}),
             None,
         );
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_5g_102".into() },
-            serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_5g_102"}),
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","ifaces":"wifictl_5g_102"}),
             None,
         );
         let aps = desired_state_vlans(&store);
@@ -897,9 +897,9 @@ mod tests {
             None,
         );
         for (vid, mode, vni) in [
-            (102, "gre", None),
+            (102, "gre-raw-crypted", None),
             (100, "vxlan", Some(5000)),
-            (101, "gre-plain", None),
+            (101, "gre-decrypted", None),
         ] {
             store.set_local(
                 crate::StateKey::UserField {
@@ -971,12 +971,12 @@ mod tests {
         );
         store.set_local(
             crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
-            serde_json::json!({"vlan":102,"tunnel_mode":"gre","tagged":false}),
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","tagged":false}),
             None,
         );
         store.set_local(
             crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_2g_102".into() },
-            serde_json::json!({"vlan":102,"tunnel_mode":"gre","ifaces":"wifictl_2g_102"}),
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","ifaces":"wifictl_2g_102"}),
             None,
         );
         let aps = desired_state_vlans(&store);

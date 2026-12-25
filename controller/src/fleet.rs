@@ -93,9 +93,10 @@ pub struct SsidProfileConfig {
     pub ssid: String,
     pub encryption: String,
     /// How client traffic reaches the network:
-    ///   "local_breakout" — AP bridges directly (default)
-    ///   "vxlan" — plain VXLAN to controller (no IPsec)
-    ///   "ipsec" — IPsec transport + VXLAN to controller
+    ///   "local-breakout" — AP bridges directly (default)
+    ///   "vxlan" — plain VXLAN to controller (AP decrypts)
+    ///   "gre-decrypted" — GRE to controller (AP decrypts)
+    ///   "gre-raw-crypted" — GRE to controller (raw encrypted 802.11)
     pub tunnel_mode: String,
     pub dtim_period: Option<u32>,
     pub key: String,
@@ -640,11 +641,22 @@ fn node_arg_strings(node: &KdlNode) -> Vec<String> {
     out
 }
 
+fn canonical_tunnel_mode(mode: &str) -> String {
+    match mode {
+        "local_breakout" => "local-breakout".into(),
+        "gre" => "gre-raw-crypted".into(),
+        "gre-plain" => "gre-decrypted".into(),
+        other => other.into(),
+    }
+}
+
 fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
     let encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
-    let tunnel_mode = node_field_string(node, &["tunnel-mode"]).unwrap_or_default();
+    let tunnel_mode = canonical_tunnel_mode(
+        &node_field_string(node, &["tunnel-mode"]).unwrap_or_default(),
+    );
     let dtim_period = node_field_u32(node, &["dtim-period"])?;
     let key = node_field_string(node, &["key"]).unwrap_or_default();
     let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
@@ -691,7 +703,9 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
 
 fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
-    let tunnel_mode = node_field_string(node, &["tunnel-mode"]).unwrap_or_default();
+    let tunnel_mode = canonical_tunnel_mode(
+        &node_field_string(node, &["tunnel-mode"]).unwrap_or_default(),
+    );
     let vni = node_field_u32(node, &["vni"])?;
     let tagged = node_field_bool(node, &["tagged"])?;
     let subnet = node_field_string(node, &["subnet"]);
@@ -1630,7 +1644,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
     }
     for (vid, vc) in &fleet.vlans {
         let _: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
-        let mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
+        let mode = if vc.tunnel_mode.is_empty() { "local-breakout".to_string() } else { vc.tunnel_mode.clone() };
         store.set_local(
             StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
             serde_json::json!({
@@ -1782,16 +1796,16 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             p.insert("profile_name".into(), serde_json::json!(binding.profile));
             p.insert("ssid".into(), serde_json::json!(profile_cfg.ssid));
             p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
-            let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local_breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
+            let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local-breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
             if let Some(vid) = profile_cfg.vlan {
                 let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: ssid-profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
-                effective_mode = if vc.tunnel_mode.is_empty() { "local_breakout".to_string() } else { vc.tunnel_mode.clone() };
+                effective_mode = if vc.tunnel_mode.is_empty() { "local-breakout".to_string() } else { vc.tunnel_mode.clone() };
                 p.insert("vlan".into(), serde_json::json!(vid));
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
                 if let Some(vni) = vc.vni { p.insert("vni".into(), serde_json::json!(vni)); }
                 p.insert("tagged".into(), serde_json::json!(vc.tagged.unwrap_or(false)));
                 if let Some(subnet) = &vc.subnet { p.insert("subnet".into(), serde_json::json!(subnet)); }
-                p.insert("splitmac".into(), serde_json::json!(effective_mode == "gre"));
+                p.insert("splitmac".into(), serde_json::json!(effective_mode == "gre-raw-crypted"));
             } else {
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
@@ -1801,7 +1815,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             }
             // Raw split-MAC (gre) is always controller-keyed: the controller
             // owns EAP/4WH and the data crypto, so this is not a profile knob.
-            if effective_mode == "gre" {
+            if effective_mode == "gre-raw-crypted" {
                 p.insert("controller_keyed".into(), serde_json::json!(true));
             }
             if profile_cfg.ft {
@@ -2071,7 +2085,7 @@ ap "a" {
 
 vlans {
     vlan 5 {
-        tunnel-mode "local_breakout"
+        tunnel-mode "local-breakout"
         tagged #false
     }
     vlan 100 {
@@ -2080,7 +2094,7 @@ vlans {
         subnet "10.0.100.0/24"
     }
     vlan 102 {
-        tunnel-mode "gre"
+        tunnel-mode "gre-raw-crypted"
         subnet "10.0.102.0/24"
     }
 }
@@ -2641,7 +2655,7 @@ ap "a1" {
             .unwrap();
         assert_eq!(gre5["ssid"], "gre-5g");
         assert_eq!(gre5["vlan"], 102);
-        assert_eq!(gre5["tunnel_mode"], "gre");
+        assert_eq!(gre5["tunnel_mode"], "gre-raw-crypted");
         assert_eq!(gre5["splitmac"], true);
         assert_eq!(gre5["dynamic_vlan"], true);
         assert_eq!(gre5["ifname"], "w5v102");
@@ -2720,10 +2734,10 @@ ap "ap1" {
 }
 vlans {
     vlan 5 {
-        tunnel-mode "local_breakout"
+        tunnel-mode "local-breakout"
     }
     vlan 102 {
-        tunnel-mode "gre"
+        tunnel-mode "gre-raw-crypted"
         subnet "10.255.102.0/24"
     }
 }
@@ -2798,7 +2812,7 @@ ap "ap1" {
 
 vlans {
     vlan 5 {
-        tunnel-mode "local_breakout"
+        tunnel-mode "local-breakout"
         tagged #false
     }
     vlan 100 {
@@ -2807,11 +2821,11 @@ vlans {
         subnet "10.0.100.0/24"
     }
     vlan 101 {
-        tunnel-mode "gre-plain"
+        tunnel-mode "gre-decrypted"
         subnet "10.0.101.0/24"
     }
     vlan 102 {
-        tunnel-mode "gre"
+        tunnel-mode "gre-raw-crypted"
         subnet "10.0.102.0/24"
     }
 }
@@ -2886,10 +2900,10 @@ ap "test-ap" {
         apply_fleet(&fleet, &store).unwrap();
         let now = crate::now_ms();
         for (ifname, enc, mode, splitmac) in [
-            ("w5v5", "wpa2", "local_breakout", false),
+            ("w5v5", "wpa2", "local-breakout", false),
             ("w5v100", "wpa3", "vxlan", false),
-            ("w5v101", "wpa2", "gre-plain", false),
-            ("w5v102", "wpa3", "gre", true),
+            ("w5v101", "wpa2", "gre-decrypted", false),
+            ("w5v102", "wpa3", "gre-raw-crypted", true),
         ] {
             let p = store
                 .get(
@@ -2929,7 +2943,7 @@ ap "test-ap" {
                 v.tunnel_mode.clone()
             })
             .collect();
-        for mode in ["local_breakout", "vxlan", "gre-plain", "gre"] {
+        for mode in ["local-breakout", "vxlan", "gre-decrypted", "gre-raw-crypted"] {
             assert!(modes.contains(mode), "missing mode {mode}");
         }
         assert_eq!(fleet.vlans.get("100").unwrap().vni, Some(100));
@@ -3038,7 +3052,7 @@ ap "test-ap" {
         assert_eq!(eap["dae_port"], "3799");
         assert_eq!(eap["dae_secret"], "wifictl-ap-secret");
         assert_eq!(eap["ifname"], "w2v5_1");
-        assert_eq!(eap["tunnel_mode"], "local_breakout");
+        assert_eq!(eap["tunnel_mode"], "local-breakout");
         let eap_gre = store
             .get(
                 &StateKey::UserField {
@@ -3048,7 +3062,7 @@ ap "test-ap" {
                 now,
             )
             .unwrap();
-        assert_eq!(eap_gre["tunnel_mode"], "gre");
+        assert_eq!(eap_gre["tunnel_mode"], "gre-raw-crypted");
         assert_eq!(eap_gre["splitmac"], true);
     }
 

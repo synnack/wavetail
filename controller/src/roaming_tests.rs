@@ -698,7 +698,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     assert_eq!(p1["r0kh_id"], "ap1-w2v5");
     assert_eq!(p2["r0kh_id"], "ap2-w2v5");
     assert_eq!(p1["tunnel_mode"], mode);
-    let want_ft_iface = if mode == "local_breakout" { "br-lan" } else { "br100" };
+    let want_ft_iface = if mode == "local-breakout" { "br-lan" } else { "br100" };
     assert_eq!(p1["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
     assert_eq!(p2["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
     assert!(p1["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(&BSSID2))));
@@ -839,7 +839,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
 
 #[tokio::test]
 async fn emulated_non_keyed_ft_and_okc_roam() {
-    for mode in ["gre-plain", "vxlan", "local_breakout"] {
+    for mode in ["gre-decrypted", "vxlan", "local-breakout"] {
         non_keyed_roam_for_mode(mode).await;
     }
 }
@@ -1050,7 +1050,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     assert_eq!(resp["pmksa"]["pmkid"], hex(&want_ft));
     assert_eq!(resp["pmksa"]["akmp"], WPA_KEY_MGMT_FT_IEEE8021X);
 
-    // Non-keyed FT target (plain-gre/vxlan/local_breakout) also gets the
+    // Non-keyed FT target (gre-decrypted/vxlan/local-breakout) also gets the
     // XXKey PMKSA on demand for hostapd's FT PMK-R1 fallback.
     let store3 = StateStore::new("roam-ondemand-ft-nonkeyed");
     set_profile(&store3, AP1, "wpa2", "", true, true, false);

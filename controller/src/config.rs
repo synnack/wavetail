@@ -121,7 +121,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         }
         Ok(())
     };
-    let allowed_modes = ["", "local_breakout", "vxlan", "gre", "gre-plain", "ipsec", "ipsec+vxlan"];
+    let allowed_modes = ["", "local-breakout", "vxlan", "gre-raw-crypted", "gre-decrypted", "ipsec", "ipsec+vxlan"];
     for (vid, vc) in &fleet.vlans {
         let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
         if id == 0 || id > 4094 {
@@ -2303,7 +2303,7 @@ ap "ap1" {
         assert!(parse_fleet_text(&no_vni).unwrap_err().contains("explicit vni"));
         let zero_vni = multi.replace("vni 5000", "vni 0");
         assert!(parse_fleet_text(&zero_vni).unwrap_err().contains("out of range"));
-        let vni_on_gre = multi.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"gre\"");
+        let vni_on_gre = multi.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"gre-raw-crypted\"");
         assert!(parse_fleet_text(&vni_on_gre).unwrap_err().contains("only valid for vxlan"));
         let bad_id = multi
             .replace("vlan 100", "vlan 4095")
