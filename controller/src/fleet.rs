@@ -644,8 +644,10 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
-    let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(false);
-    let okc = node_field_bool(node, &["okc"])?.unwrap_or(false);
+    // FT and OKC are shipped on by default; explicit `ft #false` /
+    // `okc #false` remain as debugging overrides.
+    let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(true);
+    let okc = node_field_bool(node, &["okc"])?.unwrap_or(true);
     let controller_keyed = node_field_bool(node, &["controller-keyed"])?.unwrap_or(false);
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -1299,11 +1301,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if p.dynamic_vlan {
                 push_stmt_bool(&mut pc, "dynamic-vlan", true);
             }
-            if p.ft {
-                push_stmt_bool(&mut pc, "ft", true);
+            if !p.ft {
+                push_stmt_bool(&mut pc, "ft", false);
             }
-            if p.okc {
-                push_stmt_bool(&mut pc, "okc", true);
+            if !p.okc {
+                push_stmt_bool(&mut pc, "okc", false);
             }
             n.set_children(pc);
             children.nodes_mut().push(n);
@@ -2554,7 +2556,7 @@ ap "a1" {
     }
 
     #[test]
-    fn ft_profile_flag_resolves_and_renders_controller_coordination_fields() {
+    fn ft_and_okc_default_on_and_debug_opt_out_renders() {
         let kdl = r#"site "lab" {
     country "NL"
 }
@@ -2563,7 +2565,13 @@ ssid-profiles {
         ssid "ft-ssid"
         encryption "psk2"
         key "k"
-        ft #true
+    }
+    ssid-profile "no-ft" {
+        ssid "no-ft-ssid"
+        encryption "psk2"
+        key "k"
+        ft #false
+        okc #false
     }
 }
 ap-groups {
@@ -2580,8 +2588,14 @@ ap "ap1" {
 "#;
         let fleet = parse_kdl(kdl).unwrap();
         assert!(fleet.ssid_profiles["ft-psk"].ft);
+        assert!(fleet.ssid_profiles["ft-psk"].okc);
+        assert!(!fleet.ssid_profiles["no-ft"].ft);
+        assert!(!fleet.ssid_profiles["no-ft"].okc);
         let rendered = render_kdl(&fleet).unwrap();
-        assert!(rendered.contains("ft #true"), "{rendered}");
+        assert!(!rendered.contains("ft #true"), "{rendered}");
+        assert!(!rendered.contains("okc #true"), "{rendered}");
+        assert!(rendered.contains("ft #false"), "{rendered}");
+        assert!(rendered.contains("okc #false"), "{rendered}");
         let store = Arc::new(StateStore::new("ft-fleet"));
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
@@ -2599,6 +2613,7 @@ ap "ap1" {
             )
             .unwrap();
         assert_eq!(prof["ft"], true);
+        assert_eq!(prof["okc"], true);
     }
 
     #[test]
