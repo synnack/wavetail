@@ -1499,6 +1499,19 @@ static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 		emit_ubus_metric(mctx->stream, "wlan_bss_enabled", mctx->dev, NULL,
 				 !strcmp(st, "ENABLED") ? 1 : 0);
 	}
+	if (tb[ST_SSID]) {
+		const char *ssid = blobmsg_get_string(tb[ST_SSID]);
+		char escaped[128];
+		size_t o = 0;
+		for (const unsigned char *p = (const unsigned char *)ssid; *p && o + 2 < sizeof(escaped); p++) {
+			if (*p == '"' || *p == '\\') { escaped[o++] = '\\'; escaped[o++] = (char)*p; }
+			else if (*p == '\n' || *p == '\r') { escaped[o++] = ' '; }
+			else escaped[o++] = (char)*p;
+		}
+		escaped[o] = 0;
+		fprintf(mctx->stream, "wlan_bss_ssid_info{device=\"%s\",ssid=\"%s\"} 1\n",
+			mctx->dev, escaped);
+	}
 	if (tb[ST_FREQ])
 		emit_ubus_metric(mctx->stream, "wlan_bss_freq_mhz", mctx->dev, NULL,
 				 (double)blobmsg_get_u32(tb[ST_FREQ]));

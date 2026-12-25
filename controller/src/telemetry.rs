@@ -227,6 +227,12 @@ pub struct BandwidthPoint {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SsidSeries {
+    pub ssid: String,
+    pub points: Vec<TimePoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DashboardData {
     pub now_ms: u64,
     pub controller_id: String,
@@ -259,6 +265,7 @@ pub struct DashboardData {
     pub airtime_series: Vec<TimePoint>,
     pub noise_series: Vec<TimePoint>,
     pub bandwidth_series: Vec<BandwidthPoint>,
+    pub associations_by_ssid_series: Vec<SsidSeries>,
     pub controllers: Vec<ControllerHealth>,
     pub users: Vec<serde_json::Value>,
 }
@@ -517,6 +524,103 @@ fn build_bandwidth_series(rows: &[(i64, String, String, String, f64)]) -> Vec<Ba
     buckets.into_iter().map(|(t_ms, (rx_bps, tx_bps))| BandwidthPoint {
         t_ms, rx_bps, tx_bps, total_bps: rx_bps + tx_bps,
     }).collect()
+}
+
+fn associations_by_ssid_query(range_s: u64) -> String {
+    format!(
+        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL 1 MINUTE)) * 1000 AS t_ms, \
+            host, labels['device'] AS device, \
+            uniqExactIf(labels['station'], metric = 'wlan_station_associated' AND value > 0) AS n, \
+            argMaxIf(labels['ssid'], ts, metric = 'wlan_bss_ssid_info') AS ssid \
+         FROM wifictl.otlp_metrics \
+         WHERE ts > now() - INTERVAL {range_s} SECOND \
+           AND metric IN ('wlan_station_associated','wlan_bss_ssid_info') \
+           AND labels['device'] != '' \
+           AND labels['device'] NOT LIKE 'sta-%' \
+         GROUP BY t_ms, host, device \
+         ORDER BY t_ms ASC LIMIT 100000 FORMAT JSONEachRow"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct AssocSsidRow {
+    t_ms: i64,
+    host: String,
+    device: String,
+    n: f64,
+    ssid: String,
+}
+
+fn parse_assoc_ssid_rows(text: &str) -> Result<Vec<AssocSsidRow>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("assoc ssid row: {e}"))?;
+        let t_ms = as_f64(&v, "t_ms").unwrap_or(0.0) as i64;
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let device = v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let n = as_f64(&v, "n").unwrap_or(0.0);
+        let ssid = v.get("ssid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if t_ms <= 0 || host.is_empty() || device.is_empty() { continue; }
+        out.push(AssocSsidRow { t_ms, host, device, n, ssid });
+    }
+    Ok(out)
+}
+
+fn ssid_by_device_map(store: &StateStore, at_ms: u64) -> std::collections::HashMap<(String, String), String> {
+    let mut map = std::collections::HashMap::new();
+    for u in store.snapshot(at_ms) {
+        if let StateKey::UserField { client, field } = &u.key {
+            let Some(ap) = client.strip_prefix("ap:") else { continue };
+            if !field.starts_with("profile:") { continue; }
+            let ifname = u.value.get("ifname").and_then(|v| v.as_str());
+            let ssid = u.value.get("ssid").and_then(|v| v.as_str());
+            if let (Some(ifname), Some(ssid)) = (ifname, ssid) {
+                if !ifname.is_empty() && !ssid.is_empty() {
+                    map.insert((ap.to_string(), ifname.to_string()), ssid.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_associations_by_ssid(
+    rows: &[AssocSsidRow],
+    current_map: &std::collections::HashMap<(String, String), String>,
+) -> Vec<SsidSeries> {
+    let mut buckets: std::collections::BTreeMap<(String, i64), f64> = std::collections::BTreeMap::new();
+    for r in rows {
+        if r.n <= 0.0 { continue; }
+        let ssid = if !r.ssid.is_empty() {
+            r.ssid.clone()
+        } else {
+            current_map
+                .get(&(r.host.clone(), r.device.clone()))
+                .cloned()
+                .unwrap_or_else(|| "unknown".into())
+        };
+        *buckets.entry((ssid, r.t_ms)).or_default() += r.n;
+    }
+    let mut by_ssid: std::collections::HashMap<String, Vec<TimePoint>> = std::collections::HashMap::new();
+    for ((ssid, t_ms), value) in buckets {
+        by_ssid.entry(ssid).or_default().push(TimePoint { t_ms, value });
+    }
+    let mut out: Vec<SsidSeries> = by_ssid
+        .into_iter()
+        .map(|(ssid, mut points)| {
+            points.sort_by_key(|p| p.t_ms);
+            SsidSeries { ssid, points }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let ta: f64 = a.points.iter().map(|p| p.value).sum();
+        let tb: f64 = b.points.iter().map(|p| p.value).sum();
+        tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal).then(a.ssid.cmp(&b.ssid))
+    });
+    out.truncate(20);
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1126,6 +1230,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         airtime_series: Vec::new(),
         noise_series: Vec::new(),
         bandwidth_series: Vec::new(),
+        associations_by_ssid_series: Vec::new(),
         controllers: ov.controllers,
         users: ov.users,
     };
@@ -1188,6 +1293,14 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
     match crate::persist::clickhouse_post(&url, &bandwidth_series_query(range)).await {
         Ok(text) => match parse_bandwidth_series_rows(&text) {
             Ok(rows) => out.bandwidth_series = build_bandwidth_series(&rows),
+            Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+        },
+        Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
+    }
+    let ssid_map = ssid_by_device_map(store, at_ms);
+    match crate::persist::clickhouse_post(&url, &associations_by_ssid_query(range)).await {
+        Ok(text) => match parse_assoc_ssid_rows(&text) {
+            Ok(rows) => out.associations_by_ssid_series = build_associations_by_ssid(&rows, &ssid_map),
             Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
         },
         Err(e) => if out.telemetry_error.is_none() { out.telemetry_error = Some(e); },
@@ -1901,7 +2014,7 @@ fn band_channel_for_freq(freq_mhz: f64) -> Option<(String, u32)> {
 fn channel_history_queries(days: u32) -> (String, String) {
     let days = days.clamp(1, 30);
     // Live active-channel telemetry from AP-mode radios only. No off-channel
-    // survey: APs stay on their operating channel. Cudy STA-mode interfaces
+    // survey: APs stay on their operating channel. STA-mode interfaces
     // do not emit wlan_active_channel_* / are excluded by the rollup view.
     let noise = format!(
         "SELECT host, freq, \
@@ -2287,7 +2400,7 @@ mod tests {
 {"t_ms":120000,"device":"w5v100","v":3}"#).unwrap();
         assert_eq!(c[0].value, 3.0);
         assert_eq!(c[1].value, 3.0);
-        assert!(ap_radio_series_query("u6plus-01", "wlan_active_channel_noise_dbm", 3600).contains("host = 'u6plus-01'"));
+        assert!(ap_radio_series_query("ap1", "wlan_active_channel_noise_dbm", 3600).contains("host = 'ap1'"));
     }
 
     #[tokio::test]
@@ -2349,6 +2462,29 @@ mod tests {
         assert!(d.ap_status_pie.iter().any(|s| s.label == "online" && s.value == 1));
         assert_eq!(d.users[0]["outer_identity"], "anon@example.org");
         assert_eq!(d.users[0]["user"], "alice");
+    }
+
+    #[test]
+    fn associations_by_ssid_series_uses_metric_and_store_mapping() {
+        let q = associations_by_ssid_query(3600);
+        assert!(q.contains("wlan_station_associated"), "{q}");
+        assert!(q.contains("wlan_bss_ssid_info"), "{q}");
+        assert!(q.contains("INTERVAL 3600 SECOND"), "{q}");
+        let rows = parse_assoc_ssid_rows(
+            "{\"t_ms\":60000,\"host\":\"ap1\",\"device\":\"w5v100\",\"n\":2,\"ssid\":\"corp\"}\n\
+             {\"t_ms\":60000,\"host\":\"ap1\",\"device\":\"w2v5\",\"n\":1,\"ssid\":\"\"}\n\
+             {\"t_ms\":120000,\"host\":\"ap1\",\"device\":\"w5v100\",\"n\":3,\"ssid\":\"corp\"}\n",
+        ).unwrap();
+        let mut map = std::collections::HashMap::new();
+        map.insert(("ap1".to_string(), "w2v5".to_string()), "guest".to_string());
+        let series = build_associations_by_ssid(&rows, &map);
+        assert_eq!(series.len(), 2);
+        let corp = series.iter().find(|s| s.ssid == "corp").unwrap();
+        assert_eq!(corp.points.len(), 2);
+        assert_eq!(corp.points[0].value, 2.0);
+        assert_eq!(corp.points[1].value, 3.0);
+        let guest = series.iter().find(|s| s.ssid == "guest").unwrap();
+        assert_eq!(guest.points[0].value, 1.0);
     }
 
     #[test]

@@ -381,6 +381,77 @@ function lineChartMulti(el, series, unitFmt, includeZero=true) {
   el.replaceChildren(svg, legend);
 }
 
+// Stacked area chart for composition over time (e.g. associated clients per
+// SSID). Each series is filled from the cumulative total of the series below
+// it, so the top edge is the total. Telemetry gaps break the filled areas
+// instead of interpolating across them.
+function stackedAreaChart(el, series, unitFmt) {
+  registerChart(el, () => stackedAreaChart(el, series, unitFmt));
+  const list = (series || [])
+    .map((s, i) => ({
+      label: s.ssid || s.label || ('series ' + (i + 1)),
+      color: s.color || PALETTE[i % PALETTE.length],
+      points: (s.points || []).slice().sort((a, b) => a.t_ms - b.t_ms),
+    }))
+    .filter(s => s.points.length);
+  if (!list.length) { el.replaceChildren(emptyNode('No time-series data')); return; }
+  const allT = [...new Set(list.flatMap(s => s.points.map(p => p.t_ms)))].sort((a, b) => a - b);
+  const w = chartWidth(el), h = 210, padL = 48, padT = 16, padB = 18;
+  const xs = t => padL + (allT.length <= 1 ? 0 : (t - allT[0]) / (allT[allT.length - 1] - allT[0])) * (w - padL - 14);
+  const maps = list.map(s => new Map(s.points.map(p => [p.t_ms, Math.max(0, p.value)])));
+  const vals = maps.map(m => allT.map(t => m.get(t) || 0));
+  const totals = allT.map((_, i) => vals.reduce((a, v) => a + v[i], 0));
+  const max = Math.max(...totals, 1);
+  const plotH = h - padT - padB;
+  const ys = v => padT + (max - v) / max * plotH;
+  const svg = svgEl('svg', { width: '100%', height: h, viewBox: '0 0 ' + w + ' ' + h, preserveAspectRatio: 'xMinYMid meet' });
+  [0, 0.25, 0.5, 0.75, 1].forEach(t => {
+    const v = max * (1 - t);
+    const y = padT + t * plotH;
+    const lbl = unitFmt ? unitFmt(v) : v.toFixed(0);
+    svg.appendChild(svgEl('line', { x1: padL, y1: y.toFixed(1), x2: w - 14, y2: y.toFixed(1), stroke: '#e7ecf2' }));
+    svg.appendChild(svgEl('text', { x: 2, y: (y + 4).toFixed(1), 'font-size': 9, fill: '#5b6776' }, lbl));
+  });
+  const base = baseInterval(allT);
+  const threshold = base > 0 ? base * 2.5 : Infinity;
+  const segs = [];
+  let cur = [];
+  allT.forEach((t, i) => {
+    if (cur.length && threshold !== Infinity && (t - allT[cur[cur.length - 1]]) > threshold) {
+      segs.push(cur); cur = [];
+    }
+    cur.push(i);
+  });
+  if (cur.length) segs.push(cur);
+  const lower = (si, ti) => {
+    let v = 0;
+    for (let k = 0; k < si; k++) v += vals[k][ti];
+    return v;
+  };
+  list.forEach((s, si) => {
+    segs.forEach(seg => {
+      const top = [], bottom = [];
+      seg.forEach(ti => {
+        const lo = lower(si, ti), hi = lo + vals[si][ti];
+        top.push(xs(allT[ti]).toFixed(1) + ' ' + ys(hi).toFixed(1));
+        bottom.push(xs(allT[ti]).toFixed(1) + ' ' + ys(lo).toFixed(1));
+      });
+      let d = 'M' + top[0];
+      for (let i = 1; i < top.length; i++) d += 'L' + top[i];
+      for (let i = bottom.length - 1; i >= 0; i--) d += 'L' + bottom[i];
+      d += 'Z';
+      svg.appendChild(svgEl('path', { d, fill: s.color, 'fill-opacity': '0.55', stroke: s.color, 'stroke-width': '1' }));
+    });
+  });
+  const legend = mk('div', { class: 'legend' });
+  list.forEach(s => {
+    const dot = mk('span', { class: 'dot' });
+    dot.style.background = s.color;
+    legend.appendChild(mk('span', { class: 'legend-item' }, dot, s.label));
+  });
+  el.replaceChildren(svg, legend);
+}
+
 function renderApStatusTable(el, rows) {
   const thead = mk('thead');
   thead.appendChild(mk('tr', null, ['AP','Status','Model','Endpoint','Clients','Channels','Max airtime','Max noise',''].map(h => mk('th', null, h))));
@@ -489,6 +560,7 @@ async function loadOverview() {
       {label:'RX', color:'#0b6bcb', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:p.rx_bps}))},
       {label:'TX (negative)', color:'#1a7f37', points:(d.bandwidth_series||[]).map(p=>({t_ms:p.t_ms,value:-p.tx_bps}))},
     ], fmtBpsAxis);
+    stackedAreaChart($('chart-assoc-ssid'), d.associations_by_ssid_series || [], v => v.toFixed(0));
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
     table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
