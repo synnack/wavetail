@@ -194,6 +194,26 @@ fn bss_map_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> HashMap<String, [
     out
 }
 
+/// BSSID for an AP interface, from the agent-reported BSS MAC map or the
+/// controller-keyed registry.
+pub(crate) fn bssid_for(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<[u8; 6]> {
+    if let Some(b) = bss_map_for_ap(store, ap_cn, at).get(iface).copied() {
+        return Some(b);
+    }
+    let key = StateKey::UserField {
+        client: format!("ap:{ap_cn}"),
+        field: "keyed_bss".into(),
+    };
+    store
+        .get(&key, at)
+        .and_then(|v| v.get(iface).and_then(|m| m.as_str()).and_then(parse_mac))
+}
+
 fn same_profile(a: &ProfileInfo, b: &ProfileInfo) -> bool {
     if !a.profile_name.is_empty() && !b.profile_name.is_empty() {
         a.profile_name == b.profile_name
@@ -378,6 +398,9 @@ pub(crate) fn keyed_targets(
     if !profile.controller_keyed || !profile.ft {
         return None;
     }
+    let neighbors = neighbor_aps(store, ap_cn, at);
+    let neighbor_set: std::collections::HashSet<&str> =
+        neighbors.iter().map(|s| s.as_str()).collect();
     let mut all_aps: Vec<String> = Vec::new();
     for u in store.snapshot(at) {
         if let StateKey::UserField { client, field } = &u.key {
@@ -392,6 +415,9 @@ pub(crate) fn keyed_targets(
     all_aps.dedup();
     let mut targets = Vec::new();
     for peer_ap in all_aps {
+        if peer_ap != ap_cn && !neighbor_set.contains(peer_ap.as_str()) {
+            continue;
+        }
         let map = bss_map_for_ap(store, &peer_ap, at);
         for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
             if !peer_prof.controller_keyed || !peer_prof.ft || !same_profile(&profile, &peer_prof) {

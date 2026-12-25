@@ -54,6 +54,10 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 static bool sta_uses_ft(const char *iface, const char *mac);
 static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm);
 static void report_sta_pmk(const char *iface, const char *mac);
+static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
+			   const char *pmkid, int akmp, int expires);
+static void fetch_pmksa_on_demand(const char *ifname, const char *mac);
+static void ondemand_pmksa_forget(const char *iface, const char *mac);
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
@@ -87,6 +91,25 @@ static bool ifname_is_sae(const char *ifname)
 		return false;
 	for (int j = 0; j < g_sae_n; j++)
 		if (!strcmp(g_sae_ifnames[j], ifname))
+			return true;
+	return false;
+}
+
+/* BSS ifnames that use hostapd PMKSA caching (non-keyed OKC/FT or keyed FT).
+ * These get on-demand PMKSA fetches from the controller when a client
+ * probes/authenticates/associates before desired-state preprovisioning. */
+static char g_pmksa_ifnames[16][32];
+static int g_pmksa_n;
+struct ondemand_pmksa { char iface[32]; char mac[18]; char pmkid[33]; };
+static struct ondemand_pmksa g_ondemand_pmksa[128];
+static int g_ondemand_pmksa_n;
+
+static bool ifname_is_pmksa(const char *ifname)
+{
+	if (!ifname)
+		return false;
+	for (int j = 0; j < g_pmksa_n; j++)
+		if (!strcmp(g_pmksa_ifnames[j], ifname))
 			return true;
 	return false;
 }
@@ -340,11 +363,15 @@ static void run_pmksa(const char *resp)
 			keep[found] = true;
 			continue;
 		}
-		char cmd[512];
-		snprintf(cmd, sizeof(cmd),
-			 "/usr/sbin/hostapd_cli -i %s PMKSA_ADD %s %s %s %d %d 2>/dev/null",
-			 iface, cmac, pmkid, pmk, expires, akmp);
-		if (system(cmd) != 0) {
+		bool added = pmksa_add_ubus(iface, cmac, pmk, pmkid, akmp, expires);
+		if (!added) {
+			char cmd[512];
+			snprintf(cmd, sizeof(cmd),
+				 "/usr/sbin/hostapd_cli -i %s PMKSA_ADD %s %s %s %d %d 2>/dev/null",
+				 iface, cmac, pmkid, pmk, expires, akmp);
+			added = system(cmd) == 0;
+		}
+		if (!added) {
 			fprintf(stderr, "pmksa add %s on %s failed\n", cmac, iface);
 			continue;
 		}
@@ -653,6 +680,10 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			 * the controller reevaluates floorplan FT peers. */
 			assoc_schedule_post(ifname, addr);
 		}
+		if (ifname && addr && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
+			       !strcmp(method, "assoc"))) {
+			fetch_pmksa_on_demand(ifname, addr);
+		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
 			       !strcmp(method, "assoc"))) {
 			eapol_activate_iface(ifname);
@@ -661,6 +692,8 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 				      !strcmp(method, "sta-deauth") ||
 				      !strcmp(method, "sta_disassoc") ||
 				      !strcmp(method, "sta_deauth"))) {
+			if (addr)
+				ondemand_pmksa_forget(ifname, addr);
 			eapol_deactivate_if_idle(ifname);
 		}
 	}
@@ -1915,6 +1948,123 @@ static bool ubus_call_json(const char *iface, const char *method, const char *ma
 	return rc == 0 && n > 0;
 }
 
+static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
+			   const char *pmkid, int akmp, int expires)
+{
+	if (!g_ubus || !iface || !safe_ft_token(iface) || !mac || !pmk || !pmkid)
+		return false;
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", iface);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+		return false;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	blobmsg_add_string(&b, "pmk", pmk);
+	blobmsg_add_string(&b, "pmkid", pmkid);
+	blobmsg_add_u32(&b, "akmp", (uint32_t)akmp);
+	blobmsg_add_u32(&b, "expires", (uint32_t)expires);
+	int ret = ubus_invoke(g_ubus, id, "wifictl_pmksa_add", b.head, NULL, NULL, 100);
+	blob_buf_free(&b);
+	return ret == 0;
+}
+
+/* On-demand PMKSA lookup from the controller key service. Called on probe,
+ * auth and assoc so a roaming client gets the target-BSS PMKSA into hostapd
+ * even when desired-state preprovisioning has not arrived yet. */
+static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
+{
+	if (!g_cfg.controller_count || !ifname_is_pmksa(ifname) || !mac)
+		return;
+	unsigned int m[6];
+	char extra[2], cmac[18];
+	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	for (int j = 0; j < g_ondemand_pmksa_n; j++) {
+		if (!strcmp(g_ondemand_pmksa[j].iface, ifname) &&
+		    !strcasecmp(g_ondemand_pmksa[j].mac, cmac))
+			return;
+	}
+	char body[256];
+	int blen = snprintf(body, sizeof(body),
+			    "{\"mac\":\"%s\",\"iface\":\"%s\"}", cmac, ifname);
+	if (blen <= 0 || blen >= (int)sizeof(body))
+		return;
+	for (int c = 0; c < g_cfg.controller_count; c++) {
+		size_t rlen = 0;
+		char *resp = https_request(g_cfg.controllers[c], "POST",
+					   "/v1/agent/pmksa/get", body, (size_t)blen,
+					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+		if (!resp)
+			continue;
+		json_object *root = json_tokener_parse(resp);
+		free(resp);
+		if (!root)
+			continue;
+		json_object *pm = NULL;
+		bool ok = false;
+		if (json_object_object_get_ex(root, "pmksa", &pm) && pm &&
+		    json_object_get_type(pm) == json_type_object) {
+			const char *pmk = json_get_string(pm, "pmk");
+			const char *pmkid = json_get_string(pm, "pmkid");
+			const char *pif = json_get_string(pm, "iface");
+			json_object *o = NULL;
+			int akmp = 1, expires = 43200;
+			if (json_object_object_get_ex(pm, "akmp", &o) && o)
+				akmp = json_object_get_int(o);
+			if (json_object_object_get_ex(pm, "expires_s", &o) && o)
+				expires = json_object_get_int(o);
+			if (expires <= 0 || expires > 86400)
+				expires = 43200;
+			if (akmp <= 0)
+				akmp = 1;
+			bool hex_ok = pmk && strlen(pmk) == 64 &&
+				      pmkid && strlen(pmkid) == 32 &&
+				      (!pif || !strcmp(pif, ifname));
+			if (hex_ok) {
+				for (const char *p = pmk; *p; p++)
+					if (!isxdigit((unsigned char)*p)) hex_ok = false;
+				for (const char *p = pmkid; *p; p++)
+					if (!isxdigit((unsigned char)*p)) hex_ok = false;
+			}
+			if (hex_ok &&
+			    pmksa_add_ubus(ifname, cmac, pmk, pmkid, akmp, expires)) {
+				if (g_ondemand_pmksa_n < 128) {
+					struct ondemand_pmksa *e =
+						&g_ondemand_pmksa[g_ondemand_pmksa_n++];
+					snprintf(e->iface, sizeof(e->iface), "%s", ifname);
+					snprintf(e->mac, sizeof(e->mac), "%s", cmac);
+					snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
+				}
+				ok = true;
+			}
+		}
+		json_object_put(root);
+		if (ok)
+			break;
+	}
+}
+
+static void ondemand_pmksa_forget(const char *iface, const char *mac)
+{
+	if (!iface || !mac)
+		return;
+	for (int j = 0; j < g_ondemand_pmksa_n; ) {
+		if (!strcmp(g_ondemand_pmksa[j].iface, iface) &&
+		    !strcasecmp(g_ondemand_pmksa[j].mac, mac)) {
+			g_ondemand_pmksa[j] = g_ondemand_pmksa[--g_ondemand_pmksa_n];
+			continue;
+		}
+		j++;
+	}
+}
+
 static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t tklen,
 			  char *suite, size_t suitelen, char *aa, size_t aalen)
 {
@@ -3104,6 +3254,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	int nft = 0;
 	char sae_ifnames[16][32];
 	int nsae = 0;
+	char pmksa_ifnames[16][32];
+	int npmksa = 0;
 	char wait_ifnames[32][32];
 	int nwait = 0;
 
@@ -3185,6 +3337,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
 			snprintf(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), "%s", ifname);
 			nsae++;
+		}
+		if ((ft || (okc && !controller_keyed)) &&
+		    npmksa < (int)(sizeof(pmksa_ifnames) / sizeof(pmksa_ifnames[0]))) {
+			snprintf(pmksa_ifnames[npmksa], sizeof(pmksa_ifnames[npmksa]),
+				 "%s", ifname);
+			npmksa++;
 		}
 		if (fb && tm && safe_value(tm))
 			fprintf(fb, "%s %d %s %s %d %d\n", ifname, vlan, tm, sec,
@@ -3380,6 +3538,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	}
 	/* hostapd restarts on wifi reconf and loses all PMKSA cache entries. */
 	g_pmksa_applied_n = 0;
+	g_ondemand_pmksa_n = 0;
 	/* Wait briefly for the BSS netdevs to appear, then tell mt7915 which
 	 * BSSIDs are keyless/raw split-MAC. */
 	for (int t = 0; t < 50; t++) {
@@ -3412,6 +3571,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(g_sae_ifnames[g_sae_n], sizeof(g_sae_ifnames[g_sae_n]),
 				 "%s", sae_ifnames[j]);
 			g_sae_n++;
+		}
+	}
+	g_pmksa_n = 0;
+	for (int j = 0; j < npmksa; j++) {
+		if (g_pmksa_n < (int)(sizeof(g_pmksa_ifnames) / sizeof(g_pmksa_ifnames[0]))) {
+			snprintf(g_pmksa_ifnames[g_pmksa_n], sizeof(g_pmksa_ifnames[g_pmksa_n]),
+				 "%s", pmksa_ifnames[j]);
+			g_pmksa_n++;
 		}
 	}
 	/* 48 MACs max (32 GRE + 16 keyed) * 18 chars = 864 — size for the

@@ -972,7 +972,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     let okc = include_str!("../src/okc.rs");
     for marker in [
         "update_keyed_pmksa", "desired_pmksa", "akmp_for_keyed_ft",
-        "derive_pmkid", "prune(", "on_pmk_available",
+        "derive_pmkid", "prune(", "on_pmk_available", "pmksa_for_target",
     ] {
         assert!(okc.contains(marker), "OKC wiring missing: {marker}");
     }
@@ -980,7 +980,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
     for marker in [
         "\"/v1/agent/tk\"", "\"/v1/agent/xxkey\"", "assoc_ft",
         "update_keyed_pmksa", "invalidate_client_handshake_keep_pmk",
-        "\"pmksa\": crate::okc::desired_pmksa",
+        "\"pmksa\": crate::okc::desired_pmksa", "\"/v1/agent/pmksa/get\"",
     ] {
         assert!(api.contains(marker), "controller API FT/OKC marker missing: {marker}");
     }
@@ -992,14 +992,17 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "query_sta_key", "post_keyed_tk", "report_sta_pmk",
         "wifictl_sta_info", "wifictl_sta_pmk", "g_sae_ifnames",
         "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm)",
-        "desired_profile_hash",
+        "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
+        "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
+        "ondemand_pmksa_forget",
     ] {
         assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
     }
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
     for marker in [
         "wifictl_sta_key", "wifictl_sta_pmk", "wifictl_sta_info",
-        "wifictl_pmksa_del", "Derived PMK-R1 from controller PMKSA",
+        "wifictl_pmksa_del", "wifictl_pmksa_add",
+        "Derived PMK-R1 from controller PMKSA",
         "WPA_KEY_MGMT_FT", "wpa_auth_pmksa_remove",
     ] {
         assert!(patch.contains(marker), "hostapd controller-keyed FT hook missing: {marker}");
@@ -1017,10 +1020,14 @@ fn emulated_agent_raw_frame_roaming_tests_cover_ft_and_okc() {
         "emulated_keyed_ft_sae_roam_uses_reported_sae_pmk",
         "emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid",
         "emulated_non_keyed_ft_and_okc_roam",
+        "non_keyed_roam_for_mode",
+        "neighbor_key_distribution_is_limited_to_floorplan_neighbors",
+        "on_demand_pmksa_fetch_is_target_bound_and_under_5ms",
         "raw_uplink_eapol",
         "take_injected_eapol",
         "\"/v1/agent/tk\"",
         "\"/v1/agent/xxkey\"",
+        "\"/v1/agent/pmksa/get\"",
         "handle_raw_eapol_frame",
     ] {
         assert!(tests.contains(marker), "emulated roaming test marker missing: {marker}");

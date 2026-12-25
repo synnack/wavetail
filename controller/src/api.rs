@@ -1207,6 +1207,33 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
+        ("POST", "/v1/agent/pmksa/get") => {
+            // On-demand key service: target AP asks for the cached
+            // PMK/XXKey and target-BSSID PMKID when desired-state
+            // preprovisioning has not arrived yet (e.g. a client roamed to a
+            // non-neighbor AP or before the next desired poll).
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            #[derive(Deserialize)]
+            struct PmksaGetReq {
+                mac: String,
+                iface: String,
+            }
+            let req: PmksaGetReq = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            if crate::ha::parse_mac(&req.mac).is_err() {
+                return error_response("400 Bad Request", "invalid mac");
+            }
+            let now = now_ms();
+            let pmksa = crate::okc::pmksa_for_target(store, cn, &req.iface, &req.mac, now);
+            response(
+                "200 OK",
+                &serde_json::json!({"ok": true, "pmksa": pmksa}),
+            )
+        }
         ("POST", "/v1/pmk/get") => {
             if client_cn.is_none() {
                 return error_response("403 Forbidden", "client certificate required");

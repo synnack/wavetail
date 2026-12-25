@@ -64,6 +64,16 @@ fn set_profile(
     );
 }
 
+fn set_tunnel_mode(store: &StateStore, ap: &str, mode: &str) {
+    let key = StateKey::UserField {
+        client: format!("ap:{ap}"),
+        field: "profile:default_radio0".into(),
+    };
+    let mut v = store.get(&key, crate::now_ms()).expect("profile");
+    v["tunnel_mode"] = json!(mode);
+    store.set_local(key, v, None);
+}
+
 async fn call(store: &StateStore, cn: &str, method: &str, path: &str, body: &Value) -> Value {
     let b = body.to_string();
     let resp = crate::api::route(store, method, path, b.as_bytes(), false, Some(cn), None).await;
@@ -320,6 +330,7 @@ async fn keyed_ft_initial(
     let store = StateStore::new("roam-keyed-ft");
     set_profile(&store, AP1, enc, PASS, true, true, true);
     set_profile(&store, AP2, enc, PASS, true, true, true);
+    place_aps(&store);
     register_ap(&store, AP1, &BSSID1, true).await;
     register_ap(&store, AP2, &BSSID2, true).await;
     let _ = take_injected_eapol();
@@ -475,6 +486,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let store = StateStore::new("roam-keyed-ft-eap");
     set_profile(&store, AP1, "wpa2", "", true, true, true);
     set_profile(&store, AP2, "wpa2", "", true, true, true);
+    place_aps(&store);
     register_ap(&store, AP1, &BSSID1, true).await;
     register_ap(&store, AP2, &BSSID2, true).await;
     let _ = take_injected_eapol();
@@ -670,11 +682,12 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     assert_ne!(new_tk.tk, old_tk, "new target-BSS TK");
 }
 
-#[tokio::test]
-async fn emulated_non_keyed_ft_and_okc_roam() {
+async fn non_keyed_roam_for_mode(mode: &str) {
     let store = StateStore::new("roam-nonkeyed");
     set_profile(&store, AP1, "wpa2", "", true, true, false);
     set_profile(&store, AP2, "wpa2", "", true, true, false);
+    set_tunnel_mode(&store, AP1, mode);
+    set_tunnel_mode(&store, AP2, mode);
     place_aps(&store);
     register_ap(&store, AP1, &BSSID1, false).await;
     register_ap(&store, AP2, &BSSID2, false).await;
@@ -684,6 +697,10 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
     assert_eq!(p1["mobility_domain"], p2["mobility_domain"]);
     assert_eq!(p1["r0kh_id"], "ap1-w2v5");
     assert_eq!(p2["r0kh_id"], "ap2-w2v5");
+    assert_eq!(p1["tunnel_mode"], mode);
+    let want_ft_iface = if mode == "local_breakout" { "br-lan" } else { "br100" };
+    assert_eq!(p1["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
+    assert_eq!(p2["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
     assert!(p1["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(&BSSID2))));
     assert!(p2["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(&BSSID1))));
 
@@ -817,4 +834,240 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
         .unwrap_or_else(|| panic!("AP1 missing retargeted OKC PMKSA: {ap1:?}"));
     let want1 = rsn_pmkid(&pmk, &BSSID1, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
     assert_eq!(back["pmkid"], hex(&want1));
+}
+
+
+#[tokio::test]
+async fn emulated_non_keyed_ft_and_okc_roam() {
+    for mode in ["gre-plain", "vxlan", "local_breakout"] {
+        non_keyed_roam_for_mode(mode).await;
+    }
+}
+
+#[tokio::test]
+async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
+    let store = StateStore::new("roam-neighbors");
+    // Anchor ap1 has two radios serving the same SSID; ap2/ap3 are same-floor
+    // neighbors (<=20 m), ap5 is an adjacent-floor neighbor (<=10 m), ap4 is
+    // far (>20 m), and ap6 is a neighbor with a different SSID.
+    for ap in ["ap1", "ap2", "ap3", "ap4", "ap5", "ap6"] {
+        set_profile(&store, ap, "wpa2", "", true, true, false);
+    }
+    set_profile(&store, "ap1", "wpa2", "", true, true, false);
+    store.set_local(
+        StateKey::UserField {
+            client: "ap:ap1".into(),
+            field: "profile:default_radio1".into(),
+        },
+        json!({
+            "ifaces": "default_radio1",
+            "ifname": "w5v5",
+            "profile_name": SSID,
+            "ssid": SSID,
+            "encryption": "wpa2",
+            "key": "",
+            "ft": true,
+            "okc": true,
+            "controller_keyed": false,
+        }),
+        None,
+    );
+    let fp = crate::rf::Floorplan {
+        floor: "1".into(), site: "s".into(), holes: vec![], name: "1".into(),
+        width_m: 100.0, height_m: 100.0, image_svg: None, scale_m_per_unit: 1.0,
+        scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+        ap_placements: vec![
+            crate::rf::ApPlacement { ap: "ap1".into(), x: 5.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+            crate::rf::ApPlacement { ap: "ap2".into(), x: 15.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+            crate::rf::ApPlacement { ap: "ap3".into(), x: 5.0, y: 25.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+            crate::rf::ApPlacement { ap: "ap4".into(), x: 30.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+            crate::rf::ApPlacement { ap: "ap6".into(), x: 6.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+        ],
+        default_wall_profile: None,
+        default_wall_attenuation_db: 3.0,
+        floor_attenuation_db: 12.0,
+        z_m: Some(0.0),
+    };
+    crate::rf::save_floorplan(&store, &fp).unwrap();
+    // Second floor adjacent neighbor ap5 at (5,5), z=3.6m.
+    let fp2 = crate::rf::Floorplan {
+        floor: "2".into(), site: "s".into(), holes: vec![], name: "2".into(),
+        width_m: 100.0, height_m: 100.0, image_svg: None, scale_m_per_unit: 1.0,
+        scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+        ap_placements: vec![
+            crate::rf::ApPlacement { ap: "ap5".into(), x: 5.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
+        ],
+        default_wall_profile: None, default_wall_attenuation_db: 3.0,
+        floor_attenuation_db: 12.0, z_m: Some(3.6),
+    };
+    crate::rf::save_floorplan(&store, &fp2).unwrap();
+    // ap6 serves a different SSID.
+    let ap6_prof = StateKey::UserField {
+        client: "ap:ap6".into(),
+        field: "profile:default_radio0".into(),
+    };
+    let mut v = store.get(&ap6_prof, crate::now_ms()).unwrap();
+    v["ssid"] = json!("other-ssid");
+    v["profile_name"] = json!("other-ssid");
+    store.set_local(ap6_prof, v, None);
+    for (ap, ifname, mac) in [
+        ("ap1", "w2v5", "02:00:00:00:31:01"),
+        ("ap1", "w5v5", "02:00:00:00:31:02"),
+        ("ap2", "w2v5", "02:00:00:00:31:03"),
+        ("ap3", "w2v5", "02:00:00:00:31:04"),
+        ("ap4", "w2v5", "02:00:00:00:31:05"),
+        ("ap5", "w2v5", "02:00:00:00:31:06"),
+        ("ap6", "w2v5", "02:00:00:00:31:07"),
+    ] {
+        let body = json!([{ "ifname": ifname, "mac": mac }]);
+        call(&store, ap, "POST", "/v1/agent/bss", &body).await;
+    }
+    let pmk = [0x44u8; 32];
+    store.set_local(
+        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        json!({"pmk": hex(&pmk), "msk": ""}),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac_str(&CLIENT), field: "ap".into() },
+        json!("ap1"),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac_str(&CLIENT), field: "iface".into() },
+        json!("w2v5"),
+        None,
+    );
+    let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X as u32)).await;
+    assert_eq!(r["m1_sent"], false);
+    crate::okc::on_pmk_available(&store, &mac_str(&CLIENT), crate::now_ms());
+    let mut got: Vec<(String, String)> = Vec::new();
+    for ap in ["ap1", "ap2", "ap3", "ap4", "ap5", "ap6"] {
+        for e in desired_pmksa(&store, ap).await {
+            if e["mac"] == mac_str(&CLIENT) {
+                got.push((ap.to_string(), e["iface"].as_str().unwrap_or("").to_string()));
+            }
+        }
+    }
+    got.sort();
+    // 4 targets: ap2/ap3 (same-floor <=20m), ap5 (adjacent-floor <=10m),
+    // and ap1's second radio; ap4 (far) and ap6 (other SSID) get nothing.
+    assert_eq!(got.len(), 4, "exactly 4 neighbor BSSes get PMKSA: {got:?}");
+    assert_eq!(
+        got,
+        vec![
+            ("ap1".to_string(), "w5v5".to_string()),
+            ("ap2".to_string(), "w2v5".to_string()),
+            ("ap3".to_string(), "w2v5".to_string()),
+            ("ap5".to_string(), "w2v5".to_string()),
+        ]
+    );
+    assert!(desired_pmksa(&store, "ap4").await.is_empty(), "far AP gets no key");
+    assert!(desired_pmksa(&store, "ap6").await.is_empty(), "other SSID gets no key");
+    // Keyed FT preprovisioning uses the same floorplan-neighbor rule.
+    for ap in ["ap1", "ap2", "ap3", "ap4", "ap5"] {
+        for field in ["profile:default_radio0", "profile:default_radio1"] {
+            let key = StateKey::UserField {
+                client: format!("ap:{ap}"),
+                field: field.into(),
+            };
+            let Some(mut v) = store.get(&key, crate::now_ms()) else {
+                continue;
+            };
+            v["controller_keyed"] = json!(true);
+            store.set_local(key, v, None);
+        }
+    }
+    let (_, kt) = crate::ft::keyed_targets(&store, AP1, "w2v5", crate::now_ms()).unwrap();
+    let mut kaps: Vec<String> = kt.iter().map(|(ap, iface, _, _)| format!("{ap}/{iface}")).collect();
+    kaps.sort();
+    assert_eq!(kaps, vec!["ap1/w5v5", "ap2/w2v5", "ap3/w2v5", "ap5/w2v5"]);
+}
+
+#[tokio::test]
+async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
+    let store = StateStore::new("roam-ondemand");
+    set_profile(&store, AP1, "wpa2", "", false, true, false);
+    set_profile(&store, AP2, "wpa2", "", false, true, false);
+    place_aps(&store);
+    for (ap, bssid) in [(AP1, &BSSID1), (AP2, &BSSID2)] {
+        let body = json!([{ "ifname": IFACE, "mac": mac_str(bssid) }]);
+        call(&store, ap, "POST", "/v1/agent/bss", &body).await;
+    }
+    let pmk = [0x44u8; 32];
+    store.set_local(
+        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        json!({"pmk": hex(&pmk), "msk": ""}),
+        None,
+    );
+    // No desired-state preprovisioning for AP2: client roamed before the next
+    // desired poll. The target AP asks the controller key service directly.
+    assert!(desired_pmksa(&store, AP2).await.is_empty());
+    let body = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let t0 = std::time::Instant::now();
+    let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
+    let elapsed = t0.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(5),
+            "on-demand key lookup took {:?}, want <5ms", elapsed);
+    let pm = &resp["pmksa"];
+    assert_eq!(pm["pmk"], hex(&pmk));
+    let want = rsn_pmkid(&pmk, &BSSID2, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
+    assert_eq!(pm["pmkid"], hex(&want), "target-BSSID PMKID");
+    assert_eq!(pm["akmp"], WPA_KEY_MGMT_IEEE8021X);
+    // Unknown key returns null quickly rather than blocking/erroring.
+    let body_unknown = json!({ "mac": "02:00:00:00:00:99", "iface": IFACE });
+    let t0 = std::time::Instant::now();
+    let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body_unknown).await;
+    assert!(t0.elapsed() < std::time::Duration::from_millis(5));
+    assert!(resp["pmksa"].is_null());
+
+    // Controller-keyed FT-EAP target also gets XXKey PMKSA on demand (no
+    // neighbor preprovisioning needed), still <5ms.
+    let store2 = StateStore::new("roam-ondemand-ft");
+    set_profile(&store2, AP1, "wpa2", "", true, true, true);
+    set_profile(&store2, AP2, "wpa2", "", true, true, true);
+    place_aps(&store2);
+    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(&BSSID2) }]);
+    call(&store2, AP2, "POST", "/v1/agent/bss", &bss_body).await;
+    call(&store2, AP2, "POST", "/v1/agent/keyed", &bss_body).await;
+    let ft_pmk = [0x44u8; 32];
+    let xxkey = [0x77u8; 32];
+    let mut msk = ft_pmk.to_vec();
+    msk.extend_from_slice(&xxkey);
+    store2.set_local(
+        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        json!({"pmk": hex(&ft_pmk), "msk": hex(&msk)}),
+        None,
+    );
+    let body_ft = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let t0 = std::time::Instant::now();
+    let resp = call(&store2, AP2, "POST", "/v1/agent/pmksa/get", &body_ft).await;
+    let elapsed = t0.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(5),
+            "keyed FT on-demand lookup took {:?}, want <5ms", elapsed);
+    assert_eq!(resp["pmksa"]["pmk"], hex(&xxkey));
+    let want_ft = rsn_pmkid(&xxkey, &BSSID2, &CLIENT, WPA_KEY_MGMT_FT_IEEE8021X);
+    assert_eq!(resp["pmksa"]["pmkid"], hex(&want_ft));
+    assert_eq!(resp["pmksa"]["akmp"], WPA_KEY_MGMT_FT_IEEE8021X);
+
+    // Non-keyed FT target (plain-gre/vxlan/local_breakout) also gets the
+    // XXKey PMKSA on demand for hostapd's FT PMK-R1 fallback.
+    let store3 = StateStore::new("roam-ondemand-ft-nonkeyed");
+    set_profile(&store3, AP1, "wpa2", "", true, true, false);
+    set_profile(&store3, AP2, "wpa2", "", true, true, false);
+    set_tunnel_mode(&store3, AP1, "vxlan");
+    set_tunnel_mode(&store3, AP2, "vxlan");
+    place_aps(&store3);
+    call(&store3, AP2, "POST", "/v1/agent/bss", &bss_body).await;
+    store3.set_local(
+        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        json!({"pmk": hex(&ft_pmk), "msk": hex(&msk)}),
+        None,
+    );
+    let t0 = std::time::Instant::now();
+    let resp = call(&store3, AP2, "POST", "/v1/agent/pmksa/get", &body_ft).await;
+    assert!(t0.elapsed() < std::time::Duration::from_millis(5));
+    assert_eq!(resp["pmksa"]["pmk"], hex(&xxkey));
+    assert_eq!(resp["pmksa"]["pmkid"], hex(&want_ft));
+    assert_eq!(resp["pmksa"]["akmp"], WPA_KEY_MGMT_FT_IEEE8021X);
 }

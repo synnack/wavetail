@@ -378,6 +378,57 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
     }
 }
 
+/// On-demand key-service lookup for a target AP: derive the target-BSSID
+/// PMKSA from the controller's cached PMK/XXKey. Used when a client roams to
+/// an AP that was not preprovisioned through desired state.
+pub fn pmksa_for_target(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    client_s: &str,
+    at: u64,
+) -> Option<serde_json::Value> {
+    let client_mac = parse_mac(client_s)?;
+    let profile = crate::ft::profile_for(store, ap_cn, iface, at)?;
+    let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
+    if profile.ft || (profile.controller_keyed && profile.ft) {
+        let xxkey = lookup_xxkey(
+            store,
+            client_s,
+            &profile.ssid,
+            &profile.encryption,
+            &profile.key,
+            at,
+        )?;
+        let akmp = akmp_for_keyed_ft(&profile.encryption);
+        let pmkid = derive_pmkid(&xxkey, &bssid, &client_mac, akmp);
+        return Some(serde_json::json!({
+            "iface": iface,
+            "mac": client_s,
+            "pmk": hex_encode(&xxkey),
+            "pmkid": hex_encode(&pmkid),
+            "akmp": akmp,
+            "expires_s": PMKSA_EXPIRES_S,
+            "source_ap": ap_cn,
+        }));
+    }
+    if profile.okc && !profile.controller_keyed && is_enterprise(&profile.encryption) {
+        let pmk = lookup_pmk(store, client_s, &profile.ssid, at)?;
+        let akmp = akmp_for_encryption(&profile.encryption);
+        let pmkid = derive_pmkid(&pmk, &bssid, &client_mac, akmp);
+        return Some(serde_json::json!({
+            "iface": iface,
+            "mac": client_s,
+            "pmk": hex_encode(&pmk),
+            "pmkid": hex_encode(&pmkid),
+            "akmp": akmp,
+            "expires_s": PMKSA_EXPIRES_S,
+            "source_ap": ap_cn,
+        }));
+    }
+    None
+}
+
 /// Build the desired-state `pmksa` array for one AP.
 pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
@@ -600,6 +651,8 @@ mod tests {
         profile(&s, "ap2", "w2v5", "ssid", "wpa2", true, true);
         bss(&s, "ap1", "w2v5", "02:00:00:00:07:01");
         bss(&s, "ap2", "w2v5", "02:00:00:00:07:02");
+        place(&s, "ap1", 1.0, 1.0);
+        place(&s, "ap2", 2.0, 1.0);
         let now = crate::now_ms();
         s.set_local(
             StateKey::UserField { client: client.into(), field: "ap".into() },
