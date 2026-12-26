@@ -31,6 +31,11 @@ unicode-ident — (MIT OR Apache-2.0) AND Unicode-3.0.
 
 subtle — BSD-3-Clause.
 
+Huginn-Muninn fingerprint datasets — MIT License, Copyright (c) Ringmast4r.
+  https://github.com/Ringmast4r/Huginn-Muninn
+  Sparse checkout on controllers: Combinations, Satori DHCP/DHCPv6,
+  AppleDB device identifiers and DHCPv6 enterprise identifiers.
+
 --- AP packages (dynamically linked at runtime) ------------------------
 
 OpenSSL 3 (libssl, libcrypto) — Apache License 2.0.

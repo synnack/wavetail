@@ -884,7 +884,7 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
             s("vendor").unwrap_or_else(|| "-".into()),
             {
                 let ty = s("device_type").unwrap_or_else(|| "-".into());
-                match s("device_model") {
+                match s("device_model_name").or_else(|| s("device_model")) {
                     Some(m) => format!("{ty} ({m})"),
                     None => ty,
                 }
@@ -2469,6 +2469,7 @@ ap "ap1" {
             "vendor": "Apple, Inc.",
             "device_type": "phone",
             "device_model": "iPhone15,2",
+            "device_model_name": "iPhone 14 Pro",
             "fingerprints": {
                 "dhcpv4": {"option55": [1, 3, 6], "vendor_class": "android-dhcp-14"},
                 "mdns": {"models": ["iPhone15,2"]}
@@ -2489,7 +2490,7 @@ ap "ap1" {
         assert!(hidden.contains("10.0.100.10"), "{hidden}");
         assert!(hidden.contains("250"), "{hidden}");
         assert!(hidden.contains("Apple, Inc."), "{hidden}");
-        assert!(hidden.contains("phone (iPhone15,2)"), "{hidden}");
+        assert!(hidden.contains("phone (iPhone 14 Pro)"), "{hidden}");
         assert!(hidden.contains("55=1,3,6 60=android-dhcp-14"), "{hidden}");
         assert!(hidden.contains("okc"), "{hidden}");
         assert!(hidden.contains("45"), "{hidden}");

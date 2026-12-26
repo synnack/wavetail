@@ -223,7 +223,8 @@ const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#a
 // cells stay consistent.
 function fmtDevice(u) {
   const ty = u.device_type || '-';
-  return u.device_model ? ty + ' (' + u.device_model + ')' : ty;
+  const model = u.device_model_name || u.device_model;
+  return model ? ty + ' (' + model + ')' : ty;
 }
 
 function fmtBandChan(band, channel, widthMhz) {
@@ -716,7 +717,8 @@ async function renderSta(mac) {
       mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: fmtBandChan(u.band, u.channel, u.channel_width_mhz),
       vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
-      vendor: u.vendor, device_type: u.device_type, device_model: u.device_model,
+      vendor: u.vendor, device_vendor: u.device_vendor,
+      device_type: u.device_type, device_model: u.device_model, device_model_name: u.device_model_name,
       device_os: u.device_os, device_db: u.device_db,
       device_confidence: u.device_confidence,
       device_conflicts: (u.device_conflicts && u.device_conflicts.length) ? u.device_conflicts.join('; ') : null,

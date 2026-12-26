@@ -519,6 +519,9 @@ pub struct DhcpV4Message {
     pub client_id_type: Option<u8>,
     /// Option 57 maximum DHCP message size.
     pub max_msg_size: Option<u16>,
+    /// Option codes in wire order (including pad and end marker), used for
+    /// Huginn-Muninn / Satori DHCP option-order signatures.
+    pub option_order: Vec<u8>,
 }
 
 pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
@@ -555,9 +558,11 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     let mut hostname = None;
     let mut client_id_type = None;
     let mut max_msg_size = None;
+    let mut option_order = Vec::new();
     let mut off = 240;
     while off < bootp.len() {
         let code = bootp[off];
+        if option_order.len() < 128 { option_order.push(code); }
         if code == 255 {
             break;
         }
@@ -596,6 +601,7 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
         hostname,
         client_id_type,
         max_msg_size,
+        option_order,
     })
 }
 
@@ -634,6 +640,8 @@ pub struct DhcpV6Message {
     pub vendor_class: Option<(u32, Vec<u8>)>,
     /// Option 39 Client FQDN (best-effort text).
     pub fqdn: Option<String>,
+    /// Option codes in wire order (for Huginn-Muninn / Satori DHCPv6 signatures).
+    pub option_order: Vec<u16>,
     /// Server reported NoAddrsAvail (status code 2), top-level or inside
     /// IA_NA/IA_PD.
     pub no_addrs_avail: bool,
@@ -681,6 +689,7 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
     let mut user_class = None;
     let mut vendor_class = None;
     let mut fqdn = None;
+    let mut option_order = Vec::new();
     let mut no_addrs_avail = false;
     let mut off = 4;
     while off + 4 <= msg.len() {
@@ -689,6 +698,7 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
         if off + 4 + len > msg.len() {
             break;
         }
+        if option_order.len() < 64 { option_order.push(code); }
         let opt = &msg[off + 4..off + 4 + len];
         match code {
             1 => {
@@ -727,7 +737,7 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
         }
         off += 4 + len;
     }
-    Some(DhcpV6Message { msg_type, xid, client_id, duid_type, oro, user_class, vendor_class, fqdn, no_addrs_avail })
+    Some(DhcpV6Message { msg_type, xid, client_id, duid_type, oro, user_class, vendor_class, fqdn, option_order, no_addrs_avail })
 }
 
 // ---------------------------------------------------------------------------
