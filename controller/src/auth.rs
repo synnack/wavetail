@@ -1,13 +1,16 @@
-//! Web UI authentication primitives: local break-glass accounts with PBKDF2
-//! password hashes, HMAC-signed stateless sessions, CSRF tokens and RBAC.
+//! Web UI authentication primitives: local break-glass accounts with
+//! Argon2id password hashes (legacy PBKDF2 hashes accepted for verification),
+//! HMAC-signed stateless sessions, CSRF tokens and RBAC.
 
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use ring::constant_time::verify_slices_are_equal;
 use ring::hmac;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -78,7 +81,9 @@ pub struct Session {
 }
 
 pub struct AuthState {
-    users: RwLock<HashMap<String, User>>,
+    /// Immutable snapshot replaced wholesale on config reload. The read lock
+    /// only protects the Arc swap, never password hashing.
+    users: RwLock<Arc<HashMap<String, User>>>,
     secret: Vec<u8>,
     pub session_ttl_ms: u64,
 }
@@ -104,17 +109,19 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 
 const PBKDF2_ITERATIONS: u32 = 100_000;
 
+/// Hash a password with Argon2id (PHC string format).
 pub fn hash_password(password: &str) -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut salt = [0u8; 16];
     rng.fill(&mut salt).map_err(|_| "rng failed")?;
-    let mut out = [0u8; 32];
-    let iters = NonZeroU32::new(PBKDF2_ITERATIONS).unwrap();
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password.as_bytes(), &mut out);
-    Ok(format!("pbkdf2-sha256${PBKDF2_ITERATIONS}${}${}", hex_encode(&salt), hex_encode(&out)))
+    let salt = SaltString::encode_b64(&salt).map_err(|e| format!("salt: {e}"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("password hash: {e}"))
 }
 
-pub fn verify_password(password: &str, encoded: &str) -> bool {
+fn verify_pbkdf2(password: &str, encoded: &str) -> bool {
     let parts: Vec<&str> = encoded.split('$').collect();
     if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
     let Ok(iters) = parts[1].parse::<u32>() else { return false };
@@ -126,6 +133,41 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
     verify_slices_are_equal(&got, &expected).is_ok()
 }
 
+/// Verify Argon2id (and legacy PBKDF2) password hashes.
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    if encoded.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(encoded) else { return false; };
+        Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok()
+    } else if encoded.starts_with("pbkdf2-sha256$") {
+        verify_pbkdf2(password, encoded)
+    } else {
+        false
+    }
+}
+
+/// Config validation helper: accept Argon2 PHC hashes and legacy PBKDF2.
+pub fn valid_password_hash(encoded: &str) -> bool {
+    if encoded.starts_with("$argon2") {
+        PasswordHash::new(encoded).is_ok()
+    } else if encoded.starts_with("pbkdf2-sha256$") {
+        encoded.split('$').count() == 4
+    } else {
+        false
+    }
+}
+
+/// Verify a bearer API key. Plaintext keys are compared in constant time
+/// without any KDF; legacy hashed API keys remain accepted.
+pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> bool {
+    if !key.key.is_empty() {
+        verify_slices_are_equal(secret.as_bytes(), key.key.as_bytes()).is_ok()
+    } else if let Some(h) = key.key_hash.as_deref().filter(|h| !h.is_empty()) {
+        verify_password(secret, h)
+    } else {
+        false
+    }
+}
+
 pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("users file {}: {e}", path.display()))?;
     let parsed: UsersFile = toml::from_str(&text).map_err(|e| format!("users file parse: {e}"))?;
@@ -134,8 +176,8 @@ pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
             return Err(format!("invalid username '{}'", u.username));
         }
         Role::parse(&u.role)?;
-        if !u.password_hash.starts_with("pbkdf2-sha256$") {
-            return Err(format!("user '{}': password_hash must be pbkdf2-sha256$...", u.username));
+        if !valid_password_hash(&u.password_hash) {
+            return Err(format!("user '{}': password_hash must be argon2id or legacy pbkdf2-sha256", u.username));
         }
     }
     Ok(parsed.users)
@@ -147,7 +189,7 @@ impl AuthState {
             return Err("session_secret must be at least 32 bytes".into());
         }
         let map = Self::build_user_map(users)?;
-        Ok(Self { users: RwLock::new(map), secret, session_ttl_ms })
+        Ok(Self { users: RwLock::new(Arc::new(map)), secret, session_ttl_ms })
     }
 
     fn build_user_map(users: Vec<User>) -> Result<HashMap<String, User>, String> {
@@ -157,8 +199,8 @@ impl AuthState {
                 return Err(format!("invalid username '{}'", u.username));
             }
             Role::parse(&u.role)?;
-            if !u.password_hash.starts_with("pbkdf2-sha256$") {
-                return Err(format!("user '{}': password_hash must be pbkdf2-sha256$...", u.username));
+            if !valid_password_hash(&u.password_hash) {
+                return Err(format!("user '{}': password_hash must be argon2id or legacy pbkdf2-sha256", u.username));
             }
             if map.insert(u.username.clone(), u).is_some() {
                 return Err("duplicate UI username".into());
@@ -169,7 +211,7 @@ impl AuthState {
 
     pub fn replace_users(&self, users: Vec<User>) -> Result<(), String> {
         let map = Self::build_user_map(users)?;
-        *self.users.write().unwrap() = map;
+        *self.users.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
         Ok(())
     }
 
@@ -184,12 +226,17 @@ impl AuthState {
     }
 
     pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthUser> {
-        let users = self.users.read().unwrap();
+        // Snapshot the immutable user map under a very short read lock, then
+        // run the memory-hard KDF completely outside any lock.
+        let users = self.users.read().unwrap_or_else(|e| e.into_inner()).clone();
         let user = users.get(username)?;
         if user.disabled { return None; }
-        if !verify_password(password, &user.password_hash) { return None; }
-        let role = Role::parse(&user.role).ok()?;
-        Some(AuthUser { username: user.username.clone(), role })
+        let hash = user.password_hash.clone();
+        let role_s = user.role.clone();
+        let username = user.username.clone();
+        if !verify_password(password, &hash) { return None; }
+        let role = Role::parse(&role_s).ok()?;
+        Some(AuthUser { username, role })
     }
 
     fn sign(&self, data: &str) -> String {
@@ -251,9 +298,44 @@ mod tests {
     #[test]
     fn password_hash_verifies_and_rejects_wrong_password() {
         let h = hash_password("secret").unwrap();
+        assert!(h.starts_with("$argon2id$"), "{h}");
         assert!(verify_password("secret", &h));
         assert!(!verify_password("wrong", &h));
         assert!(!verify_password("secret", "plaintext"));
+        assert!(valid_password_hash(&h));
+        // Legacy PBKDF2 hashes remain verifiable.
+        let salt = [7u8; 16];
+        let mut out = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(100_000).unwrap(),
+            &salt,
+            b"legacy",
+            &mut out,
+        );
+        let legacy = format!("pbkdf2-sha256$100000${}${}", hex_encode(&salt), hex_encode(&out));
+        assert!(verify_password("legacy", &legacy));
+        assert!(!verify_password("wrong", &legacy));
+        assert!(valid_password_hash(&legacy));
+    }
+
+    #[test]
+    fn api_key_plaintext_and_legacy_hash_verify() {
+        let plain = crate::fleet::ApiKeyConfig {
+            key: "wfk-plain-token".into(),
+            key_hash: None,
+            role: "viewer".into(),
+        };
+        assert!(verify_api_key_secret("wfk-plain-token", &plain));
+        assert!(!verify_api_key_secret("wrong", &plain));
+        let h = hash_password("legacy-secret").unwrap();
+        let legacy = crate::fleet::ApiKeyConfig {
+            key: String::new(),
+            key_hash: Some(h),
+            role: "viewer".into(),
+        };
+        assert!(verify_api_key_secret("legacy-secret", &legacy));
+        assert!(!verify_api_key_secret("wrong", &legacy));
     }
 
     #[test]

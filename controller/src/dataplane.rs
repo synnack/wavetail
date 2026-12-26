@@ -81,25 +81,17 @@ pub(crate) struct Shared {
     pub(crate) client_ifaces: RwLock<FastMap<[u8; 6], String>>,
     /// split-MAC gre interface name -> ifindex (gre-* not enslaved to br100).
     pub(crate) active_ifaces: Arc<RwLock<FastMap<String, i32>>>,
-    /// Cumulative plaintext octets per client: (uplink in, downlink out).
-    /// Read by the keyed-BSS accounting sweeps (delta against the session
-    /// baseline stored in state); cumulative-since-boot semantics.
-    pub(crate) octets: std::sync::Mutex<FastMap<[u8; 6], (u64, u64)>>,
     pub(crate) iface_gen: AtomicU64,
     pub(crate) log_count: AtomicU64,
 }
 
 /// Cumulative (in, out) octet counters for one client.
 pub fn octets_for(client: &[u8; 6]) -> (u64, u64) {
-    OCTETS
-        .get_or_init(|| std::sync::Mutex::new(FastMap::default()))
-        .lock()
-        .map(|m| {
-            m.get(client)
-                .map(|a| (a.0.load(Ordering::Relaxed), a.1.load(Ordering::Relaxed)))
-                .unwrap_or((0, 0))
-        })
-        .unwrap_or((0, 0))
+    let Some(map) = OCTETS.get() else { return (0, 0); };
+    match map.get(client) {
+        Some(pair) => (pair.0.load(Ordering::Relaxed), pair.1.load(Ordering::Relaxed)),
+        None => (0, 0),
+    }
 }
 
 type OctetPair = Arc<(AtomicU64, AtomicU64)>;
@@ -120,34 +112,31 @@ fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
                 return;
             }
         }
-        let pair = match OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default())).lock() {
-            Ok(mut m) => m
-                .entry(*client)
-                .or_insert_with(|| Arc::new((AtomicU64::new(0), AtomicU64::new(0))))
-                .clone(),
-            Err(_) => return,
-        };
+        let map = OCTETS.get_or_init(dashmap::DashMap::new);
+        let pair = map
+            .entry(*client)
+            .or_insert_with(|| Arc::new((AtomicU64::new(0), AtomicU64::new(0))))
+            .clone();
         let counter = if inbound { &pair.0 } else { &pair.1 };
         counter.fetch_add(bytes as u64, Ordering::Relaxed);
         cache[slot] = Some((*client, pair));
     });
 }
 
-static OCTETS: std::sync::OnceLock<std::sync::Mutex<FastMap<[u8; 6], OctetPair>>> =
+static OCTETS: std::sync::OnceLock<dashmap::DashMap<[u8; 6], OctetPair>> =
     std::sync::OnceLock::new();
 
 /// Atomically take and zero this process's octet counters for flushing to the
 /// controller (worker processes flush periodically; the control process uses
 /// [`octets_apply`] to merge deltas).
 pub(crate) fn octets_take() -> Vec<([u8; 6], (u64, u64))> {
-    let map = OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default()));
-    let Ok(guard) = map.lock() else { return Vec::new() };
-    let mut out = Vec::with_capacity(guard.len());
-    for (mac, pair) in guard.iter() {
-        let inp = pair.0.swap(0, Ordering::Relaxed);
-        let outp = pair.1.swap(0, Ordering::Relaxed);
+    let map = OCTETS.get_or_init(dashmap::DashMap::new);
+    let mut out = Vec::with_capacity(map.len());
+    for entry in map.iter() {
+        let inp = entry.value().0.swap(0, Ordering::Relaxed);
+        let outp = entry.value().1.swap(0, Ordering::Relaxed);
         if inp != 0 || outp != 0 {
-            out.push((*mac, (inp, outp)));
+            out.push((*entry.key(), (inp, outp)));
         }
     }
     out
@@ -155,10 +144,9 @@ pub(crate) fn octets_take() -> Vec<([u8; 6], (u64, u64))> {
 
 /// Merge worker octet deltas into this process's counters.
 pub(crate) fn octets_apply(entries: &[([u8; 6], (u64, u64))]) {
-    let map = OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default()));
-    let Ok(mut guard) = map.lock() else { return };
+    let map = OCTETS.get_or_init(dashmap::DashMap::new);
     for (mac, (inp, outp)) in entries {
-        let pair = guard
+        let pair = map
             .entry(*mac)
             .or_insert_with(|| Arc::new((AtomicU64::new(0), AtomicU64::new(0))));
         pair.0.fetch_add(*inp, Ordering::Relaxed);
@@ -917,7 +905,6 @@ pub fn spawn(store: Arc<StateStore>) {
         store,
         client_ifaces: RwLock::new(FastMap::default()),
         active_ifaces: Arc::new(RwLock::new(FastMap::default())),
-        octets: std::sync::Mutex::new(FastMap::default()),
         iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
     });
@@ -1478,7 +1465,6 @@ mod tests {
             store: store.clone(),
             client_ifaces: RwLock::new(client_ifaces),
             active_ifaces: Arc::new(RwLock::new(active_ifaces)),
-            octets: std::sync::Mutex::new(FastMap::default()),
             iface_gen: AtomicU64::new(0),
             log_count: AtomicU64::new(0),
         };

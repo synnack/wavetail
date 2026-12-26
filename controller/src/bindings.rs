@@ -845,7 +845,7 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(include_str!("bin/wifictl-ui.rs").contains("RemoteController::new"),
             "wifictl-ui must talk to controller over mTLS");
     let auth = include_str!("../src/auth.rs");
-    for marker in ["pbkdf2", "HMAC_SHA256", "wifictl_session", "Role::Admin"] {
+    for marker in ["argon2", "pbkdf2", "HMAC_SHA256", "wifictl_session", "Role::Admin"] {
         assert!(auth.contains(marker), "UI auth/RBAC primitive missing: {marker}");
     }
     assert!(include_str!("../src/oidc.rs").contains("OidcClient"), "OIDC login support missing");

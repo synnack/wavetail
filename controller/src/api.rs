@@ -1969,14 +1969,14 @@ fn api_bearer(headers: &[(String, String)]) -> Option<String> {
 }
 
 /// Authenticate a bearer API key against the active fleet config. Returns
-/// `(name, role)` on success. Verification is PBKDF2 (same scheme as UI
-/// passwords); keys are small in number and requests infrequent.
+/// `(name, role)` on success. Plaintext keys compare directly (constant-time,
+/// no KDF); legacy hashed keys remain accepted.
 fn api_key_auth(cfg: &ConfigManager, headers: &[(String, String)]) -> Option<(String, crate::auth::Role)> {
     let secret = api_bearer(headers)?;
     let text = cfg.active_text()?;
     let fleet = crate::fleet::parse_kdl(&text).ok()?;
     for (name, k) in &fleet.api_keys {
-        if crate::auth::verify_password(&secret, &k.key_hash) {
+        if crate::auth::verify_api_key_secret(&secret, k) {
             let role = crate::auth::Role::parse(&k.role).ok()?;
             return Some((name.clone(), role));
         }

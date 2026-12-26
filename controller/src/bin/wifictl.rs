@@ -125,7 +125,7 @@ const AP_PROPS: &[&str] = &[
     "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
-const API_KEY_PROPS: &[&str] = &["key-hash", "role", "key"];
+const API_KEY_PROPS: &[&str] = &["key", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
@@ -738,7 +738,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "site" => "Site-wide settings",
                 "syslog" => "Remote syslog-TLS forwarding (enabled, host, port, ca, cert, key, facility)",
                 "ui-user" => "Browser UI user account (password-hash, role, disabled)",
-                "api-key" => "Bearer API key for automation/MCP (key-hash, role; `key <secret>` hashes)",
+                "api-key" => "Bearer API key for automation/MCP (key plaintext, role)",
                 "ssid-profile" => "SSID/security/VLAN/tunnel profile",
                 "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
                 "vlan" => "VLAN forwarding/tunnel/VNI/subnet configuration",
@@ -749,8 +749,8 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
         }
         // Properties under a root or AP/AP-group radio
         return match opt {
-            "password" => "Set the UI user's password (hashed locally into password-hash)",
-            "password-hash" => "PBKDF2-SHA256 password hash (pbkdf2-sha256$iterations$salt$hash)",
+            "password" => "Set the UI user's password (Argon2id-hashed locally into password-hash)",
+            "password-hash" => "Argon2id password hash (legacy pbkdf2-sha256 accepted)",
             "role" => "UI role: viewer, operator or admin",
             "disabled" => "Disable this UI user account",
             "enabled" => "Enable/disable this feature",
@@ -1419,8 +1419,8 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             if rest.len() < 2 {
                 return Err("usage: set <path...> <value>".into());
             }
-            // `set ui-user <name> password <plaintext>` hashes locally so the
-            // fleet config only ever contains a PBKDF2 hash.
+            // `set ui-user <name> password <plaintext>` hashes locally with
+            // Argon2id so the fleet config never contains the password.
             if rest.len() >= 4 && rest[0] == "ui-user" && rest[2] == "password" {
                 let password = rest[3..].join(" ");
                 let hash = wifictl_core::auth::hash_password(&password)?;
@@ -1428,14 +1428,13 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
                 return Ok(CommandOutput::plain("password hash set\n"));
             }
-            // `set api-key <name> key <secret>` hashes locally: the config
-            // stores the PBKDF2 hash, the secret is printed once here.
+            // `set api-key <name> key <secret>` stores the token in plaintext
+            // in the fleet config; it is used directly on every API request.
             if rest.len() >= 4 && rest[0] == "api-key" && rest[2] == "key" {
                 let secret = rest[3..].join(" ");
-                let hash = wifictl_core::auth::hash_password(&secret)?;
-                let path = format!("api-key.{}.key-hash", rest[1]);
-                api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": hash}))).await?;
-                return Ok(CommandOutput::plain("key hash set\n"));
+                let path = format!("api-key.{}.key", rest[1]);
+                api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": secret}))).await?;
+                return Ok(CommandOutput::plain("api key set\n"));
             }
             let (path, value) = set_path_and_value(&rest)
                 .ok_or("usage: set <path...> <value>")?;

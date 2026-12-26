@@ -161,7 +161,7 @@ pub fn verify_api_key(store: &crate::StateStore, secret: &str) -> Option<(String
         .to_string();
     let fleet = crate::fleet::parse_kdl(&text).ok()?;
     for (name, k) in &fleet.api_keys {
-        if crate::auth::verify_password(secret, &k.key_hash) {
+        if crate::auth::verify_api_key_secret(secret, k) {
             let role = crate::auth::Role::parse(&k.role).ok()?;
             return Some((name.clone(), role));
         }
@@ -299,8 +299,7 @@ mod tests {
     #[test]
     fn api_key_verification_against_store() {
         let store = crate::StateStore::new("mcp-key-test");
-        let hash = crate::auth::hash_password("wfk-secret").unwrap();
-        let kdl = format!("site \"s\" {{\n}}\napi-key \"mcp\" {{\n    key-hash \"{hash}\"\n    role \"viewer\"\n}}\n");
+        let kdl = "site \"s\" {\n}\napi-key \"mcp\" {\n    key \"wfk-secret\"\n    role \"viewer\"\n}\n".to_string();
         store.set_local(
             crate::StateKey::UserField { client: "fleet".into(), field: "active".into() },
             serde_json::json!(kdl), None,

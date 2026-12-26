@@ -39,7 +39,7 @@ pub struct Site {
 }
 
 /// Browser UI account stored in fleet.kdl (settable via wifictl). The
-/// password is stored only as a PBKDF2 hash, never plaintext.
+/// password is stored as an Argon2id hash (legacy PBKDF2 accepted), never plaintext.
 #[derive(Debug, Clone)]
 pub struct SyslogConfig {
     pub enabled: bool,
@@ -59,11 +59,14 @@ pub struct UiUserConfig {
 }
 
 /// Bearer API key for automation/MCP clients, stored in fleet.kdl. The
-/// secret is stored only as a PBKDF2 hash, never plaintext; the role gates
+/// secret is a plaintext long-lived bearer token in fleet.kdl (legacy key-hash entries remain accepted); the role gates
 /// the key to read-only (viewer) or read-write (operator) API access.
 #[derive(Debug, Clone)]
 pub struct ApiKeyConfig {
-    pub key_hash: String,
+    /// Plaintext bearer token stored in fleet.kdl (used directly per request).
+    pub key: String,
+    /// Legacy PBKDF2-hashed key, accepted for existing deployments.
+    pub key_hash: Option<String>,
     pub role: String,
 }
 
@@ -1243,17 +1246,18 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     }
     for node in root_api_key_nodes {
         let name = node_arg_string(node, 0).ok_or("api-key missing name argument")?;
-        let key_hash = node_field_string(node, &["key-hash"]).unwrap_or_default();
+        let key = node_field_string(node, &["key"]).unwrap_or_default();
+        let key_hash = node_field_string(node, &["key-hash"]).filter(|h| !h.is_empty());
         let role = node_field_string(node, &["role"]).unwrap_or_else(|| "viewer".into());
         if let Some(children) = node.children() {
             for child in children.nodes() {
                 match child.name().value() {
-                    "key-hash" | "role" => {}
+                    "key" | "key-hash" | "role" => {}
                     other => return Err(format!("api-key '{name}': unknown child node '{other}'")),
                 }
             }
         }
-        if api_keys.insert(name.clone(), ApiKeyConfig { key_hash, role }).is_some() {
+        if api_keys.insert(name.clone(), ApiKeyConfig { key, key_hash, role }).is_some() {
             return Err(format!("duplicate api-key '{name}'"));
         }
     }
@@ -1379,7 +1383,11 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("api-key");
             n.push(KdlEntry::new(KdlValue::from(name.as_str())));
             let mut kc = KdlDocument::new();
-            push_stmt_str(&mut kc, "key-hash", &k.key_hash);
+            if !k.key.is_empty() {
+                push_stmt_str(&mut kc, "key", &k.key);
+            } else if let Some(h) = &k.key_hash {
+                push_stmt_str(&mut kc, "key-hash", h);
+            }
             push_stmt_str(&mut kc, "role", &k.role);
             n.set_children(kc);
             children.nodes_mut().push(n);
@@ -2146,7 +2154,7 @@ ap "test-ap" {
 }
 api-keys {
     api-key "mcp" {
-        key-hash "pbkdf2-sha256$100000$aa$bb"
+        key "plain-secret-token"
         role "operator"
     }
 }
@@ -2156,13 +2164,16 @@ api-key "probe" {
 }
 "#;
         let fleet = parse_kdl(kdl).unwrap();
+        assert_eq!(fleet.api_keys["mcp"].key, "plain-secret-token");
         assert_eq!(fleet.api_keys["mcp"].role, "operator");
+        assert_eq!(fleet.api_keys["probe"].key_hash.as_deref(), Some("pbkdf2-sha256$100000$cc$dd"));
         assert_eq!(fleet.api_keys["probe"].role, "viewer");
         let out = render_kdl(&fleet).unwrap();
         let reparsed = parse_kdl(&out).unwrap();
-        assert_eq!(reparsed.api_keys["mcp"].key_hash, "pbkdf2-sha256$100000$aa$bb");
+        assert_eq!(reparsed.api_keys["mcp"].key, "plain-secret-token");
+        assert_eq!(reparsed.api_keys["probe"].key_hash.as_deref(), Some("pbkdf2-sha256$100000$cc$dd"));
         assert_eq!(reparsed.api_keys["probe"].role, "viewer");
-        // Validation: bad role and malformed hash are rejected.
+        // Validation: bad role and malformed legacy hash are rejected.
         let bad_role = kdl.replace("role \"operator\"", "role \"admin\"");
         assert!(crate::config::validate_fleet(&parse_kdl(&bad_role).unwrap()).is_err());
         let bad_hash = kdl.replace("pbkdf2-sha256$100000$cc$dd", "secret");

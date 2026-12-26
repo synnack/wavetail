@@ -169,8 +169,8 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if !["viewer", "operator", "admin"].contains(&u.role.as_str()) {
             return Err(format!("ui-user '{name}': invalid role '{}'", u.role));
         }
-        if !u.password_hash.starts_with("pbkdf2-sha256$") || u.password_hash.split('$').count() != 4 {
-            return Err(format!("ui-user '{name}': password-hash must be a pbkdf2-sha256$... hash"));
+        if !crate::auth::valid_password_hash(&u.password_hash) {
+            return Err(format!("ui-user '{name}': password-hash must be argon2id or legacy pbkdf2-sha256"));
         }
     }
     for (name, k) in &fleet.api_keys {
@@ -180,8 +180,15 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if !["viewer", "operator"].contains(&k.role.as_str()) {
             return Err(format!("api-key '{name}': role must be viewer or operator, not '{}'", k.role));
         }
-        if !k.key_hash.starts_with("pbkdf2-sha256$") || k.key_hash.split('$').count() != 4 {
-            return Err(format!("api-key '{name}': key-hash must be a pbkdf2-sha256$... hash"));
+        let has_key = !k.key.trim().is_empty();
+        let legacy = k.key_hash.as_deref().filter(|h| !h.is_empty());
+        if !has_key && legacy.is_none() {
+            return Err(format!("api-key '{name}': key is required"));
+        }
+        if let Some(h) = legacy {
+            if !crate::auth::valid_password_hash(h) {
+                return Err(format!("api-key '{name}': key-hash must be argon2id or legacy pbkdf2-sha256"));
+            }
         }
     }
     for (name, rp) in &fleet.radio_profiles {
@@ -542,7 +549,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet",
-        "password-hash", "role", "host", "ca", "cert", "key", "facility",
+        "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
         "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
@@ -796,7 +803,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             if segs.len() != 3 {
                 return Err("usage: set api-key <name> <property> <value>".into());
             }
-            if !["key-hash", "role"].contains(&segs[2].as_str()) {
+            if !["key", "key-hash", "role"].contains(&segs[2].as_str()) {
                 return Err(format!("api-key: unknown property '{}'", segs[2]));
             }
             let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1], false)?;
@@ -2370,22 +2377,23 @@ ap "ap1" {
     #[test]
     fn api_key_set_delete_and_display_roundtrip() {
         let text = "site \"s\" {\n}\n";
-        let t = set_config_path(text, "api-key.mcp.key-hash", "pbkdf2-sha256$100000$aa$bb").unwrap();
+        let t = set_config_path(text, "api-key.mcp.key", "plain-secret-token").unwrap();
         let t = set_config_path(&t, "api-key.mcp.role", "operator").unwrap();
         assert!(t.contains("api-keys") && t.contains("api-key"), "{t}");
-        assert!(t.contains("pbkdf2-sha256$100000$aa$bb"), "{t}");
+        assert!(t.contains("plain-secret-token"), "{t}");
         let fleet = crate::fleet::parse_kdl(&t).unwrap();
         validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.api_keys["mcp"].key, "plain-secret-token");
         assert_eq!(fleet.api_keys["mcp"].role, "operator");
         // The display/set conversion must reproduce it as set commands.
         let cmds = render_set_commands(&t).unwrap();
-        assert!(cmds.contains("set api-key mcp key-hash"), "{cmds}");
+        assert!(cmds.contains("set api-key mcp key plain-secret-token"), "{cmds}");
         assert!(cmds.contains("set api-key mcp role operator"), "{cmds}");
         // Property and whole-node delete.
         let no_role = delete_config_path(&t, "api-key.mcp.role").unwrap();
         assert!(!no_role.contains("operator"), "{no_role}");
         let gone = delete_config_path(&t, "api-key.mcp").unwrap();
-        assert!(!gone.contains("mcp") && !gone.contains("key-hash"), "{gone}");
+        assert!(!gone.contains("mcp") && !gone.contains("plain-secret-token"), "{gone}");
         // Deleting an absent property errors cleanly.
         assert!(delete_config_path(&t, "api-key.mcp.host").is_err());
     }

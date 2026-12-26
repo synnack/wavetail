@@ -225,7 +225,6 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         store: Arc::new(StateStore::new(format!("dp-worker-{shard}"))),
         client_ifaces: RwLock::new(FastMap::default()),
         active_ifaces: Arc::new(RwLock::new(FastMap::default())),
-        octets: std::sync::Mutex::new(FastMap::default()),
         iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
     };
@@ -405,7 +404,6 @@ mod tests {
             store: Arc::new(StateStore::new("worker-test")),
             client_ifaces: RwLock::new(FastMap::default()),
             active_ifaces: Arc::new(RwLock::new(FastMap::default())),
-            octets: std::sync::Mutex::new(FastMap::default()),
             iface_gen: AtomicU64::new(0),
             log_count: AtomicU64::new(0),
         };
