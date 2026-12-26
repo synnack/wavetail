@@ -317,8 +317,10 @@ configure_local_breakout_ports() {
     # relays exact-copy per-client RAs, and relays DHCPv4 broadcast replies
     # only to the target client. Kernel bridge proxy flags are cleared so only
     # the agent answers ARP/ND. Wireless ports have generic unicast/broadcast/
-    # multicast flooding off; the uplink port keeps flooding on so unknown
-    # wireless requests still reach the wired LAN once (never other wireless).
+    # multicast flooding off; the uplink port keeps unknown-unicast flooding on
+    # while the local-breakout proxy explicitly forwards wireless BUM traffic
+    # (DHCPv4/v6, mDNS, ARP/ND, other broadcast/multicast) once so option82,
+    # DHCPv6 Interface-ID and the mDNS whitelist can be applied.
     local have=0
     [ -r /etc/wifictl/bss.runtime ] || return 0
     while read -r ifname vid mode sec splitmac; do
@@ -342,7 +344,6 @@ configure_local_breakout_ports() {
                 echo 0 > "/sys/class/net/$ifname/brport/$f" 2>/dev/null || true
         done
     done < /etc/wifictl/bss.runtime
-    [ "$have" = "1" ] || return 0
     for p in /sys/class/net/br-lan/brif/*; do
         [ -e "$p" ] || continue
         name=$(basename "$p")
@@ -356,8 +357,18 @@ configure_local_breakout_ports() {
         for f in proxyarp proxyarp_wifi neigh_suppress; do
             [ -w "$p/$f" ] && echo 0 > "$p/$f" 2>/dev/null || true
         done
+        # With local breakout active the uplink keeps unknown-unicast flooding,
+        # while broadcast/multicast is forwarded explicitly by lb_proxy_agent
+        # (DHCPv4/v6, mDNS, unknown ARP/ND) so circuit/interface IDs and the
+        # mDNS whitelist apply. With no local-breakout BSS restore normal BUM
+        # flooding on br-lan.
         for f in unicast_flood broadcast_flood multicast_flood; do
-            [ -w "$p/$f" ] && echo 1 > "$p/$f" 2>/dev/null || true
+            [ -w "$p/$f" ] || continue
+            if [ "$have" = "1" ] && [ "$f" != "unicast_flood" ]; then
+                echo 0 > "$p/$f" 2>/dev/null || true
+            else
+                echo 1 > "$p/$f" 2>/dev/null || true
+            fi
         done
     done
 }
@@ -403,8 +414,21 @@ restore_brlan_mtu() {
         ip link set br-lan mtu "$WANT" 2>/dev/null || true
 }
 
+# l2tun fast path: load the out-of-tree module if it was pushed but is not
+# yet loaded (e.g. after an AP reboot). Rule 9: patched modules stay out of
+# /lib/modules until release, so they cannot autoload — tunnel-setup is the
+# reconcile point that wants them, so it loads them explicitly. Failure is
+# non-fatal: the caller falls back to the stock gretap/vxlan path.
 l2tun_available() {
     [ -d /sys/module/l2tun ] || grep -q '^l2tun ' /proc/modules 2>/dev/null
+}
+
+l2tun_ensure() {
+    l2tun_available && return 0
+    if [ -f /etc/wifictl/kmods/l2tun/l2tun.ko ]; then
+        insmod /etc/wifictl/kmods/l2tun/l2tun.ko 2>/dev/null || true
+    fi
+    l2tun_available
 }
 
 neigh_mac() {
@@ -513,10 +537,11 @@ case "$1" in
         fi
 
         # l2tun decapsulates GRE/VXLAN itself and injects raw 802.11 frames
-        # straight into wifictl0.  Drop the stock tunnel netdevs (and ip_gre,
+        # straight into wifictl0.  Load the module if pushed but not yet
+        # loaded (fresh boot), then drop the stock tunnel netdevs (and ip_gre,
         # which owns GRE protocol 0) before configuring l2tun peers.
         L2TUN=0
-        if l2tun_available; then
+        if l2tun_ensure; then
             L2TUN=1
             for d in /sys/class/net/l2tun*; do
                 [ -e "$d" ] || continue
