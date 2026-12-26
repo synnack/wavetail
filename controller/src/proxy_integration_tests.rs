@@ -341,6 +341,59 @@ fn one(caps: &[(String, Vec<u8>)], iface: &str) -> Vec<u8> {
     matching[0].1.clone()
 }
 
+/// `one()` + assert the relayed DHCPv4 request carries option 82 for
+/// (circuit, remote). Returns the frame for further checks.
+fn one82(caps: &[(String, Vec<u8>)], iface: &str, circuit: &str, remote: &str) -> Vec<u8> {
+    let f = one(caps, iface);
+    assert_option82(&f, circuit, remote);
+    f
+}
+
+/// Assert a DHCPv4 frame carries option 82 with the given circuit id
+/// (sub-option 1) and remote id (sub-option 2).
+fn assert_option82(frame: &[u8], circuit: &str, remote: &str) {
+    let bootp = &frame[14 + 20 + 8..];
+    let mut off = 240;
+    loop {
+        assert!(off < bootp.len(), "options unterminated");
+        let code = bootp[off];
+        if code == 255 {
+            panic!("no option 82 found");
+        }
+        if code == 0 {
+            off += 1;
+            continue;
+        }
+        let len = bootp[off + 1] as usize;
+        if code == 82 {
+            let body = &bootp[off..off + 2 + len];
+            assert_eq!(body[2], 1, "sub-option 1 = circuit id");
+            let cl = body[3] as usize;
+            assert_eq!(std::str::from_utf8(&body[4..4 + cl]).unwrap(), circuit);
+            assert_eq!(&body[4 + cl..4 + cl + 2], &[2, remote.len() as u8]);
+            assert_eq!(std::str::from_utf8(&body[6 + cl..]).unwrap(), remote);
+            return;
+        }
+        off += 2 + len;
+    }
+}
+
+/// Assert a DHCPv6 frame carries Interface-ID (option 18) with `id`.
+fn assert_option18(frame: &[u8], id: &str) {
+    let payload = &frame[14 + 40 + 8..];
+    let mut off = 4;
+    loop {
+        assert!(off + 4 <= payload.len(), "options unterminated");
+        let code = u16::from_be_bytes([payload[off], payload[off + 1]]);
+        let len = u16::from_be_bytes([payload[off + 2], payload[off + 3]]) as usize;
+        if code == 18 {
+            assert_eq!(std::str::from_utf8(&payload[off + 4..off + 4 + len]).unwrap(), id);
+            return;
+        }
+        off += 4 + len;
+    }
+}
+
 #[test]
 fn fake_router_dhcpv4_proxy_success_and_failures() {
     let store = Arc::new(StateStore::new("controller0"));
@@ -353,8 +406,9 @@ fn fake_router_dhcpv4_proxy_success_and_failures() {
     let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
 
     let discover = dhcpv4_frame(1, 1, mac1, 0x11223344);
-    let caps = sim.client("tun100", 100, &discover);
-    assert_eq!(one(&caps, "router0"), discover, "Discover must be relayed to wired port");
+    let relayed = one(&sim.client("tun100", 100, &discover), "router0");
+    assert_eq!(&relayed[0..14], &discover[0..14], "Ethernet header preserved");
+    assert_option82(&relayed, "ap1", "02:00:00:00:00:01");
 
     let offer = dhcpv4_frame(2, 2, mac1, 0x11223344);
     let caps = sim.router(100, &offer);
@@ -363,7 +417,8 @@ fn fake_router_dhcpv4_proxy_success_and_failures() {
     assert_eq!(reply[14 + 20 + 8], 2, "DHCP offer op must be BOOTREPLY");
 
     let request = dhcpv4_frame(1, 3, mac1, 0x11223344);
-    assert_eq!(one(&sim.client("tun100", 100, &request), "router0"), request);
+    let relayed_req = one(&sim.client("tun100", 100, &request), "router0");
+    assert_option82(&relayed_req, "ap1", "02:00:00:00:00:01");
     let ack = dhcpv4_frame(2, 5, mac1, 0x11223344);
     assert_eq!(&one(&sim.router(100, &ack), "tun100")[0..6], &mac1);
 
@@ -633,7 +688,14 @@ fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
         546,
         547,
     );
-    assert_eq!(one(&sim.client("tun100", 100, &sol), "router0"), sol);
+    let relayed_sol = one(&sim.client("tun100", 100, &sol), "router0");
+    assert_eq!(&relayed_sol[0..14], &sol[0..14], "Ethernet header preserved");
+    assert_eq!(
+        &relayed_sol[14 + 40 + 8..14 + 40 + 8 + 4],
+        &sol[14 + 40 + 8..14 + 40 + 8 + 4],
+        "msg type + xid identical"
+    );
+    assert_option18(&relayed_sol, "ap1");
 
     let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
@@ -665,7 +727,13 @@ fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
     // OtherConfig/stateless DHCPv6: Information-Request (type 11) is relayed
     // to the router and the DNS-bearing Reply (type 7) is unicast back.
     let info_req = dhcpv6_frame(11, mac1, mac1, ll1, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
-    assert_eq!(one(&sim.client("tun100", 100, &info_req), "router0"), info_req);
+    let relayed_info = one(&sim.client("tun100", 100, &info_req), "router0");
+    assert_eq!(
+        &relayed_info[14 + 40 + 8..14 + 40 + 8 + 4],
+        &info_req[14 + 40 + 8..14 + 40 + 8 + 4],
+        "msg type + xid identical"
+    );
+    assert_option18(&relayed_info, "ap1");
     let reply6 = dhcpv6_frame(7, mac1, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546);
     let caps = sim.router(100, &reply6);
     let r = one(&caps, "tun100");
@@ -756,7 +824,7 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     c1.sync();
     let discover = dhcpv4_frame(1, 1, mac1, 0x1001);
     assert!(c0.client("tun100", 100, &discover).is_empty(), "owner uplink down drops DHCP");
-    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "healthy peer relays DHCP");
+    one82(&c1.client("tun100", 100, &discover), "router0", "ap1", "02:00:00:00:00:01");
     assert!(c0.client("tun100", 100, &rs).is_empty(), "owner uplink down drops RA");
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "healthy peer answers RA");
 
@@ -768,7 +836,7 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     c0.sync();
     c1.sync();
     assert!(c0.client("tun100", 100, &discover).is_empty(), "BFD down drops owner proxy");
-    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "BFD survivor proxies");
+    one82(&c1.client("tun100", 100, &discover), "router0", "ap1", "02:00:00:00:00:01");
 
     // Both controller0 tunnel and controller1 uplink down: fail closed.
     set_uplink(&store, "controller1", false);
@@ -785,7 +853,7 @@ fn fake_roaming_failover_uplink_and_tunnel_down() {
     c0.sync();
     c1.sync();
     assert!(c0.client("tun100", 100, &discover).is_empty(), "old owner must stop after roam");
-    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "new owner proxies after roam");
+    one82(&c1.client("tun100", 100, &discover), "router0", "ap2", "02:00:00:00:00:01");
     assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "new owner answers RA after roam");
 }
 
@@ -1007,7 +1075,9 @@ fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
         let discover = dhcpv4_frame(1, 1, mac, 0x2200 + vlan as u32);
         handle_tunnel_frame(&iface, vlan, &discover, 10_000, &engine, &shared);
         let caps = shared.lock().unwrap().take_captured();
-        assert_eq!(one(&caps, &router_iface), discover, "VLAN {vlan} DHCPv4 relay");
+        let relayed = one(&caps, &router_iface);
+        assert_eq!(&relayed[0..14], &discover[0..14], "VLAN {vlan} eth header");
+        assert_option82(&relayed, "ap1", &format!("02:00:00:00:00:{:02x}", vlan & 0xff));
         let offer = dhcpv4_frame(2, 2, mac, 0x2200 + vlan as u32);
         handle_wired_frame(vlan, &offer, 10_000, &engine, &shared);
         let caps = shared.lock().unwrap().take_captured();
@@ -1017,7 +1087,13 @@ fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
         let info = dhcpv6_frame(11, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
         handle_tunnel_frame(&iface, vlan, &info, 10_000, &engine, &shared);
         let caps = shared.lock().unwrap().take_captured();
-        assert_eq!(one(&caps, &router_iface), info, "VLAN {vlan} DHCPv6 relay");
+        let relayed6 = one(&caps, &router_iface);
+        assert_eq!(
+            &relayed6[14 + 40 + 8..14 + 40 + 8 + 4],
+            &info[14 + 40 + 8..14 + 40 + 8 + 4],
+            "VLAN {vlan} msg type + xid"
+        );
+        assert_option18(&relayed6, "ap1");
         let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
         let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
         let rep6 = dhcpv6_frame(7, mac, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546);
@@ -1182,7 +1258,7 @@ fn graceful_shutdown_window_peer_answers_before_bfd_flips() {
     c1.sync();
 
     // Baseline: healthy owner answers, peer does not.
-    assert_eq!(one(&c0.client("tun100", 100, &discover), "router0"), discover);
+    one82(&c0.client("tun100", 100, &discover), "router0", "ap1", "02:00:00:00:00:01");
     assert!(c1.client("tun100", 100, &discover).is_empty());
 
     // Step 1: uplink flip only (BFD still up). Both engines must see the
@@ -1192,12 +1268,12 @@ fn graceful_shutdown_window_peer_answers_before_bfd_flips() {
     c0.sync();
     c1.sync();
     assert!(c0.client("tun100", 100, &discover).is_empty(), "dying owner must stop answering");
+    one82(&c1.client("tun100", 100, &discover), "router0", "ap1", "02:00:00:00:00:01");
     assert_eq!(
-        one(&c1.client("tun100", 100, &discover), "router0"),
-        discover,
-        "peer must answer during the shutdown window (BFD still up)"
+        one(&c1.client("tun100", 100, &rs), "tun100")[0..6],
+        mac1,
+        "peer answers RS in the window"
     );
-    assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "peer answers RS in the window");
 
     // Step 3: BFD AdminDown moves attachment. Proxy behaviour must be
     // identical before and after — the handover already happened.
@@ -1205,7 +1281,7 @@ fn graceful_shutdown_window_peer_answers_before_bfd_flips() {
     c0.sync();
     c1.sync();
     assert!(c0.client("tun100", 100, &discover).is_empty());
-    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "peer keeps answering after BFD down");
+    one82(&c1.client("tun100", 100, &discover), "router0", "ap1", "02:00:00:00:00:01");
 
     // EVPN plan view: in the shutdown window (uplink down, BFD up) the
     // route is still attached to controller0 but forwarding is via the

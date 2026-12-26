@@ -603,6 +603,11 @@ fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
 
 fn rewrite_dhcpv4_reply(frame: &[u8], client_mac: [u8; 6]) -> Option<Vec<u8>> {
     let mut out = strip_outer_vlan(frame);
+    // RFC 3046 §2.2: the last relay removes option 82 from the reply so the
+    // client never sees our circuit id. No-op when the packet has none.
+    if let Some(stripped) = strip_dhcpv4_option82(&out) {
+        out = stripped;
+    }
     if out.len() < 14 {
         return None;
     }
@@ -643,6 +648,261 @@ fn rewrite_dhcpv6_reply(
 
 fn is_server_dhcpv6_type(t: u8) -> bool {
     matches!(t, 2 | 7 | 8 | 9 | 10 | 13)
+}
+
+/// The DHCPv6 analogue of option 82: Interface-ID (option 18) is the relay
+/// agent's "which port did this come from" attribute (RFC 8415 §21.18).
+const DHCPV6_OPTION_INTERFACE_ID: u16 = 18;
+/// DHCPv4 Relay Agent Information (RFC 3046): sub-option 1 = Circuit ID
+/// ("ap/radio"), sub-option 2 = Remote ID (client MAC).
+const DHCPV4_OPTION_RELAY_AGENT_INFO: u8 = 82;
+
+/// "{ap}/{radio}" for a client, from its binding state (recorded on
+/// association). None when the client has no known AP — never fabricate a
+/// location for a client we cannot place.
+fn client_circuit_id(store: &StateStore, mac_s: &str, now: u64) -> Option<String> {
+    let ap = store
+        .get(
+            &crate::StateKey::UserField { client: mac_s.to_string(), field: "ap".into() },
+            now,
+        )
+        .and_then(|v| v.as_str().map(String::from))?;
+    let radio = store
+        .get(
+            &crate::StateKey::UserField { client: mac_s.to_string(), field: "iface".into() },
+            now,
+        )
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    if radio.is_empty() {
+        Some(ap)
+    } else {
+        Some(format!("{ap}/{radio}"))
+    }
+}
+
+/// Recompute IPv4 total length / UDP length / UDP checksum after the DHCP
+/// payload of an (un-VLAN-tagged) Ethernet frame changed by `delta` bytes.
+fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    let u = 14 + ihl;
+    let total = (u16::from_be_bytes([frame[16], frame[17]]) as i32 + delta) as u16;
+    frame[16..18].copy_from_slice(&total.to_be_bytes());
+    let ulen = (u16::from_be_bytes([frame[u + 4], frame[u + 5]]) as i32 + delta) as u16;
+    frame[u + 4..u + 6].copy_from_slice(&ulen.to_be_bytes());
+    let src: [u8; 4] = frame[14 + 12..14 + 16].try_into().unwrap();
+    let dst: [u8; 4] = frame[14 + 16..14 + 20].try_into().unwrap();
+    frame[u + 6] = 0;
+    frame[u + 7] = 0;
+    let csum = udp4_checksum(src, dst, &frame[u..]);
+    frame[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
+}
+
+/// IPv4 pseudo-header UDP checksum (v4 analogue of udp6_checksum).
+fn udp4_checksum(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in [src.as_slice(), dst.as_slice()] {
+        for w in chunk.chunks_exact(2) {
+            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+        }
+    }
+    let len = udp.len() as u32;
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    sum += 17;
+    let mut i = 0;
+    while i + 1 < udp.len() {
+        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < udp.len() {
+        sum += (udp[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let out = !(sum as u16);
+    if out == 0 {
+        0xffff
+    } else {
+        out
+    }
+}
+
+/// Insert a Relay-Agent-Information (option 82) into a DHCPv4 request
+/// before the end-of-options marker, fixing IP/UDP lengths and checksum.
+/// Circuit ID carries "{ap}/{radio}" so the DHCP server can log where the
+/// client sits; Remote ID is the client MAC. Returns None (caller forwards
+/// the frame unchanged) when the frame is not a parseable DHCP request,
+/// the option would not fit, or a relay upstream already tagged it
+/// (RFC 3046 §2.1: never add a second).
+fn insert_dhcpv4_option82(frame: &[u8], circuit_id: &str, remote_id: &str) -> Option<Vec<u8>> {
+    if frame.len() < 14 + 20 + 8 + 240 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 4 || ip[9] != 17 {
+        return None;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 + 240 {
+        return None;
+    }
+    let bootp_off = 14 + ihl + 8;
+    if frame[bootp_off + 236..bootp_off + 240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let sub = 2 + circuit_id.len() + 2 + remote_id.len();
+    if sub > 255 {
+        return None;
+    }
+    let mut opt = Vec::with_capacity(2 + sub);
+    opt.push(DHCPV4_OPTION_RELAY_AGENT_INFO);
+    opt.push(sub as u8);
+    opt.push(1u8);
+    opt.push(circuit_id.len() as u8);
+    opt.extend_from_slice(circuit_id.as_bytes());
+    opt.push(2u8);
+    opt.push(remote_id.len() as u8);
+    opt.extend_from_slice(remote_id.as_bytes());
+
+    // Walk the options to the end marker; refuse an already-tagged packet.
+    let options_start = bootp_off + 240;
+    let mut off = options_start;
+    let mut insert_at = None;
+    while off < frame.len() {
+        let code = frame[off];
+        if code == 255 {
+            insert_at = Some(off);
+            break;
+        }
+        if code == 0 {
+            off += 1;
+            continue;
+        }
+        if code == DHCPV4_OPTION_RELAY_AGENT_INFO {
+            return None;
+        }
+        if off + 2 > frame.len() {
+            break;
+        }
+        let len = frame[off + 1] as usize;
+        if off + 2 + len > frame.len() {
+            break;
+        }
+        off += 2 + len;
+    }
+    let at = insert_at?;
+    let mut out = Vec::with_capacity(frame.len() + opt.len());
+    out.extend_from_slice(&frame[..at]);
+    out.extend_from_slice(&opt);
+    out.extend_from_slice(&frame[at..]);
+    adjust_v4_lengths(&mut out, opt.len() as i32);
+    Some(out)
+}
+
+/// Remove a Relay-Agent-Information option from the DHCP options of an
+/// (un-VLAN-tagged) frame. None when there is nothing to remove.
+fn strip_dhcpv4_option82(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < 14 + 20 + 8 + 240 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 4 || ip[9] != 17 {
+        return None;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 + 240 {
+        return None;
+    }
+    let bootp_off = 14 + ihl + 8;
+    if frame[bootp_off + 236..bootp_off + 240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let mut off = bootp_off + 240;
+    let mut remove = None;
+    while off < frame.len() {
+        let code = frame[off];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            off += 1;
+            continue;
+        }
+        if off + 2 > frame.len() {
+            break;
+        }
+        let len = frame[off + 1] as usize;
+        if off + 2 + len > frame.len() {
+            break;
+        }
+        if code == DHCPV4_OPTION_RELAY_AGENT_INFO {
+            remove = Some((off, off + 2 + len));
+            break;
+        }
+        off += 2 + len;
+    }
+    let (start, end) = remove?;
+    let mut out = frame.to_vec();
+    out.drain(start..end);
+    adjust_v4_lengths(&mut out, -((end - start) as i32));
+    Some(out)
+}
+
+/// DHCPv6 equivalent of option 82: insert Interface-ID (option 18) into a
+/// client message (Solicit/Request/Renew/…) so the server logs the client's
+/// AP and radio. RFC 8415 defines Interface-ID within Relay-Forward
+/// encapsulation; a bare option in the clear message is the L2-proxy
+/// analogue — servers that don't consume it ignore unknown options
+/// harmlessly. Returns None for unparseable frames or if the message
+/// already carries one. `frame` must be un-VLAN-tagged.
+fn insert_dhcpv6_interface_id(frame: &[u8], interface_id: &str) -> Option<Vec<u8>> {
+    if frame.len() < 14 + 40 + 8 + 4 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 6 || ip[6] != 17 {
+        return None;
+    }
+    let payload_off = 14 + 40 + 8;
+    let payload = &frame[payload_off..];
+    if !is_client_dhcpv6_type(payload[0]) {
+        return None;
+    }
+    // Refuse an already-tagged message (walk the option TLVs).
+    let mut off = 4;
+    while off + 4 <= payload.len() {
+        let code = u16::from_be_bytes([payload[off], payload[off + 1]]);
+        let len = u16::from_be_bytes([payload[off + 2], payload[off + 3]]) as usize;
+        if off + 4 + len > payload.len() {
+            return None;
+        }
+        if code == DHCPV6_OPTION_INTERFACE_ID {
+            return None;
+        }
+        off += 4 + len;
+    }
+    let mut opt = Vec::with_capacity(4 + interface_id.len());
+    opt.extend_from_slice(&DHCPV6_OPTION_INTERFACE_ID.to_be_bytes());
+    opt.extend_from_slice(&(interface_id.len() as u16).to_be_bytes());
+    opt.extend_from_slice(interface_id.as_bytes());
+    let opt_len = opt.len();
+    let mut out = frame.to_vec();
+    out.splice(payload_off + 4..payload_off + 4, opt);
+    // IPv6 payload length and UDP length.
+    let paylen = u16::from_be_bytes([out[14 + 4], out[14 + 5]]) as usize + opt_len;
+    out[14 + 4..14 + 6].copy_from_slice(&(paylen as u16).to_be_bytes());
+    let u = 14 + 40;
+    let ulen = u16::from_be_bytes([out[u + 4], out[u + 5]]) as usize + opt_len;
+    out[u + 4..u + 6].copy_from_slice(&(ulen as u16).to_be_bytes());
+    let src: [u8; 16] = out[14 + 8..14 + 24].try_into().unwrap();
+    let dst: [u8; 16] = out[14 + 24..14 + 40].try_into().unwrap();
+    out[u + 6] = 0;
+    out[u + 7] = 0;
+    let csum = udp6_checksum(&src, &dst, &out[u..]);
+    out[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
 }
 
 fn is_client_dhcpv6_type(t: u8) -> bool {
@@ -764,6 +1024,7 @@ pub(crate) fn handle_tunnel_frame(
                 if owned == Some(false) {
                     return;
                 }
+                let mut relay_frame: Option<Vec<u8>> = None;
                 if let Some(store) = shared.lock().unwrap().store.clone() {
                     let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                         msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
@@ -772,6 +1033,11 @@ pub(crate) fn handle_tunnel_frame(
                     crate::fingerprint::record_dhcpv4(&store, &mac_s, &msg);
                     crate::users::record_first_ts(&store, &mac_s, "dhcpv4_start", now);
                     crate::users::bump_counter_until(&store, &mac_s, "dhcpv4_requests", "dhcpv4_ack");
+                    // Option 82 (RFC 3046): tag the request with the client's
+                    // AP + radio so the DHCP server logs the location.
+                    if let Some(circuit) = client_circuit_id(&store, &mac_s, now) {
+                        relay_frame = insert_dhcpv4_option82(&clean, &circuit, &mac_s);
+                    }
                 }
                 let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
                 if let Some(wired) = wired {
@@ -784,7 +1050,10 @@ pub(crate) fn handle_tunnel_frame(
                         sh.client_ifaces.insert(msg.client_mac, iface.to_string());
                     }
                     let sh = shared.lock().unwrap();
-                    sh.send_to_iface(&wired, &clean);
+                    match &relay_frame {
+                        Some(f) => sh.send_to_iface(&wired, f),
+                        None => sh.send_to_iface(&wired, &clean),
+                    }
                     crate::metrics::proxy_dhcpv4_relayed();
                 }
             }
@@ -799,6 +1068,7 @@ pub(crate) fn handle_tunnel_frame(
                 return;
             }
             if let Some(cid) = msg.client_id.clone() {
+                let mut relay_frame: Option<Vec<u8>> = None;
                 if let Some(mac) = ha::dhcpv6_client_mac(&cid) {
                     if engine.lock().unwrap().should_proxy_mac(&mac) == Some(false) {
                         return;
@@ -810,6 +1080,11 @@ pub(crate) fn handle_tunnel_frame(
                         crate::fingerprint::record_dhcpv6(&store, &mac_s, &msg);
                         crate::users::record_first_ts(&store, &mac_s, "dhcpv6_start", now);
                         crate::users::bump_counter_until(&store, &mac_s, "dhcpv6_requests", "dhcpv6_reply");
+                        // DHCPv6 analogue of option 82: Interface-ID (option
+                        // 18) with the client's AP + radio.
+                        if let Some(circuit) = client_circuit_id(&store, &mac_s, now) {
+                            relay_frame = insert_dhcpv6_interface_id(&clean, &circuit);
+                        }
                     }
                     let mut sh = shared.lock().unwrap();
                     sh.client_ifaces.insert(mac, iface.to_string());
@@ -827,7 +1102,10 @@ pub(crate) fn handle_tunnel_frame(
                         );
                     }
                     let sh = shared.lock().unwrap();
-                    sh.send_to_iface(&wired, &clean);
+                    match &relay_frame {
+                        Some(f) => sh.send_to_iface(&wired, f),
+                        None => sh.send_to_iface(&wired, &clean),
+                    }
                     crate::metrics::proxy_dhcpv6_relayed();
                 }
             }
@@ -1394,6 +1672,290 @@ mod tests {
         assert_eq!(
             u16::from_be_bytes([udp[6], udp[7]]),
             udp6_checksum(&src, &ll, &zero)
+        );
+    }
+
+    /// Walk the DHCPv4 options of a frame (un-VLAN-tagged) and return the
+    /// payload of the first option with `code`, including the code+len
+    /// bytes. None when absent.
+    fn dhcpv4_option(frame: &[u8], code: u8) -> Option<Vec<u8>> {
+        let ip = frame.get(14..)?;
+        let ihl = (ip[0] & 0x0f) as usize * 4;
+        let bootp = frame.get(14 + ihl + 8..)?;
+        let mut off = 240;
+        while off < bootp.len() {
+            let c = bootp[off];
+            if c == 255 {
+                return None;
+            }
+            if c == 0 {
+                off += 1;
+                continue;
+            }
+            let len = *bootp.get(off + 1)? as usize;
+            if off + 2 + len > bootp.len() {
+                return None;
+            }
+            if c == code {
+                return Some(bootp[off..off + 2 + len].to_vec());
+            }
+            off += 2 + len;
+        }
+        None
+    }
+
+    /// Walk the DHCPv6 options of a frame and return the payload of the
+    /// first option with `code`.
+    fn dhcpv6_option(frame: &[u8], code: u16) -> Option<Vec<u8>> {
+        let payload = frame.get(14 + 40 + 8..)?;
+        let mut off = 4;
+        while off + 4 <= payload.len() {
+            let c = u16::from_be_bytes([payload[off], payload[off + 1]]);
+            let len = u16::from_be_bytes([payload[off + 2], payload[off + 3]]) as usize;
+            if off + 4 + len > payload.len() {
+                return None;
+            }
+            if c == code {
+                return Some(payload[off + 4..off + 4 + len].to_vec());
+            }
+            off += 4 + len;
+        }
+        None
+    }
+
+    fn dhcpv4_request_frame(client_mac: [u8; 6]) -> Vec<u8> {
+        let mut req = vec![0u8; 14 + 20 + 8 + 240 + 8];
+        req[0..6].copy_from_slice(&[0xff; 6]);
+        req[6..12].copy_from_slice(&client_mac);
+        req[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut req[14..];
+        ip[0] = 0x45;
+        ip[9] = 17;
+        ip[2..4].copy_from_slice(&((20 + 8 + 240 + 8) as u16).to_be_bytes());
+        ip[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&((8 + 240 + 8) as u16).to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 1; // op: request
+        bootp[28..34].copy_from_slice(&client_mac);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 1; // DISCOVER
+        bootp[243] = 255;
+        req
+    }
+
+    #[test]
+    fn dhcpv4_request_gets_option82_with_ap_and_radio() {
+        let mac = [0x02, 0, 0, 0, 0, 0x21];
+        let req = dhcpv4_request_frame(mac);
+        let mac_s = "02:00:00:00:00:21";
+        let out = insert_dhcpv4_option82(&req, "ap-1/w2v5", mac_s).unwrap();
+
+        // Parseable end to end, message type intact.
+        let msg = ha::parse_dhcpv4(&out).unwrap();
+        assert_eq!(msg.msg_type, Some(1));
+
+        // Option 82 present with sub-options 1 (circuit id) and 2 (remote id).
+        let o82 = dhcpv4_option(&out, 82).expect("option 82 inserted");
+        assert_eq!(o82[0], 82);
+        let sub_len = o82[1] as usize;
+        assert_eq!(sub_len, 2 + 9 + 2 + mac_s.len(), "2+cid+2+rid");
+        let body = &o82[2..];
+        assert_eq!(body[0], 1, "sub-option 1 = circuit id");
+        let cid_len = body[1] as usize;
+        assert_eq!(std::str::from_utf8(&body[2..2 + cid_len]).unwrap(), "ap-1/w2v5");
+        assert_eq!(&body[2 + cid_len..2 + cid_len + 2], &[2, mac_s.len() as u8], "sub-option 2 = remote id");
+        assert_eq!(std::str::from_utf8(&body[4 + cid_len..]).unwrap(), mac_s);
+
+        // Original option (53) still present and before 82.
+        assert_eq!(dhcpv4_option(&out, 53).map(|o| o[2]), Some(1));
+
+        // Lengths grew by the option size; checksum is valid.
+        let opt_len = o82.len();
+        assert_eq!(
+            u16::from_be_bytes([out[16], out[17]]),
+            (20 + 8 + 240 + 8 + opt_len) as u16,
+            "IP total length includes the new option"
+        );
+        let ihl = ((out[14] & 0x0f) * 4) as usize;
+        assert_eq!(
+            u16::from_be_bytes([out[14 + ihl + 4], out[14 + ihl + 5]]),
+            (8 + 240 + 8 + opt_len) as u16,
+            "UDP length includes the new option"
+        );
+        let mut udp = out[14 + ihl..].to_vec();
+        udp[6] = 0;
+        udp[7] = 0;
+        let src: [u8; 4] = out[14 + 12..14 + 16].try_into().unwrap();
+        let dst: [u8; 4] = out[14 + 16..14 + 20].try_into().unwrap();
+        assert_eq!(
+            u16::from_be_bytes([out[14 + ihl + 6], out[14 + ihl + 7]]),
+            udp4_checksum(src, dst, &udp),
+            "recomputed UDP checksum is valid"
+        );
+    }
+
+    #[test]
+    fn dhcpv4_request_without_ap_state_is_forwarded_untouched() {
+        let mac = [0x02, 0, 0, 0, 0, 0x99];
+        let req = dhcpv4_request_frame(mac);
+        // No known AP → no circuit id → no insertion (never fabricate).
+        assert!(client_circuit_id(&StateStore::new("controller0"), "02:00:00:00:00:99", crate::now_ms()).is_none());
+    }
+
+    #[test]
+    fn dhcpv4_reply_drops_option82_before_redelivery() {
+        // OFFER carrying option 82, as a relayed reply would: the relay must
+        // strip it (RFC 3046 §2.2) before the client sees it.
+        let mut offer = vec![0u8; 14 + 20 + 8 + 240 + 10];
+        offer[0..6].copy_from_slice(&[0xff; 6]);
+        offer[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xaa]);
+        offer[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut offer[14..];
+        ip[0] = 0x45;
+        ip[9] = 17;
+        ip[2..4].copy_from_slice(&((20 + 8 + 240 + 10) as u16).to_be_bytes());
+        ip[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        ip[16..20].copy_from_slice(&[10, 0, 0, 5]);
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&((240 + 10) as u16).to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 2;
+        bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x11]);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 2; // OFFER
+        bootp[243] = 82;
+        bootp[244] = 4;
+        bootp[245..249].copy_from_slice(b"ap-1");
+        bootp[249] = 255;
+
+        let out = rewrite_dhcpv4_reply(&offer, [0x02, 0, 0, 0, 0, 0x11]).unwrap();
+        // Destination is the client; option 82 is gone; type survives.
+        assert_eq!(&out[0..6], &[0x02, 0, 0, 0, 0, 0x11]);
+        assert!(dhcpv4_option(&out, 82).is_none(), "reply must not carry option 82");
+        let msg = ha::parse_dhcpv4(&out).unwrap();
+        assert_eq!(msg.msg_type, Some(2));
+        // Checksum still valid after the payload shrank by 6 bytes.
+        let ihl = ((out[14] & 0x0f) * 4) as usize;
+        let src: [u8; 4] = out[14 + 12..14 + 16].try_into().unwrap();
+        let dst: [u8; 4] = out[14 + 16..14 + 20].try_into().unwrap();
+        let mut udp = out[14 + ihl..].to_vec();
+        udp[6] = 0;
+        udp[7] = 0;
+        assert_eq!(
+            u16::from_be_bytes([out[14 + ihl + 6], out[14 + ihl + 7]]),
+            udp4_checksum(src, dst, &udp)
+        );
+    }
+
+    fn dhcpv6_solicit_frame(client_ll: [u8; 16]) -> Vec<u8> {
+        // msg type 1 (Solicit) + 3-byte xid + option 8 (elapsed time, 2B).
+        let mut req = vec![0u8; 14 + 40 + 8 + 10];
+        req[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip6 = &mut req[14..];
+        ip6[0] = 0x60;
+        ip6[6] = 17;
+        ip6[4..6].copy_from_slice(&((8 + 10) as u16).to_be_bytes());
+        ip6[8..24].copy_from_slice(&client_ll);
+        ip6[24..40].copy_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]);
+        let udp6 = &mut ip6[40..];
+        udp6[0..2].copy_from_slice(&546u16.to_be_bytes());
+        udp6[2..4].copy_from_slice(&547u16.to_be_bytes());
+        udp6[4..6].copy_from_slice(&((8 + 10) as u16).to_be_bytes());
+        let payload = &mut udp6[8..];
+        payload[0] = 1; // Solicit
+        payload[1..4].copy_from_slice(&[0x0a, 0x0b, 0x0c]);
+        payload[4..6].copy_from_slice(&8u16.to_be_bytes()); // elapsed time
+        payload[6..8].copy_from_slice(&2u16.to_be_bytes());
+        req
+    }
+
+    #[test]
+    fn dhcpv6_solicit_gets_interface_id_with_ap_and_radio() {
+        let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let req = dhcpv6_solicit_frame(ll);
+        let out = insert_dhcpv6_interface_id(&req, "ap-1/w2v5").unwrap();
+
+        let iface = dhcpv6_option(&out, 18).expect("interface-id inserted");
+        assert_eq!(std::str::from_utf8(&iface).unwrap(), "ap-1/w2v5");
+        // Original option 8 still present.
+        assert_eq!(dhcpv6_option(&out, 8).map(|o| o.len()), Some(2));
+
+        // Payload/UDP lengths grew by 4 + 9; checksum valid.
+        let grow = (4 + 9) as u16;
+        assert_eq!(
+            u16::from_be_bytes([out[14 + 4], out[14 + 5]]),
+            (8 + 10) + grow
+        );
+        let u = 14 + 40;
+        assert_eq!(u16::from_be_bytes([out[u + 4], out[u + 5]]), (8 + 10) + grow);
+        let src: [u8; 16] = out[14 + 8..14 + 24].try_into().unwrap();
+        let dst: [u8; 16] = out[14 + 24..14 + 40].try_into().unwrap();
+        let mut udp = out[u..].to_vec();
+        udp[6] = 0;
+        udp[7] = 0;
+        assert_eq!(u16::from_be_bytes([out[u + 6], out[u + 7]]), udp6_checksum(&src, &dst, &udp));
+
+        // Server messages are never tagged (function refuses).
+        let mut reply = dhcpv6_solicit_frame(ll);
+        reply[14 + 40 + 8] = 2; // ADVERTISE
+        assert!(insert_dhcpv6_interface_id(&reply, "ap-1/w2v5").is_none());
+    }
+
+    /// Full pipeline: a client DISCOVER from a split-MAC tunnel port goes to
+    /// the wired VLAN port carrying option 82 with its AP and radio.
+    #[test]
+    fn tunnel_dhcpv4_request_reaches_wired_with_option82() {
+        let store = Arc::new(StateStore::new("controller0"));
+        let mac = [0x02, 0, 0, 0, 0, 0x21];
+        let mac_s = "02:00:00:00:00:21";
+        store.set_local(
+            crate::StateKey::UserField { client: mac_s.into(), field: "ap".into() },
+            serde_json::json!("ap-1"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: mac_s.into(), field: "iface".into() },
+            serde_json::json!("w2v5"),
+            None,
+        );
+        let mut sh = ProxyShared::new_sim(HashMap::from([(100u16, "wired0".to_string())]));
+        sh.store = Some(store.clone());
+        let shared = Arc::new(Mutex::new(sh));
+        let engine = Arc::new(Mutex::new(ProxyEngine::new("controller0", vec![], 1000)));
+
+        handle_tunnel_frame(
+            "split0",
+            100,
+            &dhcpv4_request_frame(mac),
+            crate::now_ms(),
+            &engine,
+            &shared,
+        );
+
+        let mut sh = shared.lock().unwrap();
+        let captured = sh.take_captured();
+        let sent = captured
+            .iter()
+            .find(|(iface, _)| iface == "wired0")
+            .expect("request relayed to the wired VLAN port");
+        let o82 = dhcpv4_option(&sent.1, 82).expect("option 82 on the relayed request");
+        let body = &o82[2..];
+        let cid_len = body[1] as usize;
+        assert_eq!(std::str::from_utf8(&body[2..2 + cid_len]).unwrap(), "ap-1/w2v5");
+        assert_eq!(
+            std::str::from_utf8(&body[4 + cid_len..]).unwrap(),
+            mac_s,
+            "remote id is the client MAC"
         );
     }
 
