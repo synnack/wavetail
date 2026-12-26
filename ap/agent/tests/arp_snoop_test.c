@@ -78,6 +78,18 @@ static void test_arp_parse(void)
 	/* Truncated */
 	build_arp(b, 1, mac1, spa, 6, 4, 0x0800);
 	assert(arp_parse_frame(b, 40, mac, sizeof(mac), ip, sizeof(ip)) == 0);
+
+	/* Single 802.1Q VLAN tag on the binding bridge */
+	build_arp(b, 1, mac1, spa, 6, 4, 0x0800);
+	uint8_t tagged[64];
+	memset(tagged, 0, sizeof(tagged));
+	memcpy(tagged, b, 12);
+	tagged[12] = 0x81; tagged[13] = 0x00;
+	tagged[14] = 0x00; tagged[15] = 100;
+	memcpy(tagged + 16, b + 12, 30);
+	assert(arp_parse_frame(tagged, 46, mac, sizeof(mac), ip, sizeof(ip)) == 1);
+	assert(!strcmp(mac, "02:00:00:00:00:01"));
+	assert(!strcmp(ip, "10.0.0.5"));
 }
 
 static void put_ipv6(uint8_t *out, const char *hex)
@@ -129,6 +141,18 @@ static void test_nd_parse(void)
 	/* Truncated */
 	build_nd(b, 135, mac1, src);
 	assert(nd_parse_frame(b, 60, mac, sizeof(mac), ip6, sizeof(ip6)) == 0);
+
+	/* Single 802.1Q VLAN tag on the binding bridge */
+	build_nd(b, 136, mac1, src);
+	uint8_t tagged[96];
+	memset(tagged, 0, sizeof(tagged));
+	memcpy(tagged, b, 12);
+	tagged[12] = 0x81; tagged[13] = 0x00;
+	tagged[14] = 0x00; tagged[15] = 101;
+	memcpy(tagged + 16, b + 12, 74);
+	assert(nd_parse_frame(tagged, 90, mac, sizeof(mac), ip6, sizeof(ip6)) == 1);
+	assert(!strcmp(mac, "02:00:00:00:00:01"));
+	assert(!strcmp(ip6, "fe80:0000:0000:0000:04aa:00ff:fe00:42c0"));
 }
 
 static void rec(struct snoop_pair *t, int *n, int max, int cap,

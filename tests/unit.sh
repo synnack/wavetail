@@ -14,9 +14,23 @@ trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \
   ap/agent/tests/arp_snoop_test.c ap/agent/src/arp_snoop_pkt.c
 "$arp_tmp"
+poll_tmp="/tmp/opencode/wifictl-poll-sched-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$poll_tmp" \
+  ap/agent/tests/poll_sched_test.c
+"$poll_tmp"
+echo "== Standalone STA simulator tests =="
+sta_tmp=$(mktemp /tmp/opencode/wifictl-sta-sim-test.XXXXXX)
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/sta-sim/src -o "$sta_tmp" \
+  ap/sta-sim/tests/sta_sim_test.c ap/sta-sim/src/sta_sim_core.c -lcrypto
+"$sta_tmp"
+cc -Wall -Wextra -Werror -o "$sta_tmp" \
+  ap/sta-sim/src/sta_sim_main.c ap/sta-sim/src/sta_sim_core.c -lcrypto
+"$sta_tmp" -h
 echo "== Agent beacon policy desired-state overrides =="
 bp_tmp="/tmp/opencode/wifictl-beacon-policy-test.$$"
-trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp"' EXIT
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp" "$bp_tmp"' EXIT
 sdkhost="$(ls -d /tmp/opencode/openwrt-sdk-*/staging_dir/host 2>/dev/null | head -1)"
 bp_flags=""
 bp_libs="-ljson-c"
@@ -74,5 +88,6 @@ if [ "${1:-}" = "--with-sdk" ]; then
   echo "== AP package build smoke test =="
   ./ap/build-package.sh telemetry "$sdk" >/dev/null
   ./ap/build-package.sh agent "$sdk" >/dev/null
+  ./ap/build-package.sh sta-sim "$sdk" >/dev/null
   echo "AP apk builds OK"
 fi

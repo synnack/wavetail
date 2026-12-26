@@ -18,6 +18,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -40,6 +42,8 @@
 #include <libubox/uloop.h>
 #include "arp_snoop_pkt.h"
 #include "beacon_policy.h"
+#include "poll_sched.h"
+#include "bfd_timer.h"
 static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
@@ -920,6 +924,7 @@ static int g_bfd_fd6 = -1;
 static struct uloop_fd g_bfd_ufd4;
 static struct uloop_fd g_bfd_ufd6;
 static uint32_t g_bfd_disc_seq;
+static pthread_mutex_t g_bfd_lock = PTHREAD_MUTEX_INITIALIZER;
 #define BFD_STABILITY_MS 30000
 struct ctrl_uplink_health {
 	char ip[128];
@@ -1011,13 +1016,13 @@ static void bfd_send(struct bfd_session *s, bool final)
 	pkt[3] = sizeof(pkt);
 	put_be32(&pkt[4], s->local_disc);
 	put_be32(&pkt[8], s->remote_disc);
-	put_be32(&pkt[12], 500000);
-	put_be32(&pkt[16], 500000);
+	put_be32(&pkt[12], BFD_TX_USEC);
+	put_be32(&pkt[16], BFD_TX_USEC);
 	put_be32(&pkt[20], 0);
 	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
 	if (fd >= 0)
 		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);
-	s->next_tx_ms = now_ms() + 500;
+	s->next_tx_ms = now_ms() + BFD_TX_USEC / 1000;
 }
 
 static void l2tun_update_peer_active(const char *ip, bool active)
@@ -1074,8 +1079,7 @@ static void bfd_recompute_peers(void)
 			if (s->effective_active) {
 				s->effective_active = false;
 				l2tun_update_peer_active(ip, false);
-				post_bfd_state(ip, false);
-				s->last_report_ms = now;
+				s->last_report_ms = 0;
 			}
 			continue;
 		}
@@ -1086,8 +1090,7 @@ static void bfd_recompute_peers(void)
 			s->ever_active = true;
 			s->stable_since_ms = 0;
 			l2tun_update_peer_active(ip, true);
-			post_bfd_state(ip, true);
-			s->last_report_ms = now;
+			s->last_report_ms = 0;
 		} else if (s->stable_since_ms == 0) {
 			/* Recovered peer: hold sticky on the survivor for a
 			 * stability window before rehashing clients back. */
@@ -1096,8 +1099,7 @@ static void bfd_recompute_peers(void)
 			s->effective_active = true;
 			s->stable_since_ms = 0;
 			l2tun_update_peer_active(ip, true);
-			post_bfd_state(ip, true);
-			s->last_report_ms = now;
+			s->last_report_ms = 0;
 		}
 	}
 }
@@ -1118,15 +1120,13 @@ static void bfd_force_rebalance(void)
 			s->stable_since_ms = 0;
 			l2tun_update_peer_active(ip, true);
 			if (changed) {
-				post_bfd_state(ip, true);
-				s->last_report_ms = now;
+				s->last_report_ms = 0;
 			}
 		} else if (s->effective_active) {
 			s->effective_active = false;
 			s->stable_since_ms = 0;
 			l2tun_update_peer_active(ip, false);
-			post_bfd_state(ip, false);
-			s->last_report_ms = now;
+			s->last_report_ms = 0;
 		}
 	}
 }
@@ -1145,13 +1145,11 @@ static void bfd_set_state(struct bfd_session *s, uint8_t new_state)
 	bfd_recompute_peers();
 }
 
-static void bfd_recv_cb(struct uloop_fd *u, unsigned int events)
+static void bfd_recv_fd(int fd)
 {
-	(void)events;
 	uint8_t pkt[128];
 	struct sockaddr_storage src;
 	socklen_t slen = sizeof(src);
-	int fd = u->fd;
 	for (;;) {
 		slen = sizeof(src);
 		memset(&src, 0, sizeof(src));
@@ -1238,7 +1236,7 @@ static void bfd_tick(void)
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
 		uint32_t max_tx_usec = s->remote_tx_usec > 500000 ? s->remote_tx_usec : 500000;
-		uint32_t detect_ms = (uint32_t)((s->detect_mult ? s->detect_mult : 3) * (max_tx_usec / 1000));
+		uint32_t detect_ms = bfd_detect_ms(s->detect_mult, max_tx_usec);
 		if (s->local_state != BFD_STATE_DOWN && s->last_rx_ms &&
 		    now - s->last_rx_ms > detect_ms) {
 			s->remote_disc = 0;
@@ -1248,13 +1246,60 @@ static void bfd_tick(void)
 		}
 		if (now >= s->next_tx_ms)
 			bfd_send(s, false);
-		if (s->last_report_ms == 0 || now - s->last_report_ms >= 10000) {
-			char ip[INET6_ADDRSTRLEN];
-			bfd_peer_string(s, ip, sizeof(ip));
-			post_bfd_state(ip, s->effective_active);
-			s->last_report_ms = now;
-		}
 	}
+}
+
+static void bfd_report_pending(void)
+{
+	struct {
+		char ip[INET6_ADDRSTRLEN];
+		bool active;
+	} reports[BFD_MAX_SESSIONS];
+	int n = 0;
+	uint64_t now = now_ms();
+	pthread_mutex_lock(&g_bfd_lock);
+	for (int i = 0; i < g_bfd_count && n < BFD_MAX_SESSIONS; i++) {
+		struct bfd_session *s = &g_bfd[i];
+		if (s->last_report_ms && now - s->last_report_ms < 10000)
+			continue;
+		bfd_peer_string(s, reports[n].ip, sizeof(reports[n].ip));
+		reports[n].active = s->effective_active;
+		s->last_report_ms = now;
+		n++;
+	}
+	pthread_mutex_unlock(&g_bfd_lock);
+	for (int i = 0; i < n; i++)
+		post_bfd_state(reports[i].ip, reports[i].active);
+}
+
+static void *bfd_thread_main(void *arg)
+{
+	(void)arg;
+	struct pollfd pfds[2];
+	int nf = 0;
+	if (g_bfd_fd4 >= 0) {
+		pfds[nf].fd = g_bfd_fd4;
+		pfds[nf].events = POLLIN;
+		nf++;
+	}
+	if (g_bfd_fd6 >= 0) {
+		pfds[nf].fd = g_bfd_fd6;
+		pfds[nf].events = POLLIN;
+		nf++;
+	}
+	for (;;) {
+		if (nf)
+			poll(pfds, (nfds_t)nf, 50);
+		else
+			usleep(50000);
+		pthread_mutex_lock(&g_bfd_lock);
+		for (int i = 0; i < nf; i++)
+			if (pfds[i].revents & POLLIN)
+				bfd_recv_fd(pfds[i].fd);
+		bfd_tick();
+		pthread_mutex_unlock(&g_bfd_lock);
+	}
+	return NULL;
 }
 
 static int bfd_open(int family)
@@ -1300,17 +1345,12 @@ static void bfd_init(void)
 	if (!g_cfg.bfd_enabled)
 		return;
 	g_bfd_fd4 = bfd_open(AF_INET);
-	if (g_bfd_fd4 >= 0) {
-		g_bfd_ufd4.fd = g_bfd_fd4;
-		g_bfd_ufd4.cb = bfd_recv_cb;
-		uloop_fd_add(&g_bfd_ufd4, ULOOP_READ);
-	}
 	g_bfd_fd6 = bfd_open(AF_INET6);
-	if (g_bfd_fd6 >= 0) {
-		g_bfd_ufd6.fd = g_bfd_fd6;
-		g_bfd_ufd6.cb = bfd_recv_cb;
-		uloop_fd_add(&g_bfd_ufd6, ULOOP_READ);
-	}
+	if (g_bfd_fd4 < 0 && g_bfd_fd6 < 0)
+		return;
+	pthread_t tid;
+	if (pthread_create(&tid, NULL, bfd_thread_main, NULL) == 0)
+		pthread_detach(tid);
 }
 
 
@@ -1344,9 +1384,11 @@ static void apply_controller_uplinks(json_object *root)
 	}
 	if (!changed)
 		return;
+	pthread_mutex_lock(&g_bfd_lock);
 	g_ctrl_health_n = nn;
 	memcpy(g_ctrl_health, next, sizeof(next[0]) * nn);
 	bfd_recompute_peers();
+	pthread_mutex_unlock(&g_bfd_lock);
 }
 
 static uint64_t fnv1a(const char *s)
@@ -2420,7 +2462,9 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 
 	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
 	if (teardown_first) {
+		pthread_mutex_lock(&g_bfd_lock);
 		bfd_force_rebalance();
+		pthread_mutex_unlock(&g_bfd_lock);
 		fprintf(stderr, "tunnel mode set to %s\n", mode);
 		// BSS/tunnel devices now exist: refresh fw4's flowtable device list,
 		// then flush cached flows so traffic re-learns through the new devices.
@@ -2682,16 +2726,39 @@ static int g_snoop_announced;
  * ~30ms/handshake) and drain any restart backlog over successive cycles. */
 #define SNOOP_POST_BUDGET_PER_CYCLE 32
 
+/* Kernel filters for the binding snooper.  The bridge is VLAN-filtering,
+ * so the outer ethertype is 0x8100 for client traffic; bind ETH_P_ALL and
+ * filter untagged and single-tagged frames explicitly instead of relying on
+ * a protocol socket that would miss VLAN-tagged packets. */
+static const struct sock_filter arp_bpf[] = {
+	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0806, 3, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x8100, 0, 3),
+	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 16),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0806, 0, 1),
+	BPF_STMT(BPF_RET | BPF_K, 0xffff),
+	BPF_STMT(BPF_RET | BPF_K, 0),
+};
+
 /* Kernel filter: IPv6 + ICMPv6, leaving only NS/NA (135/136) for userspace;
- * RA/MLD/DAD-probe noise never wakes the agent. */
+ * both untagged and single 802.1Q tagged frames are accepted because the
+ * binding bridge is VLAN-filtering.  RA/MLD/DAD-probe noise never wakes
+ * the agent. */
 static const struct sock_filter nd_bpf[] = {
 	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 8),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 7),
 	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 20),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 6),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 13),
 	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 54),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 133, 3, 0),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 134, 2, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 135, 2, 0),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 136, 1, 0),
+	BPF_STMT(BPF_RET | BPF_K, 0),
+	BPF_STMT(BPF_RET | BPF_K, 0xffff),
+	BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 16),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x86dd, 0, 6),
+	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 24),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 58, 0, 4),
+	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 58),
 	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 135, 1, 0),
 	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 136, 0, 1),
 	BPF_STMT(BPF_RET | BPF_K, 0xffff),
@@ -2730,11 +2797,16 @@ static int open_packet_socket(struct uloop_fd *ufd, uloop_fd_handler cb,
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", g_cfg.binding_iface);
 	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) { close(fd); return -1; }
-	if (filter && setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, filter,
-				 sizeof(*filter) * filter_len) < 0) {
-		/* Unfiltered would be worse than nothing: fail closed. */
-		close(fd);
-		return -1;
+	if (filter) {
+		struct sock_fprog prog = {
+			.len = (unsigned short)filter_len,
+			.filter = (struct sock_filter *)filter,
+		};
+		if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0) {
+			/* Unfiltered would be worse than nothing: fail closed. */
+			close(fd);
+			return -1;
+		}
 	}
 	struct sockaddr_ll sll;
 	memset(&sll, 0, sizeof(sll));
@@ -2777,9 +2849,10 @@ static void arp_snoop_start(void)
 {
 	if (!g_cfg.binding_iface || !*g_cfg.binding_iface) return;
 	if (g_arp_fd < 0)
-		g_arp_fd = open_packet_socket(&g_arp_ufd, arp_fd_cb, ETH_P_ARP, NULL, 0);
+		g_arp_fd = open_packet_socket(&g_arp_ufd, arp_fd_cb, ETH_P_ALL,
+					      arp_bpf, sizeof(arp_bpf) / sizeof(arp_bpf[0]));
 	if (g_nd_fd < 0)
-		g_nd_fd = open_packet_socket(&g_nd_ufd, nd_fd_cb, ETH_P_IPV6, nd_bpf, nd_bpf_len);
+		g_nd_fd = open_packet_socket(&g_nd_ufd, nd_fd_cb, ETH_P_ALL, nd_bpf, nd_bpf_len);
 	if (g_arp_fd >= 0 && g_nd_fd >= 0 && !g_snoop_announced) {
 		g_snoop_announced = 1;
 		fprintf(stderr, "arp/nd snooper bound to %s\n", g_cfg.binding_iface);
@@ -3284,21 +3357,22 @@ static void poll_bindings(void)
 	// instead of stalling the single-threaded agent loop. Entries whose
 	// client has been silent for > 1h are stale: skip, they will age out.
 	time_t now = time(NULL);
-	int budget = SNOOP_POST_BUDGET_PER_CYCLE;
-	for (int i = 0; i < g_v4_snoop_n && budget > 0; i++) {
+	int budget4 = SNOOP_POST_BUDGET_PER_CYCLE / 2;
+	int budget6 = SNOOP_POST_BUDGET_PER_CYCLE - budget4;
+	for (int i = 0; i < g_v4_snoop_n && budget4 > 0; i++) {
 		if (now - g_v4_snoop[i].seen > 3600) continue; // stale entry
 		if (!snoop_needs_post(g_v4_snoop[i].seen, g_v4_snoop[i].posted, now)) continue;
 		if (post_binding(g_v4_snoop[i].addr, g_v4_snoop[i].mac)) {
 			g_v4_snoop[i].posted = now;
-			budget--;
+			budget4--;
 		} else break; // controller(s) unreachable: retry next cycle
 	}
-	for (int i = 0; i < g_v6_snoop_n && budget > 0; i++) {
+	for (int i = 0; i < g_v6_snoop_n && budget6 > 0; i++) {
 		if (now - g_v6_snoop[i].seen > 3600) continue; // stale entry
 		if (!snoop_needs_post(g_v6_snoop[i].seen, g_v6_snoop[i].posted, now)) continue;
 		if (post_binding6(g_v6_snoop[i].addr, g_v6_snoop[i].mac)) {
 			g_v6_snoop[i].posted = now;
-			budget--;
+			budget6--;
 		} else break;
 	}
 	g_bindings_dirty = 0;
@@ -4064,39 +4138,43 @@ static void policy_tick(struct uloop_timeout *timer);
 
 static void poll_clients(void)
 {
+	static struct poll_sched sched;
 	if (!g_ubus || !g_cfg.beacon_policy_enabled)
 		return;
-	struct lookup_ctx lc = {0};
-	if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
-		return;
-	g_iface_count = lc.count;
-	for (int i = 0; i < lc.count; i++)
-		g_ifaces[i] = lc.ifaces[i];
-	prune_clients(time(NULL));
-	for (int i = 0; i < lc.count; i++) {
-		struct status_ctx sc = {0};
-		ubus_invoke(g_ubus, lc.ifaces[i].id, "get_status", NULL, status_cb, &sc, 500);
-		struct clients_ctx cc = {
-			.iface = lc.ifaces[i].name,
-			.bssid = sc.bssid,
-			.ssid = sc.ssid,
-			.op_class = sc.op_class,
-			.channel = sc.channel,
-		};
-		ubus_invoke(g_ubus, lc.ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 500);
+	if (poll_sched_refresh(&sched, now_ms())) {
+		struct lookup_ctx lc = {0};
+		if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
+			return;
+		g_iface_count = lc.count;
+		for (int i = 0; i < lc.count; i++)
+			g_ifaces[i] = lc.ifaces[i];
+		prune_clients(time(NULL));
 	}
+	int i = poll_sched_next(&sched, g_iface_count);
+	if (i < 0)
+		return;
+	struct status_ctx sc = {0};
+	ubus_invoke(g_ubus, g_ifaces[i].id, "get_status", NULL, status_cb, &sc, 150);
+	struct clients_ctx cc = {
+		.iface = g_ifaces[i].name,
+		.bssid = sc.bssid,
+		.ssid = sc.ssid,
+		.op_class = sc.op_class,
+		.channel = sc.channel,
+	};
+	ubus_invoke(g_ubus, g_ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 150);
 }
 
 static void policy_tick(struct uloop_timeout *timer)
 {
 	poll_clients();
-	uloop_timeout_set(timer, 30000);
+	uloop_timeout_set(timer, 500);
 }
 
 static void bfd_timer_cb(struct uloop_timeout *timer)
 {
-	bfd_tick();
-	uloop_timeout_set(timer, 100);
+	bfd_report_pending();
+	uloop_timeout_set(timer, 1000);
 }
 
 void lb_proxy_tick(void);
@@ -4231,6 +4309,7 @@ static void bfd_shutdown_cb(int sig)
 static void bfd_shutdown_exec(struct uloop_timeout *t)
 {
 	(void)t;
+	pthread_mutex_lock(&g_bfd_lock);
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
 		if (s->local_state == BFD_STATE_ADMIN_DOWN)
@@ -4246,6 +4325,7 @@ static void bfd_shutdown_exec(struct uloop_timeout *t)
 	for (int i = 0; i < g_bfd_count; i++)
 		bfd_send_admin_down(&g_bfd[i]);
 	l2tun_peers_admin_down();
+	pthread_mutex_unlock(&g_bfd_lock);
 	uloop_end();
 }
 

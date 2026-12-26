@@ -1,5 +1,6 @@
 #include "arp_snoop_pkt.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,20 +24,31 @@ static void format_ipv6(char *out, int outsz, const unsigned char a[16])
 	}
 }
 
+static int l3_offset(const unsigned char *buf, int n, uint16_t want)
+{
+	if (n >= ETH_HLEN && (uint16_t)((buf[12] << 8) | buf[13]) == want)
+		return ETH_HLEN;
+	if (n >= ETH_HLEN + 4 && buf[12] == 0x81 && buf[13] == 0x00 &&
+	    (uint16_t)((buf[16] << 8) | buf[17]) == want)
+		return ETH_HLEN + 4;
+	return 0;
+}
+
 int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		    char *ip, int ipsz)
 {
-	// eth: dst(6) src(6) type(2); ARP: htype(2) ptype(2) hlen(1) plen(1)
-	// oper(2) sha(6) spa(4) tha(6) tpa(4)
-	if (n < ETH_HLEN + ARP_HLEN) return 0;
-	if (buf[12] != 0x08 || buf[13] != 0x06) return 0;
-	if (buf[14 + 2] != 0x08 || buf[14 + 3] != 0x00) return 0; /* IPv4 in ptype */
-	if (buf[14 + 4] != 6 || buf[14 + 5] != 4) return 0;       /* eth+ipv4 addrs */
-	unsigned short oper = (unsigned short)((buf[14 + 6] << 8) | buf[14 + 7]);
+	// eth: dst(6) src(6) [vlan(4)] type(2); ARP: htype(2) ptype(2)
+	// hlen(1) plen(1) oper(2) sha(6) spa(4) tha(6) tpa(4)
+	int l3 = l3_offset(buf, n, 0x0806);
+	if (!l3 || n < l3 + ARP_HLEN) return 0;
+	const unsigned char *a = buf + l3;
+	if (a[2] != 0x08 || a[3] != 0x00) return 0; /* IPv4 in ptype */
+	if (a[4] != 6 || a[5] != 4) return 0;       /* eth+ipv4 addrs */
+	unsigned short oper = (unsigned short)((a[6] << 8) | a[7]);
 	/* sender bindings appear in requests AND replies */
 	if (oper != 1 && oper != 2) return 0;
-	const unsigned char *sha = buf + 14 + 8;
-	const unsigned char *spa = buf + 14 + 8 + 6;
+	const unsigned char *sha = a + 8;
+	const unsigned char *spa = a + 8 + 6;
 	format_mac(mac, macsz, sha);
 	snprintf(ip, ipsz, "%u.%u.%u.%u", spa[0], spa[1], spa[2], spa[3]);
 	return 1;
@@ -45,13 +57,13 @@ int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		   char *ip6, int ipsz)
 {
-	// eth(14) + ipv6(40) + icmp6(8 minimum for NS/NA)
-	if (n < 14 + 40 + 8) return 0;
-	if (buf[12] != 0x86 || buf[13] != 0xdd) return 0;
-	if (buf[14 + 6] != 58) return 0; /* next header = ICMPv6 */
-	unsigned char type = buf[14 + 40];
+	// eth(14) [vlan(4)] + ipv6(40) + icmp6(8 minimum for NS/NA)
+	int l3 = l3_offset(buf, n, 0x86dd);
+	if (!l3 || n < l3 + 40 + 8) return 0;
+	if (buf[l3 + 6] != 58) return 0; /* next header = ICMPv6 */
+	unsigned char type = buf[l3 + 40];
 	if (type != 135 && type != 136) return 0; /* NS / NA */
-	const unsigned char *src6 = buf + 14 + 8;
+	const unsigned char *src6 = buf + l3 + 8;
 	static const unsigned char unspecified[16] = {0};
 	if (!memcmp(src6, unspecified, 16)) return 0; /* DAD probe: no binding */
 	format_mac(mac, macsz, buf + 6);              /* ethernet src */
