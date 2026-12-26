@@ -654,31 +654,83 @@ fn is_server_dhcpv6_type(t: u8) -> bool {
 /// agent's "which port did this come from" attribute (RFC 8415 §21.18).
 const DHCPV6_OPTION_INTERFACE_ID: u16 = 18;
 /// DHCPv4 Relay Agent Information (RFC 3046): sub-option 1 = Circuit ID
-/// ("ap/radio"), sub-option 2 = Remote ID (client MAC).
+/// ("ap/band/ssid"), sub-option 2 = Remote ID (the BSSID the client is
+/// attached to).
 const DHCPV4_OPTION_RELAY_AGENT_INFO: u8 = 82;
 
-/// "{ap}/{radio}" for a client, from its binding state (recorded on
-/// association). None when the client has no known AP — never fabricate a
-/// location for a client we cannot place.
-fn client_circuit_id(store: &StateStore, mac_s: &str, now: u64) -> Option<String> {
+/// Human label for a stored band value ("2g" → "2.4GHz"); unknown values
+/// pass through unchanged.
+fn band_label(band: &str) -> String {
+    match band {
+        "2g" => "2.4GHz".into(),
+        "5g" => "5GHz".into(),
+        "6g" => "6GHz".into(),
+        other => other.into(),
+    }
+}
+
+/// Circuit ID + Remote ID for a client, from its binding state: circuit id
+/// is "ap/band/ssid" (segments skipped when unknown, so a client with only
+/// a known AP yields just the AP name), remote id is the BSSID the client
+/// attaches to, resolved from the AP's bss/keyed-BSS maps. None when the
+/// client has no known AP — never fabricate a location.
+fn client_relay_info(store: &StateStore, mac_s: &str, now: u64) -> Option<(String, String)> {
     let ap = store
         .get(
             &crate::StateKey::UserField { client: mac_s.to_string(), field: "ap".into() },
             now,
         )
         .and_then(|v| v.as_str().map(String::from))?;
-    let radio = store
+    let iface = store
         .get(
             &crate::StateKey::UserField { client: mac_s.to_string(), field: "iface".into() },
             now,
         )
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_default();
-    if radio.is_empty() {
-        Some(ap)
-    } else {
-        Some(format!("{ap}/{radio}"))
+
+    // Band + SSID from the AP profile matching the client's radio iface
+    // (profiles are keyed by uci section; match on ifname/ifaces).
+    let mut band: Option<String> = None;
+    let mut ssid: Option<String> = None;
+    for (_field, value) in store.ap_user_fields(&ap, "profile:", now) {
+        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface.as_str())
+            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface.as_str());
+        if matches {
+            band = value.get("band").and_then(|v| v.as_str()).map(String::from);
+            ssid = value.get("ssid").and_then(|v| v.as_str()).map(String::from);
+            break;
+        }
     }
+
+    // BSSID: the AP's bss map (agent-reported BSS netdev MACs), falling back
+    // to the keyed-BSS registry, then to the client MAC (better than nothing
+    // — and identical to the BOOTP header, so never wrong, just redundant).
+    let mut bssid: Option<String> = None;
+    for field in ["bss_map", "keyed_bss"] {
+        if let Some(v) = store.get(
+            &crate::StateKey::UserField {
+                client: format!("ap:{ap}"),
+                field: field.into(),
+            },
+            now,
+        ) {
+            if let Some(m) = v.get(&iface).and_then(|m| m.as_str()) {
+                bssid = Some(m.to_string());
+                break;
+            }
+        }
+    }
+    let bssid = bssid.unwrap_or_else(|| mac_s.to_string());
+
+    let mut parts = vec![ap];
+    if let Some(b) = band {
+        parts.push(band_label(&b));
+    }
+    if let Some(s) = ssid {
+        parts.push(s);
+    }
+    Some((parts.join("/"), bssid))
 }
 
 /// Recompute IPv4 total length / UDP length / UDP checksum after the DHCP
@@ -1034,9 +1086,10 @@ pub(crate) fn handle_tunnel_frame(
                     crate::users::record_first_ts(&store, &mac_s, "dhcpv4_start", now);
                     crate::users::bump_counter_until(&store, &mac_s, "dhcpv4_requests", "dhcpv4_ack");
                     // Option 82 (RFC 3046): tag the request with the client's
-                    // AP + radio so the DHCP server logs the location.
-                    if let Some(circuit) = client_circuit_id(&store, &mac_s, now) {
-                        relay_frame = insert_dhcpv4_option82(&clean, &circuit, &mac_s);
+                    // AP/band/SSID and BSSID so the DHCP server logs where
+                    // the client sits.
+                    if let Some((circuit, bssid)) = client_relay_info(&store, &mac_s, now) {
+                        relay_frame = insert_dhcpv4_option82(&clean, &circuit, &bssid);
                     }
                 }
                 let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
@@ -1081,8 +1134,8 @@ pub(crate) fn handle_tunnel_frame(
                         crate::users::record_first_ts(&store, &mac_s, "dhcpv6_start", now);
                         crate::users::bump_counter_until(&store, &mac_s, "dhcpv6_requests", "dhcpv6_reply");
                         // DHCPv6 analogue of option 82: Interface-ID (option
-                        // 18) with the client's AP + radio.
-                        if let Some(circuit) = client_circuit_id(&store, &mac_s, now) {
+                        // 18) with the client's AP/band/SSID.
+                        if let Some((circuit, _bssid)) = client_relay_info(&store, &mac_s, now) {
                             relay_frame = insert_dhcpv6_interface_id(&clean, &circuit);
                         }
                     }
@@ -1750,11 +1803,11 @@ mod tests {
     }
 
     #[test]
-    fn dhcpv4_request_gets_option82_with_ap_and_radio() {
+    fn dhcpv4_request_gets_option82_with_ap_band_ssid_and_bssid() {
         let mac = [0x02, 0, 0, 0, 0, 0x21];
         let req = dhcpv4_request_frame(mac);
-        let mac_s = "02:00:00:00:00:21";
-        let out = insert_dhcpv4_option82(&req, "ap-1/w2v5", mac_s).unwrap();
+        let bssid = "02:00:00:00:00:01";
+        let out = insert_dhcpv4_option82(&req, "ap-1/5GHz/Corp", bssid).unwrap();
 
         // Parseable end to end, message type intact.
         let msg = ha::parse_dhcpv4(&out).unwrap();
@@ -1764,13 +1817,13 @@ mod tests {
         let o82 = dhcpv4_option(&out, 82).expect("option 82 inserted");
         assert_eq!(o82[0], 82);
         let sub_len = o82[1] as usize;
-        assert_eq!(sub_len, 2 + 9 + 2 + mac_s.len(), "2+cid+2+rid");
+        assert_eq!(sub_len, 2 + 14 + 2 + bssid.len(), "2+cid+2+rid");
         let body = &o82[2..];
         assert_eq!(body[0], 1, "sub-option 1 = circuit id");
         let cid_len = body[1] as usize;
-        assert_eq!(std::str::from_utf8(&body[2..2 + cid_len]).unwrap(), "ap-1/w2v5");
-        assert_eq!(&body[2 + cid_len..2 + cid_len + 2], &[2, mac_s.len() as u8], "sub-option 2 = remote id");
-        assert_eq!(std::str::from_utf8(&body[4 + cid_len..]).unwrap(), mac_s);
+        assert_eq!(std::str::from_utf8(&body[2..2 + cid_len]).unwrap(), "ap-1/5GHz/Corp");
+        assert_eq!(&body[2 + cid_len..2 + cid_len + 2], &[2, bssid.len() as u8], "sub-option 2 = remote id");
+        assert_eq!(std::str::from_utf8(&body[4 + cid_len..]).unwrap(), bssid);
 
         // Original option (53) still present and before 82.
         assert_eq!(dhcpv4_option(&out, 53).map(|o| o[2]), Some(1));
@@ -1805,7 +1858,7 @@ mod tests {
         let mac = [0x02, 0, 0, 0, 0, 0x99];
         let req = dhcpv4_request_frame(mac);
         // No known AP → no circuit id → no insertion (never fabricate).
-        assert!(client_circuit_id(&StateStore::new("controller0"), "02:00:00:00:00:99", crate::now_ms()).is_none());
+        assert!(client_relay_info(&StateStore::new("controller0"), "02:00:00:00:00:99", crate::now_ms()).is_none());
     }
 
     #[test]
@@ -1880,18 +1933,20 @@ mod tests {
     }
 
     #[test]
-    fn dhcpv6_solicit_gets_interface_id_with_ap_and_radio() {
+    fn dhcpv6_solicit_gets_interface_id_with_ap_band_ssid() {
         let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
         let req = dhcpv6_solicit_frame(ll);
-        let out = insert_dhcpv6_interface_id(&req, "ap-1/w2v5").unwrap();
+        let circuit = "ap-1/5GHz/Corp";
+        let out = insert_dhcpv6_interface_id(&req, circuit).unwrap();
 
         let iface = dhcpv6_option(&out, 18).expect("interface-id inserted");
-        assert_eq!(std::str::from_utf8(&iface).unwrap(), "ap-1/w2v5");
+        assert_eq!(std::str::from_utf8(&iface).unwrap(), circuit);
         // Original option 8 still present.
         assert_eq!(dhcpv6_option(&out, 8).map(|o| o.len()), Some(2));
 
-        // Payload/UDP lengths grew by 4 + 9; checksum valid.
-        let grow = (4 + 9) as u16;
+        // Payload/UDP lengths grew by the option TLV (4 + circuit len);
+        // checksum valid.
+        let grow = (4 + circuit.len()) as u16;
         assert_eq!(
             u16::from_be_bytes([out[14 + 4], out[14 + 5]]),
             (8 + 10) + grow
@@ -1908,16 +1963,17 @@ mod tests {
         // Server messages are never tagged (function refuses).
         let mut reply = dhcpv6_solicit_frame(ll);
         reply[14 + 40 + 8] = 2; // ADVERTISE
-        assert!(insert_dhcpv6_interface_id(&reply, "ap-1/w2v5").is_none());
+        assert!(insert_dhcpv6_interface_id(&reply, circuit).is_none());
     }
 
     /// Full pipeline: a client DISCOVER from a split-MAC tunnel port goes to
-    /// the wired VLAN port carrying option 82 with its AP and radio.
+    /// the wired VLAN port carrying option 82 with AP/band/SSID and BSSID.
     #[test]
     fn tunnel_dhcpv4_request_reaches_wired_with_option82() {
         let store = Arc::new(StateStore::new("controller0"));
         let mac = [0x02, 0, 0, 0, 0, 0x21];
         let mac_s = "02:00:00:00:00:21";
+        let bssid_s = "02:00:00:00:00:01";
         store.set_local(
             crate::StateKey::UserField { client: mac_s.into(), field: "ap".into() },
             serde_json::json!("ap-1"),
@@ -1926,6 +1982,18 @@ mod tests {
         store.set_local(
             crate::StateKey::UserField { client: mac_s.into(), field: "iface".into() },
             serde_json::json!("w2v5"),
+            None,
+        );
+        // AP profile matching the client's netdev: band + ESSID for the
+        // circuit id; bss map: iface -> BSSID for the remote id.
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap-1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifname": "w2v5", "band": "5g", "ssid": "wifictl-eap"}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap-1".into(), field: "bss_map".into() },
+            serde_json::json!({"w2v5": bssid_s}),
             None,
         );
         let mut sh = ProxyShared::new_sim(HashMap::from([(100u16, "wired0".to_string())]));
@@ -1951,12 +2019,34 @@ mod tests {
         let o82 = dhcpv4_option(&sent.1, 82).expect("option 82 on the relayed request");
         let body = &o82[2..];
         let cid_len = body[1] as usize;
-        assert_eq!(std::str::from_utf8(&body[2..2 + cid_len]).unwrap(), "ap-1/w2v5");
+        assert_eq!(
+            std::str::from_utf8(&body[2..2 + cid_len]).unwrap(),
+            "ap-1/5GHz/wifictl-eap",
+            "circuit id names AP, band and ESSID"
+        );
         assert_eq!(
             std::str::from_utf8(&body[4 + cid_len..]).unwrap(),
-            mac_s,
-            "remote id is the client MAC"
+            bssid_s,
+            "remote id is the BSSID"
         );
+    }
+
+    #[test]
+    fn client_relay_info_segments_skip_unknown_and_bssid_falls_back() {
+        let store = Arc::new(StateStore::new("controller0"));
+        // Only AP known: circuit is just the AP name, remote id falls back
+        // to the client MAC.
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:99".into(), field: "ap".into() },
+            serde_json::json!("ap-9"),
+            None,
+        );
+        let (circuit, bssid) =
+            client_relay_info(&store, "02:00:00:00:00:99", crate::now_ms()).unwrap();
+        assert_eq!(circuit, "ap-9");
+        assert_eq!(bssid, "02:00:00:00:00:99");
+        // No AP at all: no relay info, no fabrication.
+        assert!(client_relay_info(&store, "02:00:00:00:00:77", crate::now_ms()).is_none());
     }
 
     #[test]
