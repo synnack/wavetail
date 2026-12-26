@@ -14,5 +14,8 @@ hostapd ubus:
 Configuration: `/etc/wifictl/agent.conf` (TOML), service
 `/etc/init.d/wifictl-agent` (UCI `wifictl-agent.main.enabled`).
 
-Still to add: desired-state/profile apply, BTM policy, EVPN IP bindings, BFD,
-and mTLS control channel.
+The agent applies desired-state profiles over the mTLS channel (SSIDs,
+encryption, VLANs, per-radio settings, RADIUS/DAS), executes BTM steering
+requests, reports EVPN IP bindings and BFD peer health, and manages tunnels
+and IPsec. All originally planned capabilities are implemented — see
+`docs/implementation-status.md` for the verified detail.

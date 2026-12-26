@@ -92,10 +92,20 @@ automatically on GitHub.
   and key delivery, with patched hostapd/mt76 support for keyed BSSes.
 - Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
   neighbour APs and per-client PMK-R1 coordination.
+- Client steering: 11v BSS Transition Management requests with ping-pong
+  guardrails (8 dB margin, no down-steer, blacklist window).
+- Client localization from beacon-report RSSI lateration (coarse, with an
+  explicit certainty statement), exposed via UI and MCP.
+- Controller-computed 802.11k neighbor reports pushed to hostapd's neighbor
+  database (rrm_nr_set) from floorplan topology.
+- Per-client health scoring, disconnect reasons and authentication-latency
+  timelines in the clients view.
 - EVPN client binding reporting from APs and controller-side proxy ARP/ND,
   DHCPv4/DHCPv6 relay and IPv6 RA relay. APs stay L2 bridges and do not emit
   router advertisements; IPv6 is preserved as a first-class protocol.
 - Optional per-AP IPsec transport mode between APs and controllers.
+- Client-sharded multi-process data-plane workers (kernel fanout, bridge-FDB
+  downlink) for the raw split-MAC path.
 
 ### Telemetry and observability
 
@@ -205,9 +215,8 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   and dedicated spectrum monitoring add little at the target scale, and
   serving APs do not perform continuous off-channel scans. Probe/telemetry
   visibility covers the operational basics.
-- **Client positioning and closed-loop tuning:** client beacon-report
-  positioning and autonomous, event-driven live TX-power tuning; the RF planner
-  currently produces reviewed plans rather than unattended changes.
+- **Closed-loop TX-power tuning:** the RF planner produces reviewed plans;
+  autonomous, event-driven live TX-power tuning is not implemented.
 - **On-demand packet capture:** temporary, targeted capture for incident
   debugging is a to-do; continuous traffic mirroring is not planned.
 - **Traffic visibility:** DPI/application classification is intentionally out

@@ -176,12 +176,13 @@ docs remain the target architecture.
   real-time presence; timeline correlation with DHCP/EVPN bindings is still
   pending.
 - Full desired-state/profile model (radios, per-WLAN local-breakout/tunnel
-  modes, BTM, upgrade channels), client MAC/IP EVPN bindings/Type-2 routes
-  (controller-side FRR origination prototype verified with static FDB/neigh on
-  a `vxclients` port, but no API/agent binding registry or safe forwarding path
-  yet), forwarding failover on BFD events, BUM drop/RA multicast-to-unicast,
-  CoA policy changes (Disconnect request path exists), OIDC/admin UI, upgrade
-  orchestration, dashboards are not implemented yet.
+  modes, DAS/CoA), client MAC/IP EVPN bindings with Type-2 route origination
+  via the binding registry, forwarding failover on BFD events, BUM drop/
+  RA multicast-to-unicast, OIDC and local-account admin UI, dashboards,
+  and the floorplan/RF planning toolchain are implemented and deployed (see
+  the verified sections above). Still open: upgrade orchestration, the safe
+  client-forwarding path via the registry port, and timeline correlation
+  between RADIUS sessions and DHCP/EVPN bindings.
 - Lab defaults include static shared secrets in Ansible template
   (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
   replace with per-AP secrets/real upstream before production.
