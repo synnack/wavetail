@@ -1551,4 +1551,224 @@ mod eap_relay_tests {
         assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
         let _ = cfg;
     }
+
+    // --- reauthentication storm: 1024 concurrent TTLS/PAP conversations ----
+
+    /// Concurrent mock RADIUS: one socket, answers `sessions` conversations of
+    /// `rounds_per_session` rounds each, arriving interleaved. All requests
+    /// come from the relay's single upstream socket and the relay allocates a
+    /// fresh RADIUS id per exchange — so conversations are demultiplexed by
+    /// the State attribute (tag) the relay echoes back on every round after
+    /// the first, not by id. `delay_us` models real upstream latency.
+    fn spawn_concurrent_radius(
+        sessions: usize,
+        rounds_per_session: usize,
+        delay_us: u64,
+    ) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        use std::collections::HashMap;
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        srv.set_read_timeout(Some(Duration::from_millis(10_000))).unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            // State tag -> rounds answered for that conversation.
+            let mut rounds: HashMap<[u8; 4], usize> = HashMap::new();
+            let mut next_tag: u32 = 0;
+            let mut sessions_done = 0usize;
+            while sessions_done < sessions {
+                let (n, peer) = match srv.recv_from(&mut buf) {
+                    Ok(r) => r,
+                    Err(_) => break,
+                };
+                let req = match Packet::parse(&buf[..n]) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                // install_cfg aims the accounting socket at this address too;
+                // skip that traffic instead of miscounting it as a round.
+                if req.code != crate::radius::ACCESS_REQUEST {
+                    continue;
+                }
+                let is_first_round = req.get(ATTR_STATE).is_none();
+                let tag: [u8; 4] = match req.get(ATTR_STATE) {
+                    Some(s) => s.try_into().unwrap(),
+                    None => {
+                        let t = next_tag.to_be_bytes();
+                        next_tag += 1;
+                        t
+                    }
+                };
+                if is_first_round {
+                    assert!(verify_message_authenticator(&req, None, SECRET));
+                    assert_eq!(req.get_string(ATTR_USER_NAME).unwrap(), "walter");
+                }
+                let round = rounds.entry(tag).or_insert(0);
+                *round += 1;
+                if *round < rounds_per_session {
+                    let mut ch = Packet {
+                        code: ACCESS_CHALLENGE,
+                        id: req.id,
+                        authenticator: [0; 16],
+                        attrs: Vec::new(),
+                    };
+                    ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]);
+                    ch.add(ATTR_STATE, tag.to_vec());
+                    set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+                    sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+                    if delay_us > 0 {
+                        std::thread::sleep(Duration::from_micros(delay_us));
+                    }
+                    srv.send_to(&ch.encode(), peer).unwrap();
+                } else {
+                    let mut acc = access_accept_with_msk(req.id, &req.authenticator);
+                    set_message_authenticator(&mut acc, Some(&req.authenticator), SECRET);
+                    sign_response_authenticator(&mut acc, &req.authenticator, SECRET);
+                    if delay_us > 0 {
+                        std::thread::sleep(Duration::from_micros(delay_us));
+                    }
+                    srv.send_to(&acc.encode(), peer).unwrap();
+                    rounds.remove(&tag);
+                    sessions_done += 1;
+                }
+            }
+        });
+        (h, addr)
+    }
+
+    /// Storm driver: `clients` concurrent threads, each running a full
+    /// `rounds`-round TTLS/PAP-style conversation for a distinct client MAC.
+    /// Every conversation must complete with the correct frames and a
+    /// captured PMK; returns (wall time, per-client errors).
+    async fn drive_reauth_storm(
+        store: std::sync::Arc<crate::StateStore>,
+        clients: usize,
+        rounds: usize,
+    ) -> (std::time::Duration, Vec<String>) {
+        // Registry: the BSS must be a known keyed BSS for the M1 path
+        // (same setup as full_eap_conversation_captures_pmk_and_opens_m1_path).
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        let mut handles = Vec::with_capacity(clients);
+        let start = std::time::Instant::now();
+        for i in 0..clients {
+            let store = store.clone();
+            let client: [u8; 6] = [0x02, 0xaa, 0xbb, 0x00, (i >> 8) as u8, (i & 0xff) as u8];
+            handles.push(tokio::task::spawn_blocking(move || {
+                let out = submit(&store, "ap2", "w2v5", client, BSSID, eap_identity_resp(1, "walter"));
+                if out.len() != 1 {
+                    return Err(format!("client {} round 1: got {} frames", i, out.len()));
+                }
+                for r in 2..rounds {
+                    let mut eap = eap_md5_resp();
+                    eap[1] = r as u8;
+                    let out = submit(&store, "ap2", "w2v5", client, BSSID, eap);
+                    if out.len() != 1 {
+                        return Err(format!("client {} round {}: got {} frames", i, r, out.len()));
+                    }
+                }
+                let mut eap = eap_md5_resp();
+                eap[1] = rounds as u8;
+                let out = submit(&store, "ap2", "w2v5", client, BSSID, eap);
+                if out.len() != 2 {
+                    return Err(format!("client {} final: got {} frames", i, out.len()));
+                }
+                let key = crate::StateKey::Pmk {
+                    client: crate::splitmac::mac_str(&client),
+                    pmkid: "wifictl-eap".into(),
+                };
+                if store.get(&key, crate::now_ms()).is_none() {
+                    return Err(format!("client {}: pmk not captured", i));
+                }
+                Ok(())
+            }));
+        }
+        let mut failures = Vec::new();
+        for h in handles {
+            if let Err(e) = h.await.unwrap() {
+                failures.push(e);
+            }
+        }
+        (start.elapsed(), failures)
+    }
+
+    /// Reauthentication storm at the edge of the current design: 256
+    /// concurrent clients, each a 6-round TTLS/PAP conversation (identity +
+    /// 4 inner rounds + final auth). 256 is the RADIUS id space; the mock
+    /// demuxes by State, so this validates per-session correctness and PMK
+    /// capture under full concurrency, not just the happy single session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn reauth_storm_256_clients_6_rounds() {
+        const CLIENTS: usize = 256;
+        const ROUNDS: usize = 6;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = store();
+        let (mock, mock_addr) = spawn_concurrent_radius(CLIENTS, ROUNDS, 0);
+        install_cfg(mock_addr);
+
+        let (elapsed, failures) = drive_reauth_storm(store.clone(), CLIENTS, ROUNDS).await;
+        mock.join().unwrap();
+
+        assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+        // Sanity bound, not the throughput contract: the relay serializes
+        // every exchange on one upstream socket, so this must stay linear in
+        // clients × rounds and never hang. The 1s/1024-client contract is
+        // reauth_storm_1024_clients_6_rounds (below, requires the async bus).
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "256-client storm took {:?}; expected linear behavior, possible hang",
+            elapsed
+        );
+    }
+
+    /// The full reauthentication storm: 1024 concurrent clients, 6 round
+    /// trips each, against an upstream with 500 µs simulated latency — all
+    /// inside one second, every PMK captured.
+    ///
+    /// Currently impossible for the relay as implemented: the single global
+    /// upstream socket serializes every exchange behind one mutex
+    /// (1024 × 6 × 500 µs ≈ 3 s at best, far worse in practice). This is the
+    /// executable contract the async agent bus must satisfy; kept ignored in
+    /// the suite so the requirement stays verifiable, not prose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "requires async agent bus: current relay serializes on one upstream socket"]
+    async fn reauth_storm_1024_clients_6_rounds() {
+        const CLIENTS: usize = 1024;
+        const ROUNDS: usize = 6;
+        const DELAY_US: u64 = 500;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = store();
+        let (mock, mock_addr) = spawn_concurrent_radius(CLIENTS, ROUNDS, DELAY_US);
+        install_cfg(mock_addr);
+
+        let (elapsed, failures) = drive_reauth_storm(store.clone(), CLIENTS, ROUNDS).await;
+        mock.join().unwrap();
+
+        assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "storm took {:?}; the relay serializes on one upstream socket and \
+             cannot sustain 1024 concurrent conversations",
+            elapsed
+        );
+    }
 }
