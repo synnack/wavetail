@@ -63,6 +63,8 @@ static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 			   const char *pmkid, int akmp, int expires);
 static void fetch_pmksa_on_demand(const char *ifname, const char *mac);
 static void ondemand_pmksa_forget(const char *iface, const char *mac);
+static void queue_beacon_obs(const char *iface, const char *client,
+			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
@@ -736,12 +738,13 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		return 0;
 	}
 	if (!strcmp(method, "beacon-report")) {
-		enum { BR_ADDR, BR_REPORT, BR_RCPI, BR_RSNI, __BR_MAX };
+		enum { BR_ADDR, BR_REPORT, BR_RCPI, BR_RSNI, BR_BSSID, __BR_MAX };
 		static const struct blobmsg_policy p[__BR_MAX] = {
 			[BR_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
 			[BR_REPORT] = { .name = "report", .type = BLOBMSG_TYPE_STRING },
 			[BR_RCPI] = { .name = "rcpi", .type = BLOBMSG_TYPE_INT16 },
 			[BR_RSNI] = { .name = "rsni", .type = BLOBMSG_TYPE_INT16 },
+			[BR_BSSID] = { .name = "bssid", .type = BLOBMSG_TYPE_STRING },
 		};
 		struct blob_attr *tb[__BR_MAX] = {0};
 		blobmsg_parse(p, __BR_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
@@ -762,6 +765,16 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 				if (c->strikes >= g_cfg.strikes)
 					c->blacklist_until = time(NULL) + g_cfg.blacklist_s;
 			}
+		}
+		 /* Measured-BSS observation for visibility/localization: the
+		  * report's bssid is the BSS the client HEARD (not ours). */
+		if (tb[BR_BSSID] && tb[BR_RCPI]) {
+			const char *rep_if = find_iface_by_obj(req ? req->object : 0);
+			if (rep_if)
+				queue_beacon_obs(rep_if, mac,
+						 blobmsg_get_string(tb[BR_BSSID]),
+						 (int)blobmsg_get_u16(tb[BR_RCPI]),
+						 tb[BR_RSNI] ? (int)blobmsg_get_u16(tb[BR_RSNI]) : 0);
 		}
 	}
 	return 0;
@@ -4210,6 +4223,248 @@ static void maybe_report_bss_inventory(void)
 	}
 }
 
+/* ---- client beacon observations (visibility + localization) ----
+ * Every beacon-report notification carries the MEASURED bssid + RCPI: one
+ * report per BSS the client heard. Queue them and flush batched to the
+ * controller (beacon-table reports from locate requests land here too). */
+#define MAX_BCN_OBS_Q (AP_MAX_STAS * 4)
+static struct {
+	char iface[32];
+	char client[18];
+	char bssid[18];
+	int rcpi;
+	int rsni;
+} g_bcn_q[MAX_BCN_OBS_Q];
+static int g_bcn_q_n;
+
+static void queue_beacon_obs(const char *iface, const char *client,
+			     const char *bssid, int rcpi, int rsni)
+{
+	unsigned int m[6];
+	char extra[2], cmac[18], cbssid[18];
+	if (!iface || !client || !bssid || g_bcn_q_n >= MAX_BCN_OBS_Q)
+		return;
+	if (sscanf(client, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	if (sscanf(bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	snprintf(cbssid, sizeof(cbssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	if (rcpi <= 0 || rcpi > 220)
+		return;
+	/* Dedup (same reporter+measured BSS within a queue window). */
+	for (int i = 0; i < g_bcn_q_n; i++) {
+		if (!strcmp(g_bcn_q[i].client, cmac) &&
+		    !strcmp(g_bcn_q[i].bssid, cbssid)) {
+			g_bcn_q[i].rcpi = rcpi;
+			g_bcn_q[i].rsni = rsni;
+			return;
+		}
+	}
+	struct {
+		char iface[32];
+		char client[18];
+		char bssid[18];
+		int rcpi;
+		int rsni;
+	} *slot = (void *)&g_bcn_q[g_bcn_q_n++];
+	snprintf(slot->iface, sizeof(slot->iface), "%s", iface);
+	snprintf(slot->client, sizeof(slot->client), "%s", cmac);
+	snprintf(slot->bssid, sizeof(slot->bssid), "%s", cbssid);
+	slot->rcpi = rcpi;
+	slot->rsni = rsni;
+}
+
+static void flush_beacon_obs(void)
+{
+	if (!g_bcn_q_n || !g_cfg.controller_count)
+		return;
+	/* One POST per (iface, client) group. */
+	while (g_bcn_q_n > 0) {
+		char body[2048];
+		int off = snprintf(body, sizeof(body),
+				   "{\"ifname\":\"%s\",\"client\":\"%s\",\"reports\":[",
+				   g_bcn_q[0].iface, g_bcn_q[0].client);
+		int count = 0;
+		int w = 0;
+		for (int i = 0; i < g_bcn_q_n && off < (int)sizeof(body) - 64; i++) {
+			if (strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) ||
+			    strcmp(g_bcn_q[i].client, g_bcn_q[0].client))
+				continue;
+			int n = snprintf(body + off, sizeof(body) - (size_t)off,
+					 "%s{\"bssid\":\"%s\",\"rcpi\":%d,\"rsni\":%d}",
+					 count ? "," : "",
+					 g_bcn_q[i].bssid, g_bcn_q[i].rcpi,
+					 g_bcn_q[i].rsni);
+			if (n <= 0 || n >= (int)sizeof(body) - off)
+				break;
+			off += n;
+			count++;
+		}
+		off += snprintf(body + off, sizeof(body) - (size_t)off, "]}");
+		/* Compact the queue: drop flushed entries. */
+		int newn = 0;
+		for (int i = 0; i < g_bcn_q_n; i++) {
+			bool flushed =
+				!strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) &&
+				!strcmp(g_bcn_q[i].client, g_bcn_q[0].client);
+			if (!flushed)
+				g_bcn_q[newn++] = g_bcn_q[i];
+		}
+		g_bcn_q_n = newn;
+		(void)w;
+		if (count <= 0)
+			continue;
+		for (int c = 0; c < g_cfg.controller_count; c++) {
+			size_t rlen = 0;
+			char *resp = https_request(g_cfg.controllers[c], "POST",
+						   "/v1/agent/beacon-report", body,
+						   (size_t)off, g_cfg.cert, g_cfg.key,
+						   g_cfg.ca, &rlen);
+			if (!resp)
+				continue;
+			free(resp);
+			break;
+		}
+	}
+}
+
+/* Locate request from desired: {"loc_req":{"mac":..,"seq":..}}.
+ * Runs an 802.11k beacon-table measurement (mode 2): the client reports
+ * EVERY bss it hears from its cache — no off-channel tuning. Reports flow
+ * back through beacon-report notifications. */
+static void run_loc_req(json_object *root)
+{
+	json_object *o;
+	if (!root || !json_object_object_get_ex(root, "loc_req", &o) ||
+	    json_object_get_type(o) != json_type_object)
+		return;
+	const char *mac = json_get_string(o, "mac");
+	json_object *seqo = NULL;
+	if (!mac || !json_object_object_get_ex(o, "seq", &seqo))
+		return;
+	long long seq = json_object_get_int64(seqo);
+	static long long last_seq;
+	static bool have_seq;
+	if (have_seq && seq == last_seq)
+		return;
+	unsigned int m[6];
+	char extra[2], cmac[18];
+	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	for (int i = 0; i < g_iface_count; i++) {
+		if (!g_ifaces[i].channel || !g_ifaces[i].op_class)
+			continue; /* status not yet polled */
+		struct blob_buf b = {0};
+		blob_buf_init(&b, 0);
+		blobmsg_add_string(&b, "addr", cmac);
+		blobmsg_add_u32(&b, "mode", 2); /* beacon table */
+		blobmsg_add_u32(&b, "op_class", g_ifaces[i].op_class);
+		blobmsg_add_u32(&b, "channel", g_ifaces[i].channel);
+		blobmsg_add_u32(&b, "duration", 20);
+		int ret = ubus_invoke(g_ubus, g_ifaces[i].id, "rrm_beacon_req",
+				      b.head, NULL, NULL, 500);
+		blob_buf_free(&b);
+		if (ret == 0) {
+			fprintf(stderr, "locate %s: beacon table via %s\n",
+				cmac, g_ifaces[i].name);
+			have_seq = true;
+			last_seq = seq;
+			return;
+		}
+	}
+}
+
+/* 11v BTM steering from desired: {"btm":[{"mac":..,"target":..,"nr":hex}]}.
+ * The candidate list carries the controller-built neighbor report. Same
+ * (client,target) is not repeated for 10 minutes. */
+static void run_btm(json_object *root)
+{
+	json_object *arr;
+	if (!root || !json_object_object_get_ex(root, "btm", &arr) ||
+	    json_object_get_type(arr) != json_type_array)
+		return;
+	size_t n = json_object_array_length(arr);
+	time_t now = time(NULL);
+	for (size_t i = 0; i < n; i++) {
+		json_object *e = json_object_array_get_idx(arr, i);
+		const char *mac = json_get_string(e, "mac");
+		const char *target = json_get_string(e, "target");
+		const char *nr = json_get_string(e, "nr");
+		unsigned int m[6];
+		char extra[2], cmac[18], ctgt[18];
+		if (!mac || !target ||
+		    sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+		    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+		    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+			continue;
+		snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+			 m[0], m[1], m[2], m[3], m[4], m[5]);
+		if (sscanf(target, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
+		    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+		    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+			continue;
+		snprintf(ctgt, sizeof(ctgt), "%02x:%02x:%02x:%02x:%02x:%02x",
+			 m[0], m[1], m[2], m[3], m[4], m[5]);
+		if (nr && !nr_hex_ok(nr))
+			continue;
+		/* 10-minute per-(client,target) dedupe. */
+		static struct { char mac[18]; char tgt[18]; time_t at; } last[AP_MAX_STAS * 4];
+		static int last_n;
+		int slot = -1;
+		for (int j = 0; j < last_n; j++) {
+			if (!strcmp(last[j].mac, cmac) && !strcmp(last[j].tgt, ctgt)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot >= 0 && now - last[slot].at < 600)
+			continue;
+		bool sent = false;
+		char list[512];
+		if (nr && nr[0])
+			snprintf(list, sizeof(list),
+				 "'{\"addr\":\"%s\",\"abridged\":true,"
+				 "\"neighbors\":[\"%s\"]}'",
+				 cmac, nr);
+		else
+			snprintf(list, sizeof(list),
+				 "'{\"addr\":\"%s\",\"abridged\":true}'", cmac);
+		for (int j = 0; j < g_iface_count && !sent; j++) {
+			char cmd[640];
+			snprintf(cmd, sizeof(cmd),
+				 "ubus call hostapd.%s bss_transition_request %s 2>/dev/null",
+				 g_ifaces[j].name, list);
+			sent = system(cmd) == 0;
+		}
+		if (sent) {
+			if (slot < 0 && last_n < (int)(sizeof(last) / sizeof(last[0])))
+				slot = last_n++;
+			if (slot >= 0) {
+				snprintf(last[slot].mac, sizeof(last[slot].mac), "%s", cmac);
+				snprintf(last[slot].tgt, sizeof(last[slot].tgt), "%s", ctgt);
+				last[slot].at = now;
+			}
+			fprintf(stderr, "btm %s -> %s\n", cmac, ctgt);
+		}
+	}
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -4234,6 +4489,8 @@ static void poll_desired(void)
 				apply_controller_uplinks(root);
 				apply_desired_beacon_policy(root);
 				apply_desired_neighbors(root);
+				run_loc_req(root);
+				run_btm(root);
 				json_object_put(root);
 			}
 			free(body);
@@ -4248,6 +4505,8 @@ static void poll_desired(void)
 		apply_controller_uplinks(root);
 		apply_desired_beacon_policy(root);
 		apply_desired_neighbors(root);
+		run_loc_req(root);
+		run_btm(root);
 		/* Preferred: "profiles" array of per-interface resolved profiles.
 		 * Fallback: legacy single "profile" object. The tunnel mode is
 		 * taken from the first profile that declares one (per-AP tunnel;
@@ -4434,6 +4693,7 @@ static void poll_clients(void)
 static void policy_tick(struct uloop_timeout *timer)
 {
 	poll_clients();
+	flush_beacon_obs();
 	uloop_timeout_set(timer, 500);
 }
 
