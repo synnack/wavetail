@@ -548,6 +548,14 @@ async function loadOverview() {
       ['Telemetry', d.telemetry_available ? 'online' : 'unavailable'],
     ]));
     $('ov-updated').textContent = 'Updated ' + new Date(d.now_ms).toISOString() + (d.telemetry_error ? ' — telemetry unavailable' : '');
+    const issues = d.issues || [];
+    if (!issues.length) {
+      $('ov-issues').replaceChildren(mk('span', { class: 'ok' }, 'No issues detected.'));
+    } else {
+      table($('ov-issues'), ['Severity','Type','Subject','Message','Since'], issues.map(i => [
+        i.severity, i.kind, i.subject || '-', i.message || '-', i.since_ms ? new Date(i.since_ms).toISOString() : '-'
+      ]), null, {sortable:true, defaultSort:0});
+    }
     donut($('chart-ap-status'), d.ap_status_pie);
     donut($('chart-band'), d.clients_by_band);
     donut($('chart-ssid'), d.clients_by_ssid);

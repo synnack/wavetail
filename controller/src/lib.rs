@@ -22,6 +22,7 @@ pub mod floorplan_import;
 pub mod ft;
 pub mod ft_keys;
 pub mod ha;
+pub mod issues;
 
 pub mod locate;
 pub mod mcp;

@@ -268,6 +268,7 @@ pub struct DashboardData {
     pub associations_by_ssid_series: Vec<SsidSeries>,
     pub controllers: Vec<ControllerHealth>,
     pub users: Vec<serde_json::Value>,
+    pub issues: Vec<crate::issues::Issue>,
 }
 
 #[derive(Debug, Clone)]
@@ -1228,9 +1229,11 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
             channels: Vec::new(),
         });
     }
+    let issues = crate::issues::collect_issues(store, at_ms);
     let mut out = DashboardData {
         now_ms: at_ms,
         controller_id: store.controller_id().to_string(),
+        issues,
         telemetry_available: clickhouse_url().is_some(),
         telemetry_error: None,
         aps_total: ov.aps_total,

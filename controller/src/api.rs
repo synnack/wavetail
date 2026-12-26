@@ -2044,6 +2044,25 @@ async fn route_read(store: &std::sync::Arc<StateStore>, cfg: &ConfigManager, pat
                 }),
             )
         }
+        "/v1/read/issues" => {
+            let at = now_ms();
+            let issues = crate::issues::collect_issues(store, at);
+            let mut critical = 0usize;
+            let mut warning = 0usize;
+            let mut info = 0usize;
+            for i in &issues {
+                match i.severity.as_str() {
+                    "critical" => critical += 1,
+                    "warning" => warning += 1,
+                    _ => info += 1,
+                }
+            }
+            response("200 OK", &serde_json::json!({
+                "at_ms": at,
+                "issues": issues,
+                "counts": {"critical": critical, "warning": warning, "info": info},
+            }))
+        }
         "/v1/read/telemetry" => {
             let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);
             let d = crate::telemetry::dashboard(store, now_ms(), minutes * 60).await;
@@ -3394,6 +3413,20 @@ ap "ap1" {
             store.get(&StateKey::UserField { client: mac.into(), field: "fast_reconnects".into() }, now_ms()),
             Some(serde_json::json!(1))
         );
+    }
+
+    #[tokio::test]
+    async fn read_issues_route_returns_sorted_issues() {
+        let store = std::sync::Arc::new(StateStore::new("read-issues"));
+        store.set_local(
+            StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() },
+            serde_json::json!(false), None,
+        );
+        let (cfg, _dir) = manager("read-issues");
+        let resp = route_read(&store, &cfg, "/v1/read/issues").await;
+        let body = json_body(&resp);
+        assert_eq!(body["counts"]["critical"], 1, "{body}");
+        assert_eq!(body["issues"][0]["kind"], "controller_uplink_down", "{body}");
     }
 
     #[tokio::test]

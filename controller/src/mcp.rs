@@ -73,6 +73,11 @@ pub fn tools() -> Vec<Value> {
             "Uncommitted candidate-vs-active configuration diff, if a candidate exists.",
             json!({}), &[],
         ),
+        tool(
+            "get_issues",
+            "All currently detected problems ordered by severity: client trouble, AP/switch/controller health, MTU, and VLAN/DNS/internet probe failures.",
+            json!({}), &[],
+        ),
     ]
 }
 
@@ -126,6 +131,7 @@ pub async fn call_tool(client: &RemoteController, name: &str, args: &Value) -> R
             let m = minutes_arg(args)?;
             client.json("GET", &format!("/v1/read/telemetry?minutes={m}"), None).await
         }
+        "get_issues" => client.json("GET", "/v1/read/issues", None).await,
         "logs" => {
             let m = minutes_arg(args)?;
             let limit = match args.get("limit") {
@@ -323,6 +329,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"get_config"));
         assert!(names.contains(&"logs"));
+        assert!(names.contains(&"get_issues"));
     }
 
     #[tokio::test]
