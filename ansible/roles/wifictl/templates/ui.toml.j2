@@ -1,6 +1,15 @@
+listen = "[::]:443"
+# Public ACME certificate for {{ pki_dns_name | default(inventory_hostname) }};
+# renewed in place by certbot (systemd timer). Falls back to the internal
+# PKI certificate on port 7445 when no ACME cert exists yet (fresh installs).
+{% if ui_acme_cert_dir is defined and ui_acme_cert_dir %}
+cert = "{{ ui_acme_cert_dir }}/fullchain.pem"
+key = "{{ ui_acme_cert_dir }}/privkey.pem"
+{% else %}
 listen = "[::]:7445"
 cert = "/etc/wifictl/pki/controller.crt"
 key = "/etc/wifictl/pki/controller.key"
+{% endif %}
 controller_url = "https://{{ wifictl_ip }}:7444"
 controller_cert = "/etc/wifictl/pki/controller.crt"
 controller_key = "/etc/wifictl/pki/controller.key"

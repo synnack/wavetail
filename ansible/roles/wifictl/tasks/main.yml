@@ -165,6 +165,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
+      ReadOnlyPaths=/etc/letsencrypt
       ReadWritePaths=/var/log/wifictl
 
       [Install]

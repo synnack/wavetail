@@ -1,0 +1,6 @@
+---
+# Kept for role completeness; renewal hooks restart the UI directly.
+- name: Restart wifictl-ui
+  ansible.builtin.systemd_service:
+    name: wifictl-ui
+    state: restarted

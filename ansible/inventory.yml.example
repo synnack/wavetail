@@ -8,6 +8,9 @@ all:
   children:
     controllers:
       vars:
+        # Registration address for Let's Encrypt (optional; omit to register
+        # without an email).
+        # certbot_email: acme@example.net
         # Subnets allowed to query the controller NTP service.
         ntp_allow_networks:
           - 192.0.2.0/24
@@ -17,6 +20,9 @@ all:
           ansible_host: controller-a.example.net
           ansible_user: root
           pki_dns_name: controller-a.example.net
+          # Public DNS names for the ACME certificate (UI on 443). Omit to
+          # fall back to the internal PKI certificate on port 7445.
+          certbot_domains: [controller-a.example.net]
           wifictl_ip: 192.0.2.10
           wifictl_hostname: controller-a.example.net
           underlay_mtu: 9000
@@ -26,6 +32,7 @@ all:
           ansible_host: controller-b.example.net
           ansible_user: root
           pki_dns_name: controller-b.example.net
+          certbot_domains: [controller-b.example.net]
           wifictl_ip: 192.0.2.11
           wifictl_hostname: controller-b.example.net
           underlay_mtu: 9000
