@@ -31,7 +31,7 @@ chmod 644 "$stage/etc/wifictl/$conf" "$stage/etc/config/$name"
 set -- "$sdk/staging_dir/host/bin/apk" mkpkg \
   --info "name:$name" --info "version:0.1.0-r1" \
   --info "arch:aarch64_cortex-a53" \
-  --info "license:GPL-3.0-only" --info "origin:$name" \
+  --info "license:GPL-2.0-or-later" --info "origin:$name" \
   --files "$stage" --output "$out"
 if [ "$pkg" = sta-sim ]; then
   # A root service and a PSK-bearing UCI file must not belong to the SDK user.

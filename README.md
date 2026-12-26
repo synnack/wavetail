@@ -152,6 +152,15 @@ Point any MCP client at `https://<controller>/mcp` (port 443, public ACME certif
 
 - Airtime fairness.
 
+## License
+
+wifictl is licensed under **GPL-2.0-or-later** — chosen for maximum
+compatibility with the OpenWrt ecosystem, whose base system and packages are
+predominantly GPL-2.0-or-later. The one library with additional terms is
+`rustici` (the strongSwan vici client, LGPL-2.1-or-later), used by the
+controller for IPsec control; its source is available on crates.io as
+shipped. Third-party notices are collected in the `NOTICE` file.
+
 ## Not yet implemented / future work
 
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe

@@ -3,6 +3,8 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=wifictl-telemetry
 PKG_VERSION:=0.1.0
 PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-or-later
+PKG_LICENSE_FILES:=../COPYING
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
 include $(INCLUDE_DIR)/package.mk

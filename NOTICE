@@ -1,0 +1,53 @@
+wifictl — third-party software notices
+=======================================
+
+This project includes code from the following third-party projects.
+All licenses below apply to the respective components.
+
+--- Controller (Rust crates, statically linked) ------------------------
+
+ring 0.17 — Copyright (c) 1998-2025 The Ring Project authors.
+  Licensed under the Apache License 2.0 AND the ISC license.
+  https://github.com/briansmith/ring
+
+rustici 1.1 — Rust implementation of davici, Copyright (C) 2025 Mira Mobility.
+  Based on the davici library from the strongSwan project
+  (Copyright secunet Security Networks AG).
+  Licensed under LGPL-2.1-or-later.
+  https://github.com/mira-mobility/rustici
+  Source available from crates.io; see also the controller NOTICE above.
+
+rustls 0.23, rustls-pemfile, rustls-pki-types, rustls-webpki
+  — Apache-2.0 OR ISC OR MIT; ISC portions Copyright (c) Joseph Birr-Pixton
+  and contributors. https://github.com/rustls
+
+serde, serde_json, tokio, dashmap, kdl, toml, socket2, libc, x509-parser,
+  asn1-rs/der-parser/nom, aes/ghash/hmac/sha1/md-5/cipher/digest,
+  and other helper crates — MIT OR Apache-2.0 (or MIT).
+  Full texts ship in each crate's source; obtained via crates.io.
+
+unicode-ident — (MIT OR Apache-2.0) AND Unicode-3.0.
+  The Unicode license file is included in the crate.
+
+subtle — BSD-3-Clause.
+
+--- AP packages (dynamically linked at runtime) ------------------------
+
+OpenSSL 3 (libssl, libcrypto) — Apache License 2.0.
+  Copyright (c) 1998-2025 The OpenSSL Project Authors.
+
+musl libc — MIT. Copyright (c) 2005-2024 Rich Felker and contributors.
+
+libubox — ISC. Copyright (c) 2008-2024 OpenWrt project and contributors.
+
+libubus — LGPL-2.1. Copyright (c) 2010-2024 OpenWrt project and contributors.
+
+json-c — MIT. Copyright (c) 2009-2024 Eric Haszlakiewicz and contributors.
+
+libnl (runtime for wifictl-telemetry) — LGPL-2.1.
+
+strongSwan (swanctl, runtime dependency when IPsec is enabled) — GPL-2.0-or-later.
+
+--- License of this project --------------------------------------------
+
+wifictl itself is licensed under GPL-2.0-or-later. See the LICENSE file.
