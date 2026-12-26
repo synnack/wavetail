@@ -1,209 +1,127 @@
 # Implementation status (lab)
 
-This file tracks what is actually built/deployed versus planned. The design
-docs remain the target architecture.
+Two parts:
 
-## Deployed and verified
+1. **Current state** — what is built and deployed *right now*. Kept in sync
+   with reality; if this section disagrees with the code, the code wins and
+   the section gets fixed.
+2. **Journal** — dated entries: benchmarks, incident root causes, decisions.
+   Append-only; entries describe what was true *at that date* and are never
+   retroactively edited.
 
-### Controllers (`controller0`, `controller1`)
+---
 
-- Debian 13, Ansible-managed, OpenSSL CA on both controllers, controller leaf
-  certs (20y, random serials), AP leaf cert `ap-1` (20y, random serial,
-  clientAuth), mTLS peer links on `:7443`.
-- Rust `wifictl-controller`:
-  - in-memory `DashMap` live state with versioned LWW, TTL expiry, peer
-    snapshot/update/ack sync over mTLS;
-  - first peer join gated on `chronyc tracking` `Leap status: Normal`; after
-    joining, reconnects are not gated;
-  - local state persisted to ClickHouse `wifictl.state`
-    (`ReplacingMergeTree`) and loaded at startup;
-  - mTLS admin API on `:7444` with controller-certificate role check; AP certs
-    may call `/health` and `/v1/pmk/get` only;
-  - `wifictl` CLI for health/snapshot/get/set/expire plus debug views with a
-  consistent pattern — `<cmd> [prefix]` lists everything on no arg and filters
-  on a prefix arg: `ap [name]` / `profiles` (alias), `bindings`, `presence`,
-  `pmk [client-prefix]` (all filtered from the snapshot).
-- RADIUS/RadSec proxy in the controller:
-  - UDP `:1812` auth, UDP `:1813` accounting, and RadSec TLS `:2083` listeners;
-  - forwards Access-Request/Accounting-Request to local FreeRADIUS with
-    per-hop shared-secret re-signing, Message-Authenticator validation/recompute,
-    User-Password decrypt/re-encrypt, EAP/State/Proxy-State opaque forwarding;
-  - decrypts MS-MPPE-Recv/Send-Key from Access-Accept, derives PMK/PMKID from
-    Calling/Called-Station-Id, stores PMK+MSK in live state (synced/persisted),
-    re-encrypts keys for the AP shared secret.
-- FreeRADIUS on `127.0.0.1:1812/1813` behind the proxy; EAP-TLS configured with
-  controller certificate/CA and a test client cert. Verified end-to-end with
-  `eapol_test` through the controller UDP proxy: EAP-TLS Access-Accept,
-  MS-MPPE keys re-encrypted for the AP secret, PMK captured and persisted in
-  ClickHouse (client `02:00:00:00:00:01`).
-- ClickHouse (`26.8 LTS`, loopback-only, memory capped) with `wifictl` database:
-  - `otlp_metrics`, `otlp_logs`, `state`, `radius_detail_lines`;
-- Vector 0.64 with OTLP/mTLS receiver (`:4318`, client cert required),
-  transforms to ClickHouse metrics/logs, FreeRADIUS detail file reduced and
-  parsed by VRL into `radius_accounting` (plus raw `radius_detail_lines`),
-  disk buffers.
-- NTP: APs sync from `controller0.example` / `controller1.example`
-  (IPv6 AAAA = the controllers EUI-64 addresses, resolved via DNS — never
-  hardcode ::44-style invented addresses; the controllers run SLAAC).
-  Controllers run chrony with `makestep 0.1 -1` + mutual `peer`, and
-  `allow <controller-lan-v4>` + `allow <controller-lan-v6>` so APs can query.
-  `ntp-fallback.example` remains as last-resort fallback.
-- FRR 10.3 EVPN control plane: BGP EVPN session between controllers established
-  (AS 65000, iBGP over `<underlay-prefix>.44`/`<underlay-prefix>.45`), VXLAN VNI 100 on
-  `vxlan100` attached to `br100`; Type-3 routes exchanged and remote VTEP FDB
-  entries programmed on both controllers.
-- AP VXLAN data plane validated on `ap-1`: Ansible AP role installs
-  `kmod-vxlan`/`ip-full`/`ip-bridge` and a persistent `/etc/init.d/wifictl-vxlan`
-  service (VNI 100, static flood FDB entries to both controller VTEPs,
-  `br100` IPs `<overlay-prefix>.43/44/45`); AP pings both controllers over VXLAN,
-  including a 1472-byte payload.
-- The desired-state profile schema now includes RADIUS/DAS fields
-  (`auth_server`, `auth_port`, `auth_secret`, `acct_server`, `acct_port`,
-  `acct_secret`, `dae_client`, `dae_port`, `dae_secret`); `apply_profile`
-  sets them via UCI on the target BSS, so the controller fully configures
-  hostapd (SSID/encryption/key + RADIUS auth/acct + DAS) for enterprise
-  BSSes through the same mTLS channel. Verified live on `ap-2`.
-- The AP VXLAN/bridge interface names and VNI are per-AP variables now
-  (`ap_bridge`, `ap_vxlan_if`, `ap_vni`, `ap_binding_iface`), defaulting to
-  `br100`/`vxlan100`/100 so per-site layouts can differ without forking
-  templates.
-- EVPN client binding registry API/CLI: `wifictl binding-add` (and
-  `POST /v1/agent/binding` for AP/admin certs) stores MAC/IP/AP state, programs
-  local FDB/neighbor entries on the controller registry port, and FRR
-  originates Type-2 MAC/IP routes to the peer controller, which installs
-  remote VTEP FDB/neighbor entries. Verified end-to-end in `tests/lab-e2e.sh`.
-  The AP agent also reports local IPv4 neighbor bindings from `br100` over
-  mTLS (excluding controller gateway IPs), verified by
-  `tests/lab-binding-report.sh`. Bindings are now tracked per controller with
-  last-seen timestamps and expire (FDB/neighbor entry removed) when the owning
-  AP stops re-reporting them for 30 minutes; `/health` exposes
-  `bindings_programmed` and `/v1/state/expire` runs the sweep. The safe
-  forwarding path for client traffic via the registry port still needs work
-  (the current lab registry port is local-only).
-- Binding expiry now runs in the controller's periodic loop
-  (`expire_interval_s`, default 30 s; `binding_max_age_s`, default 1800 s),
-  removing stale FDB/neighbor entries when an AP stops re-reporting.
-- Optional IPsec transport mode per AP (`ap-ipsec` in fleet config;
-  default false for local breakout/basic VXLAN tunneling). Ansible installs
-  strongSwan packages; the controller and agent generate the swanctl
-  connection configuration from desired state. Enabled on
-  `ap-1` to both controllers via strongSwan IKEv2 PSK
-  (`AES-CBC-256/HMAC-SHA2-256`, MODP-2048): IKE SAs and child SAs are
-  `ESTABLISHED`/`INSTALLED`, selectors cover AP<->controller traffic
-  (including VXLAN UDP 4789), and xfrm packet counters advance during VXLAN
-  ping. Public-area/remote APs can enable it; throughput/CPU tuning and
-  certificate-based IKE auth are still pending (lab uses a shared PSK).
+# Current state
 
-### AP `ap-1` (`<underlay-prefix>.43`)
+## Controllers
 
-- OpenWrt 25.12.6, hostname `ap-1`, DHCP client, no dnsmasq/odhcpd, no
-  listeners on 53/67/547.
-- Lab Wi-Fi enabled (`wifictl-lab` / `wifictl-lab-5g`, WPA2 PSK) to exercise
-  nl80211/ubus collection.
-- `wifictl-telemetry` apk (C, single process, uloop, no inbound listener):
-  - libnl station/survey metrics (updated kernel 6.12 `nl80211.h`, HE/EHT rate
-    fields, scan time, TX duration, MPDU/FCS/airtime weight/ACK signal fields);
-  - hostapd ubus `get_status`/`get_clients` metrics (BSS/airtime/RRM/WNM/DFS,
-    per-station hostapd flags/bytes/airtime/packets/signal/RRM/ext caps);
-  - hostapd ubus notification subscription for `probe`, `auth`, `assoc`,
-    `disassoc`, `deauth`, `sta-authorized`, `beacon-report`, etc.;
-  - OTLP/HTTP protobuf push over mTLS to both controllers (`/v1/metrics` and
-    `/v1/logs`), TOML config, bounded metrics retry queue (8 batches per
-    endpoint), bounded event queue (256), idempotent `event_id`;
-  - verified events/metrics in ClickHouse on both controllers.
-- `wifictl-agent` apk (C, separate from telemetry), now deployed on
-  `ap-2` and `ap-3` (both OpenWrt 25.12.6, managed in the `aps`
-  inventory group, IPsec disabled per-AP). `ap-3` (`<underlay-prefix>.35`) was
-  converted identically to `ap-2`: stock 2.2.6 → intermediate → device
-  initramfs → custom sysupgrade, then the standard AP role. Note: ap-3's
-  apk needed `kmod-vxlan`/`ip-full`/`ip-bridge` pushed manually (kmods feed
-  HTTPS fetch fails from the AP network; packages were pushed over SSH) —
-  the AP role's apk install path should eventually handle kmods feed
-  unavailability explicitly:
-  - 11k beacon-report sampling policy via hostapd ubus:
-    low-SNR threshold `-70 dBm`, interval `900s`, timeout `15s`, 3-strike
-    blacklist `86400s`, optional `all_clients` (default false);
-  - subscribes to `beacon-report` notifications; no inbound listener;
-  - minimal RFC 5880 async BFD responder on UDP 3784; FRR `bfdd` on both
-    controllers peers with the AP (`300ms` tx/rx, multiplier 3) and reports
-    `Status: up`; stopping/restarting the agent flips both sessions
-    down/up;
-  - mTLS desired-state poll (`/v1/agent/desired` using AP cert) and basic WiFi
-    profile apply via UCI (`ifaces`, `ssid`, `encryption`, `key`, `enabled`)
-    with rollback on apply failure. Verified SSID change and restore on
-    `ap-1`. Full profile/radio model, health gates, and broader rollback
-    are still pending;
-  - enterprise BSS configured for hostapd RADIUS DAS (`radius_das_port=3799`,
-    controller0 client/secret); `wifictl disconnect` sends RFC 5176
-    Disconnect-Request and verifies the hostapd response (unknown MAC returns
-    Disconnect-NAK/Error-Cause 503 in the lab). Actual connected-client
-    disconnect and CoA/VLAN/HS20 policy changes still need a real client test.
-- Reproducible standalone apk build script:
-  `ap/build-package.sh <telemetry|agent> <sdk>` (does not trigger SDK kmod build).
+- Debian 13, Ansible-managed. OpenSSL CA on both, controller leaf certs, AP
+  leaf certs (clientAuth), mTLS peer links on `:7443`.
+- **wifictl-controller** (Rust): in-memory versioned state store (DashMap,
+  LWW, TTL), ClickHouse persistence (`wifictl.state`, ReplacingMergeTree),
+  mTLS peer snapshot/update/ack sync, first-join gated on NTP sync.
+- **Admin API** on `:7444` (mTLS, controller-cert role check; AP certs limited
+  to `/health` and `/v1/pmk/get`), plus bearer **API keys** (viewer/operator,
+  PBKDF2-hashed, stored in fleet config) for automation and MCP.
+- **MCP endpoint** at `https://<controller>/mcp` (port 443, public ACME
+  certificate): tools for config, live state, telemetry, logs, diff. A stdio
+  bridge (`wifictl-mcp`) also exists.
+- **wifictl CLI**: full configuration workflow (Juniper-style candidate/
+  commit/rollback with git history), health, snapshot, users, bindings,
+  presence, PMK lookup.
+- **RADIUS/RadSec proxy**: UDP 1812/1813 + RadSec 2083 in front of local
+  FreeRADIUS; shared-secret re-signing, Message-Authenticator handling,
+  User-Password re-encryption, MS-MPPE key extraction, PMK/PMKID capture.
+- **EAP relay** for controller-keyed BSSes: the controller terminates the
+  4-way handshake, drives EAP-TLS/TTLS/PEAP conversations, and injects M1/M3
+  directly.
+- **EVPN**: FRR 10.3, BGP EVPN between controllers, Type-2 MAC/IP route
+  origination from the binding registry, ForwardVia redirects on uplink
+  failure, binding expiry.
+- **Tunnel state machine**: per-VLAN devices (VXLAN/GRE/gre-decrypted), per-
+  AP GRE, IPsec via vici — config generated from fleet desired state, not
+  Ansible.
+- **Ordered graceful shutdown**: health flip → peer-takeover window → BFD
+  AdminDown per AP → withdrawal window → final flush. Machine-checked.
+- **Prometheus `/metrics`** (10s cache) and **syslog-TLS northbound**
+  (`wifictl-syslog`, RFC 5424 over mTLS, destination from fleet config).
+- **Floorplan pipeline**: sandboxed import worker (SVG/PDF/DXF/DWG/IFC),
+  review/scale UI, FDTD-based RF simulation and planning.
 
-- `ap-2` at `<underlay-prefix>.33` (outdoor Wi-Fi 6 AP) now provisioned on
-  OpenWrt 25.12.6: stock firmware 2.2.6 accepted the vendor-signed intermediate
-  image from the vendor Google Drive, then the device-initramfs was flashed from
-  the intermediate OpenWrt and finally the custom sysupgrade image was applied
-  via SSH (`sysupgrade -n`). It is fully managed like `ap-1`: cert, mTLS
-  telemetry/agent, WPA2 lab/EAP SSIDs, NTP, VXLAN + BFD to both controllers;
-  IPsec intentionally disabled in fleet config (`ap-ipsec #false`). The old `stock_aps`
-  inventory entry was replaced by `ap-2` in `aps`.
+## Access points
 
-## Known gaps / next work
+- Three APs (ap-1/ap-2/ap-3, OpenWrt 25.12.6) fully managed: cert, mTLS
+  telemetry + agent, per-WLAN SSIDs across four forwarding modes, NTP,
+  VXLAN/GRE tunnels, BFD to both controllers.
+- **wifictl-agent** (C, uloop, no inbound listener): desired-state apply via
+  UCI (SSIDs, encryption, VLANs, per-radio settings, RADIUS/DAS), BTM
+  steering execution with ping-pong guardrails, EVPN binding reporting,
+  BFD (decoupled from the control plane via its own thread), tunnels and
+  IPsec, EAPoL monitoring on desired-state BSS interfaces, graceful
+  shutdown with BFD AdminDown.
+- **wifictl-telemetry** (C, uloop): libnl station/survey metrics, hostapd
+  ubus status/clients/events, OTLP push over mTLS with bounded queues,
+  AP syslog streaming to ClickHouse.
+- **wifictl-sta-sim**: virtual STA simulator for scale testing.
+- ap-ipsec is per-AP in fleet config; the lab currently runs it disabled
+  (factory images lack xfrm modules).
 
-- Telemetry aggregation: collector samples every 30s and aggregates in memory
-  (gauge average / counter last, 4096-entry cap) before sending metrics every
-  10 samples (5 min by default); events are gated by `report_events` and an
-  optional `event_interval_ms` flush interval (default: flush each sample
-  interval). Min/max gauges and long-duration storage tuning at 80k clients
-  still need validation; per-client raw samples are not shipped.
-- `wpad-openssl` reports `RADIUS: TLS not supported`; AP hostapd currently has
-  no RadSec client config. Controller RadSec listener is verified with a
-  synthetic mTLS RADIUS client; AP side needs a RadSec proxy/client (or UDP
-  RADIUS to the controller proxy as an interim).
-- Hostapd `get_clients` station metrics/events not yet exercised with a real
-  associated client; beacon-report policy not yet exercised with a client.
-- reference AP has a lab WPA2-Enterprise SSID (`wifictl-eap`) pointing at the controller
-  RADIUS auth/acct proxy; EAP-TLS was verified with `eapol_test` directly
-  against the proxy, not yet through hostapd with a real Wi-Fi client.
-  FreeRADIUS upstream is a local test user/EAP-TLS cert, not a real IdP.
-- RADIUS accounting is structured into `radius_accounting` (session status,
-  session IDs, user, MACs, framed IP, octets, terminate cause, event epoch)
-  with ReplacingMergeTree dedupe. Accounting packets also write a per-client
-  `radius_session` record into live state (status, session id, framed IP,
-  octets, session time, terminate cause), synced to the peer controller for
-  real-time presence; timeline correlation with DHCP/EVPN bindings is still
-  pending.
-- Full desired-state/profile model (radios, per-WLAN local-breakout/tunnel
-  modes, DAS/CoA), client MAC/IP EVPN bindings with Type-2 route origination
-  via the binding registry, forwarding failover on BFD events, BUM drop/
-  RA multicast-to-unicast, OIDC and local-account admin UI, dashboards,
-  and the floorplan/RF planning toolchain are implemented and deployed (see
-  the verified sections above). Still open: upgrade orchestration, the safe
-  client-forwarding path via the registry port, and timeline correlation
-  between RADIUS sessions and DHCP/EVPN bindings.
-- Lab defaults include static shared secrets in Ansible template
-  (`wifictl-ap-secret`, `wifictl-upstream-secret`) and a test FreeRADIUS user;
-  replace with per-AP secrets/real upstream before production.
-- mt76 on reference AP reports huge `iw survey` busy/RX/TX counters (same values from
-  `iw survey dump`); likely driver/kernel counter issue, not parser. Investigate
-  or derive utilization from hostapd/other counters.
-- OpenWrt SDK full `make package/...` still triggers kmod build; use
-  `ap/build-package.sh` for now.
+## Known gaps (live list — update when a gap closes)
+
+- **AP-side RadSec**: AP hostapd cannot do TLS to the controller
+  (`wpad-openssl`: "TLS not supported"); enterprise auth is UDP RADIUS
+  AP→controller. RadSec exists only controller↔FreeRADIUS.
+- **Static lab secrets** (`wifictl-ap-secret`, `wifictl-upstream-secret`,
+  test FreeRADIUS user) in Ansible templates. Per-AP secrets needed before
+  any production claim.
+- **mt76 survey counters are garbage** — `iw survey` busy/RX/TX report
+  implausible constants on the reference AP; channel utilization derived
+  from them is unreliable. Hostapd airtime counters work and are used
+  instead.
+- **Upgrade orchestration / hitless rollout**: not started (no signed image
+  store, canary planner, soak gates).
+- **ZTP / automated AP replacement**: initial OpenWrt conversion and
+  recovery remain manual/serial/TFTP; the `provision-ap` playbook step is
+  documented but not built.
+- **On-demand packet capture**: not built.
+- **Captive portal / PPSK / dynamic VLAN / per-client rate limits**: not
+  built.
+- **Closed-loop TX-power tuning**: planner produces reviewed plans only.
+- **6 GHz / Wi-Fi 6E/7**: no AP target selected; nothing validated.
+- **Safe client-forwarding path via the registry port**: registry is
+  local-only today.
+- **RADIUS session ↔ DHCP/EVPN-binding timeline correlation**: pending.
+- **Certificate-based IKE** (vs PSK): implemented once, reverted; not
+  current.
+- **80k-client retention fit** (5-min rollups in 40 GiB): unmeasured.
+- **80+80 MHz channel-width reporting**: sole source FIXME
+  (`ap/telemetry/src/node_exp.c`).
+- **Multi-tunnel AP stability**: a Dec 20 stress test with four simultaneous
+  tunnels crashed ap-1 every 5-15 minutes (mt7915e NAPI WARNING). The
+  current three-tunnel configuration has been stable for 3+ days
+  continuously; the original claim is stale. Keep an eye on it under load.
+- **GRE/WED interaction**: `wed_enable=N` required before gre mode or the
+  watchdog reboots the AP. Root cause never chased.
+- **IPsec ~600 Mbps on-AP target**: unproven with mainline crypto paths.
 
 ## Tests
 
-- `tests/unit.sh` runs 19 Rust unit/integration tests (state/LWW, peer sync,
-  RADIUS packet/crypto, RADIUS proxy key re-encryption/accounting/challenge,
-  API routes/roles/desired-state, persistence helpers).
-- `tests/lab-e2e.sh` runs 20 checks against the deployed lab (services, EVPN
-  BGP, BFD, VXLAN ping, AP telemetry/log ingestion, peer state sync, RADIUS
-  PAP/accounting/EAP-TLS/key capture, structured accounting).
-- `tests/lab-desired-state.sh` verifies AP mTLS desired-state SSID
-  apply/restore and live hostapd SSID update.
-- `tests/lab-failure.sh` verifies BFD failover, FreeRADIUS spool catch-up,
-  controller restart key retention, and peer state availability.
+- `tests/unit.sh` — Rust unit/integration suite (413+ tests: state/LWW,
+  peer sync, RADIUS packet/crypto, proxy handover, EAP relay, MCP, API
+  routes/roles, shutdown ordering, persistence) plus host-compiled C
+  packet tests; `--with-sdk <sdk>` also cross-builds the AP apks.
+- `tests/proxy-integration.sh` — fake-router/fake-client integration for
+  DHCPv4/v6, RA relay, roaming, failover.
+- Lab scripts: `lab-e2e.sh`, `lab-desired-state.sh`,
+  `lab-binding-report.sh`, `lab-failure.sh`, `lab-dhcpv6.sh`.
+- `tests/sta-sim/` — virtual STA simulator scenarios.
+
+---
+
+# Journal (dated entries, append-only)
+
+The sections below record what was true at their date. Facts may since have
+changed — check Current state first.
 
 ## Data plane benchmark (2026-12-20)
 
@@ -332,15 +250,16 @@ add:
 
 This keeps us 100% on mainline while getting PPE offloading for GRE.
 
-## AP stability
+## AP stability under multi-tunnel load (2026-12-20)
 
-## AP stability
-
-ap-1 reboots every 5-15 minutes when running multiple tunnel modes
-simultaneously (239 MB RAM, 4 tunnels + bridges + agent + telemetry).
-The mt7915e WARNING in napi context appears consistently before crashes.
-Reducing to a single active tunnel mode (the production configuration)
-keeps the AP stable for hours.
+During a 2026-12-20 stress test with four simultaneous tunnels
+(239 MB RAM, 4 tunnels + bridges + agent + telemetry), ap-1 rebooted
+every 5-15 minutes; the mt7915e WARNING in napi context appeared
+consistently before crashes. Reducing to a single active tunnel mode
+kept the AP stable for hours. **Update 2026-12-26:** the current
+three-tunnel configuration (vxlan 100, gre-decrypted 101,
+gre-raw-crypted 102) has been stable for 3+ days continuously, so the
+original frequency claim applied to that specific stress-test window.
 
 ## IPv6 policy (2026-12-20)
 
