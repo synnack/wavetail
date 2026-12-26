@@ -982,7 +982,8 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" | "country" | "site" | "mdns-wireless-to-wired" => {}
+                "radio" | "ap-ipsec" | "mtu" | "country" | "site" | "mdns-wireless-to-wired"
+                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
@@ -1036,7 +1037,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // (and rolling upgrades) still carry the node.
                 "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
-                | "country" | "site" | "mdns-wireless-to-wired" => {}
+                | "country" | "site" | "mdns-wireless-to-wired"
+                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -1298,6 +1300,12 @@ fn push_stmt_opt_u32(doc: &mut KdlDocument, name: &str, value: Option<u32>) {
     }
 }
 
+fn push_stmt_opt_i32(doc: &mut KdlDocument, name: &str, value: Option<i32>) {
+    if let Some(v) = value {
+        push_stmt(doc, name, KdlValue::from(v as i128));
+    }
+}
+
 fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
     push_stmt(doc, name, KdlValue::from(value));
 }
@@ -1488,6 +1496,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
             }
             push_stmt_opt_u32(&mut gc, "mtu", g.mtu);
+            push_stmt_opt_i32(&mut gc, "beacon-snr-dbm", g.beacon_snr_dbm);
+            push_stmt_opt_u32(&mut gc, "beacon-report-interval", g.beacon_report_interval_s);
+            if let Some(v) = g.beacon_all_clients { push_stmt_bool(&mut gc, "beacon-all-clients", v); }
             let mut g_uci_keys: Vec<&String> = g.uci.keys().collect();
             g_uci_keys.sort();
             for k in g_uci_keys {
@@ -1543,6 +1554,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
         }
         push_stmt_opt_u32(&mut ac, "mtu", ap.mtu);
+        push_stmt_opt_i32(&mut ac, "beacon-snr-dbm", ap.beacon_snr_dbm);
+        push_stmt_opt_u32(&mut ac, "beacon-report-interval", ap.beacon_report_interval_s);
+        if let Some(v) = ap.beacon_all_clients { push_stmt_bool(&mut ac, "beacon-all-clients", v); }
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
@@ -1785,6 +1799,20 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         let basic_rate_5g = effective_radio_profile_name(fleet, ap, "5g")?
             .and_then(|n| fleet.radio_profiles.get(&n))
             .and_then(|r| r.basic_rate);
+        // 11k beacon-report policy: group default, per-AP override.
+        let mut eff_beacon_snr: Option<i32> = None;
+        let mut eff_beacon_interval: Option<u32> = None;
+        let mut eff_beacon_all: Option<bool> = None;
+        for group_name in &ap.groups {
+            if let Some(g) = fleet.groups.get(group_name) {
+                if g.beacon_snr_dbm.is_some() { eff_beacon_snr = g.beacon_snr_dbm; }
+                if g.beacon_report_interval_s.is_some() { eff_beacon_interval = g.beacon_report_interval_s; }
+                if g.beacon_all_clients.is_some() { eff_beacon_all = g.beacon_all_clients; }
+            }
+        }
+        if ap.beacon_snr_dbm.is_some() { eff_beacon_snr = ap.beacon_snr_dbm; }
+        if ap.beacon_report_interval_s.is_some() { eff_beacon_interval = ap.beacon_report_interval_s; }
+        if ap.beacon_all_clients.is_some() { eff_beacon_all = ap.beacon_all_clients; }
         let mut eff_mdns_w2wired = None;
         let mut eff_mdns_wired = [None, None, None];
         let mut eff_mdns_wireless = [None, None, None];
@@ -1816,6 +1844,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "min_rate_5g": min_rate_5g,
             "basic_rate_2g": basic_rate_2g,
             "basic_rate_5g": basic_rate_5g,
+            "beacon_snr_dbm": eff_beacon_snr,
+            "beacon_report_interval_s": eff_beacon_interval,
+            "beacon_all_clients": eff_beacon_all,
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {
@@ -2551,6 +2582,79 @@ ap "a1" {
         let bad_width = kdl.replace("channel-width 80", "channel-width 60");
         let bad = parse_kdl(&bad_width).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("channel-width"));
+    }
+
+    #[test]
+    fn beacon_policy_group_default_ap_override_resolve_render() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        beacon-snr-dbm -75
+        beacon-report-interval 300
+        beacon-all-clients #true
+        radio "2g" {
+            ssid "p"
+        }
+        radio "5g" {
+            ssid "p"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "g"
+    beacon-report-interval 120
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let a1 = fleet.aps.iter().find(|a| a.name == "test-ap").unwrap();
+        // Raw parse: per-AP override present, group fields on the group.
+        assert_eq!(a1.beacon_report_interval_s, Some(120));
+        assert_eq!(a1.beacon_snr_dbm, None);
+        assert_eq!(fleet.groups["g"].beacon_snr_dbm, Some(-75));
+        assert_eq!(fleet.groups["g"].beacon_all_clients, Some(true));
+        // Effective fleet entry: ap override for the interval, group
+        // defaults for the rest.
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let fl = store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(fl["beacon_report_interval_s"], 120);
+        assert_eq!(fl["beacon_snr_dbm"], -75);
+        assert_eq!(fl["beacon_all_clients"], true);
+        // Roundtrip: rendered KDL carries the policy and re-parses intact.
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("beacon-snr-dbm -75"), "{rendered}");
+        assert!(rendered.contains("beacon-report-interval 300"), "{rendered}");
+        assert!(rendered.contains("beacon-report-interval 120"), "{rendered}");
+        assert!(rendered.contains("beacon-all-clients #true"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.groups["g"].beacon_snr_dbm, Some(-75));
+        assert_eq!(reparsed.groups["g"].beacon_report_interval_s, Some(300));
+        assert_eq!(
+            reparsed
+                .aps
+                .iter()
+                .find(|a| a.name == "test-ap")
+                .unwrap()
+                .beacon_report_interval_s,
+            Some(120)
+        );
     }
 
     #[test]

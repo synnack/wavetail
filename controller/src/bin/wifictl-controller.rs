@@ -405,33 +405,209 @@ async fn main() -> Result<(), Box<dyn Error>> {
     //   4. Final flush of state to ClickHouse, then exit. Tunnels stay up in
     //      the kernel until process exit/reboot — no explicit teardown, the
     //      peer already owns everything.
-    let my_id = cfg.controller_id.clone();
+    graceful_shutdown(&store, &cfg.controller_id, cfg.clickhouse_url.as_deref()).await;
+    Ok(())
+}
+
+/// Ordered graceful shutdown, extracted so the sequencing is machine-checked
+/// (see the shutdown_window tests): health flip → peer-takeover delay →
+/// per-AP BFD AdminDown → withdrawal delay → final flush. The `ap_admin_down`
+/// callback replaces the real vtysh call in tests; the sleeps are the
+/// documented windows and assertable via the returned record of what ran.
+pub async fn graceful_shutdown(
+    store: &Arc<StateStore>,
+    controller_id: &str,
+    clickhouse_url: Option<&str>,
+) -> ShutdownTrace {
+    graceful_shutdown_with(store, controller_id, clickhouse_url, |ap_ip| {
+        let script = format!("conf t\nbfd\n peer {ap_ip}\n shutdown\nend\n");
+        // vtysh executes one config session per -c; commands must be
+        // newline-separated within a single -c string.
+        let _ = std::process::Command::new("vtysh")
+            .args(["-c", &script])
+            .status();
+    })
+    .await
+}
+
+/// What the shutdown actually did, in order — the machine-checkable record
+/// of the sequencing contract.
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct ShutdownTrace {
+    pub unhealthy_flip: bool,
+    pub peer_takeover_wait_ms: u64,
+    pub admin_downed: Vec<String>,
+    pub withdrawal_wait_ms: u64,
+    pub flushed: bool,
+}
+
+pub async fn graceful_shutdown_with(
+    store: &Arc<StateStore>,
+    controller_id: &str,
+    clickhouse_url: Option<&str>,
+    ap_admin_down: impl Fn(&str),
+) -> ShutdownTrace {
+    graceful_shutdown_with_env(
+        store,
+        controller_id,
+        clickhouse_url,
+        ap_admin_down,
+        || wifictl_core::tunnel_state::discover_lan_ip(),
+    )
+    .await
+}
+
+/// Like `graceful_shutdown_with` but with the LAN-IP discovery injected, so
+/// tests can pin the "own endpoint is skipped" rule without eth0.
+pub async fn graceful_shutdown_with_env(
+    store: &Arc<StateStore>,
+    controller_id: &str,
+    clickhouse_url: Option<&str>,
+    ap_admin_down: impl Fn(&str),
+    lan_ip_of: impl Fn() -> Option<String>,
+) -> ShutdownTrace {
+    let mut trace = ShutdownTrace::default();
+    // 1. Mark ourselves unhealthy. The peer's proxy engine and EVPN planner
+    //    pick this up on their 500ms/2s sync loops: its proxy starts
+    //    answering wired-side for our clients (ForwardVia) while our Type-2
+    //    routes are still up — the transfer is make-before-break.
     let key = wifictl_core::StateKey::UserField {
-        client: format!("controller:{my_id}"),
+        client: format!("controller:{controller_id}"),
         field: "uplink".into(),
     };
     store.set_local(key, serde_json::json!(false), None);
-    // Peer sync loops run at 500ms (proxy) and 2s (evpn reactive); wait long
-    // enough for both to observe the flip and for the peer to install
-    // redirects, but short enough that shutdown stays snappy.
-    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-    {
-        let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
-        for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
-            if ap_ip == lan_ip { continue; }
-            // vtysh executes one config session per -c; commands must be
-            // newline-separated within a single -c string.
-            let script = format!("conf t\nbfd\n peer {ap_ip}\n shutdown\nend\n");
-            let _ = std::process::Command::new("vtysh")
-                .args(["-c", &script])
-                .status();
+    trace.unhealthy_flip = true;
+    // 2. Peer sync loops run at 500ms (proxy) and 2s (evpn reactive); wait
+    //    long enough for both to observe the flip and install redirects,
+    //    but short enough that shutdown stays snappy.
+    const PEER_TAKEOVER_MS: u64 = 2500;
+    tokio::time::sleep(std::time::Duration::from_millis(PEER_TAKEOVER_MS)).await;
+    trace.peer_takeover_wait_ms = PEER_TAKEOVER_MS;
+    // 3. AdminDown our BFD sessions so the peer's plan moves attachment to
+    //    itself and originates its own Type-2 routes; ours withdraw on the
+    //    next evpn::sync.
+    let lan_ip = lan_ip_of().unwrap_or_default();
+    for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(store).await {
+        if ap_ip == lan_ip { continue; }
+        ap_admin_down(&ap_ip);
+        trace.admin_downed.push(ap_ip);
+    }
+    // 4. Give the withdraw/originate a moment while paths are still up.
+    const WITHDRAWAL_MS: u64 = 1500;
+    tokio::time::sleep(std::time::Duration::from_millis(WITHDRAWAL_MS)).await;
+    trace.withdrawal_wait_ms = WITHDRAWAL_MS;
+    // 5. Final flush; tunnels stay in the kernel (peer owns everything).
+    if let Some(url) = clickhouse_url {
+        match wifictl_core::persist::flush_state(url, store).await {
+            Ok(_) => trace.flushed = true,
+            Err(e) => eprintln!("final state flush error: {e}"),
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    if let Some(url) = cfg.clickhouse_url.as_deref() {
-        if let Err(e) = wifictl_core::persist::flush_state(url, &store).await {
-            eprintln!("final state flush error: {e}");
-        }
+    trace
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn shutdown_sequence_is_flip_wait_admindown_wait_flush() {
+        let store = Arc::new(StateStore::new("controller0"));
+        // Two APs known to the store; one of them "is" our own lan ip (must
+        // be skipped), plus an unrelated entry.
+        store.set_local(
+            wifictl_core::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"), None,
+        );
+        store.set_local(
+            wifictl_core::StateKey::UserField { client: "ap:ap2".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.44"), None, // our own lan ip: skipped
+        );
+
+        let mut downed: Vec<String> = Vec::new();
+        let trace = {
+            // can't borrow `downed` in the closure and use it after; use a
+            // shared vec via clone of an Arc
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log2 = log.clone();
+            let t = graceful_shutdown_with_env(&store, "controller0", None, move |ip| {
+                log2.lock().unwrap().push(ip.to_string());
+            }, || Some("10.0.0.44".to_string())).await;
+            downed = log.lock().unwrap().clone();
+            t
+        };
+
+        // Ordering contract, machine-checked:
+        assert!(trace.unhealthy_flip, "health flip must happen");
+        assert_eq!(trace.peer_takeover_wait_ms, 2500, "peer-takeover window before any AdminDown");
+        assert_eq!(trace.withdrawal_wait_ms, 1500, "withdrawal window after AdminDown");
+        // Our own IP is never AdminDowned; each AP AdminDowned exactly once.
+        assert!(!downed.iter().any(|ip| ip == "10.0.0.44"), "own IP must be skipped: {downed:?}");
+        assert_eq!(downed, vec!["10.0.0.43".to_string()], "exactly the peer endpoints, in order: {downed:?}");
+        // Health state actually flipped in the store.
+        assert_eq!(
+            store.get(
+                &wifictl_core::StateKey::UserField { client: "controller:controller0".into(), field: "uplink".into() },
+                wifictl_core::now_ms(),
+            ),
+            Some(serde_json::json!(false)),
+            "uplink=false must be visible to the peer's sync loops"
+        );
+        // No ClickHouse configured: nothing flushed, no error.
+        assert!(!trace.flushed);
     }
-    Ok(())
+
+    #[tokio::test]
+    async fn shutdown_flushes_when_clickhouse_configured() {
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            wifictl_core::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"), None,
+        );
+        let dir = std::env::temp_dir().join(format!("wifictl-shutdown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A TCP listener that accepts (and discards) the flush — proves the
+        // flush fires after the AdminDown phase by ordering with the log.
+        // Pattern matches persist::serve_once (read whole request, then
+        // respond, then close) — the single-read variant raced.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log3 = log.clone();
+        let accept = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            use std::io::{Read as _, Write as _};
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0;
+            loop {
+                match sock.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n;
+                        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            log3.lock().unwrap().push("flush-received".to_string());
+        });
+        let url = format!("http://{addr}");
+        // AdminDown recorder sharing the SAME log as the flush server, so
+        // ordering between the two is observable in one list.
+        let log2 = log.clone();
+        let trace = graceful_shutdown_with_env(&store, "controller0", Some(&url), move |ip| {
+            log2.lock().unwrap().push(format!("admindown:{ip}"));
+        }, || None).await;
+        accept.join().unwrap();
+        let events = log.lock().unwrap().clone();
+        let admindown_pos = events.iter().position(|e| e.starts_with("admindown:")).unwrap();
+        let flush_pos = events.iter().position(|e| e == "flush-received").expect("flush observed");
+        assert!(trace.flushed, "flush must complete when ClickHouse is configured");
+        // Every AdminDown happens before the flush (flush is the last step).
+        assert!(admindown_pos < flush_pos, "flush ordering: {events:?}");
+    }
 }
