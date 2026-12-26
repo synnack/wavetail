@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
 let csrfToken = '', currentUser = null;
@@ -577,6 +577,7 @@ async function loadOverview() {
     donut($('chart-band'), d.clients_by_band);
     donut($('chart-ssid'), d.clients_by_ssid);
     donut($('chart-vlan'), d.clients_by_vlan);
+    donut($('chart-area'), d.clients_by_area);
     barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'clients');
     barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'bit/s');
     barList($('top-aps-airtime'), (d.top_aps_by_airtime||[]).map(x=>({label:x.ap+(x.device?' / '+x.device:''), value:x.value, ap:x.ap})), '%', v=>v>70?'bad':v>40?'warn':'', {fullScale:true});
@@ -851,7 +852,8 @@ async function loadFloorData() {
   try {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
     floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || [];
-    apInputs = ap.aps || []; fleetAps = ap.fleet_aps || []; plannedAps = ap.planned_aps || []; plannedGroups = ap.groups || [];
+    apInputs = ap.aps || []; fleetAps = ap.fleet_aps || []; plannedAps = ap.planned_aps || []; plannedGroups = ap.groups || []; areas = ap.areas || [];
+    renderAreaControls();
     renderFloorList();
     const groupSel = $('fp-plan-group');
     if (groupSel) {
@@ -1137,8 +1139,15 @@ function renderApInspector(fp) {
     el.replaceChildren(head, detail, controls);
     return;
   }
+  const areaSel = mk('select', { id: 'fp-ap-area', 'data-ap': p.ap });
+  areaSel.appendChild(mk('option', { value: '' }, '(no area)'));
+  const curArea = (fleetAps.find(a => a.name === p.ap) || {}).area || '';
+  areas.forEach(a => areaSel.appendChild(mk('option', { value: a.name, selected: a.name === curArea }, a.name)));
+  if (curArea && !areas.some(a => a.name === curArea)) areaSel.appendChild(mk('option', { value: curArea, selected: true }, curArea));
+  const areaBtn = mk('button', { 'data-action': 'assign-area', 'data-ap': p.ap }, 'Save area');
   const controls = mk('div', { class: 'fp-wall-controls' },
-    moveBtn, mk('label', null, 'floor ', floorSel), floorBtn, invBtn);
+    moveBtn, mk('label', null, 'floor ', floorSel), floorBtn,
+    mk('label', null, 'area ', areaSel), areaBtn, invBtn);
   el.replaceChildren(head, detail, controls);
 }
 function setPlanMsg(msg, bad=false) {
@@ -1948,6 +1957,43 @@ async function applyPlan() {
   } catch(e) { status(e.message,'bad'); }
 }
 
+function renderAreaControls() {
+  const sel = $('fp-area-del');
+  if (!sel) return;
+  sel.replaceChildren(...areas.map(a => mk('option', { value: a.name }, a.name + (a.aps && a.aps.length ? ' (' + a.aps.length + ')' : ''))));
+}
+async function saveArea() {
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
+  const name = ($('fp-area-name').value || '').trim();
+  if (!name) return setPlanMsg('Enter an area name.', true);
+  try {
+    await api('/v1/ui/areas/' + encodeURIComponent(name), {method:'POST', body:JSON.stringify({description: ($('fp-area-desc').value || '').trim() || null})});
+    setPlanMsg('area ' + name + ' saved to candidate config');
+    await loadFloorData();
+  } catch(e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
+}
+async function deleteArea() {
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
+  const name = $('fp-area-del') ? $('fp-area-del').value : '';
+  if (!name) return setPlanMsg('Select an area to remove.', true);
+  try {
+    await api('/v1/ui/areas/' + encodeURIComponent(name), {method:'DELETE'});
+    setPlanMsg('area ' + name + ' removed (APs unassigned)');
+    await loadFloorData();
+  } catch(e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
+}
+async function assignArea() {
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
+  const sel = $('fp-ap-area');
+  if (!sel || (!sel.dataset.ap && !selectedAp)) return;
+  const ap = sel.dataset.ap || selectedAp;
+  try {
+    await api('/v1/ui/aps/' + encodeURIComponent(ap) + '/area', {method:'POST', body:JSON.stringify({area: sel.value})});
+    status('area of ' + ap + ' set to ' + (sel.value || '(none)'));
+    await loadFloorData();
+  } catch(e) { status(e.message, 'bad'); }
+}
+
 async function locateSta() {
   if (!activeSta) return;
   try {
@@ -2000,6 +2046,9 @@ document.addEventListener('click', ev => {
     case 'create-planned-ap': createPlannedAp(); break;
     case 'delete-planned-ap': deletePlannedAp(); break;
     case 'assign-planned-ap': assignPlannedAp(); break;
+    case 'save-area': saveArea(); break;
+    case 'delete-area': deleteArea(); break;
+    case 'assign-area': assignArea(); break;
     case 'save-planned-group': savePlannedGroup(); break;
     case 'toggle-probe': toggleProbe(); break;
     case 'simulate-floor': simulateFloor(); break;

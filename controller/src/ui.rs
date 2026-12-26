@@ -1174,12 +1174,135 @@ pub async fn route_ui(
             let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             let fleet_aps: Vec<serde_json::Value> = crate::users::build_aps(store, now_ms())
                 .into_iter()
-                .map(|a| serde_json::json!({"name": a.name, "model": a.model, "endpoint": a.endpoint}))
+                .map(|a| {
+                    let area = fleet.as_ref().and_then(|f| {
+                        f.aps.iter().find(|x| x.name == a.name).and_then(|x| x.area.clone())
+                    });
+                    serde_json::json!({"name": a.name, "model": a.model, "endpoint": a.endpoint, "area": area})
+                })
                 .collect();
             let planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
             let mut groups: Vec<String> = fleet.as_ref().map(|f| f.groups.keys().cloned().collect()).unwrap_or_default();
             groups.sort();
-            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps, "groups": groups}))
+            let mut area_aps: std::collections::HashMap<&String, Vec<&str>> = std::collections::HashMap::new();
+            if let Some(f) = fleet.as_ref() {
+                for a in &f.aps {
+                    if let Some(area) = &a.area {
+                        area_aps.entry(area).or_default().push(&a.name);
+                    }
+                }
+            }
+            let mut areas: Vec<serde_json::Value> = fleet
+                .as_ref()
+                .map(|f| {
+                    let mut names: Vec<&String> = f.areas.keys().collect();
+                    names.sort();
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            serde_json::json!({
+                                "name": name,
+                                "description": f.areas[name].description,
+                                "aps": area_aps.get(name).cloned().unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            areas.sort_by(|a, b| {
+                a.get("name").and_then(|v| v.as_str()).unwrap_or("").cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+            });
+            json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps, "groups": groups, "areas": areas}))
+        }
+        ("GET", ["areas"]) => {
+            let fleet = current_fleet(backend).await;
+            let mut areas: Vec<serde_json::Value> = fleet
+                .as_ref()
+                .map(|f| {
+                    let mut names: Vec<&String> = f.areas.keys().collect();
+                    names.sort();
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let aps: Vec<&str> = f
+                                .aps
+                                .iter()
+                                .filter(|a| a.area.as_deref() == Some(name.as_str()))
+                                .map(|a| a.name.as_str())
+                                .collect();
+                            serde_json::json!({"name": name, "description": f.areas[name].description, "aps": aps})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            areas.sort_by(|a, b| {
+                a.get("name").and_then(|v| v.as_str()).unwrap_or("").cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+            });
+            json_resp("200 OK", &serde_json::json!({"areas": areas}))
+        }
+        ("POST", ["areas", name]) => {
+            if !valid_name(name) || name.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+                return err_resp("400 Bad Request", "invalid area name (alphanumeric, '-', '_')");
+            }
+            let desc: Option<String> = if body.is_empty() || body == b"{}" {
+                None
+            } else {
+                match parse_json::<serde_json::Value>(body) {
+                    Ok(v) => v.get("description").and_then(|d| d.as_str()).map(String::from),
+                    Err(e) => return err_resp("400 Bad Request", e),
+                }
+            };
+            let outcome = if desc.as_deref().map(|d| !d.trim().is_empty()).unwrap_or(false) {
+                backend.set_path(&format!("area.{name}.description"), desc.as_deref().unwrap_or("")).await
+            } else {
+                backend.set_path(&format!("area.{name}"), "").await
+            };
+            if let Err(e) = outcome {
+                return err_resp("400 Bad Request", e);
+            }
+            json_resp("200 OK", &serde_json::json!({"ok": true, "area": name}))
+        }
+        ("DELETE", ["areas", name]) => {
+            let fleet = match current_fleet(backend).await {
+                Some(f) => f,
+                None => return err_resp("400 Bad Request", "no active fleet configuration"),
+            };
+            if !fleet.areas.contains_key(&name.to_string()) {
+                return err_resp("404 Not Found", &format!("unknown area '{name}'"));
+            }
+            // Strip the area from every AP that references it first; a
+            // dangling reference would fail candidate validation.
+            for ap in &fleet.aps {
+                if ap.area.as_deref() == Some(name) {
+                    let _ = backend.delete_path(&format!("ap.{}.area", ap.name)).await;
+                }
+            }
+            let _ = backend.delete_path(&format!("area.{name}")).await;
+            json_resp("200 OK", &serde_json::json!({"ok": true}))
+        }
+        ("POST", ["aps", ap, "area"]) => {
+            let v: serde_json::Value = match parse_json(body) {
+                Ok(v) => v,
+                Err(e) => return err_resp("400 Bad Request", e),
+            };
+            let area = v.get("area").and_then(|a| a.as_str()).unwrap_or("");
+            if let Some(f) = current_fleet(backend).await {
+                if !area.is_empty() && !f.areas.contains_key(area) {
+                    return err_resp("400 Bad Request", &format!("unknown area '{area}' (create it first)"));
+                }
+                if !f.aps.iter().any(|a| a.name == *ap) {
+                    return err_resp("404 Not Found", &format!("AP '{ap}' not in fleet"));
+                }
+            }
+            let outcome = if area.is_empty() {
+                backend.delete_path(&format!("ap.{ap}.area")).await
+            } else {
+                backend.set_path(&format!("ap.{ap}.area"), area).await
+            };
+            if let Err(e) = outcome {
+                return err_resp("400 Bad Request", e);
+            }
+            json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap, "area": area}))
         }
         ("GET", ["planned-aps"]) => {
             let mut planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
@@ -1676,6 +1799,50 @@ ap "ap1" {
         let h = json(&resp);
         assert_eq!(h["days"], 7);
         assert!(h["channels"].is_array());
+    }
+
+    #[tokio::test]
+    async fn areas_crud_assign_and_clients_by_area() {
+        let (mgr, _dir) = manager("areas");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        // Create two areas.
+        let r = route_ui(&backend, "POST", "/v1/ui/areas/lobby",
+            br#"{"description":"front desk"}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        let r = route_ui(&backend, "POST", "/v1/ui/areas/warehouse", b"{}").await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"));
+        // Invalid name rejected.
+        let r = route_ui(&backend, "POST", "/v1/ui/areas/bad%20name", b"{}").await;
+        assert!(String::from_utf8_lossy(&r).contains("400"));
+        // Assign ap1 to lobby (BASE-like manager fleet has ap1).
+        let r = route_ui(&backend, "POST", "/v1/ui/aps/ap1/area", br#"{"area":"lobby"}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        let fleet = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        assert_eq!(fleet.aps.iter().find(|a| a.name == "ap1").unwrap().area.as_deref(), Some("lobby"));
+        // rf/aps lists the areas and the AP's assignment.
+        let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
+        let v = json(&resp);
+        let areas = v["areas"].as_array().unwrap();
+        let lobby = areas.iter().find(|a| a["name"] == "lobby").unwrap();
+        assert_eq!(lobby["aps"][0], "ap1");
+        assert!(v["fleet_aps"].as_array().unwrap().iter()
+            .any(|a| a["name"] == "ap1" && a["area"] == "lobby"));
+        // Unassign.
+        let r = route_ui(&backend, "POST", "/v1/ui/aps/ap1/area", br#"{"area":""}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"));
+        let fleet = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        assert!(fleet.aps.iter().find(|a| a.name == "ap1").unwrap().area.is_none());
+        // Re-assign then delete the area: the reference is stripped too.
+        route_ui(&backend, "POST", "/v1/ui/aps/ap1/area", br#"{"area":"warehouse"}"#).await;
+        let r = route_ui(&backend, "DELETE", "/v1/ui/areas/warehouse", b"").await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "delete: {}", String::from_utf8_lossy(&r));
+        let fleet = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        assert!(fleet.aps.iter().find(|a| a.name == "ap1").unwrap().area.is_none());
+        assert!(!fleet.areas.contains_key("warehouse"));
+        // Deleting an unknown area 404s.
+        let r = route_ui(&backend, "DELETE", "/v1/ui/areas/ghost", b"").await;
+        assert!(String::from_utf8_lossy(&r).contains("404"));
     }
 
     #[tokio::test]

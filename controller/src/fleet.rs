@@ -16,6 +16,8 @@ pub struct FleetConfig {
     pub ssid_profiles: HashMap<String, SsidProfileConfig>,
     pub vlans: HashMap<String, VlanConfig>,
     pub groups: HashMap<String, GroupConfig>,
+    /// Named coverage areas (logical zones) APs can be assigned to.
+    pub areas: HashMap<String, AreaConfig>,
     pub aps: Vec<ApConfig>,
 }
 
@@ -158,6 +160,12 @@ pub struct GroupConfig {
     pub steer_btm: Option<bool>,
 }
 
+/// A named coverage area; purely organizational (grouping/reporting).
+#[derive(Debug, Clone)]
+pub struct AreaConfig {
+    pub description: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct ApConfig {
     pub name: String,
@@ -198,6 +206,8 @@ pub struct ApConfig {
     pub beacon_all_clients: Option<bool>,
     /// 11v BTM steering (on-channel beacon-table decisions only).
     pub steer_btm: Option<bool>,
+    /// Coverage area this AP serves (declared in the areas block).
+    pub area: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1026,6 +1036,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let elevation = parse_f64_field(&["elevation"]);
     let tx_power_dbm = parse_f64_field(&["txpower"]);
     let antenna_gain_dbi = parse_f64_field(&["antenna-gain"]);
+    let area = node_field_string(node, &["area"]);
     let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
     let mut uci = HashMap::new();
@@ -1048,7 +1059,8 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
                 | "country" | "site" | "mdns-wireless-to-wired"
-                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm" => {}
+                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm"
+                | "area" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -1089,6 +1101,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         beacon_report_interval_s: node_field_u32(node, &["beacon-report-interval"])?,
         beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
         steer_btm: node_field_bool(node, &["steer-btm"])?,
+        area,
     })
 }
 
@@ -1105,6 +1118,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let mut radio_profiles = HashMap::new();
     let mut vlans = HashMap::new();
     let mut groups = HashMap::new();
+    let mut areas: HashMap<String, AreaConfig> = HashMap::new();
     let mut aps = Vec::new();
     let mut root_ap_nodes = Vec::new();
     let mut root_profile_nodes = Vec::new();
@@ -1149,6 +1163,33 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     }
                 }
                 syslog = Some(SyslogConfig { enabled, host, port, ca, cert, key, facility });
+            }
+            "areas" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "area" {
+                            return Err(format!("areas: unknown child node '{}'", child.name().value()));
+                        }
+                        let name = node_arg_string(child, 0)
+                            .ok_or("area missing name argument")?;
+                        if name.trim().is_empty() {
+                            return Err("area name must not be empty".into());
+                        }
+                        if areas.contains_key(&name) {
+                            return Err(format!("duplicate area '{name}'"));
+                        }
+                        let description = node_field_string(child, &["description"]);
+                        if let Some(gc) = child.children() {
+                            for g in gc.nodes() {
+                                match g.name().value() {
+                                    "description" => {}
+                                    other => return Err(format!("area '{name}': unknown child node '{other}'")),
+                                }
+                            }
+                        }
+                        areas.insert(name, AreaConfig { description });
+                    }
+                }
             }
             "ui-users" => {
                 if let Some(children) = node.children() {
@@ -1288,7 +1329,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, aps })
+    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -1337,6 +1378,27 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut sc, "probe-domain", &s.probe_domain);
         if !sc.nodes().is_empty() { site.set_children(sc); }
         doc.nodes_mut().push(site);
+    }
+
+    if !fleet.areas.is_empty() {
+        let mut names: Vec<&String> = fleet.areas.keys().collect();
+        names.sort();
+        let mut areas_node = KdlNode::new("areas");
+        let mut ac = KdlDocument::new();
+        for name in names {
+            let mut n = KdlNode::new("area");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            let mut cc = KdlDocument::new();
+            if let Some(d) = &fleet.areas[name].description {
+                push_stmt_str(&mut cc, "description", d);
+            }
+            if !cc.nodes().is_empty() {
+                n.set_children(cc);
+            }
+            ac.nodes_mut().push(n);
+        }
+        areas_node.set_children(ac);
+        doc.nodes_mut().push(areas_node);
     }
 
     if let Some(sl) = &fleet.syslog {
@@ -1577,6 +1639,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_u32(&mut ac, "beacon-report-interval", ap.beacon_report_interval_s);
         if let Some(v) = ap.beacon_all_clients { push_stmt_bool(&mut ac, "beacon-all-clients", v); }
         if let Some(v) = ap.steer_btm { push_stmt_bool(&mut ac, "steer-btm", v); }
+        push_stmt_opt_str(&mut ac, "area", &ap.area);
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
@@ -1878,6 +1941,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "beacon_report_interval_s": eff_beacon_interval,
             "beacon_all_clients": eff_beacon_all,
             "steer_btm": eff_steer.unwrap_or(true),
+            "area": ap.area,
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {
@@ -2616,6 +2680,78 @@ ap "a1" {
         let bad_width = kdl.replace("channel-width 80", "channel-width 60");
         let bad = parse_kdl(&bad_width).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("channel-width"));
+    }
+
+    #[test]
+    fn areas_parse_render_validate_and_assign() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+areas {
+    area "lobby" {
+        description "front desk"
+    }
+    area "warehouse"
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        radio "2g" {
+            ssid "p"
+        }
+        radio "5g" {
+            ssid "p"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "g"
+    area "lobby"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.areas["lobby"].description.as_deref(), Some("front desk"));
+        assert!(fleet.areas["warehouse"].description.is_none());
+        let ap = fleet.aps.iter().find(|a| a.name == "test-ap").unwrap();
+        assert_eq!(ap.area.as_deref(), Some("lobby"));
+        // Roundtrip: rendered KDL carries the areas block and the ap area.
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("areas {"), "{rendered}");
+        assert!(rendered.contains("area lobby"), "{rendered}");
+        assert!(rendered.contains("description"), "{rendered}");
+        assert!(rendered.contains("area lobby") && rendered.contains("ap test-ap"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert!(reparsed.areas.contains_key("lobby"));
+        assert_eq!(
+            reparsed.aps.iter().find(|a| a.name == "test-ap").unwrap().area.as_deref(),
+            Some("lobby")
+        );
+        // Unknown area reference fails validation.
+        let bad = parse_kdl(kdl.replace("area \"lobby\" {", "area \"nowhere\" {").as_str()).unwrap();
+        let err = crate::config::validate_fleet(&bad).unwrap_err();
+        assert!(err.contains("unknown area"), "{err}");
+        // Duplicate area names rejected.
+        let dup = parse_kdl(kdl.replace("area \"warehouse\"", "area \"lobby\"").as_str()).unwrap_err();
+        assert!(dup.contains("duplicate area"), "{dup}");
+        // apply_fleet exposes the area in the per-AP fleet entry.
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let fl = store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(fl["area"], "lobby");
     }
 
     #[test]

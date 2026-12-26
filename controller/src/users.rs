@@ -96,6 +96,7 @@ pub struct UserRow {
     pub outer_identity: Option<String>,
     pub ssid: Option<String>,
     pub band: Option<String>,
+    pub area: Option<String>,
     pub channel: Option<u32>,
     pub channel_width_mhz: Option<u32>,
     pub vlan: Option<u32>,
@@ -163,6 +164,18 @@ fn is_mac(s: &str) -> bool {
 
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
+    // AP -> area, from the per-AP fleet entries (committed config).
+    let ap_area: HashMap<String, String> = snap
+        .iter()
+        .filter_map(|u| match &u.key {
+            StateKey::UserField { client: c, field } if field == "fleet" => c
+                .strip_prefix("ap:")
+                .and_then(|n| {
+                    u.value.get("area").and_then(|a| a.as_str()).map(|a| (n.to_string(), a.to_string()))
+                }),
+            _ => None,
+        })
+        .collect();
     let mut fields: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
     let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>, bool, bool)>> = HashMap::new();
     let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
@@ -405,6 +418,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             outer_identity,
             ssid,
             band,
+            area: ap.as_ref().and_then(|a| ap_area.get(a).cloned()),
             channel,
             channel_width_mhz,
             vlan,

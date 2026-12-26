@@ -260,6 +260,8 @@ pub struct DashboardData {
     pub clients_by_band: Vec<PieSlice>,
     pub clients_by_ssid: Vec<PieSlice>,
     pub clients_by_vlan: Vec<PieSlice>,
+    /// Associations by configured coverage area ("where is everybody?").
+    pub clients_by_area: Vec<PieSlice>,
     pub ap_status_pie: Vec<PieSlice>,
     pub ap_status: Vec<ApStatusRow>,
     pub top_aps_by_clients: Vec<TopAp>,
@@ -1194,10 +1196,12 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
     let mut by_band: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut by_ssid: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut by_vlan: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut by_area: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for u in &users {
         *by_band.entry(u.band.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
         *by_ssid.entry(u.ssid.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
         *by_vlan.entry(u.vlan.map(|v| v.to_string()).unwrap_or_else(|| "none".into())).or_default() += 1;
+        *by_area.entry(u.area.clone().unwrap_or_else(|| "none".into())).or_default() += 1;
     }
     // AP health from live state: offline when no endpoint/recent client,
     // warning when BFD reports a down peer, otherwise online.
@@ -1266,6 +1270,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         clients_by_band: pie_from_counts(by_band),
         clients_by_ssid: pie_from_counts(by_ssid),
         clients_by_vlan: pie_from_counts(by_vlan),
+        clients_by_area: pie_from_counts(by_area),
         ap_status_pie: pie_from_counts(status_counts),
         ap_status,
         top_aps_by_clients: ov.aps.iter().map(|a| TopAp {

@@ -40,6 +40,7 @@
       <div class="panel"><h2>AP status</h2><div id="chart-ap-status" class="donut-wrap"></div></div>
       <div class="panel"><h2>Clients by band</h2><div id="chart-band" class="donut-wrap"></div></div>
       <div class="panel"><h2>Clients by SSID</h2><div id="chart-ssid" class="donut-wrap"></div></div>
+      <div class="panel"><h2>Clients by area</h2><div id="chart-area" class="donut-wrap"></div></div>
       <div class="panel"><h2>Clients by VLAN</h2><div id="chart-vlan" class="donut-wrap"></div></div>
     </div>
     <div class="grid4">
@@ -207,6 +208,13 @@
           <label>group <select id="fp-plan-group"></select></label>
           <label>tx dBm <input id="fp-plan-tx" type="number" step="1" value="20" class="w60"></label>
           <button data-action="create-planned-ap">Create planned AP</button>
+        </div>
+        <div class="row fp-edit-only hidden mt8">
+          <label>area name <input id="fp-area-name" class="w120" placeholder="lobby"></label>
+          <label>description <input id="fp-area-desc" class="w160" placeholder="front desk"></label>
+          <button data-action="save-area">Save area</button>
+          <label>remove <select id="fp-area-del"></select></label>
+          <button data-action="delete-area">Delete area</button>
         </div>
         <div id="fp-plan-msg" class="muted"></div>
       </div>

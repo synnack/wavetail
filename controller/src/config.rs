@@ -114,6 +114,16 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             if d.trim().is_empty() { return Err(format!("site '{name}': probe-domain must not be empty")); }
         }
     }
+    for (name, area) in &fleet.areas {
+        if name.trim().is_empty() {
+            return Err("area name must not be empty".into());
+        }
+        if let Some(d) = &area.description {
+            if d.trim().is_empty() {
+                return Err(format!("area '{name}': description must not be empty"));
+            }
+        }
+    }
     let check_site_ref = |owner: &str, site: &Option<String>| -> Result<(), String> {
         if let Some(s) = site {
             if !fleet.sites.contains_key(s) {
@@ -354,6 +364,11 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             return Err("AP name must not be empty".into());
         }
         check_site_ref(&format!("ap '{}'", ap.name), &ap.site)?;
+        if let Some(a) = &ap.area {
+            if !fleet.areas.contains_key(a) {
+                return Err(format!("AP '{}': unknown area '{}'", ap.name, a));
+            }
+        }
         if !names.insert(ap.name.clone()) {
             return Err(format!("duplicate AP name '{}'", ap.name));
         }
@@ -809,6 +824,18 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
         }
+        "area" => {
+            if segs.len() == 2 {
+                // Create (or touch) a bare area node.
+                ensure_container_node(doc, "areas", "area", &segs[1], false)?;
+                return Ok(());
+            }
+            if segs.len() != 3 || segs[2] != "description" {
+                return Err("usage: set area <name> [description <text>]".into());
+            }
+            let node = ensure_container_node(doc, "areas", "area", &segs[1], false)?;
+            set_kdl_property(node, "description", raw)
+        }
         "vlan" => {
             if segs.len() < 3 {
                 return Err("usage: set vlan <id> <property> <value>".into());
@@ -1120,6 +1147,31 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }
             let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
             remove_kdl_property(node, &segs[1])
+        }
+        "area" => {
+            if segs.len() < 2 || segs.len() > 3 {
+                return Err("usage: delete area <name> [description]".into());
+            }
+            if segs.len() == 3 {
+                let node = doc.get_mut("areas").ok_or("missing areas node")?;
+                let children = node.children_mut().as_mut().ok_or("missing areas children")?;
+                let target = children
+                    .nodes_mut()
+                    .iter_mut()
+                    .find(|n| n.name().value() == "area" && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                    .ok_or_else(|| format!("area '{}' not found", segs[1]))?;
+                return remove_kdl_property(target, "description");
+            }
+            let cont = doc.get_mut("areas").ok_or_else(|| format!("missing areas node"))?;
+            let children = cont.children_mut().as_mut().ok_or("missing areas children")?;
+            let before = children.nodes().len();
+            children.nodes_mut().retain(|n| {
+                !(n.name().value() == "area" && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+            });
+            if children.nodes().len() == before {
+                return Err(format!("area '{}' not found", segs[1]));
+            }
+            Ok(())
         }
         "ssid-profile" | "radio-profile" | "vlan" | "ap-group" | "ui-user" | "api-key" => {
             let (container, child) = match first {
@@ -2710,4 +2762,20 @@ ssid-profiles {
         let _ = fs::remove_dir_all(dir);
     }
 
+}
+
+#[cfg(test)]
+mod area_probe {
+    #[test]
+    fn probe_area_set_delete() {
+        let base = "site \"lab\" {\n}\n";
+        let t = crate::config::set_config_path(base, "area.lobby.description", "front desk").unwrap();
+        eprintln!("after set desc: {t}");
+        let t2 = crate::config::set_config_path(&t, "area.warehouse", "").unwrap();
+        eprintln!("after set bare: {t2}");
+        match crate::config::delete_config_path(&t2, "area.warehouse") {
+            Ok(t3) => eprintln!("delete ok: {t3}"),
+            Err(e) => eprintln!("delete err: {e}"),
+        }
+    }
 }
