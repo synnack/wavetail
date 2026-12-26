@@ -70,8 +70,10 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     // If several profiles disagree, the first non-empty wins.
     let mut aps: std::collections::HashMap<String, (bool, Option<u32>)> = std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut legacy_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut modes: std::collections::HashMap<String, TunnelMode> = std::collections::HashMap::new();
+    let own_local_field = format!("local_endpoint:{}", store.controller_id());
     for update in store.snapshot(0) {
         match &update.key {
             crate::StateKey::UserField { client, field } if field == "fleet" => {
@@ -86,12 +88,14 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
                     endpoints.insert(client.clone(), ip.to_string());
                 }
             }
-            crate::StateKey::UserField { client, field }
-                if field == "local_endpoint"
-                    || field == &format!("local_endpoint:{}", store.controller_id()) =>
-            {
+            crate::StateKey::UserField { client, field } if field == &own_local_field => {
                 if let Some(ip) = update.value.as_str() {
-                    local_endpoints.insert(client.clone(), ip.to_string());
+                    own_local_endpoints.insert(client.clone(), ip.to_string());
+                }
+            }
+            crate::StateKey::UserField { client, field } if field == "local_endpoint" => {
+                if let Some(ip) = update.value.as_str() {
+                    legacy_local_endpoints.insert(client.clone(), ip.to_string());
                 }
             }
             crate::StateKey::UserField { client, field } if field.starts_with("profile:") => {
@@ -109,7 +113,11 @@ fn desired_state(store: &StateStore) -> Vec<DesiredAp> {
     for (client, (ipsec, mtu)) in aps {
         let Some(ap_ip) = endpoints.get(&client).cloned() else { continue };
         if ap_ip.is_empty() { continue; }
-        let local_ip = local_endpoints.get(&client).cloned().unwrap_or_default();
+        let local_ip = own_local_endpoints
+            .get(&client)
+            .or_else(|| legacy_local_endpoints.get(&client))
+            .cloned()
+            .unwrap_or_default();
         // Default when no profile specifies a mode: local-breakout
         let mode = modes.get(&client).cloned().unwrap_or(TunnelMode::LocalBreakout);
         result.push((client, mode, ipsec, ap_ip, mtu, local_ip));
@@ -402,8 +410,10 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     let snap = store.snapshot(0);
     let mut aps: std::collections::HashMap<String, (bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut legacy_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut vlans: std::collections::HashMap<u16, VlanDesired> = std::collections::HashMap::new();
+    let own_local_field = format!("local_endpoint:{}", store.controller_id());
     for update in snap {
         if let crate::StateKey::UserField { client, field } = &update.key {
             if let Some(vid) = client.strip_prefix("vlan:") {
@@ -419,11 +429,13 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 if let Some(ip) = update.value.as_str() {
                     endpoints.insert(client.clone(), ip.to_string());
                 }
-            } else if field == "local_endpoint"
-                || field == &format!("local_endpoint:{}", store.controller_id())
-            {
+            } else if field == &own_local_field {
                 if let Some(ip) = update.value.as_str() {
-                    local_endpoints.insert(client.clone(), ip.to_string());
+                    own_local_endpoints.insert(client.clone(), ip.to_string());
+                }
+            } else if field == "local_endpoint" {
+                if let Some(ip) = update.value.as_str() {
+                    legacy_local_endpoints.insert(client.clone(), ip.to_string());
                 }
             } else if field == "fleet" {
                 let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -444,7 +456,11 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     for (client, (ipsec, vids)) in aps {
         let endpoint = endpoints.get(&client).cloned().unwrap_or_default();
         if vids.is_empty() || endpoint.is_empty() { continue; }
-        let local_endpoint = local_endpoints.get(&client).cloned().unwrap_or_default();
+        let local_endpoint = own_local_endpoints
+            .get(&client)
+            .or_else(|| legacy_local_endpoints.get(&client))
+            .cloned()
+            .unwrap_or_default();
         let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|id| vlans.get(&id).cloned()).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
@@ -620,7 +636,8 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
                     let mut ok = false;
                     if exists {
                         let (good, out) = run_cmd(&format!("ip -d link show {dev} 2>/dev/null"));
-                        ok = good && remote_present(&out, &ap.endpoint);
+                        ok = good && remote_present(&out, &ap.endpoint)
+                            && local_present(&out, local_ip);
                     }
                     if !ok {
                         run_cmd(&format!("ip link del {dev} 2>/dev/null"));
@@ -1002,6 +1019,49 @@ mod tests {
         assert_eq!(aps.len(), 1);
         assert_eq!(aps[0].endpoint, "2001:db8::43");
         assert_eq!(aps[0].local_endpoint, "2001:db8::44");
+    }
+
+    #[test]
+    fn desired_vlans_prefer_own_controller_local_endpoint() {
+        let store = crate::StateStore::new("controller0");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"ap_ipsec":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller0".into() },
+            serde_json::json!("10.0.0.44"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint:controller1".into() },
+            serde_json::json!("10.0.0.45"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "local_endpoint".into() },
+            serde_json::json!("10.0.0.45"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","tagged":false}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_2g_102".into() },
+            serde_json::json!({"vlan":102,"tunnel_mode":"gre-raw-crypted","ifaces":"wifictl_2g_102"}),
+            None,
+        );
+        let aps = desired_state_vlans(&store);
+        assert_eq!(aps.len(), 1);
+        assert_eq!(aps[0].local_endpoint, "10.0.0.44");
     }
 
     #[test]

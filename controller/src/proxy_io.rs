@@ -287,6 +287,13 @@ fn is_wired_port(name: &str) -> bool {
         || name.starts_with("l2tun"))
 }
 
+fn port_ready(vlan: u16, is_wired: bool) -> bool {
+    // Tunnel ports carry an untagged frame whose VLAN comes from the bridge
+    // PVID. On controller startup reconcile may not have programmed the PVID
+    // yet; wait for it instead of binding a worker to VLAN 0 forever.
+    is_wired || vlan != 0
+}
+
 fn bridge_ports() -> Vec<(String, u16, bool)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/net/br100/brif") else {
         return Vec::new();
@@ -642,6 +649,44 @@ fn is_client_dhcpv6_type(t: u8) -> bool {
     matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
 }
 
+fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16) {
+    let store = match shared.lock().unwrap().store.clone() {
+        Some(store) => store,
+        None => return,
+    };
+    let expires = Some(crate::now_ms().saturating_add(3600_000));
+    let mac = if clean.len() >= 12 {
+        format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                clean[6], clean[7], clean[8], clean[9], clean[10], clean[11])
+    } else {
+        return;
+    };
+    if ethertype == ETH_P_ARP {
+        if clean.len() < 14 + 28 { return; }
+        let a = &clean[14..];
+        if u16::from_be_bytes([a[0], a[1]]) != 1 ||
+           u16::from_be_bytes([a[2], a[3]]) != 0x0800 ||
+           a[4] != 6 || a[5] != 4 { return; }
+        let oper = u16::from_be_bytes([a[6], a[7]]);
+        if oper != 1 && oper != 2 { return; }
+        let ip = std::net::Ipv4Addr::new(a[14], a[15], a[16], a[17]);
+        if ip.is_unspecified() || ip.is_multicast() { return; }
+        crate::bindings::record_client_addr(&store, &mac, "ipv4", &ip.to_string(), expires);
+    } else if ethertype == ETH_P_IPV6 {
+        if clean.len() < 14 + 40 + 8 { return; }
+        let ip6 = &clean[14..];
+        if ip6[0] >> 4 != 6 || ip6[6] != 58 { return; }
+        let icmp = ip6[40];
+        if icmp != 135 && icmp != 136 { return; }
+        let mut src = [0u8; 16];
+        src.copy_from_slice(&ip6[8..24]);
+        if src == [0u8; 16] { return; }
+        let addr = std::net::Ipv6Addr::from(src);
+        if addr.is_multicast() || addr.is_unspecified() { return; }
+        crate::bindings::record_client_addr(&store, &mac, "ipv6", &addr.to_string(), expires);
+    }
+}
+
 pub(crate) fn handle_tunnel_frame(
     iface: &str,
     vlan: u16,
@@ -656,6 +701,7 @@ pub(crate) fn handle_tunnel_frame(
     } else {
         0
     };
+    record_tunnel_binding(shared, &clean, ethertype);
     if clean.len() >= 12 {
         let mut src_mac = [0u8; 6];
         src_mac.copy_from_slice(&clean[6..12]);
@@ -1029,6 +1075,9 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
+            if !port_ready(vlan, is_wired) {
+                continue;
+            }
             let Some(idx) = ifindex(&name) else { continue };
             if !spawned.insert((name.clone(), idx)) {
                 continue;
@@ -1094,6 +1143,13 @@ mod tests {
         let mut f = vec![0u8; 64];
         f[12..14].copy_from_slice(&ethertype.to_be_bytes());
         f
+    }
+
+    #[test]
+    fn tunnel_port_waits_for_bridge_pvid() {
+        assert!(!port_ready(0, false));
+        assert!(port_ready(100, false));
+        assert!(port_ready(0, true));
     }
 
     #[test]
@@ -1169,6 +1225,41 @@ mod tests {
         let untagged = vec![0u8; 18];
         assert_eq!(vlan_from_frame(&untagged), 0);
         assert_eq!(vlan_from_frame(&[0u8; 10]), 0);
+    }
+
+    #[test]
+    fn tunnel_frames_learn_arp_and_nd_bindings() {
+        let store = Arc::new(StateStore::new("controller0"));
+        let mut sh = ProxyShared::new_sim(HashMap::new());
+        sh.store = Some(store.clone());
+        let shared = Arc::new(Mutex::new(sh));
+        let engine = Arc::new(Mutex::new(ProxyEngine::new("controller0", vec![], 1000)));
+        let mac = [0x02, 0, 0, 0, 0, 1];
+
+        let mut arp = vec![0u8; 42];
+        arp[6..12].copy_from_slice(&mac);
+        arp[12..14].copy_from_slice(&ETH_P_ARP.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[18] = 6; arp[19] = 4;
+        arp[20..22].copy_from_slice(&2u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&mac);
+        arp[28..32].copy_from_slice(&[10, 0, 0, 5]);
+        handle_tunnel_frame("split0", 102, &arp, crate::now_ms(), &engine, &shared);
+
+        let mut nd = vec![0u8; 14 + 40 + 8];
+        nd[6..12].copy_from_slice(&mac);
+        nd[12..14].copy_from_slice(&ETH_P_IPV6.to_be_bytes());
+        nd[14] = 0x60;
+        nd[14 + 6] = 58;
+        nd[14 + 8..14 + 24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+        nd[14 + 40] = 136;
+        handle_tunnel_frame("split0", 102, &nd, crate::now_ms(), &engine, &shared);
+
+        let key4 = crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv4".into() };
+        let key6 = crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv6".into() };
+        assert_eq!(store.get(&key4, crate::now_ms()), Some(serde_json::json!(["10.0.0.5"])));
+        assert_eq!(store.get(&key6, crate::now_ms()), Some(serde_json::json!(["2001:db8::5"])));
     }
 
     #[test]

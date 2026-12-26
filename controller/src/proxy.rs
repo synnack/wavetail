@@ -211,8 +211,19 @@ impl ProxyEngine {
             new_known.insert(mac);
             let mut ips = Vec::new();
             for f in ["ipv4", "ipv6"] {
-                if let Some(ip) = fields.get(f).and_then(|v| v.as_str()).and_then(|s| s.parse::<IpAddr>().ok()) {
-                    ips.push(ip);
+                let Some(v) = fields.get(f) else { continue };
+                match v {
+                    serde_json::Value::String(s) => {
+                        if let Ok(ip) = s.parse::<IpAddr>() { ips.push(ip); }
+                    }
+                    serde_json::Value::Array(a) => {
+                        for item in a {
+                            if let Some(ip) = item.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                                ips.push(ip);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             for ip in ips {
@@ -717,6 +728,37 @@ mod tests {
         assert!(e.should_proxy_client(b));
         assert!(e.handle_arp(&arp_req([0x02, 0, 0, 0, 0, 0xaa], [10, 0, 0, 1], [10, 0, 0, 20])).is_some());
         assert_eq!(e.upstream_decision("controller0"), UpstreamDecision::ForwardVia("controller1".into()));
+    }
+
+    #[test]
+    fn sync_from_store_loads_address_arrays() {
+        let store = crate::StateStore::new("controller0");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ipv4".into() },
+            serde_json::json!(["10.0.0.20", "10.0.0.21"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ipv6".into() },
+            serde_json::json!(["2001:db8::20", "2001:db8::21"]),
+            None,
+        );
+        let mut e = ProxyEngine::new("controller0", vec![], 1000);
+        e.sync_from_store(&store);
+        for ip in ["10.0.0.20", "10.0.0.21", "2001:db8::20", "2001:db8::21"] {
+            assert!(e.client_for_ip(ip.parse().unwrap()).is_some(), "missing {ip}");
+        }
+        assert!(e.handle_arp(&arp_req([0x02, 0, 0, 0, 0, 0xaa], [10, 0, 0, 1], [10, 0, 0, 21])).is_some());
     }
 
     #[test]
