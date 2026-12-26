@@ -4,32 +4,35 @@
   <img src="docs/img/wavetail-mark.svg" alt="Wavetail logo" width="120">
 </p>
 
-WaveTail is a lightweight, open-source Wi-Fi controller and access-point fleet
-management platform built around OpenWrt, hostapd/mac80211 and a Rust control
-plane, and in raw mode, a high speed rust data plane. It manages controller 
-and AP configuration as code, provisions encrypted overlays, authenticates 
-clients through RADIUS/RadSec, and provides live telemetry, floorplan modelling
-and RF planning from a single web interface.
+**WaveTail** is a lightweight, open-source Wi-Fi controller and access-point
+fleet management platform built around OpenWrt, hostapd/mac80211 and a Rust
+control plane, and in raw mode, a high speed Rust data plane. It manages
+controller and AP configuration as code, provisions encrypted overlays,
+authenticates clients through RADIUS/RadSec, and provides live telemetry,
+floorplan modelling and RF planning from a single web interface.
 
 The controller is designed to run on a small VM (4 GiB RAM / 40 GiB disk is the
-baseline) and scales from a single controller to 10 controllers. APs run a small 
-C agent and C telemetry collector; no heavyweight agent stack or runtime is 
-required on the AP.
+baseline) and scales from a single controller to 10 controllers. APs run a
+small C agent and C telemetry collector; no heavyweight agent stack or runtime
+is required on the AP.
 
 ## Screenshots
 
 ### Dashboard
 
 ![Dashboard — summary cards and status](docs/img/screenshot-dashboard-top.png)
+
 ![Dashboard — charts and graphs](docs/img/screenshot-dashboard-graphs.png)
 
 ### RF planning
 
-The floorplan editor imports walls and AP positions, runs an FDTD-based
-propagation model, and produces channel and TX-power plans. Below: the
-planner iterating on a floor — playback loops automatically.
+The floorplan editor imports walls and AP positions, runs a physics-based
+propagation model, and produces channel and TX-power plans. The animation
+below shows the planner iterating on a floor — it plays and loops
+automatically on GitHub.
 
 ![RF planning in action](docs/img/rf-planning.gif)
+
 
 
 # Key Architecture & Features
