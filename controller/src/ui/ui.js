@@ -675,17 +675,16 @@ async function renderSta(mac) {
     const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
     const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
+    // The summary lists identity + timing fields only; anything already
+    // visible in the client detail cards or the clients table is not repeated.
     const summaryTable = mk('table');
     const tbody = mk('tbody');
     Object.entries({
-      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
-      vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
+      mac: d.mac, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms, last_seen_ms: u.last_seen_ms,
-      found: d.found
     }).forEach(([k, v]) => {
       const td = mk('td');
-      if (k === 'ap' && v) td.appendChild(mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': v }, v));
-      else td.textContent = v ?? '-';
+      td.textContent = v ?? '-';
       tbody.appendChild(mk('tr', null, mk('th', null, k), td));
     });
     summaryTable.appendChild(tbody);
@@ -723,8 +722,6 @@ async function renderSta(mac) {
       ['Effective competing clients', ge.effective_competing_clients != null ? ge.effective_competing_clients.toFixed(2) : '-'],
       ['Contention factor', ge.contention_factor != null ? (ge.contention_factor * 100).toFixed(1) + '%' : '-'],
       ['Usable airtime', ge.usable_airtime_pct != null ? ge.usable_airtime_pct.toFixed(1) + '%' : '-'],
-      ['Preamble / slot / backoff', ge.preamble_us != null ? (ge.preamble_us.toFixed(0)+' / '+ge.slot_us.toFixed(0)+' / '+ge.backoff_us.toFixed(0)+' µs') : '-'],
-      ['SIFS / DIFS / ACK', ge.sifs_us != null ? (ge.sifs_us.toFixed(0)+' / '+ge.difs_us.toFixed(0)+' / '+ge.ack_us.toFixed(0)+' µs') : '-'],
       ['A-MPDU frames assumed', ge.ampdu_frames != null ? ge.ampdu_frames.toFixed(0) : '-'],
       ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
       ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
