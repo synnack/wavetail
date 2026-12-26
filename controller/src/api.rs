@@ -509,6 +509,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let mut min_rate_5g: Option<u32> = None;
             let mut basic_rate_2g: Option<u32> = None;
             let mut basic_rate_5g: Option<u32> = None;
+            let mut beacon_snr_dbm: Option<i64> = None;
+            let mut beacon_interval_s: Option<u64> = None;
+            let mut beacon_all_clients: Option<bool> = None;
             let mut mtu: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
             for update in store.snapshot(at) {
@@ -524,6 +527,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         min_rate_5g = update.value.get("min_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         basic_rate_2g = update.value.get("basic_rate_2g").and_then(|v| v.as_u64()).map(|v| v as u32);
                         basic_rate_5g = update.value.get("basic_rate_5g").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        beacon_snr_dbm = update.value.get("beacon_snr_dbm").and_then(|v| v.as_i64());
+                        beacon_interval_s = update.value.get("beacon_report_interval_s").and_then(|v| v.as_u64());
+                        beacon_all_clients = update.value.get("beacon_all_clients").and_then(|v| v.as_bool());
                         mtu = update.value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
                         break;
                     }
@@ -544,6 +550,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "min_rate_5g": min_rate_5g,
                     "basic_rate_2g": basic_rate_2g,
                     "basic_rate_5g": basic_rate_5g,
+                    // 11k beacon-report sampling policy (None = agent defaults)
+                    "beacon_snr_dbm": beacon_snr_dbm,
+                    "beacon_interval_s": beacon_interval_s,
+                    "beacon_all_clients": beacon_all_clients,
                     "mtu": mtu,
                     "uci": extra_uci,
                     // Controller-keyed BSSes: clients whose PTK was verified
@@ -1957,6 +1967,13 @@ mod desired_state_tests {
     use super::*;
     use crate::StateKey;
 
+    fn split_body(resp: &[u8]) -> &[u8] {
+        match resp.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(i) => &resp[i + 4..],
+            None => resp,
+        }
+    }
+
     #[tokio::test]
     async fn binding_assigns_deterministic_client_owner() {
         let store = StateStore::new("ctl");
@@ -2137,6 +2154,31 @@ ap "a1" {
         let body = String::from_utf8_lossy(&resp);
         for needle in ["net1", "psk2", "hunter2", "default_radio0", "enabled"] {
             assert!(body.contains(needle), "missing {needle} in {body}");        }
+    }
+
+    #[tokio::test]
+    async fn desired_carries_beacon_policy_from_fleet_entry() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:dev1".into(), field: "fleet".into() },
+            serde_json::json!({
+                "beacon_snr_dbm": -72,
+                "beacon_report_interval_s": 300,
+                "beacon_all_clients": true
+            }),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let v: serde_json::Value = serde_json::from_slice(&split_body(&resp)).unwrap();
+        assert_eq!(v["beacon_interval_s"], 300);
+        assert_eq!(v["beacon_all_clients"], true);
+        // Absent fleet entry -> nulls, agent keeps its local defaults.
+        let store2 = StateStore::new("ctl2");
+        let resp2 = route(&store2, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
+        let v2: serde_json::Value = serde_json::from_slice(&split_body(&resp2)).unwrap();
+        assert!(v2["beacon_snr_dbm"].is_null());
+        assert!(v2["beacon_interval_s"].is_null());
+        assert!(v2["beacon_all_clients"].is_null());
     }
 
     #[tokio::test]

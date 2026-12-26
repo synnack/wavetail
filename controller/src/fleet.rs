@@ -2598,7 +2598,7 @@ ssid-profiles {
 }
 ap-groups {
     ap-group "g" {
-        country "NL"
+        site "lab"
         beacon-snr-dbm -75
         beacon-report-interval 300
         beacon-all-clients #true
