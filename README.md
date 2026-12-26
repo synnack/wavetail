@@ -1,4 +1,4 @@
-# Wavetail
+# WaveTail
 
 <p align="center">
   <img src="docs/img/wavetail-mark.svg" alt="Wavetail logo" width="120">
