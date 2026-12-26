@@ -681,30 +681,15 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     nr_by_bssid.entry(e.bssid.to_ascii_lowercase()).or_insert(e);
                 }
             }
-            // Target BSSID → owning AP (for the ping-pong record) and the
-            // target's band from its op-class (2g/5g/6g).
+            // Target BSSID → owning AP (for the ping-pong record). Band
+            // classification comes from the neighbor module (op-class).
             let mut bssid_ap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
                 for b in bsses {
                     bssid_ap.insert(b.bssid.to_ascii_lowercase(), ap.clone());
                 }
             }
-            let band_rank = |band: &str| match band {
-                "6g" => 2,
-                "5g" => 1,
-                _ => 0,
-            };
-            fn op_class_band(oc: u32) -> &'static str {
-                // 802.11 op classes: 81/82/83/84 are 2.4 GHz; 115-130 5 GHz;
-                // 131-136 + 137+ 6 GHz. Unknown -> 5g (safe default: never
-                // steers a 2.4-only client downward).
-                match oc {
-                    81..=84 => "2g",
-                    131..=136 => "6g",
-                    137.. => "6g",
-                    _ => "5g",
-                }
-            }
+            let band_rank = crate::neighbor::band_rank;
             for (client, _) in store.snapshot(at).iter().filter_map(|u| {
                 let StateKey::UserField { client, field } = &u.key else { return None };
                 if field != "ap" {
@@ -757,7 +742,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     .get(&StateKey::UserField { client: client.clone(), field: "band".into() }, at)
                     .and_then(|v| v.as_str().map(band_rank))
                     .unwrap_or(0);
-                if band_rank(op_class_band(nr.op_class)) < client_rank {
+                if band_rank(crate::neighbor::op_class_band(nr.op_class)) < client_rank {
                     continue;
                 }
                 btm.push(serde_json::json!({
@@ -1115,6 +1100,42 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     serde_json::json!(band),
                     expires,
                 );
+            }
+            // Serving channel + width, for the band/Ch/W client display and
+            // steering records. Channel/op-class come from the AP's own BSS
+            // inventory (same ifname the client associated on); width from
+            // the resolved profile htmode. Both optional: a client that
+            // associates before the inventory lands keeps the old value.
+            if let Some(iface) = req.iface.as_deref().filter(|i| !i.is_empty()) {
+                if let Some(b) = crate::neighbor::ap_bss(store, cn, now_ms())
+                    .into_iter()
+                    .find(|b| b.iface == iface)
+                {
+                    store.set_local(
+                        StateKey::UserField { client: req.mac.clone(), field: "channel".into() },
+                        serde_json::json!(b.channel),
+                        expires,
+                    );
+                }
+                let ht = store
+                    .snapshot(now_ms())
+                    .into_iter()
+                    .filter_map(|u| match &u.key {
+                        StateKey::UserField { client: c, field } if c == &format!("ap:{cn}") && field.starts_with("profile:") => {
+                            u.value.get("ifname").and_then(|v| v.as_str()).filter(|f| *f == iface).and_then(|_| {
+                                u.value.get("htmode").and_then(|v| v.as_str()).map(String::from)
+                            })
+                        }
+                        _ => None,
+                    })
+                    .next();
+                if let Some(w) = ht.as_deref().and_then(crate::neighbor::htmode_width_mhz) {
+                    store.set_local(
+                        StateKey::UserField { client: req.mac.clone(), field: "channel_width_mhz".into() },
+                        serde_json::json!(w),
+                        expires,
+                    );
+                }
             }
             if let Some(ssid) = req.ssid {
                 store.set_local(
@@ -2803,6 +2824,142 @@ ap "a1" {
         let bl = store.get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "btm_blacklist_until".into() }, now_ms()).unwrap();
         assert!(bl.as_u64().unwrap() > now_ms() + 3_500_000, "blacklist ~1h: {bl}");
         assert!(desired_btm(&store, "ap1").await.is_empty(), "blacklisted client must not be steered");
+    }
+
+    #[tokio::test]
+    async fn btm_steers_up_to_6g_and_never_down_from_6g() {
+        // 5 GHz client: a 6 GHz neighbor (op-class 132) with margin is a
+        // valid steer target (up-steer).
+        let store = StateStore::new("btm-6g-up");
+        for (ap, bssid, oc, ch) in [
+            ("ap1", "02:00:00:00:10:01", 128, 36), // 5g serving
+            ("ap2", "02:00:00:00:10:02", 132, 5),  // 6g neighbor
+        ] {
+            let body = serde_json::json!([{
+                "ifname": "w", "bssid": bssid, "ssid": "net",
+                "op_class": oc, "channel": ch,
+            }]).to_string();
+            route(&store, "POST", "/v1/agent/bss-inventory", body.as_bytes(), false, Some(ap), None).await;
+        }
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![placement("ap1", 5.0, 5.0), placement("ap2", 8.0, 5.0)],
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:03".into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:03".into(), field: "band".into() },
+            serde_json::json!("5g"), None,
+        );
+        let rep = serde_json::json!({
+            "ifname": "w", "client": "02:00:00:00:00:03",
+            "reports": [
+                {"bssid": "02:00:00:00:10:01", "rcpi": 70},
+                {"bssid": "02:00:00:00:10:02", "rcpi": 100},
+            ],
+        }).to_string();
+        route(&store, "POST", "/v1/agent/beacon-report", rep.as_bytes(), false, Some("ap1"), None).await;
+        let btm = desired_btm(&store, "ap1").await;
+        assert_eq!(btm.len(), 1, "5g client steers up to 6g: {btm:?}");
+        assert_eq!(btm[0]["target"], "02:00:00:00:10:02");
+
+        // 6 GHz client: 5 GHz targets are a down-steer, never emitted.
+        let store = StateStore::new("btm-6g-down");
+        for (ap, bssid, oc, ch) in [
+            ("ap1", "02:00:00:00:10:01", 131, 33), // 6g serving
+            ("ap2", "02:00:00:00:10:02", 128, 36), // 5g neighbor
+        ] {
+            let body = serde_json::json!([{
+                "ifname": "w", "bssid": bssid, "ssid": "net",
+                "op_class": oc, "channel": ch,
+            }]).to_string();
+            route(&store, "POST", "/v1/agent/bss-inventory", body.as_bytes(), false, Some(ap), None).await;
+        }
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:04".into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:04".into(), field: "band".into() },
+            serde_json::json!("6g"), None,
+        );
+        let rep = serde_json::json!({
+            "ifname": "w", "client": "02:00:00:00:00:04",
+            "reports": [
+                {"bssid": "02:00:00:00:10:01", "rcpi": 70},
+                {"bssid": "02:00:00:00:10:02", "rcpi": 120},
+            ],
+        }).to_string();
+        route(&store, "POST", "/v1/agent/beacon-report", rep.as_bytes(), false, Some("ap1"), None).await;
+        assert!(desired_btm(&store, "ap1").await.is_empty(), "6g client must not be steered to 5g");
+    }
+
+    #[test]
+    fn btm_dedupe_keeps_one_action_per_client() {
+        let mk = |mac: &str, nr: &str| serde_json::json!({"mac": mac, "target": "t", "nr": nr});
+        let a = mk("02:00:00:00:00:01", "aabb");
+        let longer = mk("02:00:00:00:00:01", "aabbccddeeff001122334455667788990011");
+        let b = mk("02:00:00:00:00:02", "ccdd");
+        // Same client twice: the longer (richer) NR wins, order-independent.
+        let out = dedupe_btm(&[a.clone(), b.clone(), longer.clone()]);
+        assert_eq!(out.len(), 2);
+        let first = out.iter().find(|v| v["mac"] == "02:00:00:00:00:01").unwrap();
+        assert_eq!(first["nr"], longer["nr"]);
+        let out2 = dedupe_btm(&[b, longer.clone(), a]);
+        assert_eq!(out2.len(), 2);
+        let first2 = out2.iter().find(|v| v["mac"] == "02:00:00:00:00:01").unwrap();
+        assert_eq!(first2["nr"], longer["nr"]);
+        // Sorted by MAC for stable agent-side consumption.
+        let macs: Vec<&str> = out.iter().filter_map(|v| v["mac"].as_str()).collect();
+        assert!(macs.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[tokio::test]
+    async fn assoc_records_serving_channel_and_width() {
+        let store = StateStore::new("assoc-chan");
+        let inv = serde_json::json!([{
+            "ifname": "w5", "bssid": "02:00:00:00:20:01", "ssid": "net",
+            "op_class": 128, "channel": 36,
+        }]).to_string();
+        route(&store, "POST", "/v1/agent/bss-inventory", inv.as_bytes(), false, Some("ap9"), None).await;
+        store.set_local(
+            StateKey::UserField { client: "ap:ap9".into(), field: "profile:p".into() },
+            serde_json::json!({"ifname": "w5", "htmode": "HE80", "band": "5g"}),
+            None,
+        );
+        let assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:09", "vlan": 1, "band": "5g",
+            "iface": "w5", "authorized": true,
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap9"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let at = now_ms();
+        let g = |f: &str| {
+            store
+                .get(&StateKey::UserField { client: "02:00:00:00:00:09".into(), field: f.into() }, at)
+                .and_then(|v| v.as_u64())
+        };
+        assert_eq!(g("channel"), Some(36));
+        assert_eq!(g("channel_width_mhz"), Some(80));
+        // Unknown iface: no channel written (no fabrication).
+        let assoc2 = serde_json::json!({
+            "mac": "02:00:00:00:00:0a", "vlan": 1, "band": "5g", "iface": "ghost",
+        })
+        .to_string();
+        route(&store, "POST", "/v1/agent/client", assoc2.as_bytes(), false, Some("ap9"), None).await;
+        let g2 = store.get(
+            &StateKey::UserField { client: "02:00:00:00:00:0a".into(), field: "channel".into() },
+            at,
+        );
+        assert!(g2.is_none());
     }
 
     #[tokio::test]

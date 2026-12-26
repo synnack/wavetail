@@ -107,9 +107,43 @@ pub fn all_ap_bss(store: &StateStore, at: u64) -> Vec<(String, Vec<BssEntry>)> {
     out
 }
 
+/// Operating class → band. 81-84 are 2.4 GHz; 115-130 5 GHz (sub 131);
+/// 131-136 and 137+ are 6 GHz. Unknown classes map to 5g so that steering
+/// never assumes a narrower band than the client can see.
+pub fn op_class_band(oc: u32) -> &'static str {
+    match oc {
+        81..=84 => "2g",
+        131..=136 | 137.. => "6g",
+        _ => "5g",
+    }
+}
+
+/// Band preference rank for steer gating: never steer a client to a band
+/// below the one it is observed on (2g < 5g < 6g).
+pub fn band_rank(band: &str) -> u8 {
+    match band {
+        "6g" => 2,
+        "5g" => 1,
+        _ => 0,
+    }
+}
+
+/// Channel width in MHz from a profile htmode token ("HE80" -> 80).
+/// None when the token carries no width digits.
+pub fn htmode_width_mhz(htmode: &str) -> Option<u32> {
+    let digits: String = htmode
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    match digits.parse::<u32>() {
+        Ok(w @ (20 | 40 | 80 | 160 | 320)) => Some(w),
+        _ => None,
+    }
+}
+
 /// htmode prefix → hostapd neighbor-report phy mode token.
-fn mode_from_htmode(htmode: &str) -> String {
-    if htmode.starts_with("EHT") {
+fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
         "be".into()
     } else if htmode.starts_with("HE") {
         "ax".into()
@@ -415,6 +449,29 @@ mod tests {
         let (pos, z) = positions();
         let n = desired_neighbors(&store, "ghost", &pos, &z, crate::now_ms());
         assert!(n.is_empty());
+    }
+
+    #[test]
+    fn band_and_width_classification() {
+        assert_eq!(op_class_band(81), "2g");
+        assert_eq!(op_class_band(84), "2g");
+        assert_eq!(op_class_band(115), "5g");
+        assert_eq!(op_class_band(128), "5g");
+        assert_eq!(op_class_band(130), "5g");
+        assert_eq!(op_class_band(131), "6g");
+        assert_eq!(op_class_band(136), "6g");
+        assert_eq!(op_class_band(137), "6g");
+        assert_eq!(op_class_band(200), "6g");
+        assert_eq!(band_rank("2g"), 0);
+        assert!(band_rank("5g") > band_rank("2g"));
+        assert!(band_rank("6g") > band_rank("5g"));
+        assert_eq!(htmode_width_mhz("HE80"), Some(80));
+        assert_eq!(htmode_width_mhz("EHT160"), Some(160));
+        assert_eq!(htmode_width_mhz("HT20"), Some(20));
+        assert_eq!(htmode_width_mhz("VHT320"), Some(320));
+        assert_eq!(htmode_width_mhz("HE"), None);
+        assert_eq!(htmode_width_mhz(""), None);
+        assert_eq!(htmode_width_mhz("HE40+"), Some(40));
     }
 
     #[test]

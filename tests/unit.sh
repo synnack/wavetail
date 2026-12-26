@@ -46,6 +46,26 @@ fi
 cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bp_tmp" \
   ap/agent/tests/beacon_policy_test.c $bp_libs
 "$bp_tmp"
+echo "== Agent beacon observation queue / BTM args =="
+bo_tmp="/tmp/opencode/wifictl-beacon-obs-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bo_tmp" \
+  ap/agent/tests/beacon_obs_test.c $bp_libs
+"$bo_tmp"
+echo "== UI band/channel formatter =="
+node -e '
+const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
+const m = src.match(/function fmtBandChan[\s\S]*?\n\}/);
+if (!m) throw new Error("fmtBandChan missing");
+eval(m[0]);
+const eq = (a,b) => { if (a!==b) throw new Error(a+" != "+b); };
+eq(fmtBandChan("6g",5,80), "6g - Ch 5 @ 80 MHz");
+eq(fmtBandChan("5g",36,null), "5g - Ch 36");
+eq(fmtBandChan("2g",null,null), "2g");
+eq(fmtBandChan(null,5,80), "? - Ch 5 @ 80 MHz");
+eq(fmtBandChan(null,null,null), "-");
+eq(fmtBandChan("6g",null,160), "6g @ 160 MHz");
+'
 echo "== UI chart gap-splitting (pathWithGaps) =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

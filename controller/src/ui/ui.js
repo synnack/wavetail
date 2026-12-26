@@ -218,6 +218,17 @@ function table(el, headers, rows, onRow, opts={}) {
 
 const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#ad1457','#6d4c41','#546e7a','#2e7d32'];
 
+// "6g - Ch 5 @ 80 MHz" — band with channel and width when known; falls back
+// to plain band, then '-'. Single formatter for every client table so the
+// cells stay consistent.
+function fmtBandChan(band, channel, widthMhz) {
+  if (!band && channel == null) return '-';
+  let s = band || '?';
+  if (channel != null) s += ' - Ch ' + channel;
+  if (widthMhz != null) s += ' @ ' + widthMhz + ' MHz';
+  return s;
+}
+
 function donut(el, data) {
   data = (data || []).filter(x => (x.value || 0) > 0);
   const total = data.reduce((a,b)=>a+(b.value||0),0);
@@ -517,8 +528,8 @@ async function renderAp(name) {
     table($('ap-bfd'), ['Controller', 'BFD'], Object.entries(d.bfd || {}).map(([k,v]) => [k, v ? 'up' : 'DOWN']));
     table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
     const clients = d.clients || [];
-    table($('ap-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
-      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', c.band || '-', c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
+    table($('ap-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
+      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', fmtBandChan(c.band, c.channel, c.channel_width_mhz), c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
       c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
       c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
       c.tx_retries ?? '-', c.tx_failed ?? '-'
@@ -580,7 +591,7 @@ async function loadOverview() {
     stackedAreaChart($('chart-assoc-ssid'), d.associations_by_ssid_series || [], v => v.toFixed(0));
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',u.band||'-',u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
+    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',fmtBandChan(u.band,u.channel,u.channel_width_mhz),u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -651,10 +662,10 @@ function drawClients(data, total, q) {
     q = '';
   }
   const cols = active
-    ? ['STA','User','Outer identity','SSID','Band','VLAN','IPv4','IPv6','AP','Owner','Last seen']
+    ? ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner','Last seen']
     : ['STA','User','Outer identity','Last seen'];
   let rows = active
-    ? data.map(u => [u.mac, u.user||'-', u.outer_identity||'-', u.ssid||'-', u.band||'-', u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
+    ? data.map(u => [u.mac, u.user||'-', u.outer_identity||'-', u.ssid||'-', fmtBandChan(u.band,u.channel,u.channel_width_mhz), u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
     : data.map(s => [s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']);
   const needle = clientsFilter.trim().toLowerCase();
   if (needle && needle.length < 3) rows = rows.filter(r => r.some(c => String(c).toLowerCase().includes(needle)));
@@ -697,7 +708,7 @@ async function renderSta(mac) {
     const summaryTable = mk('table');
     const tbody = mk('tbody');
     Object.entries({
-      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
+      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: fmtBandChan(u.band, u.channel, u.channel_width_mhz),
       vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
       auth_method: u.auth_method, auth_latency_ms: u.auth_latency_ms,

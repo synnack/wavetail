@@ -96,6 +96,8 @@ pub struct UserRow {
     pub outer_identity: Option<String>,
     pub ssid: Option<String>,
     pub band: Option<String>,
+    pub channel: Option<u32>,
+    pub channel_width_mhz: Option<u32>,
     pub vlan: Option<u32>,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -252,6 +254,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             }
         }
         let mut band = str_field("band");
+        let channel = num_field("channel").map(|v| v as u32);
+        let channel_width_mhz = num_field("channel_width_mhz").map(|v| v as u32);
         let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(|v| v.as_u64()).map(|v| v as u32);
         let mut open_profile = false;
         let mut splitmac_profile = false;
@@ -387,6 +391,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             outer_identity,
             ssid,
             band,
+            channel,
+            channel_width_mhz,
             vlan,
             // Address lists (see bindings::record_client_addr): display the
             // primary (first) address; the full list lives in state.

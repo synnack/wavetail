@@ -42,6 +42,8 @@
 #include <libubox/uloop.h>
 #include "arp_snoop_pkt.h"
 #include "beacon_policy.h"
+#include "beacon_obs.h"
+#include "steer.h"
 #include "poll_sched.h"
 #include "bfd_timer.h"
 #include "ops_probe.h"
@@ -4230,106 +4232,31 @@ static void maybe_report_bss_inventory(void)
  * report per BSS the client heard. Queue them and flush batched to the
  * controller (beacon-table reports from locate requests land here too). */
 #define MAX_BCN_OBS_Q (AP_MAX_STAS * 4)
-static struct {
-	char iface[32];
-	char client[18];
-	char bssid[18];
-	int rcpi;
-	int rsni;
-} g_bcn_q[MAX_BCN_OBS_Q];
+static struct bss_obs g_bcn_q[MAX_BCN_OBS_Q];
 static int g_bcn_q_n;
 
 static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni)
 {
-	unsigned int m[6];
-	char extra[2], cmac[18], cbssid[18];
-	if (!iface || !client || !bssid || g_bcn_q_n >= MAX_BCN_OBS_Q)
-		return;
-	if (sscanf(client, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
-		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
-	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
-	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
-		return;
-	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
-		 m[0], m[1], m[2], m[3], m[4], m[5]);
-	if (sscanf(bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
-		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
-	    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
-	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
-		return;
-	snprintf(cbssid, sizeof(cbssid), "%02x:%02x:%02x:%02x:%02x:%02x",
-		 m[0], m[1], m[2], m[3], m[4], m[5]);
-	if (rcpi <= 0 || rcpi > 220)
-		return;
-	/* Dedup (same reporter+measured BSS within a queue window). */
-	for (int i = 0; i < g_bcn_q_n; i++) {
-		if (!strcmp(g_bcn_q[i].client, cmac) &&
-		    !strcmp(g_bcn_q[i].bssid, cbssid)) {
-			g_bcn_q[i].rcpi = rcpi;
-			g_bcn_q[i].rsni = rsni;
-			return;
-		}
-	}
-	struct {
-		char iface[32];
-		char client[18];
-		char bssid[18];
-		int rcpi;
-		int rsni;
-	} *slot = (void *)&g_bcn_q[g_bcn_q_n++];
-	snprintf(slot->iface, sizeof(slot->iface), "%s", iface);
-	snprintf(slot->client, sizeof(slot->client), "%s", cmac);
-	snprintf(slot->bssid, sizeof(slot->bssid), "%s", cbssid);
-	slot->rcpi = rcpi;
-	slot->rsni = rsni;
+	bss_obs_push(g_bcn_q, &g_bcn_q_n, (int)(sizeof(g_bcn_q) / sizeof(g_bcn_q[0])),
+		     iface, client, bssid, rcpi, rsni);
 }
 
 static void flush_beacon_obs(void)
 {
 	if (!g_bcn_q_n || !g_cfg.controller_count)
 		return;
-	/* One POST per (iface, client) group. */
+	/* One POST per (iface, client) group; take_group emits and compacts. */
+	char body[2048];
 	while (g_bcn_q_n > 0) {
-		char body[2048];
-		int off = snprintf(body, sizeof(body),
-				   "{\"ifname\":\"%s\",\"client\":\"%s\",\"reports\":[",
-				   g_bcn_q[0].iface, g_bcn_q[0].client);
-		int count = 0;
-		int w = 0;
-		for (int i = 0; i < g_bcn_q_n && off < (int)sizeof(body) - 64; i++) {
-			if (strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) ||
-			    strcmp(g_bcn_q[i].client, g_bcn_q[0].client))
-				continue;
-			int n = snprintf(body + off, sizeof(body) - (size_t)off,
-					 "%s{\"bssid\":\"%s\",\"rcpi\":%d,\"rsni\":%d}",
-					 count ? "," : "",
-					 g_bcn_q[i].bssid, g_bcn_q[i].rcpi,
-					 g_bcn_q[i].rsni);
-			if (n <= 0 || n >= (int)sizeof(body) - off)
-				break;
-			off += n;
-			count++;
-		}
-		off += snprintf(body + off, sizeof(body) - (size_t)off, "]}");
-		/* Compact the queue: drop flushed entries. */
-		int newn = 0;
-		for (int i = 0; i < g_bcn_q_n; i++) {
-			bool flushed =
-				!strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) &&
-				!strcmp(g_bcn_q[i].client, g_bcn_q[0].client);
-			if (!flushed)
-				g_bcn_q[newn++] = g_bcn_q[i];
-		}
-		g_bcn_q_n = newn;
-		(void)w;
-		if (count <= 0)
-			continue;
+		size_t len = bss_obs_take_group(body, sizeof(body), g_bcn_q, &g_bcn_q_n);
+		if (len <= 0)
+			break;
 		for (int c = 0; c < g_cfg.controller_count; c++) {
 			size_t rlen = 0;
 			char *resp = https_request(g_cfg.controllers[c], "POST",
 						   "/v1/agent/beacon-report", body,
-						   (size_t)off, g_cfg.cert, g_cfg.key,
+						   len, g_cfg.cert, g_cfg.key,
 						   g_cfg.ca, &rlen);
 			if (!resp)
 				continue;
@@ -4439,14 +4366,8 @@ static void run_btm(json_object *root)
 			continue;
 		bool sent = false;
 		char list[512];
-		if (nr && nr[0])
-			snprintf(list, sizeof(list),
-				 "'{\"addr\":\"%s\",\"abridged\":true,"
-				 "\"neighbors\":[\"%s\"]}'",
-				 cmac, nr);
-		else
-			snprintf(list, sizeof(list),
-				 "'{\"addr\":\"%s\",\"abridged\":true}'", cmac);
+		if (!steer_btm_args(cmac, nr, list, sizeof(list)))
+			continue;
 		for (int j = 0; j < g_iface_count && !sent; j++) {
 			char cmd[640];
 			snprintf(cmd, sizeof(cmd),
