@@ -712,6 +712,21 @@ pub fn encrypt_downlink_for_crypto_into(
     tid: u8,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    out.clear();
+    append_downlink_for_crypto_into(crypto, client, eth, pn, sc, tid, out)
+}
+
+/// Append a freshly built downlink MPDU to `out` (used by the dataplane to
+/// write the 0x88B5 wrapper header and encrypted frame into one buffer).
+pub fn append_downlink_for_crypto_into(
+    crypto: &ClientCrypto,
+    client: &[u8; 6],
+    eth: &[u8],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if eth.len() < 14 {
         return Err("short ethernet frame".into());
     }

@@ -724,6 +724,11 @@ fn controller_local_benchmarks_cover_hot_paths() {
     }
     assert!(src.contains("dataplane_crypto_meets_2_4ghz_line_rate"),
             "perf test must enforce 2.4GHz CCMP/GCMP line-rate budget");
+    let dp = include_str!("dataplane.rs");
+    assert!(dp.contains("dataplane_full_chain_meets_2_4ghz_line_rate"),
+            "perf test must enforce the full dataplane chain line-rate budget");
+    assert!(dp.contains("process_uplink_frame") && dp.contains("prepare_downlink_frame"),
+            "full-chain perf harness must exercise shared dataplane hot-path functions");
 }
 
 #[test]

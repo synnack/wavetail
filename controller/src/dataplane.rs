@@ -17,6 +17,7 @@ use crate::splitmac::{self, WIFICTL_ETH_P};
 use crate::StateStore;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +33,40 @@ const SOL_PACKET: libc::c_int = 263;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_QDISC_BYPASS: libc::c_int = 20;
 
+/// Small non-cryptographic hasher for MAC-keyed hot-path maps. The default
+/// SipHash in std is unnecessarily expensive per packet; these keys are
+/// internal identifiers, not attacker-controlled hash-flood input.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes(c.try_into().unwrap());
+            h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut v = 0u64;
+            for (i, b) in rem.iter().enumerate() {
+                v |= (*b as u64) << (i * 8);
+            }
+            h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
 #[repr(C)]
 struct IfReq {
     ifr_name: [libc::c_char; 16],
@@ -42,40 +77,62 @@ struct IfReq {
 struct Shared {
     store: Arc<StateStore>,
     /// client MAC -> ingress gre interface name learned from uplink frames.
-    client_ifaces: RwLock<HashMap<[u8; 6], String>>,
+    client_ifaces: RwLock<FastMap<[u8; 6], String>>,
     /// split-MAC gre interface name -> ifindex (gre-* not enslaved to br100).
-    active_ifaces: RwLock<HashMap<String, i32>>,
+    active_ifaces: RwLock<FastMap<String, i32>>,
     /// Cumulative plaintext octets per client: (uplink in, downlink out).
     /// Read by the keyed-BSS accounting sweeps (delta against the session
     /// baseline stored in state); cumulative-since-boot semantics.
-    octets: std::sync::Mutex<HashMap<[u8; 6], (u64, u64)>>,
+    octets: std::sync::Mutex<FastMap<[u8; 6], (u64, u64)>>,
+    iface_gen: AtomicU64,
     log_count: AtomicU64,
 }
 
 /// Cumulative (in, out) octet counters for one client.
 pub fn octets_for(client: &[u8; 6]) -> (u64, u64) {
     OCTETS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .get_or_init(|| std::sync::Mutex::new(FastMap::default()))
         .lock()
-        .map(|m| m.get(client).copied().unwrap_or((0, 0)))
+        .map(|m| {
+            m.get(client)
+                .map(|a| (a.0.load(Ordering::Relaxed), a.1.load(Ordering::Relaxed)))
+                .unwrap_or((0, 0))
+        })
         .unwrap_or((0, 0))
 }
 
-fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
-    if let Ok(mut m) = OCTETS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-    {
-        let e = m.entry(*client).or_insert((0, 0));
-        if inbound {
-            e.0 = e.0.saturating_add(bytes as u64);
-        } else {
-            e.1 = e.1.saturating_add(bytes as u64);
-        }
-    }
+type OctetPair = Arc<(AtomicU64, AtomicU64)>;
+
+thread_local! {
+    static OCTET_CACHE: std::cell::RefCell<[Option<([u8; 6], OctetPair)>; 8]> =
+        const { std::cell::RefCell::new([None, None, None, None, None, None, None, None]) };
 }
 
-static OCTETS: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 6], (u64, u64)>>> =
+fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
+    let slot = (client[5] as usize) & 7;
+    OCTET_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((mac, pair)) = &cache[slot] {
+            if mac == client {
+                let counter = if inbound { &pair.0 } else { &pair.1 };
+                counter.fetch_add(bytes as u64, Ordering::Relaxed);
+                return;
+            }
+        }
+        let pair = match OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default())).lock() {
+            Ok(mut m) => m
+                .entry(*client)
+                .or_insert_with(|| Arc::new((AtomicU64::new(0), AtomicU64::new(0))))
+                .clone(),
+            Err(_) => return,
+        };
+        let counter = if inbound { &pair.0 } else { &pair.1 };
+        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        cache[slot] = Some((*client, pair));
+    });
+}
+
+static OCTETS: std::sync::OnceLock<std::sync::Mutex<FastMap<[u8; 6], OctetPair>>> =
     std::sync::OnceLock::new();
 
 /// Per-client downlink sequence-number and PN counters (TID 0).
@@ -133,10 +190,10 @@ pub(crate) fn downlink_recipients(
 /// Resolve target gre interface indices for a client. If the client's AP is
 /// known and still active, send only there; otherwise fall back to every
 /// active split-MAC gre interface (the AP that doesn't own the station drops).
-pub(crate) fn target_ifindices(
+pub(crate) fn target_ifindices<S1: BuildHasher, S2: BuildHasher>(
     client: &[u8; 6],
-    client_ifaces: &HashMap<[u8; 6], String>,
-    active_ifaces: &HashMap<String, i32>,
+    client_ifaces: &HashMap<[u8; 6], String, S1>,
+    active_ifaces: &HashMap<String, i32, S2>,
 ) -> Vec<i32> {
     if let Some(name) = client_ifaces.get(client) {
         if let Some(idx) = active_ifaces.get(name) {
@@ -276,16 +333,31 @@ pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
 
 thread_local! {
     static WIRE_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
-    static RAW_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    static TARGET_CACHE: std::cell::RefCell<[Option<(u64, [u8; 6], i32)>; 4]> =
+        const { std::cell::RefCell::new([None; 4]) };
 }
 
-fn send_wire_for_client(
+fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
-    tx_fd: RawFd,
     client: &[u8; 6],
-    aa: &[u8; 6],
-    raw: &[u8],
+    wire: &[u8],
+    send: &mut F,
 ) {
+    let gen = shared.iface_gen.load(Ordering::Acquire);
+    let cached = TARGET_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache[(client[5] as usize) & 3].and_then(|(g, mac, idx)| {
+            if g == gen && mac == *client {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(idx) = cached {
+        send(idx, wire);
+        return;
+    }
     let active = match shared.active_ifaces.read() {
         Ok(a) => a,
         Err(_) => return,
@@ -297,6 +369,29 @@ fn send_wire_for_client(
         Ok(m) => m,
         Err(_) => return,
     };
+    let learned = client_ifaces
+        .get(client)
+        .and_then(|name| active.get(name.as_str()))
+        .copied();
+    if let Some(idx) = learned {
+        TARGET_CACHE.with(|cell| {
+            cell.borrow_mut()[(client[5] as usize) & 3] = Some((gen, *client, idx));
+        });
+        send(idx, wire);
+    } else {
+        for idx in target_ifindices(client, &client_ifaces, &active) {
+            send(idx, wire);
+        }
+    }
+}
+
+fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
+    shared: &Shared,
+    client: &[u8; 6],
+    aa: &[u8; 6],
+    raw: &[u8],
+    send: &mut F,
+) {
     WIRE_SCRATCH.with(|cell| {
         let mut wire = cell.borrow_mut();
         wire.clear();
@@ -305,8 +400,49 @@ fn send_wire_for_client(
         wire.extend_from_slice(aa);
         wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
         wire.extend_from_slice(raw);
-        for idx in target_ifindices(client, &client_ifaces, &active) {
-            send_wire(tx_fd, idx, &wire);
+        send_prepared_wire_for_client_with(shared, client, &wire, send);
+    });
+}
+
+fn send_wire_for_client(
+    shared: &Shared,
+    tx_fd: RawFd,
+    client: &[u8; 6],
+    aa: &[u8; 6],
+    raw: &[u8],
+) {
+    send_wire_for_client_with(shared, client, aa, raw, &mut |idx, wire| {
+        send_wire(tx_fd, idx, wire)
+    });
+}
+
+#[inline]
+fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
+    shared: &Shared,
+    tx_state: &mut FastMap<[u8; 6], ClientTx>,
+    client: &[u8; 6],
+    crypto: &splitmac::ClientCrypto,
+    eth: &[u8],
+    now: u64,
+    send: &mut F,
+) {
+    let st = tx_state.entry(*client).or_default();
+    let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
+    WIRE_SCRATCH.with(|cell| {
+        let mut wire = cell.borrow_mut();
+        wire.clear();
+        wire.reserve(14 + eth.len() + 64);
+        wire.extend_from_slice(&[0xff; 6]);
+        wire.extend_from_slice(&crypto.aa);
+        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        match splitmac::append_downlink_for_crypto_into(
+            crypto, client, eth, pn, sc, 0, &mut wire,
+        ) {
+            Ok(()) => {
+                octets_add(client, false, eth.len());
+                send_prepared_wire_for_client_with(shared, client, &wire, send)
+            }
+            Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
         }
     });
 }
@@ -315,43 +451,32 @@ fn send_wire_for_client(
 fn send_downlink_single(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    tx_state: &mut FastMap<[u8; 6], ClientTx>,
     client: &[u8; 6],
     crypto: &splitmac::ClientCrypto,
     eth: &[u8],
+    now: u64,
 ) {
-    let now = crate::now_ms();
-    let st = tx_state.entry(*client).or_default();
-    let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
-    RAW_SCRATCH.with(|cell| {
-        let mut raw = cell.borrow_mut();
-        match splitmac::encrypt_downlink_for_crypto_into(
-            crypto, client, eth, pn, sc, 0, &mut raw,
-        ) {
-            Ok(()) => {
-                octets_add(client, false, eth.len());
-                send_wire_for_client(shared, tx_fd, client, &crypto.aa, &raw)
-            }
-            Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
-        }
+    send_downlink_single_with(shared, tx_state, client, crypto, eth, now, &mut |idx, wire| {
+        send_wire(tx_fd, idx, wire)
     });
 }
 
 fn send_downlink_amsdu(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    tx_state: &mut FastMap<[u8; 6], ClientTx>,
     client: &[u8; 6],
     crypto: &splitmac::ClientCrypto,
     eths: &[Vec<u8>],
+    now: u64,
 ) {
     if eths.len() < 2 {
         if let Some(eth) = eths.first() {
-            send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth);
+            send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth, now);
         }
         return;
     }
-    let now = crate::now_ms();
     let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
     let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
@@ -361,7 +486,7 @@ fn send_downlink_amsdu(
         }
         Ok(_) => {
             for eth in eths {
-                send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth);
+                send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth, now);
             }
         }
         Err(e) => log_err(shared, format_args!("downlink A-MSDU encrypt failed: {e}")),
@@ -389,18 +514,19 @@ struct DownlinkAgg {
 fn flush_downlink_agg(
     shared: &Shared,
     tx_fd: RawFd,
-    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    tx_state: &mut FastMap<[u8; 6], ClientTx>,
     agg: &mut Option<DownlinkAgg>,
+    now: u64,
 ) {
     if let Some(a) = agg.take() {
-        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.crypto, &a.frames);
+        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.crypto, &a.frames, now);
     }
 }
 
 #[inline]
 fn lookup_crypto(
     store: &StateStore,
-    cache: &mut HashMap<[u8; 6], splitmac::ClientCrypto>,
+    cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
     client: &[u8; 6],
     now: u64,
 ) -> Option<splitmac::ClientCrypto> {
@@ -418,13 +544,170 @@ fn lookup_crypto(
 
 fn sync_crypto_cache(
     store: &StateStore,
-    cache: &mut HashMap<[u8; 6], splitmac::ClientCrypto>,
+    cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
     now: u64,
 ) {
     cache.clear();
     for (mac, c) in splitmac::list_clients_crypto(store, now) {
         if now < c.expires_at_ms {
             cache.insert(mac, c);
+        }
+    }
+}
+
+/// Shared downlink hot-path prefix: refresh the unified crypto cache when the
+/// store's crypto generation changes and look up the destination client.
+#[inline]
+fn prepare_downlink_frame(
+    shared: &Shared,
+    crypto_cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
+    crypto_seq: &mut u64,
+    frame: &[u8],
+    now: u64,
+) -> Option<([u8; 6], splitmac::ClientCrypto)> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let mut dst = [0u8; 6];
+    dst.copy_from_slice(&frame[0..6]);
+    let seq = shared.store.crypto_mutation_seq();
+    if seq != *crypto_seq {
+        sync_crypto_cache(&shared.store, crypto_cache, now);
+        *crypto_seq = seq;
+    }
+    let crypto = lookup_crypto(&shared.store, crypto_cache, &dst, now)?;
+    Some((dst, crypto))
+}
+
+/// Full uplink hot-path processing for one split-MAC Ethernet frame: strip
+/// the 0x88B5 wrapper, reassemble chunks, dispatch EAPoL, look up the unified
+/// crypto cache, decrypt, enforce replay, update the learned ingress iface,
+/// account octets, and hand each plain Ethernet frame to `sink` (the TAP
+/// write in production, a mock sink in the perf test).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn process_uplink_frame<F: FnMut(&[u8])>(
+    shared: &Shared,
+    frame: &[u8],
+    now: u64,
+    reasm: &mut splitmac::ChunkReassembler,
+    last_expire: &mut u64,
+    crypto_cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
+    crypto_seq: &mut u64,
+    last_pn: &mut FastMap<([u8; 6], u8, [u8; 16]), u64>,
+    local_ifaces: &mut FastMap<[u8; 6], Arc<str>>,
+    ifname: &Arc<str>,
+    sink: &mut F,
+) {
+    let Some(raw) = splitmac::unwrap_raw_80211(frame) else {
+        return;
+    };
+    if now.saturating_sub(*last_expire) >= 250 {
+        reasm.expire(now, 2000);
+        *last_expire = now;
+    }
+    let was_chunked = splitmac::is_chunked(raw);
+    let full_buf;
+    let full: &[u8] = if was_chunked {
+        match reasm.push(raw, now) {
+            Ok(Some(v)) => {
+                full_buf = v;
+                &full_buf
+            }
+            Ok(None) => return,
+            Err(e) => {
+                log_err(shared, format_args!("chunk reassembly failed: {e}"));
+                return;
+            }
+        }
+    } else {
+        raw
+    };
+    // Controller-keyed BSSes: only unprotected EAPoL (EAP frames and
+    // EAPOL-Key M2) needs the relay path; protected data skips this.
+    if full.len() >= 2 && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0 {
+        match handle_raw_eapol_frame(&shared.store, full) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                log_err(shared, format_args!("{e}"));
+                return;
+            }
+        }
+    }
+    let Some(client_mac) = splitmac::uplink_client_mac(full) else {
+        log_err(shared, format_args!("uplink decrypt failed: bad 802.11 header"));
+        return;
+    };
+    let seq = shared.store.crypto_mutation_seq();
+    if seq != *crypto_seq {
+        crypto_cache.clear();
+        *crypto_seq = seq;
+    }
+    let mut crypto = match crypto_cache.get(&client_mac).copied() {
+        Some(c) if now < c.expires_at_ms => c,
+        _ => {
+            let cmac = splitmac::mac_str(&client_mac);
+            match splitmac::load_client_crypto(&shared.store, &cmac, now) {
+                Some(c) => {
+                    crypto_cache.insert(client_mac, c);
+                    c
+                }
+                None => {
+                    crypto_cache.remove(&client_mac);
+                    log_err(shared, format_args!("uplink decrypt failed: no TK for client"));
+                    return;
+                }
+            }
+        }
+    };
+    let mut result = crypto.decrypt_uplink(full);
+    if result.is_err() {
+        let cmac = splitmac::mac_str(&client_mac);
+        if let Some(c) = splitmac::load_client_crypto(&shared.store, &cmac, now) {
+            if c.kind != crypto.kind || c.tk != crypto.tk || c.aa != crypto.aa {
+                crypto = c;
+                crypto_cache.insert(client_mac, c);
+                result = crypto.decrypt_uplink(full);
+            }
+        } else {
+            crypto_cache.remove(&client_mac);
+        }
+    }
+    match result {
+        Ok((eths, client, tid, pn)) => {
+            if crypto.kind != splitmac::CryptoKind::Open {
+                let key = (client, tid, crypto.tk);
+                let last = last_pn.entry(key).or_insert(0);
+                if pn <= *last {
+                    return; // replay
+                }
+                *last = pn;
+            }
+            let iface_changed = local_ifaces
+                .get(&client)
+                .map(|n| n.as_ref() != ifname.as_ref())
+                .unwrap_or(true);
+            if iface_changed {
+                if let Ok(mut map) = shared.client_ifaces.write() {
+                    map.insert(client, ifname.to_string());
+                    shared.iface_gen.fetch_add(1, Ordering::Release);
+                }
+                local_ifaces.insert(client, ifname.clone());
+            }
+            for eth in eths {
+                octets_add(&client, true, eth.len());
+                sink(&eth);
+            }
+        }
+        Err(e) => {
+            log_err(
+                shared,
+                format_args!(
+                    "uplink decrypt failed: {e} (chunked={was_chunked} len={})",
+                    full.len()
+                ),
+            );
         }
     }
 }
@@ -558,9 +841,10 @@ pub fn spawn(store: Arc<StateStore>) {
 
     let shared = Arc::new(Shared {
         store,
-        client_ifaces: RwLock::new(HashMap::new()),
-        active_ifaces: RwLock::new(HashMap::new()),
-        octets: std::sync::Mutex::new(HashMap::new()),
+        client_ifaces: RwLock::new(FastMap::default()),
+        active_ifaces: RwLock::new(FastMap::default()),
+        octets: std::sync::Mutex::new(FastMap::default()),
+        iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
     });
 
@@ -612,7 +896,7 @@ pub fn spawn(store: Arc<StateStore>) {
         std::thread::Builder::new()
             .name("split-ifaces".into())
             .spawn(move || loop {
-                let mut found = HashMap::new();
+                let mut found = FastMap::default();
                 if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
                     for e in rd.flatten() {
                         let name = e.file_name().to_string_lossy().to_string();
@@ -629,6 +913,7 @@ pub fn spawn(store: Arc<StateStore>) {
                 }
                 if let Ok(mut active) = shared.active_ifaces.write() {
                     *active = found;
+                    shared.iface_gen.fetch_add(1, Ordering::Release);
                 }
                 std::thread::sleep(Duration::from_millis(200));
             })
@@ -683,12 +968,12 @@ pub fn spawn(store: Arc<StateStore>) {
             .name("split-uplink".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
-                let mut last_pn: HashMap<([u8; 6], u8, [u8; 16]), u64> = HashMap::new();
+                let mut last_pn: FastMap<([u8; 6], u8, [u8; 16]), u64> = FastMap::default();
                 let mut reasm = splitmac::ChunkReassembler::new();
                 let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
-                let mut crypto_cache: HashMap<[u8; 6], splitmac::ClientCrypto> = HashMap::new();
+                let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
                 let mut crypto_seq = u64::MAX;
-                let mut local_ifaces: HashMap<[u8; 6], Arc<str>> = HashMap::new();
+                let mut local_ifaces: FastMap<[u8; 6], Arc<str>> = FastMap::default();
                 let mut last_expire = 0u64;
                 loop {
                     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -725,133 +1010,37 @@ pub fn spawn(store: Arc<StateStore>) {
                         continue;
                     }
                     let frame = &buf[..n as usize];
-                    let Some(raw) = splitmac::unwrap_raw_80211(frame) else {
-                        continue;
-                    };
-                    let now = crate::now_ms();
-                    if now.saturating_sub(last_expire) >= 250 {
-                        reasm.expire(now, 2000);
-                        last_expire = now;
-                    }
-                    let was_chunked = splitmac::is_chunked(raw);
-                    let full_buf;
-                    let full: &[u8] = if was_chunked {
-                        match reasm.push(raw, now) {
-                            Ok(Some(v)) => {
-                                full_buf = v;
-                                &full_buf
+                    let now = crate::now_ms_coarse();
+                    process_uplink_frame(
+                        &shared,
+                        frame,
+                        now,
+                        &mut reasm,
+                        &mut last_expire,
+                        &mut crypto_cache,
+                        &mut crypto_seq,
+                        &mut last_pn,
+                        &mut local_ifaces,
+                        &ifname,
+                        &mut |eth| {
+                            let w = unsafe {
+                                libc::write(
+                                    tap_fd,
+                                    eth.as_ptr() as *const libc::c_void,
+                                    eth.len(),
+                                )
+                            };
+                            if w < 0 {
+                                log_err(
+                                    &shared,
+                                    format_args!(
+                                        "tap write failed: {}",
+                                        std::io::Error::last_os_error()
+                                    ),
+                                );
                             }
-                            Ok(None) => continue,
-                            Err(e) => {
-                                log_err(&shared, format_args!("chunk reassembly failed: {e}"));
-                                continue;
-                            }
-                        }
-                    } else {
-                        raw
-                    };
-                    // Controller-keyed BSSes: only unprotected EAPoL (EAP
-                    // frames and EAPOL-Key M2) needs the relay path; protected
-                    // data frames skip this entirely.
-                    if full.len() >= 2 && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0 {
-                        match handle_raw_eapol_frame(&shared.store, full) {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(e) => {
-                                log_err(&shared, format_args!("{e}"));
-                                continue;
-                            }
-                        }
-                    }
-                    let Some(client_mac) = splitmac::uplink_client_mac(full) else {
-                        log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
-                        continue;
-                    };
-                    let seq = shared.store.crypto_mutation_seq();
-                    if seq != crypto_seq {
-                        crypto_cache.clear();
-                        crypto_seq = seq;
-                    }
-                    let mut crypto = match crypto_cache.get(&client_mac).copied() {
-                        Some(c) if now < c.expires_at_ms => c,
-                        _ => {
-                            let cmac = splitmac::mac_str(&client_mac);
-                            match splitmac::load_client_crypto(&shared.store, &cmac, now) {
-                                Some(c) => {
-                                    crypto_cache.insert(client_mac, c);
-                                    c
-                                }
-                                None => {
-                                    crypto_cache.remove(&client_mac);
-                                    log_err(&shared, format_args!("uplink decrypt failed: no TK for client"));
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let mut result = crypto.decrypt_uplink(full);
-                    if result.is_err() {
-                        let cmac = splitmac::mac_str(&client_mac);
-                        if let Some(c) = splitmac::load_client_crypto(&shared.store, &cmac, now) {
-                            if c.kind != crypto.kind || c.tk != crypto.tk || c.aa != crypto.aa {
-                                crypto = c;
-                                crypto_cache.insert(client_mac, c);
-                                result = crypto.decrypt_uplink(full);
-                            }
-                        } else {
-                            crypto_cache.remove(&client_mac);
-                        }
-                    }
-                    match result {
-                        Ok((eths, client, tid, pn)) => {
-                            if crypto.kind != splitmac::CryptoKind::Open {
-                                let key = (client, tid, crypto.tk);
-                                let last = last_pn.entry(key).or_insert(0);
-                                if pn <= *last {
-                                    continue; // replay
-                                }
-                                *last = pn;
-                            }
-                            let iface_changed = local_ifaces
-                                .get(&client)
-                                .map(|n| n.as_ref() != ifname.as_ref())
-                                .unwrap_or(true);
-                            if iface_changed {
-                                if let Ok(mut map) = shared.client_ifaces.write() {
-                                    map.insert(client, ifname.to_string());
-                                }
-                                local_ifaces.insert(client, ifname.clone());
-                            }
-                            for eth in eths {
-                                octets_add(&client, true, eth.len());
-                                let w = unsafe {
-                                    libc::write(
-                                        tap_fd,
-                                        eth.as_ptr() as *const libc::c_void,
-                                        eth.len(),
-                                    )
-                                };
-                                if w < 0 {
-                                    log_err(
-                                        &shared,
-                                        format_args!(
-                                            "tap write failed: {}",
-                                            std::io::Error::last_os_error()
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log_err(
-                                &shared,
-                                format_args!(
-                                    "uplink decrypt failed: {e} (chunked={was_chunked} len={})",
-                                    full.len()
-                                ),
-                            );
-                        }
-                    }
+                        },
+                    );
                 }
             })
             .expect("spawn uplink thread");
@@ -864,9 +1053,9 @@ pub fn spawn(store: Arc<StateStore>) {
             .name("split-downlink".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
-                let mut tx_state: HashMap<[u8; 6], ClientTx> = HashMap::new();
+                let mut tx_state: FastMap<[u8; 6], ClientTx> = FastMap::default();
                 let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-                let mut crypto_cache: HashMap<[u8; 6], splitmac::ClientCrypto> = HashMap::new();
+                let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
                 let mut crypto_seq = u64::MAX;
                 loop {
                     let n = unsafe {
@@ -925,38 +1114,38 @@ pub fn spawn(store: Arc<StateStore>) {
                         }
                         let mut dst = [0u8; 6];
                         dst.copy_from_slice(&frame[0..6]);
-                        let now = crate::now_ms();
+                        let now = crate::now_ms_coarse();
                         let seq = shared.store.crypto_mutation_seq();
                         if seq != crypto_seq {
                             sync_crypto_cache(&shared.store, &mut crypto_cache, now);
                             crypto_seq = seq;
                         }
                         if dst[0] & 0x01 != 0 {
-                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             for (client, crypto) in crypto_cache.iter() {
                                 if now < crypto.expires_at_ms {
                                     send_downlink_single(
-                                        &shared, tx_fd, &mut tx_state, client, crypto, &frame,
+                                        &shared, tx_fd, &mut tx_state, client, crypto, &frame, now,
                                     );
                                 }
                             }
                             continue;
                         }
-                        let crypto = match lookup_crypto(
-                            &shared.store,
+                        let Some((dst, crypto)) = prepare_downlink_frame(
+                            &shared,
                             &mut crypto_cache,
-                            &dst,
+                            &mut crypto_seq,
+                            &frame,
                             now,
-                        ) {
-                            Some(c) => c,
-                            None => continue,
+                        ) else {
+                            continue;
                         };
                         let candidate =
                             is_amsdu_candidate(&frame) && crypto.kind != splitmac::CryptoKind::Open;
                         if !candidate {
-                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             send_downlink_single(
-                                &shared, tx_fd, &mut tx_state, &dst, &crypto, &frame,
+                                &shared, tx_fd, &mut tx_state, &dst, &crypto, &frame, now,
                             );
                             continue;
                         }
@@ -965,7 +1154,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             .map(|a| a.client != dst)
                             .unwrap_or(true);
                         if need_new {
-                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             agg = Some(DownlinkAgg {
                                 client: dst,
                                 crypto,
@@ -979,7 +1168,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             .map(|a| !a.frames.is_empty() && a.plain + sub > MAX_AMSDU_PLAIN)
                             .unwrap_or(false);
                         if full {
-                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                            flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             agg = Some(DownlinkAgg {
                                 client: dst,
                                 crypto,
@@ -992,7 +1181,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             a.frames.push(frame);
                         }
                     }
-                    flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
+                    flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, crate::now_ms_coarse());
                 }
             })
             .expect("spawn downlink thread");
@@ -1079,7 +1268,7 @@ mod tests {
         let now = crate::now_ms();
         let client = [0x02u8, 0, 0, 0, 0, 0x51];
         let bssid = [0x02u8, 0, 0, 0, 0, 0x52];
-        let mut cache = HashMap::new();
+        let mut cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
         let mut seq = u64::MAX;
         let cur = store.crypto_mutation_seq();
         if cur != seq {
@@ -1180,13 +1369,351 @@ mod tests {
         // uplink_client_mac() (which requires the Protected bit), and
         // EAPOL-Start must be answered with EAP-Request/Identity.
         let src = include_str!("dataplane.rs");
-        let eap = src.find("parse_eapol_frame_from_80211(full)").expect("eapol relay branch");
+        assert!(src.contains("parse_eapol_frame_from_80211(full)"),
+                "EAPoL relay parser missing");
+        let eap = src
+            .find("handle_raw_eapol_frame(&shared.store, full)")
+            .expect("eapol relay branch");
         let client_mac = src.find("uplink_client_mac(full)").expect("decrypt path");
         assert!(eap < client_mac, "EAPoL relay must run before the protected-only decrypt path");
         assert!(src.contains("respond_start"), "EAPOL-Start must be answered with EAP-Request/Identity");
         assert!(
             src.contains("crate::ptk::handle_eapol("),
             "keyed EAPOL-Key M2 from the uplink must be handled in the dataplane"
+        );
+    }
+
+
+    #[test]
+    fn dataplane_full_chain_meets_2_4ghz_line_rate() {
+        use crate::bench::perf_tests::{
+            best_cycles_per_byte, fast_cpu_candidates, gbps_at_2_4ghz, pin_to_cpu,
+            warmup_cpu,
+        };
+        use std::hint::black_box;
+
+        if cfg!(debug_assertions) {
+            eprintln!(
+                "perf: skipping full-chain cycle-budget check in debug build (run with --release)"
+            );
+            return;
+        }
+        if !cfg!(target_arch = "x86_64") {
+            eprintln!("perf: skipping full-chain cycle-budget check on non-x86_64");
+            return;
+        }
+
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        let src = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let ccmp_client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x21];
+        let gcmp_client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let ifname: Arc<str> = Arc::from("gre-test");
+
+        let store = Arc::new(StateStore::new("full-chain"));
+        ptk::store_tk(
+            &store,
+            &splitmac::mac_str(&ccmp_client),
+            &splitmac::mac_str(&bssid),
+            "s",
+            true,
+            &[0x11u8; 16],
+            &[0x21u8; 16],
+            "ccmp",
+        );
+        ptk::store_tk(
+            &store,
+            &splitmac::mac_str(&gcmp_client),
+            &splitmac::mac_str(&bssid),
+            "s",
+            true,
+            &[0x12u8; 16],
+            &[0x22u8; 16],
+            "gcmp",
+        );
+
+        let mut client_ifaces = FastMap::default();
+        client_ifaces.insert(ccmp_client, ifname.to_string());
+        client_ifaces.insert(gcmp_client, ifname.to_string());
+        let mut active_ifaces = FastMap::default();
+        active_ifaces.insert(ifname.to_string(), 7i32);
+        let shared = Shared {
+            store: store.clone(),
+            client_ifaces: RwLock::new(client_ifaces),
+            active_ifaces: RwLock::new(active_ifaces),
+            octets: std::sync::Mutex::new(FastMap::default()),
+            iface_gen: AtomicU64::new(0),
+            log_count: AtomicU64::new(0),
+        };
+
+        let mk_eth = |client: [u8; 6]| {
+            let mut eth = vec![0u8; 1500];
+            eth[0..6].copy_from_slice(&client);
+            eth[6..12].copy_from_slice(&src);
+            eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            for (i, b) in eth[14..].iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31);
+            }
+            eth
+        };
+        let ccmp_eth = mk_eth(ccmp_client);
+        let gcmp_eth = mk_eth(gcmp_client);
+
+        // --- Downlink full chain: lookup -> PN/SC -> encrypt -> wrap -> sink ---
+        let mut ccmp_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
+        let mut ccmp_seq = u64::MAX;
+        let mut ccmp_tx: FastMap<[u8; 6], ClientTx> = FastMap::default();
+        let mut ccmp_sink = |_idx: i32, wire: &[u8]| {
+            black_box(wire);
+        };
+        {
+            let now = crate::now_ms_coarse();
+            let (dst, crypto) = prepare_downlink_frame(
+                &shared,
+                &mut ccmp_cache,
+                &mut ccmp_seq,
+                &ccmp_eth,
+                now,
+            )
+            .unwrap();
+            send_downlink_single_with(
+                &shared,
+                &mut ccmp_tx,
+                &dst,
+                &crypto,
+                &ccmp_eth,
+                now,
+                &mut ccmp_sink,
+            );
+        }
+        let mut gcmp_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
+        let mut gcmp_seq = u64::MAX;
+        let mut gcmp_tx: FastMap<[u8; 6], ClientTx> = FastMap::default();
+        let mut gcmp_sink = |_idx: i32, wire: &[u8]| {
+            black_box(wire);
+        };
+        {
+            let now = crate::now_ms_coarse();
+            let (dst, crypto) = prepare_downlink_frame(
+                &shared,
+                &mut gcmp_cache,
+                &mut gcmp_seq,
+                &gcmp_eth,
+                now,
+            )
+            .unwrap();
+            send_downlink_single_with(
+                &shared,
+                &mut gcmp_tx,
+                &dst,
+                &crypto,
+                &gcmp_eth,
+                now,
+                &mut gcmp_sink,
+            );
+        }
+
+        // --- Uplink frames: prebuilt protected 802.11 MPDUs with increasing PN ---
+        let body = &ccmp_eth[12..];
+        let make_uplink = |tk: &[u8; 16], client: &[u8; 6], suite: &str| -> Vec<Vec<u8>> {
+            let mut frames = Vec::with_capacity(512);
+            for pn in 1..=512u64 {
+                let raw = if suite == "gcmp" {
+                    ptk::build_downlink_frame_gcmp_qos(
+                        tk, pn, &bssid, client, &src, client, 0x10, 0, body,
+                    )
+                } else {
+                    ptk::build_downlink_frame_qos(
+                        tk, pn, &bssid, client, &src, client, 0x10, 0, body,
+                    )
+                };
+                frames.push(splitmac::wrap_raw_80211(&raw, &bssid));
+            }
+            frames
+        };
+        let ccmp_frames = make_uplink(&[0x11u8; 16], &ccmp_client, "ccmp");
+        let gcmp_frames = make_uplink(&[0x12u8; 16], &gcmp_client, "gcmp");
+
+        let mut ccmp_up_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
+        let mut ccmp_up_seq = u64::MAX;
+        let mut ccmp_pn: FastMap<([u8; 6], u8, [u8; 16]), u64> = FastMap::default();
+        let mut ccmp_local: FastMap<[u8; 6], Arc<str>> = FastMap::default();
+        let mut ccmp_reasm = splitmac::ChunkReassembler::new();
+        let mut ccmp_last_expire = 0u64;
+        let mut ccmp_up_sink = |eth: &[u8]| {
+            black_box(eth);
+        };
+        process_uplink_frame(
+            &shared,
+            &ccmp_frames[0],
+            crate::now_ms_coarse(),
+            &mut ccmp_reasm,
+            &mut ccmp_last_expire,
+            &mut ccmp_up_cache,
+            &mut ccmp_up_seq,
+            &mut ccmp_pn,
+            &mut ccmp_local,
+            &ifname,
+            &mut ccmp_up_sink,
+        );
+        let mut ccmp_idx = 1usize;
+
+        let mut gcmp_up_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
+        let mut gcmp_up_seq = u64::MAX;
+        let mut gcmp_pn: FastMap<([u8; 6], u8, [u8; 16]), u64> = FastMap::default();
+        let mut gcmp_local: FastMap<[u8; 6], Arc<str>> = FastMap::default();
+        let mut gcmp_reasm = splitmac::ChunkReassembler::new();
+        let mut gcmp_last_expire = 0u64;
+        let mut gcmp_up_sink = |eth: &[u8]| {
+            black_box(eth);
+        };
+        process_uplink_frame(
+            &shared,
+            &gcmp_frames[0],
+            crate::now_ms_coarse(),
+            &mut gcmp_reasm,
+            &mut gcmp_last_expire,
+            &mut gcmp_up_cache,
+            &mut gcmp_up_seq,
+            &mut gcmp_pn,
+            &mut gcmp_local,
+            &ifname,
+            &mut gcmp_up_sink,
+        );
+        let mut gcmp_idx = 1usize;
+
+        let mut ccmp_dl = f64::INFINITY;
+        let mut gcmp_dl = f64::INFINITY;
+        let mut ccmp_ul = f64::INFINITY;
+        let mut gcmp_ul = f64::INFINITY;
+        for cpu in fast_cpu_candidates() {
+            #[cfg(target_arch = "x86_64")]
+            pin_to_cpu(cpu);
+            warmup_cpu();
+
+            ccmp_dl = ccmp_dl.min(best_cycles_per_byte(1500, 512, || {
+                let now = crate::now_ms_coarse();
+                let (dst, crypto) = prepare_downlink_frame(
+                    &shared,
+                    &mut ccmp_cache,
+                    &mut ccmp_seq,
+                    &ccmp_eth,
+                    now,
+                )
+                .unwrap();
+                send_downlink_single_with(
+                    &shared,
+                    &mut ccmp_tx,
+                    &dst,
+                    &crypto,
+                    &ccmp_eth,
+                    now,
+                    &mut ccmp_sink,
+                );
+            }));
+            gcmp_dl = gcmp_dl.min(best_cycles_per_byte(1500, 512, || {
+                let now = crate::now_ms_coarse();
+                let (dst, crypto) = prepare_downlink_frame(
+                    &shared,
+                    &mut gcmp_cache,
+                    &mut gcmp_seq,
+                    &gcmp_eth,
+                    now,
+                )
+                .unwrap();
+                send_downlink_single_with(
+                    &shared,
+                    &mut gcmp_tx,
+                    &dst,
+                    &crypto,
+                    &gcmp_eth,
+                    now,
+                    &mut gcmp_sink,
+                );
+            }));
+            ccmp_ul = ccmp_ul.min(best_cycles_per_byte(1500, 512, || {
+                if ccmp_idx >= ccmp_frames.len() {
+                    ccmp_idx = 0;
+                    ccmp_pn.clear();
+                }
+                let frame = &ccmp_frames[ccmp_idx];
+                ccmp_idx += 1;
+                let now = crate::now_ms_coarse();
+                process_uplink_frame(
+                    &shared,
+                    frame,
+                    now,
+                    &mut ccmp_reasm,
+                    &mut ccmp_last_expire,
+                    &mut ccmp_up_cache,
+                    &mut ccmp_up_seq,
+                    &mut ccmp_pn,
+                    &mut ccmp_local,
+                    &ifname,
+                    &mut ccmp_up_sink,
+                );
+            }));
+            gcmp_ul = gcmp_ul.min(best_cycles_per_byte(1500, 512, || {
+                if gcmp_idx >= gcmp_frames.len() {
+                    gcmp_idx = 0;
+                    gcmp_pn.clear();
+                }
+                let frame = &gcmp_frames[gcmp_idx];
+                gcmp_idx += 1;
+                let now = crate::now_ms_coarse();
+                process_uplink_frame(
+                    &shared,
+                    frame,
+                    now,
+                    &mut gcmp_reasm,
+                    &mut gcmp_last_expire,
+                    &mut gcmp_up_cache,
+                    &mut gcmp_up_seq,
+                    &mut gcmp_pn,
+                    &mut gcmp_local,
+                    &ifname,
+                    &mut gcmp_up_sink,
+                );
+            }));
+        }
+
+        eprintln!(
+            "full-chain raw: CCMP dl {:.3} / ul {:.3} cyc/B, GCMP dl {:.3} / ul {:.3} cyc/B",
+            ccmp_dl, ccmp_ul, gcmp_dl, gcmp_ul
+        );
+        assert!(
+            ccmp_dl <= 1.92,
+            "full-chain CCMP downlink {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=10 Gbps, <=1.92 cyc/B)",
+            ccmp_dl,
+            gbps_at_2_4ghz(ccmp_dl)
+        );
+        assert!(
+            ccmp_ul <= 1.92,
+            "full-chain CCMP uplink {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=10 Gbps, <=1.92 cyc/B)",
+            ccmp_ul,
+            gbps_at_2_4ghz(ccmp_ul)
+        );
+        assert!(
+            gcmp_dl <= 0.64,
+            "full-chain GCMP downlink {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=30 Gbps, <=0.64 cyc/B)",
+            gcmp_dl,
+            gbps_at_2_4ghz(gcmp_dl)
+        );
+        assert!(
+            gcmp_ul <= 0.64,
+            "full-chain GCMP uplink {:.3} cyc/B => {:.1} Gbps at 2.4GHz (need >=30 Gbps, <=0.64 cyc/B)",
+            gcmp_ul,
+            gbps_at_2_4ghz(gcmp_ul)
+        );
+        eprintln!(
+            "perf OK full-chain: CCMP dl {:.3} / ul {:.3} cyc/B ({:.1}/{:.1} Gbps@2.4GHz), GCMP dl {:.3} / ul {:.3} cyc/B ({:.1}/{:.1} Gbps@2.4GHz)",
+            ccmp_dl,
+            ccmp_ul,
+            gbps_at_2_4ghz(ccmp_dl),
+            gbps_at_2_4ghz(ccmp_ul),
+            gcmp_dl,
+            gcmp_ul,
+            gbps_at_2_4ghz(gcmp_dl),
+            gbps_at_2_4ghz(gcmp_ul)
         );
     }
 }

@@ -2441,10 +2441,10 @@ pub fn write_downlink_frame_open_qos_into(
 ) {
     let fc: u16 = 0x0288; // FromDS, QoS data, unprotected
     let total = 32 + payload.len();
-    out.clear();
+    let start = out.len();
     out.reserve(total);
     unsafe {
-        let base = out.as_mut_ptr();
+        let base = out.as_mut_ptr().add(start);
         std::ptr::copy_nonoverlapping(fc.to_le_bytes().as_ptr(), base, 2);
         std::ptr::write_bytes(base.add(2), 0, 2);
         std::ptr::copy_nonoverlapping(sta.as_ptr(), base.add(4), 6);
@@ -2459,7 +2459,7 @@ pub fn write_downlink_frame_open_qos_into(
             6,
         );
         std::ptr::copy_nonoverlapping(payload.as_ptr(), base.add(32), payload.len());
-        out.set_len(total);
+        out.set_len(start + total);
     }
 }
 
@@ -2511,10 +2511,10 @@ pub fn write_downlink_frame_qos_into(
     let total = 34 + body_len + 8;
     let aad = ccmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
     let nonce = ccmp_nonce(tid, bssid, pn);
-    out.clear();
+    let start = out.len();
     out.reserve(total);
     unsafe {
-        let base = out.as_mut_ptr();
+        let base = out.as_mut_ptr().add(start);
         std::ptr::copy_nonoverlapping(hdr.as_ptr(), base, 34);
         std::ptr::copy_nonoverlapping(
             [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00].as_ptr(),
@@ -2525,7 +2525,7 @@ pub fn write_downlink_frame_qos_into(
         let body = std::slice::from_raw_parts_mut(base.add(34), body_len);
         let mic = ccmp_encrypt_in_place(tk, &nonce, &aad, body);
         std::ptr::copy_nonoverlapping(mic.as_ptr(), base.add(34 + body_len), 8);
-        out.set_len(total);
+        out.set_len(start + total);
     }
 }
 /// Build a downlink QoS frame carrying an A-MSDU (QoS Control A-MSDU Present
@@ -3071,10 +3071,10 @@ pub fn write_downlink_frame_gcmp_qos_into(
     let total = 34 + body_len + 16;
     let aad = gcmp_aad_encrypt(fc, bssid, tid, sta, src, sc);
     let nonce = gcmp_nonce(bssid, pn);
-    out.clear();
+    let start = out.len();
     out.reserve(total);
     unsafe {
-        let base = out.as_mut_ptr();
+        let base = out.as_mut_ptr().add(start);
         std::ptr::copy_nonoverlapping(hdr.as_ptr(), base, 34);
         std::ptr::copy_nonoverlapping(
             [0xAAu8, 0xAA, 0x03, 0x00, 0x00, 0x00].as_ptr(),
@@ -3085,7 +3085,7 @@ pub fn write_downlink_frame_gcmp_qos_into(
         let body = std::slice::from_raw_parts_mut(base.add(34), body_len);
         let tag = gcmp_encrypt_in_place(tk, &nonce, &aad, body);
         std::ptr::copy_nonoverlapping(tag.as_ptr(), base.add(34 + body_len), 16);
-        out.set_len(total);
+        out.set_len(start + total);
     }
 }
 /// Build a downlink QoS GCMP frame carrying an A-MSDU.

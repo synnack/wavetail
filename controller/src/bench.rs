@@ -448,7 +448,7 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod perf_tests {
+pub(crate) mod perf_tests {
     use super::*;
 
     #[cfg(target_arch = "x86_64")]
@@ -469,7 +469,7 @@ mod perf_tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn pin_to_cpu(cpu: usize) {
+    pub(crate) fn pin_to_cpu(cpu: usize) {
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(cpu, &mut set);
@@ -480,7 +480,7 @@ mod perf_tests {
     /// Pick one logical CPU from each highest-clocked physical core when the
     /// platform exposes cpufreq max frequencies (hybrid x86). On servers
     /// without cpufreq fall back to the first two CPUs.
-    fn fast_cpu_candidates() -> Vec<usize> {
+    pub(crate) fn fast_cpu_candidates() -> Vec<usize> {
         #[cfg(target_arch = "x86_64")]
         {
             let mut max_khz = 0u64;
@@ -526,8 +526,8 @@ mod perf_tests {
         vec![0, 1]
     }
 
-    fn warmup_cpu() {
-        let spin_until = Instant::now() + Duration::from_millis(120);
+    pub(crate) fn warmup_cpu() {
+        let spin_until = Instant::now() + Duration::from_millis(200);
         let mut spin = 0u64;
         while Instant::now() < spin_until {
             spin = spin.wrapping_add(1);
@@ -538,9 +538,9 @@ mod perf_tests {
     /// Measure the best TSC cycles per byte over a fixed time window. Taking
     /// the best trial filters out host preemption and SMT sibling contention
     /// while still failing if the core genuinely cannot sustain line rate.
-    fn best_cycles_per_byte(bytes_per_op: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    pub(crate) fn best_cycles_per_byte(bytes_per_op: usize, iters: usize, mut f: impl FnMut()) -> f64 {
         f();
-        let deadline = Instant::now() + Duration::from_millis(80);
+        let deadline = Instant::now() + Duration::from_millis(150);
         let mut best = f64::INFINITY;
         let mut trials = 0usize;
         loop {
@@ -561,7 +561,7 @@ mod perf_tests {
         best
     }
 
-    fn gbps_at_2_4ghz(cpb: f64) -> f64 {
+    pub(crate) fn gbps_at_2_4ghz(cpb: f64) -> f64 {
         2.4 * 8.0 / cpb
     }
 

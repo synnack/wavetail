@@ -79,6 +79,24 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Coarse wall-clock milliseconds for per-packet expiry checks in the
+/// dataplane. On Linux this uses the vDSO coarse realtime clock (~1-4ms
+/// resolution) which is much cheaper than `SystemTime::now()`.
+#[inline]
+pub fn now_ms_coarse() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) };
+        if rc == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000_000);
+        }
+    }
+    now_ms()
+}
+
 /// Clients with no state activity for this long are considered gone: their
 /// client entries and PMKs are withdrawn entirely (see
 /// [`StateStore::expire_stale_clients`]). `crate::users::build_users` uses
