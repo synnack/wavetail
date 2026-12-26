@@ -580,8 +580,8 @@ fn controller_keyed_uci_layer_is_wired() {
     // M1 without waiting for the 30s poll; sta-authorized must bypass dedup.
     assert!(src.contains("assoc_schedule_post") && src.contains("uloop_timeout_set(&assoc_post_timer, 300)"),
             "agent must post new associations promptly after the assoc event");
-    assert!(src.contains("!strcmp(method, \"assoc\") && ifname_is_keyed(ifname)"),
-            "agent must report new associations promptly for keyed BSSes");
+    assert!(src.contains("Report every new association promptly"),
+            "agent must report new associations promptly for keyed and auth-latency tracking");
     let relay = include_str!("../src/eap_relay.rs");
     assert!(relay.contains("pub fn session_active"),
             "controller needs EAP session_active to avoid new_assoc racing EAP");
@@ -1060,6 +1060,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
         "ondemand_pmksa_forget", "authorize %s on %s method=%s",
+        "post_disconnect", "/v1/agent/disconnect",
     ] {
         assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
     }

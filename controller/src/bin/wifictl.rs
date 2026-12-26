@@ -865,7 +865,7 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
 fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     let mut headers: Vec<String> = vec![
         "STA", "USER", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
-        "DHCPv4s", "DHCPv4c", "DHCPv6s", "DHCPv6c", "RSms", "AUTH", "TROUBLE",
+        "DHCPv4s", "DHCPv4c", "DHCPv6s", "DHCPv6c", "RSms", "AUTH", "AUTHms", "DISC", "TROUBLE",
     ]
     .into_iter()
     .map(String::from)
@@ -895,6 +895,8 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
             n("dhcpv6_done_delay_ms").unwrap_or_else(|| "-".into()),
             n("rs_delay_ms").unwrap_or_else(|| "-".into()),
             s("auth_method").unwrap_or_else(|| "-".into()),
+            n("auth_latency_ms").unwrap_or_else(|| "-".into()),
+            n("last_disconnect_reason").unwrap_or_else(|| "-".into()),
             u.get("trouble")
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
@@ -2444,6 +2446,8 @@ ap "ap1" {
             "dhcpv6_done_delay_ms": 180,
             "rs_delay_ms": 75,
             "auth_method": "okc",
+            "auth_latency_ms": 45,
+            "last_disconnect_reason": 15,
             "trouble": ["dhcpv4_retries"],
             "tk": "aabbccddeeff00112233445566778899"
         })];
@@ -2457,6 +2461,7 @@ ap "ap1" {
         assert!(hidden.contains("10.0.100.10"), "{hidden}");
         assert!(hidden.contains("250"), "{hidden}");
         assert!(hidden.contains("okc"), "{hidden}");
+        assert!(hidden.contains("45"), "{hidden}");
         assert!(hidden.contains("dhcpv4_retries"), "{hidden}");
         assert!(hidden.contains("DHCPv4s"), "{hidden}");
         assert!(!hidden.contains("aabbccddeeff"), "{hidden}");

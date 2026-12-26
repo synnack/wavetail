@@ -63,6 +63,21 @@ static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 			   const char *pmkid, int akmp, int expires);
 static void fetch_pmksa_on_demand(const char *ifname, const char *mac);
 static void ondemand_pmksa_forget(const char *iface, const char *mac);
+static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
+#define MAX_SEEN_CLIENTS 1024
+static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
+static int g_seen_clients_n;
+
+static void seen_client_forget(const char *iface, const char *mac)
+{
+	for (int i = 0; i < g_seen_clients_n; i++) {
+		if (!strcmp(g_seen_clients[i].iface, iface) &&
+		    !strcasecmp(g_seen_clients[i].mac, mac)) {
+			g_seen_clients[i] = g_seen_clients[--g_seen_clients_n];
+			return;
+		}
+	}
+}
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
@@ -659,17 +674,19 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!msg || !method)
 		return 0;
 	{
-		enum { EV_IFNAME, EV_ADDR, EV_MAC, __EV_MAX };
+		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, __EV_MAX };
 		static const struct blobmsg_policy evp[__EV_MAX] = {
 			[EV_IFNAME] = { .name = "ifname", .type = BLOBMSG_TYPE_STRING },
 			[EV_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
 			[EV_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
+			[EV_REASON] = { .name = "reason", .type = BLOBMSG_TYPE_INT32 },
 		};
 		struct blob_attr *tb[__EV_MAX] = {0};
 		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
 		const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
+		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
 		if (ifname && addr &&
 		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
 			/* Port-authorized transition: report immediately (bypass the
@@ -685,16 +702,10 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			}
 			post_assoc(ifname, addr, true, true, false, false, 0);
 		}
-		if (ifname && addr && !strcmp(method, "assoc") && ifname_is_keyed(ifname)) {
-			/* Report new associations promptly so PSK clients get M1
-			 * without waiting for the 30s poll; the controller ignores
-			 * the report if EAP is already in flight or just completed. */
-			assoc_schedule_post(ifname, addr);
-		}
-		if (ifname && addr && !strcmp(method, "assoc") &&
-		    !ifname_is_keyed(ifname) && ifname_is_ft(ifname)) {
-			/* Non-keyed FT BSS: report every association promptly so
-			 * the controller reevaluates floorplan FT peers. */
+		if (ifname && addr && !strcmp(method, "assoc")) {
+			/* Report every new association promptly: keyed BSSes need
+			 * M1 without waiting for the 30s poll; all BSSes need an
+			 * accurate assoc_at for auth-latency telemetry. */
 			assoc_schedule_post(ifname, addr);
 		}
 		if (ifname && addr && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
@@ -709,8 +720,10 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 				      !strcmp(method, "sta-deauth") ||
 				      !strcmp(method, "sta_disassoc") ||
 				      !strcmp(method, "sta_deauth"))) {
-			if (addr)
+			if (addr) {
 				ondemand_pmksa_forget(ifname, addr);
+				post_disconnect(ifname, addr, reason);
+			}
 			eapol_deactivate_if_idle(ifname);
 		}
 	}
@@ -846,12 +859,16 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	struct blob_attr *cattr;
 	int rem;
 	time_t now = time(NULL);
+	static char present[512][18];
+	int present_n = 0;
 	blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem) {
 		if (blobmsg_type(cattr) != BLOBMSG_TYPE_TABLE)
 			continue;
 		const char *mac = blobmsg_name(cattr);
 		if (!mac || !*mac)
 			continue;
+		if (present_n < (int)(sizeof(present) / sizeof(present[0])))
+			snprintf(present[present_n++], sizeof(present[0]), "%s", mac);
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		post_assoc(cc->iface, mac,
@@ -890,6 +907,43 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		st->pending_until = now + g_cfg.report_timeout_s;
 		st->next_request = now + g_cfg.interval_s;
 		send_beacon_req(iface_id, cc, mac);
+	}
+	/* Poll-based disconnect fallback: a station that disappeared from this
+	 * BSS since the previous poll was not caught by a ubus event (or the
+	 * hostapd build doesn't emit one). Report with reason 0/unknown. */
+	for (int i = 0; i < g_seen_clients_n; ) {
+		if (!strcmp(g_seen_clients[i].iface, cc->iface)) {
+			bool found = false;
+			for (int j = 0; j < present_n; j++) {
+				if (!strcasecmp(g_seen_clients[i].mac, present[j])) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				post_disconnect(cc->iface, g_seen_clients[i].mac, 0);
+				g_seen_clients[i] = g_seen_clients[--g_seen_clients_n];
+				continue;
+			}
+		}
+		i++;
+	}
+	for (int j = 0; j < present_n; j++) {
+		bool found = false;
+		for (int i = 0; i < g_seen_clients_n; i++) {
+			if (!strcmp(g_seen_clients[i].iface, cc->iface) &&
+			    !strcasecmp(g_seen_clients[i].mac, present[j])) {
+				found = true;
+				break;
+			}
+		}
+		if (!found && g_seen_clients_n < MAX_SEEN_CLIENTS) {
+			snprintf(g_seen_clients[g_seen_clients_n].iface,
+				 sizeof(g_seen_clients[0].iface), "%s", cc->iface);
+			snprintf(g_seen_clients[g_seen_clients_n].mac,
+				 sizeof(g_seen_clients[0].mac), "%s", present[j]);
+			g_seen_clients_n++;
+		}
 	}
 }
 
@@ -2311,6 +2365,40 @@ static void report_sta_pmk(const char *iface, const char *mac)
 		}
 	}
 	json_object_put(root);
+}
+
+static void post_disconnect(const char *ifname, const char *mac, unsigned reason)
+{
+	unsigned int m[6];
+	char extra[2];
+	if (!ifname || !safe_ft_token(ifname) || !mac || !*mac)
+		return;
+	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+		return;
+	if (m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+	    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+		return;
+	char cmac[18];
+	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	seen_client_forget(ifname, cmac);
+	char body[256];
+	int n = snprintf(body, sizeof(body),
+			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"reason\":%u}",
+			 cmac, ifname, reason);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t rlen = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST",
+					   "/v1/agent/disconnect", body, (size_t)n,
+					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+		if (resp) {
+			free(resp);
+			break;
+		}
+	}
 }
 
 static void post_assoc(const char *ifname, const char *mac, bool authorized,

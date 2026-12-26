@@ -78,6 +78,15 @@ struct ClientAssocRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct DisconnectReport {
+    mac: String,
+    #[serde(default)]
+    iface: Option<String>,
+    #[serde(default)]
+    reason: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct KeyedBssReport {
     ifname: String,
     mac: String,
@@ -751,6 +760,53 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 }),
             )
         }
+        ("POST", "/v1/agent/disconnect") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: DisconnectReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            if crate::ha::parse_mac(&req.mac).is_err() {
+                return error_response("400 Bad Request", "invalid mac");
+            }
+            let now = now_ms();
+            let ttl = Some(now.saturating_add(24 * 3600 * 1000));
+            let prev = store.get(
+                &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
+                now,
+            );
+            let prev_at = prev.as_ref().and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
+            let recent = prev_at.map(|at| now.saturating_sub(at) <= 3_000).unwrap_or(false);
+            let prev_reason = prev
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let reason = if recent && req.reason == 0 { prev_reason } else { req.reason };
+            store.set_local(
+                StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
+                serde_json::json!({
+                    "at_ms": now,
+                    "reason": reason,
+                    "iface": req.iface,
+                    "ap": cn,
+                }),
+                ttl,
+            );
+            if !recent {
+                crate::users::bump_counter(store, &req.mac, "disconnect_count");
+            }
+            eprintln!(
+                "disconnect {} on {}/{}: reason={}",
+                req.mac,
+                cn,
+                req.iface.as_deref().unwrap_or("-"),
+                reason
+            );
+            response("200 OK", &serde_json::json!({"ok": true}))
+        }
         ("POST", "/v1/agent/client") => {
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
@@ -829,6 +885,16 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             // 4-way handshake or M1.
             let assoc_now = now_ms();
             if req.new_assoc {
+                if let Some(d) = store.get(
+                    &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
+                    assoc_now,
+                ) {
+                    if let Some(at) = d.get("at_ms").and_then(|v| v.as_u64()) {
+                        if assoc_now.saturating_sub(at) <= 30_000 {
+                            crate::users::bump_counter(store, &req.mac, "fast_reconnects");
+                        }
+                    }
+                }
                 crate::users::reset_session_telemetry(store, &req.mac, assoc_now);
             }
             let assoc_key = StateKey::UserField {
@@ -2817,6 +2883,50 @@ ap "ap1" {
             &StateKey::UserField { client: "ap:ap2".into(), field: "ft_peer:w2v5".into() },
             now_ms(),
         ).is_some());
+    }
+
+    #[tokio::test]
+    async fn agent_disconnect_route_records_reason_and_fast_reconnects() {
+        let store = StateStore::new("disconnect-api");
+        let mac = "02:00:00:00:00:71";
+        let body = serde_json::json!({
+            "mac": mac, "iface": "w2v5", "reason": 15,
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/disconnect", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let d = store.get(
+            &StateKey::UserField { client: mac.into(), field: "last_disconnect".into() },
+            now_ms(),
+        ).expect("disconnect recorded");
+        assert_eq!(d["reason"], 15);
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "disconnect_count".into() }, now_ms()),
+            Some(serde_json::json!(1))
+        );
+        // Poll fallback with unknown reason arriving right after the event
+        // must not double-count or erase the known reason.
+        let dup = serde_json::json!({"mac": mac, "iface": "w2v5", "reason": 0}).to_string();
+        let r = route(&store, "POST", "/v1/agent/disconnect", dup.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"));
+        let d = store.get(
+            &StateKey::UserField { client: mac.into(), field: "last_disconnect".into() },
+            now_ms(),
+        ).unwrap();
+        assert_eq!(d["reason"], 15);
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "disconnect_count".into() }, now_ms()),
+            Some(serde_json::json!(1))
+        );
+        // Fast reassociation within 30s bumps the roam-flap counter.
+        let assoc = serde_json::json!({
+            "mac": mac, "vlan": 5, "band": "2g", "authorized": true, "new_assoc": true,
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "fast_reconnects".into() }, now_ms()),
+            Some(serde_json::json!(1))
+        );
     }
 
     #[tokio::test]

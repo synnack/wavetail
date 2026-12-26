@@ -111,6 +111,11 @@ pub struct UserRow {
     pub last_seen_ms: Option<u64>,
     pub auth_method: Option<String>,
     pub auth_at_ms: Option<u64>,
+    pub auth_latency_ms: Option<u64>,
+    pub last_disconnect_ms: Option<u64>,
+    pub last_disconnect_reason: Option<u64>,
+    pub disconnect_count: Option<u64>,
+    pub fast_reconnects: Option<u64>,
     pub dhcpv4_start_ms: Option<u64>,
     pub dhcpv4_offer_ms: Option<u64>,
     pub dhcpv4_ack_ms: Option<u64>,
@@ -145,7 +150,7 @@ fn is_mac(s: &str) -> bool {
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
     let mut fields: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
-    let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>)>> = HashMap::new();
+    let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>, bool, bool)>> = HashMap::new();
     let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
     // Last activity per client: a refreshed last_seen value where present,
     // else the newest write to any of its entries. Rows older than
@@ -165,8 +170,16 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                     let ssid = u.value.get("ssid").and_then(|v| v.as_str()).map(String::from);
                     let vlan = u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u32);
                     let band = u.value.get("band").and_then(|v| v.as_str()).map(String::from);
+                    let open = u
+                        .value
+                        .get("encryption")
+                        .and_then(|v| v.as_str())
+                        .map(crate::encryption::is_open)
+                        .unwrap_or(false);
+                    let splitmac = u.value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || u.value.get("controller_keyed").and_then(|v| v.as_bool()).unwrap_or(false);
                     if let Some(ssid) = ssid {
-                        profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band));
+                        profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band, open, splitmac));
                     }
                 }
                 continue;
@@ -230,7 +243,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             if let Some(ssid) = &ssid {
                 let matches: Vec<&String> = profiles
                     .iter()
-                    .filter(|(_, list)| list.iter().any(|(s, _, _)| s == ssid))
+                    .filter(|(_, list)| list.iter().any(|(s, _, _, _, _)| s == ssid))
                     .map(|(ap, _)| ap)
                     .collect();
                 if matches.len() == 1 {
@@ -240,11 +253,15 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         }
         let mut band = str_field("band");
         let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(|v| v.as_u64()).map(|v| v as u32);
+        let mut open_profile = false;
+        let mut splitmac_profile = false;
         if let (Some(ap), Some(ssid)) = (&ap, &ssid) {
             if let Some(list) = profiles.get(ap) {
-                if let Some((_, v, b)) = list.iter().find(|(s, _, _)| s == ssid) {
+                if let Some((_, v, b, open, splitmac)) = list.iter().find(|(s, _, _, _, _)| s == ssid) {
                     if vlan.is_none() { vlan = *v; }
                     if band.is_none() { band = b.clone(); }
+                    open_profile = *open;
+                    splitmac_profile = *splitmac;
                 }
             }
         }
@@ -276,6 +293,17 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let ra_ms = num_field("ra");
         let rs_count = num_field("rs_count");
         let auth_failures = num_field("auth_failures");
+        let auth_at_ms = num_field("auth_at_ms");
+        let auth_latency_ms = delay(assoc_ms, auth_at_ms);
+        let last_disconnect = f.get("last_disconnect");
+        let last_disconnect_ms = last_disconnect
+            .and_then(|v| v.get("at_ms"))
+            .and_then(|v| v.as_u64());
+        let last_disconnect_reason = last_disconnect
+            .and_then(|v| v.get("reason"))
+            .and_then(|v| v.as_u64());
+        let disconnect_count = num_field("disconnect_count");
+        let fast_reconnects = num_field("fast_reconnects");
         let mut trouble = Vec::new();
         if auth_failures.unwrap_or(0) > 0 {
             trouble.push("auth_failures".to_string());
@@ -323,6 +351,31 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                 trouble.push("no_ip".to_string());
             }
         }
+        if auth_latency_ms.unwrap_or(0) > 10_000 {
+            trouble.push("slow_auth".to_string());
+        }
+        if let Some(assoc) = assoc_ms {
+            if auth_at_ms.is_none()
+                && splitmac_profile
+                && !open_profile
+                && tk_hex.is_none()
+                && at_ms.saturating_sub(assoc) > 15_000
+            {
+                trouble.push("auth_pending".to_string());
+            }
+        }
+        if matches!(last_disconnect_reason, Some(15) | Some(16)) {
+            trouble.push("auth_timeout_disconnect".to_string());
+        }
+        if matches!(last_disconnect_reason, Some(14) | Some(23)) {
+            trouble.push("mic_failure_disconnect".to_string());
+        }
+        if fast_reconnects.unwrap_or(0) >= 2 {
+            trouble.push("roam_flap".to_string());
+        }
+        if disconnect_count.unwrap_or(0) >= 3 {
+            trouble.push("repeated_disconnects".to_string());
+        }
         let owner = str_field("owner").or_else(|| {
             let ap = ap.as_ref()?;
             let pair = pairs.get(ap)?;
@@ -350,7 +403,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             ipv6_ms,
             last_seen_ms: num_field("last_seen"),
             auth_method: str_field("auth_method"),
-            auth_at_ms: num_field("auth_at_ms"),
+            auth_at_ms,
+            auth_latency_ms,
+            last_disconnect_ms,
+            last_disconnect_reason,
+            disconnect_count,
+            fast_reconnects,
             dhcpv4_start_ms,
             dhcpv4_offer_ms,
             dhcpv4_ack_ms,
@@ -536,6 +594,38 @@ mod tests {
         assert!(t.contains(&"rs_timeout".to_string()), "{t:?}");
         assert_eq!(rows[0].dhcpv4_start_delay_ms, Some(1_000));
         assert_eq!(rows[0].rs_delay_ms, Some(5_000));
+    }
+
+    #[test]
+    fn user_table_flags_slow_auth_pending_auth_and_disconnect_history() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:44";
+        put(&store, mac, "ap", json!("ap1"));
+        put(&store, mac, "last_seen", json!(now));
+        put(&store, mac, "assoc_at", json!(now - 20_000));
+        put(&store, mac, "auth_at_ms", json!(now - 5_000));
+        put(&store, mac, "last_disconnect", json!({"at_ms": now - 18_000, "reason": 15}));
+        put(&store, mac, "disconnect_count", json!(3u64));
+        put(&store, mac, "fast_reconnects", json!(2u64));
+        let rows = build_users(&store, now);
+        let row = rows.iter().find(|r| r.mac == mac).unwrap();
+        assert_eq!(row.auth_latency_ms, Some(15_000));
+        let t = &row.trouble;
+        assert!(t.contains(&"slow_auth".to_string()), "{t:?}");
+        assert!(t.contains(&"auth_timeout_disconnect".to_string()), "{t:?}");
+        assert!(t.contains(&"roam_flap".to_string()), "{t:?}");
+        assert!(t.contains(&"repeated_disconnects".to_string()), "{t:?}");
+
+        let mac2 = "02:00:00:00:00:45";
+        put(&store, "ap:ap1", "profile:test", json!({"ssid": "test", "encryption": "psk2", "splitmac": true}));
+        put(&store, mac2, "ap", json!("ap1"));
+        put(&store, mac2, "ssid", json!("test"));
+        put(&store, mac2, "last_seen", json!(now));
+        put(&store, mac2, "assoc_at", json!(now - 20_000));
+        let rows = build_users(&store, now);
+        let row = rows.iter().find(|r| r.mac == mac2).unwrap();
+        assert!(row.trouble.contains(&"auth_pending".to_string()), "{:?}", row.trouble);
     }
 
     #[test]

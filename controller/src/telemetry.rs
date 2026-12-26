@@ -1388,6 +1388,151 @@ pub struct GoodputEstimate {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ClientHealth {
+    /// "ok", "warning", "bad" or "unknown" (no telemetry/state evidence yet).
+    pub status: String,
+    pub reasons: Vec<String>,
+    pub rssi_dbm: Option<f64>,
+    pub snr_db: Option<f64>,
+    pub noise_dbm: Option<f64>,
+    pub retry_ratio: Option<f64>,
+    pub tx_failed_ratio: Option<f64>,
+    pub tx_rate_bps: Option<f64>,
+    pub rate_fallback: bool,
+    pub airtime_pct: Option<f64>,
+    pub radio_airtime_pct: Option<f64>,
+    pub beacon_loss: Option<f64>,
+    pub inactive_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HealthMetrics {
+    rssi_dbm: Option<f64>,
+    snr_db: Option<f64>,
+    noise_dbm: Option<f64>,
+    retry_ratio: Option<f64>,
+    tx_failed_ratio: Option<f64>,
+    tx_rate_bps: Option<f64>,
+    rate_fallback: bool,
+    airtime_pct: Option<f64>,
+    radio_airtime_pct: Option<f64>,
+    beacon_loss: Option<f64>,
+    inactive_ms: Option<f64>,
+    telemetry_seen: bool,
+}
+
+fn evaluate_client_health(m: &HealthMetrics, state_trouble: &[String]) -> ClientHealth {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut bad = false;
+    let mut warning = false;
+    let mut add = |reason: &str, is_bad: bool| {
+        if !reasons.iter().any(|r| r == reason) {
+            reasons.push(reason.to_string());
+        }
+        if is_bad { bad = true; } else { warning = true; }
+    };
+    for flag in state_trouble {
+        let is_bad = matches!(
+            flag.as_str(),
+            "auth_failures"
+                | "dhcpv4_no_lease"
+                | "dhcpv6_no_lease"
+                | "dhcpv4_timeout"
+                | "dhcpv6_timeout"
+                | "rs_timeout"
+                | "no_ip"
+                | "auth_timeout_disconnect"
+                | "mic_failure_disconnect"
+        );
+        add(flag, is_bad);
+    }
+    if let Some(r) = m.rssi_dbm {
+        if r < -80.0 {
+            add("weak_rssi", true);
+        } else if r < -72.0 {
+            add("rssi_marginal", false);
+        }
+    }
+    if let Some(snr) = m.snr_db {
+        if snr < 12.0 {
+            add("low_snr", true);
+        } else if snr < 20.0 {
+            add("snr_marginal", false);
+        }
+    }
+    if let Some(noise) = m.noise_dbm {
+        if noise > -75.0 {
+            add("high_noise", true);
+        } else if noise > -85.0 {
+            add("noise_elevated", false);
+        }
+    }
+    if let Some(rr) = m.retry_ratio {
+        if rr > 0.35 {
+            add("high_retries", true);
+        } else if rr > 0.15 {
+            add("retries_elevated", false);
+        }
+    }
+    if let Some(fr) = m.tx_failed_ratio {
+        if fr > 0.05 {
+            add("high_tx_failed", true);
+        } else if fr > 0.02 {
+            add("tx_failed_elevated", false);
+        }
+    }
+    if m.rate_fallback {
+        add("rate_fallback", false);
+    }
+    if let Some(bl) = m.beacon_loss {
+        if bl >= 5.0 {
+            add("high_beacon_loss", true);
+        } else if bl > 0.0 {
+            add("beacon_loss", false);
+        }
+    }
+    if let Some(inactive) = m.inactive_ms {
+        if inactive > 300_000.0 {
+            add("inactive", false);
+        }
+    }
+    if let Some(airtime) = m.airtime_pct {
+        if airtime > 50.0 {
+            add("high_airtime", false);
+        }
+    }
+    if let Some(util) = m.radio_airtime_pct {
+        if util > 70.0 {
+            add("congested_radio", false);
+        }
+    }
+    let status = if bad {
+        "bad"
+    } else if warning {
+        "warning"
+    } else if m.telemetry_seen || !state_trouble.is_empty() {
+        "ok"
+    } else {
+        "unknown"
+    };
+    ClientHealth {
+        status: status.into(),
+        reasons,
+        rssi_dbm: m.rssi_dbm,
+        snr_db: m.snr_db,
+        noise_dbm: m.noise_dbm,
+        retry_ratio: m.retry_ratio,
+        tx_failed_ratio: m.tx_failed_ratio,
+        tx_rate_bps: m.tx_rate_bps,
+        rate_fallback: m.rate_fallback,
+        airtime_pct: m.airtime_pct,
+        radio_airtime_pct: m.radio_airtime_pct,
+        beacon_loss: m.beacon_loss,
+        inactive_ms: m.inactive_ms,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StaDetail {
     pub mac: String,
     pub now_ms: u64,
@@ -1398,6 +1543,7 @@ pub struct StaDetail {
     pub telemetry_error: Option<String>,
     pub goodput: Vec<TelemetryPoint>,
     pub goodput_estimate: Option<GoodputEstimate>,
+    pub health: ClientHealth,
     pub telemetry: Vec<serde_json::Value>,
     pub logs: Vec<StaLogRow>,
 }
@@ -1421,7 +1567,9 @@ fn metrics_query(mac: &str, range_s: u64, limit: u64) -> String {
              'wlan_station_tx_bitrate_channel_width','wlan_station_rx_bitrate_channel_width',\
              'wlan_station_connected_time_s','wlan_station_rx_packets','wlan_station_tx_packets',\
              'wlan_station_hostapd_rx_bytes','wlan_station_hostapd_tx_bytes',\
-             'wlan_station_hostapd_rx_airtime_ms','wlan_station_hostapd_tx_airtime_ms') \
+             'wlan_station_hostapd_rx_airtime_ms','wlan_station_hostapd_tx_airtime_ms',\
+             'wlan_station_beacon_loss','wlan_station_inactive_time_ms',\
+             'wlan_station_rx_drop_misc') \
          ORDER BY ts DESC LIMIT {limit} FORMAT JSONEachRow"
     )
 }
@@ -1867,6 +2015,12 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
             }
             v
         });
+    let state_trouble: Vec<String> = user
+        .as_ref()
+        .and_then(|u| u.get("trouble"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     let range = range_s.clamp(60, 86_400);
     let lim = limit.clamp(10, 5000);
     let mut detail = StaDetail {
@@ -1879,6 +2033,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         telemetry_error: None,
         goodput: Vec::new(),
         goodput_estimate: None,
+        health: evaluate_client_health(&HealthMetrics::default(), &state_trouble),
         telemetry: Vec::new(),
         logs: Vec::new(),
     };
@@ -1910,6 +2065,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     // Estimate goodput from PHY rate, protocol efficiency and available
     // airtime. The byte-counter delta is measured throughput, not goodput.
     let mut airtime_util: Option<f64> = None;
+    let mut radio_noise_dbm: Option<f64> = None;
     let latest_metric = |name: &str| -> Option<f64> {
         detail.telemetry.iter().rev().find_map(|t| {
             if t.get("metric").and_then(|m| m.as_str()) == Some(name) {
@@ -1944,6 +2100,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
                         .and_then(|dev| rows.iter().find(|r| r.device == dev))
                         .or_else(|| rows.iter().max_by(|a, b| a.airtime.partial_cmp(&b.airtime).unwrap_or(std::cmp::Ordering::Equal)));
                     airtime_util = chosen.map(|r| r.airtime);
+                    radio_noise_dbm = chosen.and_then(|r| (r.noise > -100.0).then_some(r.noise));
                 }
             }
         }
@@ -1961,6 +2118,62 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let available = estimate.available_airtime_pct / 100.0;
     let util = estimate.airtime_utilization_pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
     detail.goodput_estimate = Some(estimate);
+    // Composite per-client health: combine state-derived trouble with the
+    // latest RF/link telemetry. Keep the raw inputs alongside the reasons so
+    // the UI/CLI can explain why a client was flagged.
+    {
+        let rssi = latest_metric("wlan_station_signal_avg_dbm")
+            .or_else(|| latest_metric("wlan_station_signal_dbm"));
+        let snr_db = match (rssi, radio_noise_dbm) {
+            (Some(r), Some(n)) => Some(r - n),
+            _ => None,
+        };
+        let last = detail.goodput.last();
+        let tx_pps = last.and_then(|p| p.tx_pps);
+        let retry_ratio = match (last.and_then(|p| p.tx_retries_ps), tx_pps) {
+            (Some(r), Some(p)) if p >= 0.5 => Some((r / p).max(0.0)),
+            _ => None,
+        };
+        let tx_failed_ratio = match (last.and_then(|p| p.tx_failed_ps), tx_pps) {
+            (Some(f), Some(p)) if p >= 0.5 => Some((f / p).max(0.0)),
+            _ => None,
+        };
+        let airtime_pct = last.and_then(|p| match (p.tx_airtime_pct, p.rx_airtime_pct) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            _ => None,
+        });
+        let tx_rate_bps = latest_metric("wlan_station_tx_bitrate");
+        let recent_max_rate = detail
+            .goodput
+            .iter()
+            .rev()
+            .take(10)
+            .filter_map(|p| p.phy_tx_bps)
+            .fold(None::<f64>, |m, v| Some(m.map_or(v, |x| x.max(v))));
+        let rate_fallback = match (tx_rate_bps, recent_max_rate, tx_pps) {
+            (Some(cur), Some(max), Some(p)) if cur > 0.0 && max > 0.0 && p >= 0.5 => {
+                cur < max * 0.5
+            }
+            _ => false,
+        };
+        let metrics = HealthMetrics {
+            rssi_dbm: rssi,
+            snr_db,
+            noise_dbm: radio_noise_dbm,
+            retry_ratio,
+            tx_failed_ratio,
+            tx_rate_bps,
+            rate_fallback,
+            airtime_pct,
+            radio_airtime_pct: airtime_util,
+            beacon_loss: latest_metric("wlan_station_beacon_loss"),
+            inactive_ms: latest_metric("wlan_station_inactive_time_ms"),
+            telemetry_seen: !detail.telemetry.is_empty(),
+        };
+        detail.health = evaluate_client_health(&metrics, &state_trouble);
+    }
     for pt in &mut detail.goodput {
         let n = active_at(&active_counts, pt.ts_ms);
         let contention = 1.0 / (1.0 + 0.05 * (n.saturating_sub(1)) as f64);
@@ -2120,6 +2333,52 @@ pub async fn rf_channel_observations(days: u32) -> Result<Vec<crate::rf::Channel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_health_composes_rf_state_and_trouble() {
+        let good = HealthMetrics {
+            rssi_dbm: Some(-55.0),
+            snr_db: Some(35.0),
+            noise_dbm: Some(-90.0),
+            retry_ratio: Some(0.02),
+            tx_failed_ratio: Some(0.0),
+            tx_rate_bps: Some(400_000_000.0),
+            telemetry_seen: true,
+            ..Default::default()
+        };
+        let h = evaluate_client_health(&good, &[]);
+        assert_eq!(h.status, "ok");
+        assert!(h.reasons.is_empty(), "{:?}", h.reasons);
+
+        let bad = HealthMetrics {
+            rssi_dbm: Some(-82.0),
+            snr_db: Some(8.0),
+            noise_dbm: Some(-72.0),
+            retry_ratio: Some(0.5),
+            tx_failed_ratio: Some(0.1),
+            rate_fallback: true,
+            airtime_pct: Some(60.0),
+            radio_airtime_pct: Some(80.0),
+            beacon_loss: Some(6.0),
+            inactive_ms: Some(400_000.0),
+            telemetry_seen: true,
+            ..Default::default()
+        };
+        let h = evaluate_client_health(&bad, &["auth_failures".into()]);
+        assert_eq!(h.status, "bad");
+        for r in [
+            "auth_failures", "weak_rssi", "low_snr", "high_noise", "high_retries",
+            "high_tx_failed", "rate_fallback", "high_beacon_loss", "inactive",
+            "high_airtime", "congested_radio",
+        ] {
+            assert!(h.reasons.iter().any(|x| x == r), "missing {r}: {:?}", h.reasons);
+        }
+        let unknown = evaluate_client_health(&HealthMetrics::default(), &[]);
+        assert_eq!(unknown.status, "unknown");
+        let state_only = evaluate_client_health(&HealthMetrics::default(), &["dhcpv4_retries".into()]);
+        assert_eq!(state_only.status, "warning");
+        assert_eq!(state_only.reasons, vec!["dhcpv4_retries"]);
+    }
 
     #[test]
     fn station_history_query_parses_filters_and_scopes_to_window() {
