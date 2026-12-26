@@ -675,16 +675,18 @@ async function renderSta(mac) {
     const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
     const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
-    // The summary lists identity + timing fields only; anything already
-    // visible in the client detail cards or the clients table is not repeated.
+    // Summary: identity + timing fields that appear nowhere else in this
+    // view (the cards and the clients table carry the rest).
     const summaryTable = mk('table');
     const tbody = mk('tbody');
     Object.entries({
-      mac: d.mac, suite: u.suite,
-      assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms, last_seen_ms: u.last_seen_ms,
+      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
+      vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
+      assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
     }).forEach(([k, v]) => {
       const td = mk('td');
-      td.textContent = v ?? '-';
+      if (k === 'ap' && v) td.appendChild(mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': v }, v));
+      else td.textContent = v ?? '-';
       tbody.appendChild(mk('tr', null, mk('th', null, k), td));
     });
     summaryTable.appendChild(tbody);
@@ -706,8 +708,6 @@ async function renderSta(mac) {
     const connected = latest('wlan_station_connected_time_s')?.value ?? null;
     const ge = d.goodput_estimate || {};
     $('sta-cards').replaceChildren(...cardNodes([
-      ['AP', u.ap || '-'], ['SSID', u.ssid || '-'], ['Band', u.band || (d.goodput_estimate && d.goodput_estimate.band) || '-'], ['VLAN', u.vlan ?? '-'],
-      ['User', u.user || '-'], ['Outer identity', u.outer_identity || '-'],
       ['Signal', sig != null ? sig.toFixed(1) + ' dBm' : '-'],
       ['Driver expected throughput', fmtBps(expected)],
       ['Estimated downlink goodput', fmtBps(ge.estimated_downlink_bps)],
