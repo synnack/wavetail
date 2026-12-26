@@ -1140,3 +1140,48 @@ fn transition_mode_wiring_and_help_warnings() {
             cli.contains("everyone can spoof"),
             "CLI help must describe OWE's blind/anonymous spoofable nature");
 }
+
+#[test]
+fn multiprocess_dataplane_worker_wiring() {
+    let lib = include_str!("lib.rs");
+    for m in ["dp_protocol", "dp_supervisor", "dp_worker"] {
+        assert!(lib.contains(&format!("pub mod {m};")), "missing {m} module");
+    }
+    let worker = include_str!("bin/wifictl-dp-worker.rs");
+    assert!(worker.contains("dp_worker::run_from_args"), "worker binary entrypoint missing");
+    let supervisor = include_str!("dp_supervisor.rs");
+    for m in [
+        "spawn_worker_process",
+        "attach_split_taps",
+        "CtrlMsg::Crypto",
+        "WorkerMsg::Eapol",
+        "WorkerMsg::Octets",
+        "spawn_eapol_tx_thread",
+    ] {
+        assert!(supervisor.contains(m), "supervisor missing {m}");
+    }
+    let worker_src = include_str!("dp_worker.rs");
+    for m in [
+        "attach_packet_fanout_cbpf",
+        "create_tap_named",
+        "process_uplink_frame",
+        "prepare_downlink_frame",
+        "apply_crypto_snapshot",
+        "octets_take",
+        "PR_SET_PDEATHSIG",
+    ] {
+        assert!(worker_src.contains(m), "worker missing {m}");
+    }
+    let proto = include_str!("dp_protocol.rs");
+    assert!(proto.contains("build_fanout_cbpf"), "uplink shard BPF fanout missing");
+    assert!(proto.contains("shard_hash_mac"), "client shard hash missing");
+    let controller = include_str!("bin/wifictl-controller.rs");
+    assert!(controller.contains("dp_supervisor::spawn"), "controller must spawn shard workers");
+    assert!(controller.contains("dataplane_shards"), "shard count must be configurable");
+    let ansible = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+    assert!(ansible.contains("wifictl-dp-worker"), "ansible must install worker binary");
+    assert!(ansible.contains("RuntimeDirectory=wifictl"), "systemd runtime dir for dp socket missing");
+    let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
+    assert!(mt76.contains("p[5] = flow;"), "AP chunk header must carry client flow hash");
+    assert!(mt76.contains("flow ^= fm[i];"), "AP flow hash must be client-MAC XOR");
+}

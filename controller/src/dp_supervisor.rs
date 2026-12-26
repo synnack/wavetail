@@ -1,0 +1,625 @@
+//! Control-plane supervisor for dataplane shard worker processes.
+//!
+//! Owns worker process lifecycle, kernel flow/iface snapshots, crypto snapshot
+//! distribution, raw EAPoL forwarding, and periodic octet counter collection.
+//! None of this sits on the worker packet hot path.
+
+use crate::dp_protocol::{
+    hex_decode, shard_for_mac, CtrlMsg, CryptoEntry, WorkerMsg,
+};
+use crate::dataplane::FastMap;
+use crate::splitmac::{self, CryptoKind};
+use crate::StateStore;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+struct CtrlState {
+    workers: Vec<Option<(u64, UnboundedSender<CtrlMsg>)>>,
+    next_conn: u64,
+    ready: Vec<bool>,
+    ifaces: Vec<(String, i32)>,
+    iface_gen: u64,
+    crypto: Vec<Vec<CryptoEntry>>,
+}
+
+fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
+    CryptoEntry {
+        mac: splitmac::mac_str(mac),
+        kind: match c.kind {
+            CryptoKind::Open => "open",
+            CryptoKind::Ccmp => "ccmp",
+            CryptoKind::Gcmp => "gcmp",
+        }
+        .into(),
+        tk: crate::dp_protocol::hex_encode(&c.tk),
+        aa: splitmac::mac_str(&c.aa),
+        expires_at_ms: c.expires_at_ms,
+    }
+}
+
+fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<Vec<CryptoEntry>> {
+    let now = crate::now_ms();
+    let mut out = vec![Vec::new(); shards];
+    for (mac, c) in splitmac::list_clients_crypto(store, now) {
+        let s = shard_for_mac(&mac, shards);
+        out[s].push(crypto_entry(&mac, &c));
+    }
+    out
+}
+
+fn scan_active_ifaces() -> Vec<(String, i32)> {
+    let mut found = FastMap::default();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("gre-") {
+                continue;
+            }
+            if std::path::Path::new(&format!("/sys/class/net/{name}/brport")).exists() {
+                continue;
+            }
+            if let Some(idx) = crate::dataplane::index_for_name(&name) {
+                found.insert(name, idx);
+            }
+        }
+    }
+    let mut out: Vec<(String, i32)> = found.into_iter().collect();
+    out.sort();
+    out
+}
+
+fn online_cpus() -> Vec<usize> {
+    let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") else {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        return (0..n).collect();
+    };
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                for c in a..=b {
+                    out.push(c);
+                }
+            }
+        } else if let Ok(c) = part.parse::<usize>() {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+fn pin_process_threads(cpu: usize) {
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return };
+    for e in rd.flatten() {
+        let Some(tid) = e.file_name().to_string_lossy().parse::<libc::pid_t>().ok() else {
+            continue;
+        };
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            libc::syscall(
+                libc::SYS_sched_setaffinity,
+                tid,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &set as *const libc::cpu_set_t,
+            );
+        }
+    }
+}
+
+fn worker_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("WIFICTL_DP_WORKER") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("wifictl-dp-worker");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let p = PathBuf::from("/usr/local/bin/wifictl-dp-worker");
+    p.exists().then_some(p)
+}
+
+fn spawn_worker_process(
+    bin: &PathBuf,
+    shard: usize,
+    shards: usize,
+    ctrl_path: &str,
+    cpu: usize,
+    fanout_id: u16,
+) -> std::io::Result<Child> {
+    Command::new(bin)
+        .args([
+            "--shard",
+            &shard.to_string(),
+            "--shards",
+            &shards.to_string(),
+            "--ctrl",
+            ctrl_path,
+            "--cpu",
+            &cpu.to_string(),
+            "--fanout-id",
+            &fanout_id.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+}
+
+fn attach_split_taps(shards: usize) {
+    if !std::path::Path::new("/sys/class/net/br100").exists() {
+        return;
+    }
+    let vlan = std::fs::read_to_string("/etc/wifictl/split0.vlan")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok());
+    for shard in 0..shards {
+        let name = format!("split{shard}");
+        if !std::path::Path::new(&format!("/sys/class/net/{name}")).exists() {
+            continue;
+        }
+        let linked = std::fs::read_link(format!("/sys/class/net/{name}/master"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == "br100"))
+            .unwrap_or(false);
+        if linked {
+            continue;
+        }
+        let _ = Command::new("ip")
+            .args(["link", "set", &name, "mtu", "1500"])
+            .status();
+        let _ = Command::new("ip")
+            .args(["link", "set", &name, "txqueuelen", "5000"])
+            .status();
+        let _ = Command::new("ip")
+            .args(["link", "set", &name, "master", "br100"])
+            .status();
+        let _ = Command::new("ip")
+            .args(["link", "set", &name, "up"])
+            .status();
+        if let Some(vid) = vlan {
+            let _ = Command::new("bridge")
+                .args(["vlan", "del", "dev", &name, "vid", "1"])
+                .status();
+            let _ = Command::new("bridge")
+                .args([
+                    "vlan",
+                    "add",
+                    "dev",
+                    &name,
+                    "vid",
+                    &vid.to_string(),
+                    "pvid",
+                    "untagged",
+                ])
+                .status();
+        }
+    }
+}
+
+async fn write_ctrl(wr: &mut tokio::net::unix::OwnedWriteHalf, msg: &CtrlMsg) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+    wr.write_all(&line).await
+}
+
+async fn handle_conn(
+    stream: UnixStream,
+    state: Arc<Mutex<CtrlState>>,
+    store: Arc<StateStore>,
+    shards: usize,
+) {
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd).lines();
+    let shard = match reader.next_line().await {
+        Ok(Some(line)) => match serde_json::from_str::<WorkerMsg>(&line) {
+            Ok(WorkerMsg::Hello { shard }) if shard < shards => shard,
+            _ => return,
+        },
+        _ => return,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<CtrlMsg>();
+    let conn_id = {
+        let mut st = state.lock().unwrap();
+        st.next_conn = st.next_conn.wrapping_add(1).max(1);
+        let id = st.next_conn;
+        st.workers[shard] = Some((id, tx.clone()));
+        st.ready[shard] = false;
+        id
+    };
+    loop {
+        tokio::select! {
+            line = reader.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                let msg = match serde_json::from_str::<WorkerMsg>(&line) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("dp-supervisor: bad worker[{shard}] message: {e}");
+                        continue;
+                    }
+                };
+                match msg {
+                    WorkerMsg::Hello { .. } => {}
+                    WorkerMsg::Ready { .. } => {
+                        let (ifaces_msg, crypto_msg) = {
+                            let mut st = state.lock().unwrap();
+                            st.ready[shard] = true;
+                            (
+                                CtrlMsg::Ifaces {
+                                    gen: st.iface_gen,
+                                    active: st.ifaces.clone(),
+                                },
+                                CtrlMsg::Crypto { entries: st.crypto[shard].clone() },
+                            )
+                        };
+                        let _ = tx.send(ifaces_msg);
+                        let _ = tx.send(crypto_msg);
+                    }
+                    WorkerMsg::Octets { entries } => {
+                        let mut parsed = Vec::with_capacity(entries.len());
+                        for (mac_s, inp, outp) in entries {
+                            if let Some(mac) = splitmac::parse_mac(&mac_s) {
+                                parsed.push((mac, (inp, outp)));
+                            }
+                        }
+                        crate::dataplane::octets_apply(&parsed);
+                    }
+                    WorkerMsg::Eapol { raw } => {
+                        if let Some(raw) = hex_decode(&raw) {
+                            if let Err(e) = crate::dataplane::handle_raw_eapol_frame(&store, &raw) {
+                                eprintln!("dp-supervisor: worker[{shard}] eapol error: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+            msg = rx.recv() => {
+                let Some(msg) = msg else { break };
+                if let Err(e) = write_ctrl(&mut wr, &msg).await {
+                    eprintln!("dp-supervisor: worker[{shard}] write error: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    let mut st = state.lock().unwrap();
+    if matches!(&st.workers[shard], Some((id, _)) if *id == conn_id) {
+        st.workers[shard] = None;
+        st.ready[shard] = false;
+    }
+}
+
+/// Start the shard worker processes and the control-plane supervisor.
+/// `shards` is clamped to the number of online CPUs; one CPU is left for the
+/// control plane when possible.
+pub async fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
+    spawn_with_socket(store, shards, None).await
+}
+
+pub async fn spawn_with_socket(
+    store: Arc<StateStore>,
+    shards: usize,
+    socket_path: Option<String>,
+) -> Result<(), String> {
+    let bin = worker_binary().ok_or_else(|| "wifictl-dp-worker binary not found".to_string())?;
+    let cpus = online_cpus();
+    let shards = shards.max(1).min(cpus.len().max(1));
+    let socket_path = socket_path.unwrap_or_else(|| "/run/wifictl/dp.sock".to_string());
+    if let Some(parent) = std::path::Path::new(&socket_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create dp socket dir: {e}"))?;
+    }
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).map_err(|e| format!("bind dp socket: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let initial_crypto_seq = store.crypto_mutation_seq();
+    let crypto = crypto_snapshots(&store, shards);
+    let ifaces = scan_active_ifaces();
+    let active_ifaces: Arc<RwLock<FastMap<String, i32>>> = Arc::new(RwLock::new(FastMap::default()));
+    {
+        let mut guard = active_ifaces.write().unwrap();
+        for (name, idx) in &ifaces {
+            guard.insert(name.clone(), *idx);
+        }
+    }
+    let state = Arc::new(Mutex::new(CtrlState {
+        workers: (0..shards).map(|_| None).collect(),
+        next_conn: 0,
+        ready: vec![false; shards],
+        ifaces,
+        iface_gen: 1,
+        crypto,
+    }));
+
+    let fanout_id = (std::process::id() & 0x7fff) as u16;
+    let mut children: Vec<Option<Child>> = Vec::with_capacity(shards);
+    let mut started = 0usize;
+    for shard in 0..shards {
+        let cpu = cpus[shard];
+        match spawn_worker_process(&bin, shard, shards, &socket_path, cpu, fanout_id) {
+            Ok(child) => {
+                children.push(Some(child));
+                started += 1;
+            }
+            Err(e) => {
+                eprintln!("dp-supervisor: spawn worker[{shard}] failed: {e}");
+                children.push(None);
+            }
+        }
+    }
+    if started == 0 {
+        let _ = std::fs::remove_file(&socket_path);
+        return Err("no dataplane worker process could be spawned".into());
+    }
+    // Controller-keyed EAPoL raw TX injection stays in the control process.
+    crate::dataplane::spawn_eapol_tx_thread(active_ifaces.clone());
+    let children = Arc::new(Mutex::new(children));
+    if let Some(ctrl_cpu) = cpus.get(shards).copied() {
+        pin_process_threads(ctrl_cpu);
+    }
+
+    // Accept loop.
+    {
+        let state = state.clone();
+        let store = store.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let state = state.clone();
+                        let store = store.clone();
+                        tokio::spawn(handle_conn(stream, state, store, shards));
+                    }
+                    Err(e) => {
+                        eprintln!("dp-supervisor: accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // State distribution, iface watch, TAP attach and worker respawn loop.
+    {
+        let state = state.clone();
+        let store = store.clone();
+        let children = children.clone();
+        let active_ifaces = active_ifaces.clone();
+        let bin = bin.clone();
+        let socket_path = socket_path.clone();
+        let cpus = cpus.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let mut last_iface_scan = Instant::now() - Duration::from_secs(1);
+            let mut last_tap_attach = Instant::now() - Duration::from_secs(1);
+            let mut last_child_check = Instant::now() - Duration::from_secs(1);
+            let mut last_crypto_seq = initial_crypto_seq;
+            loop {
+                tick.tick().await;
+                let now = Instant::now();
+
+                let seq = store.crypto_mutation_seq();
+                if seq != last_crypto_seq {
+                    last_crypto_seq = seq;
+                    let snaps = crypto_snapshots(&store, shards);
+                    let mut st = state.lock().unwrap();
+                    st.crypto = snaps.clone();
+                    for s in 0..shards {
+                        if let Some((_, tx)) = &st.workers[s] {
+                            let _ = tx.send(CtrlMsg::Crypto { entries: snaps[s].clone() });
+                        }
+                    }
+                }
+
+                if now.duration_since(last_iface_scan) >= Duration::from_millis(200) {
+                    last_iface_scan = now;
+                    let ifaces = scan_active_ifaces();
+                    let changed = {
+                        let st = state.lock().unwrap();
+                        st.ifaces != ifaces
+                    };
+                    if changed {
+                        if let Ok(mut guard) = active_ifaces.write() {
+                            guard.clear();
+                            for (name, idx) in &ifaces {
+                                guard.insert(name.clone(), *idx);
+                            }
+                        }
+                        let mut st = state.lock().unwrap();
+                        st.ifaces = ifaces.clone();
+                        st.iface_gen = st.iface_gen.wrapping_add(1).max(1);
+                        let msg = CtrlMsg::Ifaces {
+                            gen: st.iface_gen,
+                            active: ifaces,
+                        };
+                        for (_, tx) in st.workers.iter().flatten() {
+                            let _ = tx.send(msg.clone());
+                        }
+                    }
+                }
+
+                if now.duration_since(last_tap_attach) >= Duration::from_millis(500) {
+                    last_tap_attach = now;
+                    attach_split_taps(shards);
+                }
+
+                if now.duration_since(last_child_check) >= Duration::from_millis(1000) {
+                    last_child_check = now;
+                    let mut kids = children.lock().unwrap();
+                    for shard in 0..shards {
+                        let exited = match kids[shard].as_mut() {
+                            Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                            None => true,
+                        };
+                        if exited {
+                            let cpu = cpus.get(shard).copied().unwrap_or(shard);
+                            match spawn_worker_process(
+                                &bin,
+                                shard,
+                                shards,
+                                &socket_path,
+                                cpu,
+                                fanout_id,
+                            ) {
+                                Ok(child) => kids[shard] = Some(child),
+                                Err(e) => {
+                                    eprintln!("dp-supervisor: respawn worker[{shard}] failed: {e}");
+                                    kids[shard] = None;
+                                }
+                            }
+                            if let Ok(mut st) = state.lock() {
+                                st.ready[shard] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dp_protocol::shard_for_mac;
+    use crate::StateKey;
+
+    #[test]
+    fn crypto_snapshot_is_sharded_by_client_mac() {
+        let store = StateStore::new("supervisor-test");
+        let shards = 5;
+        let mut expected = vec![Vec::new(); shards];
+        for i in 0..20u8 {
+            let mac = [0x02, 0, 0, 0, 0, i];
+            let aa = "6e:63:f8:51:d9:52";
+            crate::ptk::store_tk(
+                &store,
+                &splitmac::mac_str(&mac),
+                aa,
+                "s",
+                true,
+                &[i; 16],
+                &[i; 16],
+                if i % 2 == 0 { "ccmp" } else { "gcmp" },
+            );
+            expected[shard_for_mac(&mac, shards)].push(splitmac::mac_str(&mac));
+        }
+        let snaps = crypto_snapshots(&store, shards);
+        for (s, snap) in snaps.iter().enumerate() {
+            let mut got: Vec<String> = snap.iter().map(|e| e.mac.clone()).collect();
+            got.sort();
+            let mut want = expected[s].clone();
+            want.sort();
+            assert_eq!(got, want, "shard {s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_ready_pushes_snapshots_and_accepts_octets() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let store = Arc::new(StateStore::new("sup-proto"));
+        let client = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+        let bssid = [0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52];
+        crate::ptk::store_tk(
+            &store,
+            &splitmac::mac_str(&client),
+            &splitmac::mac_str(&bssid),
+            "s",
+            true,
+            &[0x33u8; 16],
+            &[0x44u8; 16],
+            "gcmp",
+        );
+        let shards = 5usize;
+        let shard = shard_for_mac(&client, shards);
+        let state = Arc::new(Mutex::new(CtrlState {
+            workers: (0..shards).map(|_| None).collect(),
+            next_conn: 0,
+            ready: vec![false; shards],
+            ifaces: vec![("gre-eth0.100".into(), 7)],
+            iface_gen: 2,
+            crypto: crypto_snapshots(&store, shards),
+        }));
+        let (server, client_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        let client_sock = tokio::net::UnixStream::from_std(client_sock).unwrap();
+        let task = tokio::spawn(handle_conn(server, state.clone(), store.clone(), shards));
+        let (rd, mut wr) = client_sock.into_split();
+        let mut lines = BufReader::new(rd).lines();
+
+        for msg in [
+            WorkerMsg::Hello { shard },
+            WorkerMsg::Ready { shard },
+        ] {
+            let mut line = serde_json::to_vec(&msg).unwrap();
+            line.push(b'\n');
+            wr.write_all(&line).await.unwrap();
+        }
+        let l1 = lines.next_line().await.unwrap().unwrap();
+        let l2 = lines.next_line().await.unwrap().unwrap();
+        let m1: CtrlMsg = serde_json::from_str(&l1).unwrap();
+        let m2: CtrlMsg = serde_json::from_str(&l2).unwrap();
+        match m1 {
+            CtrlMsg::Ifaces { gen, active } => {
+                assert_eq!(gen, 2);
+                assert_eq!(active, vec![("gre-eth0.100".to_string(), 7)]);
+            }
+            other => panic!("expected ifaces, got {other:?}"),
+        }
+        match m2 {
+            CtrlMsg::Crypto { entries } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].mac, splitmac::mac_str(&client));
+                assert_eq!(entries[0].kind, "gcmp");
+            }
+            other => panic!("expected crypto, got {other:?}"),
+        }
+        let oct = WorkerMsg::Octets {
+            entries: vec![(splitmac::mac_str(&client), 123, 456)],
+        };
+        let mut line = serde_json::to_vec(&oct).unwrap();
+        line.push(b'\n');
+        wr.write_all(&line).await.unwrap();
+        for _ in 0..100 {
+            if crate::dataplane::octets_for(&client) == (123, 456) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(crate::dataplane::octets_for(&client), (123, 456));
+        drop(wr);
+        let _ = task.await;
+    }
+
+    #[test]
+    fn replace_local_does_not_queue_peer_sync() {
+        let store = StateStore::new("replace-test");
+        let key = StateKey::UserField { client: "c".into(), field: "tk".into() };
+        store.replace_local(key, serde_json::json!({"x": 1}), Some(100));
+        assert_eq!(store.pending_len(), 0);
+        assert_eq!(store.get(&StateKey::UserField { client: "c".into(), field: "tk".into() }, 50), Some(serde_json::json!({"x": 1})));
+    }
+}

@@ -13,7 +13,8 @@
 //! Both directions use AF_PACKET on the controller; no kernel crypto/XDP is
 //! required (the AES crate uses AES-NI on x86_64).
 
-use crate::splitmac::{self, WIFICTL_ETH_P};
+pub(crate) use crate::splitmac::WIFICTL_ETH_P;
+use crate::splitmac;
 use crate::StateStore;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -28,7 +29,7 @@ const TAP_NAME: &str = "split0";
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
-const PACKET_OUTGOING: u8 = 4;
+pub(crate) const PACKET_OUTGOING: u8 = 4;
 const SOL_PACKET: libc::c_int = 263;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_QDISC_BYPASS: libc::c_int = 20;
@@ -37,7 +38,7 @@ const PACKET_QDISC_BYPASS: libc::c_int = 20;
 /// SipHash in std is unnecessarily expensive per packet; these keys are
 /// internal identifiers, not attacker-controlled hash-flood input.
 #[derive(Default)]
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl Hasher for FastHasher {
     #[inline]
@@ -65,7 +66,7 @@ impl Hasher for FastHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[repr(C)]
 struct IfReq {
@@ -74,18 +75,18 @@ struct IfReq {
     _pad: [u8; 22],
 }
 
-struct Shared {
-    store: Arc<StateStore>,
+pub(crate) struct Shared {
+    pub(crate) store: Arc<StateStore>,
     /// client MAC -> ingress gre interface name learned from uplink frames.
-    client_ifaces: RwLock<FastMap<[u8; 6], String>>,
+    pub(crate) client_ifaces: RwLock<FastMap<[u8; 6], String>>,
     /// split-MAC gre interface name -> ifindex (gre-* not enslaved to br100).
-    active_ifaces: RwLock<FastMap<String, i32>>,
+    pub(crate) active_ifaces: Arc<RwLock<FastMap<String, i32>>>,
     /// Cumulative plaintext octets per client: (uplink in, downlink out).
     /// Read by the keyed-BSS accounting sweeps (delta against the session
     /// baseline stored in state); cumulative-since-boot semantics.
-    octets: std::sync::Mutex<FastMap<[u8; 6], (u64, u64)>>,
-    iface_gen: AtomicU64,
-    log_count: AtomicU64,
+    pub(crate) octets: std::sync::Mutex<FastMap<[u8; 6], (u64, u64)>>,
+    pub(crate) iface_gen: AtomicU64,
+    pub(crate) log_count: AtomicU64,
 }
 
 /// Cumulative (in, out) octet counters for one client.
@@ -134,6 +135,36 @@ fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
 
 static OCTETS: std::sync::OnceLock<std::sync::Mutex<FastMap<[u8; 6], OctetPair>>> =
     std::sync::OnceLock::new();
+
+/// Atomically take and zero this process's octet counters for flushing to the
+/// controller (worker processes flush periodically; the control process uses
+/// [`octets_apply`] to merge deltas).
+pub(crate) fn octets_take() -> Vec<([u8; 6], (u64, u64))> {
+    let map = OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default()));
+    let Ok(guard) = map.lock() else { return Vec::new() };
+    let mut out = Vec::with_capacity(guard.len());
+    for (mac, pair) in guard.iter() {
+        let inp = pair.0.swap(0, Ordering::Relaxed);
+        let outp = pair.1.swap(0, Ordering::Relaxed);
+        if inp != 0 || outp != 0 {
+            out.push((*mac, (inp, outp)));
+        }
+    }
+    out
+}
+
+/// Merge worker octet deltas into this process's counters.
+pub(crate) fn octets_apply(entries: &[([u8; 6], (u64, u64))]) {
+    let map = OCTETS.get_or_init(|| std::sync::Mutex::new(FastMap::default()));
+    let Ok(mut guard) = map.lock() else { return };
+    for (mac, (inp, outp)) in entries {
+        let pair = guard
+            .entry(*mac)
+            .or_insert_with(|| Arc::new((AtomicU64::new(0), AtomicU64::new(0))));
+        pair.0.fetch_add(*inp, Ordering::Relaxed);
+        pair.1.fetch_add(*outp, Ordering::Relaxed);
+    }
+}
 
 /// Per-client downlink sequence-number and PN counters (TID 0).
 #[derive(Clone, Default)]
@@ -206,7 +237,7 @@ pub(crate) fn target_ifindices<S1: BuildHasher, S2: BuildHasher>(
     out
 }
 
-fn create_tap() -> std::io::Result<RawFd> {
+pub(crate) fn create_tap_named(name: &str) -> std::io::Result<RawFd> {
     let path = CString::new("/dev/net/tun").unwrap();
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -217,7 +248,10 @@ fn create_tap() -> std::io::Result<RawFd> {
         ifr_flags: IFF_TAP | IFF_NO_PI,
         _pad: [0; 22],
     };
-    for (i, b) in TAP_NAME.as_bytes().iter().enumerate() {
+    for (i, b) in name.as_bytes().iter().enumerate() {
+        if i >= 16 {
+            break;
+        }
         req.ifr_name[i] = *b as libc::c_char;
     }
     if unsafe { libc::ioctl(fd, TUNSETIFF, &mut req) } < 0 {
@@ -228,7 +262,11 @@ fn create_tap() -> std::io::Result<RawFd> {
     Ok(fd)
 }
 
-fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
+fn create_tap() -> std::io::Result<RawFd> {
+    create_tap_named(TAP_NAME)
+}
+
+pub(crate) fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
     let proto = (proto.to_be() as i32) & 0xffff;
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
     if fd < 0 {
@@ -264,7 +302,7 @@ fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
     Ok(fd)
 }
 
-fn ifname_for_index(ifindex: i32) -> Option<String> {
+pub(crate) fn ifname_for_index(ifindex: i32) -> Option<String> {
     let mut buf = [0i8; 16];
     let p = unsafe { libc::if_indextoname(ifindex as libc::c_uint, buf.as_mut_ptr()) };
     if p.is_null() {
@@ -278,13 +316,13 @@ fn ifname_for_index(ifindex: i32) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn index_for_name(name: &str) -> Option<i32> {
+pub(crate) fn index_for_name(name: &str) -> Option<i32> {
     let c = CString::new(name).ok()?;
     let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
     (idx != 0).then_some(idx as i32)
 }
 
-fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
+pub(crate) fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = WIFICTL_ETH_P.to_be();
@@ -306,7 +344,7 @@ fn send_wire(fd: RawFd, ifindex: i32, wire: &[u8]) {
     }
 }
 
-fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
+pub(crate) fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
     let n = shared.log_count.fetch_add(1, Ordering::Relaxed);
     if n < 50 || n % 1000 == 0 {
         eprintln!("dataplane: {msg}");
@@ -417,7 +455,7 @@ fn send_wire_for_client(
 }
 
 #[inline]
-fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
+pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
     tx_state: &mut FastMap<[u8; 6], ClientTx>,
     client: &[u8; 6],
@@ -542,7 +580,7 @@ fn lookup_crypto(
     Some(c)
 }
 
-fn sync_crypto_cache(
+pub(crate) fn sync_crypto_cache(
     store: &StateStore,
     cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
     now: u64,
@@ -558,7 +596,7 @@ fn sync_crypto_cache(
 /// Shared downlink hot-path prefix: refresh the unified crypto cache when the
 /// store's crypto generation changes and look up the destination client.
 #[inline]
-fn prepare_downlink_frame(
+pub(crate) fn prepare_downlink_frame(
     shared: &Shared,
     crypto_cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
     crypto_seq: &mut u64,
@@ -586,7 +624,7 @@ fn prepare_downlink_frame(
 /// write in production, a mock sink in the perf test).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn process_uplink_frame<F: FnMut(&[u8])>(
+pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bool, String>>(
     shared: &Shared,
     frame: &[u8],
     now: u64,
@@ -597,6 +635,7 @@ fn process_uplink_frame<F: FnMut(&[u8])>(
     last_pn: &mut FastMap<([u8; 6], u8, [u8; 16]), u64>,
     local_ifaces: &mut FastMap<[u8; 6], Arc<str>>,
     ifname: &Arc<str>,
+    eapol: &mut E,
     sink: &mut F,
 ) {
     let Some(raw) = splitmac::unwrap_raw_80211(frame) else {
@@ -626,7 +665,7 @@ fn process_uplink_frame<F: FnMut(&[u8])>(
     // Controller-keyed BSSes: only unprotected EAPoL (EAP frames and
     // EAPOL-Key M2) needs the relay path; protected data skips this.
     if full.len() >= 2 && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0 {
-        match handle_raw_eapol_frame(&shared.store, full) {
+        match eapol(full) {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => {
@@ -719,6 +758,41 @@ fn process_uplink_frame<F: FnMut(&[u8])>(
 /// destination is broadcast (wrap_raw_80211) and each AP's TX path looks the
 /// station up by RA, dropping it when unknown. Same pattern as per-client
 /// broadcast downlink replication.
+/// Start the controller-keyed EAPoL raw-frame TX injector. Frames are flooded
+/// to every active split-MAC gre-* interface; the AP TX path drops frames for
+/// unknown stations. The active-iface map is shared with the control plane.
+pub(crate) fn spawn_eapol_tx_thread(active_ifaces: Arc<RwLock<FastMap<String, i32>>>) {
+    let (etx, erx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = EAPOL_TX.set(etx);
+    if let Ok(eapol_fd) = open_packet_socket(0) {
+        std::thread::Builder::new()
+            .name("split-eapol".into())
+            .spawn(move || {
+                for raw in erx {
+                    if raw.len() < 16 {
+                        continue;
+                    }
+                    // addr2 (TA) = BSSID for FromDS frames.
+                    let mut src = [0u8; 6];
+                    src.copy_from_slice(&raw[10..16]);
+                    let wire = splitmac::wrap_raw_80211(&raw, &src);
+                    let active = match active_ifaces.read() {
+                        Ok(a) => a,
+                        Err(_) => continue,
+                    };
+                    if active.is_empty() {
+                        eprintln!("eapol-tx: no active split-MAC ifaces, frame dropped");
+                        continue;
+                    }
+                    for idx in active.values() {
+                        send_wire(eapol_fd, *idx, &wire);
+                    }
+                }
+            })
+            .expect("spawn eapol tx thread");
+    }
+}
+
 pub static EAPOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<u8>>> =
     std::sync::OnceLock::new();
 
@@ -842,7 +916,7 @@ pub fn spawn(store: Arc<StateStore>) {
     let shared = Arc::new(Shared {
         store,
         client_ifaces: RwLock::new(FastMap::default()),
-        active_ifaces: RwLock::new(FastMap::default()),
+        active_ifaces: Arc::new(RwLock::new(FastMap::default())),
         octets: std::sync::Mutex::new(FastMap::default()),
         iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
@@ -922,44 +996,7 @@ pub fn spawn(store: Arc<StateStore>) {
 
     // Controller-keyed BSS EAPoL injection (M1/M3): own TX socket, flooded
     // to every active gre-* interface.
-    {
-        let (etx, erx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let _ = EAPOL_TX.set(etx);
-        if let Ok(eapol_fd) = open_packet_socket(0) {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("split-eapol".into())
-                .spawn(move || {
-                    for raw in erx {
-                        if raw.len() < 16 {
-                            continue;
-                        }
-                        // addr2 (TA) = BSSID for FromDS frames.
-                        let mut src = [0u8; 6];
-                        src.copy_from_slice(&raw[10..16]);
-                        let wire = splitmac::wrap_raw_80211(&raw, &src);
-                        let active = match shared.active_ifaces.read() {
-                            Ok(a) => a,
-                            Err(_) => continue,
-                        };
-                        if active.is_empty() {
-                            eprintln!("eapol-tx: no active split-MAC ifaces, frame dropped");
-                            continue;
-                        }
-                        let targets: Vec<String> = active.keys().cloned().collect();
-                        eprintln!(
-                            "eapol-tx: injecting {} bytes via {:?}",
-                            wire.len(),
-                            targets
-                        );
-                        for idx in active.values() {
-                            send_wire(eapol_fd, *idx, &wire);
-                        }
-                    }
-                })
-                .expect("spawn eapol tx thread");
-        }
-    }
+    spawn_eapol_tx_thread(shared.active_ifaces.clone());
 
     // Uplink: raw 802.11 -> decrypt -> inject into TAP.
     {
@@ -1022,6 +1059,7 @@ pub fn spawn(store: Arc<StateStore>) {
                         &mut last_pn,
                         &mut local_ifaces,
                         &ifname,
+                        &mut |full| handle_raw_eapol_frame(&shared.store, full),
                         &mut |eth| {
                             let w = unsafe {
                                 libc::write(
@@ -1371,9 +1409,9 @@ mod tests {
         let src = include_str!("dataplane.rs");
         assert!(src.contains("parse_eapol_frame_from_80211(full)"),
                 "EAPoL relay parser missing");
-        let eap = src
-            .find("handle_raw_eapol_frame(&shared.store, full)")
-            .expect("eapol relay branch");
+        assert!(src.contains("handle_raw_eapol_frame(&shared.store, full)"),
+                "in-process EAPoL relay handler missing");
+        let eap = src.find("match eapol(full)").expect("eapol relay branch");
         let client_mac = src.find("uplink_client_mac(full)").expect("decrypt path");
         assert!(eap < client_mac, "EAPoL relay must run before the protected-only decrypt path");
         assert!(src.contains("respond_start"), "EAPOL-Start must be answered with EAP-Request/Identity");
@@ -1439,7 +1477,7 @@ mod tests {
         let shared = Shared {
             store: store.clone(),
             client_ifaces: RwLock::new(client_ifaces),
-            active_ifaces: RwLock::new(active_ifaces),
+            active_ifaces: Arc::new(RwLock::new(active_ifaces)),
             octets: std::sync::Mutex::new(FastMap::default()),
             iface_gen: AtomicU64::new(0),
             log_count: AtomicU64::new(0),
@@ -1553,6 +1591,7 @@ mod tests {
             &mut ccmp_pn,
             &mut ccmp_local,
             &ifname,
+            &mut |full| handle_raw_eapol_frame(&shared.store, full),
             &mut ccmp_up_sink,
         );
         let mut ccmp_idx = 1usize;
@@ -1577,6 +1616,7 @@ mod tests {
             &mut gcmp_pn,
             &mut gcmp_local,
             &ifname,
+            &mut |full| handle_raw_eapol_frame(&shared.store, full),
             &mut gcmp_up_sink,
         );
         let mut gcmp_idx = 1usize;
@@ -1649,6 +1689,7 @@ mod tests {
                     &mut ccmp_pn,
                     &mut ccmp_local,
                     &ifname,
+                    &mut |full| handle_raw_eapol_frame(&shared.store, full),
                     &mut ccmp_up_sink,
                 );
             }));
@@ -1671,6 +1712,7 @@ mod tests {
                     &mut gcmp_pn,
                     &mut gcmp_local,
                     &ifname,
+                    &mut |full| handle_raw_eapol_frame(&shared.store, full),
                     &mut gcmp_up_sink,
                 );
             }));

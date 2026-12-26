@@ -38,6 +38,7 @@ struct Config {
     git_branch: Option<String>,
     git_push: Option<bool>,
     git_poll_s: Option<u64>,
+    dataplane_shards: Option<usize>,
 }
 
 fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
@@ -129,7 +130,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(&fleet_path),
         git_cfg,
     ));
-    wifictl_core::dataplane::spawn(store.clone());
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let shards = cfg
+        .dataplane_shards
+        .unwrap_or_else(|| cores.saturating_sub(1).max(1))
+        .clamp(1, cores.max(1));
+    if let Err(e) = wifictl_core::dp_supervisor::spawn(store.clone(), shards).await {
+        eprintln!("dp supervisor unavailable ({e}); falling back to in-process dataplane");
+        wifictl_core::dataplane::spawn(store.clone());
+    }
     wifictl_core::proxy_io::spawn(store.clone(), cfg.controller_id.clone(), 200_000);
     {
         let uplink_store = store.clone();

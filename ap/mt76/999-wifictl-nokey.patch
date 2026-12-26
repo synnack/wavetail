@@ -54,6 +54,7 @@ index 084d9cc..5d2046d 100644
 +	struct sk_buff *nskb;
 +	struct ethhdr *eth;
 +	u8 src[ETH_ALEN];
++	u8 flow = 0;
 +	int off, len, pos, chunk;
 +	u16 id;
 +
@@ -136,7 +137,21 @@ index 084d9cc..5d2046d 100644
 +	}
 +
 +	/* Chunk large raw frames (A-MSDUs) so each Ethernet frame fits the
-+	 * underlay path without IP fragmentation. */
++	 * underlay path without IP fragmentation. Carry a stable client flow
++	 * hash in every chunk so the controller's kernel fanout keeps all
++	 * chunks of one client on the same dataplane shard. */
++	{
++		const u8 *fm = NULL;
++		int i;
++
++		if (ieee80211_has_tods(hdr->frame_control))
++			fm = hdr->addr2;
++		else if (ieee80211_has_fromds(hdr->frame_control))
++			fm = hdr->addr1;
++		if (fm)
++			for (i = 0; i < ETH_ALEN; i++)
++				flow ^= fm[i];
++	}
 +	id = ++dev->wifictl_frag_id;
 +	for (pos = 0; pos < len; pos += WIFICTL_FRAG_SIZE) {
 +		u8 *p;
@@ -157,7 +172,7 @@ index 084d9cc..5d2046d 100644
 +		p[2] = id >> 8;
 +		p[3] = id & 0xff;
 +		p[4] = (pos + chunk >= len) ? 0 : 1;
-+		p[5] = 0;
++		p[5] = flow;
 +		p[6] = pos >> 8;
 +		p[7] = pos & 0xff;
 +		p[8] = len >> 8;

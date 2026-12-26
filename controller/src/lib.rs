@@ -11,6 +11,9 @@ pub mod bench;
 pub mod bindings;
 pub mod config;
 pub mod dataplane;
+pub mod dp_worker;
+pub mod dp_supervisor;
+pub mod dp_protocol;
 pub mod eap_relay;
 pub mod encryption;
 pub mod evpn;
@@ -198,6 +201,29 @@ impl StateStore {
             expires_at_ms,
         };
         self.apply_update(&update, true);
+        update
+    }
+
+    /// Local replacement that does not queue the update for peer sync. Used
+    /// by dataplane worker processes to mirror their shard's crypto snapshot
+    /// into a process-local StateStore without growing a pending queue.
+    pub fn replace_local(
+        &self,
+        key: StateKey,
+        value: serde_json::Value,
+        expires_at_ms: Option<u64>,
+    ) -> StateUpdate {
+        let update = StateUpdate {
+            key,
+            value,
+            version: Version {
+                timestamp_ms: now_ms(),
+                controller_id: self.controller_id.clone(),
+                seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+            },
+            expires_at_ms,
+        };
+        self.apply_update(&update, false);
         update
     }
 

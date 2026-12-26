@@ -39,6 +39,15 @@
     mode: "0755"
   notify: Restart wifictl-controller
 
+- name: Install wifictl dataplane worker binary
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../controller/target/release/wifictl-dp-worker"
+    dest: /usr/local/bin/wifictl-dp-worker
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart wifictl-controller
+
 - name: Install wifictl CLI
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../controller/target/release/wifictl"
@@ -86,6 +95,8 @@
 
       [Service]
       ExecStart=/usr/local/bin/wifictl-controller --config /etc/wifictl/controller.toml
+      RuntimeDirectory=wifictl
+      RuntimeDirectoryMode=0750
       Restart=on-failure
       RestartSec=2
       NoNewPrivileges=true
