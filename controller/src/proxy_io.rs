@@ -756,6 +756,13 @@ pub(crate) fn handle_tunnel_frame(
                 if owned == Some(false) {
                     return;
                 }
+                if let Some(store) = shared.lock().unwrap().store.clone() {
+                    let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
+                        msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
+                    crate::users::record_first_ts(&store, &mac_s, "dhcpv4_start", now);
+                    crate::users::bump_counter_until(&store, &mac_s, "dhcpv4_requests", "dhcpv4_ack");
+                }
                 let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
                 if let Some(wired) = wired {
                     {
@@ -785,6 +792,12 @@ pub(crate) fn handle_tunnel_frame(
                 if let Some(mac) = ha::dhcpv6_client_mac(&cid) {
                     if engine.lock().unwrap().should_proxy_mac(&mac) == Some(false) {
                         return;
+                    }
+                    if let Some(store) = shared.lock().unwrap().store.clone() {
+                        let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                        crate::users::record_first_ts(&store, &mac_s, "dhcpv6_start", now);
+                        crate::users::bump_counter_until(&store, &mac_s, "dhcpv6_requests", "dhcpv6_reply");
                     }
                     let mut sh = shared.lock().unwrap();
                     sh.client_ifaces.insert(mac, iface.to_string());
@@ -841,6 +854,20 @@ pub(crate) fn handle_tunnel_frame(
     if let Some(entry) = ra_entry {
         crate::metrics::proxy_ra_received();
         persist_ra(shared, &entry);
+    }
+    let icmp_type = icmpv6_type(&clean);
+    if clean.len() >= 12 && (icmp_type == Some(133) || icmp_type == Some(134)) {
+        if let Some(store) = shared.lock().unwrap().store.clone() {
+            let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]);
+            if icmp_type == Some(133) {
+                crate::users::record_first_ts(&store, &mac_s, "rs", now);
+                crate::users::bump_counter(&store, &mac_s, "rs_count");
+                if !rs_replies.is_empty() {
+                    crate::users::record_first_ts(&store, &mac_s, "ra", now);
+                }
+            }
+        }
     }
     if let Some(reply) = ns_reply {
         shared.lock().unwrap().send_to_iface(iface, &reply);
@@ -908,6 +935,28 @@ pub(crate) fn handle_wired_frame(
                 let pending = shared.lock().unwrap().pending_v4.get(&msg.client_mac).cloned();
                 if let Some(p) = pending {
                     if let Some(reply) = rewrite_dhcpv4_reply(&clean, msg.client_mac) {
+                        if let Some(store) = shared.lock().unwrap().store.clone() {
+                            let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
+                                msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
+                            match msg.msg_type {
+                                Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
+                                Some(5) => {
+                                    crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
+                                    if msg.yiaddr != [0, 0, 0, 0] {
+                                        let ip = std::net::Ipv4Addr::new(
+                                            msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3],
+                                        );
+                                        let expires = Some(crate::now_ms().saturating_add(3_600_000));
+                                        crate::bindings::record_client_addr(
+                                            &store, &mac_s, "ipv4", &ip.to_string(), expires,
+                                        );
+                                        crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         let sh = shared.lock().unwrap();
                         sh.send_to_iface(&p.iface, &reply);
                         crate::metrics::proxy_dhcpv4_relayed();
@@ -929,6 +978,15 @@ pub(crate) fn handle_wired_frame(
                 if let Some(p) = pending {
                     if let (Some(ll), Some(mac)) = (p.client_link_local, ha::dhcpv6_client_mac(&cid)) {
                         if let Some(reply) = rewrite_dhcpv6_reply(&clean, mac, ll) {
+                            if let Some(store) = shared.lock().unwrap().store.clone() {
+                                let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                                match msg.msg_type {
+                                    2 => crate::users::record_first_ts(&store, &mac_s, "dhcpv6_adv", now),
+                                    7 => crate::users::record_first_ts(&store, &mac_s, "dhcpv6_reply", now),
+                                    _ => {}
+                                }
+                            }
                             let sh = shared.lock().unwrap();
                             sh.send_to_iface(&p.iface, &reply);
                             crate::metrics::proxy_dhcpv6_relayed();
@@ -1027,15 +1085,21 @@ fn worker(
 /// Emit due exact-copy RAs toward wireless clients via their tunnel port.
 fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
     loop {
+        let now = crate::now_ms();
         let due = {
             let mut eng = engine.lock().unwrap();
-            eng.poll_ra(crate::now_ms())
+            eng.poll_ra(now)
         };
         if !due.is_empty() {
             let sh = shared.lock().unwrap();
             for (client, frame) in due {
                 if let Some(iface) = sh.client_ifaces.get(&client) {
                     sh.send_to_iface(iface, &frame);
+                    if let Some(store) = &sh.store {
+                        let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            client[0], client[1], client[2], client[3], client[4], client[5]);
+                        crate::users::record_first_ts(store, &mac_s, "ra", now);
+                    }
                 }
             }
         }

@@ -377,6 +377,110 @@ fn fake_router_dhcpv4_proxy_success_and_failures() {
 }
 
 #[test]
+fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    let mac_s = "02:00:00:00:00:01";
+    set_client(&store, mac_s, "ap1", 100);
+    let base = crate::now_ms();
+    store.set_local(
+        StateKey::UserField { client: mac_s.into(), field: "assoc_at".into() },
+        serde_json::json!(base),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac_s.into(), field: "last_seen".into() },
+        serde_json::json!(base),
+        None,
+    );
+    let mut sim = Sim::new(
+        "controller0",
+        &["controller0", "controller1"],
+        &[(100, "router0")],
+        store.clone(),
+    );
+    let ll = client_ll(1);
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+
+    // First RS before any RA is cached: start timestamp recorded, no RA yet.
+    sim.now = base + 100;
+    assert!(sim.client("tun100", 100, &rs_frame(mac, ll)).is_empty());
+    // Router advertises, then the client's next RS gets an exact RA copy.
+    sim.now = base + 300;
+    let _ = sim.router(100, &ra_frame(router_mac, true));
+    let _ = sim.client("tun100", 100, &rs_frame(mac, ll));
+
+    // DHCPv4 Discover -> Offer -> Request (retry) -> ACK.
+    sim.now = base + 400;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x4242));
+    sim.now = base + 500;
+    let _ = sim.router(100, &dhcpv4_frame(2, 2, mac, 0x4242));
+    sim.now = base + 600;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x4242));
+    sim.now = base + 610;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x4242));
+    sim.now = base + 650;
+    let mut ack = dhcpv4_frame(2, 5, mac, 0x4242);
+    ack[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 100, 50]);
+    let _ = sim.router(100, &ack);
+
+    // DHCPv6 Solicit -> Advertise -> Request -> Reply.
+    let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
+    let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+    sim.now = base + 700;
+    let _ = sim.client(
+        "tun100",
+        100,
+        &dhcpv6_frame(1, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547),
+    );
+    sim.now = base + 800;
+    let _ = sim.router(
+        100,
+        &dhcpv6_frame(2, mac, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546),
+    );
+    sim.now = base + 900;
+    let _ = sim.client(
+        "tun100",
+        100,
+        &dhcpv6_frame(3, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547),
+    );
+    sim.now = base + 950;
+    let _ = sim.router(
+        100,
+        &dhcpv6_frame(7, mac, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546),
+    );
+
+    let rows = crate::users::build_users(&store, base + 2_000);
+    let row = rows.iter().find(|r| r.mac == mac_s).expect("client row");
+    assert_eq!(row.assoc_ms, Some(base));
+    assert_eq!(row.rs_ms, Some(base + 100));
+    assert_eq!(row.ra_ms, Some(base + 300));
+    assert_eq!(row.rs_count, Some(2));
+    assert_eq!(row.rs_delay_ms, Some(100));
+    assert_eq!(row.ra_delay_ms, Some(300));
+    assert_eq!(row.rs_to_ra_ms, Some(200));
+    assert_eq!(row.dhcpv4_start_ms, Some(base + 400));
+    assert_eq!(row.dhcpv4_offer_ms, Some(base + 500));
+    assert_eq!(row.dhcpv4_ack_ms, Some(base + 650));
+    assert_eq!(row.dhcpv4_requests, Some(3));
+    assert_eq!(row.dhcpv4_start_delay_ms, Some(400));
+    assert_eq!(row.dhcpv4_done_delay_ms, Some(650));
+    assert_eq!(row.dhcpv4_handshake_ms, Some(250));
+    assert_eq!(row.ipv4.as_deref(), Some("10.0.100.50"));
+    assert_eq!(row.dhcpv6_start_ms, Some(base + 700));
+    assert_eq!(row.dhcpv6_adv_ms, Some(base + 800));
+    assert_eq!(row.dhcpv6_reply_ms, Some(base + 950));
+    assert_eq!(row.dhcpv6_requests, Some(2));
+    assert_eq!(row.dhcpv6_start_delay_ms, Some(700));
+    assert_eq!(row.dhcpv6_done_delay_ms, Some(950));
+    assert_eq!(row.dhcpv6_handshake_ms, Some(250));
+    assert!(row.trouble.contains(&"dhcpv4_retries".to_string()), "{:?}", row.trouble);
+}
+
+#[test]
 fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

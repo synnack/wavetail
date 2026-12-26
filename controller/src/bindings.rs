@@ -1059,7 +1059,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm)",
         "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
-        "ondemand_pmksa_forget",
+        "ondemand_pmksa_forget", "authorize %s on %s method=%s",
     ] {
         assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
     }

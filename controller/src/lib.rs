@@ -131,6 +131,10 @@ fn client_relevant_key(key: &StateKey) -> bool {
                 && matches!(
                     field.as_str(),
                     "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk" | "ft_xxkey" | "assoc_ft" | "assoc_akm"
+                    | "assoc_at" | "dhcpv4_start" | "dhcpv4_offer" | "dhcpv4_ack" | "dhcpv4_requests"
+                    | "dhcpv6_start" | "dhcpv6_adv" | "dhcpv6_reply" | "dhcpv6_requests"
+                    | "rs" | "ra" | "rs_count"
+                    | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
                 )
         }
         StateKey::Pmk { .. } => false,

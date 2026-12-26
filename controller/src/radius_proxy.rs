@@ -105,6 +105,11 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 }
             }
             if resp.code == ACCESS_ACCEPT || resp.code == ACCESS_REJECT || resp.code == ACCESS_CHALLENGE {
+                if resp.code == ACCESS_REJECT {
+                    if let Some(client) = packet.get_string(ATTR_CALLING_STATION_ID) {
+                        crate::users::bump_counter(&proxy.store, &client, "auth_failures");
+                    }
+                }
                 match resp.code {
                     ACCESS_ACCEPT => crate::metrics::radius_access_accept(),
                     ACCESS_REJECT => crate::metrics::radius_access_reject(),

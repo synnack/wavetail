@@ -98,6 +98,9 @@ struct KeyedTkReport {
     aa: Option<String>,
     #[serde(default)]
     suite: Option<String>,
+    /// Client used 802.11r FT for this reassociation.
+    #[serde(default)]
+    ft: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -498,7 +501,14 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     if m1_at > 0 && tk_at < m1_at {
                         return None;
                     }
-                    Some(serde_json::json!({ "mac": client }))
+                    let method = store
+                        .get(
+                            &StateKey::UserField { client: client.clone(), field: "auth_method".into() },
+                            at,
+                        )
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_else(|| "unknown".into());
+                    Some(serde_json::json!({ "mac": client, "method": method }))
                 })
                 .collect();
             let mut controller_uplinks = serde_json::Map::new();
@@ -818,6 +828,16 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
             // 4-way handshake or M1.
             let assoc_now = now_ms();
+            if req.new_assoc {
+                crate::users::reset_session_telemetry(store, &req.mac, assoc_now);
+            }
+            let assoc_key = StateKey::UserField {
+                client: req.mac.clone(),
+                field: "assoc_at".into(),
+            };
+            if req.new_assoc || store.get(&assoc_key, assoc_now).is_none() {
+                store.set_local(assoc_key, serde_json::json!(assoc_now), expires);
+            }
             let mut is_open_bss = false;
             if let Some(iface) = req.iface.as_deref() {
                 if let Some((_, _, enc)) =
@@ -1097,6 +1117,19 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let mac_s = crate::splitmac::mac_str(&mac);
             let bssid_s = crate::splitmac::mac_str(&bssid);
             crate::ptk::store_tk(store, &mac_s, &bssid_s, &ssid, true, &tk, &[0u8; 16], suite);
+            if req.ft {
+                store.set_local(
+                    StateKey::UserField { client: mac_s.clone(), field: "auth_method".into() },
+                    serde_json::json!("11r"),
+                    Some(now + 24 * 3600 * 1000),
+                );
+                store.set_local(
+                    StateKey::UserField { client: mac_s.clone(), field: "auth_at_ms".into() },
+                    serde_json::json!(now),
+                    Some(now + 24 * 3600 * 1000),
+                );
+                eprintln!("authorize {} on {}/{}: method=11r", mac_s, cn, req.iface);
+            }
             response("200 OK", &serde_json::json!({"ok": true}))
         }
         ("POST", "/v1/agent/xxkey") => {
@@ -2261,6 +2294,11 @@ ap "a1" {
                                "kck_verified": false, "suite": "ccmp"}),
             None,
         );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "auth_method".into() },
+            serde_json::json!("okc"),
+            None,
+        );
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
@@ -2270,6 +2308,7 @@ ap "a1" {
             .filter_map(|m| m.get("mac").and_then(|m| m.as_str()))
             .collect();
         assert_eq!(macs, vec!["02:00:00:00:00:01"], "only KCK-verified clients authorize");
+        assert_eq!(authorize[0]["method"], "okc", "authorize action carries method");
         // A TK older than the latest M1 is from a previous handshake and
         // must not authorize the new association.
         store.set_local(
@@ -2802,12 +2841,22 @@ ap "ap1" {
         let tk_body = serde_json::json!({
             "mac": "02:00:00:00:00:60", "iface": "w2v5",
             "tk": "ab".repeat(16), "suite": "gcmp", "aa": "02:00:00:00:20:01",
+            "ft": true,
         }).to_string();
         let r = route(&store, "POST", "/v1/agent/tk", tk_body.as_bytes(), false, Some("ap1"), None).await;
         assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
         let tk = crate::splitmac::lookup_tk(&store, "02:00:00:00:00:60", now_ms()).expect("TK");
         assert_eq!(tk.aa, [0x02, 0, 0, 0, 0x20, 0x01]);
         assert_eq!(tk.suite, "gcmp");
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: "02:00:00:00:00:60".into(), field: "auth_method".into() },
+                    now_ms(),
+                )
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("11r".to_string())
+        );
         // AA mismatch is rejected (wrong BSS binding).
         let bad = serde_json::json!({
             "mac": "02:00:00:00:00:60", "iface": "w2v5",

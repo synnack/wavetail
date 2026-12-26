@@ -544,6 +544,7 @@ pub fn handle_eap_response(
                 }),
                 Some(now + 7 * 24 * 3600 * 1000),
             );
+            crate::users::bump_counter(store, &client_s, "auth_failures");
             eprintln!("eap-relay: {client_s} rejected by upstream");
             Vec::new()
         }

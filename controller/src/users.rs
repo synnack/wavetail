@@ -17,6 +17,75 @@ use std::collections::HashMap;
 /// withdrawn entirely — the client table only ever shows active clients.
 pub const ACTIVE_WINDOW_MS: u64 = crate::CLIENT_STALE_MS;
 
+/// Lifetime of per-session diagnostic timing/counter fields. Active clients
+/// refresh `last_seen`, and `expire_stale_clients` withdraws the whole client
+/// after 15 minutes of silence; 24h keeps timings visible for long sessions.
+const TIMING_TTL_MS: u64 = 24 * 3600 * 1000;
+
+/// Diagnostic fields reset on a fresh association. Kept as a list so the
+/// proxy, API and EAP paths agree on what belongs to one session.
+pub const SESSION_TIMING_FIELDS: &[&str] = &[
+    "assoc_at",
+    "dhcpv4_start", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_requests",
+    "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_requests",
+    "rs", "ra", "rs_count",
+    "eap_auth_at", "auth_method", "auth_at_ms",
+];
+
+/// Record the first timestamp for a per-session event. Existing values win so
+/// retransmissions cannot move the start/complete markers.
+pub(crate) fn record_first_ts(store: &StateStore, mac: &str, field: &str, at_ms: u64) {
+    let now = crate::now_ms();
+    let key = StateKey::UserField { client: mac.to_string(), field: field.to_string() };
+    if store.get(&key, now).is_none() {
+        store.set_local(
+            key,
+            serde_json::json!(at_ms),
+            Some(now.saturating_add(TIMING_TTL_MS)),
+        );
+    }
+}
+
+/// Increment a per-session diagnostic counter.
+pub(crate) fn bump_counter(store: &StateStore, mac: &str, field: &str) {
+    let now = crate::now_ms();
+    let key = StateKey::UserField { client: mac.to_string(), field: field.to_string() };
+    let cur = store.get(&key, now).and_then(|v| v.as_u64()).unwrap_or(0);
+    store.set_local(
+        key,
+        serde_json::json!(cur.saturating_add(1)),
+        Some(now.saturating_add(TIMING_TTL_MS)),
+    );
+}
+
+/// Increment a retry counter only until `done_field` is recorded, so later
+/// renewals/rebinds in a long-lived session do not look like handshake retries.
+pub(crate) fn bump_counter_until(store: &StateStore, mac: &str, field: &str, done_field: &str) {
+    let now = crate::now_ms();
+    if store
+        .get(&StateKey::UserField { client: mac.to_string(), field: done_field.to_string() }, now)
+        .is_some()
+    {
+        return;
+    }
+    bump_counter(store, mac, field);
+}
+
+/// Clear previous-association timing, counter and auth-method markers. The
+/// association timestamp itself is written by the caller after this reset.
+pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, now: u64) {
+    for field in SESSION_TIMING_FIELDS {
+        if *field == "assoc_at" {
+            continue;
+        }
+        store.set_local(
+            StateKey::UserField { client: mac.to_string(), field: (*field).to_string() },
+            serde_json::Value::Null,
+            Some(now),
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserRow {
     pub mac: String,
@@ -40,6 +109,30 @@ pub struct UserRow {
     pub ipv4_ms: Option<u64>,
     pub ipv6_ms: Option<u64>,
     pub last_seen_ms: Option<u64>,
+    pub auth_method: Option<String>,
+    pub auth_at_ms: Option<u64>,
+    pub dhcpv4_start_ms: Option<u64>,
+    pub dhcpv4_offer_ms: Option<u64>,
+    pub dhcpv4_ack_ms: Option<u64>,
+    pub dhcpv4_requests: Option<u64>,
+    pub dhcpv4_start_delay_ms: Option<u64>,
+    pub dhcpv4_done_delay_ms: Option<u64>,
+    pub dhcpv4_handshake_ms: Option<u64>,
+    pub dhcpv6_start_ms: Option<u64>,
+    pub dhcpv6_adv_ms: Option<u64>,
+    pub dhcpv6_reply_ms: Option<u64>,
+    pub dhcpv6_requests: Option<u64>,
+    pub dhcpv6_start_delay_ms: Option<u64>,
+    pub dhcpv6_done_delay_ms: Option<u64>,
+    pub dhcpv6_handshake_ms: Option<u64>,
+    pub rs_ms: Option<u64>,
+    pub ra_ms: Option<u64>,
+    pub rs_count: Option<u64>,
+    pub rs_delay_ms: Option<u64>,
+    pub ra_delay_ms: Option<u64>,
+    pub rs_to_ra_ms: Option<u64>,
+    pub auth_failures: Option<u64>,
+    pub trouble: Vec<String>,
 }
 
 fn is_mac(s: &str) -> bool {
@@ -112,7 +205,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let tk_ssid = tk_obj.and_then(|v| v.get("ssid")).and_then(|v| v.as_str()).map(String::from);
         let ssid = tk_ssid.clone().or_else(|| str_field("ssid"));
         let suite = tk_obj.and_then(|v| v.get("suite")).and_then(|v| v.as_str()).map(String::from);
-        let assoc_ms = tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64());
+        let assoc_ms = num_field("assoc_at")
+            .or_else(|| tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64()));
         let radius = f.get("radius_session");
         let identity = f.get("identity");
         let user = identity
@@ -162,6 +256,60 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             (Some(a), Some(t)) if t >= a => Some(t - a),
             _ => None,
         };
+        let delay = |start: Option<u64>, end: Option<u64>| match (start, end) {
+            (Some(s), Some(e)) if e >= s => Some(e - s),
+            _ => None,
+        };
+        let dhcpv4_start_ms = num_field("dhcpv4_start");
+        let dhcpv4_offer_ms = num_field("dhcpv4_offer");
+        let dhcpv4_ack_ms = num_field("dhcpv4_ack");
+        let dhcpv4_requests = num_field("dhcpv4_requests");
+        let dhcpv6_start_ms = num_field("dhcpv6_start");
+        let dhcpv6_adv_ms = num_field("dhcpv6_adv");
+        let dhcpv6_reply_ms = num_field("dhcpv6_reply");
+        let dhcpv6_requests = num_field("dhcpv6_requests");
+        let rs_ms = num_field("rs");
+        let ra_ms = num_field("ra");
+        let rs_count = num_field("rs_count");
+        let auth_failures = num_field("auth_failures");
+        let mut trouble = Vec::new();
+        if auth_failures.unwrap_or(0) > 0 {
+            trouble.push("auth_failures".to_string());
+        }
+        if dhcpv4_requests.unwrap_or(0) > 2 {
+            trouble.push("dhcpv4_retries".to_string());
+        }
+        if dhcpv6_requests.unwrap_or(0) > 2 {
+            trouble.push("dhcpv6_retries".to_string());
+        }
+        if rs_count.unwrap_or(0) > 2 {
+            trouble.push("rs_retries".to_string());
+        }
+        if let Some(start) = dhcpv4_start_ms {
+            if dhcpv4_ack_ms.is_none() && at_ms.saturating_sub(start) > 10_000 {
+                trouble.push("dhcpv4_timeout".to_string());
+            }
+        }
+        if let Some(start) = dhcpv6_start_ms {
+            if dhcpv6_reply_ms.is_none() && at_ms.saturating_sub(start) > 10_000 {
+                trouble.push("dhcpv6_timeout".to_string());
+            }
+        }
+        if let Some(start) = rs_ms {
+            if ra_ms.is_none() && at_ms.saturating_sub(start) > 5_000 {
+                trouble.push("rs_timeout".to_string());
+            }
+        }
+        if let Some(assoc) = assoc_ms {
+            if f.get("ipv4").is_none()
+                && f.get("ipv6").is_none()
+                && dhcpv4_start_ms.is_none()
+                && dhcpv6_start_ms.is_none()
+                && at_ms.saturating_sub(assoc) > 30_000
+            {
+                trouble.push("no_ip".to_string());
+            }
+        }
         let owner = str_field("owner").or_else(|| {
             let ap = ap.as_ref()?;
             let pair = pairs.get(ap)?;
@@ -188,6 +336,30 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             ipv4_ms,
             ipv6_ms,
             last_seen_ms: num_field("last_seen"),
+            auth_method: str_field("auth_method"),
+            auth_at_ms: num_field("auth_at_ms"),
+            dhcpv4_start_ms,
+            dhcpv4_offer_ms,
+            dhcpv4_ack_ms,
+            dhcpv4_requests,
+            dhcpv4_start_delay_ms: delay(assoc_ms, dhcpv4_start_ms),
+            dhcpv4_done_delay_ms: delay(assoc_ms, dhcpv4_ack_ms),
+            dhcpv4_handshake_ms: delay(dhcpv4_start_ms, dhcpv4_ack_ms),
+            dhcpv6_start_ms,
+            dhcpv6_adv_ms,
+            dhcpv6_reply_ms,
+            dhcpv6_requests,
+            dhcpv6_start_delay_ms: delay(assoc_ms, dhcpv6_start_ms),
+            dhcpv6_done_delay_ms: delay(assoc_ms, dhcpv6_reply_ms),
+            dhcpv6_handshake_ms: delay(dhcpv6_start_ms, dhcpv6_reply_ms),
+            rs_ms,
+            ra_ms,
+            rs_count,
+            rs_delay_ms: delay(assoc_ms, rs_ms),
+            ra_delay_ms: delay(assoc_ms, ra_ms),
+            rs_to_ra_ms: delay(rs_ms, ra_ms),
+            auth_failures,
+            trouble,
         });
     }
     rows.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -328,6 +500,27 @@ mod tests {
         assert_eq!(rows[0].ipv4_ms, None);
         assert_eq!(rows[0].ipv6_ms, None);
         assert!(rows[0].user.is_none());
+    }
+
+    #[test]
+    fn user_table_flags_timing_timeouts_and_auth_failures() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:33";
+        put(&store, mac, "ap", json!("ap1"));
+        put(&store, mac, "last_seen", json!(now));
+        put(&store, mac, "assoc_at", json!(now - 20_000));
+        put(&store, mac, "dhcpv4_start", json!(now - 19_000));
+        put(&store, mac, "rs", json!(now - 15_000));
+        put(&store, mac, "auth_failures", json!(1u64));
+        let rows = build_users(&store, now);
+        assert_eq!(rows.len(), 1);
+        let t = &rows[0].trouble;
+        assert!(t.contains(&"auth_failures".to_string()), "{t:?}");
+        assert!(t.contains(&"dhcpv4_timeout".to_string()), "{t:?}");
+        assert!(t.contains(&"rs_timeout".to_string()), "{t:?}");
+        assert_eq!(rows[0].dhcpv4_start_delay_ms, Some(1_000));
+        assert_eq!(rows[0].rs_delay_ms, Some(5_000));
     }
 
     #[test]

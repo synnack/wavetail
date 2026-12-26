@@ -4415,7 +4415,16 @@ mod eap_relay_tests {
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
         assert!(r.get("gtk").is_some(), "keyed M2 returns GTK for the agent");
-        assert!(r.get("authorize").is_some());
+        assert_eq!(r["authorize"][0]["method"], "eap", "{r}");
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: client_s.into(), field: "auth_method".into() },
+                    crate::now_ms(),
+                )
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("eap".to_string())
+        );
         let tkv = store
             .get(&StateKey::UserField { client: client_s.into(), field: "tk".into() }, crate::now_ms())
             .unwrap();
@@ -4955,6 +4964,16 @@ mod tests {
         );
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
+        assert_eq!(r["authorize"][0]["method"], "4wh", "{r}");
+        assert_eq!(
+            store
+                .get(
+                    &StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "auth_method".into() },
+                    now,
+                )
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("4wh".to_string())
+        );
         // Keyed BSS: GTK materialized per BSSID and exposed for the agent.
         assert!(r.get("gtk").is_some(), "keyed M2 must return gtk: {r}");
         let gtkv = store
@@ -5483,6 +5502,7 @@ pub fn handle_eapol(
                                 let (pmk_r1, pmk_r1_name) =
                                     crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, &src);
                                 if !rsn.pmkids.iter().any(|p| p == &pmk_r1_name) {
+                                    crate::users::bump_counter(store, &client, "auth_failures");
                                     return Ok(report(false, "ft pmkr1name mismatch"));
                                 }
                                 let ptk = crate::ft_keys::derive_ft_ptk(
@@ -5528,8 +5548,68 @@ pub fn handle_eapol(
             verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic)
         };
         if !mic_verified {
+            crate::users::bump_counter(store, &client, "auth_failures");
             return Ok(report(false, "kck mic mismatch (wrong pmk or nonces)"));
         }
+        // Classify how this handshake was authorized, for the authorize log
+        // and user state: FT/11r, cached-PMKSA OKC, a full RADIUS/EAP run,
+        // or a plain 4-way handshake (PSK/SAE/OWE).
+        let is_psk_prof = crate::encryption::is_psk(&enc);
+        let is_sae_prof = crate::encryption::is_sae(&enc);
+        let is_owe_prof = crate::encryption::is_owe(&enc);
+        let is_enterprise_prof = crate::encryption::is_enterprise(&enc);
+        let assoc_akm = store
+            .get(
+                &StateKey::UserField { client: client.clone(), field: "assoc_akm".into() },
+                now,
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let okc_akmp = if assoc_akm != 0 {
+            if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256 != 0 {
+                crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256
+            } else if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X != 0 {
+                crate::ft_keys::WPA_KEY_MGMT_IEEE8021X
+            } else {
+                crate::okc::akmp_for_encryption(&enc)
+            }
+        } else {
+            crate::okc::akmp_for_encryption(&enc)
+        };
+        let rsn_pmkid_match = eapol_key_data(frame)
+            .and_then(|kd| crate::ft_keys::find_ie(kd, 48))
+            .and_then(crate::ft_keys::parse_rsn_ie)
+            .map(|rsn| {
+                let want = crate::okc::derive_pmkid(&pmk, &bssid_mac(&bssid), src, okc_akmp);
+                rsn.pmkids.iter().any(|p| p == &want)
+            })
+            .unwrap_or(false);
+        let eap_at = store
+            .get(
+                &StateKey::UserField { client: client.clone(), field: "eap_auth_at".into() },
+                now,
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let m1_at = m1_at_ms(store, &client, now);
+        let fresh_eap = eap_at > 0
+            && now.saturating_sub(eap_at) <= 60_000
+            && (m1_at == 0 || eap_at.saturating_add(5_000) >= m1_at);
+        let auth_method = if ft_ctx.is_some() {
+            "11r"
+        } else if is_psk_prof || is_sae_prof || is_owe_prof {
+            "4wh"
+        } else if is_enterprise_prof {
+            if rsn_pmkid_match {
+                "okc"
+            } else if fresh_eap {
+                "eap"
+            } else {
+                "okc"
+            }
+        } else {
+            "4wh"
+        };
         let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
         let ssid = ssid_and_psk.as_ref().map(|(s, _, _)| s.clone()).unwrap_or_default();
@@ -5545,6 +5625,23 @@ pub fn handle_eapol(
             }
         });
         store_tk(store, &client, &bssid, &ssid, true, &tk, &kek, suite);
+        store.set_local(
+            StateKey::UserField { client: client.clone(), field: "auth_method".into() },
+            serde_json::json!(auth_method),
+            Some(now + 24 * 3600 * 1000),
+        );
+        store.set_local(
+            StateKey::UserField { client: client.clone(), field: "auth_at_ms".into() },
+            serde_json::json!(now),
+            Some(now + 24 * 3600 * 1000),
+        );
+        eprintln!(
+            "authorize {} on {}/{}: method={}",
+            client,
+            ap_cn,
+            iface.unwrap_or("-"),
+            auth_method
+        );
         // Identity bookkeeping on every new handshake. A PSK BSS has no
         // RADIUS identity: the user IS the STA MAC, and any stale identity
         // (from a previous association to a different BSS/SSID — different
@@ -5634,7 +5731,10 @@ pub fn handle_eapol(
         // controller-keyed BSS — the agent filters by its own BSS MACs).
         let mut r = report(true, "ptk derived and tk stored");
         if let Some(o) = r.as_object_mut() {
-            o.insert("authorize".into(), serde_json::json!([{ "mac": client }]));
+            o.insert(
+                "authorize".into(),
+                serde_json::json!([{ "mac": client, "method": auth_method }]),
+            );
         }
         // Controller-keyed BSS: we are the authenticator — deliver the GTK
         // in our own M3 (raw inject) and hand it to the agent for the
@@ -6599,6 +6699,15 @@ mod ft_controller_tests {
         let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        assert_eq!(r["authorize"][0]["method"], "11r", "{r}");
+        assert_eq!(
+            s.get(
+                &StateKey::UserField { client: mac_str(&CLIENT), field: "auth_method".into() },
+                now,
+            )
+            .and_then(|v| v.as_str().map(String::from)),
+            Some("11r".to_string())
+        );
         let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).expect("TK");
         assert_eq!(got.tk, tk);
         assert_eq!(got.aa, BSSID);
@@ -6817,6 +6926,15 @@ mod ft_controller_tests {
         let m2 = build_m2(2, u64::from_be_bytes(ek.replay), &snonce, &rsn, &kck);
         let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        assert_eq!(r["authorize"][0]["method"], "okc", "{r}");
+        assert_eq!(
+            s.get(
+                &StateKey::UserField { client: mac_str(&CLIENT), field: "auth_method".into() },
+                now,
+            )
+            .and_then(|v| v.as_str().map(String::from)),
+            Some("okc".to_string())
+        );
         let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).unwrap();
         assert_eq!(got.tk, ptk[32..48]);
     }

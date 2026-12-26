@@ -55,7 +55,7 @@ static const char *json_get_string(json_object *obj, const char *key);
 static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t tklen,
 			  char *suite, size_t suitelen, char *aa, size_t aalen);
 static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
-			  const char *suite, const char *aa);
+			  const char *suite, const char *aa, bool ft);
 static bool sta_uses_ft(const char *iface, const char *mac);
 static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm);
 static void report_sta_pmk(const char *iface, const char *mac);
@@ -160,18 +160,17 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 		const char *ifname = g_pending_assoc[i].ifname;
 		const char *mac = g_pending_assoc[i].mac;
 		bool tk_reported = false;
+		bool ft = false;
+		unsigned akm = 0;
 		if (ifname_is_keyed(ifname)) {
+			(void)sta_key_info(ifname, mac, &ft, &akm);
 			char tk[33], suite[8], aa[18];
 			if (query_sta_key(ifname, mac, tk, sizeof(tk), suite,
 					  sizeof(suite), aa, sizeof(aa))) {
-				post_keyed_tk(ifname, mac, tk, suite, aa);
+				post_keyed_tk(ifname, mac, tk, suite, aa, ft);
 				tk_reported = true;
 			}
 		}
-		bool ft = false;
-		unsigned akm = 0;
-		if (ifname_is_keyed(ifname))
-			(void)sta_key_info(ifname, mac, &ft, &akm);
 		post_assoc(ifname, mac, tk_reported, true, true, ft, akm);
 		if (ifname_is_sae(ifname))
 			report_sta_pmk(ifname, mac);
@@ -679,9 +678,10 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			 * target-BSS TK; hand it to the controller first. */
 			if (ifname_is_keyed(ifname)) {
 				char tk[33], suite[8], aa[18];
+				bool ft = sta_uses_ft(ifname, addr);
 				if (query_sta_key(ifname, addr, tk, sizeof(tk), suite,
 						  sizeof(suite), aa, sizeof(aa)))
-					post_keyed_tk(ifname, addr, tk, suite, aa);
+					post_keyed_tk(ifname, addr, tk, suite, aa, ft);
 			}
 			post_assoc(ifname, addr, true, true, false, false, 0);
 		}
@@ -2226,14 +2226,14 @@ static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t t
 }
 
 static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
-			  const char *suite, const char *aa)
+			  const char *suite, const char *aa, bool ft)
 {
 	if (!ifname || !safe_ft_token(ifname) || !mac || !tk || !suite || !aa)
 		return;
-	char body[320];
+	char body[360];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"tk\":\"%s\",\"suite\":\"%s\",\"aa\":\"%s\"}",
-			 mac, ifname, tk, suite, aa);
+			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"tk\":\"%s\",\"suite\":\"%s\",\"aa\":\"%s\",\"ft\":%s}",
+			 mac, ifname, tk, suite, aa, ft ? "true" : "false");
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int c = 0; c < g_cfg.controller_count; c++) {

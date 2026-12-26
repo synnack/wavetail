@@ -681,6 +681,15 @@ pub fn capture_pmk_from_accept(
             Some(now_ms() + 7 * 24 * 3600 * 1000),
         );
     }
+    // Mark that a full RADIUS/EAP authentication just completed for this
+    // client. The 4-way-handshake verifier compares this timestamp with the
+    // current M1 to distinguish full EAP from cached-PMKSA OKC.
+    let accept_now = now_ms();
+    store.set_local(
+        StateKey::UserField { client: client_key.clone(), field: "eap_auth_at".into() },
+        json!(accept_now),
+        Some(accept_now + 24 * 3600 * 1000),
+    );
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
     store.set_local(

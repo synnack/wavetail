@@ -683,6 +683,16 @@ async function renderSta(mac) {
       mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: u.band,
       vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
+      auth_method: u.auth_method,
+      dhcpv4_start_delay_ms: u.dhcpv4_start_delay_ms,
+      dhcpv4_done_delay_ms: u.dhcpv4_done_delay_ms,
+      dhcpv4_handshake_ms: u.dhcpv4_handshake_ms,
+      dhcpv6_start_delay_ms: u.dhcpv6_start_delay_ms,
+      dhcpv6_done_delay_ms: u.dhcpv6_done_delay_ms,
+      dhcpv6_handshake_ms: u.dhcpv6_handshake_ms,
+      rs_delay_ms: u.rs_delay_ms,
+      rs_to_ra_ms: u.rs_to_ra_ms,
+      trouble: (u.trouble && u.trouble.length) ? u.trouble.join(', ') : null,
     }).forEach(([k, v]) => {
       const td = mk('td');
       if (k === 'ap' && v) td.appendChild(mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': v }, v));

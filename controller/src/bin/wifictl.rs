@@ -865,6 +865,7 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
 fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     let mut headers: Vec<String> = vec![
         "STA", "USER", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
+        "DHCPv4s", "DHCPv4c", "DHCPv6s", "DHCPv6c", "RSms", "AUTH", "TROUBLE",
     ]
     .into_iter()
     .map(String::from)
@@ -888,6 +889,17 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
             s("owner").unwrap_or_else(|| "-".into()),
             n("ipv4_ms").unwrap_or_else(|| "-".into()),
             n("ipv6_ms").unwrap_or_else(|| "-".into()),
+            n("dhcpv4_start_delay_ms").unwrap_or_else(|| "-".into()),
+            n("dhcpv4_done_delay_ms").unwrap_or_else(|| "-".into()),
+            n("dhcpv6_start_delay_ms").unwrap_or_else(|| "-".into()),
+            n("dhcpv6_done_delay_ms").unwrap_or_else(|| "-".into()),
+            n("rs_delay_ms").unwrap_or_else(|| "-".into()),
+            s("auth_method").unwrap_or_else(|| "-".into()),
+            u.get("trouble")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".into()),
         ];
         if include_tk {
             row.push(s("tk").unwrap_or_else(|| "-".into()));
@@ -2426,6 +2438,13 @@ ap "ap1" {
             "owner": "controller0",
             "ipv4_ms": 250,
             "ipv6_ms": 600,
+            "dhcpv4_start_delay_ms": 40,
+            "dhcpv4_done_delay_ms": 120,
+            "dhcpv6_start_delay_ms": 50,
+            "dhcpv6_done_delay_ms": 180,
+            "rs_delay_ms": 75,
+            "auth_method": "okc",
+            "trouble": ["dhcpv4_retries"],
             "tk": "aabbccddeeff00112233445566778899"
         })];
         let hidden = render_users_table(&users, false);
@@ -2437,6 +2456,9 @@ ap "ap1" {
         assert!(hidden.contains("102"), "{hidden}");
         assert!(hidden.contains("10.0.100.10"), "{hidden}");
         assert!(hidden.contains("250"), "{hidden}");
+        assert!(hidden.contains("okc"), "{hidden}");
+        assert!(hidden.contains("dhcpv4_retries"), "{hidden}");
+        assert!(hidden.contains("DHCPv4s"), "{hidden}");
         assert!(!hidden.contains("aabbccddeeff"), "{hidden}");
         let shown = render_users_table(&users, true);
         assert!(shown.contains("TK"), "{shown}");
