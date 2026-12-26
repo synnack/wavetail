@@ -156,7 +156,10 @@ fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
     }
 }
 
-/// Per-iface htmode of an AP, from its resolved profiles.
+/// Per-iface htmode of an AP, from its resolved profiles. Keyed by the
+/// profile's `ifname` (the BSS netdev, e.g. "w5v100") — that is the name
+/// the agent's BSS inventory reports, NOT the profile map key (the UCI
+/// iface, e.g. "wifictl_5g_100").
 fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let prefix = format!("ap:{ap}");
@@ -165,9 +168,14 @@ fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> 
         if c != &prefix {
             continue;
         }
-        if let Some(iface) = field.strip_prefix("profile:") {
+        if field.starts_with("profile:") {
             if let Some(h) = u.value.get("htmode").and_then(|v| v.as_str()) {
-                out.insert(iface.to_string(), h.to_string());
+                let key = u
+                    .value
+                    .get("ifname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(field.strip_prefix("profile:").unwrap_or(""));
+                out.insert(key.to_string(), h.to_string());
             }
         }
     }
@@ -419,6 +427,22 @@ mod tests {
         z.insert("1".to_string(), 3.0);
         z.insert("9".to_string(), 30.0);
         (pos, z)
+    }
+
+    #[test]
+    fn htmode_lookup_keys_by_netdev_not_profile_name() {
+        // The inventory reports the BSS netdev (w5v100); the profile state is
+        // keyed by the UCI iface (wifictl_5g_100). The neighbor report must
+        // bridge the two via the profile's `ifname` value.
+        let store = StateStore::new("ht");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_5g_100".into() },
+            serde_json::json!({"ifname": "w5v100", "htmode": "HE80"}),
+            None,
+        );
+        let hm = ap_htmodes(&store, "ap1", crate::now_ms());
+        assert_eq!(hm.get("w5v100").map(String::as_str), Some("HE80"));
+        assert!(!hm.contains_key("wifictl_5g_100"), "UCI iface key must not leak");
     }
 
     #[test]

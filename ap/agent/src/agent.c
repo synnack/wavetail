@@ -44,6 +44,7 @@
 #include "beacon_policy.h"
 #include "beacon_obs.h"
 #include "steer.h"
+#include "iface_cache.h"
 #include "poll_sched.h"
 #include "bfd_timer.h"
 #include "ops_probe.h"
@@ -479,15 +480,6 @@ struct config {
 	int report_timeout_s;
 	int strikes;
 	int blacklist_s;
-};
-
-struct iface_entry {
-	uint32_t id;
-	char name[64];
-	char bssid[32];
-	char ssid[64];
-	uint32_t op_class;
-	uint32_t channel;
 };
 
 struct client_state {
@@ -2523,7 +2515,8 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	int vlan = ifname_vlan(ifname);
 	if (vlan < 0)
 		return;
-	const char *band = !strncmp(ifname, "w5", 2) ? "5g" : "2g";
+	const char *band = !strncmp(ifname, "w6", 2) ? "6g"
+			: !strncmp(ifname, "w5", 2) ? "5g" : "2g";
 	char ft_field[64] = "";
 	if (new_assoc && ifname_is_keyed(ifname)) {
 		if (akm)
@@ -4276,6 +4269,11 @@ static void maybe_report_bss_inventory(void)
 	uint64_t h = fnv1a(body);
 	static uint64_t last_sent_hash;
 	static bool sent_once;
+	/* Only ever replace the controller's map with a COMPLETE snapshot:
+	 * a partial body (some ifaces not re-polled yet) would wipe the
+	 * neighbor/steer/channel data the previous full report provided. */
+	if (sent_once && !iface_cache_complete(g_ifaces, g_iface_count))
+		return;
 	if (sent_once && h == last_sent_hash)
 		return;
 	for (int c = 0; c < g_cfg.controller_count; c++) {
@@ -4681,9 +4679,13 @@ static void poll_clients(void)
 		struct lookup_ctx lc = {0};
 		if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
 			return;
-		g_iface_count = lc.count;
-		for (int i = 0; i < lc.count; i++)
-			g_ifaces[i] = lc.ifaces[i];
+		/* The lookup callback only knows id+name (it memsets the rest).
+		 * Merge by name so the cached BSS identity (bssid/ssid/
+		 * op_class/channel — read by the inventory report, the steer
+		 * path and the controller's channel fill) survives the 30s
+		 * refresh instead of being wiped and re-filled one iface per
+		 * 500ms tick. */
+		iface_cache_merge(g_ifaces, &g_iface_count, lc.ifaces, lc.count);
 		prune_clients(time(NULL));
 	}
 	int i = poll_sched_next(&sched, g_iface_count);
