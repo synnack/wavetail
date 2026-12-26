@@ -2127,6 +2127,30 @@ pub fn build_downlink_frame(
     build_downlink_frame_qos(tk, pn, bssid, sta, src, dst, 0, 0, payload)
 }
 
+/// Build an unprotected downlink QoS data frame for an open BSS. Same
+/// header layout as the protected builder, without a CCMP/GCMP header/MIC.
+pub fn build_downlink_frame_open_qos(
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    src: &[u8; 6],
+    sc: u16,
+    tid: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let fc: u16 = 0x0288; // FromDS, QoS data, unprotected
+    let mut frame = Vec::with_capacity(26 + 8 + payload.len());
+    frame.extend_from_slice(&fc.to_le_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(sta);
+    frame.extend_from_slice(bssid);
+    frame.extend_from_slice(src);
+    frame.extend_from_slice(&sc.to_le_bytes());
+    frame.extend_from_slice(&[tid & 0x0f, 0]);
+    frame.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
 /// Like [`build_downlink_frame`], with an explicit sequence-control field
 /// and QoS TID. The controller owns both the PN and the sequence number for
 /// split-MAC downlink frames so the CCMP AAD matches what the client sees.
@@ -2899,34 +2923,38 @@ pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
 /// FT AKM, in the same order OpenWrt's hostapd config generator emits them.
 pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8> {
     use crate::ft_keys::*;
-    let sae_or_wpa3 = enc.contains("sae") || enc.contains("wpa3");
+    if crate::encryption::is_open(enc) {
+        return Vec::new();
+    }
+    let dual_pairwise = crate::encryption::ccmp_gcmp_pairwise(enc);
+    let ft_ok = ft && crate::encryption::supports_ft(enc);
     let mut akms = Vec::new();
-    if enc.contains("sae") && enc.contains("mixed") {
+    if crate::encryption::is_sae(enc) && enc.to_ascii_lowercase().contains("mixed") {
         akms.push(AKM_SAE);
-        if ft {
+        if ft_ok {
             akms.push(AKM_FT_SAE);
         }
         akms.push(AKM_PSK);
         akms.push(AKM_PSK_SHA256);
-        if ft {
+        if ft_ok {
             akms.push(AKM_FT_PSK);
         }
-    } else if enc.contains("wpa3-mixed") {
+    } else if crate::encryption::is_mixed_enterprise(enc) {
         akms.push(AKM_8021X_SHA256);
-        if ft {
+        if ft_ok {
             akms.push(AKM_FT_8021X);
         }
         akms.push(AKM_8021X);
     } else {
         akms.push(base_akm_selector(enc));
-        if ft {
+        if ft_ok {
             akms.push(ft_akm_selector(enc));
         }
     }
     let mut payload = Vec::new();
     payload.extend_from_slice(&[0x01, 0x00]); // RSN version
     payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // group CCMP
-    if sae_or_wpa3 {
+    if dual_pairwise {
         payload.extend_from_slice(&[0x02, 0x00]); // pairwise count 2
         payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // CCMP
         payload.extend_from_slice(&[0x00, 0x0f, 0xac, 0x08]); // GCMP
@@ -2938,7 +2966,7 @@ pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8
     for a in akms {
         payload.extend_from_slice(&[0x00, 0x0f, 0xac, a]);
     }
-    if sae_or_wpa3 {
+    if dual_pairwise {
         payload.extend_from_slice(&[0xcc, 0x00]); // WMM/PTKSA + MFPC|MFPR
     } else {
         payload.extend_from_slice(&[0x0c, 0x00]); // WMM/PTKSA
@@ -3087,6 +3115,29 @@ pub fn build_eapol_m3(
     replay_counter: u64,
     descriptor_ver: u8,
 ) -> Result<Vec<u8>, String> {
+    build_eapol_m3_mic(
+        client, bssid, anonce, kck, kek, rsn_ie, gtk, key_index, extra_kdes,
+        replay_counter, descriptor_ver, false,
+    )
+}
+
+/// Same as [`build_eapol_m3`] with an explicit OWE MIC choice: OWE uses
+/// descriptor version 0 with HMAC-SHA256-128 instead of AES-128-CMAC.
+#[allow(clippy::too_many_arguments)]
+pub fn build_eapol_m3_mic(
+    client: &[u8; 6],
+    bssid: &[u8; 6],
+    anonce: &[u8; 32],
+    kck: &[u8; 16],
+    kek: &[u8; 16],
+    rsn_ie: &[u8],
+    gtk: &[u8],
+    key_index: u8,
+    extra_kdes: &[u8],
+    replay_counter: u64,
+    descriptor_ver: u8,
+    owe_mic: bool,
+) -> Result<Vec<u8>, String> {
     let mut kdes = rsn_ie.to_vec();
     kdes.extend_from_slice(&gtk_kde(gtk, key_index, false));
     kdes.extend_from_slice(extra_kdes);
@@ -3109,8 +3160,14 @@ pub fn build_eapol_m3(
     );
     // MIC algorithm follows the key descriptor version: version 2 is
     // HMAC-SHA1; version 3 (WPA3/FT-EAP/FT-PSK) and version 0 for SAE/FT-SAE
-    // use AES-128-CMAC.
-    let mic = if descriptor_ver == 3 || descriptor_ver == 0 {
+    // use AES-128-CMAC; OWE descriptor version 0 uses HMAC-SHA256-128.
+    let mic = if owe_mic {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, kck);
+        let tag = ring::hmac::sign(&key, &out[14..]);
+        let mut mic = [0u8; 16];
+        mic.copy_from_slice(&tag.as_ref()[..16]);
+        mic
+    } else if descriptor_ver == 3 || descriptor_ver == 0 {
         aes_cmac(kck, &out[14..])
     } else {
         eapol_mic(kck, &out[14..])
@@ -3283,8 +3340,12 @@ pub fn handle_assoc_keyed(
     let client_s = mac_str(client);
     let bssid_s = mac_str(&bssid);
     let (ssid, psk, enc) = find_ap_profile(store, ap_cn, Some(iface), now)?;
-    let is_psk = enc.contains("psk") && !enc.contains("eap");
-    let is_sae = enc.contains("sae");
+    if crate::encryption::is_open(&enc) {
+        return None; // open BSS: no 4-way handshake or M1
+    }
+    let is_psk = crate::encryption::is_psk(&enc);
+    let is_sae = crate::encryption::is_sae(&enc);
+    let is_owe = crate::encryption::is_owe(&enc);
     let assoc_ft = store
         .get(
             &StateKey::UserField { client: client_s.clone(), field: "assoc_ft".into() },
@@ -3294,8 +3355,9 @@ pub fn handle_assoc_keyed(
         .unwrap_or(false);
     let pmk: [u8; 32] = if is_psk {
         pmk_from_psk(&psk, &ssid)
-    } else if is_sae {
-        // SAE PMK is reported by the agent after hostapd completes SAE auth.
+    } else if is_sae || is_owe {
+        // SAE/OWE PMK is reported by the agent after hostapd completes the
+        // SAE authentication or OWE Diffie-Hellman exchange.
         match lookup_radius_pmk(store, &client_s, &ssid, now) {
             Some(p) => p,
             None => return None,
@@ -3322,7 +3384,7 @@ pub fn handle_assoc_keyed(
     // starting EAP. Clients without a cached PMKSA ignore M1 and fall back to
     // EAPOL-Start/full EAP. FT clients use the FT protocol in M2/M3 and do
     // not expect an OKC PMKID in M1.
-    let okc_pmkid = if !is_psk && !is_sae && !assoc_ft {
+    let okc_pmkid = if !is_psk && !is_sae && !is_owe && !assoc_ft {
         let akmp = if assoc_akm != 0 {
             if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256 != 0 {
                 crate::ft_keys::WPA_KEY_MGMT_IEEE8021X_SHA256
@@ -3432,6 +3494,11 @@ pub fn store_tk(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
         value,
         Some(crate::now_ms() + 24 * 3600 * 1000),
+    );
+    store.set_local(
+        StateKey::UserField { client: client.to_string(), field: "open_bss".into() },
+        serde_json::Value::Null,
+        Some(crate::now_ms()),
     );
 }
 
@@ -4945,9 +5012,15 @@ pub fn handle_eapol(
         let pmk: [u8; 32] = if let Some((ssid, psk, enc)) = &ssid_and_psk {
             // PSK profiles must derive the PMK from their own passphrase;
             // never reuse a stale RADIUS PMK captured for another SSID on
-            // the same client MAC. EAP profiles use the RADIUS MSK/PMK.
-            if enc.contains("psk") && !enc.contains("eap") {
+            // the same client MAC. EAP/SAE/OWE profiles use the captured or
+            // agent-reported PMK.
+            if crate::encryption::is_psk(enc) {
                 pmk_from_psk(psk, ssid)
+            } else if crate::encryption::is_sae(enc) || crate::encryption::is_owe(enc) {
+                match lookup_radius_pmk(store, &client, ssid, now) {
+                    Some(pmk) => pmk,
+                    None => return Err("no PMK reported for client".into()),
+                }
             } else {
                 match lookup_radius_pmk(store, &client, ssid, now) {
                     Some(pmk) => pmk,
@@ -5047,14 +5120,18 @@ pub fn handle_eapol(
         }
         // Key descriptor version 3 (AES-128-CMAC / KDF-SHA256) is used by
         // WPA3 and WPA2-SHA256 AKMs; WPA2 enterprise uses version 2
-        // (HMAC-SHA1). Version 0 (AKM-defined) with SAE/FT-SAE also uses
-        // AES-CMAC. Prefer the per-frame descriptor version over the profile
-        // string so mixed WPA2/WPA3 BSSes work for both clients.
-        let sae_akm = enc.contains("sae") || ft_ctx.is_some();
+        // (HMAC-SHA1). Version 0 (AKM-defined) is used by SAE/FT-SAE
+        // (AES-CMAC MIC) and OWE (HMAC-SHA256 MIC). Prefer the per-frame
+        // descriptor version over the profile string so mixed WPA2/WPA3
+        // BSSes work for both clients.
+        let is_sae_profile = crate::encryption::is_sae(&enc);
+        let is_owe_profile = crate::encryption::is_owe(&enc);
+        let sae_akm = is_sae_profile || ft_ctx.is_some();
         let sha256_akm = ver == 3
+            || is_sae_profile
+            || is_owe_profile
             || (ver == 0 && sae_akm)
-            || enc.contains("sae")
-            || (ver != 2 && (enc.contains("wpa3") || enc.contains("sha256")));
+            || (ver != 2 && (crate::encryption::is_wpa3(&enc) || enc.to_ascii_lowercase().contains("sha256")));
         let ptk = if let Some(ptk) = ft_ptk {
             ptk
         } else if sha256_akm {
@@ -5063,7 +5140,9 @@ pub fn handle_eapol(
             derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
         };
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let mic_verified = if ver == 3 || (ver == 0 && (enc.contains("sae") || ft_ctx.is_some())) {
+        let mic_verified = if is_owe_profile && ver == 0 {
+            verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+        } else if ver == 3 || (ver == 0 && (is_sae_profile || ft_ctx.is_some())) {
             verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
         } else if sha256_akm {
             verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
@@ -5079,7 +5158,7 @@ pub fn handle_eapol(
         let suite = eapol_pairwise_suite(frame).unwrap_or_else(|| {
             if ssid_and_psk
                 .as_ref()
-                .map(|(_, _, enc)| enc.contains("sae"))
+                .map(|(_, _, enc)| crate::encryption::is_sae(enc))
                 .unwrap_or(false)
             {
                 "gcmp"
@@ -5096,7 +5175,7 @@ pub fn handle_eapol(
         // itself doesn't change it.
         let is_psk = ssid_and_psk
             .as_ref()
-            .map(|(_, _, enc)| enc.contains("psk") && !enc.contains("eap"))
+            .map(|(_, _, enc)| crate::encryption::is_psk(enc))
             .unwrap_or(false);
         if is_psk {
             store.set_local(
@@ -5263,7 +5342,7 @@ pub fn handle_eapol(
                 ft_ctx.is_some(),
                 ft_ctx.as_ref().map(|c| &c.pmk_r1_name),
             );
-            if enc.contains("sae") {
+            if crate::encryption::is_sae(&enc) {
                 // OpenWrt enables SAE H2E (sae_pwe=2) on SAE BSSes, so hostapd
                 // advertises RSNXE with the SAE-H2E capability in beacons and
                 // M3. Supplicants reject M3 if RSNXE differs from the beacon.
@@ -5273,8 +5352,8 @@ pub fn handle_eapol(
                 rsn_ie.extend_from_slice(&crate::ft_keys::mdie(&ctx.md));
             }
             // hostapd only includes the IGTK KDE when PMF is negotiated
-            // (the agent sets ieee80211w=2 for wpa3/sae profiles).
-            let mut extra = if enc.contains("sae") || enc.contains("wpa3") {
+            // (the agent sets ieee80211w=2 for wpa3/sae/owe profiles).
+            let mut extra = if crate::encryption::pmf_required(&enc) {
                 igtk_kde(&igtk, 0, &ipn)
             } else {
                 Vec::new()
@@ -5289,8 +5368,9 @@ pub fn handle_eapol(
                 extra.extend_from_slice(&crate::ft_keys::tie(1, 20_000));
                 extra.extend_from_slice(&crate::ft_keys::tie(2, 10_000));
             }
-            if let Ok(m3) = build_eapol_m3(
-                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc, ver as u8,
+            if let Ok(m3) = build_eapol_m3_mic(
+                src, &bssid_mac(&bssid), &anonce, &kck, &kek, &rsn_ie, &gtk, kid, &extra, rc,
+                ver as u8, crate::encryption::is_owe(&enc),
             ) {
                 crate::dataplane::send_raw_client_frame(eapol_eth_to_80211(&m3));
             }
@@ -6226,6 +6306,105 @@ mod ft_controller_tests {
         assert_eq!(&ftie[92..95], &[3, 12, b'w']);
         let tie = crate::ft_keys::tie(1, 20_000);
         assert_eq!(tie, vec![56, 5, 1, 0x20, 0x4e, 0, 0]);
+    }
+
+    #[test]
+    fn keyed_enhanced_open_uses_owe_akm_and_hmac_sha256() {
+        let rsn = keyed_rsn_ie_for("enhanced-open", false, None);
+        let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
+        assert_eq!(info.akms, vec![18], "OWE AKM selector");
+        assert_eq!(rsn[2..8], [0x01, 0x00, 0x00, 0x0f, 0xac, 0x04]);
+        // pairwise count 2: CCMP + GCMP; RSN caps MFPC|MFPR.
+        assert_eq!(&rsn[8..10], &[0x02, 0x00]);
+        assert_eq!(&rsn[rsn.len() - 2..], &[0xcc, 0x00]);
+        // Open BSS has no RSN IE and no keyed 4-way handshake.
+        assert!(keyed_rsn_ie_for("open", false, None).is_empty());
+
+        let s = setup("enhanced-open", true, false, "");
+        let now = crate::now_ms();
+        assert!(handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).is_none(),
+                "OWE waits for hostapd's PMK report");
+        let pmk = [0x66u8; 32];
+        s.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+            serde_json::json!({"pmk": hex(&pmk), "msk": ""}),
+            None,
+        );
+        let m1_raw = handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).expect("M1");
+        let m1 = &m1_raw[32..];
+        let ek = EapolKey::parse(m1).unwrap();
+        assert_eq!((ek.key_info & 7) as u8, 0, "OWE descriptor version 0");
+        assert!(eapol_key_data(m1).unwrap().is_empty(), "no OKC PMKID in OWE M1");
+
+        let snonce = [0x22u8; 32];
+        let ptk = derive_ptk_sha256(&pmk, &BSSID, &CLIENT, &ek.nonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
+        // Client OWE RSN IE: CCMP+GCMP, OWE AKM, MFPC|MFPR.
+        let mut p = vec![
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, // version + group CCMP
+            0x02, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x00, 0x0f, 0xac, 0x08,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 18, // OWE
+            0xcc, 0x00,
+        ];
+        let mut rsn = vec![0x30, p.len() as u8];
+        rsn.append(&mut p);
+        let mut eth = build_eapol_key(
+            0x0008 | 0x0100 | 0,
+            16,
+            u64::from_be_bytes(ek.replay),
+            &snonce,
+            &rsn,
+            None,
+            &BSSID,
+            &CLIENT,
+        );
+        let eapol = &mut eth[14..];
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &kck);
+        let tag = ring::hmac::sign(&key, eapol);
+        eapol[81..97].copy_from_slice(&tag.as_ref()[..16]);
+        let m2 = eth[14..].to_vec();
+        let _ = crate::dataplane::take_test_raw_frames();
+        let r = handle_eapol(&s, AP, &CLIENT, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        let got = crate::splitmac::lookup_tk(&s, &mac_str(&CLIENT), now).expect("TK");
+        assert_eq!(got.tk, ptk[32..48]);
+
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "one OWE M3 injected");
+        let m3 = &frames[0][32..];
+        let ek3 = EapolKey::parse(m3).unwrap();
+        assert_eq!((ek3.key_info & 7) as u8, 0, "OWE M3 descriptor version 0");
+        let tag3 = ring::hmac::sign(&key, &ek3.frame_mic_zeroed);
+        assert_eq!(&ek3.mic, &tag3.as_ref()[..16], "OWE M3 uses HMAC-SHA256 MIC");
+        let plain = aes_key_unwrap(&kek, eapol_key_data(m3).unwrap()).unwrap();
+        let rsn_m3 = crate::ft_keys::find_ie(&plain, 48).unwrap();
+        let info = crate::ft_keys::parse_rsn_ie(rsn_m3).unwrap();
+        assert_eq!(info.akms, vec![18]);
+        assert!(plain.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 0x09]),
+                "PMF requires an IGTK KDE in M3");
+
+        // Wrong OWE MIC must be rejected.
+        let s2 = setup("enhanced-open", true, false, "");
+        s2.set_local(
+            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+            serde_json::json!({"pmk": hex(&pmk)}),
+            None,
+        );
+        let _ = handle_assoc_keyed(&s2, AP, &CLIENT, IFACE, now).unwrap();
+        let mut bad = m2.clone();
+        bad[81..97].fill(0x5a);
+        let r = handle_eapol(&s2, AP, &CLIENT, &BSSID, &bad, Some(IFACE)).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(crate::splitmac::lookup_tk(&s2, &mac_str(&CLIENT), now).is_none());
+    }
+
+    #[test]
+    fn open_profile_has_no_keyed_m1() {
+        let s = setup("open", true, false, "");
+        let now = crate::now_ms();
+        assert!(handle_assoc_keyed(&s, AP, &CLIENT, IFACE, now).is_none());
     }
 
     #[test]

@@ -405,7 +405,7 @@ pub fn ft_peer_config(
     at: u64,
 ) -> Option<serde_json::Value> {
     let profile = find_profile(store, ap_cn, iface, at)?;
-    if !profile.ft {
+    if !profile.ft || !crate::encryption::supports_ft(&profile.encryption) {
         return None;
     }
     let md = mobility_domain_hex(&profile.ssid);

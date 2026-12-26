@@ -268,7 +268,7 @@ fn send_wire_for_client(
     shared: &Shared,
     tx_fd: RawFd,
     client: &[u8; 6],
-    entry: &splitmac::TkEntry,
+    aa: &[u8; 6],
     raw: &[u8],
 ) {
     let active = match shared.active_ifaces.read() {
@@ -282,7 +282,7 @@ fn send_wire_for_client(
         Ok(m) => m,
         Err(_) => return,
     };
-    let wire = splitmac::wrap_raw_80211(raw, &entry.aa);
+    let wire = splitmac::wrap_raw_80211(raw, aa);
     for idx in target_ifindices(client, &client_ifaces, &active) {
         send_wire(tx_fd, idx, &wire);
     }
@@ -302,9 +302,29 @@ fn send_downlink_single(
     match splitmac::encrypt_downlink_for_client(entry, client, eth, pn, sc, 0) {
         Ok(raw) => {
             octets_add(client, false, eth.len());
-            send_wire_for_client(shared, tx_fd, client, entry, &raw)
+            send_wire_for_client(shared, tx_fd, client, &entry.aa, &raw)
         }
         Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
+    }
+}
+
+fn send_downlink_open(
+    shared: &Shared,
+    tx_fd: RawFd,
+    tx_state: &mut HashMap<[u8; 6], ClientTx>,
+    client: &[u8; 6],
+    open: &splitmac::OpenEntry,
+    eth: &[u8],
+) {
+    let now = crate::now_ms();
+    let st = tx_state.entry(*client).or_default();
+    let (sc, _pn) = st.next("open", now);
+    match splitmac::encrypt_downlink_open(&open.bssid, client, eth, sc, 0) {
+        Ok(raw) => {
+            octets_add(client, false, eth.len());
+            send_wire_for_client(shared, tx_fd, client, &open.bssid, &raw)
+        }
+        Err(e) => log_err(shared, format_args!("downlink open build failed: {e}")),
     }
 }
 
@@ -328,7 +348,7 @@ fn send_downlink_amsdu(
     let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
     match splitmac::encrypt_downlink_amsdu_for_entry(entry, &refs, pn, sc, 0) {
         Ok(raw) if raw.len() <= MAX_DOWNLINK_RAW => {
-            send_wire_for_client(shared, tx_fd, client, entry, &raw)
+            send_wire_for_client(shared, tx_fd, client, &entry.aa, &raw)
         }
         Ok(_) => {
             for eth in eths {
@@ -703,6 +723,58 @@ pub fn spawn(store: Arc<StateStore>) {
                         log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
                         continue;
                     };
+                    // Open BSS: unprotected uplink data frames are plaintext
+                    // 802.11 data; translate straight to Ethernet.
+                    if full.len() >= 24
+                        && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0
+                    {
+                        let cmac = splitmac::mac_str(&client_mac);
+                        if let Some(open) = splitmac::lookup_open(&shared.store, &cmac, now) {
+                            if full[4..10] == open.bssid {
+                                match splitmac::parse_unprotected_uplink(full) {
+                                    Ok((eths, client, _tid)) => {
+                                        let iface_changed = local_ifaces
+                                            .get(&client)
+                                            .map(|n| n.as_ref() != ifname.as_ref())
+                                            .unwrap_or(true);
+                                        if iface_changed {
+                                            if let Ok(mut map) = shared.client_ifaces.write() {
+                                                map.insert(client, ifname.to_string());
+                                            }
+                                            local_ifaces.insert(client, ifname.clone());
+                                        }
+                                        for eth in eths {
+                                            octets_add(&client, true, eth.len());
+                                            let w = unsafe {
+                                                libc::write(
+                                                    tap_fd,
+                                                    eth.as_ptr() as *const libc::c_void,
+                                                    eth.len(),
+                                                )
+                                            };
+                                            if w < 0 {
+                                                log_err(
+                                                    &shared,
+                                                    format_args!(
+                                                        "tap write failed: {}",
+                                                        std::io::Error::last_os_error()
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        log_err(
+                                            &shared,
+                                            format_args!("open uplink parse failed: {e}"),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let tk_seq = shared.store.tk_mutation_seq();
                     let mut entry = match tk_cache.get(&client_mac) {
                         Some((e, s)) if *s == tk_seq => e.clone(),
@@ -862,6 +934,15 @@ pub fn spawn(store: Arc<StateStore>) {
                                     &shared, tx_fd, &mut tx_state, &client, &entry, &frame,
                                 );
                             }
+                            for (client_s, open) in splitmac::list_open(&shared.store, now) {
+                                if splitmac::lookup_tk(&shared.store, &client_s, now).is_some() {
+                                    continue;
+                                }
+                                let client = splitmac::parse_mac(&client_s).unwrap_or([0u8; 6]);
+                                send_downlink_open(
+                                    &shared, tx_fd, &mut tx_state, &client, &open, &frame,
+                                );
+                            }
                             continue;
                         }
                         let tk_seq = shared.store.tk_mutation_seq();
@@ -881,6 +962,17 @@ pub fn spawn(store: Arc<StateStore>) {
                                     }
                                     None => {
                                         tk_cache.remove(&dst);
+                                        if let Some(open) =
+                                            splitmac::lookup_open(&shared.store, &cmac, now)
+                                        {
+                                            flush_downlink_agg(
+                                                &shared, tx_fd, &mut tx_state, &mut agg,
+                                            );
+                                            send_downlink_open(
+                                                &shared, tx_fd, &mut tx_state, &dst, &open,
+                                                &frame,
+                                            );
+                                        }
                                         continue;
                                     }
                                 }

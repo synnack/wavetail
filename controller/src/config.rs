@@ -270,6 +270,13 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if profile.encryption.is_empty() {
             return Err(format!("ssid-profile '{name}': encryption must not be empty"));
         }
+        if crate::encryption::canonical(&profile.encryption).is_none() {
+            return Err(format!(
+                "ssid-profile '{name}': unknown encryption '{}' (expected one of: {})",
+                profile.encryption,
+                crate::encryption::MODES.join(", ")
+            ));
+        }
         if !allowed_modes.contains(&profile.tunnel_mode.as_str()) {
             return Err(format!("ssid-profile '{name}': unknown tunnel_mode '{}'", profile.tunnel_mode));
         }

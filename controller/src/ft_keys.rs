@@ -17,6 +17,7 @@ pub const WPA_KEY_MGMT_IEEE8021X_SHA256: u32 = 1 << 7;
 pub const WPA_KEY_MGMT_PSK_SHA256: u32 = 1 << 8;
 pub const WPA_KEY_MGMT_SAE: u32 = 1 << 10;
 pub const WPA_KEY_MGMT_FT_SAE: u32 = 1 << 11;
+pub const WPA_KEY_MGMT_OWE: u32 = 1 << 22;
 
 pub const AKM_8021X: u8 = 1;
 pub const AKM_PSK: u8 = 2;
@@ -26,6 +27,7 @@ pub const AKM_8021X_SHA256: u8 = 5;
 pub const AKM_PSK_SHA256: u8 = 6;
 pub const AKM_SAE: u8 = 8;
 pub const AKM_FT_SAE: u8 = 9;
+pub const AKM_OWE: u8 = 18;
 pub const AKM_FT_8021X_SHA384: u8 = 13;
 pub const AKM_FT_PSK_SHA384: u8 = 19;
 pub const AKM_FT_SAE_EXT_KEY: u8 = 25;
@@ -304,14 +306,14 @@ pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
             if sel == AKM_FT_SAE {
                 return 0;
             }
-        } else if enc.contains("sae") {
+        } else if crate::encryption::is_sae(enc) {
             return 0;
         }
         return 3;
     }
-    if enc.contains("sae") {
+    if crate::encryption::is_sae(enc) || crate::encryption::is_owe(enc) {
         0
-    } else if enc.contains("wpa3") {
+    } else if crate::encryption::is_wpa3(enc) {
         3
     } else {
         2
@@ -322,7 +324,7 @@ pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
 /// (authoritative for mixed WPA2/WPA3 profiles), falling back to the profile.
 pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
     if akm != 0 {
-        if akm & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | (1 << 26) | (1 << 27)) != 0 {
+        if akm & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | (1 << 26) | (1 << 27)) != 0 {
             return 0;
         }
         if akm & (WPA_KEY_MGMT_FT_IEEE8021X | WPA_KEY_MGMT_FT_PSK) != 0 {
@@ -340,11 +342,13 @@ pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
 
 /// Base RSN AKM selector for a profile (without the FT suite).
 pub fn base_akm_selector(enc: &str) -> u8 {
-    if enc.contains("sae") {
+    if crate::encryption::is_sae(enc) {
         AKM_SAE
-    } else if enc.contains("wpa3") {
+    } else if crate::encryption::is_owe(enc) {
+        AKM_OWE
+    } else if crate::encryption::is_enterprise(enc) && crate::encryption::is_wpa3(enc) {
         AKM_8021X_SHA256
-    } else if enc.contains("psk") && !enc.contains("eap") {
+    } else if crate::encryption::is_psk(enc) {
         AKM_PSK
     } else {
         AKM_8021X
@@ -353,9 +357,9 @@ pub fn base_akm_selector(enc: &str) -> u8 {
 
 /// FT AKM selector paired with the profile's base AKM.
 pub fn ft_akm_selector(enc: &str) -> u8 {
-    if enc.contains("sae") {
+    if crate::encryption::is_sae(enc) {
         AKM_FT_SAE
-    } else if enc.contains("psk") && !enc.contains("eap") {
+    } else if crate::encryption::is_psk(enc) {
         AKM_FT_PSK
     } else {
         AKM_FT_8021X

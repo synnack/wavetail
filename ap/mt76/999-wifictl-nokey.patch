@@ -370,7 +370,7 @@ index 04788db..e5139d1 100644
  	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
  	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
  	ieee80211_hw_set(hw, SUPPORTS_TX_FRAG);
-@@ -1220,6 +1226,338 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
+@@ -1220,6 +1226,331 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
  		mt7986_wmac_disable(dev);
  }
  
@@ -417,17 +417,10 @@ index 04788db..e5139d1 100644
 +	if (!ieee80211_is_data(hdr->frame_control))
 +		goto drop;
 +	if (!ieee80211_has_protected(hdr->frame_control)) {
-+		/* EAPoL (M1/M3) is plaintext by definition: accept unprotected
-+		 * EAPoL data frames for controller-keyed BSSes (RA = our
-+		 * keyed BSSID) alongside the protected data frames the nokey
-+		 * path carries. */
-+		const u8 *llc = (const u8 *)hdr +
-+			ieee80211_hdrlen(hdr->frame_control);
-+		bool eapol = skb->len >= (u32)((const u8 *)llc - (const u8 *)hdr) + 8 &&
-+			llc[0] == 0xaa && llc[1] == 0xaa && llc[2] == 0x03 &&
-+			llc[6] == 0x88 && llc[7] == 0x8e;
-+
-+		if (!eapol || !wifictl_bssid_is_keyed(hdr->addr2))
++		/* Unprotected data on a controller-keyed BSS: EAPoL (M1/M3)
++		 * and open-network data frames (RA = our keyed BSSID) are
++		 * injected raw by the controller. */
++		if (!wifictl_bssid_is_keyed(hdr->addr2))
 +			goto drop;
 +	}
 +

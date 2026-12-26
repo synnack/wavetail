@@ -135,7 +135,10 @@ const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
 const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 const TUNNEL_MODES: &[&str] = &["gre-raw-crypted", "gre-decrypted", "vxlan", "local-breakout"];
-const ENCRYPTION_MODES: &[&str] = &["psk2", "wpa2", "wpa3", "sae"];
+const ENCRYPTION_MODES: &[&str] = &[
+    "wpa2-psk", "wpa2-enterprise", "wpa3-enterprise", "wpa3-sae",
+    "open", "enhanced-open",
+];
 const UI_ROLES: &[&str] = &["viewer", "operator", "admin"];
 const API_KEY_ROLES: &[&str] = &["viewer", "operator"];
 const BOOL_VALUES: &[&str] = &["true", "false"];
@@ -393,10 +396,12 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
             _ => "Tunnel mode",
         },
         "encryption" => match opt {
-            "psk2" => "WPA2-Personal (PSK, CCMP)",
-            "wpa2" => "WPA2-Enterprise (802.1X, CCMP)",
-            "wpa3" => "WPA3-Enterprise (802.1X, CCMP/GCMP, PMF required)",
-            "sae" => "WPA3-Personal / SAE (CCMP/GCMP, PMF required)",
+            "wpa2-psk" => "WPA2-Personal (PSK, CCMP)",
+            "wpa2-enterprise" => "WPA2-Enterprise (802.1X, CCMP)",
+            "wpa3-enterprise" => "WPA3-Enterprise (802.1X, CCMP/GCMP, PMF required)",
+            "wpa3-sae" => "WPA3-Personal / SAE (CCMP/GCMP, PMF required)",
+            "open" => "Open / unencrypted (no WPA/RSN)",
+            "enhanced-open" => "Enhanced Open / OWE (encrypted public network, PMF required)",
             _ => "Wireless encryption mode",
         },
         "role" => match opt {
@@ -756,7 +761,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "ssid" => "SSID profile reference or SSID value",
-            "encryption" => "Wireless encryption mode (psk2, wpa2, sae, wpa3, ...)",
+            "encryption" => "Wireless encryption mode (wpa2-psk, wpa2-enterprise, wpa3-enterprise, wpa3-sae, open, enhanced-open)",
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
@@ -2527,7 +2532,16 @@ ap "ap1" {
         let (line, _) = complete_line("set ssid-profile p encryption wpa", &ctx);
         assert_eq!(line, "set ssid-profile p encryption wpa");
         let h = help_text("set ssid-profile p encryption", &ctx);
-        assert!(h.contains("psk2") && h.contains("wpa3") && h.contains("sae"), "{h}");
+        assert!(
+            h.contains("wpa2-psk")
+                && h.contains("wpa2-enterprise")
+                && h.contains("wpa3-enterprise")
+                && h.contains("wpa3-sae")
+                && h.contains("open")
+                && h.contains("enhanced-open"),
+            "{h}"
+        );
+        assert!(h.contains("OWE") && h.contains("unencrypted"), "{h}");
         let h = help_text("set vlan 100 subnet", &ctx);
         assert!(h.contains("Value for 'subnet'") && h.contains("VLAN subnet CIDR") && !h.contains("No further options"), "{h}");
     }

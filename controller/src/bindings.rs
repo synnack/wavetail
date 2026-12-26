@@ -706,11 +706,12 @@ fn controller_local_benchmarks_cover_hot_paths() {
 fn ap_wpa3_enterprise_offers_ccmp_and_gcmp() {
     let src = include_str!("../../ap/agent/src/agent.c");
     assert!(src.contains("return \"CCMP GCMP\""), "WPA3 must advertise CCMP+GCMP");
-    assert!(src.contains("strstr(encryption, \"wpa3\")"), "WPA3 pairwise selection missing");
+    assert!(src.contains("enc_is_wpa3(encryption) || enc_is_sae(encryption) || enc_is_owe(encryption)"),
+            "WPA3/SAE/OWE pairwise selection missing");
     assert!(src.contains("uci set wireless.%s.wpa_pairwise='%s'"), "agent must set wpa_pairwise");
     assert!(src.contains("return \"CCMP\""), "WPA2 must stay CCMP-only");
-    assert!(src.contains("(strstr(encryption, \"sae\") || strstr(encryption, \"wpa3\")) ? \"2\" : \"0\""),
-            "WPA3 enterprise must require PMF on the legacy profile path");
+    assert!(src.contains("(enc_is_sae(encryption) || enc_is_owe(encryption) ||\n\t\t\t    enc_is_wpa3(encryption)) ? \"2\" : \"0\""),
+            "WPA3/SAE/OWE must require PMF on the legacy profile path");
     assert!(src.contains("wifi reconf"), "agent must reconfigure wifi to apply pairwise changes");
     let ap_tasks = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(ap_tasks.contains("CCMP GCMP"), "wifi-scripts WPA3 enterprise pairwise patch missing");

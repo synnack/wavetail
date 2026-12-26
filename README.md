@@ -155,11 +155,9 @@ wifictl-mcp --url https://controller:7444 --key <secret> --ca /etc/wifictl/pki/c
 - **6 GHz / Wi-Fi 6E / Wi-Fi 7:** 6 GHz AP targets, RNR in Beacon/Probe
   Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
   are not yet implemented end-to-end.
-- **Captive portal and advanced client policy:** guest/captive portals, OWE
-  (enhanced open), PPSK, dynamic VLAN/role assignment, ACLs, QoS and
-  per-client rate limits. Open/unencrypted (none) SSIDs are likewise not yet
-  supported in the raw split-MAC path — the tunnel modes assume WPA2/WPA3
-  pairwise keys for the CCMP data path. Hotspot 2.0 / Passpoint (ANQP,
+- **Captive portal and advanced client policy:** guest/captive portals, PPSK,
+  dynamic VLAN/role assignment, ACLs, QoS and per-client rate limits.
+  Hotspot 2.0 / Passpoint (ANQP,
   interworking) is out of scope; the one
   802.11u behaviour we rely on — DGAF-style multicast restriction so clients
   do not drown in neighbour-network chatter — is already handled by the AP

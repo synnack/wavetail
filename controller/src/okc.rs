@@ -55,10 +55,14 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 /// Hostapd WPA_KEY_MGMT_* AKMP value for the profile's enterprise suite.
 pub fn akmp_for_encryption(enc: &str) -> u32 {
     use crate::ft_keys::*;
-    let e = enc.to_ascii_lowercase();
-    if e.contains("sae") {
+    if crate::encryption::is_sae(enc) {
         WPA_KEY_MGMT_SAE
-    } else if e.contains("wpa3") || e.contains("eap2") || e.contains("sha256") {
+    } else if crate::encryption::is_owe(enc) {
+        WPA_KEY_MGMT_OWE
+    } else if crate::encryption::is_wpa3(enc)
+        || enc.to_ascii_lowercase().contains("eap2")
+        || enc.to_ascii_lowercase().contains("sha256")
+    {
         WPA_KEY_MGMT_IEEE8021X_SHA256
     } else {
         WPA_KEY_MGMT_IEEE8021X
@@ -68,9 +72,9 @@ pub fn akmp_for_encryption(enc: &str) -> u32 {
 /// Hostapd AKMP bitmask for a keyed-FT PMKSA entry.
 pub fn akmp_for_keyed_ft(enc: &str) -> u32 {
     use crate::ft_keys::*;
-    if enc.contains("sae") {
+    if crate::encryption::is_sae(enc) {
         WPA_KEY_MGMT_FT_SAE
-    } else if enc.contains("psk") && !enc.contains("eap") {
+    } else if crate::encryption::is_psk(enc) {
         WPA_KEY_MGMT_FT_PSK
     } else {
         WPA_KEY_MGMT_FT_IEEE8021X
@@ -84,8 +88,7 @@ pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 
 }
 
 fn is_enterprise(enc: &str) -> bool {
-    let e = enc.to_ascii_lowercase();
-    e.contains("wpa2") || e.contains("wpa3") || e.contains("eap") || e.contains("wpa")
+    crate::encryption::is_enterprise(enc)
 }
 
 fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option<Vec<u8>> {
@@ -225,8 +228,7 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
             }
         }
     }
-    let e = enc.to_ascii_lowercase();
-    if e.contains("psk") && !e.contains("eap") && !e.contains("sae") {
+    if crate::encryption::is_psk(enc) {
         return Some(crate::ptk::pmk_from_psk(key, ssid).to_vec());
     }
     // EAP: FT XXKey is the second 256 bits of the MSK; fall back to PMK if

@@ -653,7 +653,10 @@ fn canonical_tunnel_mode(mode: &str) -> String {
 fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
-    let encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
+    let raw_encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
+    let encryption = crate::encryption::canonical(&raw_encryption)
+        .map(String::from)
+        .unwrap_or(raw_encryption);
     let tunnel_mode = canonical_tunnel_mode(
         &node_field_string(node, &["tunnel-mode"]).unwrap_or_default(),
     );
@@ -1818,7 +1821,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if effective_mode == "gre-raw-crypted" {
                 p.insert("controller_keyed".into(), serde_json::json!(true));
             }
-            if profile_cfg.ft {
+            if profile_cfg.ft && crate::encryption::supports_ft(&profile_cfg.encryption) {
                 p.insert("ft".into(), serde_json::json!(true));
             }
             if profile_cfg.okc || profile_cfg.ft {
@@ -2900,10 +2903,10 @@ ap "test-ap" {
         apply_fleet(&fleet, &store).unwrap();
         let now = crate::now_ms();
         for (ifname, enc, mode, splitmac) in [
-            ("w5v5", "wpa2", "local-breakout", false),
-            ("w5v100", "wpa3", "vxlan", false),
-            ("w5v101", "wpa2", "gre-decrypted", false),
-            ("w5v102", "wpa3", "gre-raw-crypted", true),
+            ("w5v5", "wpa2-enterprise", "local-breakout", false),
+            ("w5v100", "wpa3-enterprise", "vxlan", false),
+            ("w5v101", "wpa2-enterprise", "gre-decrypted", false),
+            ("w5v102", "wpa3-enterprise", "gre-raw-crypted", true),
         ] {
             let p = store
                 .get(
@@ -2955,7 +2958,7 @@ ap "test-ap" {
         ] {
             let p = fleet.ssid_profiles.get(name).unwrap();
             assert_eq!(p.ssid, ssid);
-            assert_eq!(p.encryption, "wpa3");
+            assert_eq!(p.encryption, "wpa3-enterprise");
             assert_eq!(p.vlan, Some(vlan));
             assert_eq!(p.radius_server, "10.0.0.44");
             assert_eq!(p.radius_secret, "wifictl-ap-secret");
@@ -2968,7 +2971,7 @@ ap "test-ap" {
         ] {
             let p = fleet.ssid_profiles.get(name).unwrap();
             assert_eq!(p.ssid, ssid);
-            assert_eq!(p.encryption, "wpa2");
+            assert_eq!(p.encryption, "wpa2-enterprise");
             assert_eq!(p.vlan, Some(vlan));
             assert_eq!(p.radius_server, "10.0.0.44");
             assert_eq!(p.radius_secret, "wifictl-ap-secret");
@@ -3038,7 +3041,7 @@ ap "test-ap" {
             )
             .unwrap();
         assert_eq!(eap["ssid"], "wifictl-eap-local-2g");
-        assert_eq!(eap["encryption"], "wpa3");
+        assert_eq!(eap["encryption"], "wpa3-enterprise");
         assert_eq!(eap["key"], "");
         assert_eq!(eap["radius_server"], "10.0.0.44");
         assert_eq!(eap["radius_secret"], "wifictl-ap-secret");
@@ -3184,5 +3187,122 @@ ap "test-ap" {
         assert!(store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() }, now).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encryption_modes_canonicalize_render_and_resolve_open_profiles() {
+        let kdl = r#"site "lab" {
+}
+ssid-profiles {
+    ssid-profile "legacy-psk" {
+        ssid "legacy-psk"
+        encryption "psk2"
+        key "k"
+        tunnel-mode "vxlan"
+    }
+    ssid-profile "legacy-eap2" {
+        ssid "legacy-eap2"
+        encryption "wpa2"
+        tunnel-mode "vxlan"
+        radius-server "radius.example.com"
+        radius-secret "s"
+    }
+    ssid-profile "legacy-eap3" {
+        ssid "legacy-eap3"
+        encryption "wpa3"
+        tunnel-mode "vxlan"
+        radius-server "radius.example.com"
+        radius-secret "s"
+    }
+    ssid-profile "legacy-sae" {
+        ssid "legacy-sae"
+        encryption "sae"
+        key "k"
+        tunnel-mode "vxlan"
+    }
+    ssid-profile "open-raw" {
+        ssid "open-raw"
+        encryption "open"
+        tunnel-mode "gre-raw-crypted"
+    }
+    ssid-profile "owe-raw" {
+        ssid "owe-raw"
+        encryption "owe"
+        tunnel-mode "gre-raw-crypted"
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "open-raw"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let enc = |name: &str| fleet.ssid_profiles[name].encryption.as_str();
+        assert_eq!(enc("legacy-psk"), "wpa2-psk");
+        assert_eq!(enc("legacy-eap2"), "wpa2-enterprise");
+        assert_eq!(enc("legacy-eap3"), "wpa3-enterprise");
+        assert_eq!(enc("legacy-sae"), "wpa3-sae");
+        assert_eq!(enc("open-raw"), "open");
+        assert_eq!(enc("owe-raw"), "enhanced-open");
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("encryption wpa2-psk"), "{rendered}");
+        assert!(rendered.contains("encryption enhanced-open"), "{rendered}");
+        assert!(!rendered.contains("encryption psk2"), "{rendered}");
+
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:test-ap".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
+            None,
+        );
+        // Directly validate the two open profile desired-state mappings via a
+        // group whose 5g list includes each profile in turn.
+        for (profile, want_enc) in [("open-raw", "open"), ("owe-raw", "enhanced-open")] {
+            let mut f = parse_kdl(kdl).unwrap();
+            let g = f.groups.get_mut("default").unwrap();
+            g.profiles_5g = vec![profile.into()];
+            apply_fleet(&f, &store).unwrap();
+            let now = crate::now_ms();
+            let p = store
+                .get(
+                    &StateKey::UserField {
+                        client: "ap:test-ap".into(),
+                        field: "profile:default_radio1".into(),
+                    },
+                    now,
+                )
+                .unwrap_or_else(|| panic!("missing profile for {profile}"));
+            assert_eq!(p["encryption"], want_enc);
+            assert_eq!(p["controller_keyed"], true);
+            assert_eq!(p["tunnel_mode"], "gre-raw-crypted");
+            assert!(p.get("ft").is_none(), "{profile}: open/OWE have no FT AKM");
+        }
+    }
+
+    #[test]
+    fn encryption_validation_rejects_non_alias_public_owe_spellings() {
+        for bad in ["public+owe", "public-owe", "bogus"] {
+            let kdl = format!(r#"site "lab" {{
+}}
+ssid-profiles {{
+    ssid-profile "p" {{
+        ssid "p"
+        encryption "{bad}"
+        tunnel-mode "vxlan"
+    }}
+}}
+"#);
+            let fleet = parse_kdl(&kdl).unwrap();
+            let err = crate::config::validate_fleet(&fleet).unwrap_err();
+            assert!(err.contains("unknown encryption"), "{bad}: {err}");
+        }
     }
 }

@@ -775,11 +775,48 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             } else {
                 0
             };
+            // Open (unencrypted) raw split-MAC BSS: remember the client's
+            // BSSID so the controller dataplane can exchange unprotected
+            // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
+            // 4-way handshake or M1.
+            let assoc_now = now_ms();
+            let mut is_open_bss = false;
+            if let Some(iface) = req.iface.as_deref() {
+                if let Some((_, _, enc)) =
+                    crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
+                {
+                    is_open_bss = crate::encryption::is_open(&enc);
+                    let open_key = StateKey::UserField {
+                        client: req.mac.clone(),
+                        field: "open_bss".into(),
+                    };
+                    if is_open_bss {
+                        if let Some(bssid) =
+                            crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
+                        {
+                            store.set_local(
+                                open_key,
+                                serde_json::json!({
+                                    "bssid": crate::splitmac::mac_str(&bssid),
+                                    "iface": iface,
+                                    "ap": cn,
+                                    "at_ms": assoc_now,
+                                }),
+                                expires,
+                            );
+                        }
+                    } else if req.new_assoc || req.authorized {
+                        store.set_local(open_key, serde_json::Value::Null, Some(assoc_now));
+                    }
+                }
+            }
             // Controller-keyed BSS: the controller is the authenticator.
             // Association is the trigger to start the 4-way handshake with
             // our own M1 (raw inject). Silently skipped for non-keyed BSSes.
             let mut m1_sent = false;
-            if req.authorized {
+            if is_open_bss {
+                // Open BSS: no 4-way handshake; hostapd authorizes the port.
+            } else if req.authorized {
                 // Already port-authorized: keep the live PTK, no new M1.
             } else if let (Some(iface), Ok(client_mac)) =
                 (&req.iface, crate::ha::parse_mac(&req.mac))
@@ -788,7 +825,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
                 let is_keyed = bssid.is_some();
                 let is_psk = crate::ptk::find_ap_profile(&store, cn, Some(iface), now)
-                    .map(|(_, _, enc)| enc.contains("psk") && !enc.contains("eap"))
+                    .map(|(_, _, enc)| crate::encryption::is_psk(&enc))
                     .unwrap_or(false);
                 // If the current handshake already produced a verified TK
                 // for this BSS, don't rotate M1 on every 30s poll while the
@@ -1007,9 +1044,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let Some(profile) = crate::ft::profile_for(store, cn, &req.iface, now) else {
                 return error_response("400 Bad Request", "unknown profile/iface");
             };
-            let is_sae = profile.encryption.to_ascii_lowercase().contains("sae");
-            if !(profile.controller_keyed && profile.ft) && !is_sae {
-                return error_response("400 Bad Request", "not an SAE/FT BSS");
+            let is_sae = crate::encryption::is_sae(&profile.encryption);
+            let is_owe = crate::encryption::is_owe(&profile.encryption);
+            if !(profile.controller_keyed && profile.ft) && !is_sae && !is_owe {
+                return error_response("400 Bad Request", "not an SAE/OWE/FT BSS");
             }
             let Some(xxkey) = crate::okc::hex_decode(&req.xxkey) else {
                 return error_response("400 Bad Request", "invalid xxkey");
@@ -1030,9 +1068,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 }),
                 Some(now + 24 * 3600 * 1000),
             );
-            if is_sae {
-                // SAE PMK is the XXKey itself; store as the client's PMK so
-                // both the normal SAE PTK path and the FT PMK-R0 path work.
+            if is_sae || is_owe {
+                // SAE PMK / OWE PMK (group 19) is the XXKey itself; store it
+                // as the client's PMK so the normal PTK path (and FT PMK-R0
+                // for SAE) works.
                 store.set_local(
                     StateKey::Pmk {
                         client: mac_s.clone(),
@@ -2216,6 +2255,83 @@ ap "a1" {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false);
+    }
+
+    #[tokio::test]
+    async fn open_keyed_profile_records_open_bss_without_m1() {
+        let store = StateStore::new("open-api");
+        let keyed = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "open-net", "encryption": "open", "key": "",
+                               "controller_keyed": true, "splitmac": true}),
+            None,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "open BSS has no M1: {json}");
+        assert!(crate::dataplane::take_test_raw_frames().is_empty());
+        let open = crate::splitmac::lookup_open(
+            &store,
+            "02:00:00:00:00:01",
+            crate::now_ms(),
+        )
+        .expect("open_bss marker");
+        assert_eq!(open.bssid, [0x02, 0, 0, 0, 0, 2]);
+
+        // Switching the profile to protected clears the open marker on the
+        // next association report.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "open-net", "encryption": "wpa2-psk", "key": "k",
+                               "controller_keyed": true, "splitmac": true}),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let _ = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
+        assert!(crate::splitmac::lookup_open(&store, "02:00:00:00:00:01", crate::now_ms()).is_none());
+    }
+
+    #[tokio::test]
+    async fn enhanced_open_xxkey_report_triggers_owe_m1() {
+        let store = StateStore::new("owe-api");
+        let keyed = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:02"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "owe-net", "encryption": "enhanced-open", "key": "",
+                               "controller_keyed": true, "splitmac": true}),
+            None,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let assoc = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", assoc, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "OWE waits for the hostapd PMK report: {json}");
+        let xxkey = "66".repeat(32);
+        let body = serde_json::json!({
+            "mac": "02:00:00:00:00:01",
+            "iface": "phy0-ap0",
+            "xxkey": xxkey,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/xxkey", body.as_bytes(), false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "OWE PMK report triggers M1: {json}");
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "one OWE M1 injected");
+        let ek = crate::ptk::EapolKey::parse(&frames[0][32..]).unwrap();
+        assert_eq!((ek.key_info & 7) as u8, 0, "OWE descriptor version 0");
     }
 
     #[tokio::test]

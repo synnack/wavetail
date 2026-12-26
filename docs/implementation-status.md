@@ -227,7 +227,7 @@ is a driver interaction requiring a dedicated debugging session.
 `ptk.rs` gained `gcmp_encrypt` and `build_downlink_frame_gcmp` (AES-GCM with
 the 802.11 nonce layout, GHASH via the `ghash` crate) alongside the existing
 CCMP. The TK record stores a `suite` field ("ccmp" or "gcmp") resolved from
-the AP's profile encryption (`sae` → GCMP, else CCMP), so the future XDP key
+the client's RSN IE (WPA3/SAE/OWE offer CCMP and GCMP), so the future XDP key
 manager can select the right algorithm per client.
 
 ## Full mode benchmark (2026-12-20, 2 streams, flow_offloading=1, WED=N)

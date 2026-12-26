@@ -80,8 +80,8 @@ static bool ifname_is_keyed(const char *ifname)
 static char g_ft_ifnames[16][32];
 static int g_ft_n;
 
-/* SAE-enabled BSS ifnames (hostapd owns SAE auth; its PMK is reported to the
- * controller for SAE/FT-SAE key tracking and controller-keyed FT-SAE). */
+/* SAE/OWE-enabled BSS ifnames (hostapd owns SAE auth / OWE DH; its PMK is
+ * reported to the controller for SAE/FT-SAE/OWE key tracking and keyed BSSes). */
 static char g_sae_ifnames[16][32];
 static int g_sae_n;
 
@@ -1728,11 +1728,53 @@ static void apply_radio_opts(const char *ifaces, json_object *pf)
 	(void)system("uci -q commit wireless");
 }
 
+static const char *uci_encryption_for(const char *enc)
+{
+	if (!enc || !*enc)
+		return "psk2";
+	if (!strcmp(enc, "wpa2-psk") || !strcmp(enc, "psk2"))
+		return "psk2";
+	if (!strcmp(enc, "wpa2-enterprise") || !strcmp(enc, "wpa2"))
+		return "wpa2";
+	if (!strcmp(enc, "wpa3-enterprise") || !strcmp(enc, "wpa3"))
+		return "wpa3";
+	if (!strcmp(enc, "wpa3-sae") || !strcmp(enc, "sae"))
+		return "sae";
+	if (!strcmp(enc, "open") || !strcmp(enc, "public") || !strcmp(enc, "none"))
+		return "none";
+	if (!strcmp(enc, "enhanced-open") || !strcmp(enc, "owe"))
+		return "owe";
+	return enc;
+}
+
+static bool enc_is_open(const char *enc)
+{
+	return enc && (!strcmp(enc, "open") || !strcmp(enc, "public") || !strcmp(enc, "none"));
+}
+
+static bool enc_is_owe(const char *enc)
+{
+	return enc && (!strcmp(enc, "enhanced-open") || strstr(enc, "owe") != NULL);
+}
+
+static bool enc_is_sae(const char *enc)
+{
+	return enc && strstr(enc, "sae") != NULL;
+}
+
+static bool enc_is_wpa3(const char *enc)
+{
+	return enc && strstr(enc, "wpa3") != NULL;
+}
+
 static const char *pairwise_for_encryption(const char *encryption)
 {
-	/* WPA3 (enterprise and SAE) must offer both CCMP and GCMP so clients
-	 * can choose GCMP where supported; WPA2/WPA-PSK stay CCMP-only. */
-	if (strstr(encryption, "wpa3") || strstr(encryption, "sae"))
+	/* WPA3 (enterprise, SAE) and OWE offer both CCMP and GCMP so clients
+	 * can choose GCMP where supported; WPA2/WPA-PSK stay CCMP-only. Open
+	 * networks have no pairwise cipher. */
+	if (enc_is_open(encryption))
+		return NULL;
+	if (enc_is_wpa3(encryption) || enc_is_sae(encryption) || enc_is_owe(encryption))
 		return "CCMP GCMP";
 	if (strstr(encryption, "wpa2") || strstr(encryption, "psk") ||
 	    strstr(encryption, "wpa"))
@@ -1759,7 +1801,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		return -1;
 	char copy[256];
 	snprintf(copy, sizeof(copy), "%s", ifaces);
-	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32];
+	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32], old_owe_groups[32][16];
 	int count = 0;
 	int requested = 0;
 	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
@@ -1775,12 +1817,13 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			continue;
 		}
 		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
-		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = old_pairwise[count][0] = 0;
+		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = old_pairwise[count][0] = old_owe_groups[count][0] = 0;
 		uci_get(tok, "ssid", old_ssid[count], sizeof(old_ssid[count]));
 		uci_get(tok, "encryption", old_enc[count], sizeof(old_enc[count]));
 		uci_get(tok, "key", old_key[count], sizeof(old_key[count]));
 		uci_get(tok, "disabled", old_disabled[count], sizeof(old_disabled[count]));
 		uci_get(tok, "wpa_pairwise", old_pairwise[count], sizeof(old_pairwise[count]));
+		uci_get(tok, "owe_groups", old_owe_groups[count], sizeof(old_owe_groups[count]));
 		count++;
 	}
 	if (!count) {
@@ -1793,12 +1836,13 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		return -1;
 	}
 	const char *pairwise = pairwise_for_encryption(encryption);
+	const char *uci_enc = uci_encryption_for(encryption);
 	char cmd[1024];
 	for (int i = 0; i < count; i++) {
 		snprintf(cmd, sizeof(cmd),
 			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
-			old_iface[i], ssid, old_iface[i], encryption,
+			old_iface[i], ssid, old_iface[i], uci_enc,
 			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
 		if (system(cmd) != 0)
 			goto rollback;
@@ -1809,6 +1853,15 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		} else {
 			snprintf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
+		}
+		if (system(cmd) != 0)
+			goto rollback;
+		if (enc_is_owe(encryption)) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.owe_groups='19'", old_iface[i]);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.owe_groups", old_iface[i]);
 		}
 		if (system(cmd) != 0)
 			goto rollback;
@@ -1849,7 +1902,8 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	 * compatibility (ieee80211w=0). The TK install policy follows: with
 	 * 11w off the AP needs no IGTK; the data TK handling depends on
 	 * tunnel_mode (see apply_tunnel_mode). */
-	const char *pmf = (strstr(encryption, "sae") || strstr(encryption, "wpa3")) ? "2" : "0";
+	const char *pmf = (enc_is_sae(encryption) || enc_is_owe(encryption) ||
+			    enc_is_wpa3(encryption)) ? "2" : "0";
 	snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
 	if (system(cmd) != 0)
 		goto rollback;
@@ -1875,6 +1929,15 @@ rollback:
 		} else {
 			snprintf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
+		}
+		(void)system(cmd);
+		if (old_owe_groups[i][0]) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.owe_groups='%s'",
+				old_iface[i], old_owe_groups[i]);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.owe_groups", old_iface[i]);
 		}
 		(void)system(cmd);
 		/* Roll back RADIUS/DAS by clearing what may have been set */
@@ -3348,7 +3411,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(ft_ifnames[nft], sizeof(ft_ifnames[nft]), "%s", ifname);
 			nft++;
 		}
-		if (strstr(enc, "sae") &&
+		if ((enc_is_sae(enc) || enc_is_owe(enc)) &&
 		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
 			snprintf(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), "%s", ifname);
 			nsae++;
@@ -3365,6 +3428,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				controller_keyed ? 1 : 0);
 		if (fs) fprintf(fs, "%s\n", sec);
 		bool enabled = json_get_bool_or(pf, "enabled", true);
+		const char *uci_enc = uci_encryption_for(enc);
 		char cmd[1024];
 		snprintf(cmd, sizeof(cmd),
 			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
@@ -3373,10 +3437,22 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			"uci set wireless.%s.encryption='%s'; uci set wireless.%s.key='%s'; "
 			"uci set wireless.%s.disabled='%s'; uci -q delete wireless.%s.network 2>/dev/null; "
 			"uci -q delete wireless.%s.macaddr 2>/dev/null || true",
-			sec, sec, sec, device, sec, sec, ifname, sec, ssid, sec, enc, sec, key,
+			sec, sec, sec, device, sec, sec, ifname, sec, ssid, sec, uci_enc, sec, key,
 			sec, enabled ? "0" : "1", sec, sec);
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
+		}
+		if (enc_is_owe(enc)) {
+			/* Restrict OWE to group 19 (32-byte PMK) so the controller
+			 * can verify M2/M3 and derive the same PTK for keyed BSSes. */
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.owe_groups='19'", sec);
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s owe_groups apply failed\n", sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.owe_groups", sec);
+			(void)system(cmd);
 		}
 		const char *pairwise = pairwise_for_encryption(enc);
 		if (pairwise) {
@@ -3402,7 +3478,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		/* OKC/FT PMKSA cache: non-keyed OKC uses hostapd's own PMKSA
 		 * cache, and controller-keyed FT preloads XXKey PMKSA entries via
 		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
-		if (ft || (okc && !controller_keyed)) {
+		if (ft || (okc && !controller_keyed) || enc_is_owe(enc)) {
 			snprintf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_cache='1'", sec);
 		} else {
@@ -3846,7 +3922,7 @@ static void poll_desired(void)
 				if (json_object_object_get_ex(pf, "enabled", &en))
 					enabled = json_object_get_boolean(en);
 				int one = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
-						       encryption ? encryption : "psk2", key ? key : "",
+						       encryption ? encryption : "wpa2-psk", key ? key : "",
 						       auth_server, auth_port, auth_secret,
 						       acct_server, acct_port, acct_secret,
 						       dae_client, dae_port, dae_secret,
@@ -3883,7 +3959,7 @@ static void poll_desired(void)
 			if (json_object_object_get_ex(profile, "enabled", &en))
 				enabled = json_object_get_boolean(en);
 			rc = apply_profile(ifaces ? ifaces : "", ssid ? ssid : "",
-					   encryption ? encryption : "psk2", key ? key : "",
+					   encryption ? encryption : "wpa2-psk", key ? key : "",
 					   NULL, NULL, NULL,
 					   NULL, NULL, NULL,
 					   NULL, NULL, NULL, country, enabled);

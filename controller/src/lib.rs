@@ -12,6 +12,7 @@ pub mod bindings;
 pub mod config;
 pub mod dataplane;
 pub mod eap_relay;
+pub mod encryption;
 pub mod evpn;
 pub mod fleet;
 pub mod floorplan_import;

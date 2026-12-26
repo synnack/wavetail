@@ -1,7 +1,8 @@
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+index e37579e..ee5701b 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -2339,6 +2339,8 @@ static int hostapd_config_fill(struct ho
+@@ -2339,6 +2339,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
  		bss->start_disabled = atoi(pos);
  	} else if (os_strcmp(buf, "ap_isolate") == 0) {
  		bss->isolate = atoi(pos);
@@ -11,6 +12,7 @@ diff --git a/hostapd/config_file.c b/hostapd/config_file.c
  		bss->ap_max_inactivity = atoi(pos);
  	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
 diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+index af0d785..c514a8a 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
 @@ -352,6 +352,11 @@ struct hostapd_bss_config {
@@ -26,9 +28,10 @@ diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
  
  	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
 diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
+index ca1210c..34485cb 100644
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -568,7 +568,15 @@ int hostapd_notif_assoc(struct hostapd_d
+@@ -568,7 +568,15 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
  	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
  				    elems.supp_op_classes_len);
  
@@ -39,16 +42,17 @@ diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
 +	 * because none of it is ever initialized for this STA). */
 +	if (hapd->conf->wpa &&
 +	    (!hapd->conf->wifictl_controller_keyed ||
-+	     (hapd->conf->wpa_key_mgmt & WPA_KEY_MGMT_FT) ||
++	     (hapd->conf->wpa_key_mgmt & (WPA_KEY_MGMT_FT | WPA_KEY_MGMT_OWE)) ||
 +	     !(hapd->conf->wpa_key_mgmt &
 +	       (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)))) {
  		if (ie == NULL || ielen == 0) {
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index f2f0c29..75a64e5 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4168,6 +4168,11 @@ void hostapd_new_assoc_sta(struct hostap
+@@ -4168,6 +4168,11 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  		accounting_sta_start(hapd, sta);
  	}
  
@@ -60,7 +64,7 @@ diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
  	/* Start IEEE 802.1X authentication process for new stations */
  	ieee802_1x_new_station(hapd, sta);
  	if (reassoc) {
-@@ -4183,6 +4188,7 @@ void hostapd_new_assoc_sta(struct hostap
+@@ -4183,6 +4188,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  		 * based on the port authorized event. */
  		wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);
  	}
@@ -69,19 +73,21 @@ diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
  	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
  		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
+index 8197fd5..7ac8860 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,10 @@
  #include "common/ieee802_11_defs.h"
  #include "common/hw_features_common.h"
  #include "hostapd.h"
 +#include "wpa_auth.h"
 +#include "wpa_auth_i.h"
++#include "pmksa_cache_auth.h"
 +#include "common/sae.h"
  #include "neighbor_db.h"
  #include "wps_hostapd.h"
  #include "sta_info.h"
-@@ -1643,9 +1646,320 @@ hostapd_bss_get_sta_ies(struct ubus_cont
+@@ -1643,9 +1647,337 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
  #endif
  
  
@@ -247,6 +253,12 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +		pmk_len = sta->sae->pmk_len;
 +	} else
 +#endif /* CONFIG_SAE */
++#ifdef CONFIG_OWE
++	if (sta->owe_pmk && sta->owe_pmk_len >= PMK_LEN) {
++		pmk = sta->owe_pmk;
++		pmk_len = sta->owe_pmk_len;
++	} else
++#endif /* CONFIG_OWE */
 +#ifdef CONFIG_IEEE80211R_AP
 +	if (sta->wpa_sm && sta->wpa_sm->xxkey_len >= PMK_LEN) {
 +		pmk = sta->wpa_sm->xxkey;
@@ -261,6 +273,17 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +			pmk_len = (size_t) len;
 +		}
 +	}
++#ifdef CONFIG_OWE
++	if (!pmk && sta->wpa_sm) {
++		struct rsn_pmksa_cache_entry *sa =
++			wpa_auth_sta_get_pmksa(sta->wpa_sm);
++		if (sa && sa->akmp == WPA_KEY_MGMT_OWE &&
++		    sa->pmk_len >= PMK_LEN) {
++			pmk = sa->pmk;
++			pmk_len = sa->pmk_len;
++		}
++	}
++#endif /* CONFIG_OWE */
 +	if (!pmk || pmk_len > PMK_LEN_MAX)
 +		return UBUS_STATUS_NOT_FOUND;
 +	wifictl_hex_encode(pmk, pmk_len, hex);
@@ -403,9 +426,10 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index d5400a9..8f16ac9 100644
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c
-@@ -3284,6 +3284,40 @@ static int wpa_ft_process_auth_req(struc
+@@ -3284,6 +3284,40 @@ static int wpa_ft_process_auth_req(struct wpa_state_machine *sm,
  		goto pmk_r1_derived;
  	}
  

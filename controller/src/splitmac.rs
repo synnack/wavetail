@@ -195,6 +195,40 @@ pub fn list_tks(store: &StateStore, at_ms: u64) -> Vec<(String, TkEntry)> {
     out
 }
 
+/// Association marker for a client on an open (unencrypted) raw split-MAC
+/// BSS. The controller dataplane needs the BSSID (AA) to build unprotected
+/// 802.11 frames; there is no TK for these clients.
+#[derive(Clone, Debug)]
+pub struct OpenEntry {
+    pub bssid: [u8; 6],
+}
+
+fn parse_open_value(v: &serde_json::Value) -> Option<OpenEntry> {
+    let bssid = parse_mac(v.get("bssid")?.as_str()?)?;
+    Some(OpenEntry { bssid })
+}
+
+pub fn lookup_open(store: &StateStore, client: &str, at_ms: u64) -> Option<OpenEntry> {
+    let key = StateKey::UserField { client: client.to_string(), field: "open_bss".into() };
+    let v = store.get(&key, at_ms)?;
+    parse_open_value(&v)
+}
+
+pub fn list_open(store: &StateStore, at_ms: u64) -> Vec<(String, OpenEntry)> {
+    let mut out = Vec::new();
+    for update in store.snapshot(at_ms) {
+        if let StateKey::UserField { client, field } = update.key {
+            if field != "open_bss" || parse_mac(&client).is_none() {
+                continue;
+            }
+            if let Some(entry) = parse_open_value(&update.value) {
+                out.push((client, entry));
+            }
+        }
+    }
+    out
+}
+
 /// Wrap a raw 802.11 frame in the split-MAC Ethernet frame. Destination is
 /// broadcast so the AP bridge floods it to the wifictl netdev (and never
 /// loops back to the GRE ingress port).
@@ -389,6 +423,97 @@ pub fn decrypt_uplink_frames(
     let entry = lookup_tk(store, &client_s, at_ms).ok_or("no TK for client")?;
     let (frames, client, tid, pn) = decrypt_uplink_frames_with_entry(raw, &entry)?;
     Ok((frames, client, tid, pn, entry.tk_hex))
+}
+
+/// Convert an unprotected uplink 802.11 data MPDU (open BSS) into Ethernet
+/// frame(s). Returns (frames, client_mac, tid).
+pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<(Vec<Vec<u8>>, [u8; 6], u8), String> {
+    if raw.len() < 24 {
+        return Err("short 802.11 frame".into());
+    }
+    let fc = u16::from_le_bytes([raw[0], raw[1]]);
+    if (fc & 0x000c) != 0x0008 {
+        return Err("not a data frame".into());
+    }
+    if fc & 0x4000 != 0 {
+        return Err("protected frame on open path".into());
+    }
+    let to_ds = fc & 0x0100 != 0;
+    let from_ds = fc & 0x0200 != 0;
+    if !to_ds || from_ds {
+        return Err("unexpected direction on open uplink".into());
+    }
+    let qos = is_qos(fc);
+    let mut hdr_len = 24 + if qos { 2 } else { 0 };
+    if fc & 0x8000 != 0 {
+        hdr_len += 2; // HT Control
+    }
+    if raw.len() < hdr_len {
+        return Err("short header".into());
+    }
+    let a2 = &raw[10..16];
+    let a3 = &raw[16..22];
+    let client: [u8; 6] = a2.try_into().unwrap();
+    let qos_ctl = if qos {
+        u16::from_le_bytes([raw[24], raw[25]])
+    } else {
+        0
+    };
+    let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
+    let amsdu = qos && (qos_ctl & 0x0080) != 0;
+    let plaintext = &raw[hdr_len..];
+    let mut frames = Vec::with_capacity(4);
+    if amsdu {
+        let mut off = 0usize;
+        while off + 14 <= plaintext.len() {
+            let len = u16::from_be_bytes([plaintext[off + 12], plaintext[off + 13]]) as usize;
+            if off + 14 + len > plaintext.len() {
+                return Err("bad A-MSDU subframe".into());
+            }
+            let sub = &plaintext[off + 14..off + 14 + len];
+            if sub.len() < 8 {
+                return Err("short A-MSDU payload".into());
+            }
+            let mut eth = Vec::with_capacity(6 + sub.len());
+            eth.extend_from_slice(&plaintext[off..off + 6]);
+            eth.extend_from_slice(&plaintext[off + 6..off + 12]);
+            eth.extend_from_slice(&sub[6..8]);
+            eth.extend_from_slice(&sub[8..]);
+            frames.push(eth);
+            off += (14 + len + 3) & !3;
+        }
+    } else {
+        if plaintext.len() < 8 {
+            return Err("short LLC payload".into());
+        }
+        if plaintext[0..3] != [0xAA, 0xAA, 0x03] {
+            return Err("not LLC/SNAP".into());
+        }
+        let mut eth = Vec::with_capacity(14 + plaintext.len() - 8);
+        eth.extend_from_slice(a3);
+        eth.extend_from_slice(a2);
+        eth.extend_from_slice(&plaintext[6..8]);
+        eth.extend_from_slice(&plaintext[8..]);
+        frames.push(eth);
+    }
+    Ok((frames, client, tid))
+}
+
+/// Build an unprotected downlink QoS 802.11 MPDU for an open BSS client.
+pub fn encrypt_downlink_open(
+    bssid: &[u8; 6],
+    client: &[u8; 6],
+    eth: &[u8],
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    if eth.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
+    let src: [u8; 6] = eth[6..12].try_into().unwrap();
+    Ok(crate::ptk::build_downlink_frame_open_qos(
+        bssid, client, &src, sc, tid, &eth[12..],
+    ))
 }
 
 /// Encrypt an Ethernet frame for downlink to a specific client using its TK.
@@ -806,6 +931,93 @@ mod tests {
         assert_eq!(&raw[10..16], &bssid);
         let pt = ptk::ccmp_decrypt(&tk, &raw).unwrap();
         assert!(pt.ends_with(b"broadcast-payload"));
+    }
+
+    #[test]
+    fn open_uplink_plain_and_amsdu_to_ethernet() {
+        let bssid = [0x02, 0, 0, 0, 0, 0xa1];
+        let client = [0x02, 0, 0, 0, 0, 0x77];
+        let da = [0x02, 0, 0, 0, 0, 0x99];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0188u16.to_le_bytes()); // ToDS QoS data, unprotected
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&da);
+        raw.extend_from_slice(&[0, 0]); // seq
+        raw.extend_from_slice(&[0, 0]); // qos ctl
+        raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+        raw.extend_from_slice(b"hello");
+        let (frames, got_client, tid) = parse_unprotected_uplink(&raw).unwrap();
+        assert_eq!(got_client, client);
+        assert_eq!(tid, 0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][0..6], &da);
+        assert_eq!(&frames[0][6..12], &client);
+        assert_eq!(&frames[0][12..14], &[0x08, 0x00]);
+        assert_eq!(&frames[0][14..], b"hello");
+
+        // A-MSDU with two subframes.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0188u16.to_le_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&da);
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&0x0080u16.to_le_bytes()); // QoS A-MSDU Present
+        for body in [b"one".as_slice(), b"two".as_slice()] {
+            let start = raw.len();
+            let sub_len = 8 + body.len();
+            raw.extend_from_slice(&da);
+            raw.extend_from_slice(&client);
+            raw.extend_from_slice(&(sub_len as u16).to_be_bytes());
+            raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+            raw.extend_from_slice(body);
+            while (raw.len() - start) % 4 != 0 {
+                raw.push(0);
+            }
+        }
+        let (frames, _, _) = parse_unprotected_uplink(&raw).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[0][14..], b"one");
+        assert_eq!(&frames[1][14..], b"two");
+        assert!(parse_unprotected_uplink(&{
+            let mut f = raw.clone();
+            f[1] |= 0x40; // protected bit set
+            f
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn open_downlink_is_unprotected_and_open_markers_are_listed() {
+        let bssid = [0x02, 0, 0, 0, 0, 0xa1];
+        let client = [0x02, 0, 0, 0, 0, 0x77];
+        let src = [0x22, 0x61, 0x3d, 0xee, 0x68, 0xb0];
+        let mut eth = Vec::new();
+        eth.extend_from_slice(&client);
+        eth.extend_from_slice(&src);
+        eth.extend_from_slice(&[0x08, 0x00]);
+        eth.extend_from_slice(b"payload");
+        let raw = encrypt_downlink_open(&bssid, &client, &eth, 0x120, 0).unwrap();
+        assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), 0x0288, "FromDS QoS unprotected");
+        assert_eq!(&raw[4..10], &client);
+        assert_eq!(&raw[10..16], &bssid);
+        assert_eq!(&raw[16..22], &src);
+        assert_eq!(&raw[26..34], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+        assert_eq!(&raw[34..], b"payload");
+
+        let store = StateStore::new("open-test");
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: mac_str(&client), field: "open_bss".into() },
+            serde_json::json!({"bssid": mac_str(&bssid)}),
+            Some(now + 60_000),
+        );
+        assert_eq!(lookup_open(&store, &mac_str(&client), now).unwrap().bssid, bssid);
+        assert_eq!(list_open(&store, now).len(), 1);
+        assert!(lookup_open(&store, &mac_str(&client), now + 120_000).is_none());
     }
 }
 
