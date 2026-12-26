@@ -13,7 +13,7 @@
 //! Both directions use AF_PACKET on the controller; no kernel crypto/XDP is
 //! required (the AES crate uses AES-NI on x86_64).
 
-use crate::splitmac::{self, TkEntry, WIFICTL_ETH_P};
+use crate::splitmac::{self, WIFICTL_ETH_P};
 use crate::StateStore;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -81,19 +81,27 @@ static OCTETS: std::sync::OnceLock<std::sync::Mutex<HashMap<[u8; 6], (u64, u64)>
 /// Per-client downlink sequence-number and PN counters (TID 0).
 #[derive(Clone, Default)]
 pub(crate) struct ClientTx {
-    tk_hex: String,
+    kind: Option<splitmac::CryptoKind>,
+    tk: [u8; 16],
     seq: u16,
     pn: u64,
 }
 
 impl ClientTx {
-    /// Advance the 12-bit sequence number and 48-bit PN. A key change resets
-    /// the counters from the wall clock so a controller restart never reuses
-    /// a PN the client has already accepted (which would be dropped as a
-    /// CCMP replay).
-    pub(crate) fn next(&mut self, tk_hex: &str, now_ms: u64) -> (u16, u64) {
-        if self.tk_hex != tk_hex {
-            self.tk_hex = tk_hex.to_string();
+    /// Advance the 12-bit sequence number and 48-bit PN. A key/kind change
+    /// resets the counters from the wall clock so a controller restart never
+    /// reuses a PN the client has already accepted (which would be dropped as
+    /// a CCMP/GCMP replay).
+    #[inline]
+    pub(crate) fn next(
+        &mut self,
+        kind: splitmac::CryptoKind,
+        tk: &[u8; 16],
+        now_ms: u64,
+    ) -> (u16, u64) {
+        if self.kind != Some(kind) || self.tk != *tk {
+            self.kind = Some(kind);
+            self.tk = *tk;
             self.seq = (now_ms & 0x0fff) as u16;
             self.pn = (now_ms << 8) & 0x0000_ffff_ffff_ffff;
         }
@@ -104,18 +112,20 @@ impl ClientTx {
 }
 
 /// Pick downlink recipients for an Ethernet destination MAC: one client for
-/// unicast, every verified-TK client for multicast/broadcast.
+/// unicast, every live crypto client (encrypted or open) for
+/// multicast/broadcast. This is the cold-path helper used by tests and
+/// benchmarks; the dataplane hot loop reads its unified cache directly.
 pub(crate) fn downlink_recipients(
     store: &StateStore,
     dst: &[u8; 6],
     at_ms: u64,
-) -> Vec<(String, TkEntry)> {
+) -> Vec<([u8; 6], splitmac::ClientCrypto)> {
     if dst[0] & 0x01 != 0 {
-        splitmac::list_tks(store, at_ms)
+        splitmac::list_clients_crypto(store, at_ms)
     } else {
         let mac = splitmac::mac_str(dst);
-        splitmac::lookup_tk(store, &mac, at_ms)
-            .map(|entry| vec![(mac, entry)])
+        splitmac::load_client_crypto(store, &mac, at_ms)
+            .map(|c| vec![(*dst, c)])
             .unwrap_or_default()
     }
 }
@@ -264,6 +274,11 @@ pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
     (raw + 3) & !3
 }
 
+thread_local! {
+    static WIRE_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    static RAW_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
 fn send_wire_for_client(
     shared: &Shared,
     tx_fd: RawFd,
@@ -282,50 +297,44 @@ fn send_wire_for_client(
         Ok(m) => m,
         Err(_) => return,
     };
-    let wire = splitmac::wrap_raw_80211(raw, aa);
-    for idx in target_ifindices(client, &client_ifaces, &active) {
-        send_wire(tx_fd, idx, &wire);
-    }
+    WIRE_SCRATCH.with(|cell| {
+        let mut wire = cell.borrow_mut();
+        wire.clear();
+        wire.reserve(14 + raw.len());
+        wire.extend_from_slice(&[0xff; 6]);
+        wire.extend_from_slice(aa);
+        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        wire.extend_from_slice(raw);
+        for idx in target_ifindices(client, &client_ifaces, &active) {
+            send_wire(tx_fd, idx, &wire);
+        }
+    });
 }
 
+#[inline]
 fn send_downlink_single(
     shared: &Shared,
     tx_fd: RawFd,
     tx_state: &mut HashMap<[u8; 6], ClientTx>,
     client: &[u8; 6],
-    entry: &splitmac::TkEntry,
+    crypto: &splitmac::ClientCrypto,
     eth: &[u8],
 ) {
     let now = crate::now_ms();
     let st = tx_state.entry(*client).or_default();
-    let (sc, pn) = st.next(&entry.tk_hex, now);
-    match splitmac::encrypt_downlink_for_client(entry, client, eth, pn, sc, 0) {
-        Ok(raw) => {
-            octets_add(client, false, eth.len());
-            send_wire_for_client(shared, tx_fd, client, &entry.aa, &raw)
+    let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
+    RAW_SCRATCH.with(|cell| {
+        let mut raw = cell.borrow_mut();
+        match splitmac::encrypt_downlink_for_crypto_into(
+            crypto, client, eth, pn, sc, 0, &mut raw,
+        ) {
+            Ok(()) => {
+                octets_add(client, false, eth.len());
+                send_wire_for_client(shared, tx_fd, client, &crypto.aa, &raw)
+            }
+            Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
         }
-        Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
-    }
-}
-
-fn send_downlink_open(
-    shared: &Shared,
-    tx_fd: RawFd,
-    tx_state: &mut HashMap<[u8; 6], ClientTx>,
-    client: &[u8; 6],
-    open: &splitmac::OpenEntry,
-    eth: &[u8],
-) {
-    let now = crate::now_ms();
-    let st = tx_state.entry(*client).or_default();
-    let (sc, _pn) = st.next("open", now);
-    match splitmac::encrypt_downlink_open(&open.bssid, client, eth, sc, 0) {
-        Ok(raw) => {
-            octets_add(client, false, eth.len());
-            send_wire_for_client(shared, tx_fd, client, &open.bssid, &raw)
-        }
-        Err(e) => log_err(shared, format_args!("downlink open build failed: {e}")),
-    }
+    });
 }
 
 fn send_downlink_amsdu(
@@ -333,26 +342,26 @@ fn send_downlink_amsdu(
     tx_fd: RawFd,
     tx_state: &mut HashMap<[u8; 6], ClientTx>,
     client: &[u8; 6],
-    entry: &splitmac::TkEntry,
+    crypto: &splitmac::ClientCrypto,
     eths: &[Vec<u8>],
 ) {
     if eths.len() < 2 {
         if let Some(eth) = eths.first() {
-            send_downlink_single(shared, tx_fd, tx_state, client, entry, eth);
+            send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth);
         }
         return;
     }
     let now = crate::now_ms();
     let st = tx_state.entry(*client).or_default();
-    let (sc, pn) = st.next(&entry.tk_hex, now);
+    let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
     let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
-    match splitmac::encrypt_downlink_amsdu_for_entry(entry, &refs, pn, sc, 0) {
+    match splitmac::encrypt_downlink_amsdu_for_crypto(crypto, &refs, pn, sc, 0) {
         Ok(raw) if raw.len() <= MAX_DOWNLINK_RAW => {
-            send_wire_for_client(shared, tx_fd, client, &entry.aa, &raw)
+            send_wire_for_client(shared, tx_fd, client, &crypto.aa, &raw)
         }
         Ok(_) => {
             for eth in eths {
-                send_downlink_single(shared, tx_fd, tx_state, client, entry, eth);
+                send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth);
             }
         }
         Err(e) => log_err(shared, format_args!("downlink A-MSDU encrypt failed: {e}")),
@@ -372,7 +381,7 @@ pub(crate) fn is_amsdu_candidate(eth: &[u8]) -> bool {
 
 struct DownlinkAgg {
     client: [u8; 6],
-    entry: Arc<splitmac::TkEntry>,
+    crypto: splitmac::ClientCrypto,
     frames: Vec<Vec<u8>>,
     plain: usize,
 }
@@ -384,7 +393,39 @@ fn flush_downlink_agg(
     agg: &mut Option<DownlinkAgg>,
 ) {
     if let Some(a) = agg.take() {
-        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.entry, &a.frames);
+        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.crypto, &a.frames);
+    }
+}
+
+#[inline]
+fn lookup_crypto(
+    store: &StateStore,
+    cache: &mut HashMap<[u8; 6], splitmac::ClientCrypto>,
+    client: &[u8; 6],
+    now: u64,
+) -> Option<splitmac::ClientCrypto> {
+    if let Some(c) = cache.get(client).copied() {
+        if now < c.expires_at_ms {
+            return Some(c);
+        }
+        cache.remove(client);
+    }
+    let cmac = splitmac::mac_str(client);
+    let c = splitmac::load_client_crypto(store, &cmac, now)?;
+    cache.insert(*client, c);
+    Some(c)
+}
+
+fn sync_crypto_cache(
+    store: &StateStore,
+    cache: &mut HashMap<[u8; 6], splitmac::ClientCrypto>,
+    now: u64,
+) {
+    cache.clear();
+    for (mac, c) in splitmac::list_clients_crypto(store, now) {
+        if now < c.expires_at_ms {
+            cache.insert(mac, c);
+        }
     }
 }
 
@@ -645,7 +686,8 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut last_pn: HashMap<([u8; 6], u8, [u8; 16]), u64> = HashMap::new();
                 let mut reasm = splitmac::ChunkReassembler::new();
                 let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
-                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64)> = HashMap::new();
+                let mut crypto_cache: HashMap<[u8; 6], splitmac::ClientCrypto> = HashMap::new();
+                let mut crypto_seq = u64::MAX;
                 let mut local_ifaces: HashMap<[u8; 6], Arc<str>> = HashMap::new();
                 let mut last_expire = 0u64;
                 loop {
@@ -708,111 +750,68 @@ pub fn spawn(store: Arc<StateStore>) {
                     } else {
                         raw
                     };
-                    // Controller-keyed BSSes: unprotected EAPoL (EAP frames
-                    // and EAPOL-Key M2) ride the raw path before the
-                    // protected-only decrypt path.
-                    match handle_raw_eapol_frame(&shared.store, full) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(e) => {
-                            log_err(&shared, format_args!("{e}"));
-                            continue;
+                    // Controller-keyed BSSes: only unprotected EAPoL (EAP
+                    // frames and EAPOL-Key M2) needs the relay path; protected
+                    // data frames skip this entirely.
+                    if full.len() >= 2 && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0 {
+                        match handle_raw_eapol_frame(&shared.store, full) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => {
+                                log_err(&shared, format_args!("{e}"));
+                                continue;
+                            }
                         }
                     }
                     let Some(client_mac) = splitmac::uplink_client_mac(full) else {
                         log_err(&shared, format_args!("uplink decrypt failed: bad 802.11 header"));
                         continue;
                     };
-                    // Open BSS: unprotected uplink data frames are plaintext
-                    // 802.11 data; translate straight to Ethernet.
-                    if full.len() >= 24
-                        && (u16::from_le_bytes([full[0], full[1]]) & 0x4000) == 0
-                    {
-                        let cmac = splitmac::mac_str(&client_mac);
-                        if let Some(open) = splitmac::lookup_open(&shared.store, &cmac, now) {
-                            if full[4..10] == open.bssid {
-                                match splitmac::parse_unprotected_uplink(full) {
-                                    Ok((eths, client, _tid)) => {
-                                        let iface_changed = local_ifaces
-                                            .get(&client)
-                                            .map(|n| n.as_ref() != ifname.as_ref())
-                                            .unwrap_or(true);
-                                        if iface_changed {
-                                            if let Ok(mut map) = shared.client_ifaces.write() {
-                                                map.insert(client, ifname.to_string());
-                                            }
-                                            local_ifaces.insert(client, ifname.clone());
-                                        }
-                                        for eth in eths {
-                                            octets_add(&client, true, eth.len());
-                                            let w = unsafe {
-                                                libc::write(
-                                                    tap_fd,
-                                                    eth.as_ptr() as *const libc::c_void,
-                                                    eth.len(),
-                                                )
-                                            };
-                                            if w < 0 {
-                                                log_err(
-                                                    &shared,
-                                                    format_args!(
-                                                        "tap write failed: {}",
-                                                        std::io::Error::last_os_error()
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        log_err(
-                                            &shared,
-                                            format_args!("open uplink parse failed: {e}"),
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
+                    let seq = shared.store.crypto_mutation_seq();
+                    if seq != crypto_seq {
+                        crypto_cache.clear();
+                        crypto_seq = seq;
                     }
-                    let tk_seq = shared.store.tk_mutation_seq();
-                    let mut entry = match tk_cache.get(&client_mac) {
-                        Some((e, s)) if *s == tk_seq => e.clone(),
+                    let mut crypto = match crypto_cache.get(&client_mac).copied() {
+                        Some(c) if now < c.expires_at_ms => c,
                         _ => {
                             let cmac = splitmac::mac_str(&client_mac);
-                            match splitmac::lookup_tk(&shared.store, &cmac, now) {
-                                Some(e) => {
-                                    let e = Arc::new(e);
-                                    tk_cache.insert(client_mac, (e.clone(), tk_seq));
-                                    e
+                            match splitmac::load_client_crypto(&shared.store, &cmac, now) {
+                                Some(c) => {
+                                    crypto_cache.insert(client_mac, c);
+                                    c
                                 }
                                 None => {
-                                    tk_cache.remove(&client_mac);
+                                    crypto_cache.remove(&client_mac);
                                     log_err(&shared, format_args!("uplink decrypt failed: no TK for client"));
                                     continue;
                                 }
                             }
                         }
                     };
-                    let mut result = splitmac::decrypt_uplink_frames_with_entry(full, &entry);
-                    if result.is_err() && tk_cache.remove(&client_mac).is_some() {
+                    let mut result = crypto.decrypt_uplink(full);
+                    if result.is_err() {
                         let cmac = splitmac::mac_str(&client_mac);
-                        if let Some(e) = splitmac::lookup_tk(&shared.store, &cmac, now) {
-                            let e = Arc::new(e);
-                            let seq = shared.store.tk_mutation_seq();
-                            tk_cache.insert(client_mac, (e.clone(), seq));
-                            entry = e;
-                            result = splitmac::decrypt_uplink_frames_with_entry(full, &entry);
+                        if let Some(c) = splitmac::load_client_crypto(&shared.store, &cmac, now) {
+                            if c.kind != crypto.kind || c.tk != crypto.tk || c.aa != crypto.aa {
+                                crypto = c;
+                                crypto_cache.insert(client_mac, c);
+                                result = crypto.decrypt_uplink(full);
+                            }
+                        } else {
+                            crypto_cache.remove(&client_mac);
                         }
                     }
                     match result {
                         Ok((eths, client, tid, pn)) => {
-                            let key = (client, tid, entry.tk);
-                            let last = last_pn.entry(key).or_insert(0);
-                            if pn <= *last {
-                                continue; // replay
+                            if crypto.kind != splitmac::CryptoKind::Open {
+                                let key = (client, tid, crypto.tk);
+                                let last = last_pn.entry(key).or_insert(0);
+                                if pn <= *last {
+                                    continue; // replay
+                                }
+                                *last = pn;
                             }
-                            *last = pn;
                             let iface_changed = local_ifaces
                                 .get(&client)
                                 .map(|n| n.as_ref() != ifname.as_ref())
@@ -867,7 +866,8 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut buf = vec![0u8; 4096];
                 let mut tx_state: HashMap<[u8; 6], ClientTx> = HashMap::new();
                 let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-                let mut tk_cache: HashMap<[u8; 6], (Arc<splitmac::TkEntry>, u64, u64)> = HashMap::new();
+                let mut crypto_cache: HashMap<[u8; 6], splitmac::ClientCrypto> = HashMap::new();
+                let mut crypto_seq = u64::MAX;
                 loop {
                     let n = unsafe {
                         libc::read(
@@ -926,63 +926,37 @@ pub fn spawn(store: Arc<StateStore>) {
                         let mut dst = [0u8; 6];
                         dst.copy_from_slice(&frame[0..6]);
                         let now = crate::now_ms();
+                        let seq = shared.store.crypto_mutation_seq();
+                        if seq != crypto_seq {
+                            sync_crypto_cache(&shared.store, &mut crypto_cache, now);
+                            crypto_seq = seq;
+                        }
                         if dst[0] & 0x01 != 0 {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
-                            for (client_s, entry) in downlink_recipients(&shared.store, &dst, now) {
-                                let client = splitmac::parse_mac(&client_s).unwrap_or([0u8; 6]);
-                                send_downlink_single(
-                                    &shared, tx_fd, &mut tx_state, &client, &entry, &frame,
-                                );
-                            }
-                            for (client_s, open) in splitmac::list_open(&shared.store, now) {
-                                if splitmac::lookup_tk(&shared.store, &client_s, now).is_some() {
-                                    continue;
+                            for (client, crypto) in crypto_cache.iter() {
+                                if now < crypto.expires_at_ms {
+                                    send_downlink_single(
+                                        &shared, tx_fd, &mut tx_state, client, crypto, &frame,
+                                    );
                                 }
-                                let client = splitmac::parse_mac(&client_s).unwrap_or([0u8; 6]);
-                                send_downlink_open(
-                                    &shared, tx_fd, &mut tx_state, &client, &open, &frame,
-                                );
                             }
                             continue;
                         }
-                        let tk_seq = shared.store.tk_mutation_seq();
-                        let entry = match tk_cache.get(&dst) {
-                            Some((e, t, s))
-                                if *s == tk_seq && now.saturating_sub(*t) < 1000 =>
-                            {
-                                e.clone()
-                            }
-                            _ => {
-                                let cmac = splitmac::mac_str(&dst);
-                                match splitmac::lookup_tk(&shared.store, &cmac, now) {
-                                    Some(e) => {
-                                        let e = Arc::new(e);
-                                        tk_cache.insert(dst, (e.clone(), now, tk_seq));
-                                        e
-                                    }
-                                    None => {
-                                        tk_cache.remove(&dst);
-                                        if let Some(open) =
-                                            splitmac::lookup_open(&shared.store, &cmac, now)
-                                        {
-                                            flush_downlink_agg(
-                                                &shared, tx_fd, &mut tx_state, &mut agg,
-                                            );
-                                            send_downlink_open(
-                                                &shared, tx_fd, &mut tx_state, &dst, &open,
-                                                &frame,
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
+                        let crypto = match lookup_crypto(
+                            &shared.store,
+                            &mut crypto_cache,
+                            &dst,
+                            now,
+                        ) {
+                            Some(c) => c,
+                            None => continue,
                         };
-                        let candidate = is_amsdu_candidate(&frame);
+                        let candidate =
+                            is_amsdu_candidate(&frame) && crypto.kind != splitmac::CryptoKind::Open;
                         if !candidate {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                             send_downlink_single(
-                                &shared, tx_fd, &mut tx_state, &dst, &entry, &frame,
+                                &shared, tx_fd, &mut tx_state, &dst, &crypto, &frame,
                             );
                             continue;
                         }
@@ -994,7 +968,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                             agg = Some(DownlinkAgg {
                                 client: dst,
-                                entry: entry.clone(),
+                                crypto,
                                 frames: Vec::new(),
                                 plain: 0,
                             });
@@ -1008,7 +982,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg);
                             agg = Some(DownlinkAgg {
                                 client: dst,
-                                entry,
+                                crypto,
                                 frames: Vec::new(),
                                 plain: 0,
                             });
@@ -1029,22 +1003,23 @@ pub fn spawn(store: Arc<StateStore>) {
 mod tests {
     use super::*;
     use crate::ptk;
+    use crate::StateKey;
 
     #[test]
     fn tx_counters_increment_wrap_and_reset_on_key_change() {
         let mut st = ClientTx::default();
-        let (sc, pn) = st.next("aa", 0);
+        let (sc, pn) = st.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 0);
         assert_eq!(sc, 1 << 4);
         assert_eq!(pn, 1);
-        let (sc2, pn2) = st.next("aa", 0);
+        let (sc2, pn2) = st.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 0);
         assert_eq!(sc2, 2 << 4);
         assert_eq!(pn2, 2);
         // Force sequence wrap.
         st.seq = 0x0fff;
-        let (sc3, _) = st.next("aa", 0);
+        let (sc3, _) = st.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 0);
         assert_eq!(sc3, 0);
         // New key resets counters.
-        let (sc4, pn4) = st.next("bb", 0);
+        let (sc4, pn4) = st.next(splitmac::CryptoKind::Ccmp, &[0xbb; 16], 0);
         assert_eq!(sc4, 1 << 4);
         assert_eq!(pn4, 1);
     }
@@ -1054,10 +1029,10 @@ mod tests {
         // A restarted controller starts from the wall clock so the client's
         // CCMP replay window accepts the first downlink frame.
         let mut a = ClientTx::default();
-        let (_, pn_a) = a.next("aa", 1_000);
+        let (_, pn_a) = a.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 1_000);
         assert_eq!(pn_a, (1_000u64 << 8) + 1);
         let mut b = ClientTx::default();
-        let (_, pn_b) = b.next("aa", 2_000);
+        let (_, pn_b) = b.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 2_000);
         assert_eq!(pn_b, (2_000u64 << 8) + 1);
         assert!(pn_b > pn_a);
     }
@@ -1067,17 +1042,82 @@ mod tests {
         let store = StateStore::new("test");
         let c1 = [0x02u8, 0, 0, 0, 0, 0x21];
         let c2 = [0x02u8, 0, 0, 0, 0, 0x22];
+        let open_c = [0x02u8, 0, 0, 0, 0, 0x23];
         let aa = "6e:63:f8:51:d9:52";
         ptk::store_tk(&store, &splitmac::mac_str(&c1), aa, "s", true, &[1u8; 16], &[0x21u8; 16], "ccmp");
-        ptk::store_tk(&store, &splitmac::mac_str(&c2), aa, "s", true, &[2u8; 16], &[0x22u8; 16], "ccmp");
+        ptk::store_tk(&store, &splitmac::mac_str(&c2), aa, "s", true, &[2u8; 16], &[0x22u8; 16], "gcmp");
+        store.set_local(
+            StateKey::UserField {
+                client: splitmac::mac_str(&open_c),
+                field: "open_bss".into(),
+            },
+            serde_json::json!({"bssid": aa}),
+            Some(crate::now_ms() + 60_000),
+        );
         let now = crate::now_ms();
         let uni = downlink_recipients(&store, &c1, now);
         assert_eq!(uni.len(), 1);
-        assert_eq!(uni[0].0, splitmac::mac_str(&c1));
+        assert_eq!(uni[0].0, c1);
+        assert_eq!(uni[0].1.kind, splitmac::CryptoKind::Ccmp);
         let bcast = downlink_recipients(&store, &[0xff; 6], now);
-        assert_eq!(bcast.len(), 2);
+        assert_eq!(bcast.len(), 3);
+        assert_eq!(
+            bcast.iter().filter(|(m, _)| *m == open_c).count(),
+            1,
+            "open client must appear once in the unified map"
+        );
+        let open_uni = downlink_recipients(&store, &open_c, now);
+        assert_eq!(open_uni.len(), 1);
+        assert_eq!(open_uni[0].1.kind, splitmac::CryptoKind::Open);
         let unknown = [0x02u8, 0, 0, 0, 0, 0x99];
         assert!(downlink_recipients(&store, &unknown, now).is_empty());
+    }
+
+    #[test]
+    fn unified_crypto_cache_tracks_tk_and_open_updates() {
+        let store = StateStore::new("cache");
+        let now = crate::now_ms();
+        let client = [0x02u8, 0, 0, 0, 0, 0x51];
+        let bssid = [0x02u8, 0, 0, 0, 0, 0x52];
+        let mut cache = HashMap::new();
+        let mut seq = u64::MAX;
+        let cur = store.crypto_mutation_seq();
+        if cur != seq {
+            sync_crypto_cache(&store, &mut cache, now);
+            seq = cur;
+        }
+        assert!(cache.is_empty());
+
+        store.set_local(
+            StateKey::UserField { client: splitmac::mac_str(&client), field: "open_bss".into() },
+            serde_json::json!({"bssid": splitmac::mac_str(&bssid)}),
+            Some(now + 60_000),
+        );
+        let cur = store.crypto_mutation_seq();
+        assert_ne!(cur, seq);
+        sync_crypto_cache(&store, &mut cache, now);
+        seq = cur;
+        let c = lookup_crypto(&store, &mut cache, &client, now).unwrap();
+        assert_eq!(c.kind, splitmac::CryptoKind::Open);
+        assert_eq!(c.aa, bssid);
+
+        // Reassociation with a TK changes kind/tk and invalidates the cache.
+        ptk::store_tk(
+            &store,
+            &splitmac::mac_str(&client),
+            &splitmac::mac_str(&bssid),
+            "s",
+            true,
+            &[0x33u8; 16],
+            &[0x44u8; 16],
+            "gcmp",
+        );
+        let cur = store.crypto_mutation_seq();
+        assert_ne!(cur, seq);
+        sync_crypto_cache(&store, &mut cache, now);
+        let c = lookup_crypto(&store, &mut cache, &client, now).unwrap();
+        assert_eq!(c.kind, splitmac::CryptoKind::Gcmp);
+        assert_eq!(c.tk, [0x33u8; 16]);
     }
 
     #[test]
@@ -1130,7 +1170,8 @@ mod tests {
         // TK generation counter so a rekey/reassociation cannot encrypt or
         // decrypt with the previous session's TK.
         let src = include_str!("dataplane.rs");
-        assert!(src.matches("tk_mutation_seq()").count() >= 3);
+        assert!(src.matches("crypto_mutation_seq()").count() >= 2);
+        assert!(src.contains("load_client_crypto"), "unified crypto cache miss loader missing");
     }
 
     #[test]

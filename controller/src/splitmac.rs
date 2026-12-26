@@ -159,6 +159,125 @@ pub struct TkEntry {
     pub tk_hex: String,
 }
 
+/// Encryption/crypto mode selected once when a client is cached in the
+/// dataplane. The hot path dispatches on this enum (jump table) and never
+/// inspects encryption strings or store state per packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoKind {
+    Open,
+    Ccmp,
+    Gcmp,
+}
+
+/// Single per-client dataplane crypto cache entry: encryption kind + TK +
+/// BSSID/AA. This is intentionally small and Copy so the uplink/downlink hot
+/// paths can copy it out of their HashMap without refcount or allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientCrypto {
+    pub kind: CryptoKind,
+    pub tk: [u8; 16],
+    pub aa: [u8; 6],
+    pub expires_at_ms: u64,
+}
+
+impl ClientCrypto {
+    pub fn from_tk_entry(entry: &TkEntry, expires_at_ms: u64) -> Self {
+        let kind = match entry.suite.as_str() {
+            "gcmp" => CryptoKind::Gcmp,
+            _ => CryptoKind::Ccmp,
+        };
+        Self {
+            kind,
+            tk: entry.tk,
+            aa: entry.aa,
+            expires_at_ms,
+        }
+    }
+
+    pub fn open(bssid: [u8; 6], expires_at_ms: u64) -> Self {
+        Self {
+            kind: CryptoKind::Open,
+            tk: [0u8; 16],
+            aa: bssid,
+            expires_at_ms,
+        }
+    }
+
+    #[inline]
+    pub fn decrypt_uplink(
+        &self,
+        raw: &[u8],
+    ) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+        match self.kind {
+            CryptoKind::Open => {
+                if raw.len() < 10 || raw[4..10] != self.aa {
+                    return Err("open BSSID mismatch".into());
+                }
+                let (frames, client, tid) = parse_unprotected_uplink(raw)?;
+                Ok((frames, client, tid, 0))
+            }
+            CryptoKind::Ccmp => decrypt_uplink_frames_with_tk(raw, &self.tk, CryptoKind::Ccmp),
+            CryptoKind::Gcmp => decrypt_uplink_frames_with_tk(raw, &self.tk, CryptoKind::Gcmp),
+        }
+    }
+}
+
+fn parse_tk_update(v: &serde_json::Value, expires_at_ms: u64) -> Option<ClientCrypto> {
+    let entry = parse_tk_value(v)?;
+    Some(ClientCrypto::from_tk_entry(&entry, expires_at_ms))
+}
+
+/// Load one client's dataplane crypto entry from state. Used only on a cache
+/// miss/invalidation, never on the per-packet hot path.
+pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Option<ClientCrypto> {
+    let tk_key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
+    if let Some(u) = store.get_update(&tk_key, at_ms) {
+        if let Some(c) = parse_tk_update(&u.value, u.expires_at_ms.unwrap_or(u64::MAX)) {
+            return Some(c);
+        }
+    }
+    let open_key =
+        StateKey::UserField { client: client.to_string(), field: "open_bss".into() };
+    if let Some(u) = store.get_update(&open_key, at_ms) {
+        if let Some(open) = parse_open_value(&u.value) {
+            return Some(ClientCrypto::open(open.bssid, u.expires_at_ms.unwrap_or(u64::MAX)));
+        }
+    }
+    None
+}
+
+/// Snapshot all live dataplane crypto entries into one map. Used when state
+/// changes (new TK/open association/rekey) so broadcast/multicast downlink
+/// can iterate the cache instead of scanning state per packet.
+pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], ClientCrypto)> {
+    let mut out: std::collections::HashMap<[u8; 6], ClientCrypto> =
+        std::collections::HashMap::new();
+    for update in store.snapshot(at_ms) {
+        let StateKey::UserField { client, field } = update.key else {
+            continue;
+        };
+        let Some(mac) = parse_mac(&client) else { continue };
+        let expires = update.expires_at_ms.unwrap_or(u64::MAX);
+        if expires <= at_ms {
+            continue;
+        }
+        match field.as_str() {
+            "tk" => {
+                if let Some(c) = parse_tk_update(&update.value, expires) {
+                    out.insert(mac, c);
+                }
+            }
+            "open_bss" => {
+                if let Some(open) = parse_open_value(&update.value) {
+                    out.entry(mac).or_insert_with(|| ClientCrypto::open(open.bssid, expires));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn parse_tk_value(v: &serde_json::Value) -> Option<TkEntry> {
     if !v.get("kck_verified").and_then(|x| x.as_bool()).unwrap_or(false) {
         return None;
@@ -282,6 +401,21 @@ pub fn decrypt_uplink_frames_with_entry(
     raw: &[u8],
     entry: &TkEntry,
 ) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+    let kind = match entry.suite.as_str() {
+        "ccmp" => CryptoKind::Ccmp,
+        "gcmp" => CryptoKind::Gcmp,
+        other => return Err(format!("unsupported suite {other}")),
+    };
+    decrypt_uplink_frames_with_tk(raw, &entry.tk, kind)
+}
+
+/// Hot-path protected uplink decrypt. `kind` is already resolved in the
+/// per-client cache; no suite string parsing or state lookup happens here.
+pub fn decrypt_uplink_frames_with_tk(
+    raw: &[u8],
+    tk: &[u8; 16],
+    kind: CryptoKind,
+) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
     if raw.len() < 24 {
         return Err("short 802.11 frame".into());
     }
@@ -320,10 +454,10 @@ pub fn decrypt_uplink_frames_with_entry(
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
 
     let amsdu = qos && (qos_ctl & 0x0080) != 0;
-    let mic_len = match entry.suite.as_str() {
-        "ccmp" => 8usize,
-        "gcmp" => 16usize,
-        other => return Err(format!("unsupported suite {other}")),
+    let mic_len = match kind {
+        CryptoKind::Ccmp => 8usize,
+        CryptoKind::Gcmp => 16usize,
+        CryptoKind::Open => return Err("open kind on protected path".into()),
     };
     let ct_len = raw
         .len()
@@ -331,10 +465,10 @@ pub fn decrypt_uplink_frames_with_entry(
         .ok_or("short protected frame")?;
     if !amsdu {
         let mut eth = vec![0u8; 6 + ct_len];
-        let pn = match entry.suite.as_str() {
-            "ccmp" => ptk::ccmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..]),
-            "gcmp" => ptk::gcmp_decrypt_pn_into(&entry.tk, raw, &mut eth[6..]),
-            _ => unreachable!(),
+        let pn = match kind {
+            CryptoKind::Ccmp => ptk::ccmp_decrypt_pn_into(tk, raw, &mut eth[6..]),
+            CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, &mut eth[6..]),
+            CryptoKind::Open => unreachable!(),
         }
         .map_err(|e| e.to_string())?;
         if eth[6..9] != [0xAA, 0xAA, 0x03] {
@@ -357,10 +491,10 @@ pub fn decrypt_uplink_frames_with_entry(
         heap_buf = vec![0u8; ct_len];
         &mut heap_buf[..]
     };
-    let pn = match entry.suite.as_str() {
-        "ccmp" => ptk::ccmp_decrypt_pn_into(&entry.tk, raw, plaintext),
-        "gcmp" => ptk::gcmp_decrypt_pn_into(&entry.tk, raw, plaintext),
-        _ => unreachable!(),
+    let pn = match kind {
+        CryptoKind::Ccmp => ptk::ccmp_decrypt_pn_into(tk, raw, plaintext),
+        CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, plaintext),
+        CryptoKind::Open => unreachable!(),
     }
     .map_err(|e| e.to_string())?;
 
@@ -499,6 +633,41 @@ pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<(Vec<Vec<u8>>, [u8; 6], u8
     Ok((frames, client, tid))
 }
 
+/// If `raw` is an unprotected uplink data frame from a client whose
+/// association is on an open BSS, and the frame's BSSID matches that open
+/// BSS, decode it to Ethernet. Returns None when the frame is not eligible
+/// for the open path (the caller should try the protected/TK path).
+pub fn decode_open_uplink(
+    store: &StateStore,
+    raw: &[u8],
+    at_ms: u64,
+) -> Option<Result<(Vec<Vec<u8>>, [u8; 6], u8), String>> {
+    if raw.len() < 24 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([raw[0], raw[1]]);
+    if (fc & 0x000c) != 0x0008 || fc & 0x4000 != 0 {
+        return None;
+    }
+    let to_ds = fc & 0x0100 != 0;
+    let from_ds = fc & 0x0200 != 0;
+    if to_ds && from_ds {
+        return None;
+    }
+    let client: [u8; 6] = if to_ds {
+        raw[10..16].try_into().ok()?
+    } else if from_ds {
+        raw[4..10].try_into().ok()?
+    } else {
+        return None;
+    };
+    let open = lookup_open(store, &mac_str(&client), at_ms)?;
+    if raw[4..10] != open.bssid {
+        return None;
+    }
+    Some(parse_unprotected_uplink(raw))
+}
+
 /// Build an unprotected downlink QoS 802.11 MPDU for an open BSS client.
 pub fn encrypt_downlink_open(
     bssid: &[u8; 6],
@@ -514,6 +683,95 @@ pub fn encrypt_downlink_open(
     Ok(crate::ptk::build_downlink_frame_open_qos(
         bssid, client, &src, sc, tid, &eth[12..],
     ))
+}
+
+/// Hot-path downlink encrypt using the per-client crypto cache entry.
+/// Dispatches once on the cached CryptoKind; no store lookup or suite string
+/// parsing is performed per packet.
+pub fn encrypt_downlink_for_crypto(
+    crypto: &ClientCrypto,
+    client: &[u8; 6],
+    eth: &[u8],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(34 + 6 + eth.len().saturating_sub(12) + 16);
+    encrypt_downlink_for_crypto_into(crypto, client, eth, pn, sc, tid, &mut out)?;
+    Ok(out)
+}
+
+/// Reuse-buffer variant of [`encrypt_downlink_for_crypto`] for the dataplane
+/// hot path (no per-frame heap allocation when `out` retains capacity).
+pub fn encrypt_downlink_for_crypto_into(
+    crypto: &ClientCrypto,
+    client: &[u8; 6],
+    eth: &[u8],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if eth.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
+    let src: [u8; 6] = eth[6..12].try_into().unwrap();
+    let body = &eth[12..];
+    match crypto.kind {
+        CryptoKind::Open => {
+            ptk::write_downlink_frame_open_qos_into(
+                &crypto.aa, client, &src, sc, tid, body, out,
+            );
+            Ok(())
+        }
+        CryptoKind::Ccmp => {
+            ptk::write_downlink_frame_qos_into(
+                &crypto.tk, pn, &crypto.aa, client, &src, client, sc, tid, body, out,
+            );
+            Ok(())
+        }
+        CryptoKind::Gcmp => {
+            ptk::write_downlink_frame_gcmp_qos_into(
+                &crypto.tk, pn, &crypto.aa, client, &src, client, sc, tid, body, out,
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Hot-path A-MSDU encrypt using the per-client crypto cache entry.
+pub fn encrypt_downlink_amsdu_for_crypto(
+    crypto: &ClientCrypto,
+    eths: &[&[u8]],
+    pn: u64,
+    sc: u16,
+    tid: u8,
+) -> Result<Vec<u8>, String> {
+    if eths.len() < 2 {
+        return Err("A-MSDU needs at least two subframes".into());
+    }
+    let first = eths[0];
+    if first.len() < 14 {
+        return Err("short ethernet frame".into());
+    }
+    let dst: [u8; 6] = first[0..6].try_into().unwrap();
+    let src: [u8; 6] = first[6..12].try_into().unwrap();
+    let suite = match crypto.kind {
+        CryptoKind::Ccmp => "ccmp",
+        CryptoKind::Gcmp => "gcmp",
+        CryptoKind::Open => return Err("open kind does not use A-MSDU".into()),
+    };
+    ptk::build_downlink_frame_amsdu_eths_qos(
+        &crypto.tk,
+        pn,
+        &crypto.aa,
+        &dst,
+        &src,
+        sc,
+        tid,
+        eths,
+        suite,
+    )
 }
 
 /// Encrypt an Ethernet frame for downlink to a specific client using its TK.
@@ -614,6 +872,7 @@ pub fn encrypt_downlink_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ptk::store_tk;
     use crate::StateStore;
 
     fn setup(tk: &[u8; 16], client: &str, aa: &str) -> StateStore {
@@ -988,6 +1247,176 @@ mod tests {
             f
         })
         .is_err());
+    }
+
+    #[test]
+    fn open_uplink_is_scoped_to_open_client_and_its_bssid() {
+        fn open_uplink(client: &[u8; 6], bssid: &[u8; 6], payload: &[u8]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&0x0188u16.to_le_bytes()); // ToDS QoS data, unprotected
+            raw.extend_from_slice(&[0, 0]);
+            raw.extend_from_slice(bssid);
+            raw.extend_from_slice(client);
+            raw.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x99]); // DA
+            raw.extend_from_slice(&[0, 0]); // seq
+            raw.extend_from_slice(&[0, 0]); // qos ctl
+            raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+            raw.extend_from_slice(payload);
+            raw
+        }
+        let store = StateStore::new("open-scope");
+        let now = crate::now_ms();
+        let open_bssid = [0x02, 0, 0, 0, 0, 0x10];
+        let owe_bssid = [0x02, 0, 0, 0, 0, 0x20];
+        let open_client = [0x02, 0, 0, 0, 0, 0x01];
+        let other_client = [0x02, 0, 0, 0, 0, 0x02];
+        let encrypted_client = [0x02, 0, 0, 0, 0, 0x03];
+
+        // An open client is accepted only on its own open BSSID.
+        store.set_local(
+            StateKey::UserField { client: mac_str(&open_client), field: "open_bss".into() },
+            serde_json::json!({"bssid": mac_str(&open_bssid)}),
+            Some(now + 60_000),
+        );
+        let raw = open_uplink(&open_client, &open_bssid, b"open-ok");
+        let (frames, got_client, _) = decode_open_uplink(&store, &raw, now)
+            .expect("open client on its open BSS")
+            .unwrap();
+        assert_eq!(got_client, open_client);
+        assert_eq!(&frames[0][14..], b"open-ok");
+
+        // Same client on the hidden OWE BSSID in the same VLAN is not open.
+        let raw = open_uplink(&open_client, &owe_bssid, b"wrong-bssid");
+        assert!(decode_open_uplink(&store, &raw, now).is_none());
+        assert!(decrypt_uplink_frames(&store, &raw, now).is_err());
+
+        // Another client on the same VLAN/AP is not open just because some
+        // other client on the VLAN has an open marker.
+        let raw = open_uplink(&other_client, &open_bssid, b"other-client");
+        assert!(decode_open_uplink(&store, &raw, now).is_none());
+        assert!(decrypt_uplink_frames(&store, &raw, now).is_err());
+
+        // An encrypted station with a TK has no open marker and its
+        // unprotected data frame is rejected by the protected path.
+        store_tk(
+            &store,
+            &mac_str(&encrypted_client),
+            &mac_str(&owe_bssid),
+            "trans-testOWE",
+            true,
+            &[0x44u8; 16],
+            &[0x22u8; 16],
+            "ccmp",
+        );
+        let raw = open_uplink(&encrypted_client, &owe_bssid, b"plaintext-from-encrypted");
+        assert!(decode_open_uplink(&store, &raw, now).is_none());
+        let crypto = load_client_crypto(&store, &mac_str(&encrypted_client), now).unwrap();
+        assert_eq!(crypto.kind, CryptoKind::Ccmp);
+        assert_eq!(crypto.decrypt_uplink(&raw).unwrap_err(), "not protected");
+
+        // Storing a TK clears any previous open marker for that client.
+        store.set_local(
+            StateKey::UserField { client: mac_str(&encrypted_client), field: "open_bss".into() },
+            serde_json::json!({"bssid": mac_str(&open_bssid)}),
+            Some(now + 60_000),
+        );
+        assert!(lookup_open(&store, &mac_str(&encrypted_client), now).is_some());
+        store_tk(
+            &store,
+            &mac_str(&encrypted_client),
+            &mac_str(&owe_bssid),
+            "trans-testOWE",
+            true,
+            &[0x44u8; 16],
+            &[0x22u8; 16],
+            "ccmp",
+        );
+        assert!(lookup_open(&store, &mac_str(&encrypted_client), now).is_none());
+        let raw = open_uplink(&encrypted_client, &open_bssid, b"stale-open-marker");
+        assert!(decode_open_uplink(&store, &raw, now).is_none());
+    }
+
+    #[test]
+    fn unified_client_crypto_selects_kind_and_enforces_open_scope() {
+        let store = StateStore::new("crypto-kind");
+        let now = crate::now_ms();
+        let client = [0x02, 0, 0, 0, 0, 0x31];
+        let bssid = [0x02, 0, 0, 0, 0, 0x41];
+        let wrong_bssid = [0x02, 0, 0, 0, 0, 0x42];
+        let cstr = mac_str(&client);
+        let bstr = mac_str(&bssid);
+
+        // An open association loads as the Open crypto kind and carries the
+        // BSSID as its AA.
+        store.set_local(
+            StateKey::UserField { client: cstr.clone(), field: "open_bss".into() },
+            serde_json::json!({"bssid": bstr}),
+            Some(now + 60_000),
+        );
+        let open = load_client_crypto(&store, &cstr, now).expect("open crypto");
+        assert_eq!(open.kind, CryptoKind::Open);
+        assert_eq!(open.aa, bssid);
+        assert_eq!(list_clients_crypto(&store, now).len(), 1);
+
+        fn unprotected(client: &[u8; 6], bssid: &[u8; 6], payload: &[u8]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&0x0188u16.to_le_bytes());
+            raw.extend_from_slice(&[0, 0]);
+            raw.extend_from_slice(bssid);
+            raw.extend_from_slice(client);
+            raw.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+            raw.extend_from_slice(&[0, 0]); // seq
+            raw.extend_from_slice(&[0, 0]); // qos ctl
+            raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+            raw.extend_from_slice(payload);
+            raw
+        }
+        let raw = unprotected(&client, &bssid, b"ok");
+        let (frames, got, _tid, _pn) = open.decrypt_uplink(&raw).unwrap();
+        assert_eq!(got, client);
+        assert_eq!(&frames[0][14..], b"ok");
+        assert_eq!(
+            open.decrypt_uplink(&unprotected(&client, &wrong_bssid, b"x")).unwrap_err(),
+            "open BSSID mismatch"
+        );
+
+        // A TK replaces the open marker and selects CCMP/GCMP by suite.
+        store_tk(
+            &store,
+            &cstr,
+            &bstr,
+            "s",
+            true,
+            &[0x11u8; 16],
+            &[0x22u8; 16],
+            "ccmp",
+        );
+        let ccmp = load_client_crypto(&store, &cstr, now).expect("ccmp crypto");
+        assert_eq!(ccmp.kind, CryptoKind::Ccmp);
+        assert_eq!(
+            ccmp.decrypt_uplink(&raw).unwrap_err(),
+            "not protected"
+        );
+        store_tk(
+            &store,
+            &cstr,
+            &bstr,
+            "s",
+            true,
+            &[0x11u8; 16],
+            &[0x22u8; 16],
+            "gcmp",
+        );
+        let gcmp = load_client_crypto(&store, &cstr, now).expect("gcmp crypto");
+        assert_eq!(gcmp.kind, CryptoKind::Gcmp);
+        assert_eq!(gcmp.decrypt_uplink(&raw).unwrap_err(), "not protected");
+
+        // list_clients_crypto has one entry per client (TK wins over any
+        // stale open marker).
+        let all = list_clients_crypto(&store, now);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, client);
+        assert_eq!(all[0].1.kind, CryptoKind::Gcmp);
     }
 
     #[test]

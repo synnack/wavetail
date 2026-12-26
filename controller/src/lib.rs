@@ -129,6 +129,9 @@ pub struct StateStore {
     /// so dataplane caches keyed by client MAC can invalidate immediately on
     /// rekey/reassociation instead of serving the previous session's TK.
     tk_mutation_seq: AtomicU64,
+    /// Incremented when either `tk` or `open_bss` changes; the dataplane's
+    /// unified crypto cache (kind + TK) invalidates on this counter.
+    crypto_mutation_seq: AtomicU64,
     client_entries: DashMap<StateKey, StoredValue>,
     /// Index of AP-scoped fields (profiles/bss maps/PMKSA lists) so key
     /// lookups on the roaming fast path do not scan all client state.
@@ -148,6 +151,7 @@ impl StateStore {
             mutation_seq: AtomicU64::new(0),
             client_mutation_seq: AtomicU64::new(0),
             tk_mutation_seq: AtomicU64::new(0),
+            crypto_mutation_seq: AtomicU64::new(0),
             client_entries: DashMap::new(),
             ap_entries: DashMap::new(),
             pmk_entries: DashMap::new(),
@@ -205,6 +209,9 @@ impl StateStore {
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
             if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            } else if matches!(&update.key, StateKey::UserField { field, .. } if field == "open_bss") {
+                self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
             if client_relevant_key(&update.key) {
                 self.client_entries.insert(
@@ -257,6 +264,12 @@ impl StateStore {
     /// Monotonic counter incremented whenever any client `tk` entry changes.
     pub fn tk_mutation_seq(&self) -> u64 {
         self.tk_mutation_seq.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic counter incremented whenever a client's dataplane crypto
+    /// state (`tk` or `open_bss`) changes.
+    pub fn crypto_mutation_seq(&self) -> u64 {
+        self.crypto_mutation_seq.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {
@@ -684,6 +697,7 @@ mod state_tests {
     fn tk_mutation_seq_tracks_only_tk_updates() {
         let s = StateStore::new("a");
         let before = s.tk_mutation_seq();
+        let crypto_before = s.crypto_mutation_seq();
         let tk_key = StateKey::UserField { client: "c1".into(), field: "tk".into() };
         s.set_local(
             StateKey::UserField { client: "c1".into(), field: "identity".into() },
@@ -691,13 +705,24 @@ mod state_tests {
             None,
         );
         assert_eq!(s.tk_mutation_seq(), before, "unrelated fields must not invalidate TK caches");
+        assert_eq!(s.crypto_mutation_seq(), crypto_before);
         s.set_local(tk_key.clone(), json!({"tk": "00"}), None);
         assert_eq!(s.tk_mutation_seq(), before + 1);
+        assert_eq!(s.crypto_mutation_seq(), crypto_before + 1);
         let mut upd = s.get_update(&tk_key, now_ms()).unwrap();
         upd.version.seq += 1;
         upd.value = json!({"tk": "11"});
         assert!(s.apply_remote(upd));
         assert_eq!(s.tk_mutation_seq(), before + 2, "remote TK updates must invalidate too");
+        assert_eq!(s.crypto_mutation_seq(), crypto_before + 2);
+        s.set_local(
+            StateKey::UserField { client: "c1".into(), field: "open_bss".into() },
+            json!({"bssid": "02:00:00:00:00:02"}),
+            None,
+        );
+        assert_eq!(s.crypto_mutation_seq(), crypto_before + 3,
+                   "open_bss updates must invalidate the unified crypto cache");
+        assert_eq!(s.tk_mutation_seq(), before + 2);
     }
 
     #[test]

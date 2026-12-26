@@ -49,6 +49,9 @@ else
 fi
 echo "== Rust tests =="
 cargo test --manifest-path controller/Cargo.toml
+echo "== Crypto line-rate cycle budget (release) =="
+cargo test --release --manifest-path controller/Cargo.toml \
+  dataplane_crypto_meets_2_4ghz_line_rate -- --nocapture
 if [ "${1:-}" = "--with-clickhouse" ]; then
   ch="${2:?usage: $0 --with-clickhouse http://host:port}"
   echo "== ClickHouse persist roundtrip =="

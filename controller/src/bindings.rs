@@ -703,6 +703,8 @@ fn controller_local_benchmarks_cover_hot_paths() {
     ] {
         assert!(src.contains(marker), "missing local benchmark for {marker}");
     }
+    assert!(src.contains("dataplane_crypto_meets_2_4ghz_line_rate"),
+            "perf test must enforce 2.4GHz CCMP/GCMP line-rate budget");
 }
 
 #[test]
