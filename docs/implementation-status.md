@@ -474,3 +474,36 @@ the tunnel (2.0–2.9 ms).
 - Tests: worker unit tests cover SVG/raster/PDF vector+fallback/DXF/DWG/IFC;
   Rust tests cover worker import through the controller API, sanitization,
   apply, scale calibration, and auth.
+
+## EAP relay concurrency ceiling and reauth storm contract (2026-12-26)
+
+Requirement from fleet operations: an AP must survive a full-blown
+reauthentication storm — 1024 clients reauthenticating within one second on
+EAP-TTLS/EAP-GTC/PAP, which is 6-8 EAP round trips per conversation.
+
+Measured/verified constraints in the current relay (`eap_relay.rs`):
+
+- **One global upstream socket**: every `radius_exchange` sends and receives
+  on a single UDP socket guarded by a mutex held for the whole exchange —
+  all EAP conversations on all APs serialize through it.
+- **Fresh RADIUS id per exchange** (`next_radius_id()` is called per request
+  build, not per session): a session's rounds do not share an id, so the
+  256-id space caps *in-flight exchanges*, not sessions; demultiplexing by
+  id alone is impossible — responses must be matched via the State attribute.
+- **Blocking recv in the exchange path**: up to `proxy.timeout` (2 s) per
+  round trip on the agent's uloop loop.
+
+Storm tests (`3dbb5a5`):
+
+- `reauth_storm_256_clients_6_rounds` — passing; 256 concurrent 6-round
+  TTLS/PAP conversations with per-session correctness, PMK capture, and M1
+  emission (requires the keyed BSS + AP profile registry in the store).
+- `reauth_storm_1024_clients_6_rounds` — ignored; the executable contract
+  the async agent bus must satisfy: 1024 clients x 6 round trips inside 1 s
+  with 500 us upstream latency. Structurally unreachable for the current
+  relay (1024 x 6 x 500 us = ~3 s at best under full serialization).
+
+Decision reaffirmed: EAP (then RADIUS) moves to the async agent message bus
+(framed, multiplexed, push-capable — the controller-controller peer wire
+pattern); desired-state polling follows. The synchronous POST channel stays
+only for classic non-keyed APs.
