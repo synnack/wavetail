@@ -18,6 +18,8 @@ pub struct FleetConfig {
     pub groups: HashMap<String, GroupConfig>,
     /// Named coverage areas (logical zones) APs can be assigned to.
     pub areas: HashMap<String, AreaConfig>,
+    /// Approved mDNS devices and the client lookup areas where they are allowed.
+    pub mdns_devices: HashMap<String, MdnsDeviceConfig>,
     pub aps: Vec<ApConfig>,
 }
 
@@ -164,6 +166,13 @@ pub struct GroupConfig {
 #[derive(Debug, Clone)]
 pub struct AreaConfig {
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MdnsDeviceConfig {
+    pub mac: String,
+    pub lookup_areas: Vec<String>,
+    pub services: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -1119,6 +1128,8 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let mut vlans = HashMap::new();
     let mut groups = HashMap::new();
     let mut areas: HashMap<String, AreaConfig> = HashMap::new();
+    let mut mdns_devices: HashMap<String, MdnsDeviceConfig> = HashMap::new();
+    let mut root_mdns_device_nodes = Vec::new();
     let mut aps = Vec::new();
     let mut root_ap_nodes = Vec::new();
     let mut root_profile_nodes = Vec::new();
@@ -1258,6 +1269,18 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     }
                 }
             }
+            "mdns-devices" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() == "mdns-device" {
+                            root_mdns_device_nodes.push(child);
+                        } else {
+                            return Err(format!("mdns-devices: unknown child '{}'", child.name().value()));
+                        }
+                    }
+                }
+            }
+            "mdns-device" => root_mdns_device_nodes.push(node),
             "ap" => root_ap_nodes.push(node),
             "api-key" => root_api_key_nodes.push(node),
             "ssid-profile" => root_profile_nodes.push(node),
@@ -1326,10 +1349,52 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
             return Err(format!("duplicate group '{name}'"));
         }
     }
+    for node in root_mdns_device_nodes {
+        let name = node_arg_string(node, 0).ok_or("mdns-device missing name argument")?;
+        if name.trim().is_empty() {
+            return Err("mdns-device name must not be empty".into());
+        }
+        let mut mac: Option<String> = None;
+        let mut lookup_areas: Vec<String> = Vec::new();
+        let mut services: Vec<String> = Vec::new();
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                match child.name().value() {
+                    "mac" => {
+                        if mac.is_some() { return Err(format!("mdns-device '{name}': duplicate mac")); }
+                        let raw = node_arg_string(child, 0).ok_or_else(|| format!("mdns-device '{name}': mac value required"))?;
+                        let parsed = crate::ha::parse_mac(&raw).map_err(|e| format!("mdns-device '{name}': {e}"))?;
+                        mac = Some(format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]));
+                    }
+                    "lookup-area" => {
+                        let a = node_arg_string(child, 0).ok_or_else(|| format!("mdns-device '{name}': lookup-area value required"))?;
+                        if a.trim().is_empty() { return Err(format!("mdns-device '{name}': lookup-area must not be empty")); }
+                        lookup_areas.push(a);
+                    }
+                    "service" => {
+                        let s = node_arg_string(child, 0).ok_or_else(|| format!("mdns-device '{name}': service value required"))?;
+                        services.push(crate::mdns::canonical_service(&s).map_err(|e| format!("mdns-device '{name}': {e}"))?);
+                    }
+                    other => return Err(format!("mdns-device '{name}': unknown child node '{other}'")),
+                }
+            }
+        }
+        let mac = mac.ok_or_else(|| format!("mdns-device '{name}': mac required"))?;
+        if lookup_areas.is_empty() { return Err(format!("mdns-device '{name}': at least one lookup-area required")); }
+        if services.is_empty() { return Err(format!("mdns-device '{name}': at least one service required")); }
+        lookup_areas.sort();
+        lookup_areas.dedup();
+        services.sort();
+        services.dedup();
+        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services }).is_some() {
+            return Err(format!("duplicate mdns-device '{name}'"));
+        }
+    }
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, aps })
+    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -1399,6 +1464,26 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         }
         areas_node.set_children(ac);
         doc.nodes_mut().push(areas_node);
+    }
+
+    if !fleet.mdns_devices.is_empty() {
+        let mut names: Vec<&String> = fleet.mdns_devices.keys().collect();
+        names.sort();
+        let mut root = KdlNode::new("mdns-devices");
+        let mut rc = KdlDocument::new();
+        for name in names {
+            let d = &fleet.mdns_devices[name];
+            let mut n = KdlNode::new("mdns-device");
+            n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+            let mut cc = KdlDocument::new();
+            push_stmt_str(&mut cc, "mac", &d.mac);
+            for a in &d.lookup_areas { push_stmt_str(&mut cc, "lookup-area", a); }
+            for svc in &d.services { push_stmt_str(&mut cc, "service", svc); }
+            n.set_children(cc);
+            rc.nodes_mut().push(n);
+        }
+        root.set_children(rc);
+        doc.nodes_mut().push(root);
     }
 
     if let Some(sl) = &fleet.syslog {
@@ -1927,6 +2012,22 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         if let Some(v) = ap.mdns_wireless_2g { eff_mdns_wireless[0] = Some(v); }
         if let Some(v) = ap.mdns_wireless_5g { eff_mdns_wireless[1] = Some(v); }
         if let Some(v) = ap.mdns_wireless_6g { eff_mdns_wireless[2] = Some(v); }
+        let mdns_whitelist_active = !fleet.mdns_devices.is_empty();
+        let mut ap_mdns_devices: Vec<serde_json::Value> = Vec::new();
+        if let Some(area) = &ap.area {
+            let mut devs: Vec<&MdnsDeviceConfig> = fleet
+                .mdns_devices
+                .values()
+                .filter(|d| d.lookup_areas.iter().any(|a| a == area))
+                .collect();
+            devs.sort_by(|a, b| a.mac.cmp(&b.mac));
+            for d in devs {
+                ap_mdns_devices.push(serde_json::json!({
+                    "mac": d.mac,
+                    "services": d.services,
+                }));
+            }
+        }
         // Store the fleet-level AP record (identity + effective policy, not hardware)
         let ap_entry = serde_json::json!({
             "groups": ap.groups,
@@ -1954,6 +2055,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 "5g": eff_mdns_wireless[1].unwrap_or(false),
                 "6g": eff_mdns_wireless[2].unwrap_or(false),
             },
+            "mdns_whitelist_active": mdns_whitelist_active,
+            "mdns_devices": ap_mdns_devices,
+            "mdns_device_macs": fleet.mdns_devices.values().map(|d| d.mac.clone()).collect::<Vec<_>>(),
             "floor": ap.floor,
             "position": ap.position,
             "height": ap.height,
@@ -2680,6 +2784,85 @@ ap "a1" {
         let bad_width = kdl.replace("channel-width 80", "channel-width 60");
         let bad = parse_kdl(&bad_width).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("channel-width"));
+    }
+
+    #[test]
+    fn mdns_devices_parse_render_validate_and_resolve() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+areas {
+    area "lobby"
+    area "warehouse"
+}
+mdns-devices {
+    mdns-device "printer" {
+        mac "AA:BB:CC:DD:EE:FF"
+        lookup-area "lobby"
+        service "_IPP._TCP.local"
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        radio "5g" {
+            ssid "p"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "g"
+    area "lobby"
+}
+ap "other-ap" {
+    ap-group "g"
+    area "warehouse"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let d = &fleet.mdns_devices["printer"];
+        assert_eq!(d.mac, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(d.lookup_areas, vec!["lobby"]);
+        assert_eq!(d.services, vec!["_ipp._tcp"]);
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("mdns-devices {"), "{rendered}");
+        assert!(rendered.contains("lookup-area lobby"), "{rendered}");
+        assert!(rendered.contains("service _ipp._tcp"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        crate::config::validate_fleet(&reparsed).unwrap();
+        assert_eq!(reparsed.mdns_devices["printer"].mac, "aa:bb:cc:dd:ee:ff");
+
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let ap1 = store.get(&StateKey::UserField { client: "ap:test-ap".into(), field: "fleet".into() }, now).unwrap();
+        assert_eq!(ap1["mdns_whitelist_active"], serde_json::json!(true));
+        assert_eq!(ap1["mdns_devices"][0]["mac"], "aa:bb:cc:dd:ee:ff");
+        assert_eq!(ap1["mdns_devices"][0]["services"], serde_json::json!(["_ipp._tcp"]));
+        assert_eq!(ap1["mdns_device_macs"], serde_json::json!(["aa:bb:cc:dd:ee:ff"]));
+        let ap2 = store.get(&StateKey::UserField { client: "ap:other-ap".into(), field: "fleet".into() }, now).unwrap();
+        assert_eq!(ap2["mdns_devices"], serde_json::json!([]));
+
+        // Service list is mandatory.
+        let missing_service = parse_kdl(&kdl.replace("        service \"_IPP._TCP.local\"\n", "")).unwrap_err();
+        assert!(missing_service.contains("service required"), "{missing_service}");
+        // Lookup area is mandatory and must exist.
+        let bad_area = parse_kdl(&kdl.replace("lookup-area \"lobby\"", "lookup-area \"nowhere\"")).unwrap();
+        assert!(crate::config::validate_fleet(&bad_area).unwrap_err().contains("unknown lookup-area"));
+        // Duplicate MACs are rejected.
+        let dup_mac = parse_kdl(&kdl.replace("ap \"other-ap\"", "ap \"other-ap\"").replace(
+            "mdns-device \"printer\" {",
+            "mdns-device \"printer2\" {\n        mac \"AA:BB:CC:DD:EE:FF\"\n        lookup-area \"lobby\"\n        service \"_http._tcp\"\n    }\n    mdns-device \"printer\" {",
+        )).unwrap();
+        assert!(crate::config::validate_fleet(&dup_mac).unwrap_err().contains("duplicate MAC"));
     }
 
     #[test]

@@ -34,6 +34,7 @@ fn usage() -> ! {
            show diff                       diff candidate vs active\n\
            show users [prefix] [--tk]      central STA/user table (TK hidden by default)\n\
            show aps [prefix]               AP model, endpoint and clients per radio\n\
+           show mdns [filter]              observed mDNS devices/services per VLAN\n\
            set <path> <value>              set candidate value, preserving comments/order\n\
            delete <path>                   delete candidate path, preserving comments/order\n\
            load override <file>            replace candidate from file\n\
@@ -129,7 +130,7 @@ const API_KEY_PROPS: &[&str] = &["key", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "mdns"];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
@@ -660,7 +661,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" | "cli" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, users or APs",
+        "show" => "Show active/candidate configuration, diff, users, APs or mDNS database",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -703,6 +704,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "diff" => "Show unified diff candidate vs active",
             "users" => "Show central STA/user table",
             "aps" => "Show APs, models, endpoints and client counts",
+            "mdns" => "Show passive mDNS device/service database per VLAN",
             _ => "Available option",
         };
     }
@@ -1030,6 +1032,85 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
         out.push('\n');
     }
     out
+}
+
+fn fmt_mdns_age(last_ms: u64, now_ms: u64) -> String {
+    let age = now_ms.saturating_sub(last_ms) / 1000;
+    if age < 1 { "now".into() }
+    else if age < 60 { format!("{age}s ago") }
+    else if age < 3600 { format!("{}m ago", age / 60) }
+    else { format!("{}h ago", age / 3600) }
+}
+
+fn render_mdns_table(devices: &[serde_json::Value], filter: Option<&str>, now_ms: u64) -> String {
+    let headers: Vec<String> = ["VLAN", "MAC", "IP", "AP", "AREA", "SERVICE", "INSTANCE", "HOST", "TXT", "LAST"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let needle = filter.map(|s| s.to_ascii_lowercase());
+    for d in devices {
+        let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+        let vlan = d.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        let mac = s(d, "mac").unwrap_or_else(|| "-".into());
+        let ip = s(d, "ip").unwrap_or_else(|| "-".into());
+        let ap = s(d, "ap").unwrap_or_else(|| "-".into());
+        let area = s(d, "area").unwrap_or_else(|| "-".into());
+        let last = d.get("last_seen_ms").and_then(|v| v.as_u64()).map(|t| fmt_mdns_age(t, now_ms)).unwrap_or_else(|| "-".into());
+        let svcs = d.get("services").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for svc in svcs {
+            let service = s(&svc, "service").unwrap_or_else(|| "-".into());
+            let join = |k: &str| {
+                svc.get(k).and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "-".into())
+            };
+            let row = vec![
+                vlan.clone(), mac.clone(), ip.clone(), ap.clone(), area.clone(),
+                service, join("instances"), join("hostnames"), join("txt"), last.clone(),
+            ];
+            if let Some(n) = &needle {
+                if !row.iter().any(|c| c.to_ascii_lowercase().contains(n)) { continue; }
+            }
+            rows.push(row);
+        }
+    }
+    if rows.is_empty() { return "(none)\n".into(); }
+    let cols = headers.len();
+    let mut widths = vec![0usize; cols];
+    for (i, h) in headers.iter().enumerate() { widths[i] = h.chars().count(); }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() { widths[i] = widths[i].max(cell.chars().count()); }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        let mut out = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 { out.push_str(" │ "); }
+            out.push_str(c);
+            for _ in 0..widths[i].saturating_sub(c.chars().count()) { out.push(' '); }
+        }
+        out
+    };
+    let mut out = String::new();
+    out.push_str(&fmt_row(&headers));
+    out.push('\n');
+    for i in 0..cols {
+        if i > 0 { out.push_str("─┼─"); }
+        for _ in 0..widths[i] { out.push('─'); }
+    }
+    out.push('\n');
+    for row in &rows {
+        out.push_str(&fmt_row(row));
+        out.push('\n');
+    }
+    out
+}
+
+async fn mdns_table(cfg: &CliConfig, filter: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/mdns", None).await?;
+    let devices = v["devices"].as_array().cloned().unwrap_or_default();
+    Ok(render_mdns_table(&devices, filter, wifictl_core::now_ms()))
 }
 
 async fn aps_table(cfg: &CliConfig, prefix: Option<&str>) -> Result<String, Box<dyn Error>> {
@@ -1427,7 +1508,13 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(aps_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix]".into()),
+                [a, tail @ ..] if a == "mdns" => {
+                    if tail.len() > 1 {
+                        return Err("usage: show mdns [filter]".into());
+                    }
+                    Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
+                }
+                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show mdns [filter]".into()),
             }
         }
         "configure" => {
@@ -2502,6 +2589,37 @@ ap "ap1" {
         assert!(shown.contains("aabbccddeeff00112233445566778899"), "{shown}");
         assert_eq!(render_users_table(&[], false), "(none)\n");
         assert_eq!(parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(), (Some("02:00"), true));
+    }
+
+    #[test]
+    fn renders_mdns_table_and_filters() {
+        let devices = vec![serde_json::json!({
+            "vlan": 100,
+            "mac": "02:00:00:00:00:09",
+            "ip": "10.0.100.5",
+            "ap": serde_json::Value::Null,
+            "area": serde_json::Value::Null,
+            "last_seen_ms": 9000u64,
+            "services": [{
+                "service": "_ipp._tcp",
+                "instances": ["Kyocera ECOSYS M5521cdn"],
+                "hostnames": ["printer.local"],
+                "txt": ["model=M5521"],
+                "last_seen_ms": 9000u64
+            }]
+        })];
+        let out = render_mdns_table(&devices, None, 10_000);
+        assert!(out.contains("VLAN"), "{out}");
+        assert!(out.contains("SERVICE"), "{out}");
+        assert!(out.contains("100"), "{out}");
+        assert!(out.contains("02:00:00:00:00:09"), "{out}");
+        assert!(out.contains("_ipp._tcp"), "{out}");
+        assert!(out.contains("Kyocera ECOSYS M5521cdn"), "{out}");
+        assert!(out.contains("printer.local"), "{out}");
+        assert!(out.contains("1s ago"), "{out}");
+        assert!(render_mdns_table(&devices, Some("kyocera"), 10_000).contains("_ipp._tcp"));
+        assert_eq!(render_mdns_table(&devices, Some("nomatch"), 10_000), "(none)\n");
+        assert_eq!(render_mdns_table(&[], None, 10_000), "(none)\n");
     }
 
     #[test]

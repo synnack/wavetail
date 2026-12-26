@@ -124,6 +124,33 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    let mut mdns_macs: HashSet<String> = HashSet::new();
+    for (name, d) in &fleet.mdns_devices {
+        if name.trim().is_empty() {
+            return Err("mdns-device name must not be empty".into());
+        }
+        if crate::ha::parse_mac(&d.mac).is_err() {
+            return Err(format!("mdns-device '{name}': invalid mac '{}'", d.mac));
+        }
+        if d.lookup_areas.is_empty() {
+            return Err(format!("mdns-device '{name}': at least one lookup-area required"));
+        }
+        for a in &d.lookup_areas {
+            if !fleet.areas.contains_key(a) {
+                return Err(format!("mdns-device '{name}': unknown lookup-area '{a}'"));
+            }
+        }
+        if d.services.is_empty() {
+            return Err(format!("mdns-device '{name}': at least one service required"));
+        }
+        for svc in &d.services {
+            crate::mdns::canonical_service(svc)
+                .map_err(|e| format!("mdns-device '{name}': {e}"))?;
+        }
+        if !mdns_macs.insert(d.mac.to_ascii_lowercase()) {
+            return Err(format!("mdns-device '{name}': duplicate MAC '{}'", d.mac));
+        }
+    }
     let check_site_ref = |owner: &str, site: &Option<String>| -> Result<(), String> {
         if let Some(s) = site {
             if !fleet.sites.contains_key(s) {

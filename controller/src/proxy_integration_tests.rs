@@ -959,6 +959,129 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     assert!(no_wired.clear().is_empty(), "missing wired VLAN port must skip announcement");
 }
 
+fn mdns_dns_frame(src_mac: [u8; 6], service: &str, instance: Option<&str>, host: Option<&str>) -> Vec<u8> {
+    let mut frame = vec![0u8; 14 + 20 + 8];
+    frame[0..6].copy_from_slice(&[0x01, 0x00, 0x5e, 0, 0, 0xfb]);
+    frame[6..12].copy_from_slice(&src_mac);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut frame[14..];
+    ip[0] = 0x45; ip[9] = 17;
+    ip[12..16].copy_from_slice(&[10, 0, 100, 9]);
+    ip[16..20].copy_from_slice(&[224, 0, 0, 251]);
+    let udp = &mut ip[20..];
+    udp[0..2].copy_from_slice(&5353u16.to_be_bytes());
+    udp[2..4].copy_from_slice(&5353u16.to_be_bytes());
+    let labels = |s: &str, out: &mut Vec<u8>| {
+        for l in s.split('.') {
+            out.push(l.len() as u8);
+            out.extend_from_slice(l.as_bytes());
+        }
+        out.push(0);
+    };
+    let mut dns = Vec::new();
+    if let Some(inst) = instance {
+        dns.extend_from_slice(&[0, 0, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        labels(&format!("{service}.local"), &mut dns);
+        dns.extend_from_slice(&[0, 12, 0, 1]);
+        labels(&format!("{service}.local"), &mut dns);
+        dns.extend_from_slice(&[0, 12, 0, 1, 0, 0, 0, 120]);
+        let mut rdata = Vec::new();
+        labels(&format!("{inst}.{service}.local"), &mut rdata);
+        dns.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        dns.extend_from_slice(&rdata);
+        if let Some(h) = host {
+            labels(&format!("{inst}.{service}.local"), &mut dns);
+            dns.extend_from_slice(&[0, 33, 0, 1, 0, 0, 0, 120]);
+            let mut srv = vec![0u8; 6];
+            labels(h, &mut srv);
+            dns.extend_from_slice(&(srv.len() as u16).to_be_bytes());
+            dns.extend_from_slice(&srv);
+        }
+    } else {
+        // Query only: one question for _service._proto.local PTR.
+        dns.extend_from_slice(&[0, 0, 0x00, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        labels(&format!("{service}.local"), &mut dns);
+        dns.extend_from_slice(&[0, 12, 0, 1]);
+    }
+    let ulen = (8 + dns.len()) as u16;
+    udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+    frame.extend_from_slice(&dns);
+    frame
+}
+
+#[test]
+fn mdns_device_service_whitelist_is_area_scoped() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    set_pair(&store, "ap2", &["controller0", "controller1"]);
+    let mac1_s = "02:00:00:00:00:11";
+    let mac2_s = "02:00:00:00:00:12";
+    let dev_s = "02:00:00:00:00:99";
+    set_client_ip(&store, mac1_s, "ap1", 100, Some("10.0.100.201"), None);
+    set_client_ip(&store, mac2_s, "ap2", 100, Some("10.0.100.202"), None);
+    for mac in [mac1_s, mac2_s] {
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "owner".into() },
+            serde_json::json!("controller0"),
+            None,
+        );
+    }
+    let dev_mac = mac_bytes(dev_s);
+    let common = serde_json::json!({
+        "mdns_whitelist_active": true,
+        "mdns_device_macs": [dev_s],
+    });
+    store.set_local(
+        StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+        serde_json::json!({
+            "area": "lobby",
+            "mdns_whitelist_active": true,
+            "mdns_device_macs": [dev_s],
+            "mdns_devices": [{"mac": dev_s, "services": ["_ipp._tcp"]}],
+        }),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: "ap:ap2".into(), field: "fleet".into() },
+        serde_json::json!({
+            "area": "warehouse",
+            "mdns_whitelist_active": true,
+            "mdns_device_macs": [dev_s],
+            "mdns_devices": [],
+        }),
+        None,
+    );
+    let _ = common;
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mac1 = mac_bytes(mac1_s);
+    let mac2 = mac_bytes(mac2_s);
+    let _ = sim.client("tun1", 100, &arp_request(mac1, [10, 0, 100, 201], [10, 0, 100, 1]));
+    let _ = sim.client("tun2", 100, &arp_request(mac2, [10, 0, 100, 202], [10, 0, 100, 1]));
+
+    // Wired printer response allowed only for APs whose area allows looking it up.
+    let ipp = mdns_dns_frame(dev_mac, "_ipp._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"));
+    let caps = sim.router(100, &ipp);
+    assert!(caps.iter().any(|(i, f)| i == "tun1" && &f[0..6] == &mac1), "{caps:?}");
+    assert!(!caps.iter().any(|(i, _)| i == "tun2"), "{caps:?}");
+    let snap = crate::mdns::snapshot_json(&store, crate::now_ms());
+    let devices = snap["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["services"][0]["service"], "_ipp._tcp");
+    assert_eq!(devices[0]["services"][0]["instances"][0], "Kyocera ECOSYS M5521cdn");
+
+    // A service not on the device whitelist is not relayed.
+    let http = mdns_dns_frame(dev_mac, "_http._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"));
+    assert!(sim.router(100, &http).is_empty());
+
+    // Client queries in the allowed area reach wired; other areas do not.
+    let query = mdns_dns_frame(mac1, "_ipp._tcp", None, None);
+    let caps = sim.client("tun1", 100, &query);
+    assert!(caps.iter().any(|(i, _)| i == "router0"), "{caps:?}");
+    let query2 = mdns_dns_frame(mac2, "_ipp._tcp", None, None);
+    assert!(sim.client("tun2", 100, &query2).is_empty());
+}
+
 #[test]
 fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     let store = Arc::new(StateStore::new("controller0"));

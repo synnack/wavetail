@@ -39,6 +39,9 @@ pub struct MdnsPolicy {
     pub wireless_to_wired: bool,
     pub wired_to_wireless: [bool; 3],
     pub wireless_to_wireless: [bool; 3],
+    pub whitelist_active: bool,
+    /// Per-device allowed service types (MAC -> canonical service names).
+    pub devices: HashMap<[u8; 6], HashSet<String>>,
 }
 
 impl MdnsPolicy {
@@ -80,6 +83,7 @@ pub struct ProxyEngine {
     pub ra_cache: RaCache,
     pub ra_scheduler: RaRelayScheduler,
     mdns_policies: HashMap<String, MdnsPolicy>,
+    mdns_known_devices: HashSet<[u8; 6]>,
     pending_announcements: Vec<OwnershipAnnouncement>,
 }
 
@@ -97,6 +101,7 @@ impl ProxyEngine {
             ra_cache: RaCache::default(),
             ra_scheduler: RaRelayScheduler::new(ra_interval_ms),
             mdns_policies: HashMap::new(),
+            mdns_known_devices: HashSet::new(),
             pending_announcements: Vec::new(),
         }
     }
@@ -121,6 +126,7 @@ impl ProxyEngine {
         let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
         let mut clients: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
         let mut mdns_policies: HashMap<String, MdnsPolicy> = HashMap::new();
+        let mut mdns_known_devices: HashSet<[u8; 6]> = HashSet::new();
         let mut synced_ra: Vec<RaCacheEntry> = Vec::new();
         for u in &snap {
             if let crate::StateKey::UserField { client, field } = &u.key {
@@ -161,6 +167,28 @@ impl ProxyEngine {
                                 .and_then(|v| v.get(*b))
                                 .and_then(|v| v.as_bool()).unwrap_or(false);
                         }
+                        pol.whitelist_active = u.value.get("mdns_whitelist_active")
+                            .and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(devs) = u.value.get("mdns_devices").and_then(|v| v.as_array()) {
+                            for d in devs {
+                                let Some(mac_s) = d.get("mac").and_then(|v| v.as_str()) else { continue };
+                                let Ok(mac) = ha::parse_mac(mac_s) else { continue };
+                                let mut services = HashSet::new();
+                                if let Some(svcs) = d.get("services").and_then(|v| v.as_array()) {
+                                    for s in svcs.iter().filter_map(|x| x.as_str()) {
+                                        if let Ok(c) = crate::mdns::canonical_service(s) {
+                                            services.insert(c);
+                                        }
+                                    }
+                                }
+                                pol.devices.insert(mac, services);
+                            }
+                        }
+                        if let Some(macs) = u.value.get("mdns_device_macs").and_then(|v| v.as_array()) {
+                            for m in macs.iter().filter_map(|x| x.as_str()) {
+                                if let Ok(mac) = ha::parse_mac(m) { mdns_known_devices.insert(mac); }
+                            }
+                        }
                         mdns_policies.insert(ap.to_string(), pol);
                     }
                 } else if matches!(
@@ -182,6 +210,7 @@ impl ProxyEngine {
         self.upstream_healthy = upstream;
         self.tunnel_healthy = tunnel;
         self.mdns_policies = mdns_policies;
+        self.mdns_known_devices = mdns_known_devices;
 
         let mut new_by_ip = HashMap::new();
         let mut new_by_mac = HashMap::new();
@@ -403,19 +432,53 @@ impl ProxyEngine {
         self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
 
+    fn mdns_device_allows(pol: &MdnsPolicy, mac: &[u8; 6], services: &[String]) -> bool {
+        let Some(allowed) = pol.devices.get(mac) else { return false };
+        if services.is_empty() { return false; }
+        services.iter().any(|s| allowed.contains(s))
+    }
+
+    fn mdns_any_device_allows(pol: &MdnsPolicy, services: &[String]) -> bool {
+        if services.is_empty() { return false; }
+        pol.devices.values().any(|allowed| services.iter().any(|s| allowed.contains(s)))
+    }
+
+    pub fn mdns_is_known_device(&self, mac: &[u8; 6]) -> bool {
+        self.mdns_known_devices.contains(mac)
+    }
+
     /// mDNS policy: wireless client -> wired uplink allowed for its AP/group.
-    pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6]) -> bool {
+    pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6], services: &[String]) -> bool {
         let Some(b) = self.by_mac.get(mac) else { return false };
         if !self.should_proxy_client(b) { return false; }
-        self.mdns_policies.get(&b.ap).map(|p| p.wireless_to_wired).unwrap_or(false)
+        let Some(pol) = self.mdns_policies.get(&b.ap) else { return false };
+        if pol.whitelist_active {
+            return Self::mdns_any_device_allows(pol, services);
+        }
+        pol.wireless_to_wired
+    }
+
+    /// mDNS policy: announcements/responses from a wireless whitelisted
+    /// device to wireless clients in areas that allow looking it up.
+    pub fn mdns_wireless_device_targets(&self, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
+        let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
+        if !self.should_proxy_client(src) { return Vec::new(); }
+        self.by_mac.values()
+            .filter(|b| b.mac != src.mac && b.vlan == src.vlan && self.should_proxy_client(b))
+            .filter(|b| self.mdns_policies.get(&b.ap)
+                .map(|p| p.whitelist_active && Self::mdns_device_allows(p, src_mac, services))
+                .unwrap_or(false))
+            .map(|b| b.mac)
+            .collect()
     }
 
     /// mDNS policy: wireless -> wireless targets on the same AP/VLAN for the
-    /// source client's radio whitelist.
-    pub fn mdns_wireless_to_wireless_targets(&self, src_mac: &[u8; 6]) -> Vec<[u8; 6]> {
+    /// source client's radio whitelist (legacy direction policy).
+    pub fn mdns_wireless_to_wireless_targets(&self, src_mac: &[u8; 6], _services: &[String]) -> Vec<[u8; 6]> {
         let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
         if !self.should_proxy_client(src) { return Vec::new(); }
         let Some(pol) = self.mdns_policies.get(&src.ap) else { return Vec::new() };
+        if pol.whitelist_active { return Vec::new(); }
         if !pol.wireless_allows(src.band.as_deref()) { return Vec::new(); }
         self.by_mac.values()
             .filter(|b| b.mac != src.mac && b.ap == src.ap && b.vlan == src.vlan &&
@@ -424,12 +487,18 @@ impl ProxyEngine {
             .collect()
     }
 
-    /// mDNS policy: wired -> wireless targets on a VLAN, per target radio.
-    pub fn mdns_wired_to_wireless_targets(&self, vlan: u16) -> Vec<[u8; 6]> {
+    /// mDNS policy: wired -> wireless targets on a VLAN, per target radio or
+    /// per whitelisted device/service/area.
+    pub fn mdns_wired_to_wireless_targets(&self, vlan: u16, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         self.by_mac.values()
             .filter(|b| b.vlan == Some(vlan) && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
-                .map(|p| p.wired_allows(b.band.as_deref())).unwrap_or(false))
+                .map(|p| if p.whitelist_active {
+                    Self::mdns_device_allows(p, src_mac, services)
+                } else {
+                    p.wired_allows(b.band.as_deref())
+                })
+                .unwrap_or(false))
             .map(|b| b.mac)
             .collect()
     }

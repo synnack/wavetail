@@ -7,7 +7,7 @@
 
 use crate::ha;
 use crate::proxy::ProxyEngine;
-use crate::StateStore;
+use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::fd::RawFd;
@@ -1029,11 +1029,33 @@ pub(crate) fn handle_tunnel_frame(
                 src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
             crate::fingerprint::record_mac(&store, src_mac);
             crate::fingerprint::record_mdns(&store, &mac_s, &clean);
+            let ap = store.get(
+                &StateKey::UserField { client: mac_s.clone(), field: "ap".into() },
+                now,
+            ).and_then(|v| v.as_str().map(String::from));
+            let area = ap.as_ref().and_then(|a| {
+                store.get(
+                    &StateKey::UserField { client: format!("ap:{a}"), field: "fleet".into() },
+                    now,
+                ).and_then(|v| v.get("area").and_then(|x| x.as_str()).map(String::from))
+            });
+            crate::mdns::record_frame(&store, vlan, &clean, ap.as_deref(), area.as_deref(), now);
         }
-        let (to_wired, targets) = {
+        let services = crate::mdns::services_in_frame(&clean);
+        let (is_device, to_wired, targets, w2w) = {
             let eng = engine.lock().unwrap();
-            (eng.mdns_wireless_to_wired(&src_mac), eng.mdns_wireless_to_wireless_targets(&src_mac))
+            if eng.mdns_is_known_device(&src_mac) {
+                (true, false, eng.mdns_wireless_device_targets(&src_mac, &services), Vec::new())
+            } else {
+                (
+                    false,
+                    eng.mdns_wireless_to_wired(&src_mac, &services),
+                    Vec::new(),
+                    eng.mdns_wireless_to_wireless_targets(&src_mac, &services),
+                )
+            }
         };
+        let _ = is_device;
         if to_wired {
             let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
             if let Some(wired) = wired {
@@ -1041,9 +1063,10 @@ pub(crate) fn handle_tunnel_frame(
                 crate::metrics::proxy_mdns_relayed();
             }
         }
-        if !targets.is_empty() {
+        let all_targets: Vec<[u8; 6]> = targets.into_iter().chain(w2w.into_iter()).collect();
+        if !all_targets.is_empty() {
             let sh = shared.lock().unwrap();
-            for t in targets {
+            for t in all_targets {
                 if let Some(tif) = sh.client_ifaces.get(&t) {
                     let mut out = clean.clone();
                     out[0..6].copy_from_slice(&t);
@@ -1245,14 +1268,22 @@ pub(crate) fn handle_wired_frame(
         0
     };
     if is_mdns_frame(&clean) {
-        let targets = engine.lock().unwrap().mdns_wired_to_wireless_targets(vlan);
-        let sh = shared.lock().unwrap();
-        for t in targets {
-            if let Some(iface) = sh.client_ifaces.get(&t) {
-                let mut out = clean.clone();
-                out[0..6].copy_from_slice(&t);
-                sh.send_to_iface(iface, &out);
-                crate::metrics::proxy_mdns_relayed();
+        if clean.len() >= 12 {
+            let mut src_mac = [0u8; 6];
+            src_mac.copy_from_slice(&clean[6..12]);
+            if let Some(store) = shared.lock().unwrap().store.clone() {
+                crate::mdns::record_frame(&store, vlan, &clean, None, None, now);
+            }
+            let services = crate::mdns::services_in_frame(&clean);
+            let targets = engine.lock().unwrap().mdns_wired_to_wireless_targets(vlan, &src_mac, &services);
+            let sh = shared.lock().unwrap();
+            for t in targets {
+                if let Some(iface) = sh.client_ifaces.get(&t) {
+                    let mut out = clean.clone();
+                    out[0..6].copy_from_slice(&t);
+                    sh.send_to_iface(iface, &out);
+                    crate::metrics::proxy_mdns_relayed();
+                }
             }
         }
         return;

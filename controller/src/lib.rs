@@ -30,6 +30,7 @@ pub mod issues;
 
 pub mod locate;
 pub mod mcp;
+pub mod mdns;
 pub mod metrics;
 pub mod neighbor;
 pub mod proxy;

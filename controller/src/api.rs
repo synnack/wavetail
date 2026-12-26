@@ -459,6 +459,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
         ("GET", "/v1/state/ops") => {
             response("200 OK", &crate::ops::ops_state_json(store, now_ms()))
         }
+        ("GET", "/v1/state/mdns") => {
+            response("200 OK", &crate::mdns::snapshot_json(store, now_ms()))
+        }
         ("GET", "/v1/state/snapshot") => {
             let updates = store.snapshot(now_ms());
             response("200 OK", &serde_json::json!({"updates": updates}))
@@ -2081,6 +2084,7 @@ async fn route_read(store: &std::sync::Arc<StateStore>, cfg: &ConfigManager, pat
                 }),
             )
         }
+        "/v1/read/mdns" => response("200 OK", &crate::mdns::snapshot_json(store, now_ms())),
         "/v1/read/issues" => {
             let at = now_ms();
             let issues = crate::issues::collect_issues(store, at);
@@ -3780,6 +3784,8 @@ ap "ap1" {
         assert_eq!(body["tk"]["kck_verified"], true);
         let bad = route_read(&store, &cfg, "/v1/read/client").await;
         assert!(String::from_utf8_lossy(&bad).contains("400"));
+        let mdns = route_read(&store, &cfg, "/v1/read/mdns").await;
+        assert!(String::from_utf8_lossy(&mdns).starts_with("HTTP/1.1 200"));
         // logs without a backend degrade to an explicit telemetry_error.
         let saved = crate::telemetry::clickhouse_url();
         crate::telemetry::set_clickhouse_url(None);
