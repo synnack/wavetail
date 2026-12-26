@@ -109,6 +109,18 @@ struct XxKeyReport {
 
 
 #[derive(Debug, Deserialize)]
+struct BssInventoryReport {
+    ifname: String,
+    bssid: String,
+    #[serde(default)]
+    ssid: String,
+    #[serde(default)]
+    op_class: u32,
+    #[serde(default)]
+    channel: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct BfdReportRequest {
     peer: String,
     up: bool,
@@ -503,6 +515,20 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     }
                 }
             }
+            // 11k neighbor reports: same-SSID RF neighbors per BSS, from the
+            // controller-known BSS inventory and floorplan geometry. The
+            // agent pushes these into hostapd's neighbor DB (rrm_nr_set).
+            let mut neighbor_positions = std::collections::HashMap::new();
+            for (name, (floor, p)) in
+                crate::ui::ap_placements_snapshot(store, at).into_iter()
+            {
+                neighbor_positions.insert(name, (floor, p.x, p.y));
+            }
+            let floor_z: std::collections::HashMap<String, f64> = crate::rf::load_floorplans(store, at)
+                .iter()
+                .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
+                .collect();
+            let neighbors = crate::neighbor::desired_neighbors(store, cn, &neighbor_positions, &floor_z, at);
             // Per-AP globals from the fleet entry
             let mut ap_ipsec = false;
             let mut min_rate_2g: Option<u32> = None;
@@ -562,6 +588,8 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     // flag via the patched hostapd's ubus method.
                     "authorize": authorize,
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
+                    // 11k neighbor reports per BSS ifname (empty = none)
+                    "neighbors": neighbors,
                     "controller_uplinks": controller_uplinks,
                 }),
             )
@@ -979,6 +1007,42 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             );
             crate::ft::recompute_for_ap(store, cn, now);
             crate::okc::recompute_for_ap(store, cn, now);
+            response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
+        }
+        ("POST", "/v1/agent/bss-inventory") => {
+            // Full BSS inventory (ifname, BSSID, SSID, op-class/channel) for
+            // 11k neighbor-report computation. Change-detected agent-side;
+            // entries expire so dead APs drop out of neighbor lists.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: Vec<BssInventoryReport> = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let mut entries = Vec::with_capacity(req.len());
+            for b in req {
+                if b.ifname.is_empty() || b.ifname.len() > 32
+                    || b.ifname.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                {
+                    continue;
+                }
+                let Ok(mac) = crate::ha::parse_mac(&b.bssid) else {
+                    continue;
+                };
+                if b.ssid.len() > 32 || b.ssid.chars().any(|c| c.is_control()) {
+                    continue;
+                }
+                entries.push(crate::neighbor::BssEntry {
+                    iface: b.ifname,
+                    bssid: crate::splitmac::mac_str(&mac),
+                    ssid: b.ssid,
+                    op_class: b.op_class.min(u32::from(u8::MAX)),
+                    channel: b.channel.min(u32::from(u8::MAX)),
+                });
+            }
+            let count = entries.len();
+            crate::neighbor::set_ap_bss(store, cn, &entries);
             response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
         }
         ("POST", "/v1/agent/tk") => {

@@ -1365,7 +1365,7 @@ fn inter_floor_loss_db(floorplans: &[Floorplan], source: &Floorplan, target: &Fl
     loss
 }
 
-fn floor_number(fp: &Floorplan) -> f64 {
+pub(crate) fn floor_number(fp: &Floorplan) -> f64 {
     if let Some(z) = fp.z_m { return z; }
     let digits: String = fp.floor.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
     digits.parse::<f64>().unwrap_or(0.0)

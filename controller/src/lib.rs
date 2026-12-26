@@ -24,6 +24,7 @@ pub mod ft_keys;
 pub mod ha;
 pub mod mcp;
 pub mod metrics;
+pub mod neighbor;
 pub mod proxy;
 pub mod proxy_io;
 #[cfg(test)]

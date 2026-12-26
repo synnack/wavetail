@@ -477,21 +477,14 @@ fn planned_ap_map(store: &StateStore) -> HashMap<String, PlannedAp> {
     out
 }
 
-fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&crate::fleet::FleetConfig>) -> Vec<ApRfInput> {
-    let snap = store.snapshot(now_ms());
-    let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
-    let mut ap_profiles: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-    for u in snap {
-        if let StateKey::UserField { client, field } = &u.key {
-            if let Some(name) = client.strip_prefix("ap:") {
-                if field == "fleet" {
-                    fleet_aps.insert(name.to_string(), u.value.clone());
-                } else if field.starts_with("profile:") {
-                    ap_profiles.entry(name.to_string()).or_default().push(u.value.clone());
-                }
-            }
-        }
-    }
+/// Floorplan AP placements, with the fleet `floor`/`position` fallback for
+/// APs that only carry coordinates in fleet.kdl. Shared by the RF planner
+/// inputs and the 11k neighbor-report geometry.
+pub(crate) fn ap_placements_with_fallback(
+    snap: &[crate::StateUpdate],
+    fleet_aps: HashMap<String, serde_json::Value>,
+    floors: &[Floorplan],
+) -> HashMap<String, (String, ApPlacement)> {
     let mut placements: HashMap<String, (String, ApPlacement)> = HashMap::new();
     for fp in floors {
         for p in &fp.ap_placements {
@@ -521,6 +514,46 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
             antenna_gain_dbi: fv.get("antenna_gain").and_then(|v| v.as_f64()),
         }));
     }
+    placements
+}
+
+/// Floorplan placements + fleet fallback in one call, for callers outside
+/// the RF path (11k neighbor geometry).
+pub(crate) fn ap_placements_snapshot(
+    store: &StateStore,
+    at: u64,
+) -> HashMap<String, (String, ApPlacement)> {
+    let snap = store.snapshot(at);
+    let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if let Some(name) = client.strip_prefix("ap:") {
+                if field == "fleet" {
+                    fleet_aps.insert(name.to_string(), u.value.clone());
+                }
+            }
+        }
+    }
+    let floors = crate::rf::load_floorplans(store, at);
+    ap_placements_with_fallback(&snap, fleet_aps, &floors)
+}
+
+fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&crate::fleet::FleetConfig>) -> Vec<ApRfInput> {
+    let snap = store.snapshot(now_ms());
+    let mut fleet_aps: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut ap_profiles: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if let Some(name) = client.strip_prefix("ap:") {
+                if field == "fleet" {
+                    fleet_aps.insert(name.to_string(), u.value.clone());
+                } else if field.starts_with("profile:") {
+                    ap_profiles.entry(name.to_string()).or_default().push(u.value.clone());
+                }
+            }
+        }
+    }
+    let placements = ap_placements_with_fallback(&snap, fleet_aps.clone(), floors);
     let planned = planned_ap_map(store);
     let mut out = Vec::new();
     for (ap, (floor, p)) in placements {

@@ -3,3 +3,5 @@ controller/target/
 
 ansible/inventory.yml
 AGENTS.md
+
+.cargo-home
