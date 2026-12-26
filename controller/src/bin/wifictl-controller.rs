@@ -377,9 +377,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ = term.recv() => {},
         _ = peer_task => {},
     }
-    // Graceful shutdown: tell FRR's bfdd to AdminDown our BFD peers so the
-    // APs fail over immediately instead of waiting out their detect timers
-    // with a stale Up (which blackholes tunnel traffic). Then flush state.
+    // Graceful shutdown, ordered so clients never see a unanswered ARP/ND
+    // and the peer owns everything before we stop forwarding:
+    //
+    //   1. Mark ourselves unhealthy (uplink=false in the store). The peer's
+    //      proxy engine and EVPN planner pick this up on their 500ms/2s sync
+    //      loops: its proxy starts answering wired-side for our clients
+    //      (ForwardVia) while our Type-2 routes are still up — the transfer
+    //      is make-before-break.
+    //   2. Give the peer a moment to sync + take over, while our proxy keeps
+    //      answering and tunnels keep forwarding.
+    //   3. AdminDown our BFD sessions (vtysh) so the peer's plan moves
+    //      attachment to itself and originates its own Type-2 routes; ours
+    //      withdraw on the next evpn::sync.
+    //   4. Final flush of state to ClickHouse, then exit. Tunnels stay up in
+    //      the kernel until process exit/reboot — no explicit teardown, the
+    //      peer already owns everything.
+    let my_id = cfg.controller_id.clone();
+    let key = wifictl_core::StateKey::UserField {
+        client: format!("controller:{my_id}"),
+        field: "uplink".into(),
+    };
+    store.set_local(key, serde_json::json!(false), None);
+    // Peer sync loops run at 500ms (proxy) and 2s (evpn reactive); wait long
+    // enough for both to observe the flip and for the peer to install
+    // redirects, but short enough that shutdown stays snappy.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     {
         let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
         for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
@@ -389,6 +412,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .status();
         }
     }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     if let Some(url) = cfg.clickhouse_url.as_deref() {
         if let Err(e) = wifictl_core::persist::flush_state(url, &store).await {
             eprintln!("final state flush error: {e}");
