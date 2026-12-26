@@ -671,6 +671,7 @@ fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], etherty
         if oper != 1 && oper != 2 { return; }
         let ip = std::net::Ipv4Addr::new(a[14], a[15], a[16], a[17]);
         if ip.is_unspecified() || ip.is_multicast() { return; }
+        crate::fingerprint::record_mac(&store, [clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]]);
         crate::bindings::record_client_addr(&store, &mac, "ipv4", &ip.to_string(), expires);
     } else if ethertype == ETH_P_IPV6 {
         if clean.len() < 14 + 40 + 8 { return; }
@@ -683,6 +684,7 @@ fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], etherty
         if src == [0u8; 16] { return; }
         let addr = std::net::Ipv6Addr::from(src);
         if addr.is_multicast() || addr.is_unspecified() { return; }
+        crate::fingerprint::record_mac(&store, [clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]]);
         crate::bindings::record_client_addr(&store, &mac, "ipv6", &addr.to_string(), expires);
     }
 }
@@ -710,6 +712,12 @@ pub(crate) fn handle_tunnel_frame(
     if is_mdns_frame(&clean) {
         let mut src_mac = [0u8; 6];
         src_mac.copy_from_slice(&clean[6..12]);
+        if let Some(store) = shared.lock().unwrap().store.clone() {
+            let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+            crate::fingerprint::record_mac(&store, src_mac);
+            crate::fingerprint::record_mdns(&store, &mac_s, &clean);
+        }
         let (to_wired, targets) = {
             let eng = engine.lock().unwrap();
             (eng.mdns_wireless_to_wired(&src_mac), eng.mdns_wireless_to_wireless_targets(&src_mac))
@@ -760,6 +768,8 @@ pub(crate) fn handle_tunnel_frame(
                     let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                         msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
                         msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
+                    crate::fingerprint::record_mac(&store, msg.client_mac);
+                    crate::fingerprint::record_dhcpv4(&store, &mac_s, &msg);
                     crate::users::record_first_ts(&store, &mac_s, "dhcpv4_start", now);
                     crate::users::bump_counter_until(&store, &mac_s, "dhcpv4_requests", "dhcpv4_ack");
                 }
@@ -796,6 +806,8 @@ pub(crate) fn handle_tunnel_frame(
                     if let Some(store) = shared.lock().unwrap().store.clone() {
                         let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                        crate::fingerprint::record_mac(&store, mac);
+                        crate::fingerprint::record_dhcpv6(&store, &mac_s, &msg);
                         crate::users::record_first_ts(&store, &mac_s, "dhcpv6_start", now);
                         crate::users::bump_counter_until(&store, &mac_s, "dhcpv6_requests", "dhcpv6_reply");
                     }

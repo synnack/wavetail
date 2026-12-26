@@ -865,7 +865,7 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
 
 fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     let mut headers: Vec<String> = vec![
-        "STA", "USER", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
+        "STA", "USER", "VENDOR", "DEVICE", "DHCP", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
         "DHCPv4s", "DHCPv4c", "DHCPv6s", "DHCPv6c", "RSms", "AUTH", "AUTHms", "DISC", "TROUBLE",
     ]
     .into_iter()
@@ -881,6 +881,27 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
         let mut row = vec![
             s("mac").unwrap_or_default(),
             s("user").unwrap_or_else(|| "-".into()),
+            s("vendor").unwrap_or_else(|| "-".into()),
+            {
+                let ty = s("device_type").unwrap_or_else(|| "-".into());
+                match s("device_model") {
+                    Some(m) => format!("{ty} ({m})"),
+                    None => ty,
+                }
+            },
+            {
+                let d4 = u.get("fingerprints").and_then(|v| v.get("dhcpv4"));
+                let prl = d4.and_then(|v| v.get("option55")).and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n.to_string())).collect::<Vec<_>>().join(","))
+                    .filter(|s| !s.is_empty());
+                let vci = d4.and_then(|v| v.get("vendor_class")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                match (prl, vci) {
+                    (Some(p), Some(c)) => format!("55={p} 60={c}"),
+                    (Some(p), None) => format!("55={p}"),
+                    (None, Some(c)) => format!("60={c}"),
+                    (None, None) => "-".into(),
+                }
+            },
             s("outer_identity").unwrap_or_else(|| "-".into()),
             s("ssid").unwrap_or_else(|| "-".into()),
             u.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
@@ -2445,6 +2466,13 @@ ap "ap1" {
             "dhcpv6_start_delay_ms": 50,
             "dhcpv6_done_delay_ms": 180,
             "rs_delay_ms": 75,
+            "vendor": "Apple, Inc.",
+            "device_type": "phone",
+            "device_model": "iPhone15,2",
+            "fingerprints": {
+                "dhcpv4": {"option55": [1, 3, 6], "vendor_class": "android-dhcp-14"},
+                "mdns": {"models": ["iPhone15,2"]}
+            },
             "auth_method": "okc",
             "auth_latency_ms": 45,
             "last_disconnect_reason": 15,
@@ -2460,6 +2488,9 @@ ap "ap1" {
         assert!(hidden.contains("102"), "{hidden}");
         assert!(hidden.contains("10.0.100.10"), "{hidden}");
         assert!(hidden.contains("250"), "{hidden}");
+        assert!(hidden.contains("Apple, Inc."), "{hidden}");
+        assert!(hidden.contains("phone (iPhone15,2)"), "{hidden}");
+        assert!(hidden.contains("55=1,3,6 60=android-dhcp-14"), "{hidden}");
         assert!(hidden.contains("okc"), "{hidden}");
         assert!(hidden.contains("45"), "{hidden}");
         assert!(hidden.contains("dhcpv4_retries"), "{hidden}");

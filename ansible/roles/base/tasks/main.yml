@@ -5,6 +5,7 @@
       - ca-certificates
       - chrony
       - curl
+      - ieee-data
       - jq
       - nftables
       - openssl

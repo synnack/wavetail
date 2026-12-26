@@ -139,6 +139,11 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
             "ap": u.ap,
             "owner": u.owner,
             "suite": u.suite,
+            "vendor": u.vendor,
+            "device_type": u.device_type,
+            "device_model": u.device_model,
+            "device_confidence": u.device_confidence,
+            "mac_randomized": u.mac_randomized,
             "last_seen_ms": u.last_seen_ms,
         }))
         .collect();
@@ -957,6 +962,9 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
             out.clients.push(serde_json::json!({
                 "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
                 "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
+                "vendor": u.vendor, "device_type": u.device_type, "device_model": u.device_model,
+                "device_confidence": u.device_confidence, "mac_randomized": u.mac_randomized,
+                "fingerprints": u.fingerprints,
                 "last_seen_ms": u.last_seen_ms,
             }));
         }
@@ -976,6 +984,9 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         out.clients.push(serde_json::json!({
             "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
             "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "owner": u.owner,
+            "vendor": u.vendor, "device_type": u.device_type, "device_model": u.device_model,
+            "device_confidence": u.device_confidence, "mac_randomized": u.mac_randomized,
+            "fingerprints": u.fingerprints,
             "last_seen_ms": u.last_seen_ms,
             "signal_dbm": m.and_then(|x| x.signal_dbm),
             "expected_bps": m.and_then(|x| x.expected_bps),

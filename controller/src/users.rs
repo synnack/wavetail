@@ -142,6 +142,16 @@ pub struct UserRow {
     pub rs_to_ra_ms: Option<u64>,
     pub auth_failures: Option<u64>,
     pub trouble: Vec<String>,
+    pub vendor: Option<String>,
+    pub mac_randomized: Option<bool>,
+    pub device_type: Option<String>,
+    pub device_model: Option<String>,
+    pub device_os: Option<String>,
+    pub device_db: Option<String>,
+    pub device_confidence: Option<String>,
+    pub device_evidence: Vec<String>,
+    pub device_conflicts: Vec<String>,
+    pub fingerprints: crate::fingerprint::FingerprintData,
 }
 
 fn is_mac(s: &str) -> bool {
@@ -385,6 +395,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             let pair = pairs.get(ap)?;
             crate::ha::select_owner(pair, &mac).ok().map(|s| s.to_string())
         });
+        let cls = crate::fingerprint::classify_from_state(&f);
+        let fingerprints = crate::fingerprint::from_state(&f);
         rows.push(UserRow {
             mac,
             user,
@@ -439,6 +451,16 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             rs_to_ra_ms: delay(rs_ms, ra_ms),
             auth_failures,
             trouble,
+            vendor: cls.vendor,
+            mac_randomized: f.contains_key("mac_randomized").then_some(cls.mac_randomized),
+            device_type: cls.device_type,
+            device_model: cls.device_model,
+            device_os: cls.device_os,
+            device_db: cls.device_db,
+            device_confidence: cls.confidence,
+            device_evidence: cls.evidence,
+            device_conflicts: cls.conflicts,
+            fingerprints,
         });
     }
     rows.sort_by(|a, b| a.mac.cmp(&b.mac));

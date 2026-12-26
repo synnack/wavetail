@@ -221,6 +221,11 @@ const PALETTE = ['#0b6bcb','#1a7f37','#d98b00','#c62828','#7b61ff','#00897b','#a
 // "6g - Ch 5 @ 80 MHz" — band with channel and width when known; falls back
 // to plain band, then '-'. Single formatter for every client table so the
 // cells stay consistent.
+function fmtDevice(u) {
+  const ty = u.device_type || '-';
+  return u.device_model ? ty + ' (' + u.device_model + ')' : ty;
+}
+
 function fmtBandChan(band, channel, widthMhz) {
   if (!band && channel == null) return '-';
   let s = band || '?';
@@ -591,7 +596,7 @@ async function loadOverview() {
     stackedAreaChart($('chart-assoc-ssid'), d.associations_by_ssid_series || [], v => v.toFixed(0));
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.outer_identity||'-',u.ssid||'-',fmtBandChan(u.band,u.channel,u.channel_width_mhz),u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
+    table($('ov-clients'), ['STA','User','Vendor','Device','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.vendor||'-',fmtDevice(u),u.outer_identity||'-',u.ssid||'-',fmtBandChan(u.band,u.channel,u.channel_width_mhz),u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -662,10 +667,10 @@ function drawClients(data, total, q) {
     q = '';
   }
   const cols = active
-    ? ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner','Last seen']
+    ? ['STA','User','Vendor','Device','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner','Last seen']
     : ['STA','User','Outer identity','Last seen'];
   let rows = active
-    ? data.map(u => [u.mac, u.user||'-', u.outer_identity||'-', u.ssid||'-', fmtBandChan(u.band,u.channel,u.channel_width_mhz), u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
+    ? data.map(u => [u.mac, u.user||'-', u.vendor||'-', fmtDevice(u), u.outer_identity||'-', u.ssid||'-', fmtBandChan(u.band,u.channel,u.channel_width_mhz), u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
     : data.map(s => [s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']);
   const needle = clientsFilter.trim().toLowerCase();
   if (needle && needle.length < 3) rows = rows.filter(r => r.some(c => String(c).toLowerCase().includes(needle)));
@@ -711,6 +716,15 @@ async function renderSta(mac) {
       mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: fmtBandChan(u.band, u.channel, u.channel_width_mhz),
       vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
+      vendor: u.vendor, device_type: u.device_type, device_model: u.device_model,
+      device_os: u.device_os, device_db: u.device_db,
+      device_confidence: u.device_confidence,
+      device_conflicts: (u.device_conflicts && u.device_conflicts.length) ? u.device_conflicts.join('; ') : null,
+      device_evidence: (u.device_evidence && u.device_evidence.length) ? u.device_evidence.join(', ') : null,
+      mac_randomized: u.mac_randomized,
+      dhcpv4_fingerprint: u.fingerprints && u.fingerprints.dhcpv4 ? JSON.stringify(u.fingerprints.dhcpv4) : null,
+      dhcpv6_fingerprint: u.fingerprints && u.fingerprints.dhcpv6 ? JSON.stringify(u.fingerprints.dhcpv6) : null,
+      mdns_fingerprint: u.fingerprints && u.fingerprints.mdns ? JSON.stringify(u.fingerprints.mdns) : null,
       auth_method: u.auth_method, auth_latency_ms: u.auth_latency_ms,
       last_disconnect_reason: u.last_disconnect_reason,
       disconnect_count: u.disconnect_count, fast_reconnects: u.fast_reconnects,

@@ -509,6 +509,16 @@ pub struct DhcpV4Message {
     pub ciaddr: [u8; 4],
     pub yiaddr: [u8; 4],
     pub msg_type: Option<u8>,
+    /// Option 55 parameter request list (device fingerprint).
+    pub option55: Vec<u8>,
+    /// Option 60 vendor class identifier.
+    pub vendor_class: Option<String>,
+    /// Option 12 hostname.
+    pub hostname: Option<String>,
+    /// Option 61 client identifier type byte.
+    pub client_id_type: Option<u8>,
+    /// Option 57 maximum DHCP message size.
+    pub max_msg_size: Option<u16>,
 }
 
 pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
@@ -540,6 +550,11 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     let mut yiaddr = [0u8; 4];
     yiaddr.copy_from_slice(&bootp[16..20]);
     let mut msg_type = None;
+    let mut option55 = Vec::new();
+    let mut vendor_class = None;
+    let mut hostname = None;
+    let mut client_id_type = None;
+    let mut max_msg_size = None;
     let mut off = 240;
     while off < bootp.len() {
         let code = bootp[off];
@@ -557,8 +572,15 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
         if off + 2 + len > bootp.len() {
             break;
         }
-        if code == 53 && len == 1 {
-            msg_type = Some(bootp[off + 2]);
+        let val = &bootp[off + 2..off + 2 + len];
+        match code {
+            53 if len == 1 => msg_type = Some(val[0]),
+            55 => option55 = val.to_vec(),
+            60 => vendor_class = Some(String::from_utf8_lossy(val).trim_matches('\0').to_string()),
+            12 => hostname = Some(String::from_utf8_lossy(val).trim_matches('\0').to_string()),
+            61 if len >= 1 => client_id_type = Some(val[0]),
+            57 if len == 2 => max_msg_size = Some(u16::from_be_bytes([val[0], val[1]])),
+            _ => {}
         }
         off += 2 + len;
     }
@@ -569,6 +591,11 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
         ciaddr,
         yiaddr,
         msg_type,
+        option55,
+        vendor_class,
+        hostname,
+        client_id_type,
+        max_msg_size,
     })
 }
 
@@ -597,6 +624,16 @@ pub struct DhcpV6Message {
     pub msg_type: u8,
     pub xid: [u8; 3],
     pub client_id: Option<Vec<u8>>,
+    /// DUID type from option 1 (first two bytes).
+    pub duid_type: Option<u16>,
+    /// Option 6 Option Request Option (requested option codes).
+    pub oro: Vec<u16>,
+    /// Option 15 User Class raw payload.
+    pub user_class: Option<Vec<u8>>,
+    /// Option 16 Vendor Class: IANA enterprise number + data.
+    pub vendor_class: Option<(u32, Vec<u8>)>,
+    /// Option 39 Client FQDN (best-effort text).
+    pub fqdn: Option<String>,
     /// Server reported NoAddrsAvail (status code 2), top-level or inside
     /// IA_NA/IA_PD.
     pub no_addrs_avail: bool,
@@ -639,6 +676,11 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
     let msg_type = msg[0];
     let xid = [msg[1], msg[2], msg[3]];
     let mut client_id = None;
+    let mut duid_type = None;
+    let mut oro = Vec::new();
+    let mut user_class = None;
+    let mut vendor_class = None;
+    let mut fqdn = None;
     let mut no_addrs_avail = false;
     let mut off = 4;
     while off + 4 <= msg.len() {
@@ -648,23 +690,44 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
             break;
         }
         let opt = &msg[off + 4..off + 4 + len];
-        if code == 1 {
-            client_id = Some(opt.to_vec());
-        } else if code == 13 && len >= 2 {
-            if u16::from_be_bytes([opt[0], opt[1]]) == 2 {
-                no_addrs_avail = true;
+        match code {
+            1 => {
+                client_id = Some(opt.to_vec());
+                if opt.len() >= 2 { duid_type = Some(u16::from_be_bytes([opt[0], opt[1]])); }
             }
-        } else if code == 3 || code == 25 {
-            // IA_NA / IA_PD carry nested Status Code options.
-            if let Some(st) = dhcpv6_status_code(opt) {
-                if st == 2 {
-                    no_addrs_avail = true;
+            6 if len % 2 == 0 => {
+                oro = opt.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            }
+            15 => user_class = Some(opt.to_vec()),
+            16 if len >= 4 => {
+                vendor_class = Some((u32::from_be_bytes([opt[0], opt[1], opt[2], opt[3]]), opt[4..].to_vec()));
+            }
+            39 if len >= 1 => {
+                let domain = &opt[1..];
+                let mut s = String::new();
+                let mut i = 0;
+                while i < domain.len() {
+                    let l = domain[i] as usize;
+                    if l == 0 || i + 1 + l > domain.len() { break; }
+                    if !s.is_empty() { s.push('.'); }
+                    s.push_str(&String::from_utf8_lossy(&domain[i + 1..i + 1 + l]));
+                    i += 1 + l;
+                }
+                if !s.is_empty() { fqdn = Some(s); }
+            }
+            13 if len >= 2 => {
+                if u16::from_be_bytes([opt[0], opt[1]]) == 2 { no_addrs_avail = true; }
+            }
+            3 | 25 => {
+                if let Some(st) = dhcpv6_status_code(opt) {
+                    if st == 2 { no_addrs_avail = true; }
                 }
             }
+            _ => {}
         }
         off += 4 + len;
     }
-    Some(DhcpV6Message { msg_type, xid, client_id, no_addrs_avail })
+    Some(DhcpV6Message { msg_type, xid, client_id, duid_type, oro, user_class, vendor_class, fqdn, no_addrs_avail })
 }
 
 // ---------------------------------------------------------------------------
@@ -993,6 +1056,64 @@ mod tests {
         assert_eq!(d6.xid, [1, 2, 3]);
         assert_eq!(d6.client_id, Some(vec![0xaa, 0xbb]));
         assert!(!d6.no_addrs_avail);
+    }
+
+    #[test]
+    fn dhcp_fingerprint_options_are_parsed() {
+        let mut f = vec![0u8; 14 + 20 + 8 + 240 + 64];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut f[14..];
+        ip[0] = 0x45; ip[9] = 17;
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 1;
+        bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        let opts: &[u8] = &[
+            53, 1, 1,
+            55, 3, 1, 3, 6,
+            60, 12, b'a', b'n', b'd', b'r', b'o', b'i', b'd', b'-', b'd', b'h', b'c', b'p',
+            12, 4, b'h', b'o', b's', b't',
+            255,
+        ];
+        bootp[240..240 + opts.len()].copy_from_slice(opts);
+        let d = parse_dhcpv4(&f).unwrap();
+        assert_eq!(d.option55, vec![1, 3, 6]);
+        assert_eq!(d.vendor_class.as_deref(), Some("android-dhcp"));
+        assert_eq!(d.hostname.as_deref(), Some("host"));
+
+        let mut f6 = vec![0u8; 14 + 40 + 8 + 34];
+        f6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let ip6 = &mut f6[14..];
+        ip6[0] = 0x60; ip6[6] = 17;
+        let udp6 = &mut ip6[40..];
+        udp6[0..2].copy_from_slice(&546u16.to_be_bytes());
+        udp6[2..4].copy_from_slice(&547u16.to_be_bytes());
+        let msg = &mut udp6[8..];
+        msg[0] = 1;
+        let mut off = 4usize;
+        // client-id DUID-LLT
+        msg[off..off + 2].copy_from_slice(&1u16.to_be_bytes());
+        msg[off + 2..off + 4].copy_from_slice(&6u16.to_be_bytes());
+        msg[off + 4..off + 10].copy_from_slice(&[0, 3, 0, 1, 0xaa, 0xbb]);
+        off += 10;
+        // ORO 6, 23
+        msg[off..off + 2].copy_from_slice(&6u16.to_be_bytes());
+        msg[off + 2..off + 4].copy_from_slice(&4u16.to_be_bytes());
+        msg[off + 4..off + 6].copy_from_slice(&6u16.to_be_bytes());
+        msg[off + 6..off + 8].copy_from_slice(&23u16.to_be_bytes());
+        off += 8;
+        // vendor class enterprise 311 + "MSFT"
+        msg[off..off + 2].copy_from_slice(&16u16.to_be_bytes());
+        msg[off + 2..off + 4].copy_from_slice(&8u16.to_be_bytes());
+        msg[off + 4..off + 8].copy_from_slice(&311u32.to_be_bytes());
+        msg[off + 8..off + 12].copy_from_slice(b"MSFT");
+        let d6 = parse_dhcpv6(&f6).unwrap();
+        assert_eq!(d6.duid_type, Some(3));
+        assert_eq!(d6.oro, vec![6, 23]);
+        assert_eq!(d6.vendor_class, Some((311, b"MSFT".to_vec())));
     }
 
     #[test]

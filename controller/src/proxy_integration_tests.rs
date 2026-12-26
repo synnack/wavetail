@@ -481,6 +481,45 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
 }
 
 #[test]
+fn client_fingerprint_is_recorded_from_existing_proxy_frames() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    let mac_s = "02:00:00:00:00:01";
+    set_client(&store, mac_s, "ap1", 100);
+    let mut sim = Sim::new(
+        "controller0",
+        &["controller0", "controller1"],
+        &[(100, "router0")],
+        store.clone(),
+    );
+    let mut discover = dhcpv4_frame(1, 1, mac, 0x7777);
+    discover.truncate(14 + 20 + 8 + 240);
+    discover.extend_from_slice(&[53, 1, 1, 55, 5, 1, 3, 6, 15, 51, 60, 15]);
+    discover.extend_from_slice(b"android-dhcp-14");
+    discover.push(255);
+    let new_ip_len = (discover.len() - 14) as u16;
+    discover[14 + 2..14 + 4].copy_from_slice(&new_ip_len.to_be_bytes());
+    let new_udp_len = (discover.len() - 14 - 20) as u16;
+    discover[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&new_udp_len.to_be_bytes());
+    let _ = sim.client("tun100", 100, &discover);
+    let fp = store.get(
+        &StateKey::UserField { client: mac_s.into(), field: "dhcp_fingerprint".into() },
+        crate::now_ms(),
+    ).expect("dhcp fingerprint recorded");
+    assert_eq!(fp["vendor_class"], "android-dhcp-14");
+    assert_eq!(fp["option55"], serde_json::json!([1, 3, 6, 15, 51]));
+    let rows = crate::users::build_users(&store, crate::now_ms());
+    let row = rows.iter().find(|r| r.mac == mac_s).expect("client row");
+    assert_eq!(row.device_type.as_deref(), Some("phone"), "{:?}", row.device_evidence);
+    let raw = row.fingerprints.dhcpv4.as_ref().expect("raw dhcpv4 fingerprint exposed");
+    assert_eq!(raw["vendor_class"], "android-dhcp-14");
+    assert_eq!(raw["option55"], serde_json::json!([1, 3, 6, 15, 51]));
+    assert_eq!(row.fingerprints.mac_randomized, Some(true));
+}
+
+#[test]
 fn client_dhcp_no_lease_is_flagged() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
