@@ -42,6 +42,26 @@ struct lb_table {
 	int local_v6_count;
 };
 
+#define LB_MDNS_MAX_DEVICES 64
+#define LB_MDNS_MAX_SERVICES 32
+
+struct lb_mdns_device {
+	uint8_t mac[6];
+	char services[LB_MDNS_MAX_SERVICES][32];
+	int nservices;
+};
+
+struct lb_mdns_policy {
+	bool active;
+	struct lb_mdns_device devices[LB_MDNS_MAX_DEVICES];
+	int ndevices;
+};
+
+void lb_mdns_policy_reset(struct lb_mdns_policy *p);
+bool lb_mdns_policy_parse_line(struct lb_mdns_policy *p, const char *line);
+bool lb_mdns_policy_allows(const struct lb_mdns_policy *p, const uint8_t mac[6],
+			   char services[][32], int nservices, bool is_response);
+
 void lb_table_init(struct lb_table *t);
 void lb_prune_bindings(struct lb_table *t, time_t now);
 void lb_learn_v4(struct lb_table *t, const uint8_t ip4[4], const uint8_t mac[6], time_t now);
@@ -75,6 +95,25 @@ size_t lb_build_arp_reply(uint8_t *out, size_t outlen,
 
 bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 			 uint8_t yiaddr[4], uint8_t chaddr[6]);
+bool lb_parse_dhcp_request(const uint8_t *buf, size_t len, uint8_t *msgtype,
+			   uint8_t chaddr[6]);
+int lb_insert_dhcpv4_option82(const uint8_t *in, size_t inlen,
+			      const char *circuit_id, const char *remote_id,
+			      uint8_t *out, size_t outcap, size_t *outlen);
+bool lb_strip_dhcpv4_option82(const uint8_t *in, size_t inlen,
+			      uint8_t *out, size_t outcap, size_t *outlen);
+bool lb_parse_dhcpv6(const uint8_t *buf, size_t len, uint8_t *msgtype,
+		     uint8_t *client_id, size_t *client_id_len,
+		     uint8_t src_mac[6], uint8_t src_ip6[16]);
+int lb_insert_dhcpv6_interface_id(const uint8_t *in, size_t inlen,
+				  const char *interface_id,
+				  uint8_t *out, size_t outcap, size_t *outlen);
+bool lb_rewrite_dhcpv6_reply(const uint8_t *in, size_t inlen,
+			     const uint8_t client_mac[6],
+			     const uint8_t client_ll[16],
+			     uint8_t *out, size_t outcap, size_t *outlen);
+bool lb_mdns_services(const uint8_t *buf, size_t len, bool *is_response,
+		      char services[][32], int max_services, int *nservices);
 bool lb_parse_dhcp_ack(const uint8_t *buf, size_t len, uint8_t yiaddr[4], uint8_t chaddr[6]);
 
 bool lb_parse_nd(const uint8_t *buf, size_t len, uint8_t *type,

@@ -344,6 +344,17 @@ configure_local_breakout_ports() {
                 echo 0 > "/sys/class/net/$ifname/brport/$f" 2>/dev/null || true
         done
     done < /etc/wifictl/bss.runtime
+    if [ "$have" != "1" ]; then
+        # No local-breakout BSS: restore normal BUM flooding on br-lan
+        # without touching unrelated bridge-port settings.
+        for p in /sys/class/net/br-lan/brif/*; do
+            [ -e "$p" ] || continue
+            for f in unicast_flood broadcast_flood multicast_flood; do
+                [ -w "$p/$f" ] && echo 1 > "$p/$f" 2>/dev/null || true
+            done
+        done
+        return 0
+    fi
     for p in /sys/class/net/br-lan/brif/*; do
         [ -e "$p" ] || continue
         name=$(basename "$p")
@@ -360,14 +371,14 @@ configure_local_breakout_ports() {
         # With local breakout active the uplink keeps unknown-unicast flooding,
         # while broadcast/multicast is forwarded explicitly by lb_proxy_agent
         # (DHCPv4/v6, mDNS, unknown ARP/ND) so circuit/interface IDs and the
-        # mDNS whitelist apply. With no local-breakout BSS restore normal BUM
-        # flooding on br-lan.
+        # mDNS whitelist apply. Locally-originated AP BUM traffic still floods
+        # because Linux br_flood ignores per-port BUM flags for skb->dev==br.
         for f in unicast_flood broadcast_flood multicast_flood; do
             [ -w "$p/$f" ] || continue
-            if [ "$have" = "1" ] && [ "$f" != "unicast_flood" ]; then
-                echo 0 > "$p/$f" 2>/dev/null || true
-            else
+            if [ "$f" = "unicast_flood" ]; then
                 echo 1 > "$p/$f" 2>/dev/null || true
+            else
+                echo 0 > "$p/$f" 2>/dev/null || true
             fi
         done
     done

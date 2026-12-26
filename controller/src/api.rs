@@ -417,6 +417,21 @@ fn record_owner(store: &StateStore, mac: &str, owner: &str, expires: Option<u64>
     epoch
 }
 
+fn hex_decode(s: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 2 != 0 || clean.len() / 2 > max_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
 pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
@@ -919,6 +934,14 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             probe_vlans.sort_unstable();
             probe_vlans.dedup();
             let probe_domain = crate::ops::probe_domain(store, at);
+            let ap_fleet = store.get(
+                &StateKey::UserField { client: client.clone(), field: "fleet".into() },
+                at,
+            ).unwrap_or(serde_json::Value::Null);
+            let mdns_whitelist_active = ap_fleet.get("mdns_whitelist_active")
+                .and_then(|v| v.as_bool()).unwrap_or(false);
+            let mdns_devices = ap_fleet.get("mdns_devices").cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
             response(
                 "200 OK",
                 &serde_json::json!({
@@ -954,6 +977,8 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "neighbors": neighbors,
                     "probe_vlans": probe_vlans,
                     "probe_domain": probe_domain,
+                    "mdns_whitelist_active": mdns_whitelist_active,
+                    "mdns_devices": mdns_devices,
                     // 11v BTM steering actions (agent dedupes repeats)
                     "btm": btm,
                     // Pending locate request (mac+seq), null when none
@@ -961,6 +986,94 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "controller_uplinks": controller_uplinks,
                 }),
             )
+        }
+        ("POST", "/v1/agent/fingerprint") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let events: Vec<serde_json::Value> = match serde_json::from_slice::<serde_json::Value>(body) {
+                Ok(serde_json::Value::Array(a)) => a,
+                Ok(v @ serde_json::Value::Object(_)) => vec![v],
+                _ => return error_response("400 Bad Request", "invalid fingerprint event payload"),
+            };
+            let at = now_ms();
+            let ap_key = StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() };
+            let area = store.get(&ap_key, at)
+                .and_then(|v| v.get("area").and_then(|x| x.as_str()).map(String::from));
+            let mut accepted = 0usize;
+            for ev in events.into_iter().take(64) {
+                let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let vlan = ev.get("vlan").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                let Some(frame) = ev.get("frame").and_then(|v| v.as_str()).and_then(|h| hex_decode(h, 4096)) else {
+                    continue;
+                };
+                match ty {
+                    "dhcpv4" => {
+                        let Some(msg) = crate::ha::parse_dhcpv4(&frame) else { continue };
+                        let mac = crate::splitmac::mac_str(&msg.client_mac);
+                        crate::fingerprint::record_mac(store, msg.client_mac);
+                        if msg.op == 1 {
+                            crate::fingerprint::record_dhcpv4(store, &mac, &msg);
+                            crate::users::record_first_ts(store, &mac, "dhcpv4_start", at);
+                            crate::users::bump_counter_until(store, &mac, "dhcpv4_requests", "dhcpv4_ack");
+                        } else if msg.op == 2 {
+                            match msg.msg_type {
+                                Some(2) => crate::users::record_first_ts(store, &mac, "dhcpv4_offer", at),
+                                Some(6) => crate::users::record_first_ts(store, &mac, "dhcpv4_nak", at),
+                                Some(5) => {
+                                    crate::users::record_first_ts(store, &mac, "dhcpv4_ack", at);
+                                    if msg.yiaddr != [0, 0, 0, 0] {
+                                        let ip = std::net::Ipv4Addr::new(msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3]);
+                                        crate::bindings::record_client_addr(
+                                            store, &mac, "ipv4", &ip.to_string(),
+                                            Some(at.saturating_add(3600_000)),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        accepted += 1;
+                    }
+                    "dhcpv6" => {
+                        let Some(msg) = crate::ha::parse_dhcpv6(&frame) else { continue };
+                        let Some(cid) = msg.client_id.as_ref() else { continue };
+                        let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
+                        let mac = crate::splitmac::mac_str(&macb);
+                        crate::fingerprint::record_mac(store, macb);
+                        if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
+                            crate::fingerprint::record_dhcpv6(store, &mac, &msg);
+                            crate::users::record_first_ts(store, &mac, "dhcpv6_start", at);
+                            crate::users::bump_counter_until(store, &mac, "dhcpv6_requests", "dhcpv6_reply");
+                        } else {
+                            match msg.msg_type {
+                                2 => crate::users::record_first_ts(store, &mac, "dhcpv6_adv", at),
+                                7 => {
+                                    if msg.no_addrs_avail {
+                                        crate::users::record_first_ts(store, &mac, "dhcpv6_nolease", at);
+                                    } else {
+                                        crate::users::record_first_ts(store, &mac, "dhcpv6_reply", at);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        accepted += 1;
+                    }
+                    "mdns" => {
+                        if frame.len() < 14 { continue; }
+                        let mut macb = [0u8; 6];
+                        macb.copy_from_slice(&frame[6..12]);
+                        let mac = crate::splitmac::mac_str(&macb);
+                        crate::fingerprint::record_mac(store, macb);
+                        crate::fingerprint::record_mdns(store, &mac, &frame);
+                        crate::mdns::record_frame(store, vlan, &frame, Some(cn), area.as_deref(), at);
+                        accepted += 1;
+                    }
+                    _ => {}
+                }
+            }
+            response("200 OK", &serde_json::json!({"ok": true, "accepted": accepted}))
         }
         ("POST", "/v1/agent/binding") => {
             if client_cn.is_none() {
@@ -3141,6 +3254,64 @@ ap "a1" {
         assert!(v2["beacon_snr_dbm"].is_null());
         assert!(v2["beacon_interval_s"].is_null());
         assert!(v2["beacon_all_clients"].is_null());
+    }
+
+    #[tokio::test]
+    async fn agent_fingerprint_endpoint_records_local_breakout_dhcp_and_desired_mdns_policy() {
+        let store = StateStore::new("ctl");
+        let mac = "02:00:00:00:00:55";
+        let macb = crate::ha::parse_mac(mac).unwrap();
+        let mut f = vec![0u8; 14 + 20 + 8 + 240 + 32];
+        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[6..12].copy_from_slice(&macb);
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut f[14..];
+        ip[0] = 0x45; ip[9] = 17;
+        ip[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 1; bootp[1] = 1; bootp[2] = 6;
+        bootp[28..34].copy_from_slice(&macb);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        let opts = [53u8, 1, 1, 55, 2, 1, 3, 60, 12, b'a', b'n', b'd', b'r', b'o', b'i', b'd', b'-', b'd', b'h', b'c', b'p', 255];
+        bootp[240..240 + opts.len()].copy_from_slice(&opts);
+        let flen = 14 + 20 + 8 + 240 + opts.len();
+        f.truncate(flen);
+        let ip_len = (flen - 14) as u16;
+        f[14 + 2..14 + 4].copy_from_slice(&ip_len.to_be_bytes());
+        let udp_len = (flen - 14 - 20) as u16;
+        f[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&udp_len.to_be_bytes());
+        let hex: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let body = serde_json::json!([{"type":"dhcpv4","vlan":5,"frame":hex}]).to_string();
+        let resp = route(&store, "POST", "/v1/agent/fingerprint", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        let fp = store.get(
+            &StateKey::UserField { client: mac.into(), field: "dhcp_fingerprint".into() },
+            now_ms(),
+        ).expect("dhcp fingerprint stored");
+        assert_eq!(fp["vendor_class"], "android-dhcp");
+        assert_eq!(fp["option55"], serde_json::json!([1, 3]));
+        assert_eq!(store.get(&StateKey::UserField { client: mac.into(), field: "dhcpv4_start".into() }, now_ms()).is_some(), true);
+
+        // Desired state carries the AP's effective mDNS whitelist for local breakout.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({
+                "area": "lobby",
+                "mdns_whitelist_active": true,
+                "mdns_devices": [{"mac":"aa:bb:cc:dd:ee:ff","services":["_ipp._tcp"]}]
+            }),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["mdns_whitelist_active"], true);
+        assert_eq!(json["mdns_devices"][0]["mac"], "aa:bb:cc:dd:ee:ff");
+        assert_eq!(json["mdns_devices"][0]["services"], serde_json::json!(["_ipp._tcp"]));
     }
 
     #[tokio::test]

@@ -497,6 +497,23 @@ struct client_state {
 
 static struct config g_cfg;
 
+static const char *agent_ap_name(void)
+{
+	if (g_cfg.hostname && *g_cfg.hostname)
+		return g_cfg.hostname;
+	static char host[64];
+	if (!host[0]) {
+		FILE *f = fopen("/proc/sys/kernel/hostname", "r");
+		if (f) {
+			if (fgets(host, sizeof(host), f)) {
+				char *nl = strchr(host, '\n');
+				if (nl) *nl = 0;
+			}
+			fclose(f);
+		}
+	}
+	return host[0] ? host : "unknown";
+}
 static char g_active_tunnel_mode[32] = "local-breakout";
 
 static const char *canonical_tunnel_mode(const char *mode)
@@ -3572,6 +3589,62 @@ static int read_iface_mac(const char *ifname, char *out, size_t outlen)
 	return 0;
 }
 
+static void tsv_sanitize(const char *in, char *out, size_t cap)
+{
+	size_t o = 0;
+	for (const char *p = in; p && *p && o + 1 < cap; p++) {
+		char c = *p;
+		if (c == '\t' || c == '\r' || c == '\n')
+			c = ' ';
+		out[o++] = c;
+	}
+	if (cap)
+		out[o] = 0;
+}
+
+static void write_bss_identity(json_object *profiles_arr)
+{
+	const char *tmp = "/etc/wifictl/bss.identity.tmp";
+	FILE *fi = fopen(tmp, "w");
+	if (!fi)
+		return;
+	char apname[64], bandbuf[8], ssidbuf[128];
+	tsv_sanitize(agent_ap_name(), apname, sizeof(apname));
+	fprintf(fi, "ap\t%s\n", apname);
+	size_t n = json_object_array_length(profiles_arr);
+	for (size_t i = 0; i < n && i < 64; i++) {
+		json_object *pf = json_object_array_get_idx(profiles_arr, i);
+		if (!pf || json_object_get_type(pf) != json_type_object)
+			continue;
+		const char *tm = canonical_tunnel_mode(json_get_string(pf, "tunnel_mode"));
+		if (!tm || (strcmp(tm, "local-breakout") && strcmp(tm, "local_breakout")))
+			continue;
+		const char *ifname = json_get_string(pf, "ifname");
+		const char *ssid = json_get_string(pf, "ssid");
+		const char *band = json_get_string(pf, "band");
+		if (!ifname || !safe_ifaces(ifname) || strchr(ifname, ',') ||
+		    strlen(ifname) >= IFNAMSIZ)
+			continue;
+		char bssid[32] = "";
+		if (read_iface_mac(ifname, bssid, sizeof(bssid)) != 0)
+			bssid[0] = 0;
+		tsv_sanitize(ssid, ssidbuf, sizeof(ssidbuf));
+		tsv_sanitize(band ? band : "", bandbuf, sizeof(bandbuf));
+		int vlan = 0;
+		json_object *vo = NULL;
+		if (json_object_object_get_ex(pf, "vlan", &vo) && vo &&
+		    json_object_get_type(vo) == json_type_int)
+			vlan = json_object_get_int(vo);
+		fprintf(fi, "%s\t%d\t%s\t%s\t%s\n", ifname, vlan,
+			bandbuf, bssid, ssidbuf);
+	}
+	bool ok = (fclose(fi) == 0);
+	if (!ok || rename(tmp, "/etc/wifictl/bss.identity") != 0) {
+		unlink(tmp);
+		fprintf(stderr, "bss.identity write failed\n");
+	}
+}
+
 static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
 {
 	char desired_secs[64][64];
@@ -3925,6 +3998,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (all) break;
 		usleep(200000);
 	}
+	write_bss_identity(profiles_arr);
 	/* fw4 resolves flowtable devices at load time; BSS netdevs created
 	 * after boot (custom mt76 modules loaded late) must be in the flowtable.
 	 * Give netifd/ubus a moment to register the new devices first. */
@@ -4104,7 +4178,8 @@ static uint64_t desired_profile_hash(const char *body)
 	}
 	json_object_object_foreach(root, key, val) {
 		if (!strcmp(key, "authorize") || !strcmp(key, "pmksa") ||
-		    !strcmp(key, "blacklist") || !strcmp(key, "client_actions"))
+		    !strcmp(key, "blacklist") || !strcmp(key, "client_actions") ||
+		    !strcmp(key, "mdns_whitelist_active") || !strcmp(key, "mdns_devices"))
 			continue;
 		json_object_object_add(copy, key, json_object_get(val));
 	}
@@ -4824,6 +4899,121 @@ static void run_client_actions(json_object *root)
 	}
 }
 
+#define AGENT_FP_QUEUE_MAX 64
+static char *g_fp_events[AGENT_FP_QUEUE_MAX];
+static int g_fp_event_n;
+static time_t g_fp_last_flush;
+
+void agent_fp_observe(const char *json)
+{
+	if (!json || !*json)
+		return;
+	char *copy = strdup(json);
+	if (!copy)
+		return;
+	if (g_fp_event_n >= AGENT_FP_QUEUE_MAX) {
+		free(g_fp_events[0]);
+		memmove(&g_fp_events[0], &g_fp_events[1], sizeof(g_fp_events[0]) * (AGENT_FP_QUEUE_MAX - 1));
+		g_fp_event_n--;
+	}
+	g_fp_events[g_fp_event_n++] = copy;
+}
+
+static void flush_fp_events(void)
+{
+	time_t now = time(NULL);
+	if (g_fp_event_n <= 0)
+		return;
+	if (g_fp_event_n < 16 && now - g_fp_last_flush < 2)
+		return;
+	g_fp_last_flush = now;
+	while (g_fp_event_n > 0) {
+		int take = g_fp_event_n > 16 ? 16 : g_fp_event_n;
+		size_t cap = 3;
+		for (int i = 0; i < take; i++)
+			cap += strlen(g_fp_events[i]) + 1;
+		char *body = malloc(cap);
+		if (!body)
+			return;
+		size_t off = 0;
+		body[off++] = '[';
+		for (int i = 0; i < take; i++) {
+			size_t l = strlen(g_fp_events[i]);
+			if (i) body[off++] = ',';
+			memcpy(body + off, g_fp_events[i], l);
+			off += l;
+		}
+		body[off++] = ']';
+		for (int c = 0; c < g_cfg.controller_count; c++) {
+			size_t rlen = 0;
+			char *resp = https_request(g_cfg.controllers[c], "POST",
+						   "/v1/agent/fingerprint", body, off,
+						   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+			free(resp);
+		}
+		free(body);
+		for (int i = 0; i < take; i++)
+			free(g_fp_events[i]);
+		memmove(&g_fp_events[0], &g_fp_events[take], sizeof(g_fp_events[0]) * (g_fp_event_n - take));
+		g_fp_event_n -= take;
+	}
+}
+
+static bool safe_mdns_mac(const char *s)
+{
+	if (!s || strlen(s) != 17) return false;
+	for (int i = 0; i < 17; i++) {
+		if (i % 3 == 2) {
+			if (s[i] != ':') return false;
+		} else if (!isxdigit((unsigned char)s[i])) return false;
+	}
+	return true;
+}
+
+static bool safe_mdns_service(const char *s)
+{
+	if (!s || s[0] != '_' || strlen(s) < 6 || strlen(s) > 31) return false;
+	for (const char *p = s; *p; p++)
+		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.')
+			return false;
+	return true;
+}
+
+static void apply_desired_mdns_policy(json_object *root)
+{
+	bool active = json_get_bool_or(root, "mdns_whitelist_active", false);
+	const char *tmp = "/etc/wifictl/mdns.policy.tmp";
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	fprintf(f, "active %d\n", active ? 1 : 0);
+	json_object *arr = NULL;
+	if (json_object_object_get_ex(root, "mdns_devices", &arr) &&
+	    json_object_get_type(arr) == json_type_array) {
+		size_t n = json_object_array_length(arr);
+		for (size_t i = 0; i < n && i < 64; i++) {
+			json_object *d = json_object_array_get_idx(arr, i);
+			if (!d || json_object_get_type(d) != json_type_object) continue;
+			const char *mac = json_get_string(d, "mac");
+			if (!safe_mdns_mac(mac)) continue;
+			json_object *svcs = NULL;
+			if (!json_object_object_get_ex(d, "services", &svcs) ||
+			    json_object_get_type(svcs) != json_type_array)
+				continue;
+			fprintf(f, "device %s", mac);
+			size_t m = json_object_array_length(svcs);
+			for (size_t j = 0; j < m && j < 32; j++) {
+				const char *svc = json_object_get_string(json_object_array_get_idx(svcs, j));
+				if (safe_mdns_service(svc)) fprintf(f, " %s", svc);
+			}
+			fprintf(f, "\n");
+		}
+	}
+	if (fclose(f) != 0 || rename(tmp, "/etc/wifictl/mdns.policy") != 0) {
+		unlink(tmp);
+		fprintf(stderr, "mdns.policy write failed\n");
+	}
+}
+
 static void apply_desired_ops(json_object *root)
 {
 	const char *domain = json_get_string(root, "probe_domain");
@@ -4875,6 +5065,7 @@ static void poll_desired(void)
 				apply_desired_beacon_policy(root);
 				apply_desired_neighbors(root);
 				apply_desired_ops(root);
+				apply_desired_mdns_policy(root);
 				run_blacklist(root);
 				run_client_actions(root);
 				run_loc_req(root);
@@ -4894,6 +5085,7 @@ static void poll_desired(void)
 		apply_desired_beacon_policy(root);
 		apply_desired_neighbors(root);
 		apply_desired_ops(root);
+		apply_desired_mdns_policy(root);
 		run_blacklist(root);
 		run_client_actions(root);
 		run_loc_req(root);
@@ -5097,6 +5289,7 @@ static void policy_tick(struct uloop_timeout *timer)
 {
 	poll_clients();
 	flush_beacon_obs();
+	flush_fp_events();
 	uloop_timeout_set(timer, 500);
 }
 

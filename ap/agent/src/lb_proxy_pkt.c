@@ -2,7 +2,10 @@
 #include "arp_snoop_pkt.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
 #include <netinet/in.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -60,6 +63,106 @@ bool lb_ipv6_valid_unicast(const uint8_t ip6[16])
 void lb_table_init(struct lb_table *t)
 {
 	memset(t, 0, sizeof(*t));
+}
+
+static bool parse_mac_token(const char *s, uint8_t out[6])
+{
+	if (!s || strlen(s) != 17)
+		return false;
+	for (int i = 0; i < 17; i++) {
+		if (i % 3 == 2) {
+			if (s[i] != ':') return false;
+		} else if (!isxdigit((unsigned char)s[i])) {
+			return false;
+		}
+	}
+	unsigned int m[6];
+	if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6)
+		return false;
+	for (int i = 0; i < 6; i++)
+		out[i] = (uint8_t)m[i];
+	return true;
+}
+
+void lb_mdns_policy_reset(struct lb_mdns_policy *p)
+{
+	if (p)
+		memset(p, 0, sizeof(*p));
+}
+
+bool lb_mdns_policy_parse_line(struct lb_mdns_policy *p, const char *line)
+{
+	if (!p || !line)
+		return false;
+	char buf[512];
+	snprintf(buf, sizeof(buf), "%s", line);
+	char *nl = strchr(buf, '\n');
+	if (nl) *nl = 0;
+	if (!strncmp(buf, "active", 6) &&
+	    (buf[6] == ' ' || buf[6] == '\t')) {
+		errno = 0;
+		char *end = NULL;
+		long v = strtol(buf + 6, &end, 10);
+		if (errno || end == buf + 6)
+			return false;
+		while (*end == ' ' || *end == '\t' || *end == '\r')
+			end++;
+		if (*end)
+			return false;
+		p->active = v != 0;
+		return true;
+	}
+	char *save = NULL;
+	char *tok = strtok_r(buf, " \t\r", &save);
+	if (!tok || strcmp(tok, "device"))
+		return false;
+	char *macs = strtok_r(NULL, " \t\r", &save);
+	if (!macs || p->ndevices >= LB_MDNS_MAX_DEVICES)
+		return false;
+	struct lb_mdns_device *d = &p->devices[p->ndevices];
+	memset(d, 0, sizeof(*d));
+	if (!parse_mac_token(macs, d->mac))
+		return false;
+	while ((tok = strtok_r(NULL, " \t\r", &save)) &&
+	       d->nservices < LB_MDNS_MAX_SERVICES) {
+		char *dst = d->services[d->nservices++];
+		snprintf(dst, 32, "%s", tok);
+		for (char *q = dst; *q; q++)
+			*q = (char)tolower((unsigned char)*q);
+	}
+	p->ndevices++;
+	return true;
+}
+
+static bool lb_mdns_device_service(const struct lb_mdns_device *d,
+				   char services[][32], int nservices)
+{
+	for (int i = 0; i < nservices; i++)
+		for (int j = 0; j < d->nservices; j++)
+			if (!strcmp(services[i], d->services[j]))
+				return true;
+	return false;
+}
+
+bool lb_mdns_policy_allows(const struct lb_mdns_policy *p, const uint8_t mac[6],
+			   char services[][32], int nservices, bool is_response)
+{
+	if (!p || !p->active)
+		return true;
+	if (is_response) {
+		for (int i = 0; i < p->ndevices; i++)
+			if (!memcmp(p->devices[i].mac, mac, 6))
+				return lb_mdns_device_service(&p->devices[i],
+							      services, nservices);
+		return false;
+	}
+	if (nservices == 0)
+		return p->ndevices > 0;
+	for (int i = 0; i < p->ndevices; i++)
+		if (lb_mdns_device_service(&p->devices[i], services, nservices))
+			return true;
+	return false;
 }
 
 static void remove_expired(struct lb_table *t, time_t now)
@@ -769,4 +872,634 @@ int lb_handle_dhcp_frame(struct lb_table *t, const uint8_t *buf, size_t len, tim
 		return 0;
 	lb_learn_v4_dhcp(t, yiaddr, chaddr, now);
 	return 1;
+}
+
+/* ---- DHCPv4 / DHCPv6 local-breakout relay helpers ---- */
+
+static uint16_t csum16(const uint8_t *p, size_t n)
+{
+	uint32_t sum = 0;
+	while (n > 1) {
+		sum += ((uint16_t)p[0] << 8) | p[1];
+		p += 2;
+		n -= 2;
+	}
+	if (n)
+		sum += (uint16_t)p[0] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (uint16_t)~sum;
+}
+
+static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
+			      const uint8_t *udp, size_t len)
+{
+	uint32_t sum = 0;
+	for (int i = 0; i < 16; i += 2)
+		sum += ((uint16_t)src[i] << 8) | src[i + 1];
+	for (int i = 0; i < 16; i += 2)
+		sum += ((uint16_t)dst[i] << 8) | dst[i + 1];
+	sum += (uint32_t)((len >> 16) & 0xffff);
+	sum += (uint32_t)(len & 0xffff);
+	sum += 17;
+	for (size_t i = 0; i + 1 < len; i += 2)
+		sum += ((uint16_t)udp[i] << 8) | udp[i + 1];
+	if (len & 1)
+		sum += (uint16_t)udp[len - 1] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	uint16_t out = (uint16_t)~sum;
+	return out ? out : 0xffff;
+}
+
+static uint16_t udp4_checksum(const uint8_t src[4], const uint8_t dst[4],
+			      const uint8_t *udp, size_t len)
+{
+	uint32_t sum = 0;
+	sum += ((uint16_t)src[0] << 8) | src[1];
+	sum += ((uint16_t)src[2] << 8) | src[3];
+	sum += ((uint16_t)dst[0] << 8) | dst[1];
+	sum += ((uint16_t)dst[2] << 8) | dst[3];
+	sum += 17;
+	sum += (uint32_t)((len >> 16) & 0xffff);
+	sum += (uint32_t)(len & 0xffff);
+	for (size_t i = 0; i + 1 < len; i += 2)
+		sum += ((uint16_t)udp[i] << 8) | udp[i + 1];
+	if (len & 1)
+		sum += (uint16_t)udp[len - 1] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	uint16_t out = (uint16_t)~sum;
+	return out ? out : 0xffff;
+}
+
+static bool adjust_v4_lengths(uint8_t *frame, size_t len, int delta)
+{
+	if (len < 14 + 20 || frame[12] != 0x08 || frame[13] != 0x00)
+		return false;
+	uint8_t *ip = frame + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17)
+		return false;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	if (ihl < 20 || len < 14 + ihl + 8)
+		return false;
+	uint16_t ip_total = rd16(ip + 2);
+	uint16_t udp_len = rd16(ip + ihl + 4);
+	if ((int)ip_total + delta < (int)(ihl + 8) || (int)udp_len + delta < 8)
+		return false;
+	if ((size_t)(14 + (int)ip_total + delta) > len ||
+	    (size_t)(14 + ihl + (int)udp_len + delta) > len)
+		return false;
+	wr16(ip + 2, (uint16_t)(ip_total + delta));
+	uint8_t *udp = ip + ihl;
+	wr16(udp + 4, (uint16_t)(udp_len + delta));
+	ip[10] = 0;
+	ip[11] = 0;
+	wr16(ip + 10, csum16(ip, ihl));
+	udp[6] = 0;
+	udp[7] = 0;
+	wr16(udp + 6, udp4_checksum(ip + 12, ip + 16, udp,
+				   (size_t)udp_len + delta));
+	return true;
+}
+
+static bool parse_dhcpv4_common(const uint8_t *buf, size_t len, uint8_t want_op,
+				uint8_t *msgtype, uint8_t yiaddr[4], uint8_t chaddr[6])
+{
+	if (len < 14 + 20 + 8 + 240)
+		return false;
+	if (buf[12] != 0x08 || buf[13] != 0x00)
+		return false;
+	const uint8_t *ip = buf + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17)
+		return false;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	if (ihl < 20 || len < 14 + ihl + 8 + 240)
+		return false;
+	size_t ip_total = rd16(ip + 2);
+	if (ip_total < ihl + 8 + 240 || ip_total > len - 14)
+		return false;
+	if (rd16(ip + 6) & 0x3fff)
+		return false;
+	const uint8_t *udp = ip + ihl;
+	if (rd16(udp + 4) < 8 + 240 || rd16(udp + 4) > ip_total - ihl)
+		return false;
+	const uint8_t *bootp = udp + 8;
+	if (bootp[0] != want_op || bootp[1] != 1 || bootp[2] != 6)
+		return false;
+	if (bootp[236] != 0x63 || bootp[237] != 0x82 ||
+	    bootp[238] != 0x53 || bootp[239] != 0x63)
+		return false;
+	uint8_t mtype = 0;
+	size_t pos = 240;
+	size_t end = rd16(udp + 4) - 8;
+	while (pos < end) {
+		uint8_t opt = bootp[pos++];
+		if (opt == 0)
+			continue;
+		if (opt == 255)
+			break;
+		if (pos >= end)
+			break;
+		uint8_t olen = bootp[pos++];
+		if (pos + olen > end)
+			break;
+		if (opt == 53 && olen == 1)
+			mtype = bootp[pos];
+		pos += olen;
+	}
+	if (!mtype)
+		return false;
+	if (msgtype) *msgtype = mtype;
+	if (yiaddr) memcpy(yiaddr, bootp + 16, 4);
+	if (chaddr) memcpy(chaddr, bootp + 28, 6);
+	return true;
+}
+
+bool lb_parse_dhcp_request(const uint8_t *buf, size_t len, uint8_t *msgtype,
+			   uint8_t chaddr[6])
+{
+	if (len < 14 + 20 + 8 + 240)
+		return false;
+	const uint8_t *ip = buf + 14;
+	if (buf[12] != 0x08 || buf[13] != 0x00 || (ip[0] >> 4) != 4 || ip[9] != 17)
+		return false;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	if (ihl < 20 || len < 14 + ihl + 8)
+		return false;
+	const uint8_t *udp = ip + ihl;
+	if (rd16(udp) != 68 || rd16(udp + 2) != 67)
+		return false;
+	return parse_dhcpv4_common(buf, len, 1, msgtype, NULL, chaddr);
+}
+
+int lb_insert_dhcpv4_option82(const uint8_t *in, size_t inlen,
+			      const char *circuit_id, const char *remote_id,
+			      uint8_t *out, size_t outcap, size_t *outlen)
+{
+	if (!circuit_id || !remote_id || inlen < 14 + 20 + 8 + 240)
+		return -1;
+	if (in[12] != 0x08 || in[13] != 0x00)
+		return -1;
+	const uint8_t *ip = in + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17)
+		return -1;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	if (ihl < 20 || inlen < 14 + ihl + 8 + 240)
+		return -1;
+	const uint8_t *udp = ip + ihl;
+	if (rd16(udp) != 68 || rd16(udp + 2) != 67)
+		return -1;
+	uint16_t ip_total = rd16(ip + 2);
+	uint16_t udp_len = rd16(udp + 4);
+	if (ip_total < ihl + 8 + 240 || ip_total > inlen - 14 ||
+	    udp_len < 8 + 240 || udp_len > ip_total - ihl)
+		return -1;
+	const uint8_t *bootp = udp + 8;
+	if (bootp[0] != 1 || bootp[236] != 0x63 || bootp[237] != 0x82 ||
+	    bootp[238] != 0x53 || bootp[239] != 0x63)
+		return -1;
+	size_t cid_len = strlen(circuit_id), rid_len = strlen(remote_id);
+	if (cid_len > 200 || rid_len > 200 || cid_len + rid_len + 4 > 255)
+		return -1;
+	uint8_t opt[512];
+	size_t olen = 0;
+	opt[olen++] = 82;
+	size_t sub_len_at = olen++;
+	opt[olen++] = 1;
+	opt[olen++] = (uint8_t)cid_len;
+	memcpy(opt + olen, circuit_id, cid_len);
+	olen += cid_len;
+	opt[olen++] = 2;
+	opt[olen++] = (uint8_t)rid_len;
+	memcpy(opt + olen, remote_id, rid_len);
+	olen += rid_len;
+	opt[sub_len_at] = (uint8_t)(olen - 2);
+
+	size_t opt_start = (size_t)(bootp - in) + 240;
+	size_t end = (size_t)udp_len - 8;
+	size_t limit = opt_start + end - 240;
+	if (limit > inlen) limit = inlen;
+	size_t pos = opt_start, end_pos = 0, removed = 0;
+	while (pos < limit) {
+		uint8_t code = in[pos];
+		if (code == 0) { pos++; continue; }
+		if (code == 255) { end_pos = pos; break; }
+		if (pos + 2 > limit)
+			return 0;
+		size_t l = in[pos + 1];
+		if (pos + 2 + l > limit)
+			return 0;
+		if (code == 82)
+			removed += 2 + l;
+		pos += 2 + l;
+	}
+	if (!end_pos)
+		return 0;
+	size_t kept_len = (end_pos - opt_start) - removed;
+	size_t newlen = opt_start + kept_len + olen + (inlen - end_pos);
+	if (newlen > outcap || newlen > 0xffff)
+		return -1;
+	memcpy(out, in, opt_start);
+	size_t w = opt_start;
+	pos = opt_start;
+	while (pos < end_pos) {
+		uint8_t code = in[pos];
+		if (code == 0) {
+			out[w++] = in[pos++];
+			continue;
+		}
+		size_t l = in[pos + 1];
+		if (code != 82) {
+			memcpy(out + w, in + pos, 2 + l);
+			w += 2 + l;
+		}
+		pos += 2 + l;
+	}
+	memcpy(out + w, opt, olen);
+	w += olen;
+	memcpy(out + w, in + end_pos, inlen - end_pos);
+	w += inlen - end_pos;
+	if (w != newlen)
+		return -1;
+	if (!adjust_v4_lengths(out, newlen, (int)newlen - (int)inlen))
+		return -1;
+	*outlen = newlen;
+	return 1;
+}
+
+bool lb_strip_dhcpv4_option82(const uint8_t *in, size_t inlen,
+			      uint8_t *out, size_t outcap, size_t *outlen)
+{
+	if (inlen < 14 + 20 + 8 + 240 || in[12] != 0x08 || in[13] != 0x00)
+		return false;
+	const uint8_t *ip = in + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17)
+		return false;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	if (ihl < 20 || inlen < 14 + ihl + 8 + 240)
+		return false;
+	const uint8_t *udp = ip + ihl;
+	if (rd16(udp) != 67 || rd16(udp + 2) != 68)
+		return false;
+	uint16_t ip_total = rd16(ip + 2);
+	uint16_t udp_len = rd16(udp + 4);
+	if (ip_total < ihl + 8 + 240 || ip_total > inlen - 14 ||
+	    udp_len < 8 + 240 || udp_len > ip_total - ihl)
+		return false;
+	const uint8_t *bootp = udp + 8;
+	if (bootp[0] != 2 || bootp[236] != 0x63 || bootp[237] != 0x82 ||
+	    bootp[238] != 0x53 || bootp[239] != 0x63)
+		return false;
+	size_t opt_start = (size_t)(bootp - in) + 240;
+	size_t end = (size_t)udp_len - 8;
+	size_t limit = opt_start + end - 240;
+	if (limit > inlen) limit = inlen;
+	size_t pos = opt_start, end_pos = 0, removed = 0;
+	while (pos < limit) {
+		uint8_t code = in[pos];
+		if (code == 0) { pos++; continue; }
+		if (code == 255) { end_pos = pos; break; }
+		if (pos + 2 > limit)
+			return false;
+		size_t l = in[pos + 1];
+		if (pos + 2 + l > limit)
+			return false;
+		if (code == 82)
+			removed += 2 + l;
+		pos += 2 + l;
+	}
+	if (!end_pos || !removed)
+		return false;
+	size_t newlen = inlen - removed;
+	if (newlen > outcap)
+		return false;
+	memcpy(out, in, opt_start);
+	size_t w = opt_start;
+	pos = opt_start;
+	while (pos < end_pos) {
+		uint8_t code = in[pos];
+		if (code == 0) {
+			out[w++] = in[pos++];
+			continue;
+		}
+		size_t l = in[pos + 1];
+		if (code != 82) {
+			memcpy(out + w, in + pos, 2 + l);
+			w += 2 + l;
+		}
+		pos += 2 + l;
+	}
+	memcpy(out + w, in + end_pos, inlen - end_pos);
+	w += inlen - end_pos;
+	if (w != newlen)
+		return false;
+	if (!adjust_v4_lengths(out, newlen, -(int)removed))
+		return false;
+	*outlen = newlen;
+	return true;
+}
+
+bool lb_parse_dhcpv6(const uint8_t *buf, size_t len, uint8_t *msgtype,
+		     uint8_t *client_id, size_t *client_id_len,
+		     uint8_t src_mac[6], uint8_t src_ip6[16])
+{
+	if (len < 14 + 40 + 8 + 4)
+		return false;
+	if (buf[12] != 0x86 || buf[13] != 0xdd)
+		return false;
+	const uint8_t *ip6 = buf + 14;
+	if ((ip6[0] >> 4) != 6 || ip6[6] != 17)
+		return false;
+	size_t plen = rd16(ip6 + 4);
+	if (plen < 8 + 4 || plen > len - 54)
+		return false;
+	const uint8_t *udp = ip6 + 40;
+	uint16_t sport = rd16(udp), dport = rd16(udp + 2);
+	if (!((sport == 546 && dport == 547) || (sport == 547 && dport == 546)))
+		return false;
+	size_t ulen = rd16(udp + 4);
+	if (ulen < 8 + 4 || ulen > plen)
+		return false;
+	const uint8_t *msg = udp + 8;
+	if (msgtype) *msgtype = msg[0];
+	if (src_mac) memcpy(src_mac, buf + 6, 6);
+	if (src_ip6) memcpy(src_ip6, ip6 + 8, 16);
+	size_t off = 4, outlen = 0;
+	while (off + 4 <= ulen - 8) {
+		uint16_t code = rd16(msg + off);
+		uint16_t l = rd16(msg + off + 2);
+		if (off + 4 + l > ulen - 8)
+			break;
+		if (code == 1 && client_id && client_id_len) {
+			size_t n = l > 128 ? 128 : l;
+			memcpy(client_id, msg + off + 4, n);
+			outlen = n;
+		}
+		off += 4 + l;
+	}
+	if (client_id_len) *client_id_len = outlen;
+	return true;
+}
+
+int lb_insert_dhcpv6_interface_id(const uint8_t *in, size_t inlen,
+				  const char *interface_id,
+				  uint8_t *out, size_t outcap, size_t *outlen)
+{
+	if (!interface_id || inlen < 14 + 40 + 8 + 4)
+		return -1;
+	if (in[12] != 0x86 || in[13] != 0xdd)
+		return -1;
+	const uint8_t *ip6 = in + 14;
+	if ((ip6[0] >> 4) != 6 || ip6[6] != 17)
+		return -1;
+	const uint8_t *udp = ip6 + 40;
+	if (rd16(udp) != 546 || rd16(udp + 2) != 547)
+		return -1;
+	size_t plen = rd16(ip6 + 4);
+	size_t ulen = rd16(udp + 4);
+	if (plen < 8 + 4 || plen > inlen - 54 ||
+	    ulen < 8 + 4 || ulen > plen)
+		return -1;
+	const uint8_t *msg = udp + 8;
+	if (!((msg[0] == 1) || (msg[0] == 3) || (msg[0] == 4) ||
+	      (msg[0] == 5) || (msg[0] == 6) || (msg[0] == 11)))
+		return -1;
+	size_t old_payload = ulen - 8;
+	size_t off = 4, removed = 0;
+	while (off + 4 <= old_payload) {
+		uint16_t code = rd16(msg + off);
+		uint16_t l = rd16(msg + off + 2);
+		if (off + 4 + l > old_payload)
+			return -1;
+		if (code == 18)
+			removed += 4 + l;
+		off += 4 + l;
+	}
+	size_t idlen = strlen(interface_id);
+	if (idlen > 512)
+		return -1;
+	size_t optlen = 4 + idlen;
+	size_t new_payload = old_payload - removed + optlen;
+	long delta = (long)new_payload - (long)old_payload;
+	long newlen_l = (long)inlen + delta;
+	long new_plen_l = (long)plen + delta;
+	long new_ulen_l = (long)ulen + delta;
+	if (newlen_l <= 0 || newlen_l > 0xffff || (size_t)newlen_l > outcap ||
+	    new_plen_l < 8 + 4 || new_plen_l > 0xffff ||
+	    new_ulen_l < 8 + 4 || new_ulen_l > 0xffff)
+		return -1;
+	size_t newlen = (size_t)newlen_l;
+	size_t payload_off = 14 + 40 + 8;
+	memcpy(out, in, payload_off + 4);
+	size_t w = payload_off + 4;
+	out[w++] = 0;
+	out[w++] = 18;
+	out[w++] = (uint8_t)(idlen >> 8);
+	out[w++] = (uint8_t)(idlen & 0xff);
+	memcpy(out + w, interface_id, idlen);
+	w += idlen;
+	off = 4;
+	while (off + 4 <= old_payload) {
+		uint16_t code = rd16(msg + off);
+		uint16_t l = rd16(msg + off + 2);
+		if (code != 18) {
+			memcpy(out + w, in + payload_off + off, 4 + l);
+			w += 4 + l;
+		}
+		off += 4 + l;
+	}
+	if (off < old_payload) {
+		memcpy(out + w, in + payload_off + off, old_payload - off);
+		w += old_payload - off;
+	}
+	size_t old_payload_abs = payload_off + old_payload;
+	memcpy(out + w, in + old_payload_abs, inlen - old_payload_abs);
+	w += inlen - old_payload_abs;
+	if (w != newlen)
+		return -1;
+	uint8_t *oip6 = out + 14;
+	wr16(oip6 + 4, (uint16_t)new_plen_l);
+	uint8_t *oudp = oip6 + 40;
+	wr16(oudp + 4, (uint16_t)new_ulen_l);
+	oudp[6] = 0;
+	oudp[7] = 0;
+	uint16_t csum = udp6_checksum(oip6 + 8, oip6 + 24, oudp,
+				      (size_t)new_ulen_l);
+	wr16(oudp + 6, csum);
+	*outlen = newlen;
+	return 1;
+}
+
+bool lb_rewrite_dhcpv6_reply(const uint8_t *in, size_t inlen,
+			     const uint8_t client_mac[6],
+			     const uint8_t client_ll[16],
+			     uint8_t *out, size_t outcap, size_t *outlen)
+{
+	if (inlen < 14 + 40 + 8 || inlen > outcap)
+		return false;
+	if (in[12] != 0x86 || in[13] != 0xdd)
+		return false;
+	const uint8_t *ip6 = in + 14;
+	if ((ip6[0] >> 4) != 6 || ip6[6] != 17)
+		return false;
+	const uint8_t *udp = ip6 + 40;
+	if (rd16(udp) != 547 || rd16(udp + 2) != 546)
+		return false;
+	size_t plen = rd16(ip6 + 4);
+	size_t ulen = rd16(udp + 4);
+	if (plen < 8 || plen > inlen - 54 || ulen < 8 || ulen > plen)
+		return false;
+	memcpy(out, in, inlen);
+	memcpy(out, client_mac, 6);
+	uint8_t *oip6 = out + 14;
+	memcpy(oip6 + 24, client_ll, 16);
+	uint8_t *oudp = oip6 + 40;
+	oudp[6] = 0;
+	oudp[7] = 0;
+	wr16(oudp + 6, udp6_checksum(oip6 + 8, oip6 + 24, oudp, ulen));
+	*outlen = inlen;
+	return true;
+}
+
+static bool mdns_service_from_name(const char *name, char out[32])
+{
+	const char *labels[16];
+	int n = 0;
+	const char *p = name;
+	while (*p && n < 16) {
+		const char *dot = strchr(p, '.');
+		size_t l = dot ? (size_t)(dot - p) : strlen(p);
+		if (l == 0 || l >= 32)
+			break;
+		static char store[16][32];
+		memcpy(store[n], p, l);
+		store[n][l] = 0;
+		labels[n] = store[n];
+		n++;
+		if (!dot) break;
+		p = dot + 1;
+	}
+	for (int i = 0; i + 1 < n; i++) {
+		const char *a = labels[i];
+		const char *b = labels[i + 1];
+		if (a[0] != '_' || a[1] == 0)
+			continue;
+		if (strcasecmp(b, "_tcp") != 0 && strcasecmp(b, "_udp") != 0)
+			continue;
+		snprintf(out, 32, "%s.%s", a, b);
+		for (char *q = out; *q; q++) *q = (char)tolower((unsigned char)*q);
+		return true;
+	}
+	return false;
+}
+
+static bool dns_read_name(const uint8_t *buf, size_t len, size_t off,
+			  char *out, size_t outcap, size_t *next)
+{
+	size_t pos = off, jumps = 0, ret = off;
+	bool jumped = false;
+	size_t o = 0;
+	for (;;) {
+		if (pos >= len) return false;
+		uint8_t l = buf[pos];
+		if (l == 0) {
+			if (!jumped) ret = pos + 1;
+			break;
+		}
+		if ((l & 0xc0) == 0xc0) {
+			if (pos + 1 >= len) return false;
+			if (!jumped) { ret = pos + 2; jumped = true; }
+			pos = ((size_t)(l & 0x3f) << 8) | buf[pos + 1];
+			if (++jumps > 16) return false;
+			continue;
+		}
+		if (l & 0xc0) return false;
+		if (pos + 1 + l > len) return false;
+		if (o && o + 1 < outcap) out[o++] = '.';
+		if (o + l >= outcap) return false;
+		memcpy(out + o, buf + pos + 1, l);
+		o += l;
+		pos += 1 + l;
+	}
+	if (o < outcap) out[o] = 0;
+	*next = ret;
+	return true;
+}
+
+static void mdns_add_service(char services[][32], int max, int *n, const char *name)
+{
+	char svc[32];
+	if (!mdns_service_from_name(name, svc))
+		return;
+	for (int i = 0; i < *n; i++)
+		if (!strcmp(services[i], svc)) return;
+	if (*n < max) snprintf(services[(*n)++], 32, "%s", svc);
+}
+
+bool lb_mdns_services(const uint8_t *buf, size_t len, bool *is_response,
+		      char services[][32], int max_services, int *nservices)
+{
+	*nservices = 0;
+	if (len < 14) return false;
+	size_t off = 14;
+	uint16_t et = rd16(buf + 12);
+	if (et == 0x8100 && len >= 18) { et = rd16(buf + 16); off = 18; }
+	const uint8_t *udp = NULL;
+	size_t ulen = 0;
+	if (et == 0x0800) {
+		if (len < off + 20) return false;
+		const uint8_t *ip = buf + off;
+		if ((ip[0] >> 4) != 4 || ip[9] != 17) return false;
+		size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+		if (ihl < 20 || len < off + ihl + 8) return false;
+		uint16_t ip_total = rd16(ip + 2);
+		if (ip_total < ihl + 8 || ip_total > len - off) return false;
+		if (rd16(ip + 6) & 0x3fff) return false;
+		udp = ip + ihl;
+		ulen = rd16(udp + 4);
+		if (ulen < 8 || ulen > ip_total - ihl) return false;
+	} else if (et == 0x86dd) {
+		if (len < off + 40 + 8) return false;
+		const uint8_t *ip6 = buf + off;
+		if ((ip6[0] >> 4) != 6 || ip6[6] != 17) return false;
+		udp = ip6 + 40;
+		ulen = rd16(udp + 4);
+		if (ulen < 8 || off + 40 + ulen > len) return false;
+	} else return false;
+	uint16_t sp = rd16(udp), dp = rd16(udp + 2);
+	if (sp != 5353 && dp != 5353) return false;
+	const uint8_t *dns = udp + 8;
+	size_t dlen = ulen - 8;
+	if (dlen < 12) return false;
+	uint16_t flags = rd16(dns + 2);
+	if (is_response) *is_response = (flags & 0x8000) != 0;
+	uint16_t qd = rd16(dns + 4), an = rd16(dns + 6), ns = rd16(dns + 8), ar = rd16(dns + 10);
+	if (qd + an + ns + ar > 512) return false;
+	size_t pos = 12;
+	char name[256];
+	for (uint16_t i = 0; i < qd; i++) {
+		if (!dns_read_name(dns, dlen, pos, name, sizeof(name), &pos)) return false;
+		if (pos + 4 > dlen) break;
+		pos += 4;
+		mdns_add_service(services, max_services, nservices, name);
+	}
+	for (uint16_t i = 0; i < an + ns + ar; i++) {
+		if (!dns_read_name(dns, dlen, pos, name, sizeof(name), &pos)) break;
+		if (pos + 10 > dlen) break;
+		uint16_t typ = rd16(dns + pos);
+		uint16_t rdlen = rd16(dns + pos + 8);
+		pos += 10;
+		if (pos + rdlen > dlen) break;
+		mdns_add_service(services, max_services, nservices, name);
+		if ((typ == 12 || typ == 33) && rdlen > 0) {
+			size_t roff = (typ == 33) ? pos + 6 : pos;
+			char target[256];
+			size_t dummy;
+			if (roff < pos + rdlen && dns_read_name(dns, dlen, roff, target, sizeof(target), &dummy))
+				mdns_add_service(services, max_services, nservices, target);
+		}
+		pos += rdlen;
+	}
+	return true;
 }
