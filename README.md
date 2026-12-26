@@ -47,7 +47,7 @@ required on the AP.
 - Bearer API keys (`api-key` in fleet config, PBKDF2-hashed, read-only
   `viewer` or read-write `operator`) for automation against the HTTPS API,
   including read-only JSON state/telemetry/log endpoints under `/v1/read/`.
-- MCP endpoint (`https://<controller>:7445/mcp`, Streamable HTTP JSON-RPC)
+- MCP endpoint (`https://<controller>/mcp`, Streamable HTTP JSON-RPC on 443)
   exposing the configuration, live state, telemetry aggregates and logs as
   MCP tools for LLM agents, authenticated with a bearer API key. A stdio
   bridge (`wifictl-mcp`) against the same read API is also included for
@@ -115,7 +115,7 @@ wifictl set api-key mcp role operator                  # or viewer for read-only
 wifictl commit
 ```
 
-Point any MCP client at `https://<controller>:7445/mcp` with header
+Point any MCP client at `https://<controller>/mcp` (port 443, public ACME certificate) with header
 `Authorization: Bearer <secret>` (Streamable HTTP JSON-RPC).
 
 ### Deployment and tooling
