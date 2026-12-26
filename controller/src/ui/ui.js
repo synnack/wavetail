@@ -722,7 +722,6 @@ async function renderSta(mac) {
       ['Effective competing clients', ge.effective_competing_clients != null ? ge.effective_competing_clients.toFixed(2) : '-'],
       ['Contention factor', ge.contention_factor != null ? (ge.contention_factor * 100).toFixed(1) + '%' : '-'],
       ['Usable airtime', ge.usable_airtime_pct != null ? ge.usable_airtime_pct.toFixed(1) + '%' : '-'],
-      ['A-MPDU frames assumed', ge.ampdu_frames != null ? ge.ampdu_frames.toFixed(0) : '-'],
       ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
       ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
       ['TX packets', latest('wlan_station_tx_packets')?.value ?? '-'], ['RX packets', latest('wlan_station_rx_packets')?.value ?? '-'],
