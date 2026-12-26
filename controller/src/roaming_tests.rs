@@ -12,6 +12,7 @@ use crate::ft_keys::*;
 use crate::ptk::{self, EapolKey};
 use crate::{StateKey, StateStore};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 const AP1: &str = "ap1";
 const AP2: &str = "ap2";
@@ -326,8 +327,8 @@ async fn keyed_ft_initial(
     xxkey: &[u8; 32],
     ver: u8,
     gcmp_only: bool,
-) -> (StateStore, [u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
-    let store = StateStore::new("roam-keyed-ft");
+) -> (Arc<StateStore>, [u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+    let store = Arc::new(StateStore::new("roam-keyed-ft"));
     set_profile(&store, AP1, enc, PASS, true, true, true);
     set_profile(&store, AP2, enc, PASS, true, true, true);
     place_aps(&store);
@@ -373,7 +374,7 @@ async fn keyed_ft_initial(
     let m2 = build_m2_for(&BSSID1, ver, rc, &snonce, &kd, &kck, true);
     let raw = raw_uplink_eapol(&CLIENT, &BSSID1, &m2);
     assert_eq!(
-        crate::dataplane::handle_raw_eapol_frame(&store, &raw).unwrap(),
+        crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap(),
         true,
         "raw M2 handled by controller-keyed path"
     );
@@ -402,7 +403,7 @@ async fn keyed_ft_initial(
 }
 
 async fn keyed_ft_roam_assert(
-    store: &StateStore,
+    store: &Arc<StateStore>,
     xxkey: &[u8; 32],
     old_tk: &[u8; 16],
     expect_akmp: u32,
@@ -483,7 +484,7 @@ async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
 async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let pmk = [0x44u8; 32];
     let xxkey = [0x77u8; 32];
-    let store = StateStore::new("roam-keyed-ft-eap");
+    let store = Arc::new(StateStore::new("roam-keyed-ft-eap"));
     set_profile(&store, AP1, "wpa2", "", true, true, true);
     set_profile(&store, AP2, "wpa2", "", true, true, true);
     place_aps(&store);
@@ -523,7 +524,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let m2 = build_m2_for(&BSSID1, 3, rc, &snonce, &kd, &kck, true);
     assert_eq!(
         crate::dataplane::handle_raw_eapol_frame(
-            &store,
+            store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
         ).unwrap(),
         true
@@ -577,7 +578,7 @@ async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
 
 #[tokio::test]
 async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
-    let store = StateStore::new("roam-keyed-okc");
+    let store = Arc::new(StateStore::new("roam-keyed-okc"));
     set_profile(&store, AP1, "wpa2", "", false, true, true);
     set_profile(&store, AP2, "wpa2", "", false, true, true);
     register_ap(&store, AP1, &BSSID1, true).await;
@@ -618,7 +619,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     );
     assert_eq!(
         crate::dataplane::handle_raw_eapol_frame(
-            &store,
+            store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
         ).unwrap(),
         true
@@ -662,7 +663,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     );
     assert_eq!(
         crate::dataplane::handle_raw_eapol_frame(
-            &store,
+            store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID2, &m2)
         ).unwrap(),
         true

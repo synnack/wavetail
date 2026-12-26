@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
+pub mod agent_bus;
+#[cfg(test)]
+mod agent_bus_tests;
 pub mod auth;
 pub mod bench;
 pub mod bindings;

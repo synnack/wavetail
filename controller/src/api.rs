@@ -13,7 +13,7 @@ use x509_parser::parse_x509_certificate;
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-fn cert_cn(der: &[u8]) -> Option<String> {
+pub(crate) fn cert_cn(der: &[u8]) -> Option<String> {
     let (_, cert) = parse_x509_certificate(der).ok()?;
     let _ = x509_parser::prelude::X509Certificate::from_der(der);
     for attr in cert.subject().iter_common_name() {
@@ -1703,10 +1703,14 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 return error_response("400 Bad Request", "not an EAPoL frame");
             };
             let _ = parse_mac; // (kept for symmetry with the eapol endpoint)
-            let store_arc = Arc::new(store.clone());
-            let out = crate::eap_relay::submit(
-                &store_arc, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
-            );
+            // The exchange blocks (per-session socket, up to proxy.timeout):
+            // block_in_place keeps it off the async hot path — the executor
+            // migrates other tasks off this worker while the exchange runs.
+            let out = tokio::task::block_in_place(|| {
+                crate::eap_relay::submit(
+                    store, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
+                )
+            });
             let frames: Vec<String> = out
                 .iter()
                 .map(|f| f.iter().map(|b| format!("{b:02x}")).collect())

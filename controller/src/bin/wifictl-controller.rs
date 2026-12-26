@@ -27,6 +27,10 @@ struct Config {
     radius_listen: Option<String>,
     radius_acct_listen: Option<String>,
     radius_radsec_listen: Option<String>,
+    /// Dedicated mTLS port for the async agent bus (framed multiplexed
+    /// channel with push). Distinct from api_listen so agents can adopt the
+    /// bus per-AP while HTTP keeps serving the rest of the fleet.
+    bus_listen: Option<String>,
     radius_upstream: Option<String>,
     radius_acct_upstream: Option<String>,
     radius_ap_secret: Option<String>,
@@ -180,6 +184,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let connector = TlsConnector::from(client_cfg);
 
     let api_acceptor = TlsAcceptor::from(transport::api_server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
+    if let Some(bus_listen) = &cfg.bus_listen {
+        let bus_addr: SocketAddr = bus_listen.parse()?;
+        let bus_acceptor = TlsAcceptor::from(transport::api_server_config(&cfg.cert, &cfg.key, &cfg.ca)?);
+        let bus_store = store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = wifictl_core::agent_bus::run_bus_server(bus_addr, bus_acceptor, bus_store).await {
+                eprintln!("agent bus error: {e}");
+            }
+        });
+    }
 
     let joined = Arc::new(AtomicBool::new(false));
     let server_store = store.clone();

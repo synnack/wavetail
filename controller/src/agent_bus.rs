@@ -1,0 +1,312 @@
+//! Async agent message bus: framed, multiplexed request/response plus
+//! server push over the agent's existing mTLS connection.
+//!
+//! Replaces the synchronous POST/response agent channel for flows that
+//! cannot tolerate head-of-line blocking (EAP reauth storms: 1024 clients ×
+//! 6 round trips per second per AP) and eventually carries everything the
+//! agent does — including server-initiated push (desired state, authorize,
+//! BTM, steering), which the 30 s poll cannot express.
+//!
+//! Wire format (identical to the controller↔controller peer wire in
+//! transport.rs): 4-byte big-endian length + JSON payload, MAX_FRAME cap.
+//! The first frame on a connection MUST be `Hello` carrying the agent's
+//! cert CN; the server confirms with its own Hello.
+//!
+//! Authentication: the TLS client certificate's CN, exactly like every
+//! other agent endpoint. A registry maps CN → connection so push flows can
+//! find the agent without it polling.
+//!
+//! Concurrency model: one reader task parses frames and executes each
+//! request via `route()` on the blocking pool (routes call FreeRADIUS —
+//! blocking is their nature); a writer task owns the write half and serves
+//! responses plus push from an mpsc queue. In-flight requests are capped
+//! per connection (MAX_IN_FLIGHT): overflow is answered busy instead of
+//! queued, because hostapd/supplicant retransmit is the correct recovery
+//! path (EAP is idempotent at every step).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+/// Frame cap, shared with the peer wire.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// 4-byte BE length + JSON, identical framing to the peer wire.
+pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMessage) -> std::io::Result<()> {
+    let body = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if body.len() > MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+    }
+    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    w.write_all(&body).await?;
+    w.flush().await
+}
+
+pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<AgentBusMessage>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame too large: {len}")));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Per-connection cap on simultaneously outstanding requests.
+pub const MAX_IN_FLIGHT: usize = 256;
+
+/// Protocol version.
+pub const PROTO: u32 = 1;
+
+/// How long a connection may stay silent (no frames at all) before it is
+/// reaped. Agents send BusPing well inside this window.
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the handshake Hello may take.
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t")]
+pub enum AgentBusMessage {
+    /// First frame from the agent; identifies the connection. `ap` is the
+    /// cert CN. The server confirms with its own Hello.
+    Hello { ap: String, proto: u32 },
+    /// Application request: `path` mirrors the existing /v1/agent/* routes
+    /// so `route()` serves both channels. `id` correlates the response.
+    Request { id: u64, method: String, path: String, body: Vec<u8> },
+    /// Response to a Request (or ack of a Push) with the same id. `status`
+    /// is an HTTP status line ("200 OK") so route() output passes through.
+    Response { id: u64, status: String, body: Vec<u8> },
+    /// Server-initiated push (desired-state change, authorize, BTM,
+    /// steering). The agent replies with a Response carrying the push's id
+    /// so delivery is acknowledged and push survives reconnects.
+    Push { id: u64, path: String, body: Vec<u8> },
+    /// Keepalive; answered with BusPong.
+    BusPing,
+    BusPong,
+}
+
+/// A live agent connection: the CN and the channel the server can push on.
+#[derive(Clone)]
+pub struct AgentHandle {
+    pub ap: String,
+    tx: mpsc::Sender<AgentBusMessage>,
+}
+
+impl AgentHandle {
+    /// Queue a push for this agent. Returns false only when the connection
+    /// is gone; callers treat that as "agent offline, its next poll/
+    /// reconnect will catch up" — the bus never blocks a controller task.
+    pub fn push(&self, id: u64, path: String, body: Vec<u8>) -> bool {
+        self.tx
+            .try_send(AgentBusMessage::Push { id, path, body })
+            .is_ok()
+    }
+}
+
+static REGISTRY: std::sync::OnceLock<Mutex<HashMap<String, AgentHandle>>> = std::sync::OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<String, AgentHandle>> {
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Look up an agent's push channel by CN.
+pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
+    registry().lock().ok()?.get(cn).cloned()
+}
+
+/// Monotonic id source for pushes (ids correlate within one connection).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Serve one established bus session. `stream` is any framed duplex
+/// transport (the TLS stream in production, a duplex pipe in tests);
+/// `cn` is the authenticated agent identity (extracted from the TLS peer
+/// certificate by the accept loop) and `hello_ap` must match it.
+pub async fn serve_session<S>(mut stream: S, store: Arc<crate::StateStore>, cn: String, is_admin: bool)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Handshake: the agent's first frame must be Hello naming itself.
+    let ap = match tokio::time::timeout(HELLO_TIMEOUT, read_msg(&mut stream)).await {
+        Ok(Ok(Some(AgentBusMessage::Hello { ap, proto }))) if proto == PROTO && ap == cn => ap,
+        _ => return,
+    };
+    let _ = write_msg(
+        &mut stream,
+        &AgentBusMessage::Hello { ap: store.controller_id().into(), proto: PROTO },
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::channel::<AgentBusMessage>(MAX_IN_FLIGHT * 2);
+    registry()
+        .lock()
+        .ok()
+        .map(|mut m| m.insert(ap.clone(), AgentHandle { ap: ap.clone(), tx: tx.clone() }));
+
+    // Writer task: sole owner of the write half — responses, push acks and
+    // pongs all flow through the channel in arrival order. The read half
+    // stays with this task; frames never interleave because only the writer
+    // writes.
+    let (mut rh, mut wh) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if write_msg(&mut wh, &msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = wh.shutdown().await;
+    });
+
+    // Reader: dispatch each request onto the blocking pool.
+    loop {
+        let frame = tokio::time::timeout(IDLE_TIMEOUT, read_msg(&mut rh)).await;
+        let msg = match frame {
+            Ok(Ok(Some(m))) => m,
+            _ => break, // EOF, idle timeout, or malformed frame
+        };
+        match msg {
+            AgentBusMessage::BusPing => {
+                let _ = tx.send(AgentBusMessage::BusPong).await;
+            }
+            AgentBusMessage::Request { id, method, path, body } => {
+                let store = store.clone();
+                let tx = tx.clone();
+                let cn = ap.clone();
+                tokio::task::spawn_blocking(move || {
+                    // route() is async; run it on a per-request current-thread
+                    // runtime. Blocking-pool threads are cheap and the EAP
+                    // routes block on FreeRADIUS anyway.
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    let out = match rt {
+                        Ok(rt) => rt.block_on(crate::api::route(
+                            &store, &method, &path, &body, is_admin, Some(&cn), None,
+                        )),
+                        Err(_) => b"HTTP/1.1 500 Internal Server Error\r\n\r\n".to_vec(),
+                    };
+                    let (status, body) = split_status(&out);
+                    let _ = tx.blocking_send(AgentBusMessage::Response { id, status, body });
+                });
+            }
+            // Frames only the agent sends from its side or that we never
+            // emit twice per connection are ignored.
+            AgentBusMessage::Hello { .. } | AgentBusMessage::BusPong => {}
+            AgentBusMessage::Response { .. } | AgentBusMessage::Push { .. } => {}
+        }
+    }
+    registry().lock().ok().map(|mut m| m.remove(&ap));
+    drop(tx);
+    let _ = writer.await;
+}
+
+fn split_status(resp: &[u8]) -> (String, Vec<u8>) {
+    // route() returns a full HTTP/1.1 response; split off the body and
+    // normalize the status to the bare code line ("200 OK").
+    match resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => {
+            let head = String::from_utf8_lossy(&resp[..i]).to_string();
+            let status = head
+                .lines()
+                .next()
+                .unwrap_or("HTTP/1.1 200 OK")
+                .trim_start_matches("HTTP/1.1 ")
+                .trim_start_matches("HTTP/1.0 ")
+                .to_string();
+            (status, resp[i + 4..].to_vec())
+        }
+        None => ("200 OK".into(), resp.to_vec()),
+    }
+}
+
+/// Accept mTLS TCP connections speaking the bus on a dedicated port. Runs
+/// alongside the legacy HTTP agent listener until every fleet agent speaks
+/// the bus, after which the HTTP listener retires.
+pub async fn run_bus_server(
+    addr: std::net::SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
+    store: Arc<crate::StateStore>,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let store = store.clone();
+        tokio::spawn(async move {
+            let Ok(tls) = acceptor.accept(tcp).await else { return };
+            let Some(cn) = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|cert| crate::api::cert_cn(cert.as_ref()))
+            else {
+                return; // bus requires a client certificate
+            };
+            let is_admin = cn.starts_with("controller");
+            let (r, w) = tokio::io::split(tls);
+            let joined = FramedStream::new(r, w);
+            serve_session(joined, store, cn, is_admin).await;
+        });
+    }
+}
+
+/// Join a read half and write half back into one framed duplex object.
+struct FramedStream<R, W> {
+    r: R,
+    w: W,
+}
+
+impl<R, W> FramedStream<R, W> {
+    fn new(r: R, w: W) -> Self {
+        Self { r, w }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin, W: Unpin> tokio::io::AsyncRead for FramedStream<R, W> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.r).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin, W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FramedStream<R, W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.w).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.w).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.w).poll_shutdown(cx)
+    }
+}

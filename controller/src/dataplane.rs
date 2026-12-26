@@ -811,8 +811,12 @@ pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
 /// Handle an unprotected EAPoL raw 802.11 uplink frame for a controller-keyed
 /// BSS (EAPOL-Start, EAP relay, EAPOL-Key M2). Returns Ok(false) when the
 /// frame is not EAPoL (caller continues to the protected data path).
+///
+/// Takes the store by Arc: the EAP relay branch dispatches the blocking
+/// RADIUS exchange to a worker thread (fully async — a slow upstream never
+/// stalls the packet path) and needs an owned handle to get there.
 pub(crate) fn handle_raw_eapol_frame(
-    store: &StateStore,
+    store: Arc<StateStore>,
     full: &[u8],
 ) -> Result<bool, String> {
     let Some((ta, ra, typ, eapol)) =
@@ -820,12 +824,12 @@ pub(crate) fn handle_raw_eapol_frame(
     else {
         return Ok(false);
     };
-    let keyed = crate::eap_relay::find_keyed_ap_by_bssid(store, &ra);
+    let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&store, &ra);
     match typ {
         1 => {
             if keyed.is_some() {
                 crate::ptk::invalidate_client_handshake(
-                    store,
+                    &store,
                     &splitmac::mac_str(&ta),
                 );
                 crate::eap_relay::reset_session(&ta);
@@ -836,22 +840,36 @@ pub(crate) fn handle_raw_eapol_frame(
         }
         0 => {
             if let Some((ap_cn, iface)) = keyed {
-                for out in crate::eap_relay::submit(
-                    store,
-                    &ap_cn,
-                    &iface,
+                // Async dispatch: duplicate/retransmitted frames for a client
+                // with an exchange in flight are dropped (supplicant
+                // retransmit covers it); under thread-spawn failure or the
+                // in-flight cap, fall back to inline so EAP never stalls.
+                let dispatched = crate::eap_relay::submit_async(
+                    store.clone(),
+                    ap_cn.clone(),
+                    iface.clone(),
                     ta,
                     ra,
                     eapol[4..].to_vec(),
-                ) {
-                    send_raw_client_frame(out);
+                );
+                if !dispatched {
+                    for out in crate::eap_relay::submit(
+                        &store,
+                        &ap_cn,
+                        &iface,
+                        ta,
+                        ra,
+                        eapol[4..].to_vec(),
+                    ) {
+                        send_raw_client_frame(out);
+                    }
                 }
             }
         }
         3 => {
             if let Some((ap_cn, iface)) = keyed {
                 let resp = crate::ptk::handle_eapol(
-                    store,
+                    &store,
                     &ap_cn,
                     &ta,
                     &ra,
@@ -1046,7 +1064,7 @@ pub fn spawn(store: Arc<StateStore>) {
                         &mut last_pn,
                         &mut local_ifaces,
                         &ifname,
-                        &mut |full| handle_raw_eapol_frame(&shared.store, full),
+                        &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
                         &mut |eth| {
                             let w = unsafe {
                                 libc::write(
@@ -1396,7 +1414,7 @@ mod tests {
         let src = include_str!("dataplane.rs");
         assert!(src.contains("parse_eapol_frame_from_80211(full)"),
                 "EAPoL relay parser missing");
-        assert!(src.contains("handle_raw_eapol_frame(&shared.store, full)"),
+        assert!(src.contains("handle_raw_eapol_frame(shared.store.clone(), full)"),
                 "in-process EAPoL relay handler missing");
         let eap = src.find("match eapol(full)").expect("eapol relay branch");
         let client_mac = src.find("uplink_client_mac(full)").expect("decrypt path");
@@ -1577,7 +1595,7 @@ mod tests {
             &mut ccmp_pn,
             &mut ccmp_local,
             &ifname,
-            &mut |full| handle_raw_eapol_frame(&shared.store, full),
+            &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
             &mut ccmp_up_sink,
         );
         let mut ccmp_idx = 1usize;
@@ -1602,7 +1620,7 @@ mod tests {
             &mut gcmp_pn,
             &mut gcmp_local,
             &ifname,
-            &mut |full| handle_raw_eapol_frame(&shared.store, full),
+            &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
             &mut gcmp_up_sink,
         );
         let mut gcmp_idx = 1usize;
@@ -1675,7 +1693,7 @@ mod tests {
                     &mut ccmp_pn,
                     &mut ccmp_local,
                     &ifname,
-                    &mut |full| handle_raw_eapol_frame(&shared.store, full),
+                    &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
                     &mut ccmp_up_sink,
                 );
             }));
@@ -1698,7 +1716,7 @@ mod tests {
                     &mut gcmp_pn,
                     &mut gcmp_local,
                     &ifname,
-                    &mut |full| handle_raw_eapol_frame(&shared.store, full),
+                    &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
                     &mut gcmp_up_sink,
                 );
             }));

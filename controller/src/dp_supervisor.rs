@@ -280,7 +280,17 @@ async fn handle_conn(
                     }
                     WorkerMsg::Eapol { raw } => {
                         if let Some(raw) = hex_decode(&raw) {
-                            if let Err(e) = crate::dataplane::handle_raw_eapol_frame(&store, &raw) {
+                            // Off the select loop: the RADIUS exchange blocks
+                            // (per-session sockets make concurrent exchanges
+                            // independent) and the supervisor must keep
+                            // reading worker messages.
+                            let store = store.clone();
+                            let spawned = tokio::task::spawn_blocking(move || {
+                                crate::dataplane::handle_raw_eapol_frame(store, &raw)
+                            });
+                            if let Err(e) = spawned.await.unwrap_or_else(|e| {
+                                Err(format!("eapol task join: {e}"))
+                            }) {
                                 eprintln!("dp-supervisor: worker[{shard}] eapol error: {e}");
                             }
                         }
