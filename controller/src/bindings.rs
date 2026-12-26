@@ -1283,7 +1283,7 @@ fn client_blacklist_and_kick_reauth_are_wired() {
     let relay = include_str!("eap_relay.rs");
     assert!(relay.contains("generation_of(&client) != gen_before") &&
             relay.contains("session_generation") &&
-            relay.contains("is_client_blacklisted"),
+            relay.contains("blacklist_key_for_canonical"),
             "in-flight EAP exchange must be cancelled by blacklist/reauth");
     let radius_proxy = include_str!("radius_proxy.rs");
     assert!(radius_proxy.contains("session_generation") &&

@@ -105,10 +105,24 @@
       </div>
       <div class="scroll"><table id="clients-table"></table></div>
     </div>
+    <div class="panel">
+      <h2>Client blacklist</h2>
+      <div class="toolbar mb8">
+        <input id="blacklist-mac" class="w220" placeholder="MAC address" aria-label="MAC address to blacklist">
+        <input id="blacklist-reason" class="w220" placeholder="Reason (optional)" aria-label="Blacklist reason">
+        <button class="primary" data-action="add-blacklist">Blacklist MAC</button>
+        <button data-action="refresh-blacklist">Refresh</button>
+        <span id="blacklist-note" class="muted"></span>
+      </div>
+      <div class="scroll"><table id="blacklist-table"></table></div>
+    </div>
     <div id="sta-detail" class="hidden">
       <div class="toolbar">
         <button data-action="sta-back">← Back to clients</button>
         <button data-action="locate-sta">Locate</button>
+        <button data-action="kick-sta">Kick</button>
+        <button data-action="reauth-sta">Force reauth</button>
+        <button id="sta-blacklist-btn" data-action="toggle-blacklist-sta">Blacklist</button>
         <h2 id="sta-title" class="m0"></h2>
         <label>range <select id="sta-range" data-change="open-sta">
           <option value="3600">1 hour</option><option value="21600" selected>6 hours</option><option value="86400">24 hours</option>

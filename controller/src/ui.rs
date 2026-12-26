@@ -34,6 +34,40 @@ impl<'a> UiBackend<'a> {
         }
         Ok(())
     }
+    async fn client_action(&self, action: &str, mac: &str, reason: Option<&str>) -> Result<serde_json::Value, String> {
+        match self {
+            UiBackend::Local { store, .. } => {
+                let at = now_ms();
+                match action {
+                    "kick" => crate::users::kick_client(store, mac, "ui", at)
+                        .map(|_| serde_json::json!({"ok": true})),
+                    "reauth" => crate::users::force_reauth_client(store, mac, "ui", at)
+                        .map(|_| serde_json::json!({"ok": true})),
+                    "blacklist" => crate::users::blacklist_client(store, mac, reason, "ui", at)
+                        .map(|entry| serde_json::json!({"ok": true, "entry": entry})),
+                    "unblacklist" => crate::users::unblacklist_client(store, mac, at)
+                        .map(|removed| serde_json::json!({"ok": true, "removed": removed})),
+                    _ => Err("unknown client action".into()),
+                }
+            }
+            UiBackend::Remote { client, .. } => {
+                let path = match action {
+                    "kick" => "/v1/admin/client/kick",
+                    "reauth" => "/v1/admin/client/reauth",
+                    "blacklist" => "/v1/admin/blacklist/add",
+                    "unblacklist" => "/v1/admin/blacklist/remove",
+                    _ => return Err("unknown client action".into()),
+                };
+                let mut body = serde_json::json!({"mac": mac});
+                if let Some(reason) = reason {
+                    body["reason"] = serde_json::json!(reason);
+                }
+                let v = client.json("POST", path, Some(&body)).await?;
+                let _ = self.sync_remote().await;
+                Ok(v)
+            }
+        }
+    }
     async fn set_state(&self, client: String, field: &str, value: serde_json::Value, ttl_ms: Option<u64>) -> Result<(), String> {
         match self {
             UiBackend::Local { store, .. } => {
@@ -829,12 +863,69 @@ pub async fn route_ui(
                 }),
             )
         }
+        ("GET", ["blacklist"]) => {
+            let _ = backend.sync_remote().await;
+            let entries = crate::users::blacklist_entries(store, now_ms());
+            json_resp("200 OK", &serde_json::json!({"entries": entries}))
+        }
+        ("POST", ["sta", mac, "kick"]) => {
+            let Ok(canonical) = crate::users::normalize_mac(mac) else {
+                return err_resp("400 Bad Request", "invalid mac");
+            };
+            match backend.client_action("kick", &canonical, None).await {
+                Ok(v) => json_resp("200 OK", &v),
+                Err(e) => err_resp("502 Bad Gateway", e),
+            }
+        }
+        ("POST", ["sta", mac, "reauth"]) => {
+            let Ok(canonical) = crate::users::normalize_mac(mac) else {
+                return err_resp("400 Bad Request", "invalid mac");
+            };
+            match backend.client_action("reauth", &canonical, None).await {
+                Ok(v) => json_resp("200 OK", &v),
+                Err(e) => err_resp("502 Bad Gateway", e),
+            }
+        }
+        ("POST", ["sta", mac, "blacklist"]) => {
+            let Ok(canonical) = crate::users::normalize_mac(mac) else {
+                return err_resp("400 Bad Request", "invalid mac");
+            };
+            #[derive(Deserialize)]
+            struct BlacklistReq { #[serde(default)] reason: Option<String> }
+            let req: BlacklistReq = if body.is_empty() {
+                BlacklistReq { reason: None }
+            } else {
+                match parse_json(body) {
+                    Ok(r) => r,
+                    Err(e) => return err_resp("400 Bad Request", e),
+                }
+            };
+            match backend.client_action("blacklist", &canonical, req.reason.as_deref()).await {
+                Ok(v) => json_resp("200 OK", &v),
+                Err(e) => err_resp("502 Bad Gateway", e),
+            }
+        }
+        ("DELETE", ["sta", mac, "blacklist"]) => {
+            let Ok(canonical) = crate::users::normalize_mac(mac) else {
+                return err_resp("400 Bad Request", "invalid mac");
+            };
+            match backend.client_action("unblacklist", &canonical, None).await {
+                Ok(v) => json_resp("200 OK", &v),
+                Err(e) => err_resp("502 Bad Gateway", e),
+            }
+        }
         ("GET", ["sta", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
             let limit = query_param(query, "limit").and_then(|v| v.parse::<u64>().ok()).unwrap_or(2000);
             let detail = crate::telemetry::sta_detail(store, mac, range, limit).await;
-            json_resp("200 OK", &serde_json::to_value(detail).unwrap_or_default())
+            let mut v = serde_json::to_value(detail).unwrap_or_default();
+            let entry = crate::users::blacklist_entry_for(store, mac, now_ms());
+            if let Some(o) = v.as_object_mut() {
+                o.insert("blacklisted".into(), serde_json::json!(entry.is_some()));
+                o.insert("blacklist".into(), serde_json::to_value(entry).unwrap_or(serde_json::Value::Null));
+            }
+            json_resp("200 OK", &v)
         }
         ("GET", ["materials"]) => {
             let mut mats: Vec<Material> = material_map(store).into_values().collect();
@@ -1569,6 +1660,43 @@ ap "ap1" {
         // The q filter must be accepted and passed through to the query.
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "GET", "/v1/ui/sta-history?range=86400&q=02%3A00", b"").await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[tokio::test]
+    async fn sta_blacklist_kick_and_reauth_routes_update_state() {
+        let (mgr, _dir) = manager("blacklist-ui");
+        let store = Arc::new(StateStore::new("controller0"));
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let mac = "02:00:00:00:00:71";
+        let r = route_ui(&backend, "POST", &format!("/v1/ui/sta/{mac}/blacklist"), br#"{"reason":"lost"}"#).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let list = json(&route_ui(&backend, "GET", "/v1/ui/blacklist", b"").await);
+        assert_eq!(list["entries"][0]["mac"], mac);
+        assert_eq!(list["entries"][0]["reason"], "lost");
+        let sta = json(&route_ui(&backend, "GET", &format!("/v1/ui/sta/{mac}"), b"").await);
+        assert_eq!(sta["blacklisted"], true);
+
+        let r = route_ui(&backend, "POST", &format!("/v1/ui/sta/{mac}/kick"), b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let desired = crate::api::route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = desired.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let dv: serde_json::Value = serde_json::from_slice(&desired[split + 4..]).unwrap();
+        assert_eq!(dv["client_actions"][0]["action"], "kick");
+        assert_eq!(dv["blacklist"][0]["mac"], mac);
+
+        let r = route_ui(&backend, "POST", &format!("/v1/ui/sta/{mac}/reauth"), b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let desired = crate::api::route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = desired.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let dv: serde_json::Value = serde_json::from_slice(&desired[split + 4..]).unwrap();
+        assert_eq!(dv["client_actions"][0]["action"], "reauth");
+
+        let r = route_ui(&backend, "DELETE", &format!("/v1/ui/sta/{mac}/blacklist"), b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let list = json(&route_ui(&backend, "GET", "/v1/ui/blacklist", b"").await);
+        assert!(list["entries"].as_array().unwrap().is_empty());
+        let bad = route_ui(&backend, "POST", "/v1/ui/sta/not-a-mac/blacklist", b"{}").await;
+        assert!(String::from_utf8_lossy(&bad).starts_with("HTTP/1.1 400"));
     }
 
     #[tokio::test]

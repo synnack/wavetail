@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
+let activeStaBlacklisted = false;
 let csrfToken = '', currentUser = null;
 
 function mk(tag, attrs, ...kids) {
@@ -617,6 +618,7 @@ let clientsTotal = {};   // mode -> total clients server-side (may exceed cache)
 
 function initClientsTab() {
   setClientsMode(clientsMode, { fresh: false });
+  loadBlacklist();
 }
 
 async function setClientsMode(mode, opts={}) {
@@ -710,6 +712,13 @@ async function renderSta(mac) {
     const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
     const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
+    const bl = d.blacklist || null;
+    activeStaBlacklisted = !!(d.blacklisted || u.blacklisted);
+    const blBtn = $('sta-blacklist-btn');
+    if (blBtn) {
+      blBtn.textContent = activeStaBlacklisted ? 'Unblacklist' : 'Blacklist';
+      blBtn.classList.toggle('danger', activeStaBlacklisted);
+    }
     // Summary: identity + timing fields that appear nowhere else in this
     // view (the cards and the clients table carry the rest).
     const summaryTable = mk('table');
@@ -729,6 +738,8 @@ async function renderSta(mac) {
       dhcpv6_fingerprint: u.fingerprints && u.fingerprints.dhcpv6 ? JSON.stringify(u.fingerprints.dhcpv6) : null,
       mdns_fingerprint: u.fingerprints && u.fingerprints.mdns ? JSON.stringify(u.fingerprints.mdns) : null,
       auth_method: u.auth_method, auth_latency_ms: u.auth_latency_ms,
+      blacklisted: activeStaBlacklisted ? 'yes' : 'no',
+      blacklist_reason: bl && bl.reason ? bl.reason : null,
       last_disconnect_reason: u.last_disconnect_reason,
       disconnect_count: u.disconnect_count, fast_reconnects: u.fast_reconnects,
       health: d.health ? (d.health.status + ((d.health.reasons && d.health.reasons.length) ? ' (' + d.health.reasons.join(', ') + ')' : '')) : null,
@@ -1994,6 +2005,64 @@ async function assignArea() {
   } catch(e) { status(e.message, 'bad'); }
 }
 
+async function staAction(action, okMsg) {
+  if (!activeSta) return;
+  try {
+    await api('/v1/ui/sta/' + encodeURIComponent(activeSta) + '/' + action, {method:'POST', body:'{}'});
+    status(okMsg + ' ' + activeSta);
+    await renderSta(activeSta);
+  } catch(e) { status(e.message, 'bad'); }
+}
+async function kickSta() { await staAction('kick', 'kick requested for'); }
+async function reauthSta() { await staAction('reauth', 'reauth requested for'); }
+async function toggleBlacklistSta() {
+  if (!activeSta) return;
+  try {
+    if (activeStaBlacklisted) {
+      await api('/v1/ui/sta/' + encodeURIComponent(activeSta) + '/blacklist', {method:'DELETE', body:'{}'});
+      status('removed from blacklist: ' + activeSta);
+    } else {
+      await api('/v1/ui/sta/' + encodeURIComponent(activeSta) + '/blacklist', {method:'POST', body:'{}'});
+      status('blacklisted ' + activeSta);
+    }
+    await renderSta(activeSta);
+    await loadBlacklist();
+  } catch(e) { status(e.message, 'bad'); }
+}
+async function loadBlacklist() {
+  const note = $('blacklist-note');
+  try {
+    const d = await api('/v1/ui/blacklist');
+    const entries = d.entries || [];
+    if (note) note.textContent = entries.length ? (entries.length + ' blacklisted') : 'no blacklisted clients';
+    const rows = entries.map(e => [
+      e.mac, e.reason || '-', e.added_by || '-',
+      e.added_at_ms ? new Date(e.added_at_ms).toISOString() : '-',
+      mk('button', {class:'danger', 'data-action':'unblacklist-mac', 'data-mac':e.mac}, 'Remove')
+    ]);
+    table($('blacklist-table'), ['MAC','Reason','Added by','Added at','Action'], rows, null, {maxRows: 500});
+  } catch(e) { if (note) note.textContent = e.message; }
+}
+async function addBlacklist() {
+  const macEl = $('blacklist-mac'), reasonEl = $('blacklist-reason');
+  const mac = (macEl ? macEl.value : '').trim();
+  if (!mac) { status('enter a MAC address', 'bad'); return; }
+  try {
+    await api('/v1/ui/sta/' + encodeURIComponent(mac) + '/blacklist', {method:'POST', body: JSON.stringify({reason: reasonEl ? reasonEl.value.trim() : ''})});
+    if (macEl) macEl.value = '';
+    if (reasonEl) reasonEl.value = '';
+    status('blacklisted ' + mac);
+    await loadBlacklist();
+  } catch(e) { status(e.message, 'bad'); }
+}
+async function unblacklistMac(mac) {
+  try {
+    await api('/v1/ui/sta/' + encodeURIComponent(mac) + '/blacklist', {method:'DELETE', body:'{}'});
+    status('removed from blacklist: ' + mac);
+    await loadBlacklist();
+    if (activeSta && activeSta.toLowerCase() === String(mac).toLowerCase()) await renderSta(activeSta);
+  } catch(e) { status(e.message, 'bad'); }
+}
 async function locateSta() {
   if (!activeSta) return;
   try {
@@ -2029,6 +2098,12 @@ document.addEventListener('click', ev => {
     case 'show-overview': goto('/overview'); break;
     case 'sta-back': goto('/clients'); break;
     case 'locate-sta': locateSta(); break;
+    case 'kick-sta': kickSta(); break;
+    case 'reauth-sta': reauthSta(); break;
+    case 'toggle-blacklist-sta': toggleBlacklistSta(); break;
+    case 'add-blacklist': addBlacklist(); break;
+    case 'refresh-blacklist': loadBlacklist(); break;
+    case 'unblacklist-mac': unblacklistMac(el.dataset.mac); break;
     case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
     case 'clients-refresh': loadClientsView(); break;
     case 'open-sta': renderSta(activeSta); break;

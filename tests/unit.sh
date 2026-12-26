@@ -58,6 +58,12 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$ic_tmp" \
   ap/agent/tests/iface_cache_test.c
 "$ic_tmp"
+echo "== Agent client policy MAC validation =="
+cp_tmp="/tmp/opencode/wifictl-client-policy-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$cp_tmp" \
+  ap/agent/tests/client_policy_test.c
+"$cp_tmp"
 echo "== UI band/channel formatter =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

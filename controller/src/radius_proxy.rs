@@ -62,6 +62,18 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad Message-Authenticator from AP");
                 return None;
             }
+            let calling = packet.get_string(ATTR_CALLING_STATION_ID);
+            let calling_mac = calling
+                .as_deref()
+                .and_then(|s| crate::ha::parse_mac(s).ok());
+            let gen_before = calling_mac
+                .map(|m| crate::eap_relay::session_generation(&m))
+                .unwrap_or(0);
+            if let Some(client) = calling.as_deref() {
+                if crate::users::is_client_blacklisted(&proxy.store, client, crate::now_ms()) {
+                    return None;
+                }
+            }
             let req_auth = packet.authenticator;
             let mut upstream_pkt = packet.clone();
             if let Some(enc) = packet.get(2) {
@@ -93,13 +105,33 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad upstream Message-Authenticator");
                 return None;
             }
+            let gen_changed = calling_mac
+                .map(|m| crate::eap_relay::session_generation(&m) != gen_before)
+                .unwrap_or(false);
+            let now_after = crate::now_ms();
+            let blacklisted = calling
+                .as_deref()
+                .map(|client| crate::users::is_client_blacklisted(&proxy.store, client, now_after))
+                .unwrap_or(false);
+            if gen_changed || blacklisted {
+                if let Some(client) = calling.as_deref() {
+                    crate::users::invalidate_client_sessions(&proxy.store, client, now_after);
+                }
+                return None;
+            }
             if resp.code == ACCESS_ACCEPT {
                 if let Ok(Some((recv, send))) = extract_msk(&resp, &proxy.upstream_secret, &req_auth) {
                     if let Err(e) = capture_pmk_from_accept(&resp, &packet, &proxy.upstream_secret, &req_auth, &proxy.store) {
                         eprintln!("radius: key capture error: {e}");
                     }
-                    if let Some(client) = packet.get_string(ATTR_CALLING_STATION_ID) {
-                        crate::okc::on_pmk_available(&proxy.store, &client, crate::now_ms());
+                    if let Some(client) = calling.as_deref() {
+                        if crate::users::is_client_blacklisted(&proxy.store, client, crate::now_ms()) ||
+                            calling_mac.map(|m| crate::eap_relay::session_generation(&m) != gen_before).unwrap_or(false)
+                        {
+                            crate::users::invalidate_client_sessions(&proxy.store, client, crate::now_ms());
+                            return None;
+                        }
+                        crate::okc::on_pmk_available(&proxy.store, client, crate::now_ms());
                     }
                     replace_mppe_keys(&mut resp, &proxy.ap_secret, &req_auth, &recv, &send);
                 }
@@ -330,6 +362,52 @@ mod tests {
             store,
             timeout: Duration::from_secs(2),
         }
+    }
+
+    #[tokio::test]
+    async fn blacklisted_or_kicked_access_request_is_dropped() {
+        // Pre-check: a blacklisted client must not reach upstream at all.
+        let store = Arc::new(StateStore::new("test-blacklist"));
+        let mac = "aa:bb:cc:dd:ee:ff";
+        crate::users::blacklist_client(&store, mac, None, "test", crate::now_ms()).unwrap();
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let p = proxy(dead, dead, store.clone());
+        let req = make_request(9, b"ap-secret");
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
+
+        // In-flight: an Access-Accept arriving after kick/reauth must be
+        // discarded and must not restore a PMK.
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut resp = Packet {
+                code: ACCESS_ACCEPT,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
+            set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
+            sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+            sock.send_to(&resp.encode(), src).await.unwrap();
+        });
+        let store = Arc::new(StateStore::new("test-inflight"));
+        let p = proxy(addr, addr, store.clone());
+        let req = make_request(10, b"ap-secret");
+        let data = req.encode();
+        let p2 = p.clone();
+        let h = tokio::spawn(async move { handle_packet(&p2, &data).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        crate::users::kick_client(&store, mac, "test", crate::now_ms()).unwrap();
+        assert!(h.await.unwrap().is_none(), "stale accept must be dropped");
+        upstream.await.unwrap();
+        assert!(store
+            .get(&crate::StateKey::Pmk { client: mac.into(), pmkid: "".into() }, crate::now_ms())
+            .is_none(), "dropped accept must not store a PMK");
     }
 
     #[tokio::test]

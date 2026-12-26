@@ -3625,12 +3625,12 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
         serde_json::json!({"kck_verified": false, "at_ms": now}),
-        Some(now + 60_000),
+        None,
     );
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
         serde_json::json!({"at_ms": 0}),
-        Some(now + 60_000),
+        None,
     );
     // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
     // for this client so handle_assoc_keyed doesn't send M1 with the
@@ -3650,7 +3650,7 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
         store.set_local(
             key,
             serde_json::json!({"pmk": "", "invalidated_at_ms": now}),
-            Some(now + 60_000),
+            None,
         );
     }
 }
@@ -3668,12 +3668,12 @@ pub fn invalidate_client_handshake_keep_pmk(
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
         serde_json::json!({"kck_verified": false, "at_ms": now}),
-        Some(now + 60_000),
+        None,
     );
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
         serde_json::json!({"at_ms": 0}),
-        Some(now + 60_000),
+        None,
     );
     let keys: Vec<StateKey> = store
         .snapshot(now)
@@ -3690,7 +3690,7 @@ pub fn invalidate_client_handshake_keep_pmk(
         store.set_local(
             key,
             serde_json::json!({"pmk": "", "invalidated_at_ms": now}),
-            Some(now + 60_000),
+            None,
         );
     }
 }
@@ -3716,6 +3716,10 @@ pub fn handle_assoc_keyed(
     let now = crate::now_ms();
     let bssid = keyed_bssid_for(store, ap_cn, iface, now)?;
     let client_s = mac_str(client);
+    let bl_key = crate::users::blacklist_key_for_canonical(&client_s);
+    if store.get(&bl_key, now).map(|v| !v.is_null()).unwrap_or(false) {
+        return None;
+    }
     let bssid_s = mac_str(&bssid);
     let (ssid, psk, enc) = find_ap_profile(store, ap_cn, Some(iface), now)?;
     if crate::encryption::is_open(&enc) {
@@ -3859,6 +3863,10 @@ pub fn store_tk(
     kek: &[u8; 16],
     suite: &str,
 ) {
+    if crate::users::is_client_blacklisted(store, client, crate::now_ms()) {
+        invalidate_client_handshake(store, client);
+        return;
+    }
     let value = serde_json::json!({
         "tk": tk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "kek": kek.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -3876,8 +3884,12 @@ pub fn store_tk(
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "open_bss".into() },
         serde_json::Value::Null,
-        Some(crate::now_ms()),
+        None,
     );
+    // Re-check: a blacklist/kick/reauth may race the M2/M3 completion.
+    if crate::users::is_client_blacklisted(store, client, crate::now_ms()) {
+        invalidate_client_handshake(store, client);
+    }
 }
 
 #[cfg(test)]

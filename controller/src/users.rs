@@ -491,7 +491,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             device_evidence: cls.evidence,
             device_conflicts: cls.conflicts,
             fingerprints,
-            blacklisted: blacklisted.contains(&row_mac),
+            blacklisted: blacklisted.contains(&row_mac.to_ascii_lowercase()),
         });
     }
     rows.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -522,7 +522,34 @@ fn blacklist_key(mac: &str) -> StateKey {
     StateKey::UserField { client: "blacklist".into(), field: mac.to_string() }
 }
 
+/// State key for an already-canonical lowercase MAC (hot-path callers can
+/// build it once and reuse it without re-normalizing).
+pub(crate) fn blacklist_key_for_canonical(mac: &str) -> StateKey {
+    blacklist_key(mac)
+}
+
+fn is_lower_canonical_mac(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 17 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        if i % 3 == 2 {
+            if *c != b':' { return false; }
+        } else if !matches!(*c, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn is_client_blacklisted(store: &StateStore, mac: &str, at_ms: u64) -> bool {
+    if is_lower_canonical_mac(mac) {
+        return store
+            .get(&blacklist_key(mac), at_ms)
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+    }
     let Ok(mac) = normalize_mac(mac) else { return false };
     store
         .get(&blacklist_key(&mac), at_ms)
@@ -575,9 +602,14 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
         crate::eap_relay::reset_session(&m);
     }
     store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "open_bss".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
         StateKey::UserField { client: mac.to_string(), field: "ft_xxkey".into() },
         serde_json::Value::Null,
-        Some(at_ms),
+        None,
     );
     let prefix = format!("pmksa:{mac}:");
     let keys: Vec<StateKey> = store
@@ -593,9 +625,11 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
         })
         .collect();
     for key in keys {
-        store.set_local(key, serde_json::Value::Null, Some(at_ms));
+        store.set_local(key, serde_json::Value::Null, None);
     }
 }
+
+const MAX_BLACKLIST_ENTRIES: usize = 1024;
 
 pub(crate) fn blacklist_client(
     store: &StateStore,
@@ -609,13 +643,18 @@ pub(crate) fn blacklist_client(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(256).collect::<String>());
+    let key = blacklist_key(&mac);
+    let already = store.get(&key, at_ms).map(|v| !v.is_null()).unwrap_or(false);
+    if !already && blacklist_entries(store, at_ms).len() >= MAX_BLACKLIST_ENTRIES {
+        return Err(format!("blacklist limit reached ({MAX_BLACKLIST_ENTRIES})"));
+    }
     let value = serde_json::json!({
         "mac": mac,
         "reason": reason,
         "added_by": by,
         "added_at_ms": at_ms,
     });
-    store.set_local(blacklist_key(&mac), value, None);
+    store.set_local(key, value, None);
     invalidate_client_sessions(store, &mac, at_ms);
     Ok(BlacklistEntry {
         mac,
@@ -629,7 +668,10 @@ pub(crate) fn unblacklist_client(store: &StateStore, mac: &str, at_ms: u64) -> R
     let mac = normalize_mac(mac)?;
     let key = blacklist_key(&mac);
     let existed = store.get(&key, at_ms).map(|v| !v.is_null()).unwrap_or(false);
-    store.set_local(key, serde_json::Value::Null, Some(at_ms));
+    store.set_local(key, serde_json::Value::Null, None);
+    // Drop any still-pending kick so unblacklisting is not immediately
+    // followed by a stale action delivered to a late-reconnecting AP.
+    store.set_local(action_key(&mac), serde_json::Value::Null, None);
     Ok(existed)
 }
 
@@ -670,7 +712,9 @@ pub(crate) fn queue_client_action(
 }
 
 pub(crate) fn kick_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
-    queue_client_action(store, mac, "kick", by, at_ms)
+    let mac = normalize_mac(mac)?;
+    invalidate_client_sessions(store, &mac, at_ms);
+    queue_client_action(store, &mac, "kick", by, at_ms)
 }
 
 pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
@@ -928,6 +972,120 @@ mod tests {
         let macs: Vec<&str> = rows.iter().map(|u| u.mac.as_str()).collect();
         assert!(macs.contains(&"02:00:00:00:00:31"), "active client shown: {macs:?}");
         assert!(!macs.contains(&"02:00:00:00:00:32"), "idle client hidden: {macs:?}");
+    }
+
+    #[test]
+    fn blacklist_persists_and_reauth_invalidates_session_material() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "AA:BB:CC:DD:EE:FF";
+        let lower = "aa:bb:cc:dd:ee:ff";
+        let entry = blacklist_client(&store, mac, Some("  rogue  "), "tester", now).unwrap();
+        assert_eq!(entry.mac, lower);
+        assert_eq!(entry.reason.as_deref(), Some("rogue"));
+        assert!(is_client_blacklisted(&store, mac, now));
+        assert_eq!(blacklist_entries(&store, now).len(), 1);
+        assert_eq!(blacklist_entry_for(&store, mac, now).unwrap().mac, lower);
+        // The blacklist key is not a MAC-scoped client key, so stale-client
+        // withdrawal must keep a block for an offline client.
+        let _ = store.expire_stale_clients(now + crate::CLIENT_STALE_MS + 1, crate::CLIENT_STALE_MS);
+        assert!(is_client_blacklisted(&store, mac, now + crate::CLIENT_STALE_MS + 1));
+
+        put(&store, lower, "tk", json!({
+            "tk": "00112233445566778899aabbccddeeff",
+            "kck_verified": true,
+            "at_ms": now,
+        }));
+        put(&store, lower, "ft_xxkey", json!({"ssid": "s", "xxkey": "aa"}));
+        put(&store, "ap:ap1", &format!("pmksa:{lower}:w5"), json!({"mac": lower, "pmk": "aa"}));
+        store.set_local(
+            StateKey::Pmk { client: lower.into(), pmkid: "s".into() },
+            json!({"pmk": "11".repeat(32)}),
+            None,
+        );
+
+        kick_client(&store, mac, "tester", now).unwrap();
+        let acts = pending_client_actions(&store, now);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["action"], "kick");
+        let seq1 = acts[0]["seq"].as_u64().unwrap();
+
+        force_reauth_client(&store, mac, "tester", now).unwrap();
+        let acts = pending_client_actions(&store, now);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["action"], "reauth");
+        assert!(acts[0]["seq"].as_u64().unwrap() > seq1);
+        let tk = store
+            .get(&StateKey::UserField { client: lower.into(), field: "tk".into() }, now + 1)
+            .unwrap();
+        assert_eq!(tk["kck_verified"], false, "reauth must invalidate TK: {tk}");
+        assert!(matches!(
+            store.get(&StateKey::UserField { client: lower.into(), field: "ft_xxkey".into() }, now + 1),
+            Some(serde_json::Value::Null)
+        ), "reauth must write a durable XXKey tombstone");
+        assert!(matches!(
+            store.get(&StateKey::UserField { client: "ap:ap1".into(), field: format!("pmksa:{lower}:w5") }, now + 1),
+            Some(serde_json::Value::Null)
+        ), "reauth must write durable AP PMKSA tombstones");
+        assert!(matches!(
+            store.get(&StateKey::UserField { client: lower.into(), field: "open_bss".into() }, now + 1),
+            Some(serde_json::Value::Null)
+        ), "reauth must write a durable open-BSS tombstone");
+
+        assert!(unblacklist_client(&store, mac, now + 1).unwrap());
+        assert!(!is_client_blacklisted(&store, mac, now + 2));
+        assert!(blacklist_entries(&store, now + 2).is_empty());
+        assert!(matches!(
+            store.get(&StateKey::UserField { client: "blacklist".into(), field: lower.into() }, now + 3),
+            Some(serde_json::Value::Null)
+        ), "unblacklist tombstone must persist for HA/persistence");
+        // All session tombstones must still be present in a snapshot well
+        // after the old 60s expiry, so HA/ClickHouse cannot resurrect keys.
+        let future = now + 300_000;
+        let snap = store.snapshot(future);
+        let has_null = |client: &str, field: &str| snap.iter().any(|u| {
+            matches!(&u.key, StateKey::UserField { client: c, field: f } if c == client && f == field)
+                && u.value.is_null()
+        });
+        assert!(has_null("blacklist", lower));
+        assert!(has_null(lower, "ft_xxkey"));
+        assert!(has_null(lower, "open_bss"));
+        assert!(snap.iter().any(|u| {
+            matches!(&u.key, StateKey::UserField { client, field } if client == lower && field == "tk")
+                && u.value.get("kck_verified").and_then(|v| v.as_bool()) == Some(false)
+        }), "TK tombstone must survive snapshot/HA");
+        assert!(snap.iter().any(|u| {
+            matches!(&u.key, StateKey::UserField { client, field }
+                if client == &format!("eapol:{lower}") && field == "m1")
+                && u.value.get("at_ms").and_then(|v| v.as_u64()) == Some(0)
+        }), "M1 tombstone must survive snapshot/HA");
+        assert!(has_null("ap:ap1", &format!("pmksa:{lower}:w5")));
+        assert!(snap.iter().any(|u| {
+            matches!(&u.key, StateKey::Pmk { client, pmkid } if client == lower && pmkid == "s")
+                && u.value.get("pmk").and_then(|v| v.as_str()) == Some("")
+        }), "PMK tombstone must survive snapshot/HA");
+        assert!(blacklist_client(&store, "not-a-mac", None, "tester", now).is_err());
+
+        // kick also clears controller-side session material
+        put(&store, lower, "tk", json!({"kck_verified": true, "at_ms": now}));
+        put(&store, lower, "open_bss", json!({"bssid": "02:00:00:00:00:01"}));
+        kick_client(&store, mac, "tester", now).unwrap();
+        let tk = store
+            .get(&StateKey::UserField { client: lower.into(), field: "tk".into() }, now + 1)
+            .unwrap();
+        assert_eq!(tk["kck_verified"], false, "kick must invalidate TK: {tk}");
+        assert!(matches!(
+            store.get(&StateKey::UserField { client: lower.into(), field: "open_bss".into() }, now + 1),
+            Some(serde_json::Value::Null)
+        ), "kick must write a durable open-BSS tombstone");
+
+        // blacklist capacity is enforced at the same 1024-entry limit as the agent
+        let store2 = StateStore::new("controller0");
+        for i in 0..1024u32 {
+            let m = format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", (i >> 24) & 0xff, (i >> 16) & 0xff, (i >> 8) & 0xff, i & 0xff);
+            put(&store2, "blacklist", &m, json!({"mac": m}));
+        }
+        assert!(blacklist_client(&store2, "02:00:00:00:04:00", None, "tester", now).is_err());
     }
 
     /// Like `put`, but backdates the entry's write timestamp.

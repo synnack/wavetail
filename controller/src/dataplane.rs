@@ -824,6 +824,9 @@ pub(crate) fn handle_raw_eapol_frame(
     else {
         return Ok(false);
     };
+    if crate::users::is_client_blacklisted(&store, &splitmac::mac_str(&ta), crate::now_ms()) {
+        return Ok(true);
+    }
     let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&store, &ra);
     match typ {
         1 => {

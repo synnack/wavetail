@@ -146,6 +146,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
             "device_model_name": u.device_model_name,
             "device_confidence": u.device_confidence,
             "mac_randomized": u.mac_randomized,
+            "blacklisted": u.blacklisted,
             "last_seen_ms": u.last_seen_ms,
         }))
         .collect();

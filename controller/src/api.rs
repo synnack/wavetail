@@ -530,7 +530,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             };
             let actor = client_cn.unwrap_or("controller");
             match crate::users::blacklist_client(store, &req.mac, req.reason.as_deref(), actor, now_ms()) {
-                Ok(entry) => response("200 OK", &serde_json::json!({"ok": true, "entry": entry})),
+                Ok(entry) => {
+                    eprintln!("blacklist add {} by {} reason={:?}", entry.mac, actor, entry.reason);
+                    response("200 OK", &serde_json::json!({"ok": true, "entry": entry}))
+                }
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
@@ -542,8 +545,12 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
+            let actor = client_cn.unwrap_or("controller");
             match crate::users::unblacklist_client(store, &req.mac, now_ms()) {
-                Ok(removed) => response("200 OK", &serde_json::json!({"ok": true, "removed": removed})),
+                Ok(removed) => {
+                    eprintln!("blacklist remove {} by {} removed={}", req.mac, actor, removed);
+                    response("200 OK", &serde_json::json!({"ok": true, "removed": removed}))
+                }
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
@@ -557,7 +564,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             };
             let actor = client_cn.unwrap_or("controller");
             match crate::users::kick_client(store, &req.mac, actor, now_ms()) {
-                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Ok(()) => {
+                    eprintln!("kick {} by {}", req.mac, actor);
+                    response("200 OK", &serde_json::json!({"ok": true}))
+                }
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
@@ -571,7 +581,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             };
             let actor = client_cn.unwrap_or("controller");
             match crate::users::force_reauth_client(store, &req.mac, actor, now_ms()) {
-                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Ok(()) => {
+                    eprintln!("reauth {} by {}", req.mac, actor);
+                    response("200 OK", &serde_json::json!({"ok": true}))
+                }
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
@@ -622,6 +635,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 .map(|e| e.mac.clone())
                 .collect();
             let client_actions = crate::users::pending_client_actions(store, at);
+            let blacklist: Vec<serde_json::Value> = blacklist_entries
+                .iter()
+                .map(|e| serde_json::json!({"mac": e.mac}))
+                .collect();
             let mut profile = serde_json::Value::Null;
             let mut profiles: Vec<serde_json::Value> = Vec::new();
             let mut ap_info = serde_json::Value::Null;
@@ -693,7 +710,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     if field != "tk" {
                         return None;
                     }
-                    if blacklisted.contains(client) {
+                    if blacklisted.contains(&client.to_ascii_lowercase()) {
                         return None;
                     }
                     if !u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -930,7 +947,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "authorize": authorize,
                     // Operator MAC blacklist (persistent) and one-shot AP
                     // actions (kick / force reauthentication).
-                    "blacklist": blacklist_entries,
+                    "blacklist": blacklist,
                     "client_actions": client_actions,
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     // 11k neighbor reports per BSS ifname (empty = none)
@@ -1316,22 +1333,24 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         field: "open_bss".into(),
                     };
                     if is_open_bss {
-                        if let Some(bssid) =
-                            crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
-                        {
-                            store.set_local(
-                                open_key,
-                                serde_json::json!({
-                                    "bssid": crate::splitmac::mac_str(&bssid),
-                                    "iface": iface,
-                                    "ap": cn,
-                                    "at_ms": assoc_now,
-                                }),
-                                expires,
-                            );
+                        if !blacklisted {
+                            if let Some(bssid) =
+                                crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now)
+                            {
+                                store.set_local(
+                                    open_key,
+                                    serde_json::json!({
+                                        "bssid": crate::splitmac::mac_str(&bssid),
+                                        "iface": iface,
+                                        "ap": cn,
+                                        "at_ms": assoc_now,
+                                    }),
+                                    expires,
+                                );
+                            }
                         }
                     } else if req.new_assoc || req.authorized {
-                        store.set_local(open_key, serde_json::Value::Null, Some(assoc_now));
+                        store.set_local(open_key, serde_json::Value::Null, None);
                     }
                 }
             }
@@ -1444,22 +1463,24 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     serde_json::json!(iface),
                     expires,
                 );
-                crate::ft::on_client_assoc(
-                    store,
-                    cn,
-                    iface,
-                    &req.mac,
-                    req.new_assoc,
-                    now_ms(),
-                );
-                crate::okc::on_client_assoc(
-                    store,
-                    cn,
-                    iface,
-                    &req.mac,
-                    req.new_assoc,
-                    now_ms(),
-                );
+                if !blacklisted {
+                    crate::ft::on_client_assoc(
+                        store,
+                        cn,
+                        iface,
+                        &req.mac,
+                        req.new_assoc,
+                        now_ms(),
+                    );
+                    crate::okc::on_client_assoc(
+                        store,
+                        cn,
+                        iface,
+                        &req.mac,
+                        req.new_assoc,
+                        now_ms(),
+                    );
+                }
             }
             response(
                 "200 OK",
@@ -3764,6 +3785,94 @@ ap "ap1" {
         ).unwrap();
         assert!(sb["vlans"].as_array().unwrap().iter().any(|v| v["vlan"] == "5"));
         assert!(sb.get("switches").is_some());
+    }
+
+    #[tokio::test]
+    async fn admin_blacklist_kick_and_reauth_feed_desired_state() {
+        let store = StateStore::new("blacklist-api");
+        let mac = "02:00:00:00:00:70";
+        let body_of = |resp: &[u8]| -> serde_json::Value {
+            let i = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            serde_json::from_slice(&resp[i + 4..]).unwrap()
+        };
+        let add = br#"{"mac":"02:00:00:00:00:70","reason":"lost"}"#;
+        let denied = route(&store, "POST", "/v1/admin/blacklist/add", add, false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&denied).contains("403 Forbidden"));
+
+        let r = route(&store, "POST", "/v1/admin/blacklist/add", add, true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let body: serde_json::Value = body_of(&r);
+        assert_eq!(body["entry"]["mac"], mac);
+        assert_eq!(body["entry"]["reason"], "lost");
+
+        let list = route(&store, "GET", "/v1/admin/blacklist", b"", true, Some("controller0"), None).await;
+        let list_v: serde_json::Value = body_of(&list);
+        assert_eq!(list_v["entries"].as_array().unwrap().len(), 1);
+
+        // A verified TK for a blacklisted client must not be authorized on
+        // controller-keyed BSSes, and the desired state carries the block.
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "tk".into() },
+            serde_json::json!({"kck_verified": true, "at_ms": now_ms(), "tk": "ab".repeat(16)}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "auth_method".into() },
+            serde_json::json!("eap"), None,
+        );
+        // Uppercase state key must also be excluded by the case-insensitive
+        // blacklist check in the desired authorize filter.
+        let mac_upper = "02:00:00:00:00:72";
+        let r = route(
+            &store, "POST", "/v1/admin/blacklist/add",
+            br#"{"mac":"02:00:00:00:00:72"}"#, true, Some("controller0"), None,
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: mac_upper.to_ascii_uppercase(), field: "tk".into() },
+            serde_json::json!({"kck_verified": true, "at_ms": now_ms(), "tk": "cd".repeat(16)}),
+            None,
+        );
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let dv: serde_json::Value = body_of(&desired);
+        assert_eq!(dv["blacklist"][0]["mac"], mac);
+        assert!(dv["authorize"].as_array().unwrap().is_empty(), "blacklisted clients not authorized: {dv}");
+
+        // Kick queues a one-shot action; force-reauth invalidates session
+        // material and queues the reauth action with a newer sequence.
+        let kick = route(&store, "POST", "/v1/admin/client/kick", br#"{"mac":"02:00:00:00:00:70"}"#, true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&kick).starts_with("HTTP/1.1 200"));
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let dv: serde_json::Value = body_of(&desired);
+        assert_eq!(dv["client_actions"][0]["action"], "kick");
+        let seq1 = dv["client_actions"][0]["seq"].as_u64().unwrap();
+        let reauth = route(&store, "POST", "/v1/admin/client/reauth", br#"{"mac":"02:00:00:00:00:70"}"#, true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&reauth).starts_with("HTTP/1.1 200"));
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let dv: serde_json::Value = body_of(&desired);
+        assert_eq!(dv["client_actions"][0]["action"], "reauth");
+        assert!(dv["client_actions"][0]["seq"].as_u64().unwrap() > seq1);
+        let tk = store.get(&StateKey::UserField { client: mac.into(), field: "tk".into() }, now_ms() + 1).unwrap();
+        assert_eq!(tk["kck_verified"], false, "reauth invalidates TK: {tk}");
+
+        // A blacklisted association report queues another kick.
+        let assoc = serde_json::json!({"mac": mac, "new_assoc": true}).to_string();
+        let r = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let dv: serde_json::Value = body_of(&desired);
+        assert_eq!(dv["client_actions"][0]["action"], "kick");
+
+        let rm = route(&store, "POST", "/v1/admin/blacklist/remove", br#"{"mac":"02:00:00:00:00:70"}"#, true, Some("controller0"), None).await;
+        let rv: serde_json::Value = body_of(&rm);
+        assert_eq!(rv["removed"], true);
+        let _ = route(&store, "POST", "/v1/admin/blacklist/remove", br#"{"mac":"02:00:00:00:00:72"}"#, true, Some("controller0"), None).await;
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let dv: serde_json::Value = body_of(&desired);
+        assert!(dv["blacklist"].as_array().unwrap().is_empty());
+
+        let bad = route(&store, "POST", "/v1/admin/blacklist/add", br#"{"mac":"bad"}"#, true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&bad).starts_with("HTTP/1.1 400"));
     }
 
     #[tokio::test]

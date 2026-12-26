@@ -31,6 +31,7 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <json-c/json.h>
+#include "client_policy.h"
 #include <net/if.h>
 #include <netinet/ether.h>
 #include <netpacket/packet.h>
@@ -72,6 +73,7 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac);
 static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
+static void policy_on_iface_reconf(void);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
@@ -494,6 +496,7 @@ struct client_state {
 };
 
 static struct config g_cfg;
+
 static char g_active_tunnel_mode[32] = "local-breakout";
 
 static const char *canonical_tunnel_mode(const char *mode)
@@ -2085,6 +2088,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		goto rollback;
 	if (system("uci commit wireless && wifi reconf") != 0)
 		goto rollback;
+	policy_on_iface_reconf();
 	fprintf(stderr, "profile applied to %s ssid=%s encryption=%s enabled=%d\n",
 		ifaces, ssid, encryption, enabled);
 	return 0;
@@ -2121,6 +2125,7 @@ rollback:
 			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
 	}
 	(void)system("uci commit wireless && wifi reconf");
+	policy_on_iface_reconf();
 	return -1;
 }
 
@@ -3903,6 +3908,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
 	}
+	policy_on_iface_reconf();
 	/* hostapd restarts on wifi reconf and loses all PMKSA cache entries. */
 	g_pmksa_applied_n = 0;
 	g_ondemand_pmksa_n = 0;
@@ -4097,7 +4103,8 @@ static uint64_t desired_profile_hash(const char *body)
 		return fnv1a(body);
 	}
 	json_object_object_foreach(root, key, val) {
-		if (!strcmp(key, "authorize") || !strcmp(key, "pmksa"))
+		if (!strcmp(key, "authorize") || !strcmp(key, "pmksa") ||
+		    !strcmp(key, "blacklist") || !strcmp(key, "client_actions"))
 			continue;
 		json_object_object_add(copy, key, json_object_get(val));
 	}
@@ -4451,6 +4458,372 @@ static void run_btm(json_object *root)
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ * Operator MAC blacklist and one-shot kick/force-reauth actions.
+ *
+ * The controller desired state carries:
+ *   "blacklist": [{"mac":"aa:bb:cc:dd:ee:ff", ...}, ...]
+ *   "client_actions": [{"mac":"...","action":"kick"|"reauth","seq":N}, ...]
+ *
+ * Blacklist entries are reconciled onto every hostapd BSS via the standard
+ * ubus del_client method. Hostapd expects ban_time in milliseconds (and the
+ * 24.10 implementation overflows above ~2.1M ms), so we use 30 minutes and
+ * refresh every 10 minutes. Bans are re-applied after an AP/hostapd restart.
+ * Unblacklisting calls del_client with ban_time=0 to clear the per-BSS ban.
+ * One-shot actions are de-duplicated by seq; kick omits ban_time so it never
+ * clears an active blacklist ban, while reauth also removes any AP PMKSA.
+ * ------------------------------------------------------------------------- */
+#define MAX_BLACKLIST CLIENT_POLICY_MAX_BLACKLIST
+
+struct blacklist_applied {
+	char mac[18];
+	time_t applied_at;
+	uint64_t iface_mask;
+};
+
+static struct blacklist_applied g_blacklist_applied[MAX_BLACKLIST];
+static int g_blacklist_n;
+static char g_blacklist_desired[MAX_BLACKLIST][18];
+static int g_blacklist_desired_n;
+static bool g_blacklist_reconciled;
+static char g_blacklist_ifaces[MAX_IFACES][64];
+static uint32_t g_blacklist_iface_ids[MAX_IFACES];
+static int g_blacklist_iface_count;
+static bool g_policy_ifaces_stale;
+static bool g_blacklist_force_reapply;
+
+static void policy_on_iface_reconf(void)
+{
+	g_policy_ifaces_stale = true;
+	g_blacklist_force_reapply = true;
+}
+
+static void ensure_policy_ifaces(void)
+{
+	static uint64_t last_lookup;
+	if (!g_ubus)
+		return;
+	uint64_t now = now_ms();
+	bool force = g_policy_ifaces_stale;
+	int want = g_iface_count;
+	if (!force && g_iface_count > 0) {
+		if (g_cfg.beacon_policy_enabled)
+			return;
+		if (last_lookup && now - last_lookup < 30000)
+			return;
+	}
+	if (!force && last_lookup && now - last_lookup < 5000)
+		return;
+	last_lookup = now;
+	struct lookup_ctx lc = {0};
+	if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
+		return;
+	if (lc.count > 0 && lc.count >= want)
+		g_policy_ifaces_stale = false;
+	iface_cache_merge(g_ifaces, &g_iface_count, lc.ifaces, lc.count);
+}
+
+static bool blacklist_ifaces_changed(void)
+{
+	if (g_blacklist_iface_count != g_iface_count)
+		return true;
+	for (int i = 0; i < g_iface_count; i++) {
+		if (g_blacklist_iface_ids[i] != g_ifaces[i].id ||
+		    strncmp(g_blacklist_ifaces[i], g_ifaces[i].name,
+			    sizeof(g_blacklist_ifaces[i])) != 0)
+			return true;
+	}
+	return false;
+}
+
+static void snapshot_blacklist_ifaces(void)
+{
+	g_blacklist_iface_count = g_iface_count;
+	for (int i = 0; i < g_iface_count; i++) {
+		g_blacklist_iface_ids[i] = g_ifaces[i].id;
+		snprintf(g_blacklist_ifaces[i], sizeof(g_blacklist_ifaces[i]),
+			 "%s", g_ifaces[i].name);
+	}
+}
+
+static int del_client_ubus(uint32_t iface_id, const char *mac, uint32_t reason,
+			   bool deauth, uint32_t ban_time_ms, bool with_ban)
+{
+	if (!g_ubus || !iface_id || !mac)
+		return -1;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	blobmsg_add_u32(&b, "reason", reason);
+	blobmsg_add_u8(&b, "deauth", deauth ? 1 : 0);
+	if (with_ban)
+		blobmsg_add_u32(&b, "ban_time", ban_time_ms);
+	int ret = ubus_invoke(g_ubus, iface_id, "del_client", b.head, NULL, NULL, 200);
+	blob_buf_free(&b);
+	return ret;
+}
+
+static bool blacklist_desired_has(const char *cmac)
+{
+	for (int i = 0; i < g_blacklist_desired_n; i++)
+		if (!strcmp(g_blacklist_desired[i], cmac))
+			return true;
+	return false;
+}
+
+static void blacklist_desired_add(const char *cmac)
+{
+	if (blacklist_desired_has(cmac) || g_blacklist_desired_n >= MAX_BLACKLIST)
+		return;
+	snprintf(g_blacklist_desired[g_blacklist_desired_n++], 18, "%s", cmac);
+}
+
+struct ban_list_ctx {
+	char macs[MAX_BLACKLIST][18];
+	int n;
+};
+
+static void list_bans_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	(void)type;
+	if (!req || !msg)
+		return;
+	enum { BANS_CLIENTS, __BANS_MAX };
+	static const struct blobmsg_policy p[__BANS_MAX] = {
+		[BANS_CLIENTS] = { .name = "clients", .type = BLOBMSG_TYPE_ARRAY },
+	};
+	struct blob_attr *tb[__BANS_MAX] = {0};
+	blobmsg_parse(p, __BANS_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+	struct ban_list_ctx *ctx = req->priv;
+	if (!ctx || !tb[BANS_CLIENTS])
+		return;
+	struct blob_attr *attr;
+	int rem;
+	blobmsg_for_each_attr(attr, tb[BANS_CLIENTS], rem) {
+		if (blobmsg_type(attr) != BLOBMSG_TYPE_STRING)
+			continue;
+		char cmac[18];
+		if (!client_policy_mac(blobmsg_get_string(attr), cmac))
+			continue;
+		if (blacklist_desired_has(cmac))
+			continue;
+		bool dup = false;
+		for (int i = 0; i < ctx->n; i++)
+			if (!strcmp(ctx->macs[i], cmac)) { dup = true; break; }
+		if (dup || ctx->n >= MAX_BLACKLIST)
+			continue;
+		snprintf(ctx->macs[ctx->n++], sizeof(ctx->macs[0]), "%s", cmac);
+	}
+}
+
+/* On first contact after agent restart, hostapd may still hold bans from a
+ * previous agent lifetime, including MACs unblacklisted while the agent was
+ * down. Query each BSS's ban list and clear entries not in the desired set. */
+static void reconcile_existing_bans(void)
+{
+	if (g_blacklist_reconciled || g_iface_count <= 0)
+		return;
+	bool all_ok = true;
+	for (int i = 0; i < g_iface_count; i++) {
+		struct ban_list_ctx ctx;
+		memset(&ctx, 0, sizeof(ctx));
+		if (ubus_invoke(g_ubus, g_ifaces[i].id, "list_bans", NULL,
+				list_bans_cb, &ctx, 100) != 0) {
+			all_ok = false;
+			continue;
+		}
+		for (int k = 0; k < ctx.n; k++)
+			if (del_client_ubus(g_ifaces[i].id, ctx.macs[k], 3, false, 0, true) != 0)
+				all_ok = false;
+	}
+	if (all_ok)
+		g_blacklist_reconciled = true;
+}
+
+static void pmksa_del_ubus(uint32_t iface_id, const char *mac)
+{
+	if (!g_ubus || !iface_id || !mac)
+		return;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	ubus_invoke(g_ubus, iface_id, "wifictl_pmksa_del", b.head, NULL, NULL, 100);
+	blob_buf_free(&b);
+}
+
+static void run_blacklist(json_object *root)
+{
+	json_object *arr;
+	if (!root || !json_object_object_get_ex(root, "blacklist", &arr) ||
+	    json_object_get_type(arr) != json_type_array)
+		return;
+	ensure_policy_ifaces();
+	if (blacklist_ifaces_changed()) {
+		/* Iface set/order/ids changed: force re-apply of every desired
+		 * entry on the current BSSes, while keeping previously-applied
+		 * entries so removed ones can still have their bans cleared. */
+		snapshot_blacklist_ifaces();
+		for (int i = 0; i < g_blacklist_n; i++)
+			g_blacklist_applied[i].iface_mask = 0;
+	}
+	if (g_blacklist_force_reapply) {
+		/* wifi reconf may restart hostapd even with reused ubus IDs. */
+		g_blacklist_force_reapply = false;
+		for (int i = 0; i < g_blacklist_n; i++) {
+			g_blacklist_applied[i].iface_mask = 0;
+			g_blacklist_applied[i].applied_at = 0;
+		}
+	}
+	if (g_iface_count <= 0)
+		return;
+	time_t now = time(NULL);
+	bool keep[MAX_BLACKLIST] = {0};
+	g_blacklist_desired_n = 0;
+	size_t n = json_object_array_length(arr);
+	for (size_t i = 0; i < n; i++) {
+		json_object *e = json_object_array_get_idx(arr, i);
+		json_object *mo = NULL;
+		if (!e || json_object_get_type(e) != json_type_object ||
+		    !json_object_object_get_ex(e, "mac", &mo) ||
+		    json_object_get_type(mo) != json_type_string)
+			continue;
+		const char *mac = json_object_get_string(mo);
+		char cmac[18];
+		if (!client_policy_mac(mac, cmac))
+			continue;
+		blacklist_desired_add(cmac);
+		int slot = -1;
+		for (int j = 0; j < g_blacklist_n; j++) {
+			if (!strcmp(g_blacklist_applied[j].mac, cmac)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot < 0) {
+			if (g_blacklist_n >= MAX_BLACKLIST)
+				continue;
+			slot = g_blacklist_n++;
+			memset(&g_blacklist_applied[slot], 0, sizeof(g_blacklist_applied[slot]));
+			snprintf(g_blacklist_applied[slot].mac,
+				 sizeof(g_blacklist_applied[slot].mac), "%s", cmac);
+		}
+		keep[slot] = true;
+		uint64_t current = 0;
+		for (int j = 0; j < g_iface_count && j < 64; j++)
+			current |= (1ULL << j);
+		struct blacklist_applied *ap = &g_blacklist_applied[slot];
+		bool due = client_policy_reban_due(now, ap->applied_at, CLIENT_POLICY_REBAN_S);
+		uint64_t target = due ? current : (current & ~ap->iface_mask);
+		if (!target)
+			continue;
+		uint64_t applied = ap->iface_mask;
+		for (int j = 0; j < g_iface_count && j < 64; j++) {
+			if (!(target & (1ULL << j)))
+				continue;
+			if (del_client_ubus(g_ifaces[j].id, cmac, 3, true,
+					    CLIENT_POLICY_BAN_TIME_MS, true) == 0)
+				applied |= (1ULL << j);
+			else
+				applied &= ~(1ULL << j);
+		}
+		ap->iface_mask = applied;
+		if (applied == current)
+			ap->applied_at = now;
+	}
+	/* Clear bans for entries removed from the controller blacklist on
+	 * every current BSS (not just previously-applied masks, so an iface
+	 * reorder/restart cannot strand a ban). Retry next poll on failure. */
+	int w = 0;
+	for (int i = 0; i < g_blacklist_n; i++) {
+		if (!keep[i]) {
+			struct blacklist_applied *ap = &g_blacklist_applied[i];
+			bool cleared = true;
+			uint64_t mask = ap->iface_mask;
+			for (int j = 0; j < g_iface_count && j < 64; j++) {
+				if (del_client_ubus(g_ifaces[j].id, ap->mac, 3, false, 0, true) == 0)
+					mask &= ~(1ULL << j);
+				else
+					cleared = false;
+			}
+			ap->iface_mask = mask;
+			if (cleared)
+				continue;
+			keep[i] = true;
+		}
+		if (w != i)
+			g_blacklist_applied[w] = g_blacklist_applied[i];
+		w++;
+	}
+	g_blacklist_n = w;
+	reconcile_existing_bans();
+}
+
+static void run_client_actions(json_object *root)
+{
+	json_object *arr;
+	if (!root || !json_object_object_get_ex(root, "client_actions", &arr) ||
+	    json_object_get_type(arr) != json_type_array)
+		return;
+	ensure_policy_ifaces();
+	if (g_iface_count <= 0)
+		return;
+	static struct { char mac[18]; long long seq; } last[MAX_BLACKLIST];
+	static int last_n;
+	static int last_next;
+	size_t n = json_object_array_length(arr);
+	for (size_t i = 0; i < n; i++) {
+		json_object *e = json_object_array_get_idx(arr, i);
+		json_object *mo = NULL, *ao = NULL, *seqo = NULL;
+		if (!e || json_object_get_type(e) != json_type_object ||
+		    !json_object_object_get_ex(e, "mac", &mo) ||
+		    !json_object_object_get_ex(e, "action", &ao) ||
+		    !json_object_object_get_ex(e, "seq", &seqo) ||
+		    json_object_get_type(mo) != json_type_string ||
+		    json_object_get_type(ao) != json_type_string ||
+		    json_object_get_type(seqo) != json_type_int)
+			continue;
+		const char *mac = json_object_get_string(mo);
+		const char *action = json_object_get_string(ao);
+		char cmac[18];
+		if (!client_policy_mac(mac, cmac))
+			continue;
+		bool reauth = !strcmp(action, "reauth");
+		if (!reauth && strcmp(action, "kick"))
+			continue;
+		long long seq = json_object_get_int64(seqo);
+		int slot = -1;
+		for (int j = 0; j < last_n; j++) {
+			if (!strcmp(last[j].mac, cmac)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot >= 0 && last[slot].seq == seq)
+			continue;
+		bool all_ok = true;
+		for (int j = 0; j < g_iface_count; j++) {
+			if (reauth)
+				pmksa_del_ubus(g_ifaces[j].id, cmac);
+			if (del_client_ubus(g_ifaces[j].id, cmac, reauth ? 2 : 3,
+					    true, 0, false) != 0)
+				all_ok = false;
+		}
+		if (!all_ok)
+			continue;
+		if (slot < 0) {
+			if (last_n < MAX_BLACKLIST)
+				slot = last_n++;
+			else {
+				slot = last_next;
+				last_next = (last_next + 1) % MAX_BLACKLIST;
+			}
+		}
+		snprintf(last[slot].mac, sizeof(last[slot].mac), "%s", cmac);
+		last[slot].seq = seq;
+		fprintf(stderr, "%s %s\n", reauth ? "reauth" : "kick", cmac);
+	}
+}
+
 static void apply_desired_ops(json_object *root)
 {
 	const char *domain = json_get_string(root, "probe_domain");
@@ -4479,7 +4852,7 @@ static void apply_desired_ops(json_object *root)
 
 static void poll_desired(void)
 {
-	if (!g_cfg.controller_count || !g_cfg.apply_profile)
+	if (!g_cfg.controller_count)
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		size_t len = 0;
@@ -4502,6 +4875,8 @@ static void poll_desired(void)
 				apply_desired_beacon_policy(root);
 				apply_desired_neighbors(root);
 				apply_desired_ops(root);
+				run_blacklist(root);
+				run_client_actions(root);
 				run_loc_req(root);
 				run_btm(root);
 				json_object_put(root);
@@ -4519,8 +4894,16 @@ static void poll_desired(void)
 		apply_desired_beacon_policy(root);
 		apply_desired_neighbors(root);
 		apply_desired_ops(root);
+		run_blacklist(root);
+		run_client_actions(root);
 		run_loc_req(root);
 		run_btm(root);
+		if (!g_cfg.apply_profile) {
+			g_last_profile_hash = hash;
+			g_profile_checked = true;
+			json_object_put(root);
+			return;
+		}
 		/* Preferred: "profiles" array of per-interface resolved profiles.
 		 * Fallback: legacy single "profile" object. The tunnel mode is
 		 * taken from the first profile that declares one (per-AP tunnel;
@@ -4659,6 +5042,8 @@ static void poll_desired(void)
 				fprintf(stderr, "tunnel setup failed for %s; will retry\n", mode);
 			}
 		}
+		/* wifi reconf restarted hostapd and dropped its RAM ban list. */
+		run_blacklist(root);
 		json_object_put(root);
 		if (rc == 0 && tunnel_ok) {
 			g_last_profile_hash = hash;

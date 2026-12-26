@@ -134,7 +134,7 @@ fn clear_client(store: &StateStore, client_s: &str, at: u64) {
         })
         .collect();
     for key in keys {
-        store.set_local(key, serde_json::Value::Null, Some(at));
+        store.set_local(key, serde_json::Value::Null, None);
     }
 }
 
@@ -157,7 +157,7 @@ fn prune(store: &StateStore, client_s: &str, keep: &HashSet<(String, String)>, a
         }
     }
     for key in remove {
-        store.set_local(key, serde_json::Value::Null, Some(at));
+        store.set_local(key, serde_json::Value::Null, None);
     }
 }
 
@@ -318,6 +318,10 @@ pub fn on_client_assoc(
     if parse_mac(client_s).is_none() {
         return;
     }
+    if crate::users::is_client_blacklisted(store, client_s, at) {
+        clear_client(store, client_s, at);
+        return;
+    }
     update_neighbors(store, ap_cn, iface, client_s, at);
     update_keyed_pmksa(store, client_s, at);
 }
@@ -326,6 +330,10 @@ pub fn on_client_assoc(
 /// current AP/iface if known.
 pub fn on_pmk_available(store: &StateStore, client_s: &str, at: u64) {
     if parse_mac(client_s).is_none() {
+        return;
+    }
+    if crate::users::is_client_blacklisted(store, client_s, at) {
+        clear_client(store, client_s, at);
         return;
     }
     let ap = store
@@ -370,6 +378,10 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
         }
     }
     for (client, iface) in clients {
+        if crate::users::is_client_blacklisted(store, &client, at) {
+            clear_client(store, &client, at);
+            continue;
+        }
         update_neighbors(store, ap_cn, &iface, &client, at);
         update_keyed_pmksa(store, &client, at);
     }
@@ -385,6 +397,9 @@ pub fn pmksa_for_target(
     client_s: &str,
     at: u64,
 ) -> Option<serde_json::Value> {
+    if crate::users::is_client_blacklisted(store, client_s, at) {
+        return None;
+    }
     let client_mac = parse_mac(client_s)?;
     let profile = crate::ft::profile_for(store, ap_cn, iface, at)?;
     let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
@@ -446,6 +461,9 @@ pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json
         ) else {
             continue;
         };
+        if crate::users::is_client_blacklisted(store, mac, at) {
+            continue;
+        }
         let akmp = v.get("akmp").and_then(|x| x.as_u64()).unwrap_or(1);
         let expires = v.get("expires_s").and_then(|x| x.as_u64()).unwrap_or(PMKSA_EXPIRES_S as u64);
         out.push(serde_json::json!({
@@ -638,6 +656,38 @@ mod tests {
         );
         on_client_assoc(&s, "ap1", "w2v5", client, false, now + 3);
         assert!(desired_pmksa(&s, "ap2", now + 3).is_empty());
+    }
+
+    #[test]
+    fn blacklisted_client_gets_no_pmksa() {
+        let s = store();
+        let client = "02:00:00:00:00:44";
+        profile(&s, "ap1", "w2v5", "ssid", "wpa2", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "wpa2", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:08:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:08:02");
+        place(&s, "ap1", 1.0, 1.0);
+        place(&s, "ap2", 2.0, 1.0);
+        s.set_local(
+            StateKey::Pmk { client: client.into(), pmkid: "ssid".into() },
+            serde_json::json!({"pmk": hex_encode(&[0x99u8; 32]), "msk": ""}),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: client.into(), field: "iface".into() },
+            serde_json::json!("w2v5"),
+            None,
+        );
+        let now = crate::now_ms();
+        crate::users::blacklist_client(&s, client, None, "test", now).unwrap();
+        on_pmk_available(&s, client, now);
+        assert!(desired_pmksa(&s, "ap2", now).is_empty());
+        assert!(pmksa_for_target(&s, "ap2", "w2v5", client, now).is_none());
     }
 
     #[test]

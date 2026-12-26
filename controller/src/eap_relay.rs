@@ -18,6 +18,7 @@ use crate::radius::{
     ATTR_ACCT_SESSION_TIME, ATTR_ACCT_STATUS_TYPE, ATTR_ACCT_TERMINATE_CAUSE,
 };
 use crate::{StateKey, StateStore};
+use dashmap::DashMap;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -69,6 +70,7 @@ pub fn test_init_timeout(upstream: std::net::SocketAddr, timeout: std::time::Dur
 pub fn test_reset() {
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = None;
     test_sessions().lock().unwrap().clear();
+    generations().clear();
     session_socks().lock().unwrap().clear();
     *UPSTREAM_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -102,9 +104,28 @@ pub struct EapSession {
 /// client MAC -> session. In-memory by design: a controller restart drops
 /// mid-auth sessions, which clients heal by retransmitting EAP-Response/ID.
 static SESSIONS: OnceLock<Mutex<HashMap<[u8; 6], EapSession>>> = OnceLock::new();
+/// Per-client reset generation: an in-flight RADIUS exchange captures the
+/// generation at entry and drops its result if a new association, EAPOL-
+/// Start, kick/blacklist or forced reauth reset the session meanwhile.
+/// DashMap keeps this off the global mutex on the concurrent EAP hot path.
+static GENERATIONS: OnceLock<DashMap<[u8; 6], u64>> = OnceLock::new();
 
 fn sessions() -> &'static Mutex<HashMap<[u8; 6], EapSession>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn generations() -> &'static DashMap<[u8; 6], u64> {
+    GENERATIONS.get_or_init(DashMap::new)
+}
+
+fn generation_of(client: &[u8; 6]) -> u64 {
+    generations().get(client).map(|v| *v).unwrap_or(0)
+}
+
+/// Current reset generation for a client. Used by the RADIUS proxy to
+/// cancel an in-flight Access-Request after kick/reauth/blacklist.
+pub fn session_generation(client: &[u8; 6]) -> u64 {
+    generation_of(client)
 }
 
 /// Drop any in-flight EAP relay session for this client (new association /
@@ -113,6 +134,9 @@ pub fn reset_session(client: &[u8; 6]) {
     if let Ok(mut map) = sessions().lock() {
         map.remove(client);
     }
+    drop_session_socket(client);
+    let mut g = generations().entry(*client).or_insert(0);
+    *g = g.wrapping_add(1);
 }
 
 /// True while an EAP exchange is in flight for this client (a RADIUS
@@ -489,6 +513,14 @@ pub fn handle_eap_response(
     };
     let now = crate::now_ms();
     let client_s = crate::splitmac::mac_str(&client);
+    let blacklist_key = crate::users::blacklist_key_for_canonical(&client_s);
+    let blacklisted_now = |at: u64| {
+        store.get(&blacklist_key, at).map(|v| !v.is_null()).unwrap_or(false)
+    };
+    if blacklisted_now(now) {
+        return Vec::new();
+    }
+    let gen_before = generation_of(&client);
 
     let session = sessions()
         .lock()
@@ -557,9 +589,17 @@ pub fn handle_eap_response(
         eprintln!("eap-relay: bad upstream Message-Authenticator");
         return Vec::new();
     }
-
     match resp.code {
         ACCESS_CHALLENGE => {
+            // A blacklist/reauth/new-association reset may have happened while
+            // the RADIUS exchange was in flight: do not continue the session.
+            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+                drop_session_socket(&client);
+                if let Ok(mut map) = sessions().lock() {
+                    map.remove(&client);
+                }
+                return Vec::new();
+            }
             // Keep the session socket: the conversation continues on the
             // same (ip, port) so FreeRADIUS keeps matching its EAP session.
             let mut eap_out = Vec::new();
@@ -598,6 +638,10 @@ pub fn handle_eap_response(
                 radius::capture_pmk_from_accept(&resp, &req, &cfg.secret, &req_auth, &Arc::new(store.clone()))
             {
                 eprintln!("eap-relay: key capture error: {e}");
+            }
+            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+                crate::users::invalidate_client_sessions(store, &client_s, crate::now_ms());
+                return Vec::new();
             }
             crate::okc::on_pmk_available(store, &client_s, now);
             if let Ok(mut map) = sessions().lock() {
@@ -1310,6 +1354,16 @@ mod eap_relay_tests {
     }
 
     // --- session map lifecycle -------------------------------------------------
+
+    #[test]
+    fn reset_session_advances_generation_to_cancel_inflight_exchange() {
+        let c = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x7f];
+        let g0 = generation_of(&c);
+        reset_session(&c);
+        assert_eq!(generation_of(&c), g0.wrapping_add(1));
+        reset_session(&c);
+        assert_eq!(generation_of(&c), g0.wrapping_add(2));
+    }
 
     #[test]
     fn parse_eapol_any_reports_type_and_body() {
