@@ -236,6 +236,9 @@ static void run_authorize(const char *resp)
 		for (size_t i = 0; i < n; i++) {
 			json_object *e = json_object_array_get_idx(arr, i);
 			const char *mac = json_get_string(e, "mac");
+			const char *method = json_get_string(e, "method");
+			if (!method || !*method)
+				method = "unknown";
 			unsigned int m[6];
 			char extra[2];
 			if (!mac || !*mac)
@@ -265,8 +268,8 @@ static void run_authorize(const char *resp)
 					 "ubus call hostapd.%s wifictl_authorize '{\"addr\":\"%s\"}' 2>/dev/null",
 					 g_keyed_map[j].ifname, cmac);
 				if (system(cmd) == 0) {
-					fprintf(stderr, "authorize %s on %s\n",
-						cmac, g_keyed_map[j].ifname);
+					fprintf(stderr, "authorize %s on %s method=%s\n",
+						cmac, g_keyed_map[j].ifname, method);
 					break;
 				}
 			}
@@ -2896,7 +2899,7 @@ struct eapol_ring_entry {
 	char iface[IFNAMSIZ];
 	char frame_hex[600];
 };
-static struct eapol_ring_entry eapol_ring[32];
+static struct eapol_ring_entry eapol_ring[512];
 static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
 
 static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen)
@@ -2979,7 +2982,7 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 
 static void eapol_drain_cb(struct uloop_timeout *timer)
 {
-	if (eapol_ring_count > 0) {
+	for (int drained = 0; drained < 8 && eapol_ring_count > 0; drained++) {
 		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_head];
 		char body[1200];
 		int n = snprintf(body, sizeof(body),
@@ -3007,7 +3010,7 @@ static void eapol_drain_cb(struct uloop_timeout *timer)
 		eapol_ring_head = (eapol_ring_head + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
 		eapol_ring_count--;
 	}
-	uloop_timeout_set(timer, 200);
+	uloop_timeout_set(timer, 50);
 }
 
 static struct uloop_timeout eapol_drain_timer = { .cb = eapol_drain_cb };
