@@ -735,6 +735,30 @@ mod tests {
     }
 
     #[test]
+    fn unknown_ap_does_not_leak_or_drop_existing_routes() {
+        // A client points at an AP the store has never seen (AP deleted, or
+        // the record not yet synced): the plan must neither crash nor emit a
+        // route for it. Clients on known APs are unaffected.
+        let store = base_store();
+        field(&store, "02:00:00:00:00:42", "ap", serde_json::json!("ghost-ap"));
+        field(&store, "02:00:00:00:00:42", "ipv4", serde_json::json!("10.0.0.42"));
+        let plan = plan_from_store(&store, "controller0", 0, &[]);
+        assert!(plan.routes.iter().all(|r| r.mac != "02:00:00:00:00:42"),
+            "no route for an unknown AP: {:?}", plan.routes);
+        // The known client keeps its route.
+        assert!(plan.routes.iter().any(|r| r.mac == "02:00:00:00:00:01"));
+        // IPv6-only client on a known AP: route with only the v6 address.
+        field(&store, "02:00:00:00:00:02", "ap", serde_json::json!("ap1"));
+        field(&store, "02:00:00:00:00:02", "owner", serde_json::json!("controller0"));
+        field(&store, "02:00:00:00:00:02", "ipv6", serde_json::json!("2001:db8::2"));
+        let plan = plan_from_store(&store, "controller0", 0, &[]);
+        let v6 = plan.routes.iter().find(|r| r.mac == "02:00:00:00:00:02")
+            .expect("v6-only client gets a route");
+        assert!(v6.ips.iter().all(|ip| ip.is_ipv6()), "v6-only route: {:?}", v6.ips);
+        assert!(!v6.ips.is_empty());
+    }
+
+    #[test]
     fn wired_mac_parser_skips_tunnel_and_permanent_entries() {
         let fdb = "\
 aa:bb:cc:dd:ee:01 dev veth100 vlan 100 master br100\n\

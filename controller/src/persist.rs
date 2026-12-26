@@ -232,4 +232,46 @@ mod roundtrip_tests {
         assert!(loaded > 0);
         assert_eq!(store2.get(&key, crate::now_ms()), Some(serde_json::json!("ap-rt")));
     }
+
+    /// A tiny TCP server that answers `status` to the first HTTP request
+    /// (and keeps the connection closed after), so clickhouse_post's
+    /// response handling can be exercised against real sockets.
+    async fn serve_once(status_line: &'static str, body: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await; // request (content discarded)
+            let resp = format!("{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn flush_fails_cleanly_on_bad_status_and_connection_refused() {
+        // Connection refused: must return Err, not panic.
+        let dead = "http://127.0.0.1:1";
+        let store = std::sync::Arc::new(StateStore::new("persist-err"));
+        store.set_local(
+            StateKey::UserField { client: "pe:01".into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        let err = flush_state(dead, &store).await.unwrap_err();
+        assert!(err.contains("connect") || err.contains("refused"), "{err}");
+
+        // HTTP 500 with an error body: Err carrying the status and body.
+        let addr = serve_once("HTTP/1.1 500 Internal Server Error", "code: 62").await;
+        let err = flush_state(&format!("http://{addr}"), &store).await.unwrap_err();
+        assert!(err.contains("500"), "{err}");
+        assert!(err.contains("code: 62"), "error body surfaced for diagnostics: {err}");
+
+        // A good response still flushes (state unchanged by the failures —
+        // the retry loop's job, but the data must never be lost).
+        let addr = serve_once("HTTP/1.1 200 OK", "").await;
+        let n = flush_state(&format!("http://{addr}"), &store).await.expect("flush ok");
+        assert_eq!(n, 1);
+    }
 }
