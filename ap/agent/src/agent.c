@@ -39,6 +39,7 @@
 #include <libubox/blobmsg.h>
 #include <libubox/uloop.h>
 #include "arp_snoop_pkt.h"
+#include "beacon_policy.h"
 static volatile int g_bindings_dirty;
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
@@ -3866,6 +3867,16 @@ static uint64_t desired_profile_hash(const char *body)
 	return h;
 }
 
+/* Fleet-managed 11k beacon-report policy: applied from the desired state on
+ * every poll (see beacon_policy.h); agent.conf values remain the fallback. */
+static void apply_desired_beacon_policy(json_object *root)
+{
+	beacon_policy_apply_json(root,
+				 &g_cfg.low_snr_threshold_dbm,
+				 &g_cfg.interval_s,
+				 &g_cfg.all_clients);
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -3888,6 +3899,7 @@ static void poll_desired(void)
 			json_object *root = json_tokener_parse(body);
 			if (root) {
 				apply_controller_uplinks(root);
+				apply_desired_beacon_policy(root);
 				json_object_put(root);
 			}
 			free(body);
@@ -3900,6 +3912,7 @@ static void poll_desired(void)
 		if (!root)
 			return;
 		apply_controller_uplinks(root);
+		apply_desired_beacon_policy(root);
 		/* Preferred: "profiles" array of per-interface resolved profiles.
 		 * Fallback: legacy single "profile" object. The tunnel mode is
 		 * taken from the first profile that declares one (per-AP tunnel;
