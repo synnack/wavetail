@@ -333,6 +333,38 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
 }
 
 #[test]
+fn agent_upstream_socket_timeouts_are_set() {
+    // One hung controller TCP connection must not stall the single-threaded
+    // uloop agent: every https_request socket carries SO_RCVTIMEO/SNDTIMEO.
+    // Without these, BFD transmission stops and controllers mass-failover.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("SO_RCVTIMEO"), "receive timeout missing: hung controller would stall BFD");
+    assert!(src.contains("SO_SNDTIMEO"), "send timeout missing");
+    // The timeouts are applied on the TLS socket, not just the TCP connect.
+    let setsock = src.find("setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO").expect("timeout setsockopt present");
+    let ctx = &src[setsock.saturating_sub(400)..setsock];
+    assert!(ctx.contains("SSL_connect") || ctx.contains("tls"), "timeouts must cover the established TLS socket");
+}
+
+#[test]
+fn agent_bfd_table_overflow_ignores_unknown_peers_without_leaking_sessions() {
+    // The BFD session table is fixed-size (BFD_MAX_SESSIONS). Overflow on
+    // unknown peers must be a no-op (not a crash, not a stale-session
+    // overwrite), and known peers re-key on new ephemeral ports instead of
+    // leaking a session per controller restart.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("#define BFD_MAX_SESSIONS 8"), "bounded table");
+    assert!(src.contains("if (g_bfd_count >= BFD_MAX_SESSIONS)"), "overflow guard missing");
+    let guard = src.find("if (g_bfd_count >= BFD_MAX_SESSIONS)").unwrap();
+    let after = &src[guard..guard + 120];
+    assert!(after.contains("continue"), "overflow must skip, not evict a live session");
+    // Re-key: an existing peer (same addr) with a new source port updates in
+    // place rather than allocating a new slot.
+    assert!(src.contains("Re-key the session to the"), "port re-key comment missing");
+    assert!(src.contains("memcpy(&s->peer, &src, slen);"), "in-place re-key missing");
+}
+
+    #[test]
 fn agent_shutdown_sends_bfd_admindown_and_clears_l2tun_peers() {
     // Graceful stop must not leave stale Up sessions: on SIGTERM the agent
     // marks every BFD session AdminDown, sends the AdminDown packet, and

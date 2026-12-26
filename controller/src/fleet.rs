@@ -145,6 +145,10 @@ pub struct GroupConfig {
     pub mdns_wireless_2g: Option<bool>,
     pub mdns_wireless_5g: Option<bool>,
     pub mdns_wireless_6g: Option<bool>,
+    /// 11k beacon-report policy overrides (client sampling).
+    pub beacon_snr_dbm: Option<i32>,
+    pub beacon_report_interval_s: Option<u32>,
+    pub beacon_all_clients: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -181,6 +185,10 @@ pub struct ApConfig {
     pub mdns_wireless_2g: Option<bool>,
     pub mdns_wireless_5g: Option<bool>,
     pub mdns_wireless_6g: Option<bool>,
+    /// 11k beacon-report policy overrides (client sampling).
+    pub beacon_snr_dbm: Option<i32>,
+    pub beacon_report_interval_s: Option<u32>,
+    pub beacon_all_clients: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -962,6 +970,9 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         mdns_wireless_2g: radios.mdns_wireless_2g,
         mdns_wireless_5g: radios.mdns_wireless_5g,
         mdns_wireless_6g: radios.mdns_wireless_6g,
+        beacon_snr_dbm: node_field_i32(node, &["beacon-snr-dbm"]).ok().flatten(),
+        beacon_report_interval_s: node_field_u32(node, &["beacon-report-interval"])?,
+        beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
     };
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -1062,6 +1073,9 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         mdns_wireless_2g: radios.mdns_wireless_2g,
         mdns_wireless_5g: radios.mdns_wireless_5g,
         mdns_wireless_6g: radios.mdns_wireless_6g,
+        beacon_snr_dbm: node_field_i32(node, &["beacon-snr-dbm"]).ok().flatten(),
+        beacon_report_interval_s: node_field_u32(node, &["beacon-report-interval"])?,
+        beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
     })
 }
 

@@ -1249,6 +1249,107 @@ mod eap_relay_tests {
     }
 
     #[test]
+    fn upstream_timeout_keeps_session_and_client_can_retry() {
+        // RADIUS upstream black-holed mid-conversation: the relay must NOT
+        // tear down the EAP session (the client would loop forever
+        // re-authenticating) and must not inject garbage. A client
+        // retransmit later retries against a recovered upstream.
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = store();
+        // Registry: ap2's BSS must be a known keyed BSS for the M1 path.
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        // Round 1 succeeds against a mock: session created with State.
+        let (mock, mock_addr) = spawn_mock_radius_rounds(1);
+        let cfg = install_cfg(mock_addr);
+        let out1 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter"));
+        assert_eq!(out1.len(), 1, "challenge relayed");
+        {
+            let map = test_sessions().lock().unwrap();
+            let s = map.get(&CLIENT).expect("session after challenge");
+            assert_eq!(s.user_name, "walter");
+        }
+        mock.join().unwrap();
+
+        // Upstream goes dark: the client's answer times out, no frames
+        // injected, and — critically — the session SURVIVES with its State.
+        let (dead, dead_addr) = spawn_silent_radius();
+        init(EapRelayConfig {
+            upstream: dead_addr,
+            acct_upstream: dead_addr,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_millis(150),
+        });
+        let out2 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp());
+        assert!(out2.is_empty(), "no frames on upstream timeout: {out2:?}");
+        {
+            let map = test_sessions().lock().unwrap();
+            let s = map.get(&CLIENT).expect("session must survive upstream timeout");
+            assert_eq!(s.user_name, "walter", "identity retained");
+            assert_eq!(s.state.as_deref(), Some(&[0xde, 0xad, 0xbe, 0xef][..]), "server State retained");
+        }
+        // Upstream comes back (fresh mock): the client's retransmitted
+        // answer drives a full new conversation — the relay replays round 1
+        // (fresh challenge), the client answers again, Accept follows.
+        let (srv2, addr2) = spawn_mock_radius();
+        init(EapRelayConfig {
+            upstream: addr2,
+            acct_upstream: addr2,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_millis(2000),
+        });
+        let replay = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap_md5_resp());
+        assert_eq!(replay.len(), 1, "fresh challenge on retry");
+        // A fresh (non-identical) answer avoids the relay's identical-EAP
+        // replay path, so the mock sees a distinct round-2 request.
+        let mut answer2 = eap_md5_resp();
+        answer2[5] = 0x99;
+        let out3 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, answer2);
+        eprintln!("DEBUG out3 frames: {} frames, first EAPoL type byte: {}",
+                  out3.len(), out3.first().map(|f| f[33]).unwrap_or(255));
+        srv2.join().unwrap();
+        assert_eq!(out3.len(), 2, "EAP-Success then M1 after recovery");
+        assert!(store
+            .get(
+                &crate::StateKey::Pmk {
+                    client: crate::splitmac::mac_str(&CLIENT),
+                    pmkid: "wifictl-eap".into(),
+                },
+                crate::now_ms(),
+            )
+            .is_some(), "pmk captured on the retried exchange");
+        let _ = cfg;
+    }
+
+    fn eap_md5_resp() -> Vec<u8> {
+        vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4]
+    }
+
+    /// Binds a UDP socket and never answers: a black-holed upstream.
+    fn spawn_silent_radius() -> (UdpSocket, SocketAddr) {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        (srv, addr)
+    }
+
+    #[test]
     fn respond_start_yields_identity_request() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1322,6 +1423,13 @@ mod eap_relay_tests {
     /// carrying an MSK. Asserts the relay's requests authenticate and carry
     /// the accumulated EAP conversation + State.
     fn spawn_mock_radius() -> (std::thread::JoinHandle<()>, SocketAddr) {
+        spawn_mock_radius_rounds(2)
+    }
+
+    /// Mock FreeRADIUS answering `rounds` rounds of the scripted identity
+    /// conversation. The socket is closed when the script ends so a caller
+    /// that stops mid-conversation cannot hang on join().
+    fn spawn_mock_radius_rounds(rounds: usize) -> (std::thread::JoinHandle<()>, SocketAddr) {
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let h = std::thread::spawn(move || {
@@ -1344,9 +1452,14 @@ mod eap_relay_tests {
             sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
             srv.send_to(&ch.encode(), peer).unwrap();
 
+            if rounds < 2 {
+                return; // socket closed with the thread: recv never blocks
+            }
             // Round 2: Access-Request echoes State -> Accept with MSK
             let (n2, peer2) = srv.recv_from(&mut buf).unwrap();
             let req2 = Packet::parse(&buf[..n2]).expect("relay req 2");
+            eprintln!("DEBUG mock2 req2 state={:?} user={:?} id={}",
+                      req2.get(ATTR_STATE), req2.get_string(ATTR_USER_NAME), req2.id);
             assert_eq!(req2.get(ATTR_STATE).unwrap(), &[0xde, 0xad, 0xbe, 0xef]);
             // FreeRADIUS matches the EAP session on User-Name as well as
             // State: the later EAP messages must carry the original identity.
