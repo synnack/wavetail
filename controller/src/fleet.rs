@@ -149,6 +149,8 @@ pub struct GroupConfig {
     pub beacon_snr_dbm: Option<i32>,
     pub beacon_report_interval_s: Option<u32>,
     pub beacon_all_clients: Option<bool>,
+    /// 11v BTM steering (on-channel beacon-table decisions only).
+    pub steer_btm: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -189,6 +191,8 @@ pub struct ApConfig {
     pub beacon_snr_dbm: Option<i32>,
     pub beacon_report_interval_s: Option<u32>,
     pub beacon_all_clients: Option<bool>,
+    /// 11v BTM steering (on-channel beacon-table decisions only).
+    pub steer_btm: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -973,6 +977,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         beacon_snr_dbm: node_field_i32(node, &["beacon-snr-dbm"]).ok().flatten(),
         beacon_report_interval_s: node_field_u32(node, &["beacon-report-interval"])?,
         beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
+        steer_btm: node_field_bool(node, &["steer-btm"])?,
     };
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -983,7 +988,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     group.uci.insert(k, v);
                 }
                 "radio" | "ap-ipsec" | "mtu" | "country" | "site" | "mdns-wireless-to-wired"
-                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" => {}
+                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
         }
@@ -1038,7 +1043,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
                 | "country" | "site" | "mdns-wireless-to-wired"
-                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" => {}
+                | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
             }
         }
@@ -1078,6 +1083,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         beacon_snr_dbm: node_field_i32(node, &["beacon-snr-dbm"]).ok().flatten(),
         beacon_report_interval_s: node_field_u32(node, &["beacon-report-interval"])?,
         beacon_all_clients: node_field_bool(node, &["beacon-all-clients"])?,
+        steer_btm: node_field_bool(node, &["steer-btm"])?,
     })
 }
 
@@ -1499,6 +1505,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_opt_i32(&mut gc, "beacon-snr-dbm", g.beacon_snr_dbm);
             push_stmt_opt_u32(&mut gc, "beacon-report-interval", g.beacon_report_interval_s);
             if let Some(v) = g.beacon_all_clients { push_stmt_bool(&mut gc, "beacon-all-clients", v); }
+            if let Some(v) = g.steer_btm { push_stmt_bool(&mut gc, "steer-btm", v); }
             let mut g_uci_keys: Vec<&String> = g.uci.keys().collect();
             g_uci_keys.sort();
             for k in g_uci_keys {
@@ -1557,6 +1564,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_i32(&mut ac, "beacon-snr-dbm", ap.beacon_snr_dbm);
         push_stmt_opt_u32(&mut ac, "beacon-report-interval", ap.beacon_report_interval_s);
         if let Some(v) = ap.beacon_all_clients { push_stmt_bool(&mut ac, "beacon-all-clients", v); }
+        if let Some(v) = ap.steer_btm { push_stmt_bool(&mut ac, "steer-btm", v); }
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
@@ -1803,16 +1811,19 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         let mut eff_beacon_snr: Option<i32> = None;
         let mut eff_beacon_interval: Option<u32> = None;
         let mut eff_beacon_all: Option<bool> = None;
+        let mut eff_steer: Option<bool> = None;
         for group_name in &ap.groups {
             if let Some(g) = fleet.groups.get(group_name) {
                 if g.beacon_snr_dbm.is_some() { eff_beacon_snr = g.beacon_snr_dbm; }
                 if g.beacon_report_interval_s.is_some() { eff_beacon_interval = g.beacon_report_interval_s; }
                 if g.beacon_all_clients.is_some() { eff_beacon_all = g.beacon_all_clients; }
+                if g.steer_btm.is_some() { eff_steer = g.steer_btm; }
             }
         }
         if ap.beacon_snr_dbm.is_some() { eff_beacon_snr = ap.beacon_snr_dbm; }
         if ap.beacon_report_interval_s.is_some() { eff_beacon_interval = ap.beacon_report_interval_s; }
         if ap.beacon_all_clients.is_some() { eff_beacon_all = ap.beacon_all_clients; }
+        if ap.steer_btm.is_some() { eff_steer = ap.steer_btm; }
         let mut eff_mdns_w2wired = None;
         let mut eff_mdns_wired = [None, None, None];
         let mut eff_mdns_wireless = [None, None, None];
@@ -1847,6 +1858,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "beacon_snr_dbm": eff_beacon_snr,
             "beacon_report_interval_s": eff_beacon_interval,
             "beacon_all_clients": eff_beacon_all,
+            "steer_btm": eff_steer.unwrap_or(true),
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {

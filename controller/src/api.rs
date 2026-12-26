@@ -133,6 +133,22 @@ struct BssInventoryReport {
 }
 
 #[derive(Debug, Deserialize)]
+struct BeaconReportRequest {
+    ifname: String,
+    client: String,
+    #[serde(default)]
+    reports: Vec<BeaconReportEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BeaconReportEntry {
+    bssid: String,
+    rcpi: u32,
+    #[serde(default)]
+    rsni: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct BfdReportRequest {
     peer: String,
     up: bool,
@@ -182,9 +198,84 @@ fn text_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
     ).into_bytes()
 }
 
+/// Schematic SVG of the fix's floor: walls, AP placements, and the position
+/// with its certainty circle. Pure geometry, no scripts — safe to inline.
+fn locate_map_svg(store: &StateStore, fix: &crate::locate::Fix, at: u64) -> Option<String> {
+    let fps = crate::rf::load_floorplans(store, at);
+    let fp = fps.iter().find(|f| f.floor == fix.floor)?;
+    let w = 800.0_f64;
+    let h = 600.0_f64;
+    let pad = 20.0;
+    let scale = ((w - 2.0 * pad) / fp.width_m).min((h - 2.0 * pad) / fp.height_m);
+    let tx = |x: f64| pad + x * scale;
+    let ty = |y: f64| pad + y * scale;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\">\
+<rect width=\"{w}\" height=\"{h}\" fill=\"#f5f7fa\"/>"
+    );
+    for wall in &fp.walls {
+        svg.push_str(&format!(
+            "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#8494a8\" stroke-width=\"3\"/>",
+            tx(wall.start.x), ty(wall.start.y), tx(wall.end.x), ty(wall.end.y)
+        ));
+    }
+    for p in &fp.ap_placements {
+        svg.push_str(&format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"6\" fill=\"#0b6bcb\"/>\
+<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#334e68\" font-family=\"sans-serif\">{}</text>",
+            tx(p.x), ty(p.y), tx(p.x) + 8.0, ty(p.y) - 6.0, xml_escape(&p.ap)
+        ));
+    }
+    let r = (fix.radius_m * scale).max(6.0);
+    svg.push_str(&format!(
+        "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"#c6282822\" stroke=\"#c62828\" stroke-width=\"2\" stroke-dasharray=\"6,4\"/>\
+<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"5\" fill=\"#c62828\"/>\
+<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" fill=\"#102a43\" font-family=\"sans-serif\">client ±{:.1} m</text>\
+</svg>",
+        tx(fix.x), ty(fix.y), r,
+        tx(fix.x), ty(fix.y),
+        tx(fix.x) + 10.0, ty(fix.y) - r - 6.0,
+        fix.radius_m
+    ));
+    Some(svg)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// One BTM action per client: keep the strongest target.
+fn dedupe_btm(list: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut best: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    for v in list {
+        let Some(mac) = v.get("mac").and_then(|m| m.as_str()) else { continue };
+        match best.get(mac) {
+            Some(prev) => {
+                let prev_nr = prev.get("nr").and_then(|n| n.as_str()).unwrap_or("");
+                let this_nr = v.get("nr").and_then(|n| n.as_str()).unwrap_or("");
+                if this_nr.len() > prev_nr.len() {
+                    best.insert(mac.to_string(), v.clone());
+                }
+            }
+            None => {
+                best.insert(mac.to_string(), v.clone());
+            }
+        }
+    }
+    let mut out: Vec<serde_json::Value> = best.into_values().collect();
+    out.sort_by(|a, b| {
+        a.get("mac")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .cmp(b.get("mac").and_then(|m| m.as_str()).unwrap_or(""))
+    });
+    out
+}
+
 fn normalize_endpoint_ip(ip: IpAddr) -> String {
-    // The API listener is dual-stack ([::]), so IPv4 peers appear as
-    // IPv4-mapped IPv6 addresses; normalize them back to plain IPv4.
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
@@ -548,6 +639,65 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
                 .collect();
             let neighbors = crate::neighbor::desired_neighbors(store, cn, &neighbor_positions, &floor_z, at);
+            // 11v BTM steering: clients on this AP that hear a same-SSID
+            // neighbor better than any local BSS while the local signal is
+            // weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon
+            // table reports only — the AP never leaves its channel. Fleet
+            // steer_btm gates it (default on).
+            let mut steer = true;
+            let mut btm: Vec<serde_json::Value> = Vec::new();
+            let mut own_bssids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for e in crate::neighbor::ap_bss(store, cn, at) {
+                own_bssids.insert(e.bssid.to_ascii_lowercase());
+            }
+            let mut nr_by_bssid: std::collections::HashMap<String, &crate::neighbor::NeighborEntry> =
+                std::collections::HashMap::new();
+            for list in neighbors.values() {
+                for e in list {
+                    nr_by_bssid.entry(e.bssid.to_ascii_lowercase()).or_insert(e);
+                }
+            }
+            for (client, _) in store.snapshot(at).iter().filter_map(|u| {
+                let StateKey::UserField { client, field } = &u.key else { return None };
+                if field != "ap" {
+                    return None;
+                }
+                u.value.as_str().filter(|a| a == &cn).map(|_| (client.clone(), ()))
+            }) {
+                if let Some(v) = store.get(
+                    &StateKey::UserField { client: format!("ap:{cn}"), field: "fleet".into() },
+                    at,
+                ) {
+                    steer = v.get("steer_btm").and_then(|v| v.as_bool()).unwrap_or(true);
+                }
+                if !steer {
+                    continue;
+                }
+                let obs = crate::locate::client_observations(store, &client, at);
+                let best_own = obs
+                    .iter()
+                    .filter(|o| own_bssids.contains(&o.bssid))
+                    .map(|o| o.rcpi)
+                    .max();
+                let best_other = obs
+                    .iter()
+                    .filter(|o| !own_bssids.contains(&o.bssid))
+                    .max_by_key(|o| o.rcpi);
+                const WEAK_RCPI: u32 = 76; // -72 dBm
+                const BETTER_BY_RCPI: u32 = 12; // 6 dB
+                const GOOD_RCPI: u32 = 88; // -66 dBm
+                let (Some(own), Some(other)) = (best_own, best_other) else { continue };
+                if own >= WEAK_RCPI || other.rcpi < GOOD_RCPI || other.rcpi < own + BETTER_BY_RCPI {
+                    continue;
+                }
+                let Some(nr) = nr_by_bssid.get(&other.bssid) else { continue };
+                btm.push(serde_json::json!({
+                    "mac": client,
+                    "target": nr.bssid,
+                    "nr": crate::neighbor::neighbor_report_hex(nr),
+                }));
+            }
+            let btm = dedupe_btm(&btm);
             // Per-AP globals from the fleet entry
             let mut ap_ipsec = false;
             let mut min_rate_2g: Option<u32> = None;
@@ -557,10 +707,15 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let mut beacon_snr_dbm: Option<i64> = None;
             let mut beacon_interval_s: Option<u64> = None;
             let mut beacon_all_clients: Option<bool> = None;
+            let mut loc_req = serde_json::Value::Null;
             let mut mtu: Option<u32> = None;
             let mut extra_uci = serde_json::Map::new();
             for update in store.snapshot(at) {
                 if let StateKey::UserField { client: c, field } = &update.key {
+                    if c == &client && field == "loc_req" {
+                        loc_req = update.value.clone();
+                        continue;
+                    }
                     if c == &client && field == "fleet" {
                         if let Some(v) = update.value.get("ap_ipsec").and_then(|v| v.as_bool()) {
                             ap_ipsec = v;
@@ -609,6 +764,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     // 11k neighbor reports per BSS ifname (empty = none)
                     "neighbors": neighbors,
+                    // 11v BTM steering actions (agent dedupes repeats)
+                    "btm": btm,
+                    // Pending locate request (mac+seq), null when none
+                    "loc_req": loc_req,
                     "controller_uplinks": controller_uplinks,
                 }),
             )
@@ -1130,6 +1289,36 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let count = entries.len();
             crate::neighbor::set_ap_bss(store, cn, &entries);
             response("200 OK", &serde_json::json!({"ok": true, "bss": count}))
+        }
+        ("POST", "/v1/agent/beacon-report") => {
+            // 11k beacon measurements heard by a client (one entry per
+            // neighbor BSS). Feeds the visibility matrix and localization.
+            let Some(_cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: BeaconReportRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Ok(client) = crate::ha::parse_mac(&req.client) else {
+                return error_response("400 Bad Request", "invalid client mac");
+            };
+            let client_s = crate::splitmac::mac_str(&client);
+            let mut obs = Vec::new();
+            for r in &req.reports {
+                let Ok(bssid) = crate::ha::parse_mac(&r.bssid) else { continue };
+                // RCPI 1..220 valid; 0 = not available
+                if r.rcpi == 0 || r.rcpi > 220 {
+                    continue;
+                }
+                obs.push(crate::locate::Observation {
+                    bssid: crate::splitmac::mac_str(&bssid),
+                    rcpi: r.rcpi,
+                });
+            }
+            let n = obs.len();
+            crate::locate::record_observations(store, &client_s, &obs);
+            response("200 OK", &serde_json::json!({"ok": true, "obs": n}))
         }
         ("POST", "/v1/agent/tk") => {
             // Controller-keyed FT: hostapd derived the target-BSS PTK/TK
@@ -1714,6 +1903,28 @@ async fn route_read(store: &std::sync::Arc<StateStore>, cfg: &ConfigManager, pat
                 }
             }
             response("200 OK", &serde_json::Value::Object(obj))
+        }
+        "/v1/read/locate" => {
+            let Some(mac) = q("mac").filter(|m| crate::ha::parse_mac(m).is_ok()) else {
+                return error_response("400 Bad Request", "mac query parameter required");
+            };
+            let canonical = crate::splitmac::mac_str(&crate::ha::parse_mac(&mac).unwrap());
+            let at = now_ms();
+            let obs = crate::locate::client_observations(store, &canonical, at);
+            let anchors = crate::locate::anchor_table(store, at);
+            let fix = crate::locate::laterate(&obs, &anchors);
+            let map_svg = fix.as_ref().and_then(|f| locate_map_svg(store, f, at));
+            response(
+                "200 OK",
+                &serde_json::json!({
+                    "mac": canonical,
+                    "observed": obs.len(),
+                    "fix": fix,
+                    // Schematic floor plan with the position and its certainty
+                    // circle drawn on top (none when unfixed / no floor model).
+                    "map_svg": map_svg,
+                }),
+            )
         }
         "/v1/read/telemetry" => {
             let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);

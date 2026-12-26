@@ -50,6 +50,11 @@ pub fn tools() -> Vec<Value> {
             json!({"mac": {"type": "string", "description": "client MAC address, e.g. 02:00:5e:00:53:01"}}), &["mac"],
         ),
         tool(
+            "locate_client",
+            "Localize a client from its 11k beacon reports: position, certainty radius, and an SVG map of the floor with both drawn on it. Empty fix = not enough recent observations; call again after a locate trigger.",
+            json!({"mac": {"type": "string", "description": "client MAC address"}}), &["mac"],
+        ),
+        tool(
             "telemetry",
             "Fleet telemetry aggregates for the last N minutes: AP health, client/band/SSID pie data, bandwidth, airtime, top channels and worst clients.",
             json!({"minutes": {"type": "integer", "description": "lookback window, 1..=1440 (default 60)"}}), &[],
@@ -103,6 +108,18 @@ pub async fn call_tool(client: &RemoteController, name: &str, args: &Value) -> R
                 .to_string();
             client
                 .json("GET", &format!("/v1/read/client?mac={}", urlencode(&mac)), None)
+                .await
+        }
+        "locate_client" => {
+            let mac = args
+                .get("mac")
+                .and_then(|v| v.as_str())
+                .filter(|m| !m.trim().is_empty())
+                .ok_or("mac is required")?
+                .trim()
+                .to_string();
+            client
+                .json("GET", &format!("/v1/read/locate?mac={}", urlencode(&mac)), None)
                 .await
         }
         "telemetry" => {

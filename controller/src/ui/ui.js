@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
+let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
 let csrfToken = '', currentUser = null;
 
 function mk(tag, attrs, ...kids) {
@@ -1621,6 +1622,19 @@ function drawFloor(fp) {
       ctx.beginPath(); ctx.moveTo(tx(probePos.x)-20,ty(probePos.y)); ctx.lineTo(tx(probePos.x)+20,ty(probePos.y));
       ctx.moveTo(tx(probePos.x),ty(probePos.y)-20); ctx.lineTo(tx(probePos.x),ty(probePos.y)+20); ctx.stroke();
     }
+    if (locateFix && locateFix.floor === fp.floor) {
+      const r = Math.max(8, locateFix.radius_m * scale);
+      ctx.fillStyle = 'rgba(198,40,40,0.18)';
+      ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#c62828'; ctx.lineWidth = 2; ctx.setLineDash([6,4]);
+      ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#c62828'; ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),5,0,Math.PI*2); ctx.fill();
+      const lbl = (locateFix.mac || 'client') + ' ±' + locateFix.radius_m.toFixed(1) + ' m';
+      ctx.font = '600 13px sans-serif';
+      ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
+      ctx.fillStyle = '#102a43'; ctx.fillText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
+    }
   };
   if (fp.image_svg) {
     const key = fp.floor + '|' + (fp.image_svg.length || 0);
@@ -1891,6 +1905,30 @@ async function applyPlan() {
   } catch(e) { status(e.message,'bad'); }
 }
 
+async function locateSta() {
+  if (!activeSta) return;
+  try {
+    await api('/v1/ui/locate/' + encodeURIComponent(activeSta), {method:'POST', body:'{}'});
+    status('locating ' + activeSta + ' — beacon-table request sent, waiting for reports…');
+    locateStaPoll();
+  } catch(e) { status(e.message,'bad'); }
+}
+async function locateStaPoll() {
+  if (!activeSta) return;
+  try {
+    const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
+    if (r.fix && r.fix.floor) {
+      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m };
+      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m — open Floorplan to see it');
+      const fp = floors.find(f=>f.floor===r.fix.floor);
+      if (fp && currentFloor === r.fix.floor) drawFloor(fp);
+    } else {
+      status('locating… ' + (r.observed || 0) + ' recent beacon observations');
+      setTimeout(locateStaPoll, 3000);
+    }
+  } catch(e) { /* keep the previous state; button can be pressed again */ }
+}
+
 document.addEventListener('click', ev => {
   const el = ev.target.closest('[data-action]');
   if (!el) return;
@@ -1901,6 +1939,7 @@ document.addEventListener('click', ev => {
     case 'load-overview': loadOverview(); break;
     case 'show-overview': goto('/overview'); break;
     case 'sta-back': goto('/clients'); break;
+    case 'locate-sta': locateSta(); break;
     case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
     case 'clients-refresh': loadClientsView(); break;
     case 'open-sta': renderSta(activeSta); break;

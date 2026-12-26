@@ -84,8 +84,27 @@ fn parse_bss_map(v: &serde_json::Value) -> Vec<BssEntry> {
 pub fn ap_bss(store: &StateStore, ap: &str, at: u64) -> Vec<BssEntry> {
     store
         .get(&StateKey::UserField { client: format!("ap:{ap}"), field: "bss".into() }, at)
-        .and_then(|v| parse_bss_map(&v).into_iter().map(Ok).collect::<Result<Vec<_>, ()>>().ok())
+        .map(|v| parse_bss_map(&v))
         .unwrap_or_default()
+}
+
+/// Every AP's stored BSS inventory: (ap name, entries).
+pub fn all_ap_bss(store: &StateStore, at: u64) -> Vec<(String, Vec<BssEntry>)> {
+    let mut out = Vec::new();
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { client: c, field } = &u.key {
+            if field == "bss" {
+                if let Some(name) = c.strip_prefix("ap:") {
+                    let entries = parse_bss_map(&u.value);
+                    if !entries.is_empty() {
+                        out.push((name.to_string(), entries));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// htmode prefix → hostapd neighbor-report phy mode token.

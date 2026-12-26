@@ -785,6 +785,50 @@ pub async fn route_ui(
             let v = crate::telemetry::sta_history(store, range, &q).await;
             json_resp("200 OK", &v)
         }
+        ("POST", ["locate", mac]) => {
+            // Locate button: ask the client's serving AP to run an 11k
+            // beacon-table measurement (client reports every BSS it hears;
+            // no off-channel tuning). The fix matures as reports land.
+            if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
+            let canonical = match crate::ha::parse_mac(mac) {
+                Ok(m) => crate::splitmac::mac_str(&m),
+                Err(_) => return err_resp("400 Bad Request", "invalid mac"),
+            };
+            let serving_ap = store
+                .get(
+                    &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
+                    now_ms(),
+                )
+                .and_then(|v| v.as_str().map(String::from));
+            let Some(ap) = serving_ap.filter(|a| !a.is_empty()) else {
+                return err_resp("404 Not Found", "client has no serving AP");
+            };
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: "loc_req".into() },
+                serde_json::json!({"mac": canonical, "seq": now_ms()}),
+                Some(now_ms() + 120_000),
+            );
+            json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap}))
+        }
+        ("GET", ["locate", mac]) => {
+            if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
+            let Ok(m) = crate::ha::parse_mac(mac) else {
+                return err_resp("400 Bad Request", "invalid mac");
+            };
+            let canonical = crate::splitmac::mac_str(&m);
+            let now = now_ms();
+            let obs = crate::locate::client_observations(store, &canonical, now);
+            let anchors = crate::locate::anchor_table(store, now);
+            let fix = crate::locate::laterate(&obs, &anchors);
+            json_resp(
+                "200 OK",
+                &serde_json::json!({
+                    "mac": canonical,
+                    "observed": obs.len(),
+                    "fix": fix,
+                }),
+            )
+        }
         ("GET", ["sta", mac]) => {
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
