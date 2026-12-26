@@ -1703,14 +1703,26 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 return error_response("400 Bad Request", "not an EAPoL frame");
             };
             let _ = parse_mac; // (kept for symmetry with the eapol endpoint)
-            // The exchange blocks (per-session socket, up to proxy.timeout):
-            // block_in_place keeps it off the async hot path — the executor
-            // migrates other tasks off this worker while the exchange runs.
-            let out = tokio::task::block_in_place(|| {
+            // The exchange blocks (per-session socket, up to proxy.timeout).
+            // On the HTTP path (multi-thread runtime) block_in_place parks
+            // this worker safely; on the bus path route() runs inside a
+            // per-request current-thread runtime on a blocking-pool thread,
+            // where block_in_place panics — but blocking is fine there, the
+            // thread is dedicated to this request.
+            let on_blocking_thread = tokio::runtime::Handle::try_current()
+                .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+                .unwrap_or(true);
+            let out = if on_blocking_thread {
                 crate::eap_relay::submit(
                     store, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
                 )
-            });
+            } else {
+                tokio::task::block_in_place(|| {
+                    crate::eap_relay::submit(
+                        store, &cn, req.iface.as_deref().unwrap_or(""), ta, ra, eap,
+                    )
+                })
+            };
             let frames: Vec<String> = out
                 .iter()
                 .map(|f| f.iter().map(|b| format!("{b:02x}")).collect())

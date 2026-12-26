@@ -152,4 +152,53 @@ mod tests {
             "push delivered through the registry handle"
         );
     }
+
+    /// EAP over the bus: the /v1/agent/eap route must work inside the bus's
+    /// per-request current-thread runtime. block_in_place panics there —
+    /// this pins the spawn_blocking hop (and the EAPoL parse + relay
+    /// plumbing end to end; the relay is unconfigured here, so the exchange
+    /// is a clean empty-frame reply).
+    #[tokio::test]
+    async fn eap_route_survives_current_thread_runtime() {
+        const CN: &str = "ap-1-eap";
+        let (client, server) = connect_pair().await;
+        let store = Arc::new(StateStore::new("controller0"));
+        tokio::spawn(serve_session(server, store, CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+
+        // ToDS data frame carrying EAPoL (LLC/SNAP 88 8e), as the agent
+        // reports it. ta=client (addr2), ra=BSSID (addr1) per
+        // parse_eapol_frame_from_80211. EAPoL: ver 2, type 0, body_len 5.
+        let mut raw = vec![0u8; 24 + 8 + 9];
+        raw[0] = 0x08;
+        raw[1] = 0x01; // fc: ToDS set (LE bit 8), else the parser rejects
+        raw[4..10].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]); // addr1 = RA = BSSID
+        raw[10..16].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]); // addr2 = TA = client
+        raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw[32..37].copy_from_slice(&[2, 0, 0, 5, 1]); // EAPoL hdr + EAP-Response/Id (body_len 5)
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        write_to(
+            &mut c,
+            &AgentBusMessage::Request {
+                id: 9,
+                method: "POST".into(),
+                path: "/v1/agent/eap".into(),
+                body: serde_json::json!({"src": "02:00:00:00:00:02", "dst": "02:00:00:00:00:01",
+                                          "iface": "w2v5", "frame": hex}).to_string().into_bytes(),
+            },
+        )
+        .await;
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_from(&mut c)).await;
+        match msg {
+            Ok(AgentBusMessage::Response { id, status, body }) => {
+                assert_eq!(id, 9);
+                assert_eq!(status, "200 OK", "{status}");
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["ok"], true, "{v}");
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
 }
