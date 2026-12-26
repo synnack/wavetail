@@ -265,7 +265,7 @@ static void lb_fdb_ensure(void)
  * trigger a netlink FDB dump per packet. A new wireless client MAC is not in
  * this cache, so its first frame forces one immediate FDB refresh. */
 #define LB_NEG_MAC_TTL_MS 30000
-#define LB_MAX_NEG_MACS 128
+#define LB_MAX_NEG_MACS SNOOP_MAX_MACS
 struct lb_neg_mac {
 	uint8_t mac[6];
 	uint64_t until_ms;
@@ -511,13 +511,15 @@ static void send_lb_frame(int fd, uint16_t proto, const uint8_t *frame, size_t l
 	}
 }
 
+#define LB_RX_BATCH 512
+
 static void lb_arp_fd_cb(struct uloop_fd *u, unsigned int events)
 {
 	(void)events;
 	lb_fdb_ensure();
 	time_t now = time(NULL);
 	uint8_t buf[2048], out[128];
-	for (int i = 0; i < 64; i++) {
+	for (int i = 0; i < LB_RX_BATCH; i++) {
 		struct sockaddr_ll sll;
 		socklen_t slen = sizeof(sll);
 		ssize_t n = recvfrom(u->fd, buf, sizeof(buf), MSG_DONTWAIT,
@@ -534,7 +536,7 @@ static void lb_arp_fd_cb(struct uloop_fd *u, unsigned int events)
 	}
 }
 
-#define LB_ND_RELAY_BUDGET 2048
+#define LB_ND_RELAY_BUDGET (AP_MAX_STAS * 8)
 
 static void lb_nd_fd_cb(struct uloop_fd *u, unsigned int events)
 {
@@ -544,7 +546,7 @@ static void lb_nd_fd_cb(struct uloop_fd *u, unsigned int events)
 	uint8_t buf[2048], out[160], relay[2048];
 	uint8_t dsts[LB_MAX_LOCAL_MACS][6];
 	int relay_budget = LB_ND_RELAY_BUDGET;
-	for (int i = 0; i < 64; i++) {
+	for (int i = 0; i < LB_RX_BATCH; i++) {
 		struct sockaddr_ll sll;
 		socklen_t slen = sizeof(sll);
 		ssize_t n = recvfrom(u->fd, buf, sizeof(buf), MSG_DONTWAIT,
@@ -594,18 +596,20 @@ static bool is_broadcast_mac(const uint8_t *mac)
 	return true;
 }
 
+#define LB_DHCP_RELAY_RATE_PER_S (AP_MAX_STAS * 4)
+
 static bool dhcp_relay_allowed(void)
 {
-	static uint64_t tokens = 256, last_ms;
+	static uint64_t tokens = LB_DHCP_RELAY_RATE_PER_S, last_ms;
 	uint64_t now = lb_now_ms();
 	if (!last_ms)
 		last_ms = now;
 	uint64_t elapsed = now - last_ms;
 	if (elapsed) {
-		uint64_t add = elapsed * 256 / 1000;
+		uint64_t add = elapsed * LB_DHCP_RELAY_RATE_PER_S / 1000;
 		tokens += add;
-		if (tokens > 256)
-			tokens = 256;
+		if (tokens > LB_DHCP_RELAY_RATE_PER_S)
+			tokens = LB_DHCP_RELAY_RATE_PER_S;
 		last_ms = now;
 	}
 	if (!tokens)
@@ -619,7 +623,7 @@ static void lb_dhcp_fd_cb(struct uloop_fd *u, unsigned int events)
 	(void)events;
 	time_t now = time(NULL);
 	uint8_t buf[2048], relay[2048];
-	for (int i = 0; i < 64; i++) {
+	for (int i = 0; i < LB_RX_BATCH; i++) {
 		struct sockaddr_ll sll;
 		socklen_t slen = sizeof(sll);
 		ssize_t n = recvfrom(u->fd, buf, sizeof(buf), MSG_DONTWAIT,

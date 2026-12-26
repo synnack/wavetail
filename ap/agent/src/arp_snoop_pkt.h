@@ -2,17 +2,20 @@
 #define WIFICTL_ARP_SNOOP_PKT_H
 
 /* MAC->address binding tables for the controller binding report (tunnel
- * mode). Sizing rule: 256 associated clients per radio minimum, 768 on a
- * triple-radio AP, and every client may hold several addresses
- * (>= 8 ARP/IPv4, >= 32 ND/IPv6). The tables therefore hold one entry per
- * (MAC, address) pair: 1024 MACs (768 wifi + wired headroom) x 8 v4 and
- * x 32 v6. Keyed by pair, a full table evicts the least-recently-seen
- * entry, and a MAC at its per-MAC cap evicts its own oldest address. */
+ * mode). Sizing rule: 256 associated clients per radio minimum, with a
+ * per-AP capacity of 2048 STAs (well above the 768 triple-radio floor and
+ * the 512 dual-radio test target) plus wired headroom. Every client may
+ * hold several addresses (>= 8 ARP/IPv4, >= 32 ND/IPv6). The tables
+ * therefore hold one entry per (MAC, address) pair: 4096 MACs
+ * (2 x 2048 STAs) x 8 v4 and x 32 v6. Keyed by pair, a full table evicts
+ * the least-recently-seen entry, and a MAC at its per-MAC cap evicts its
+ * own oldest address. */
 
 #include <stddef.h>
 #include <time.h>
 
-#define SNOOP_MAX_MACS 1024
+#define AP_MAX_STAS 2048
+#define SNOOP_MAX_MACS 4096
 #define SNOOP_MAX_V4_PER_MAC 8
 #define SNOOP_MAX_V6_PER_MAC 32
 #define SNOOP_MAX_V4 (SNOOP_MAX_MACS * SNOOP_MAX_V4_PER_MAC)

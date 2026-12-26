@@ -120,9 +120,46 @@ static void set_nd_checksum(uint8_t *b, size_t icmp_len)
 	icmp[3] = (uint8_t)(csum & 0xff);
 }
 
+static void test_large_local_mac_set(void)
+{
+	static struct lb_table big;
+	static uint8_t dsts[LB_MAX_LOCAL_MACS][6];
+	lb_table_init(&big);
+	const uint8_t router_mac[6] = {0x9c,0x6b,0x00,0xcf,0x6e,0x06};
+	lb_add_uplink_mac(&big, router_mac);
+	for (int i = 0; i < AP_MAX_STAS; i++) {
+		uint8_t mac[6] = {
+			0x02, 0x10, (uint8_t)(i >> 8), (uint8_t)i, 0x00, 0x01
+		};
+		lb_add_local_mac(&big, mac);
+	}
+	assert(big.local_mac_count == AP_MAX_STAS);
+	uint8_t ra_buf[128];
+	memset(ra_buf, 0, sizeof(ra_buf));
+	memset(ra_buf, 0x33, 6);
+	memcpy(ra_buf + 6, router_mac, 6);
+	ra_buf[12] = 0x86; ra_buf[13] = 0xdd;
+	ra_buf[14] = 0x60; ra_buf[18] = 0; ra_buf[19] = 16;
+	ra_buf[20] = 58; ra_buf[21] = 255;
+	const uint8_t ra_src[16] = {
+		0xfe,0x80,0,0,0,0,0,0,0x9e,0x6b,0x00,0xff,0xfe,0xcf,0x6e,0x06
+	};
+	uint8_t ra_dst[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+	memcpy(ra_buf + 14 + 8, ra_src, 16);
+	memcpy(ra_buf + 14 + 24, ra_dst, 16);
+	ra_buf[54] = 134;
+	set_nd_checksum(ra_buf, 16);
+	bool is_ra = false;
+	int n = lb_nd_multicast_relay_targets(&big, ra_buf, 54 + 16, dsts,
+					     LB_MAX_LOCAL_MACS, &is_ra);
+	assert(is_ra);
+	assert(n == AP_MAX_STAS);
+	assert(n > 512);
+}
+
 int main(void)
 {
-	struct lb_table t;
+	static struct lb_table t;
 	lb_table_init(&t);
 
 	const uint8_t client_mac[6] = {0x02,0x00,0x00,0x00,0x00,0x96};
@@ -475,6 +512,8 @@ int main(void)
 	/* Binding expiry. */
 	lb_prune_bindings(&t, now + LB_BINDING_TTL_S + 1);
 	assert(lb_lookup_v4(&t, client_ip, now + LB_BINDING_TTL_S + 1) == NULL);
+
+	test_large_local_mac_set();
 
 	printf("lb_proxy packet tests OK\n");
 	return 0;

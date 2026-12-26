@@ -8,11 +8,11 @@
 #include <stdint.h>
 #include <time.h>
 
-/* Sizing rule (see arp_snoop_pkt.h): 256 clients/radio minimum, 768 on a
- * triple-radio AP, and >= 8 IPv4 + >= 32 IPv6 addresses per client. One
- * shared (family, addr)-keyed table: 1024 MACs x (8 + 32) addresses. */
+/* Sizing rule (see arp_snoop_pkt.h): 256 clients/radio minimum, per-AP
+ * capacity 2048 STAs, and >= 8 IPv4 + >= 32 IPv6 addresses per client.
+ * One shared (family, addr)-keyed table: SNOOP_MAX_MACS x (8 + 32). */
 #define LB_MAX_BINDINGS (SNOOP_MAX_MACS * (SNOOP_MAX_V4_PER_MAC + SNOOP_MAX_V6_PER_MAC))
-#define LB_MAX_LOCAL_MACS 1024
+#define LB_MAX_LOCAL_MACS SNOOP_MAX_MACS
 #define LB_MAX_LOCAL_ADDRS 64
 #define LB_BINDING_TTL_S 3600
 

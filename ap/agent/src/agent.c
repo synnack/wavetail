@@ -64,7 +64,7 @@ static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 static void fetch_pmksa_on_demand(const char *ifname, const char *mac);
 static void ondemand_pmksa_forget(const char *iface, const char *mac);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
-#define MAX_SEEN_CLIENTS 1024
+#define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
 
@@ -121,7 +121,7 @@ static bool ifname_is_sae(const char *ifname)
 static char g_pmksa_ifnames[64][32];
 static int g_pmksa_n;
 struct ondemand_pmksa { char iface[32]; char mac[18]; char pmkid[33]; };
-static struct ondemand_pmksa g_ondemand_pmksa[128];
+static struct ondemand_pmksa g_ondemand_pmksa[AP_MAX_STAS];
 static int g_ondemand_pmksa_n;
 
 static bool ifname_is_pmksa(const char *ifname)
@@ -159,7 +159,7 @@ static bool safe_ft_token(const char *s)
 }
 
 
-#define MAX_PENDING_ASSOC 8
+#define MAX_PENDING_ASSOC AP_MAX_STAS
 static struct { char ifname[IFNAMSIZ]; char mac[18]; } g_pending_assoc[MAX_PENDING_ASSOC];
 static int g_pending_assoc_n;
 static struct uloop_timeout assoc_post_timer;
@@ -303,7 +303,7 @@ struct applied_pmksa {
 	char pmk[65];
 	char pmkid[33];
 };
-static struct applied_pmksa g_pmksa_applied[128];
+static struct applied_pmksa g_pmksa_applied[AP_MAX_STAS];
 static int g_pmksa_applied_n;
 
 static bool pmksa_same(const struct applied_pmksa *a, const char *iface,
@@ -337,9 +337,9 @@ static void run_pmksa(const char *resp)
 		json_object_put(root);
 		return;
 	}
-	bool keep[128] = {0};
+	bool keep[AP_MAX_STAS] = {0};
 	size_t n = json_object_array_length(arr);
-	for (size_t i = 0; i < n && i < 128; i++) {
+	for (size_t i = 0; i < n && i < AP_MAX_STAS; i++) {
 		json_object *e = json_object_array_get_idx(arr, i);
 		const char *iface = json_get_string(e, "iface");
 		const char *mac = json_get_string(e, "mac");
@@ -406,7 +406,7 @@ static void run_pmksa(const char *resp)
 				break;
 			}
 		}
-		if (slot < 0 && g_pmksa_applied_n < 128)
+		if (slot < 0 && g_pmksa_applied_n < AP_MAX_STAS)
 			slot = g_pmksa_applied_n++;
 		if (slot >= 0) {
 			snprintf(g_pmksa_applied[slot].iface,
@@ -438,10 +438,10 @@ static void run_pmksa(const char *resp)
 static void post_bfd_state(const char *ip, bool up);
 static void report_ap_info(void);
 
-/* Per-AP client tracking (beacon policy): sized for a triple-radio AP
- * (3 x 256 associated clients = 768) plus headroom; dual-radio APs simply
- * never reach the cap. */
-#define MAX_CLIENTS 768
+/* Per-AP client tracking (beacon policy): sized for AP_MAX_STAS associated
+ * clients (>= 2048), well above the 256/radio minimum and triple-radio
+ * 768-client floor. */
+#define MAX_CLIENTS AP_MAX_STAS
 #define MAX_IFACES 32
 
 struct config {
@@ -859,7 +859,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 	struct blob_attr *cattr;
 	int rem;
 	time_t now = time(NULL);
-	static char present[512][18];
+	static char present[MAX_CLIENTS][18];
 	int present_n = 0;
 	blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem) {
 		if (blobmsg_type(cattr) != BLOBMSG_TYPE_TABLE)
@@ -2217,7 +2217,7 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 			}
 			if (hex_ok &&
 			    pmksa_add_ubus(ifname, cmac, pmk, pmkid, akmp, expires)) {
-				if (g_ondemand_pmksa_n < 128) {
+				if (g_ondemand_pmksa_n < AP_MAX_STAS) {
 					struct ondemand_pmksa *e =
 						&g_ondemand_pmksa[g_ondemand_pmksa_n++];
 					snprintf(e->iface, sizeof(e->iface), "%s", ifname);
@@ -2421,7 +2421,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	 * clients (controller-keyed BSS: retry EAP/M1) are reported on each
 	 * poll; already-authorized clients are flagged so the controller
 	 * keeps the live PTK instead of rekeying. */
-	static struct { char mac[18]; time_t last; } seen[128];
+	static struct { char mac[18]; time_t last; } seen[MAX_CLIENTS];
 	static int seen_n;
 	time_t now = time(NULL);
 	bool skip = false;
@@ -2813,9 +2813,10 @@ static struct uloop_fd g_arp_ufd;
 static struct uloop_fd g_nd_ufd;
 static int g_snoop_announced;
 
-/* TLS handshake per post; cap the work per 30s cycle (~1s of CPU at
- * ~30ms/handshake) and drain any restart backlog over successive cycles. */
-#define SNOOP_POST_BUDGET_PER_CYCLE 32
+/* Cap binding-report work per 30s cycle while keeping the steady-state
+ * re-announcement rate of a full AP well inside one cycle (2048 STAs x 2
+ * addresses / 600s ~= 7 posts/s ~= 205 per 30s cycle). */
+#define SNOOP_POST_BUDGET_PER_CYCLE 1024
 
 /* Kernel filters for the binding snooper.  The bridge is VLAN-filtering,
  * so the outer ethertype is 0x8100 for client traffic; bind ETH_P_ALL and
@@ -2987,7 +2988,7 @@ struct eapol_ring_entry {
 	char iface[IFNAMSIZ];
 	char frame_hex[600];
 };
-static struct eapol_ring_entry eapol_ring[512];
+static struct eapol_ring_entry eapol_ring[AP_MAX_STAS * 4];
 static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
 
 static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen)
@@ -3121,7 +3122,7 @@ static void eapol_sniff_read(int fd)
 	}
 }
 
-#define MAX_EAPOL 32
+#define MAX_EAPOL 64
 struct eapol_mon {
 	int fd;
 	time_t active_until;

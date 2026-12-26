@@ -915,19 +915,31 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
 
 #[test]
 fn binding_snoop_module_is_sized_for_per_radio_scale() {
-    // Sizing rule: 256 clients/radio minimum, >= 8 v4 + >= 32 v6 addresses
-    // per client, so a triple-radio AP (768 clients) never drops entries
-    // before its per-MAC caps are reached.
+    // Sizing rule: 256 clients/radio minimum, per-AP capacity 2048 STAs
+    // (well above the 768 triple-radio floor and 512 dual-radio test
+    // target) plus wired headroom, and >= 8 v4 + >= 32 v6 addresses per
+    // client. Every per-AP client/proxy table must follow the same rule.
     let h = include_str!("../../ap/agent/src/arp_snoop_pkt.h");
     for marker in [
-        "#define SNOOP_MAX_MACS 1024",
+        "#define AP_MAX_STAS 2048",
+        "#define SNOOP_MAX_MACS 4096",
         "#define SNOOP_MAX_V4_PER_MAC 8",
         "#define SNOOP_MAX_V6_PER_MAC 32",
     ] {
         assert!(h.contains(marker), "snoop sizing missing: {marker}");
     }
     let agent = include_str!("../../ap/agent/src/agent.c");
-    assert!(agent.contains("#define MAX_CLIENTS 768"), "agent per-AP client cap must cover a triple-radio AP");
+    for marker in [
+        "#define MAX_CLIENTS AP_MAX_STAS",
+        "#define MAX_SEEN_CLIENTS AP_MAX_STAS",
+        "#define MAX_PENDING_ASSOC AP_MAX_STAS",
+        "#define SNOOP_POST_BUDGET_PER_CYCLE 1024",
+        "g_ondemand_pmksa[AP_MAX_STAS]",
+        "g_pmksa_applied[AP_MAX_STAS]",
+        "eapol_ring[AP_MAX_STAS * 4]",
+    ] {
+        assert!(agent.contains(marker), "agent per-AP sizing missing: {marker}");
+    }
     assert!(agent.contains("nd_parse_frame"), "agent must learn IPv6 bindings via ND");
     assert!(agent.contains("post_binding6"), "agent must report IPv6 bindings");
     assert!(agent.contains("snoop_needs_post") && agent.contains("SNOOP_POST_BUDGET_PER_CYCLE"),
@@ -943,7 +955,20 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
         assert!(api_src.contains(marker), "controller keep-alive support missing: {marker}");
     }
     let lb = include_str!("../../ap/agent/src/lb_proxy_pkt.h");
-    assert!(lb.contains("SNOOP_MAX_V4_PER_MAC"), "local-breakout table must share the sizing rule");
+    for marker in [
+        "#define LB_MAX_LOCAL_MACS SNOOP_MAX_MACS",
+        "SNOOP_MAX_V4_PER_MAC",
+    ] {
+        assert!(lb.contains(marker), "local-breakout table must share the sizing rule: {marker}");
+    }
+    let lb_agent = include_str!("../../ap/agent/src/lb_proxy_agent.c");
+    for marker in [
+        "#define LB_MAX_NEG_MACS SNOOP_MAX_MACS",
+        "#define LB_ND_RELAY_BUDGET (AP_MAX_STAS * 8)",
+        "#define LB_DHCP_RELAY_RATE_PER_S (AP_MAX_STAS * 4)",
+    ] {
+        assert!(lb_agent.contains(marker), "local-breakout per-AP limit missing: {marker}");
+    }
 }
 
 #[test]
