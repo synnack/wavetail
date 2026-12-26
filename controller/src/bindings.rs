@@ -575,6 +575,12 @@ fn controller_keyed_uci_layer_is_wired() {
             "run_authorize must validate the controller-supplied MAC before shell use");
     assert!(src.contains("Controller-keyed BSSes are handled entirely in the controller"),
             "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
+    let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
+    let er_end = src[er..].find("\n}\n").map(|o| er + o).unwrap_or(src.len());
+    let er_body = &src[er..er_end];
+    assert!(er_body.contains("if (!bss_iface[0]) return;") &&
+            er_body.contains("iface = bss_iface;"),
+            "agent monitor must ignore EAPOL from BSSIDs not on this AP (same-channel neighbor)");
     // New associations must be reported immediately (assoc ubus event, short
     // delay) with new_assoc=true so the controller drops stale keys and sends
     // M1 without waiting for the 30s poll; sta-authorized must bypass dedup.
@@ -988,6 +994,19 @@ fn keyed_path_audit_hardening_present() {
     assert!(agent.contains("drop any queued delayed") &&
             agent.contains("--g_pending_assoc_n"),
             "sta-authorized must cancel a pending delayed new_assoc report");
+    // A delayed new_assoc report processed after the keyed 4WH completed
+    // must carry the real hostapd authorized state; otherwise the
+    // controller invalidates the live TK and re-sends M1 to a connected
+    // client that ignores it.
+    let cb = agent.find("static void assoc_post_cb(").expect("assoc_post_cb");
+    let cb_end = agent[cb..].find("\n}\n").map(|o| cb + o).unwrap_or(agent.len());
+    let cb_body = &agent[cb..cb_end];
+    assert!(cb_body.contains("sta_authorized_ubus(ifname, mac)") &&
+            cb_body.contains("post_assoc(ifname, mac, authorized, true, true, ft, akm)"),
+            "delayed keyed new_assoc must report hostapd authorized state");
+    assert!(agent.contains("sta_auth_cb") &&
+            agent.contains("ubus_invoke(g_ubus, id, \"get_clients\""),
+            "agent must query hostapd get_clients for port-authorized state");
     // mt76 audit fixes: bounded header parsing, NUL-safe BSSID list parser,
     // dev_queue_xmit moved outside rx_lock, and tunnel setter locking/refs.
     let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");

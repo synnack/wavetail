@@ -62,6 +62,7 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 			  const char *suite, const char *aa, bool ft);
 static bool sta_uses_ft(const char *iface, const char *mac);
 static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm);
+static bool sta_authorized_ubus(const char *iface, const char *mac);
 static void report_sta_pmk(const char *iface, const char *mac);
 static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 			   const char *pmkid, int akmp, int expires);
@@ -181,6 +182,7 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 		const char *ifname = g_pending_assoc[i].ifname;
 		const char *mac = g_pending_assoc[i].mac;
 		bool tk_reported = false;
+		bool authorized = false;
 		bool ft = false;
 		unsigned akm = 0;
 		if (ifname_is_keyed(ifname)) {
@@ -191,8 +193,15 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 				post_keyed_tk(ifname, mac, tk, suite, aa, ft);
 				tk_reported = true;
 			}
+			/* A queued new_assoc report can be processed after the
+			 * controller-keyed handshake already authorized the
+			 * station (slow controller / many pending events).
+			 * Report the real port-authorized state so the
+			 * controller keeps the live PTK instead of invalidating
+			 * it and re-sending an M1 the connected client ignores. */
+			authorized = tk_reported || sta_authorized_ubus(ifname, mac);
 		}
-		post_assoc(ifname, mac, tk_reported, true, true, ft, akm);
+		post_assoc(ifname, mac, authorized, true, true, ft, akm);
 		if (ifname_is_sae(ifname))
 			report_sta_pmk(ifname, mac);
 	}
@@ -509,6 +518,58 @@ static struct iface_entry g_ifaces[MAX_IFACES];
 static int g_iface_count;
 static struct client_state g_clients[MAX_CLIENTS];
 static int g_client_count;
+
+struct sta_auth_ctx {
+	const char *mac;
+	bool authorized;
+};
+
+static void sta_auth_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	struct sta_auth_ctx *ctx = req->priv;
+	if (!ctx || !msg)
+		return;
+	enum { CL_CLIENTS, __CL_MAX };
+	static const struct blobmsg_policy top[__CL_MAX] = {
+		[CL_CLIENTS] = { .name = "clients", .type = BLOBMSG_TYPE_TABLE },
+	};
+	struct blob_attr *tb[__CL_MAX] = {0};
+	blobmsg_parse(top, __CL_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+	if (!tb[CL_CLIENTS])
+		return;
+	struct blob_attr *cattr;
+	int rem;
+	blobmsg_for_each_attr(cattr, tb[CL_CLIENTS], rem) {
+		if (blobmsg_type(cattr) != BLOBMSG_TYPE_TABLE)
+			continue;
+		const char *mac = blobmsg_name(cattr);
+		if (!mac || strcasecmp(mac, ctx->mac))
+			continue;
+		enum { C_AUTHORIZED, __C_MAX };
+		static const struct blobmsg_policy cp[__C_MAX] = {
+			[C_AUTHORIZED] = { .name = "authorized", .type = BLOBMSG_TYPE_BOOL },
+		};
+		struct blob_attr *c[__C_MAX] = {0};
+		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
+		if (c[C_AUTHORIZED])
+			ctx->authorized = blobmsg_get_bool(c[C_AUTHORIZED]);
+		return;
+	}
+}
+
+static bool sta_authorized_ubus(const char *iface, const char *mac)
+{
+	if (!g_ubus || !iface || !safe_ft_token(iface) || !mac || !*mac)
+		return false;
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", iface);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+		return false;
+	struct sta_auth_ctx ctx = { .mac = mac, .authorized = false };
+	ubus_invoke(g_ubus, id, "get_clients", NULL, sta_auth_cb, &ctx, 150);
+	return ctx.authorized;
+}
 
 static uint64_t now_ms(void)
 {
@@ -3068,7 +3129,11 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 		}
 	}
 	iface_for_bssid(bssid, bss_iface, sizeof(bss_iface));
-	if (bss_iface[0]) iface = bss_iface;
+	/* The monitor sees every BSS on the channel, including another AP
+	 * sharing it. Only report frames whose BSSID is a netdev on this AP;
+	 * otherwise a monitor report is attributed to the wrong AP's iface. */
+	if (!bss_iface[0]) return;
+	iface = bss_iface;
 	char frame_hex[600];
 	if (hex_encode(eapol, eapol_len, frame_hex, sizeof(frame_hex)) < 0) return;
 
