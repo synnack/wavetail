@@ -407,8 +407,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
         for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
             if ap_ip == lan_ip { continue; }
+            // vtysh executes one config session per -c; commands must be
+            // newline-separated within a single -c string.
+            let script = format!("conf t\nbfd\n peer {ap_ip}\n shutdown\nend\n");
             let _ = std::process::Command::new("vtysh")
-                .args(["-c", &format!("bfd peer {ap_ip} shutdown")])
+                .args(["-c", &script])
                 .status();
         }
     }
