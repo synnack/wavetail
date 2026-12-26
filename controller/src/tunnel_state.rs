@@ -475,14 +475,16 @@ fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
     let (addr, prefix_s) = subnet.split_once('/')?;
     let base: std::net::Ipv4Addr = addr.parse().ok()?;
     let prefix: u8 = prefix_s.parse().ok()?;
-    if prefix > 32 { return None; }
-    let mut o = base.octets();
-    if prefix >= 24 {
-        o[3] = last_octet;
-    } else {
-        return None;
-    }
-    Some((std::net::Ipv4Addr::from(o).to_string(), prefix))
+    // Support VLAN subnets up to /22 (enough for >1000 clients per VLAN)
+    // while rejecting unaligned or malformed bases.
+    if !(22..=32).contains(&prefix) { return None; }
+    let host_bits = 32 - prefix as u32;
+    let base_u32 = u32::from(base);
+    let host_mask = (1u32 << host_bits) - 1;
+    if base_u32 & host_mask != 0 { return None; }
+    let host = last_octet as u32;
+    if host == 0 || host >= (1u32 << host_bits) { return None; }
+    Some((std::net::Ipv4Addr::from(base_u32 | host).to_string(), prefix))
 }
 
 fn endpoint_tag(endpoint: &str) -> String {
@@ -970,7 +972,16 @@ mod tests {
             vlan_host_ip("10.0.102.0/24", 44),
             Some(("10.0.102.44".to_string(), 24))
         );
+        assert_eq!(
+            vlan_host_ip("10.255.100.0/22", 44),
+            Some(("10.255.100.44".to_string(), 22))
+        );
+        assert_eq!(
+            vlan_host_ip("10.255.104.0/22", 45),
+            Some(("10.255.104.45".to_string(), 22))
+        );
         assert_eq!(vlan_host_ip("10.0.102.0/16", 44), None);
+        assert_eq!(vlan_host_ip("10.255.102.0/22", 44), None);
         assert_eq!(vlan_host_ip("bad", 44), None);
     }
 
