@@ -26,8 +26,8 @@ const TIMING_TTL_MS: u64 = 24 * 3600 * 1000;
 /// proxy, API and EAP paths agree on what belongs to one session.
 pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "assoc_at",
-    "dhcpv4_start", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_requests",
-    "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_requests",
+    "dhcpv4_start", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_nak", "dhcpv4_requests",
+    "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease", "dhcpv6_requests",
     "rs", "ra", "rs_count",
     "eap_auth_at", "auth_method", "auth_at_ms",
 ];
@@ -114,6 +114,7 @@ pub struct UserRow {
     pub dhcpv4_start_ms: Option<u64>,
     pub dhcpv4_offer_ms: Option<u64>,
     pub dhcpv4_ack_ms: Option<u64>,
+    pub dhcpv4_nak_ms: Option<u64>,
     pub dhcpv4_requests: Option<u64>,
     pub dhcpv4_start_delay_ms: Option<u64>,
     pub dhcpv4_done_delay_ms: Option<u64>,
@@ -121,6 +122,7 @@ pub struct UserRow {
     pub dhcpv6_start_ms: Option<u64>,
     pub dhcpv6_adv_ms: Option<u64>,
     pub dhcpv6_reply_ms: Option<u64>,
+    pub dhcpv6_nolease_ms: Option<u64>,
     pub dhcpv6_requests: Option<u64>,
     pub dhcpv6_start_delay_ms: Option<u64>,
     pub dhcpv6_done_delay_ms: Option<u64>,
@@ -263,10 +265,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let dhcpv4_start_ms = num_field("dhcpv4_start");
         let dhcpv4_offer_ms = num_field("dhcpv4_offer");
         let dhcpv4_ack_ms = num_field("dhcpv4_ack");
+        let dhcpv4_nak_ms = num_field("dhcpv4_nak");
         let dhcpv4_requests = num_field("dhcpv4_requests");
         let dhcpv6_start_ms = num_field("dhcpv6_start");
         let dhcpv6_adv_ms = num_field("dhcpv6_adv");
         let dhcpv6_reply_ms = num_field("dhcpv6_reply");
+        let dhcpv6_nolease_ms = num_field("dhcpv6_nolease");
         let dhcpv6_requests = num_field("dhcpv6_requests");
         let rs_ms = num_field("rs");
         let ra_ms = num_field("ra");
@@ -285,8 +289,17 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         if rs_count.unwrap_or(0) > 2 {
             trouble.push("rs_retries".to_string());
         }
+        if dhcpv4_nak_ms.is_some() {
+            trouble.push("dhcpv4_no_lease".to_string());
+        }
+        if dhcpv6_nolease_ms.is_some() {
+            trouble.push("dhcpv6_no_lease".to_string());
+        }
         if let Some(start) = dhcpv4_start_ms {
-            if dhcpv4_ack_ms.is_none() && at_ms.saturating_sub(start) > 10_000 {
+            if dhcpv4_ack_ms.is_none()
+                && dhcpv4_nak_ms.is_none()
+                && at_ms.saturating_sub(start) > 10_000
+            {
                 trouble.push("dhcpv4_timeout".to_string());
             }
         }
@@ -341,6 +354,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             dhcpv4_start_ms,
             dhcpv4_offer_ms,
             dhcpv4_ack_ms,
+            dhcpv4_nak_ms,
             dhcpv4_requests,
             dhcpv4_start_delay_ms: delay(assoc_ms, dhcpv4_start_ms),
             dhcpv4_done_delay_ms: delay(assoc_ms, dhcpv4_ack_ms),
@@ -348,6 +362,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             dhcpv6_start_ms,
             dhcpv6_adv_ms,
             dhcpv6_reply_ms,
+            dhcpv6_nolease_ms,
             dhcpv6_requests,
             dhcpv6_start_delay_ms: delay(assoc_ms, dhcpv6_start_ms),
             dhcpv6_done_delay_ms: delay(assoc_ms, dhcpv6_reply_ms),

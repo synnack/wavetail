@@ -941,6 +941,7 @@ pub(crate) fn handle_wired_frame(
                                 msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
                             match msg.msg_type {
                                 Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
+                                Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
                                 Some(5) => {
                                     crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
                                     if msg.yiaddr != [0, 0, 0, 0] {
@@ -983,7 +984,12 @@ pub(crate) fn handle_wired_frame(
                                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                                 match msg.msg_type {
                                     2 => crate::users::record_first_ts(&store, &mac_s, "dhcpv6_adv", now),
-                                    7 => crate::users::record_first_ts(&store, &mac_s, "dhcpv6_reply", now),
+                                    7 => {
+                                        crate::users::record_first_ts(&store, &mac_s, "dhcpv6_reply", now);
+                                        if msg.no_addrs_avail {
+                                            crate::users::record_first_ts(&store, &mac_s, "dhcpv6_nolease", now);
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }

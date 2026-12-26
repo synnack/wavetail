@@ -597,6 +597,25 @@ pub struct DhcpV6Message {
     pub msg_type: u8,
     pub xid: [u8; 3],
     pub client_id: Option<Vec<u8>>,
+    /// Server reported NoAddrsAvail (status code 2), top-level or inside
+    /// IA_NA/IA_PD.
+    pub no_addrs_avail: bool,
+}
+
+fn dhcpv6_status_code(opts: &[u8]) -> Option<u16> {
+    let mut off = 0usize;
+    while off + 4 <= opts.len() {
+        let code = u16::from_be_bytes([opts[off], opts[off + 1]]);
+        let len = u16::from_be_bytes([opts[off + 2], opts[off + 3]]) as usize;
+        if off + 4 + len > opts.len() {
+            break;
+        }
+        if code == 13 && len >= 2 {
+            return Some(u16::from_be_bytes([opts[off + 4], opts[off + 5]]));
+        }
+        off += 4 + len;
+    }
+    None
 }
 
 pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
@@ -620,6 +639,7 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
     let msg_type = msg[0];
     let xid = [msg[1], msg[2], msg[3]];
     let mut client_id = None;
+    let mut no_addrs_avail = false;
     let mut off = 4;
     while off + 4 <= msg.len() {
         let code = u16::from_be_bytes([msg[off], msg[off + 1]]);
@@ -627,12 +647,24 @@ pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
         if off + 4 + len > msg.len() {
             break;
         }
+        let opt = &msg[off + 4..off + 4 + len];
         if code == 1 {
-            client_id = Some(msg[off + 4..off + 4 + len].to_vec());
+            client_id = Some(opt.to_vec());
+        } else if code == 13 && len >= 2 {
+            if u16::from_be_bytes([opt[0], opt[1]]) == 2 {
+                no_addrs_avail = true;
+            }
+        } else if code == 3 || code == 25 {
+            // IA_NA / IA_PD carry nested Status Code options.
+            if let Some(st) = dhcpv6_status_code(opt) {
+                if st == 2 {
+                    no_addrs_avail = true;
+                }
+            }
         }
         off += 4 + len;
     }
-    Some(DhcpV6Message { msg_type, xid, client_id })
+    Some(DhcpV6Message { msg_type, xid, client_id, no_addrs_avail })
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +992,42 @@ mod tests {
         assert_eq!(d6.msg_type, 1);
         assert_eq!(d6.xid, [1, 2, 3]);
         assert_eq!(d6.client_id, Some(vec![0xaa, 0xbb]));
+        assert!(!d6.no_addrs_avail);
+    }
+
+    #[test]
+    fn dhcpv6_detects_no_addrs_avail_top_level_and_nested() {
+        fn frame(extra_opts: &[u8]) -> Vec<u8> {
+            let mut msg = vec![7, 0x12, 0x34, 0x56];
+            msg.extend_from_slice(&[0, 1, 0, 2, 0xaa, 0xbb]); // client-id
+            msg.extend_from_slice(extra_opts);
+            let mut f = vec![0u8; 14 + 40 + 8];
+            f[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+            let ip6 = &mut f[14..];
+            ip6[0] = 0x60;
+            ip6[6] = 17;
+            let udp6 = &mut ip6[40..];
+            udp6[0..2].copy_from_slice(&547u16.to_be_bytes());
+            udp6[2..4].copy_from_slice(&546u16.to_be_bytes());
+            let udp_len = (8 + msg.len()) as u16;
+            udp6[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            f.extend_from_slice(&msg);
+            f
+        }
+        // Top-level Status Code NoAddrsAvail.
+        let d = parse_dhcpv6(&frame(&[0, 13, 0, 2, 0, 2])).unwrap();
+        assert!(d.no_addrs_avail);
+        // Nested Status Code NoAddrsAvail inside IA_NA.
+        let mut ia = vec![0u8; 12];
+        ia.extend_from_slice(&[0, 13, 0, 2, 0, 2]);
+        let mut opts = vec![0, 3];
+        opts.extend_from_slice(&(ia.len() as u16).to_be_bytes());
+        opts.extend_from_slice(&ia);
+        let d = parse_dhcpv6(&frame(&opts)).unwrap();
+        assert!(d.no_addrs_avail);
+        // Success status does not flag no lease.
+        let d = parse_dhcpv6(&frame(&[0, 13, 0, 2, 0, 0])).unwrap();
+        assert!(!d.no_addrs_avail);
     }
 
     #[test]

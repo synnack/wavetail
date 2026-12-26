@@ -481,6 +481,79 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
 }
 
 #[test]
+fn client_dhcp_no_lease_is_flagged() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    let mac_s = "02:00:00:00:00:01";
+    set_client(&store, mac_s, "ap1", 100);
+    let base = crate::now_ms();
+    store.set_local(
+        StateKey::UserField { client: mac_s.into(), field: "assoc_at".into() },
+        serde_json::json!(base),
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac_s.into(), field: "last_seen".into() },
+        serde_json::json!(base),
+        None,
+    );
+    let mut sim = Sim::new(
+        "controller0",
+        &["controller0", "controller1"],
+        &[(100, "router0")],
+        store.clone(),
+    );
+    let ll = client_ll(1);
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+    let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
+
+    // DHCPv4: Discover -> NAK (server has no lease to offer).
+    sim.now = base + 100;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x5151));
+    sim.now = base + 200;
+    let _ = sim.router(100, &dhcpv4_frame(2, 6, mac, 0x5151));
+
+    // DHCPv6: Solicit -> Reply carrying Status Code NoAddrsAvail.
+    sim.now = base + 300;
+    let _ = sim.client(
+        "tun100",
+        100,
+        &dhcpv6_frame(1, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547),
+    );
+    sim.now = base + 400;
+    let mut rep = dhcpv6_frame(
+        7,
+        mac,
+        router_mac,
+        server_ll,
+        [0x02, 0, 0, 0, 0, 0xc0],
+        ctl_ll,
+        547,
+        546,
+    );
+    let extra = [0u8, 13, 0, 2, 0, 2];
+    let old_len = rep.len();
+    rep.extend_from_slice(&extra);
+    let new_len = (old_len - 14 - 40 + extra.len()) as u16;
+    rep[14 + 4..14 + 6].copy_from_slice(&new_len.to_be_bytes());
+    rep[14 + 40 + 4..14 + 40 + 6].copy_from_slice(&new_len.to_be_bytes());
+    let _ = sim.router(100, &rep);
+
+    let rows = crate::users::build_users(&store, base + 20_000);
+    let row = rows.iter().find(|r| r.mac == mac_s).expect("client row");
+    assert_eq!(row.dhcpv4_nak_ms, Some(base + 200));
+    assert_eq!(row.dhcpv6_nolease_ms, Some(base + 400));
+    assert!(row.trouble.contains(&"dhcpv4_no_lease".to_string()), "{:?}", row.trouble);
+    assert!(row.trouble.contains(&"dhcpv6_no_lease".to_string()), "{:?}", row.trouble);
+    assert!(!row.trouble.contains(&"dhcpv4_timeout".to_string()), "{:?}", row.trouble);
+    assert!(!row.trouble.contains(&"dhcpv6_timeout".to_string()), "{:?}", row.trouble);
+}
+
+#[test]
 fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

@@ -1861,28 +1861,11 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         .into_iter()
         .find(|u| u.mac == mac)
         .map(|u| {
-            serde_json::json!({
-                "mac": u.mac, "user": u.user, "outer_identity": u.outer_identity, "ssid": u.ssid, "band": u.band,
-                "vlan": u.vlan, "ipv4": u.ipv4, "ipv6": u.ipv6, "ap": u.ap,
-                "owner": u.owner, "suite": u.suite, "assoc_ms": u.assoc_ms,
-                "first_ipv4_ms": u.first_ipv4_ms, "first_ipv6_ms": u.first_ipv6_ms,
-                "ipv4_ms": u.ipv4_ms, "ipv6_ms": u.ipv6_ms, "last_seen_ms": u.last_seen_ms,
-                "auth_method": u.auth_method, "auth_at_ms": u.auth_at_ms,
-                "dhcpv4_start_ms": u.dhcpv4_start_ms, "dhcpv4_offer_ms": u.dhcpv4_offer_ms,
-                "dhcpv4_ack_ms": u.dhcpv4_ack_ms, "dhcpv4_requests": u.dhcpv4_requests,
-                "dhcpv4_start_delay_ms": u.dhcpv4_start_delay_ms,
-                "dhcpv4_done_delay_ms": u.dhcpv4_done_delay_ms,
-                "dhcpv4_handshake_ms": u.dhcpv4_handshake_ms,
-                "dhcpv6_start_ms": u.dhcpv6_start_ms, "dhcpv6_adv_ms": u.dhcpv6_adv_ms,
-                "dhcpv6_reply_ms": u.dhcpv6_reply_ms, "dhcpv6_requests": u.dhcpv6_requests,
-                "dhcpv6_start_delay_ms": u.dhcpv6_start_delay_ms,
-                "dhcpv6_done_delay_ms": u.dhcpv6_done_delay_ms,
-                "dhcpv6_handshake_ms": u.dhcpv6_handshake_ms,
-                "rs_ms": u.rs_ms, "ra_ms": u.ra_ms, "rs_count": u.rs_count,
-                "rs_delay_ms": u.rs_delay_ms, "ra_delay_ms": u.ra_delay_ms,
-                "rs_to_ra_ms": u.rs_to_ra_ms,
-                "auth_failures": u.auth_failures, "trouble": u.trouble,
-            })
+            let mut v = serde_json::to_value(&u).unwrap_or(serde_json::Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("tk");
+            }
+            v
         });
     let range = range_s.clamp(60, 86_400);
     let lim = limit.clamp(10, 5000);
