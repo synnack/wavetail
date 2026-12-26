@@ -162,19 +162,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         });
     }
-    // Startup: re-enable any BFD peers a previous graceful shutdown left in
-    // the runtime config (shutdown writes "peer X shutdown", which bfdd
-    // keeps until explicitly cleared or frr restarts with saved config).
-    {
-        let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
-        for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
-            if ap_ip == lan_ip { continue; }
-            let script = format!("conf t\nbfd\n peer {ap_ip}\n no shutdown\nend\n");
-            let _ = std::process::Command::new("vtysh")
-                .args(["-c", &script])
-                .status();
-        }
-    }
     let server_cfg = transport::server_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let client_cfg = transport::client_config(&cfg.cert, &cfg.key, &cfg.ca)?;
     let acceptor = TlsAcceptor::from(server_cfg);
@@ -316,6 +303,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 eprintln!("loaded {n} state records from ClickHouse; requeued {requeued} for peer push");
             }
             Err(e) => eprintln!("state load error: {e}"),
+        }
+        // After state load: re-enable any BFD peers a previous graceful
+        // shutdown left AdminDown in bfdd's runtime config.
+        {
+            let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
+            for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
+                if ap_ip == lan_ip { continue; }
+                let script = format!("conf t\nbfd\n peer {ap_ip}\n no shutdown\nend\n");
+                let _ = std::process::Command::new("vtysh")
+                    .args(["-c", &script])
+                    .status();
+            }
         }
         let flush_ms = cfg.state_flush_ms.unwrap_or(1000);
         let flush_store = store.clone();
