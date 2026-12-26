@@ -16,13 +16,13 @@ index 084d9cc..5d2046d 100644
 +MODULE_PARM_DESC(wifictl_uplink_iface,
 +		 "wifictl: raw split-MAC uplink gretap netdev (bypasses bridge)");
 +
-+char wifictl_raw_bssids[1024] = "";
++char wifictl_raw_bssids[4096] = "";
 +module_param_string(wifictl_raw_bssids, wifictl_raw_bssids,
 +		    sizeof(wifictl_raw_bssids), 0644);
 +MODULE_PARM_DESC(wifictl_raw_bssids,
 +		 "wifictl: comma-separated BSSIDs using keyless raw split-MAC forwarding");
 +
-+char wifictl_keyed_bssids[1024] = "";
++char wifictl_keyed_bssids[4096] = "";
 +module_param_string(wifictl_keyed_bssids, wifictl_keyed_bssids,
 +		    sizeof(wifictl_keyed_bssids), 0644);
 +MODULE_PARM_DESC(wifictl_keyed_bssids,
@@ -271,12 +271,12 @@ index 273f38e..aac590c 100644
 +/* Comma-separated list of BSSIDs whose protected data frames use the
 + * keyless split-MAC raw-forwarding path (all other BSSes use normal
 + * mac80211/hardware crypto). */
-+extern char wifictl_raw_bssids[1024];
++extern char wifictl_raw_bssids[4096];
 +/* Comma-separated list of controller-keyed BSSIDs: the central controller
 + * is the authenticator and owns the keys. The AP ships EAPoL and
 + * GTK-encrypted group frames raw to the controller and holds no keys.
 + * Every keyed BSSID must also be in wifictl_raw_bssids. */
-+extern char wifictl_keyed_bssids[1024];
++extern char wifictl_keyed_bssids[4096];
 +
 +static inline int wifictl_hexval(char c)
 +{

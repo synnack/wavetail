@@ -79,6 +79,10 @@
       sed -i '/"wpa_pairwise": { "type": "string" },/a\\		"wifictl_controller_keyed": { "type": "string" },' "$g"
       changed=1
     fi
+    if [ -f "$g" ] && ! grep -q '"owe_groups"' "$g"; then
+      sed -i '/"wifictl_controller_keyed": { "type": "string" },/a\\		"owe_groups": { "type": "string" },' "$g"
+      changed=1
+    fi
     if [ "$changed" = 1 ] && [ -x /etc/init.d/network ]; then
       (sleep 1; /etc/init.d/network restart) >/dev/null 2>&1 &
     fi

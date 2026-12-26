@@ -63,7 +63,7 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac);
  * group keys: under RSNA the client protects its group-addressed uplink
  * with its PTK (RA = BSSID), so group frames arrive via the station WCID
  * and the AP never sees a GTK-encrypted frame. */
-static struct { char mac[18]; char ifname[32]; } g_keyed_map[16];
+static struct { char mac[18]; char ifname[32]; } g_keyed_map[64];
 static int g_keyed_n;
 
 static bool ifname_is_keyed(const char *ifname)
@@ -77,12 +77,12 @@ static bool ifname_is_keyed(const char *ifname)
 }
 
 /* 802.11r FT-enabled BSS ifnames. */
-static char g_ft_ifnames[16][32];
+static char g_ft_ifnames[64][32];
 static int g_ft_n;
 
 /* SAE/OWE-enabled BSS ifnames (hostapd owns SAE auth / OWE DH; its PMK is
  * reported to the controller for SAE/FT-SAE/OWE key tracking and keyed BSSes). */
-static char g_sae_ifnames[16][32];
+static char g_sae_ifnames[64][32];
 static int g_sae_n;
 
 static bool ifname_is_sae(const char *ifname)
@@ -98,7 +98,7 @@ static bool ifname_is_sae(const char *ifname)
 /* BSS ifnames that use hostapd PMKSA caching (non-keyed OKC/FT or keyed FT).
  * These get on-demand PMKSA fetches from the controller when a client
  * probes/authenticates/associates before desired-state preprovisioning. */
-static char g_pmksa_ifnames[16][32];
+static char g_pmksa_ifnames[64][32];
 static int g_pmksa_n;
 struct ondemand_pmksa { char iface[32]; char mac[18]; char pmkid[33]; };
 static struct ondemand_pmksa g_ondemand_pmksa[128];
@@ -2950,7 +2950,7 @@ static void eapol_sniff_read(int fd)
 	}
 }
 
-#define MAX_EAPOL 16
+#define MAX_EAPOL 32
 struct eapol_mon {
 	int fd;
 	time_t active_until;
@@ -3151,7 +3151,7 @@ static void poll_eapol(void)
 		for (int i = 0; i < MAX_EAPOL; i++) g_eapol[i].fd = -1;
 		g_eapol_init = true;
 	}
-	char list[512] = "";
+	char list[1024] = "";
 	eapol_append_splitmac_ifaces(list, sizeof(list));
 	if (!list[0]) return;
 	char *save = NULL;
@@ -3321,19 +3321,19 @@ static int read_iface_mac(const char *ifname, char *out, size_t outlen)
 
 static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
 {
-	char desired_secs[32][64];
+	char desired_secs[64][64];
 	int ndes = 0;
-	char gre_ifnames[32][32];
+	char gre_ifnames[64][32];
 	int ngre = 0;
-	char keyed_ifnames[16][32];
+	char keyed_ifnames[64][32];
 	int nkeyed = 0;
-	char ft_ifnames[16][32];
+	char ft_ifnames[64][32];
 	int nft = 0;
-	char sae_ifnames[16][32];
+	char sae_ifnames[64][32];
 	int nsae = 0;
-	char pmksa_ifnames[16][32];
+	char pmksa_ifnames[64][32];
 	int npmksa = 0;
-	char wait_ifnames[32][32];
+	char wait_ifnames[64][32];
 	int nwait = 0;
 
 	FILE *fv = fopen("/etc/wifictl/vlans.runtime", "w");
@@ -3356,7 +3356,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	FILE *fb = fopen("/etc/wifictl/bss.runtime", "w");
 	FILE *fs = fopen("/etc/wifictl/bss.sections", "w");
 	size_t n = json_object_array_length(profiles_arr);
-	for (size_t i = 0; i < n && ndes < 32; i++) {
+	for (size_t i = 0; i < n && ndes < 64; i++) {
 		json_object *pf = json_object_array_get_idx(profiles_arr, i);
 		if (!pf || json_object_get_type(pf) != json_type_object) continue;
 		const char *sec = json_get_string(pf, "ifaces");
@@ -3386,6 +3386,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		bool client_isolation = json_get_bool_or(pf, "client_isolation", false);
 		bool ft = json_get_bool_or(pf, "ft", false);
 		bool okc = json_get_bool_or(pf, "okc", false);
+		bool hidden_ssid = json_get_bool_or(pf, "hidden_ssid", false);
+		const char *owe_transition_ifname = json_get_string(pf, "owe_transition_ifname");
 		const char *ft_md = json_get_string(pf, "mobility_domain");
 		const char *ft_r0 = json_get_string(pf, "r0kh_id");
 		if (!sec || !safe_ifaces(sec) || !ifname || !safe_ifaces(ifname) ||
@@ -3442,6 +3444,24 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
 		}
+		if (owe_transition_ifname && *owe_transition_ifname &&
+		    safe_ifaces(owe_transition_ifname)) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.owe_transition_ifname='%s'",
+				sec, owe_transition_ifname);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.owe_transition_ifname", sec);
+		}
+		(void)system(cmd);
+		if (hidden_ssid) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.ignore_broadcast_ssid='1'", sec);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.ignore_broadcast_ssid", sec);
+		}
+		(void)system(cmd);
 		if (enc_is_owe(enc)) {
 			/* Restrict OWE to group 19 (32-byte PMK) so the controller
 			 * can verify M2/M3 and derive the same PTK for keyed BSSes. */
@@ -3682,7 +3702,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	}
 	/* 48 MACs max (32 GRE + 16 keyed) * 18 chars = 864 — size for the
 	 * worst case so the strncat chains cannot overflow. */
-	char raw[1024] = "";
+	char raw[2048] = "";
 	for (int j = 0; j < ngre; j++) {
 		char mac[32];
 		if (read_iface_mac(gre_ifnames[j], mac, sizeof(mac)) == 0) {
@@ -3693,7 +3713,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	/* Controller-keyed BSSes: their MACs are a subset of the raw list
 	 * (the agent enforces keyed ⊆ raw) and feed both the mt76 keyed
 	 * param and the static MAC→ifname map used by the authorize path. */
-	char keyed[512] = "";
+	char keyed[2048] = "";
 	g_keyed_n = 0;
 	for (int j = 0; j < nkeyed; j++) {
 		char mac[32];
@@ -3743,7 +3763,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * One POST with the full list: the server replaces the whole per-AP
 	 * map, so per-BSS posts would leave only the last BSS registered. */
 	{
-		char body[1024];
+		char body[8192];
 		int off = 0;
 		off += snprintf(body + off, sizeof(body) - (size_t)off, "[");
 		for (int j = 0; j < nkeyed && off < (int)sizeof(body); j++) {

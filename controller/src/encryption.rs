@@ -13,6 +13,7 @@ pub const MODES: &[&str] = &[
     "wpa3-sae",
     "open",
     "enhanced-open",
+    "open+enhanced-open",
 ];
 
 /// Canonicalize a configured encryption token. Returns None for unknown
@@ -25,8 +26,14 @@ pub fn canonical(input: &str) -> Option<&'static str> {
         "wpa3-sae" | "sae" => Some("wpa3-sae"),
         "open" | "public" | "none" => Some("open"),
         "enhanced-open" | "owe" => Some("enhanced-open"),
+        "open+enhanced-open" => Some("open+enhanced-open"),
         _ => None,
     }
+}
+
+/// OWE transition pair: one visible open BSS plus one hidden OWE BSS.
+pub fn is_transition(enc: &str) -> bool {
+    lower(enc) == "open+enhanced-open"
 }
 
 fn lower(enc: &str) -> String {
@@ -83,7 +90,7 @@ pub fn ccmp_gcmp_pairwise(enc: &str) -> bool {
 
 /// 802.11r FT is available for PSK, SAE and enterprise, not for open/OWE.
 pub fn supports_ft(enc: &str) -> bool {
-    !is_open(enc) && !is_owe(enc)
+    !is_open(enc) && !is_owe(enc) && !is_transition(enc)
 }
 
 /// Enterprise profiles participate in controller OKC PMKSA distribution.
@@ -120,6 +127,7 @@ mod tests {
             ("none", "open"),
             ("enhanced-open", "enhanced-open"),
             ("owe", "enhanced-open"),
+            ("open+enhanced-open", "open+enhanced-open"),
         ] {
             assert_eq!(canonical(input), Some(want), "input={input}");
         }
@@ -170,5 +178,11 @@ mod tests {
             assert!(pmf_required(enc), "{enc}");
             assert!(!supports_ft(enc), "{enc}");
         }
+        assert!(is_transition("open+enhanced-open"));
+        assert!(!is_transition("enhanced-open"));
+        assert!(!is_transition("open"));
+        assert!(!supports_ft("open+enhanced-open"));
+        assert!(!is_open("open+enhanced-open"));
+        assert!(!is_owe("open+enhanced-open"));
     }
 }

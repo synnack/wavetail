@@ -2335,6 +2335,71 @@ ap "a1" {
     }
 
     #[tokio::test]
+    async fn transition_pair_routes_open_and_owe_bsses_independently() {
+        let store = StateStore::new("transition-api");
+        let keyed = br#"[
+            {"ifname":"w5v102","mac":"02:00:00:00:00:10"},
+            {"ifname":"w5v102_owe","mac":"02:00:00:00:00:20"}
+        ]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102".into() },
+            serde_json::json!({"ifaces": "wifictl_5g_102", "ifname": "w5v102",
+                               "ssid": "trans", "encryption": "open", "key": "",
+                               "owe_transition_ifname": "w5v102_owe",
+                               "transition_role": "open",
+                               "controller_keyed": true, "splitmac": true}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102_owe".into() },
+            serde_json::json!({"ifaces": "wifictl_5g_102_owe", "ifname": "w5v102_owe",
+                               "ssid": "transOWE", "encryption": "enhanced-open", "key": "",
+                               "owe_transition_ifname": "w5v102",
+                               "transition_role": "owe", "hidden_ssid": true,
+                               "controller_keyed": true, "splitmac": true}),
+            None,
+        );
+        let _ = crate::dataplane::take_test_raw_frames();
+        let open_assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:01", "vlan": 102, "band": "5g",
+            "iface": "w5v102", "authorized": false, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", open_assoc.as_bytes(), false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "visible open BSS has no M1: {json}");
+        let open = crate::splitmac::lookup_open(&store, "02:00:00:00:00:01", crate::now_ms())
+            .expect("visible open marker");
+        assert_eq!(open.bssid, [0x02, 0, 0, 0, 0, 0x10]);
+
+        let owe_assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:02", "vlan": 102, "band": "5g",
+            "iface": "w5v102_owe", "authorized": false, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", owe_assoc.as_bytes(), false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "hidden OWE BSS waits for PMK: {json}");
+        assert!(crate::splitmac::lookup_open(&store, "02:00:00:00:00:02", crate::now_ms()).is_none());
+        let body = serde_json::json!({
+            "mac": "02:00:00:00:00:02",
+            "iface": "w5v102_owe",
+            "xxkey": "77".repeat(32),
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/xxkey", body.as_bytes(), false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "hidden OWE BSS starts M1 after PMK: {json}");
+        let frames = crate::dataplane::take_test_raw_frames();
+        assert_eq!(frames.len(), 1, "one OWE M1 injected for hidden BSS");
+        let ek = crate::ptk::EapolKey::parse(&frames[0][32..]).unwrap();
+        assert_eq!(&frames[0][10..16], &[0x02, 0, 0, 0, 0, 0x20], "M1 from hidden BSSID");
+        assert_eq!((ek.key_info & 7) as u8, 0);
+    }
+
+    #[tokio::test]
     async fn desired_includes_only_vlans_used_by_ap_profiles() {
         let store = StateStore::new("ctl");
         store.set_local(

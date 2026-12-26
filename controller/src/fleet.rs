@@ -203,6 +203,10 @@ pub struct Binding {
     pub airtime_fairness: Option<bool>,
     pub beacon_interval: Option<u32>,
     pub dtim_period: Option<u32>,
+    /// True for the hidden OWE half of an open+enhanced-open transition pair.
+    pub hidden_ssid: bool,
+    /// Companion BSS ifname for OWE transition mode (both directions).
+    pub owe_transition_ifname: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -394,7 +398,7 @@ pub fn resolve_ap(
                 .ssid_profiles
                 .get(profile_name)
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
-            if profile_cfg.vlan.is_none() {
+            if profile_cfg.vlan.is_none() && !crate::encryption::is_transition(&profile_cfg.encryption) {
                 let iface = format!("default_radio{}", radio_idx);
                 bindings.push(Binding {
                     iface,
@@ -415,6 +419,8 @@ pub fn resolve_ap(
                     airtime_fairness,
                     beacon_interval,
                     dtim_period,
+                    hidden_ssid: false,
+                    owe_transition_ifname: None,
                 });
                 continue;
             }
@@ -424,11 +430,19 @@ pub fn resolve_ap(
                 .ssid_profiles
                 .get(profile_name)
                 .ok_or_else(|| format!("ap '{}': radio '{band}' references unknown ssid-profile '{profile_name}'", ap.name))?;
-            let vlan = profile_cfg.vlan.ok_or_else(|| {
-                format!("ssid-profile '{profile_name}': vlan is required when multiple SSIDs share a radio")
-            })?;
-            let base_ifname = format!("w{}v{}", band_short, vlan);
-            let base_iface = format!("wifictl_{}_{}", band_tag, vlan);
+            let is_transition = crate::encryption::is_transition(&profile_cfg.encryption);
+            let (base_ifname, base_iface) = if let Some(vlan) = profile_cfg.vlan {
+                (format!("w{}v{}", band_short, vlan), format!("wifictl_{}_{}", band_tag, vlan))
+            } else if is_transition {
+                (
+                    format!("w{}v0", band_short),
+                    format!("default_radio{}", radio_idx),
+                )
+            } else {
+                return Err(format!(
+                    "ssid-profile '{profile_name}': vlan is required when multiple SSIDs share a radio"
+                ));
+            };
             let mut suffix = 0u32;
             let (ifname, iface) = loop {
                 let (candidate_ifname, candidate_iface) = if suffix == 0 {
@@ -447,11 +461,37 @@ pub fn resolve_ap(
                 }
                 suffix += 1;
             };
+            let (hidden_ifname, hidden_iface, hidden_transition) = if is_transition {
+                let base_hidden_ifname = format!("{ifname}_owe");
+                let base_hidden_iface = format!("{iface}_owe");
+                let mut hsuffix = 0u32;
+                loop {
+                    let (candidate_ifname, candidate_iface) = if hsuffix == 0 {
+                        (base_hidden_ifname.clone(), base_hidden_iface.clone())
+                    } else {
+                        (
+                            format!("{base_hidden_ifname}_{hsuffix}"),
+                            format!("{base_hidden_iface}_{hsuffix}"),
+                        )
+                    };
+                    if !bindings
+                        .iter()
+                        .any(|b| b.iface == candidate_iface || b.ifname.as_deref() == Some(candidate_ifname.as_str()))
+                        && candidate_iface != iface
+                        && candidate_ifname != ifname
+                    {
+                        break (Some(candidate_ifname), Some(candidate_iface), true);
+                    }
+                    hsuffix += 1;
+                }
+            } else {
+                (None, None, false)
+            };
             bindings.push(Binding {
                 iface,
                 profile: profile_name.clone(),
                 device: Some(uci_device.clone()),
-                ifname: Some(ifname),
+                ifname: Some(ifname.clone()),
                 band: Some(band.clone()),
                 bss_index: Some(idx as u32),
                 htmode: htmode.clone(),
@@ -466,7 +506,35 @@ pub fn resolve_ap(
                 airtime_fairness,
                 beacon_interval,
                 dtim_period,
+                hidden_ssid: false,
+                owe_transition_ifname: hidden_ifname.clone(),
             });
+            if hidden_transition {
+                let hidden_ifname = hidden_ifname.expect("transition hidden ifname");
+                let hidden_iface = hidden_iface.expect("transition hidden iface");
+                bindings.push(Binding {
+                    iface: hidden_iface,
+                    profile: profile_name.clone(),
+                    device: Some(uci_device.clone()),
+                    ifname: Some(hidden_ifname),
+                    band: Some(band.clone()),
+                    bss_index: Some(idx as u32),
+                    htmode: htmode.clone(),
+                    txpower,
+                    channel,
+                    min_rate,
+                    basic_rate,
+                    channel_width,
+                    allowed_channels: allowed_channels.clone(),
+                    ofdma,
+                    mu_mimo,
+                    airtime_fairness,
+                    beacon_interval,
+                    dtim_period,
+                    hidden_ssid: true,
+                    owe_transition_ifname: Some(ifname),
+                });
+            }
         }
     }
 
@@ -1795,10 +1863,32 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 ));
             };
             let mut p = serde_json::Map::new();
+            let is_transition = crate::encryption::is_transition(&profile_cfg.encryption);
+            let effective_encryption: &str = if binding.hidden_ssid {
+                "enhanced-open"
+            } else if is_transition {
+                "open"
+            } else {
+                profile_cfg.encryption.as_str()
+            };
+            let effective_ssid = if binding.hidden_ssid {
+                format!("{}OWE", profile_cfg.ssid)
+            } else {
+                profile_cfg.ssid.clone()
+            };
             p.insert("ifaces".into(), serde_json::json!(binding.iface));
             p.insert("profile_name".into(), serde_json::json!(binding.profile));
-            p.insert("ssid".into(), serde_json::json!(profile_cfg.ssid));
-            p.insert("encryption".into(), serde_json::json!(profile_cfg.encryption));
+            p.insert("ssid".into(), serde_json::json!(effective_ssid));
+            p.insert("encryption".into(), serde_json::json!(effective_encryption));
+            if let Some(companion) = &binding.owe_transition_ifname {
+                p.insert("owe_transition_ifname".into(), serde_json::json!(companion));
+            }
+            if binding.hidden_ssid {
+                p.insert("hidden_ssid".into(), serde_json::json!(true));
+                p.insert("transition_role".into(), serde_json::json!("owe"));
+            } else if is_transition {
+                p.insert("transition_role".into(), serde_json::json!("open"));
+            }
             let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local-breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
             if let Some(vid) = profile_cfg.vlan {
                 let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: ssid-profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
@@ -1821,7 +1911,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if effective_mode == "gre-raw-crypted" {
                 p.insert("controller_keyed".into(), serde_json::json!(true));
             }
-            if profile_cfg.ft && crate::encryption::supports_ft(&profile_cfg.encryption) {
+            if profile_cfg.ft && crate::encryption::supports_ft(effective_encryption) {
                 p.insert("ft".into(), serde_json::json!(true));
             }
             if profile_cfg.okc || profile_cfg.ft {
@@ -1832,9 +1922,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             if let Some(band) = &binding.band { p.insert("band".into(), serde_json::json!(band)); }
             if let Some(idx) = binding.bss_index { p.insert("bss_index".into(), serde_json::json!(idx)); }
             if !binding.allowed_channels.is_empty() { p.insert("allowed_channels".into(), serde_json::json!(binding.allowed_channels)); }
-            // Always emit key (empty string for enterprise profiles) so
+            // Always emit key (empty string for enterprise/open profiles) so
             // consumers that require the field do not skip the profile.
-            p.insert("key".into(), serde_json::json!(profile_cfg.key));
+            let effective_key = if is_transition { "" } else { profile_cfg.key.as_str() };
+            p.insert("key".into(), serde_json::json!(effective_key));
             if !profile_cfg.radius_server.is_empty() {
                 p.insert("radius_server".into(), serde_json::json!(profile_cfg.radius_server));
                 p.insert("radius_secret".into(), serde_json::json!(profile_cfg.radius_secret));
@@ -3304,5 +3395,97 @@ ssid-profiles {{
             let err = crate::config::validate_fleet(&fleet).unwrap_err();
             assert!(err.contains("unknown encryption"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn transition_mode_resolves_open_and_hidden_owe_pair() {
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 102 {
+        tunnel-mode "gre-raw-crypted"
+    }
+}
+ssid-profiles {
+    ssid-profile "trans" {
+        ssid "trans"
+        encryption "open+enhanced-open"
+        vlan 102
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "trans"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.ssid_profiles["trans"].encryption, "open+enhanced-open");
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("open+enhanced-open"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.ssid_profiles["trans"].encryption, "open+enhanced-open");
+
+        let store = Arc::new(StateStore::new("test"));
+        store.set_local(
+            StateKey::UserField { client: "ap:test-ap".into(), field: "ap_info".into() },
+            serde_json::json!({"radios":[{"phy":"phy0","band":"2g"},{"phy":"phy1","band":"5g"}]}),
+            None,
+        );
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let get = |field: &str| {
+            store
+                .get(
+                    &StateKey::UserField { client: "ap:test-ap".into(), field: field.into() },
+                    now,
+                )
+                .unwrap_or_else(|| panic!("missing {field}"))
+        };
+        let open = get("profile:wifictl_5g_102");
+        assert_eq!(open["ifname"], "w5v102");
+        assert_eq!(open["ssid"], "trans");
+        assert_eq!(open["encryption"], "open");
+        assert_eq!(open["owe_transition_ifname"], "w5v102_owe");
+        assert_eq!(open["transition_role"], "open");
+        assert!(open.get("hidden_ssid").is_none());
+        assert_eq!(open["controller_keyed"], true);
+        assert_eq!(open["splitmac"], true);
+        assert!(open.get("ft").is_none());
+
+        let owe = get("profile:wifictl_5g_102_owe");
+        assert_eq!(owe["ifname"], "w5v102_owe");
+        assert_eq!(owe["ssid"], "transOWE");
+        assert_eq!(owe["encryption"], "enhanced-open");
+        assert_eq!(owe["owe_transition_ifname"], "w5v102");
+        assert_eq!(owe["hidden_ssid"], true);
+        assert_eq!(owe["transition_role"], "owe");
+        assert_eq!(owe["controller_keyed"], true);
+        assert_eq!(owe["splitmac"], true);
+        assert!(owe.get("ft").is_none());
+    }
+
+    #[test]
+    fn transition_mode_rejects_overlong_hidden_ssid() {
+        let kdl = r#"site "lab" {
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "012345678901234567890123456789"
+        encryption "open+enhanced-open"
+        tunnel-mode "vxlan"
+    }
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        let err = crate::config::validate_fleet(&fleet).unwrap_err();
+        assert!(err.contains("at most 29 bytes"), "{err}");
     }
 }

@@ -277,6 +277,13 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 crate::encryption::MODES.join(", ")
             ));
         }
+        if crate::encryption::is_transition(&profile.encryption)
+            && profile.ssid.as_bytes().len() > 29
+        {
+            return Err(format!(
+                "ssid-profile '{name}': open+enhanced-open adds 'OWE' to the hidden SSID; base SSID must be at most 29 bytes"
+            ));
+        }
         if !allowed_modes.contains(&profile.tunnel_mode.as_str()) {
             return Err(format!("ssid-profile '{name}': unknown tunnel_mode '{}'", profile.tunnel_mode));
         }

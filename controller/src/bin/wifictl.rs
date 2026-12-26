@@ -137,7 +137,7 @@ const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 const TUNNEL_MODES: &[&str] = &["gre-raw-crypted", "gre-decrypted", "vxlan", "local-breakout"];
 const ENCRYPTION_MODES: &[&str] = &[
     "wpa2-psk", "wpa2-enterprise", "wpa3-enterprise", "wpa3-sae",
-    "open", "enhanced-open",
+    "open", "enhanced-open", "open+enhanced-open",
 ];
 const UI_ROLES: &[&str] = &["viewer", "operator", "admin"];
 const API_KEY_ROLES: &[&str] = &["viewer", "operator"];
@@ -401,7 +401,8 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
             "wpa3-enterprise" => "WPA3-Enterprise (802.1X, CCMP/GCMP, PMF required)",
             "wpa3-sae" => "WPA3-Personal / SAE (CCMP/GCMP, PMF required)",
             "open" => "Open / unencrypted (no WPA/RSN)",
-            "enhanced-open" => "Enhanced Open / OWE (encrypted public network, PMF required)",
+            "enhanced-open" => "Enhanced Open / OWE (Blind, anonymous encryption; everyone can spoof)",
+            "open+enhanced-open" => "Open + Enhanced Open (OWE transition): visible open BSS plus hidden OWE BSS; doubles the beacons per radio",
             _ => "Wireless encryption mode",
         },
         "role" => match opt {
@@ -761,7 +762,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "ssid" => "SSID profile reference or SSID value",
-            "encryption" => "Wireless encryption mode (wpa2-psk, wpa2-enterprise, wpa3-enterprise, wpa3-sae, open, enhanced-open)",
+            "encryption" => "Wireless encryption mode (wpa2-psk, wpa2-enterprise, wpa3-enterprise, wpa3-sae, open, enhanced-open, open+enhanced-open); open+enhanced-open doubles beacons per radio",
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
@@ -2538,10 +2539,13 @@ ap "ap1" {
                 && h.contains("wpa3-enterprise")
                 && h.contains("wpa3-sae")
                 && h.contains("open")
-                && h.contains("enhanced-open"),
+                && h.contains("enhanced-open")
+                && h.contains("open+enhanced-open"),
             "{h}"
         );
         assert!(h.contains("OWE") && h.contains("unencrypted"), "{h}");
+        assert!(h.contains("Blind, anonymous encryption") && h.contains("everyone can spoof"), "{h}");
+        assert!(h.contains("doubles the beacons per radio"), "{h}");
         let h = help_text("set vlan 100 subnet", &ctx);
         assert!(h.contains("Value for 'subnet'") && h.contains("VLAN subnet CIDR") && !h.contains("No further options"), "{h}");
     }
