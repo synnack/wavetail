@@ -552,8 +552,8 @@ async function loadOverview() {
     if (!issues.length) {
       $('ov-issues').replaceChildren(mk('span', { class: 'ok' }, 'No issues detected.'));
     } else {
-      table($('ov-issues'), ['Severity','Type','Subject','Message','Since'], issues.map(i => [
-        i.severity, i.kind, i.subject || '-', i.message || '-', i.since_ms ? new Date(i.since_ms).toISOString() : '-'
+      table($('ov-issues'), ['Severity','Type','Users','Subject','Message','Since'], issues.map(i => [
+        i.severity, i.kind, i.impact ?? 0, i.subject || '-', i.message || '-', i.since_ms ? new Date(i.since_ms).toISOString() : '-'
       ]), null, {sortable:true, defaultSort:0});
     }
     donut($('chart-ap-status'), d.ap_status_pie);

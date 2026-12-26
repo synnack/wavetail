@@ -10,14 +10,28 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Issue {
-    /// "critical", "warning", or "info".
+    /// "critical", "warning", or "info" (weighted by active users impacted).
     pub severity: String,
     /// Stable machine-readable category.
     pub kind: String,
     /// Affected object (AP, switch, VLAN, client MAC, controller, ...).
     pub subject: String,
     pub message: String,
+    /// Number of active clients impacted by this problem.
+    pub impact: usize,
     pub since_ms: Option<u64>,
+}
+
+/// Weight severity by the number of active clients affected: warnings
+/// affecting 10+ clients escalate to critical, and issues with the same
+/// severity are ordered by impact count.
+fn weighted_severity(base: &str, impact: usize) -> &'static str {
+    match base {
+        "critical" => "critical",
+        "warning" if impact >= 10 => "critical",
+        "warning" => "warning",
+        _ => "info",
+    }
 }
 
 fn severity_rank(s: &str) -> u8 {
@@ -30,17 +44,19 @@ fn severity_rank(s: &str) -> u8 {
 
 fn push_issue(
     out: &mut Vec<Issue>,
-    severity: &str,
+    base_severity: &str,
+    impact: usize,
     kind: &str,
     subject: impl Into<String>,
     message: impl Into<String>,
     since_ms: Option<u64>,
 ) {
     out.push(Issue {
-        severity: severity.to_string(),
+        severity: weighted_severity(base_severity, impact).to_string(),
         kind: kind.to_string(),
         subject: subject.into(),
         message: message.into(),
+        impact,
         since_ms,
     });
 }
@@ -58,6 +74,19 @@ fn client_flag_severity(flag: &str) -> &'static str {
 pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     let mut out = Vec::new();
     let snap = store.snapshot(at);
+    // Active client counts by AP and VLAN drive impact-weighted severity.
+    let users = crate::users::build_users(store, at);
+    let total_clients = users.len();
+    let mut clients_by_ap: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut clients_by_vlan: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for u in &users {
+        if let Some(ap) = &u.ap {
+            *clients_by_ap.entry(ap.clone()).or_default() += 1;
+        }
+        if let Some(vlan) = u.vlan {
+            *clients_by_vlan.entry(vlan).or_default() += 1;
+        }
+    }
 
     // Controller uplink health.
     for u in &snap {
@@ -67,6 +96,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     push_issue(
                         &mut out,
                         "critical",
+                        total_clients,
                         "controller_uplink_down",
                         cid.to_string(),
                         format!("Controller {cid} uplink health check is failing"),
@@ -81,29 +111,35 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     for sw in crate::ops::switch_rows(store, at) {
         let label = sw.name.clone().or_else(|| sw.mgmt_ip.clone()).unwrap_or_else(|| sw.id.clone());
         if sw.status == "down" {
+            let impact: usize = sw.aps.iter().map(|a| clients_by_ap.get(a).copied().unwrap_or(0)).sum();
             push_issue(
                 &mut out,
                 "critical",
+                impact,
                 "switch_down",
                 sw.id.clone(),
                 format!(
-                    "Switch {label} appears down: all {} APs ({}) missed heartbeats",
+                    "Switch {label} appears down: all {} APs ({}) missed heartbeats; {} clients affected",
                     sw.aps.len(),
-                    sw.aps.join(", ")
+                    sw.aps.join(", "),
+                    impact
                 ),
                 sw.last_seen_ms,
             );
         } else if sw.status == "warning" {
+            let impact: usize = sw.down_aps.iter().map(|a| clients_by_ap.get(a).copied().unwrap_or(0)).sum();
             push_issue(
                 &mut out,
                 "warning",
+                impact,
                 "switch_aps_down",
                 sw.id.clone(),
                 format!(
-                    "Switch {label}: {} of {} APs down ({})",
+                    "Switch {label}: {} of {} APs down ({}); {} clients affected",
                     sw.down_aps.len(),
                     sw.aps.len(),
-                    sw.down_aps.join(", ")
+                    sw.down_aps.join(", "),
+                    impact
                 ),
                 sw.last_seen_ms,
             );
@@ -145,6 +181,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                 push_issue(
                     &mut out,
                     "critical",
+                    clients_by_ap.get(&ap.name).copied().unwrap_or(0),
                     "ap_unreachable",
                     ap.name.clone(),
                     format!("AP {} has not contacted the controller for {}s", ap.name, at.saturating_sub(t) / 1000),
@@ -155,6 +192,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
             push_issue(
                 &mut out,
                 "warning",
+                0,
                 "ap_offline",
                 ap.name.clone(),
                 format!("AP {} has no endpoint and no associated clients", ap.name),
@@ -165,6 +203,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
             push_issue(
                 &mut out,
                 "warning",
+                clients_by_ap.get(&ap.name).copied().unwrap_or(0),
                 "ap_bfd_down",
                 ap.name.clone(),
                 format!("AP {} reports a down BFD session to a controller", ap.name),
@@ -175,6 +214,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
             push_issue(
                 &mut out,
                 "critical",
+                clients_by_ap.get(&ap.name).copied().unwrap_or(0),
                 "ap_link_down",
                 ap.name.clone(),
                 format!("AP {} Ethernet uplink carrier is down", ap.name),
@@ -188,6 +228,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                 push_issue(
                     &mut out,
                     "warning",
+                    clients_by_ap.get(&ap.name).copied().unwrap_or(0),
                     "ap_mtu_degraded",
                     ap.name.clone(),
                     format!(
@@ -212,12 +253,18 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                                 let detail = val.get("detail").and_then(|v| v.as_str()).unwrap_or("failed");
                                 let source = val.get("source").and_then(|v| v.as_str()).unwrap_or("unknown");
                                 let sev = if probe == "dhcp" { "critical" } else { "warning" };
+                                let impact = vid
+                                    .parse::<u32>()
+                                    .ok()
+                                    .and_then(|v| clients_by_vlan.get(&v).copied())
+                                    .unwrap_or(0);
                                 push_issue(
                                     &mut out,
                                     sev,
+                                    impact,
                                     "vlan_probe_failed",
                                     format!("vlan {vid}"),
-                                    format!("VLAN {vid} {probe} probe failed via {source}: {detail}"),
+                                    format!("VLAN {vid} {probe} probe failed via {source}: {detail}; {} clients affected", impact),
                                     val.get("at_ms").and_then(|v| v.as_u64()),
                                 );
                             }
@@ -231,6 +278,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     push_issue(
                         &mut out,
                         "warning",
+                        total_clients,
                         "internet_probe_failed",
                         domain.to_string(),
                         format!("Internet check to {domain}:443 failed: {detail}"),
@@ -242,7 +290,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     }
 
     // Client trouble flags (one issue per client, worst severity wins).
-    for u in crate::users::build_users(store, at) {
+    for u in users {
         if u.trouble.is_empty() { continue; }
         let severity = u
             .trouble
@@ -254,12 +302,13 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
         if let Some(ap) = &u.ap { msg.push_str(&format!(" (AP {ap})")); }
         if let Some(ssid) = &u.ssid { msg.push_str(&format!(" SSID {ssid}")); }
         if let Some(user) = &u.user { msg.push_str(&format!(" user {user}")); }
-        push_issue(&mut out, severity, "client_trouble", u.mac.clone(), msg, None);
+        push_issue(&mut out, severity, 1, "client_trouble", u.mac.clone(), msg, None);
     }
 
     out.sort_by(|a, b| {
         severity_rank(&a.severity)
             .cmp(&severity_rank(&b.severity))
+            .then_with(|| b.impact.cmp(&a.impact))
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.subject.cmp(&b.subject))
     });
@@ -301,7 +350,29 @@ mod tests {
         assert!(issues[first_warning..].iter().all(|i| i.severity != "critical"), "{issues:?}");
         assert!(issues.iter().any(|i| i.kind == "controller_uplink_down"), "{issues:?}");
         assert!(issues.iter().any(|i| i.kind == "vlan_probe_failed" && i.subject == "vlan 5"), "{issues:?}");
-        assert!(issues.iter().any(|i| i.kind == "client_trouble" && i.subject == mac), "{issues:?}");
+        assert!(issues.iter().any(|i| i.kind == "client_trouble" && i.subject == mac && i.impact == 1), "{issues:?}");
         assert!(issues.iter().any(|i| i.kind == "internet_probe_failed"), "{issues:?}");
+
+        // Impact weighting: a warning affecting 10+ clients escalates to
+        // critical and same-severity issues sort by impact descending.
+        let s2 = StateStore::new("issues-impact");
+        put(&s2, "vlan:5", "probe", json!({
+            "at_ms": now,
+            "dns": {"ok": false, "source": "ap:ap1", "detail": "dns failed", "at_ms": now},
+        }));
+        for i in 0..10 {
+            let mac = format!("02:00:00:00:01:{i:02x}");
+            put(&s2, &mac, "ap", json!("ap1"));
+            put(&s2, &mac, "radius_session", json!({"vlan": 5}));
+            put(&s2, &mac, "last_seen", json!(now));
+            put(&s2, &mac, "assoc_at", json!(now - 20_000));
+            put(&s2, &mac, "dhcpv4_start", json!(now - 19_000));
+        }
+        let issues = collect_issues(&s2, now);
+        let dns = issues.iter().find(|i| i.kind == "vlan_probe_failed").unwrap();
+        assert_eq!(dns.impact, 10);
+        assert_eq!(dns.severity, "critical", "{issues:?}");
+        let client_issues: Vec<&Issue> = issues.iter().filter(|i| i.kind == "client_trouble").collect();
+        assert_eq!(client_issues.len(), 10);
     }
 }
