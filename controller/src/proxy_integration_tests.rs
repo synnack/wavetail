@@ -938,3 +938,75 @@ fn unknown_broadcast_and_multicast_are_not_proxied() {
         assert!(sim.router(100, &f).is_empty(), "wired BUM must not be answered");
     }
 }
+
+#[test]
+fn graceful_shutdown_window_peer_answers_before_bfd_flips() {
+    // Ordered controller shutdown: (1) uplink flip unhealthy — the dying
+    // controller's proxy stops and the peer's must start in the same sync
+    // tick; BFD is STILL UP here, so attachment has not moved yet. (2) the
+    // later BFD AdminDown only moves attachment; the proxy handover must
+    // already be complete. No packet may fall between the two.
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100); // owner controller0
+    set_uplink(&store, "controller0", true);
+    set_uplink(&store, "controller1", true);
+    set_bfd(&store, "ap1", "controller0", true);
+    set_bfd(&store, "ap1", "controller1", true);
+    let mut c0 = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mut c1 = Sim::new("controller1", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let mac1 = mac_bytes("02:00:00:00:00:01");
+    let ll1 = client_ll(1);
+    let router_mac = [0x02, 0, 0, 0, 0, 0xfe];
+    let ra = ra_frame(router_mac, true);
+    let _ = c0.router(100, &ra);
+    let discover = dhcpv4_frame(1, 1, mac1, 0x1001);
+    let rs = rs_frame(mac1, ll1);
+    c1.sync();
+
+    // Baseline: healthy owner answers, peer does not.
+    assert_eq!(one(&c0.client("tun100", 100, &discover), "router0"), discover);
+    assert!(c1.client("tun100", 100, &discover).is_empty());
+
+    // Step 1: uplink flip only (BFD still up). Both engines must see the
+    // new health in the same generation: the dying owner stops answering
+    // and the peer takes over without any window where neither answers.
+    set_uplink(&store, "controller0", false);
+    c0.sync();
+    c1.sync();
+    assert!(c0.client("tun100", 100, &discover).is_empty(), "dying owner must stop answering");
+    assert_eq!(
+        one(&c1.client("tun100", 100, &discover), "router0"),
+        discover,
+        "peer must answer during the shutdown window (BFD still up)"
+    );
+    assert_eq!(one(&c1.client("tun100", 100, &rs), "tun100")[0..6], mac1, "peer answers RS in the window");
+
+    // Step 3: BFD AdminDown moves attachment. Proxy behaviour must be
+    // identical before and after — the handover already happened.
+    set_bfd(&store, "ap1", "controller0", false);
+    c0.sync();
+    c1.sync();
+    assert!(c0.client("tun100", 100, &discover).is_empty());
+    assert_eq!(one(&c1.client("tun100", 100, &discover), "router0"), discover, "peer keeps answering after BFD down");
+
+    // EVPN plan view: in the shutdown window (uplink down, BFD up) the
+    // route is still attached to controller0 but forwarding is via the
+    // peer; after BFD down the attachment moves and the old owner withdraws.
+    set_bfd(&store, "ap1", "controller0", true);
+    let plan_window = crate::evpn::plan_from_store(&store, "controller0", 0, &[]);
+    set_bfd(&store, "ap1", "controller0", false);
+    let plan_after = crate::evpn::plan_from_store(&store, "controller0", 0, &[]);
+    let peer_plan = crate::evpn::plan_from_store(&store, "controller1", 0, &[]);
+    assert_eq!(plan_window.decisions["02:00:00:00:00:01"], "forward_via:controller1",
+        "unhealthy owner forwards via peer while BFD still up");
+    // After handoff the attachment is the peer, so the old owner's plan
+    // shows the decision from the new attachment's perspective ("local")
+    // plus the MAC in withdraw; the peer owns the route.
+    assert_eq!(plan_after.decisions["02:00:00:00:00:01"], "local",
+        "decision reflects the new attachment's context after handoff");
+    assert!(plan_after.withdraw.contains(&"02:00:00:00:00:01".to_string()),
+        "old owner must withdraw the route once attachment moved");
+    assert_eq!(peer_plan.routes.len(), 1, "peer owns the route after handoff");
+}

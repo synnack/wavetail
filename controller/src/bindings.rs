@@ -333,6 +333,25 @@ fn clickhouse_memory_is_tuned_for_small_fleet() {
 }
 
 #[test]
+fn agent_shutdown_sends_bfd_admindown_and_clears_l2tun_peers() {
+    // Graceful stop must not leave stale Up sessions: on SIGTERM the agent
+    // marks every BFD session AdminDown, sends the AdminDown packet, and
+    // flips l2tun peers inactive so controllers rehash clients instantly.
+    let src = include_str!("../../ap/agent/src/agent.c");
+    assert!(src.contains("sigaction(SIGTERM"), "SIGTERM handler missing");
+    assert!(src.contains("sigaction(SIGINT"), "SIGINT handler missing");
+    assert!(src.contains("bfd_send_admin_down(&g_bfd[i])"), "AdminDown fan-out missing");
+    assert!(src.contains("l2tun_peers_admin_down();"), "l2tun peer clear missing");
+    // AdminDown packet: Final bit (0x10) + state AdminDown (0<<6), detect
+    // mult 0 — receivers treat it as intentional departure, not failure.
+    let admin = src.rfind("static void bfd_send_admin_down").expect("fn present");
+    let body = &src[admin..admin + 800];
+    assert!(body.contains("(BFD_STATE_ADMIN_DOWN << 6) | 0x10"), "Final+AdminDown flags missing");
+    assert!(body.contains("pkt[2] = 0;"), "detect mult must be 0 for AdminDown");
+    assert!(src.contains("uloop_end();"), "shutdown must exit the uloop loop");
+}
+
+    #[test]
 fn agent_sniffs_eapol_on_multiple_radios() {
     // Split-MAC needs TKs for both 2G and 5G clients; the agent must derive
     // the EAPoL monitor interfaces from the desired-state BSS table and create
