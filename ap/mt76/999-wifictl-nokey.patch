@@ -33,7 +33,7 @@ index 084d9cc..5d2046d 100644
  #define CHAN2G(_idx, _freq) {			\
  	.band = NL80211_BAND_2GHZ,		\
  	.center_freq = (_freq),			\
-@@ -1511,22 +1533,190 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
+@@ -1511,22 +1533,205 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
  	ieee80211_sta_ps_transition(sta, ps);
  }
  

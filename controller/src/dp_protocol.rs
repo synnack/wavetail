@@ -95,7 +95,8 @@ struct SockFprog {
 }
 
 const BPF_LD: u16 = 0x00;
-const BPF_LDX: u16 = 0x01;
+const BPF_MISC: u16 = 0x07;
+const BPF_TAX: u16 = 0x00;
 const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
 const BPF_RET: u16 = 0x06;
@@ -158,15 +159,20 @@ pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
     set_label!("tod_s");
     // addr2 at raw offset 10..15 => Ethernet 24..29
     emit_i!(BPF_LD | BPF_B | BPF_ABS, 24);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 25);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 25);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 26);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 26);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 27);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 27);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 28);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 28);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 29);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 29);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
     emit_ja!("finish");
 
@@ -176,15 +182,20 @@ pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
     set_label!("from_ds");
     // addr1 at raw offset 4..9 => Ethernet 18..23
     emit_i!(BPF_LD | BPF_B | BPF_ABS, 18);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 19);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 19);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 20);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 20);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 21);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 21);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 22);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 22);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
-    emit_i!(BPF_LDX | BPF_B | BPF_ABS, 23);
+    emit_i!(BPF_MISC | BPF_TAX, 0);
+    emit_i!(BPF_LD | BPF_B | BPF_ABS, 23);
     emit_i!(BPF_ALU | BPF_XOR | BPF_X, 0);
     emit_ja!("finish");
 
@@ -326,11 +337,11 @@ mod tests {
                         a = f.k;
                     }
                 }
-                BPF_LDX => {
-                    if f.code & 0xe0 == BPF_ABS {
-                        x = packet.get(f.k as usize).copied().unwrap_or(0) as u32;
+                BPF_MISC => {
+                    if f.code & 0x80 == 0 {
+                        x = a;
                     } else {
-                        x = f.k;
+                        a = x;
                     }
                 }
                 BPF_ALU => match f.code & 0xf0 {
