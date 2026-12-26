@@ -350,22 +350,23 @@ static void test_keys(void)
 	for (int i = 0; i < SIM_MAX_CLIENTS && !dup; i++)
 		for (int j = i + 1; j < SIM_MAX_CLIENTS; j++)
 			if (!memcmp(big[i].mac, big[j].mac, 6)) { dup = 1; break; }
-	CHECK(!dup, "256 clients of one BSS all unique");
+	CHECK(!dup, "SIM_MAX_CLIENTS clients of one BSS all unique");
 	CHECK(big[255].mac[4] == 0 && big[255].mac[5] == 255, "16-bit MAC suffix in network order");
 	CHECK(sim_client_init(&c, BSSID, 0, SIM_SUITE_PSK2, PASS, SSID, BSSID) &&
 	      c.mac[5] == 2, "MAC range skips the AP");
 	const uint8_t end[6] = {2,3,4,5,255,255};
-	int seen_even[1024] = {0};
-	for (int i = 0; i < 256; i++) {
+	int seen_even[2048] = {0};
+	for (int i = 0; i < SIM_MAX_CLIENTS; i++) {
 		int sfx = sim_mac_suffix_even(i);
-		CHECK(sfx >= 0 && sfx < 1024 && !seen_even[sfx],
+		CHECK(sfx >= 0 && sfx < 2048 && !seen_even[sfx],
 		      "even-parity suffix unique and bounded");
 		seen_even[sfx] = 1;
 		CHECK(((sfx >> 8) & 1) == 0 && (sfx & 1) == 0,
 		      "even-parity suffix keeps both byte LSBs clear");
 	}
 	CHECK(sim_mac_suffix_even(0) == 0 && sim_mac_suffix_even(127) == 254 &&
-	      sim_mac_suffix_even(128) == 512 && sim_mac_suffix_even(255) == 766,
+	      sim_mac_suffix_even(128) == 512 && sim_mac_suffix_even(255) == 766 &&
+	      sim_mac_suffix_even(256) == 1024 && sim_mac_suffix_even(511) == 1790,
 	      "even-parity suffix crosses 0x100 without flipping parity");
 	CHECK(!sim_client_init_pmk(&c, BSSID, 1, SIM_SUITE_PSK2, pmk2, end),
 	      "MAC range cannot wrap across prefixes");
@@ -1066,7 +1067,8 @@ static void test_lifecycle(void)
 static void test_scale(void)
 {
 	/* Four independent runs with the same AP, each with a distinct prefix.
-	 * Interleave all the M1s before any M3, exercising 256 live contexts. */
+	 * Interleave all the M1s before any M3, exercising SIM_MAX_CLIENTS
+	 * live contexts. */
 	static struct sim_client batch[SIM_MAX_CLIENTS];
 	uint8_t pmk[32], eth[256], air[256], reply[256], nonce[32] = {1};
 	int ok = sim_derive_pmk(PASS, SSID, pmk);
@@ -1075,7 +1077,8 @@ static void test_scale(void)
 		for (int i = 0; i < SIM_MAX_CLIENTS; i++) {
 			struct sim_client *c = batch + i;
 			ok &= sim_client_init_pmk(c, BSSID, i, SIM_SUITE_PSK2, pmk, base);
-			ok &= !memcmp(c->mac, base, 5) && c->mac[5] == i;
+			ok &= !memcmp(c->mac, base, 4) &&
+			      (((c->mac[4] << 8) | c->mac[5]) == i);
 			c->state = SIM_WAIT_M1;
 			int n = build_m1(c, 1, nonce, eth, sizeof(eth));
 			n = wrap_data(c, eth, n, air, sizeof(air));
@@ -1091,7 +1094,7 @@ static void test_scale(void)
 			ok &= c->state == SIM_CONNECTED && c->replay == 2;
 		}
 	}
-	CHECK(ok, "four disjoint batches of 256 interleaved PSK handshakes (offline)");
+	CHECK(ok, "four disjoint batches of SIM_MAX_CLIENTS interleaved PSK handshakes (offline)");
 }
 
 static int filter_result(int fd[2], uint8_t *rt, int len)
@@ -1209,6 +1212,24 @@ static void test_monitor(void)
 	CHECK(!sim_strip_radiotap(rt, 60, &frame), "reject truncated extended present");
 }
 
+static void test_ack_slots(void)
+{
+	int owner[4] = { 3, 4, 5, 6 };
+	unsigned char settled[4] = { 0, 0, 0, 0 };
+	unsigned int next = 1;
+	/* All owners unsettled: must fall back to round-robin, not fail. */
+	CHECK(sim_ack_pick_slot(owner, settled, 4, &next) == 1,
+	      "ack slot fallback rotates when every owner is unsettled");
+	CHECK(sim_ack_pick_slot(owner, settled, 4, &next) == 2,
+	      "ack slot fallback advances round-robin");
+	settled[3] = 1;
+	CHECK(sim_ack_pick_slot(owner, settled, 4, &next) == 3,
+	      "settled owner slot is preferred");
+	owner[0] = -1;
+	CHECK(sim_ack_pick_slot(owner, settled, 4, &next) == 0,
+	      "free slot is preferred over eviction");
+}
+
 int main(void)
 {
 	test_wire_vectors();
@@ -1224,6 +1245,7 @@ int main(void)
 	test_lifecycle();
 	test_scale();
 	test_monitor();
+	test_ack_slots();
 	if (fails) {
 		printf("\n%d test(s) FAILED\n", fails);
 		return 1;

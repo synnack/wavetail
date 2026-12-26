@@ -33,7 +33,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SIM_MAX_CLIENTS 256
+#define SIM_MAX_CLIENTS 512
 
 /* BSS security suite: determines AKM/cipher in the RSN IE and the uplink
  * data cipher. Key lengths are 16 bytes for both. */
@@ -170,6 +170,17 @@ void sim_client_tx_failed(struct sim_client *c);
 int sim_client_tick(struct sim_client *c, const uint8_t bssid[6], const char *ssid,
 		    uint64_t now_ms, uint8_t *out, int outsz);
 int sim_mac_suffix_even(int idx);
+/* Pick an ACK/MUAR slot: free or settled owner first, otherwise rotate so
+ * a full table of unsettled clients can never deadlock new associations. */
+static inline int sim_ack_pick_slot(const int *owner,
+				    const unsigned char *settled,
+				    int nslots, unsigned int *next)
+{
+	if (nslots <= 0) return -1;
+	for (int i = 0; i < nslots; i++)
+		if (owner[i] < 0 || settled[i]) return i;
+	return (int)((*next)++ % (unsigned int)nslots);
+}
 int sim_client_init_pmk(struct sim_client *c, const uint8_t bssid[6], int i,
 			sim_suite_t suite, const uint8_t pmk[32], const uint8_t mac_base[6]);
 int sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,

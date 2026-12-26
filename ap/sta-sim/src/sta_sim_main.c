@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SIM_MAX_BSS 4
+#define SIM_MAX_BSS 8
 
 struct bss_profile {
 	uint8_t bssid[6];
@@ -162,15 +162,17 @@ static void ack_slot_map(struct sim_client *c, const uint8_t *frame)
 		if (!ack_slots[i][0]) { slot = i; break; }
 	}
 	if (slot < 0) {
-		int start = (int)(ack_next++ % SIM_ACK_SLOTS);
-		for (int n = 0; n < SIM_ACK_SLOTS; n++) {
-			int i = (start + n) % SIM_ACK_SLOTS;
+		int owners[SIM_ACK_SLOTS];
+		unsigned char settled_owner[SIM_ACK_SLOTS];
+		for (int i = 0; i < SIM_ACK_SLOTS; i++) {
 			int owner = ack_owner[i];
-			int owner_settled = owner >= 0 &&
+			owners[i] = owner;
+			settled_owner[i] = owner >= 0 &&
 				clients[owner].state == SIM_DHCP_BOUND &&
 				clients[owner].slaac_ready;
-			if (owner < 0 || owner_settled) { slot = i; break; }
 		}
+		slot = sim_ack_pick_slot(owners, settled_owner,
+					 SIM_ACK_SLOTS, &ack_next);
 	}
 	if (slot < 0) return;
 	int n = snprintf(buf, sizeof(buf), "%d %d %02x:%02x:%02x:%02x:%02x:%02x\n",

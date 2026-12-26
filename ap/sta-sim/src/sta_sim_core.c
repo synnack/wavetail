@@ -790,8 +790,9 @@ int sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,
 int sim_mac_suffix_even(int idx)
 {
 	/* Keep both suffix-byte LSBs clear so every client hashes to the same
-	 * HA controller regardless of whether the 16-bit index crosses 0x100. */
-	return ((idx & 0x7f) << 1) | ((idx & 0x80) ? 0x0200 : 0);
+	 * HA controller regardless of whether the 16-bit index crosses 0x100.
+	 * Use the high suffix byte as well so 512-client radios stay unique. */
+	return ((idx & 0x7f) << 1) | (((idx >> 7) << 1) << 8);
 }
 
 int sim_client_init_pmk(struct sim_client *c, const uint8_t bssid[6], int i,
