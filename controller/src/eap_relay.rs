@@ -43,6 +43,36 @@ static CONFIG: std::sync::RwLock<Option<EapRelayConfig>> = std::sync::RwLock::ne
 #[cfg(test)]
 pub static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Accessor for cross-module tests (agent bus drives /v1/agent/eap) that
+/// must serialize against the eap_relay tests.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-only config install with an explicit exchange timeout (the agent
+/// bus tests point the relay at a silent socket to model a slow upstream).
+#[cfg(test)]
+pub fn test_init_timeout(upstream: std::net::SocketAddr, timeout: std::time::Duration) {
+    init(EapRelayConfig {
+        upstream,
+        acct_upstream: upstream,
+        secret: Arc::new(b"test-secret-please-ignore" .to_vec()),
+        nas_identifier: "test-nas".into(),
+        timeout,
+    });
+}
+
+/// Test-only reset: drop the config, session map and session sockets so a
+/// cross-module test (agent bus) cannot leak state into eap_relay tests.
+#[cfg(test)]
+pub fn test_reset() {
+    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = None;
+    test_sessions().lock().unwrap().clear();
+    session_socks().lock().unwrap().clear();
+    *UPSTREAM_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Install the relay config (called once from the controller main; a later
 /// call replaces the config, e.g. on reload).
 pub fn init(cfg: EapRelayConfig) {
@@ -293,43 +323,64 @@ fn radius_exchange(
     // id. The session socket can carry stale datagrams from earlier rounds
     // (or retransmit duplicates) — skip until the id matches.
     let want_id = *request.get(1).ok_or("empty request")?;
-    let exchange = |sock: &UdpSocket| -> Result<Vec<u8>, String> {
-        sock.send(request).map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + cfg.timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err("upstream timeout".into());
-            }
-            sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 4096];
-            match sock.recv(&mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    // id at offset 1; code at 0. Skip non-matching stale datagrams.
-                    if buf.len() > 1 && buf[0] >= ACCESS_ACCEPT && buf[1] == want_id {
-                        return Ok(buf);
-                    }
-                    #[cfg(feature = "eap_relay_debug")]
-                    eprintln!("eap-relay-dbg: skipping stale datagram id={:?}", buf.get(1));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(format!("upstream timeout (want_id {want_id}, peer {})", cfg.upstream));
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-    };
+    // RFC 2865 §2.4: a RADIUS client MUST retransmit; a storm of 1024
+    // simultaneous bursts WILL lose datagrams somewhere (kernel socket
+    // buffers, busy upstream). The retransmit reuses the identical request
+    // bytes — same id, same authenticator — so FreeRADIUS dedupes cleanly
+    // and the EAP conversation state is untouched.
+    const RETRIES: usize = 3;
     let sock_arc = session_socket_arc(cfg, client)?;
     let sock = sock_arc.lock().map_err(|_| "upstream socket poisoned".to_string())?;
-    match exchange(&sock) {
-        Ok(r) => Ok(r),
-        Err(e) => {
-            // A timed-out or failed exchange orphans the conversation's
-            // port anyway; drop the socket so the retry starts clean.
-            drop_session_socket(client);
-            Err(e)
+    let mut last_err = String::new();
+    for attempt in 0..=RETRIES {
+        match exchange_one(&sock, cfg, request, want_id) {
+            Ok(r) => return Ok(r),
+            Err(e) if e.starts_with("upstream timeout") && attempt < RETRIES => {
+                last_err = e;
+                continue;
+            }
+            Err(e) => {
+                // A timed-out or failed exchange orphans the conversation's
+                // port anyway; drop the socket so the retry starts clean.
+                drop_session_socket(client);
+                return Err(e);
+            }
+        }
+    }
+    drop_session_socket(client);
+    Err(last_err)
+}
+
+fn exchange_one(
+    sock: &UdpSocket,
+    cfg: &EapRelayConfig,
+    request: &[u8],
+    want_id: u8,
+) -> Result<Vec<u8>, String> {
+    sock.send(request).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + cfg.timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("upstream timeout (want_id {want_id}, peer {})", cfg.upstream));
+        }
+        sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 4096];
+        match sock.recv(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                // id at offset 1; code at 0. Skip non-matching stale datagrams.
+                if buf.len() > 1 && buf[0] >= ACCESS_ACCEPT && buf[1] == want_id {
+                    return Ok(buf);
+                }
+                #[cfg(feature = "eap_relay_debug")]
+                eprintln!("eap-relay-dbg: skipping stale datagram id={:?}", buf.get(1));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(format!("upstream timeout (want_id {want_id}, peer {})", cfg.upstream));
+            }
+            Err(e) => return Err(e.to_string()),
         }
     }
 }

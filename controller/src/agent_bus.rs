@@ -64,8 +64,12 @@ pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Per-connection cap on simultaneously outstanding requests.
-pub const MAX_IN_FLIGHT: usize = 256;
+/// Per-connection cap on simultaneously outstanding requests. Sized for
+/// the design storm — 1024 clients × 1 in-flight EAP exchange each on ONE
+/// agent connection, plus slack for retransmits and accounting — with
+/// overflow answered busy (hostapd/supplicant retransmit is the correct
+/// recovery path; EAP is idempotent at every step).
+pub const MAX_IN_FLIGHT: usize = 4096;
 
 /// Protocol version.
 pub const PROTO: u32 = 1;
@@ -159,6 +163,10 @@ where
         .ok()
         .map(|mut m| m.insert(ap.clone(), AgentHandle { ap: ap.clone(), tx: tx.clone() }));
 
+    // In-flight request count, shared with the spawned handlers so each can
+    // release its slot exactly once before its response is queued.
+    let inflight = Arc::new(AtomicU64::new(0));
+
     // Writer task: sole owner of the write half — responses, push acks and
     // pongs all flow through the channel in arrival order. The read half
     // stays with this task; frames never interleave because only the writer
@@ -185,9 +193,23 @@ where
                 let _ = tx.send(AgentBusMessage::BusPong).await;
             }
             AgentBusMessage::Request { id, method, path, body } => {
+                // Compare-exchange so concurrent readers can't overshoot the
+                // cap; on overflow answer busy without spawning a task.
+                if inflight
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < MAX_IN_FLIGHT as u64).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    let _ = tx
+                        .send(AgentBusMessage::Response { id, status: "503 Busy".into(), body: b"{}".to_vec() })
+                        .await;
+                    continue;
+                }
                 let store = store.clone();
                 let tx = tx.clone();
                 let cn = ap.clone();
+                let inflight = inflight.clone();
                 tokio::task::spawn_blocking(move || {
                     // route() is async; run it on a per-request current-thread
                     // runtime. Blocking-pool threads are cheap and the EAP
@@ -202,6 +224,11 @@ where
                         Err(_) => b"HTTP/1.1 500 Internal Server Error\r\n\r\n".to_vec(),
                     };
                     let (status, body) = split_status(&out);
+                    // Release the slot before queueing the response: the
+                    // agent may pipeline the next request before draining
+                    // this one, and the reader's budget is in-flight work,
+                    // not undelivered responses.
+                    inflight.fetch_sub(1, Ordering::AcqRel);
                     let _ = tx.blocking_send(AgentBusMessage::Response { id, status, body });
                 });
             }

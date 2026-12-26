@@ -153,13 +153,107 @@ mod tests {
         );
     }
 
-    /// EAP over the bus: the /v1/agent/eap route must work inside the bus's
+/// 300 concurrent EAP requests through the bus against a silent upstream:
+/// every one must come back 200 OK (never 503 Busy), proving the in-flight
+/// budget sustains real concurrency above the old 256 cap — the design
+/// storm needs 1024 on one connection. The 500 ms silent-socket timeout is
+/// what makes the requests overlap; without it they'd complete instantly
+/// and never exercise the budget.
+#[tokio::test]
+async fn concurrent_eap_requests_all_answered_not_busy() {
+    const CN: &str = "ap-1-storm";
+    let _g = crate::eap_relay::test_lock();
+    // Silent upstream: bind and never read. The relay's exchange blocks on
+    // its recv timeout, holding a blocking-pool thread per request.
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    crate::eap_relay::test_init_timeout(addr, std::time::Duration::from_millis(500));
+
+    let (client, server) = connect_pair().await;
+    let store = Arc::new(StateStore::new("controller0"));
+    // Keyed BSS registry so /v1/agent/eap reaches the relay for this AP.
+    store.set_local(
+        crate::StateKey::UserField { client: format!("ap:{CN}"), field: "keyed_bss".into() },
+        serde_json::json!({"w2v5": "02:00:00:00:00:01"}),
+        None,
+    );
+    store.set_local(
+        crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile:default_radio0".into() },
+        serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                           "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+        None,
+    );
+    tokio::spawn(serve_session(server, store, CN.into(), false));
+    let mut c = client;
+    write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+    let _ = read_from(&mut c).await;
+
+    const N: u64 = 300;
+    for i in 0..N {
+        // Distinct client MAC per request: 300 independent conversations.
+        // Frame: ToDS data MPDU, LLC/SNAP 88-8e, EAPoL [2,0,0,5] carrying
+        // EAP-Response/Identity [2,1,0,5,1].
+        let mut raw = vec![0u8; 24 + 8 + 9];
+        raw[0] = 0x08;
+        raw[1] = 0x01;
+        raw[4..10].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        raw[10..16].copy_from_slice(&[0x02, 0, 0, (i >> 8) as u8, i as u8, 0x02]);
+        raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw[32..36].copy_from_slice(&[2, 0, 0, 5]);
+        raw[36..41].copy_from_slice(&[2, 1, 0, 5, 1]);
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        write_to(
+            &mut c,
+            &AgentBusMessage::Request {
+                id: 1000 + i,
+                method: "POST".into(),
+                path: "/v1/agent/eap".into(),
+                body: serde_json::json!({"src": "02:00:00:00:00:02", "dst": "02:00:00:00:00:01",
+                                          "iface": "w2v5", "frame": hex}).to_string().into_bytes(),
+            },
+        )
+        .await;
+    }
+
+    let mut ok = 0u64;
+    let mut busy = 0u64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while ok + busy < N && tokio::time::Instant::now() < deadline {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_from(&mut c)).await;
+        match msg {
+            Ok(AgentBusMessage::Response { id, status, .. }) => {
+                if id < 1000 || id >= 1000 + N {
+                    panic!("unexpected id {id}");
+                }
+                if status == "200 OK" {
+                    ok += 1;
+                } else if status == "503 Busy" {
+                    busy += 1;
+                }
+            }
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(_) => break,
+        }
+    }
+    // With a 500 ms upstream timeout and instant request submission, far
+    // more than the old 256-cap's worth of exchanges overlap; none may be
+    // rejected busy at MAX_IN_FLIGHT = 4096.
+    assert_eq!(busy, 0, "requests must not be answered busy under the storm load (ok={ok})");
+    assert_eq!(ok, N, "every request answered");
+
+    // Don't leak relay config into the eap_relay tests.
+    crate::eap_relay::test_reset();
+}
+
     /// per-request current-thread runtime. block_in_place panics there —
     /// this pins the spawn_blocking hop (and the EAPoL parse + relay
     /// plumbing end to end; the relay is unconfigured here, so the exchange
     /// is a clean empty-frame reply).
     #[tokio::test]
     async fn eap_route_survives_current_thread_runtime() {
+        // Touches the global relay (configured()) — serialize vs the
+        // eap_relay tests that install their own config.
+        let _g = crate::eap_relay::test_lock();
         const CN: &str = "ap-1-eap";
         let (client, server) = connect_pair().await;
         let store = Arc::new(StateStore::new("controller0"));
