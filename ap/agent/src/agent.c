@@ -3951,6 +3951,173 @@ static void apply_desired_beacon_policy(json_object *root)
 				 &g_cfg.all_clients);
 }
 
+/* ---- 11k neighbor reports (controller-computed) ----
+ * The desired state carries {"neighbors":{ifname:[{bssid,ssid,nr},...]}}
+ * where nr is the prebuilt Neighbor Report element body (hex). Push each
+ * list into hostapd's neighbor DB via rrm_nr_set (which replaces the whole
+ * DB for that BSS — idempotent full sync). Per-iface content hashes keep
+ * the common no-change poll a no-op. */
+
+static struct { char ifname[32]; uint64_t hash; } g_nr_applied[MAX_IFACES];
+static int g_nr_applied_n;
+
+static bool ssid_ubus_safe(const char *s)
+{
+	if (!s || !*s || strlen(s) > 32)
+		return false;
+	for (const char *p = s; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c < 0x20 || c == '"' || c == '\\' || c == '\'')
+			return false;
+	}
+	return true;
+}
+
+static bool nr_hex_ok(const char *s)
+{
+	size_t n;
+	if (!s || (n = strlen(s)) < 26 || n > 512 || (n % 2))
+		return false;
+	for (const char *p = s; *p; p++)
+		if (!isxdigit((unsigned char)*p))
+			return false;
+	return true;
+}
+
+static void apply_desired_neighbors(json_object *root)
+{
+	json_object *neighbors;
+	if (!root ||
+	    !json_object_object_get_ex(root, "neighbors", &neighbors) ||
+	    json_object_get_type(neighbors) != json_type_object)
+		return;
+	bool keep[MAX_IFACES] = {0};
+	json_object_object_foreach(neighbors, ifname, arr) {
+		if (!safe_ft_token(ifname) ||
+		    json_object_get_type(arr) != json_type_array)
+			continue;
+		const char *js = json_object_to_json_string(arr);
+		uint64_t h = js ? fnv1a(js) : 0;
+		int slot = -1;
+		for (int j = 0; j < g_nr_applied_n; j++) {
+			if (!strcmp(g_nr_applied[j].ifname, ifname)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot >= 0 && g_nr_applied[slot].hash == h) {
+			keep[slot] = true;
+			continue;
+		}
+		char list[4096];
+		int off = snprintf(list, sizeof(list), "{\"list\":[");
+		size_t n = json_object_array_length(arr);
+		int count = 0;
+		for (size_t k = 0; k < n && off < (int)sizeof(list) - 64; k++) {
+			json_object *e = json_object_array_get_idx(arr, k);
+			const char *bssid = json_get_string(e, "bssid");
+			const char *ssid = json_get_string(e, "ssid");
+			const char *nr = json_get_string(e, "nr");
+			unsigned int m[6];
+			char extra[2];
+			if (!bssid || !ssid || !nr ||
+			    sscanf(bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
+				   extra) != 6 ||
+			    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+			    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
+				continue;
+			if (!ssid_ubus_safe(ssid) || !nr_hex_ok(nr))
+				continue;
+			int w = snprintf(list + off, sizeof(list) - (size_t)off,
+					 "%s[\"%02x:%02x:%02x:%02x:%02x:%02x\",\"%s\",\"%s\"]",
+					 count ? "," : "",
+					 m[0], m[1], m[2], m[3], m[4], m[5],
+					 ssid, nr);
+			if (w <= 0 || w >= (int)sizeof(list) - off)
+				break;
+			off += w;
+			count++;
+		}
+		if (count <= 0 || off >= (int)sizeof(list) - 8)
+			continue;
+		off += snprintf(list + off, sizeof(list) - (size_t)off, "]}");
+		char cmd[4600];
+		snprintf(cmd, sizeof(cmd),
+			 "ubus call hostapd.%s rrm_nr_set '%s' 2>/dev/null",
+			 ifname, list);
+		if (system(cmd) == 0) {
+			if (slot < 0 && g_nr_applied_n < MAX_IFACES)
+				slot = g_nr_applied_n++;
+			if (slot >= 0) {
+				snprintf(g_nr_applied[slot].ifname,
+					 sizeof(g_nr_applied[slot].ifname), "%s", ifname);
+				g_nr_applied[slot].hash = h;
+			}
+			fprintf(stderr, "neighbor db %s: %d entries\n", ifname, count);
+		}
+	}
+	/* Ifaces that vanished from desired keep their last DB until the
+	 * next full apply; harmless (entries expire with the profile). */
+	(void)keep;
+}
+
+/* Report our full BSS inventory (ifname/BSSID/SSID/op-class/channel) so the
+ * controller can compute 11k neighbor reports. Change-detected: hosted
+ * ifaces only change on profile/radio applies. */
+static void maybe_report_bss_inventory(void)
+{
+	if (!g_cfg.controller_count || !g_iface_count)
+		return;
+	char body[4096];
+	int off = snprintf(body, sizeof(body), "[");
+	int count = 0;
+	for (int i = 0; i < g_iface_count && off < (int)sizeof(body) - 128; i++) {
+		const struct iface_entry *e = &g_ifaces[i];
+		if (!e->bssid[0] || !e->ssid[0])
+			continue; /* status not polled yet */
+		unsigned int m[6];
+		char extra[2];
+		if (sscanf(e->bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
+			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
+			continue;
+		/* ubus/JSON-safe ifname and SSID (they round-trip into
+		 * neighbor reports; controller revalidates too). */
+		if (!safe_ft_token(e->name) || !ssid_ubus_safe(e->ssid))
+			continue;
+		int w = snprintf(body + off, sizeof(body) - (size_t)off,
+				 "%s{\"ifname\":\"%s\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+				 "\"ssid\":\"%s\",\"op_class\":%u,\"channel\":%u}",
+				 count ? "," : "", e->name,
+				 m[0], m[1], m[2], m[3], m[4], m[5],
+				 e->ssid, e->op_class, e->channel);
+		if (w <= 0 || w >= (int)sizeof(body) - off)
+			break;
+		off += w;
+		count++;
+	}
+	if (count <= 0)
+		return;
+	off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
+	uint64_t h = fnv1a(body);
+	static uint64_t last_sent_hash;
+	static bool sent_once;
+	if (sent_once && h == last_sent_hash)
+		return;
+	for (int c = 0; c < g_cfg.controller_count; c++) {
+		size_t rlen = 0;
+		char *resp = https_request(g_cfg.controllers[c], "POST",
+					   "/v1/agent/bss-inventory", body, (size_t)off,
+					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+		if (!resp)
+			continue;
+		free(resp);
+		last_sent_hash = h;
+		sent_once = true;
+		break;
+	}
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -3974,6 +4141,7 @@ static void poll_desired(void)
 			if (root) {
 				apply_controller_uplinks(root);
 				apply_desired_beacon_policy(root);
+				apply_desired_neighbors(root);
 				json_object_put(root);
 			}
 			free(body);
@@ -3987,6 +4155,7 @@ static void poll_desired(void)
 			return;
 		apply_controller_uplinks(root);
 		apply_desired_beacon_policy(root);
+		apply_desired_neighbors(root);
 		/* Preferred: "profiles" array of per-interface resolved profiles.
 		 * Fallback: legacy single "profile" object. The tunnel mode is
 		 * taken from the first profile that declares one (per-AP tunnel;
@@ -4162,6 +4331,11 @@ static void poll_clients(void)
 		.op_class = sc.op_class,
 		.channel = sc.channel,
 	};
+	/* Cache the BSS identity for the inventory report (11k neighbors). */
+	snprintf(g_ifaces[i].bssid, sizeof(g_ifaces[i].bssid), "%s", sc.bssid);
+	snprintf(g_ifaces[i].ssid, sizeof(g_ifaces[i].ssid), "%s", sc.ssid);
+	g_ifaces[i].op_class = sc.op_class;
+	g_ifaces[i].channel = sc.channel;
 	ubus_invoke(g_ubus, g_ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 150);
 }
 
@@ -4198,6 +4372,8 @@ static void desired_timer_cb(struct uloop_timeout *timer)
 		reassert_tunnel_mode();
 		report_ap_info();
 	}
+	// BSS inventory for 11k neighbor reports (change-detected).
+	maybe_report_bss_inventory();
 	// If a client just associated, flush bindings on a short timer so the
 	// controller learns the new STA within ~2s instead of 30s.
 	if (g_bindings_dirty) {
