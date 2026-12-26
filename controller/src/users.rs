@@ -155,6 +155,8 @@ pub struct UserRow {
     pub device_evidence: Vec<String>,
     pub device_conflicts: Vec<String>,
     pub fingerprints: crate::fingerprint::FingerprintData,
+    /// Operator MAC blacklist state (see `blacklist_entries`).
+    pub blacklisted: bool,
 }
 
 fn is_mac(s: &str) -> bool {
@@ -164,6 +166,15 @@ fn is_mac(s: &str) -> bool {
 
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
+    let blacklisted: std::collections::HashSet<String> = snap
+        .iter()
+        .filter_map(|u| match &u.key {
+            StateKey::UserField { client, field } if client == "blacklist" && !u.value.is_null() => {
+                normalize_mac(field).ok()
+            }
+            _ => None,
+        })
+        .collect();
     // AP -> area, from the per-AP fleet entries (committed config).
     let ap_area: HashMap<String, String> = snap
         .iter()
@@ -412,6 +423,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         });
         let cls = crate::fingerprint::classify_from_state(&f);
         let fingerprints = crate::fingerprint::from_state(&f);
+        let row_mac = mac.clone();
         rows.push(UserRow {
             mac,
             user,
@@ -479,6 +491,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             device_evidence: cls.evidence,
             device_conflicts: cls.conflicts,
             fingerprints,
+            blacklisted: blacklisted.contains(&row_mac),
         });
     }
     rows.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -487,6 +500,209 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
 
 pub fn users_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
     serde_json::json!({ "users": build_users(store, at_ms) })
+}
+
+/// Canonical lowercase MAC, or an error for malformed input. Used by the
+/// blacklist and admin client-action API so a MAC can only ever be stored
+/// and matched in one form.
+pub(crate) fn normalize_mac(mac: &str) -> Result<String, String> {
+    let m = crate::ha::parse_mac(mac.trim())?;
+    Ok(crate::splitmac::mac_str(&m))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlacklistEntry {
+    pub mac: String,
+    pub reason: Option<String>,
+    pub added_by: Option<String>,
+    pub added_at_ms: Option<u64>,
+}
+
+fn blacklist_key(mac: &str) -> StateKey {
+    StateKey::UserField { client: "blacklist".into(), field: mac.to_string() }
+}
+
+pub(crate) fn is_client_blacklisted(store: &StateStore, mac: &str, at_ms: u64) -> bool {
+    let Ok(mac) = normalize_mac(mac) else { return false };
+    store
+        .get(&blacklist_key(&mac), at_ms)
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+}
+
+pub(crate) fn blacklist_entry_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<BlacklistEntry> {
+    let mac = normalize_mac(mac).ok()?;
+    let v = store.get(&blacklist_key(&mac), at_ms)?;
+    if v.is_null() {
+        return None;
+    }
+    Some(BlacklistEntry {
+        mac,
+        reason: v.get("reason").and_then(|x| x.as_str()).map(String::from),
+        added_by: v.get("added_by").and_then(|x| x.as_str()).map(String::from),
+        added_at_ms: v.get("added_at_ms").and_then(|x| x.as_u64()),
+    })
+}
+
+/// All current blacklist entries, sorted by MAC. Entries live under
+/// `client: "blacklist"` (not the client MAC) so the stale-client withdrawer
+/// does not delete a block for a client that is currently offline.
+pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<BlacklistEntry> {
+    let mut out = Vec::new();
+    for u in store.snapshot(at_ms) {
+        let StateKey::UserField { client, field } = &u.key else { continue };
+        if client != "blacklist" || u.value.is_null() {
+            continue;
+        }
+        let Ok(mac) = normalize_mac(field) else { continue };
+        out.push(BlacklistEntry {
+            mac,
+            reason: u.value.get("reason").and_then(|x| x.as_str()).map(String::from),
+            added_by: u.value.get("added_by").and_then(|x| x.as_str()).map(String::from),
+            added_at_ms: u.value.get("added_at_ms").and_then(|x| x.as_u64()),
+        });
+    }
+    out.sort_by(|a, b| a.mac.cmp(&b.mac));
+    out
+}
+
+/// Drop cached session material for a client so a kick/blacklist/forced
+/// reauthentication cannot be bypassed by the controller's old PTK, EAP
+/// session, PMK/XXKey or an AP-preloaded PMKSA.
+pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u64) {
+    crate::ptk::invalidate_client_handshake(store, mac);
+    if let Ok(m) = crate::ha::parse_mac(mac) {
+        crate::eap_relay::reset_session(&m);
+    }
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "ft_xxkey".into() },
+        serde_json::Value::Null,
+        Some(at_ms),
+    );
+    let prefix = format!("pmksa:{mac}:");
+    let keys: Vec<StateKey> = store
+        .snapshot(at_ms)
+        .into_iter()
+        .filter_map(|u| match &u.key {
+            StateKey::UserField { client, field }
+                if client.starts_with("ap:") && field.starts_with(&prefix) =>
+            {
+                Some(u.key)
+            }
+            _ => None,
+        })
+        .collect();
+    for key in keys {
+        store.set_local(key, serde_json::Value::Null, Some(at_ms));
+    }
+}
+
+pub(crate) fn blacklist_client(
+    store: &StateStore,
+    mac: &str,
+    reason: Option<&str>,
+    by: &str,
+    at_ms: u64,
+) -> Result<BlacklistEntry, String> {
+    let mac = normalize_mac(mac)?;
+    let reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(256).collect::<String>());
+    let value = serde_json::json!({
+        "mac": mac,
+        "reason": reason,
+        "added_by": by,
+        "added_at_ms": at_ms,
+    });
+    store.set_local(blacklist_key(&mac), value, None);
+    invalidate_client_sessions(store, &mac, at_ms);
+    Ok(BlacklistEntry {
+        mac,
+        reason,
+        added_by: Some(by.to_string()),
+        added_at_ms: Some(at_ms),
+    })
+}
+
+pub(crate) fn unblacklist_client(store: &StateStore, mac: &str, at_ms: u64) -> Result<bool, String> {
+    let mac = normalize_mac(mac)?;
+    let key = blacklist_key(&mac);
+    let existed = store.get(&key, at_ms).map(|v| !v.is_null()).unwrap_or(false);
+    store.set_local(key, serde_json::Value::Null, Some(at_ms));
+    Ok(existed)
+}
+
+const CLIENT_ACTION_TTL_MS: u64 = 120_000;
+
+fn action_key(mac: &str) -> StateKey {
+    StateKey::UserField { client: "client_action".into(), field: mac.to_string() }
+}
+
+/// Queue a one-shot AP action (kick or force-reauth) in shared state. The
+/// desired-state poll delivers it to every AP; agents de-duplicate by `seq`.
+pub(crate) fn queue_client_action(
+    store: &StateStore,
+    mac: &str,
+    action: &str,
+    by: &str,
+    at_ms: u64,
+) -> Result<(), String> {
+    let mac = normalize_mac(mac)?;
+    let key = action_key(&mac);
+    let prev_seq = store
+        .get(&key, at_ms)
+        .and_then(|v| v.get("seq").and_then(|s| s.as_u64()))
+        .unwrap_or(0);
+    let seq = at_ms.max(prev_seq.saturating_add(1));
+    store.set_local(
+        key,
+        serde_json::json!({
+            "mac": mac,
+            "action": action,
+            "seq": seq,
+            "by": by,
+            "at_ms": at_ms,
+        }),
+        Some(at_ms.saturating_add(CLIENT_ACTION_TTL_MS)),
+    );
+    Ok(())
+}
+
+pub(crate) fn kick_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
+    queue_client_action(store, mac, "kick", by, at_ms)
+}
+
+pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
+    let mac = normalize_mac(mac)?;
+    invalidate_client_sessions(store, &mac, at_ms);
+    queue_client_action(store, &mac, "reauth", by, at_ms)
+}
+
+pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for u in store.snapshot(at_ms) {
+        let StateKey::UserField { client, field } = &u.key else { continue };
+        if client != "client_action" {
+            continue;
+        }
+        let Some(action) = u.value.get("action").and_then(|v| v.as_str()) else { continue };
+        if !matches!(action, "kick" | "reauth") {
+            continue;
+        }
+        let Ok(mac) = normalize_mac(field) else { continue };
+        let Some(seq) = u.value.get("seq").and_then(|v| v.as_u64()) else { continue };
+        out.push(serde_json::json!({
+            "mac": mac,
+            "action": action,
+            "seq": seq,
+        }));
+    }
+    out.sort_by(|a, b| {
+        a.get("mac").and_then(|v| v.as_str()).unwrap_or("")
+            .cmp(b.get("mac").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]

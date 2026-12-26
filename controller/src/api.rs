@@ -87,6 +87,13 @@ struct DisconnectReport {
 }
 
 #[derive(Debug, Deserialize)]
+struct ClientActionRequest {
+    mac: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct KeyedBssReport {
     ifname: String,
     mac: String,
@@ -506,6 +513,68 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             );
             response("200 OK", &serde_json::json!({"ok": true, "healthy": req.healthy}))
         }
+        ("GET", "/v1/admin/blacklist") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let entries = crate::users::blacklist_entries(store, now_ms());
+            response("200 OK", &serde_json::json!({"entries": entries}))
+        }
+        ("POST", "/v1/admin/blacklist/add") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let req: ClientActionRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let actor = client_cn.unwrap_or("controller");
+            match crate::users::blacklist_client(store, &req.mac, req.reason.as_deref(), actor, now_ms()) {
+                Ok(entry) => response("200 OK", &serde_json::json!({"ok": true, "entry": entry})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("POST", "/v1/admin/blacklist/remove") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let req: ClientActionRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            match crate::users::unblacklist_client(store, &req.mac, now_ms()) {
+                Ok(removed) => response("200 OK", &serde_json::json!({"ok": true, "removed": removed})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("POST", "/v1/admin/client/kick") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let req: ClientActionRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let actor = client_cn.unwrap_or("controller");
+            match crate::users::kick_client(store, &req.mac, actor, now_ms()) {
+                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
+        ("POST", "/v1/admin/client/reauth") => {
+            if !is_admin {
+                return error_response("403 Forbidden", "controller certificate required");
+            }
+            let req: ClientActionRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let actor = client_cn.unwrap_or("controller");
+            match crate::users::force_reauth_client(store, &req.mac, actor, now_ms()) {
+                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
         ("POST", "/v1/agent/ops") => {
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
@@ -547,6 +616,12 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             };
             let client = format!("ap:{}", cn);
             let at = now_ms();
+            let blacklist_entries = crate::users::blacklist_entries(store, at);
+            let blacklisted: std::collections::HashSet<String> = blacklist_entries
+                .iter()
+                .map(|e| e.mac.clone())
+                .collect();
+            let client_actions = crate::users::pending_client_actions(store, at);
             let mut profile = serde_json::Value::Null;
             let mut profiles: Vec<serde_json::Value> = Vec::new();
             let mut ap_info = serde_json::Value::Null;
@@ -618,6 +693,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     if field != "tk" {
                         return None;
                     }
+                    if blacklisted.contains(client) {
+                        return None;
+                    }
                     if !u.value.get("kck_verified").and_then(|v| v.as_bool()).unwrap_or(false) {
                         return None;
                     }
@@ -677,19 +755,21 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             for e in crate::neighbor::ap_bss(store, cn, at) {
                 own_bssids.insert(e.bssid.to_ascii_lowercase());
             }
-            let mut nr_by_bssid: std::collections::HashMap<String, &crate::neighbor::NeighborEntry> =
+            // Steering candidate metadata by BSSID: op_class/channel (band
+            // gate + the NR IE inside the BTM, so the client knows where to
+            // probe the target), the owning AP (ping-pong record) and the
+            // profile htmode (wide-BW subelement). The steer DECISION is
+            // purely RF — the client's own RCPI observations — so this is a
+            // plain inventory lookup, NOT the geometry-filtered neighbor
+            // list (a BSS the client demonstrably hears must be steerable
+            // even if the floorplan model disagrees).
+            let mut cand_meta: std::collections::HashMap<String, (crate::neighbor::BssEntry, String, String)> =
                 std::collections::HashMap::new();
-            for list in neighbors.values() {
-                for e in list {
-                    nr_by_bssid.entry(e.bssid.to_ascii_lowercase()).or_insert(e);
-                }
-            }
-            // Target BSSID → owning AP (for the ping-pong record). Band
-            // classification comes from the neighbor module (op-class).
-            let mut bssid_ap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
+                let hts = crate::neighbor::ap_htmodes(store, &ap, at);
                 for b in bsses {
-                    bssid_ap.insert(b.bssid.to_ascii_lowercase(), ap.clone());
+                    let ht = hts.get(&b.iface).cloned().unwrap_or_default();
+                    cand_meta.insert(b.bssid.to_ascii_lowercase(), (b, ht, ap.clone()));
                 }
             }
             let band_rank = crate::neighbor::band_rank;
@@ -736,7 +816,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 if own >= WEAK_RCPI || other.rcpi < GOOD_RCPI || other.rcpi < own + BETTER_BY_RCPI {
                     continue;
                 }
-                let Some(nr) = nr_by_bssid.get(&other.bssid) else { continue };
+                let Some((b, ht, to_ap)) = cand_meta.get(&other.bssid) else { continue };
                 // Band gate: never steer down (2g < 5g < 6g). A client seen
                 // on 5/6 GHz never gets a 2.4 GHz candidate; 6 GHz targets
                 // are discoverable via the beacon RNR (built from the same
@@ -745,16 +825,25 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     .get(&StateKey::UserField { client: client.clone(), field: "band".into() }, at)
                     .and_then(|v| v.as_str().map(band_rank))
                     .unwrap_or(0);
-                if band_rank(crate::neighbor::op_class_band(nr.op_class)) < client_rank {
+                if band_rank(crate::neighbor::op_class_band(b.op_class)) < client_rank {
                     continue;
                 }
+                let nr = crate::neighbor::NeighborEntry {
+                    bssid: b.bssid.clone(),
+                    ssid: b.ssid.clone(),
+                    op_class: b.op_class,
+                    channel: b.channel,
+                    mode: crate::neighbor::mode_from_htmode(ht),
+                    htmode: ht.clone(),
+                };
                 btm.push(serde_json::json!({
                     "mac": client,
                     "target": nr.bssid,
-                    "nr": crate::neighbor::neighbor_report_hex(nr),
+                    "nr": crate::neighbor::neighbor_report_hex(&nr),
                 }));
                 // Record the steer for roam-back detection (assoc route).
-                if let Some(to_ap) = bssid_ap.get(&other.bssid) {
+                {
+                    let to_ap = to_ap.clone();
                     store.set_local(
                         StateKey::UserField { client: client.clone(), field: "btm_last".into() },
                         serde_json::json!({"from": cn, "to": to_ap, "at": now_ms()}),
@@ -839,6 +928,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     // to its own keyed BSSes and sets the mac80211 authorized
                     // flag via the patched hostapd's ubus method.
                     "authorize": authorize,
+                    // Operator MAC blacklist (persistent) and one-shot AP
+                    // actions (kick / force reauthentication).
+                    "blacklist": blacklist_entries,
+                    "client_actions": client_actions,
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     // 11k neighbor reports per BSS ifname (empty = none)
                     "neighbors": neighbors,
@@ -1057,6 +1150,14 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             if crate::ha::parse_mac(&req.mac).is_err() {
                 return error_response("400 Bad Request", "invalid mac");
             }
+            let assoc_now = now_ms();
+            let blacklisted = crate::users::is_client_blacklisted(store, &req.mac, assoc_now);
+            if blacklisted && req.new_assoc {
+                // Defense in depth: the AP ban list should already reject the
+                // association; if a report slips through, make every AP kick
+                // the client again on the next desired poll.
+                let _ = crate::users::queue_client_action(store, &req.mac, "kick", "blacklist", assoc_now);
+            }
             let expires = Some(now_ms().saturating_add(3_600_000));
             let ap_id = cn.to_string();
             // Roam-back detection for BTM steering: a client that returns to
@@ -1184,7 +1285,6 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             // BSSID so the controller dataplane can exchange unprotected
             // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
             // 4-way handshake or M1.
-            let assoc_now = now_ms();
             if req.new_assoc {
                 if let Some(d) = store.get(
                     &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
@@ -1241,6 +1341,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let mut m1_sent = false;
             if is_open_bss {
                 // Open BSS: no 4-way handshake; hostapd authorizes the port.
+            } else if blacklisted {
+                // The queued kick action deauths the client; don't start a
+                // new handshake for a blocked MAC.
             } else if req.authorized {
                 // Already port-authorized: keep the live PTK, no new M1.
             } else if let (Some(iface), Ok(client_mac)) =
@@ -1477,6 +1580,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 return error_response("400 Bad Request", "invalid mac");
             };
             let now = now_ms();
+            let mac_s = crate::splitmac::mac_str(&mac);
+            if crate::users::is_client_blacklisted(store, &mac_s, now) {
+                return response("200 OK", &serde_json::json!({"ok": true, "ignored": "blacklisted"}));
+            }
             let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, &req.iface, now) else {
                 return error_response("400 Bad Request", "not a controller-keyed BSS");
             };
@@ -1511,7 +1618,6 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let ssid = crate::ptk::find_ap_profile(store, cn, Some(&req.iface), now)
                 .map(|(s, _, _)| s)
                 .unwrap_or_default();
-            let mac_s = crate::splitmac::mac_str(&mac);
             let bssid_s = crate::splitmac::mac_str(&bssid);
             crate::ptk::store_tk(store, &mac_s, &bssid_s, &ssid, true, &tk, &[0u8; 16], suite);
             if req.ft {
@@ -1545,6 +1651,10 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 return error_response("400 Bad Request", "invalid mac");
             };
             let now = now_ms();
+            let mac_s = crate::splitmac::mac_str(&mac);
+            if crate::users::is_client_blacklisted(store, &mac_s, now) {
+                return response("200 OK", &serde_json::json!({"ok": true, "ignored": "blacklisted"}));
+            }
             let Some(profile) = crate::ft::profile_for(store, cn, &req.iface, now) else {
                 return error_response("400 Bad Request", "unknown profile/iface");
             };
@@ -1559,7 +1669,6 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             if xxkey.len() != 32 {
                 return error_response("400 Bad Request", "invalid xxkey length");
             }
-            let mac_s = crate::splitmac::mac_str(&mac);
             let xxkey_hex: String = xxkey.iter().map(|b| format!("{b:02x}")).collect();
             store.set_local(
                 StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
@@ -1705,6 +1814,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let Some((ta, ra, eap)) = crate::eap_relay::parse_eapol_from_80211(&raw) else {
                 return error_response("400 Bad Request", "not an EAPoL frame");
             };
+            if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&ta), now_ms()) {
+                return response("200 OK", &serde_json::json!({"ok": true, "frames": []}));
+            }
             let _ = parse_mac; // (kept for symmetry with the eapol endpoint)
             // The exchange blocks (per-session socket, up to proxy.timeout).
             // On the HTTP path (multi-thread runtime) block_in_place parks
@@ -1766,6 +1878,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             let Some(frame) = hex(&req.frame) else {
                 return error_response("400 Bad Request", "bad frame hex");
             };
+            if crate::users::is_client_blacklisted(store, &crate::splitmac::mac_str(&src), now_ms()) {
+                return response("200 OK", &serde_json::json!({"ok": true}));
+            }
             match crate::ptk::handle_eapol(store, &cn, &src, &dst, &frame, req.iface.as_deref()) {                Ok(result) => response("200 OK", &result),
                 Err(e) => error_response("400 Bad Request", e),
             }

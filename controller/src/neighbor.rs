@@ -143,7 +143,7 @@ pub fn htmode_width_mhz(htmode: &str) -> Option<u32> {
 }
 
 /// htmode prefix → hostapd neighbor-report phy mode token.
-fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
+pub fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
         "be".into()
     } else if htmode.starts_with("HE") {
         "ax".into()
@@ -160,7 +160,7 @@ fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
 /// profile's `ifname` (the BSS netdev, e.g. "w5v100") — that is the name
 /// the agent's BSS inventory reports, NOT the profile map key (the UCI
 /// iface, e.g. "wifictl_5g_100").
-fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> {
+pub fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let prefix = format!("ap:{ap}");
     for u in store.snapshot(at) {
