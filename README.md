@@ -47,9 +47,11 @@ required on the AP.
 - Bearer API keys (`api-key` in fleet config, PBKDF2-hashed, read-only
   `viewer` or read-write `operator`) for automation against the HTTPS API,
   including read-only JSON state/telemetry/log endpoints under `/v1/read/`.
-- MCP server (`wifictl-mcp`, stdio JSON-RPC) exposing the configuration, live
-  state, telemetry aggregates and logs as MCP tools for LLM agents, authentic
-  via API key. UI assets comply with a strict
+- MCP endpoint (`https://<controller>:7445/mcp`, Streamable HTTP JSON-RPC)
+  exposing the configuration, live state, telemetry aggregates and logs as
+  MCP tools for LLM agents, authenticated with a bearer API key. A stdio
+  bridge (`wifictl-mcp`) against the same read API is also included for
+  clients that only speak stdio. UI assets comply with a strict
   Content-Security-Policy and support local accounts or OIDC.
 - Ansible provisioning for controllers; AP preparation is limited to bootstrap
   and driver/package setup. AP inventory and configuration are owned by the AP
@@ -111,10 +113,10 @@ wifictl configure
 wifictl set api-key mcp key $(openssl rand -hex 16)   # prints/uses the secret once
 wifictl set api-key mcp role operator                  # or viewer for read-only
 wifictl commit
-
-# MCP (stdio) against the read API:
-wifictl-mcp --url https://controller:7444 --key <secret> --ca /etc/wifictl/pki/ca.crt
 ```
+
+Point any MCP client at `https://<controller>:7445/mcp` with header
+`Authorization: Bearer <secret>` (Streamable HTTP JSON-RPC).
 
 ### Deployment and tooling
 

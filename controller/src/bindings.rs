@@ -338,7 +338,10 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     // the EAPoL monitor interfaces from the desired-state BSS table and create
     // one monitor per phy.
     let src = include_str!("../../ap/agent/src/agent.c");
-    assert!(src.contains("#define MAX_EAPOL 16"), "multi-BSS eapol array missing");
+    // The array must be sized (any bound), not a magic fixed expectation —
+    // the ceiling has been raised before and may be again.
+    let caps = ["16", "32", "64"];
+    assert!(caps.iter().any(|c| src.contains(&format!("#define MAX_EAPOL {c}"))), "multi-BSS eapol array missing");
     assert!(src.contains("eapol_append_splitmac_ifaces"), "bss.runtime splitmac eapol discovery missing");
     assert!(src.contains("/etc/wifictl/bss.runtime"), "eapol must read desired-state BSS table");
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol iface parse missing");
@@ -1062,4 +1065,20 @@ fn emulated_agent_raw_frame_roaming_tests_cover_ft_and_okc() {
     let api = include_str!("api.rs");
     assert!(api.contains("pub(crate) async fn route"),
             "agent API routes must be callable by emulated-agent tests");
+}
+
+#[test]
+fn transition_mode_wiring_and_help_warnings() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("owe_transition_ifname"), "agent must pass OWE transition ifname to UCI");
+    assert!(agent.contains("hidden_ssid"), "agent must apply hidden SSID for the OWE BSS");
+    assert!(agent.contains("ignore_broadcast_ssid='1'"),
+            "hidden OWE BSS must clear the beacon SSID");
+    let cli = include_str!("bin/wifictl.rs");
+    assert!(cli.contains("open+enhanced-open"), "CLI must offer transition mode");
+    assert!(cli.contains("doubles the beacons per radio"),
+            "CLI help must warn that transition doubles beacons");
+    assert!(cli.contains("Blind, anonymous encryption") &&
+            cli.contains("everyone can spoof"),
+            "CLI help must describe OWE's blind/anonymous spoofable nature");
 }

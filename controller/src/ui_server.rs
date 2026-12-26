@@ -174,6 +174,35 @@ impl UiServer {
         eprintln!("audit: {}", line.trim_end());
     }
 
+    /// Streamable-HTTP MCP endpoint at /mcp: JSON-RPC over POST, bearer
+    /// API key or UI session for auth. Read-only tools only.
+    async fn handle_mcp(&self, req: HttpRequest, session: Option<crate::auth::Session>) -> Vec<u8> {
+        let headers: Vec<(String, String)> =
+            req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let authorized = session.is_some()
+            || crate::mcp::bearer_from_headers(&headers)
+                .and_then(|secret| crate::mcp::verify_api_key(&self.store, &secret))
+                .is_some();
+        if !authorized {
+            return error_json("401 Unauthorized", "API key or session required");
+        }
+        match req.method.as_str() {
+            "POST" => {}
+            // No SSE stream is offered: polling POST is the whole transport.
+            "GET" | "DELETE" | "HEAD" => {
+                return http_response("405 Method Not Allowed", "application/json",
+                    b"{\"error\":\"POST JSON-RPC only; no SSE stream\"}", &[]);
+            }
+            _ => return error_json("405 Method Not Allowed", "method not allowed"),
+        }
+        match crate::mcp::dispatch_streamable_http(&self.remote, &req.body).await {
+            Ok((200, Some(v))) => json_response("200 OK", &v, &[]),
+            Ok((202, _)) => http_response("202 Accepted", "application/json", b"", &[]),
+            Ok(_) => unreachable!(),
+            Err(e) => error_json("400 Bad Request", e),
+        }
+    }
+
     async fn handle(&self, req: HttpRequest) -> Vec<u8> {
         let (path_only, _) = match req.path.split_once('?') {
             Some((p, q)) => (p, Some(q)),
@@ -265,6 +294,9 @@ impl UiServer {
                     return error_json("502 Bad Gateway", e);
                 }
             }
+        }
+        if path_only == "/mcp" {
+            return self.handle_mcp(req, session).await;
         }
         if req.method == "POST" && path_only == "/v1/ui/login" {
             #[derive(serde::Deserialize)]

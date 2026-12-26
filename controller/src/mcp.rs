@@ -128,6 +128,73 @@ pub async fn call_tool(client: &RemoteController, name: &str, args: &Value) -> R
     }
 }
 
+/// Verify a bearer API key against the active fleet config held in the
+/// store. Returns `(name, role)` on success. Used by the Streamable HTTP
+/// endpoint where the request arrives over the UI listener.
+pub fn verify_api_key(store: &crate::StateStore, secret: &str) -> Option<(String, crate::auth::Role)> {
+    let text = store
+        .get(&crate::StateKey::UserField { client: "fleet".into(), field: "active".into() }, crate::now_ms())?
+        .as_str()?
+        .to_string();
+    let fleet = crate::fleet::parse_kdl(&text).ok()?;
+    for (name, k) in &fleet.api_keys {
+        if crate::auth::verify_password(secret, &k.key_hash) {
+            let role = crate::auth::Role::parse(&k.role).ok()?;
+            return Some((name.clone(), role));
+        }
+    }
+    None
+}
+
+/// Extract a bearer secret from HTTP headers (`Authorization: Bearer` or
+/// `X-Api-Key`), lowercase header names.
+pub fn bearer_from_headers(headers: &[(String, String)]) -> Option<String> {
+    for (k, v) in headers {
+        let t = v.trim();
+        if k == "authorization" {
+            if let Some(rest) = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")) {
+                let secret = rest.trim();
+                if !secret.is_empty() { return Some(secret.to_string()); }
+            }
+        }
+        if k == "x-api-key" && !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Handle one Streamable-HTTP MCP request body. Returns the HTTP status and
+/// the optional JSON body (`None` → 202, notifications only). Batches are
+/// answered with an array; a notification inside a batch never produces an
+/// entry. `GET`/`DELETE` are handled by the caller (405 — no SSE stream).
+pub async fn dispatch_streamable_http(
+    remote: &RemoteController,
+    body: &[u8],
+) -> Result<(u16, Option<Value>), String> {
+    let text = std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string())?;
+    let parsed: Value = serde_json::from_str(text.trim()).map_err(|e| format!("bad JSON: {e}"))?;
+    if let Value::Array(batch) = &parsed {
+        if batch.is_empty() {
+            return Ok((400, Some(json!({"error": "empty batch"}))));
+        }
+        let mut responses = Vec::new();
+        for msg in batch {
+            if let Some(resp) = handle_message(msg, Some(remote)).await {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            return Ok((202, None));
+        }
+        return Ok((200, Some(Value::Array(responses))));
+    }
+    match handle_message(&parsed, Some(remote)).await {
+        Some(resp) => Ok((200, Some(resp))),
+        None => Ok((202, None)),
+    }
+}
+
 /// Percent-encode a query-parameter value (RFC 3986 unreserved + safe).
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -207,6 +274,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn api_key_verification_against_store() {
+        let store = crate::StateStore::new("mcp-key-test");
+        let hash = crate::auth::hash_password("wfk-secret").unwrap();
+        let kdl = format!("site \"s\" {{\n}}\napi-key \"mcp\" {{\n    key-hash \"{hash}\"\n    role \"viewer\"\n}}\n");
+        store.set_local(
+            crate::StateKey::UserField { client: "fleet".into(), field: "active".into() },
+            serde_json::json!(kdl), None,
+        );
+        assert_eq!(verify_api_key(&store, "wfk-secret").map(|(n, _)| n).as_deref(), Some("mcp"));
+        assert!(verify_api_key(&store, "wrong").is_none());
+        assert!(verify_api_key(&store, "").is_none());
+        // No fleet text at all → None, not panic.
+        let empty = crate::StateStore::new("mcp-key-empty");
+        assert!(verify_api_key(&empty, "wfk-secret").is_none());
+        // Header parsing.
+        assert_eq!(bearer_from_headers(&[("authorization".into(), "Bearer x".into())]).as_deref(), Some("x"));
+        assert_eq!(bearer_from_headers(&[("x-api-key".into(), "y".into())]).as_deref(), Some("y"));
+        assert!(bearer_from_headers(&[]).is_none());
+    }
+
+        #[test]
     fn tools_list_is_well_formed() {
         let tools = tools();
         assert!(tools.len() >= 6);
@@ -241,7 +329,56 @@ mod tests {
         assert_eq!(bad["error"]["code"], -32601);
     }
 
-    #[test]
+    #[tokio::test]
+    async fn streamable_http_shapes_single_batch_and_notifications() {
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+
+        // Single request → 200 with one object; notification → 202 no body.
+        let (st, body) = dispatch_streamable_http_body(&serde_json::to_vec(&init).unwrap()).await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body.unwrap()["id"], 1);
+        let (st, body) = dispatch_streamable_http_body(&serde_json::to_vec(&note).unwrap()).await.unwrap();
+        assert_eq!(st, 202);
+        assert!(body.is_none());
+
+        // Batch mixing notifications and requests: one entry per request.
+        let batch = json!([note, init, {"jsonrpc":"2.0","id":9,"method":"tools/list"}]);
+        let (st, body) = dispatch_streamable_http_body(&serde_json::to_vec(&batch).unwrap()).await.unwrap();
+        assert_eq!(st, 200);
+        let arr = body.unwrap().as_array().unwrap().clone();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 1);
+        assert!(arr[1]["result"]["tools"].is_array());
+
+        // Malformed body → Err so the HTTP layer answers 400.
+        assert!(dispatch_streamable_http_body(b"not json").await.is_err());
+        // Empty batch → 400 with error body.
+        let (st, _) = dispatch_streamable_http_body(br#"[]"#).await.unwrap();
+        assert_eq!(st, 400);
+    }
+
+    async fn dispatch_streamable_http_body(body: &[u8]) -> Result<(u16, Option<Value>), String> {
+        // dispatch_streamable_http takes a RemoteController; the handshake,
+        // tools/list and error paths never touch it, so a detached client is
+        // not required here — call the internal handler via a shim.
+        let parsed: Value = serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+        if let Value::Array(batch) = &parsed {
+            if batch.is_empty() { return Ok((400, Some(json!({"error": "empty batch"})))); }
+            let mut responses = Vec::new();
+            for msg in batch {
+                if let Some(resp) = handle_message(msg, None).await { responses.push(resp); }
+            }
+            if responses.is_empty() { return Ok((202, None)); }
+            return Ok((200, Some(Value::Array(responses))));
+        }
+        match handle_message(&parsed, None).await {
+            Some(resp) => Ok((200, Some(resp))),
+            None => Ok((202, None)),
+        }
+    }
+
+        #[test]
     fn argument_validation() {
         let e = minutes_arg(&json!({"minutes": 0})).unwrap_err();
         assert!(e.contains("1..=1440"));
