@@ -655,7 +655,17 @@ impl RaRelayScheduler {
     }
 
     pub fn ensure_registered(&mut self, client_mac: [u8; 6], vlan: u16, now_ms: u64) {
-        self.clients.entry(client_mac).or_insert((vlan, now_ms));
+        match self.clients.get_mut(&client_mac) {
+            Some(entry) => {
+                if entry.0 != vlan {
+                    entry.0 = vlan;
+                    entry.1 = now_ms;
+                }
+            }
+            None => {
+                self.clients.insert(client_mac, (vlan, now_ms));
+            }
+        }
     }
 
     pub fn remove(&mut self, client_mac: &[u8; 6]) {
@@ -1024,6 +1034,23 @@ mod tests {
         assert_eq!(&due[0].1[14..], &frame[14..]);
         sched.remove(&[0x02, 0, 0, 0, 0, 1]);
         assert!(sched.poll(20000, &cache).is_empty());
+    }
+
+    #[test]
+    fn ra_scheduler_updates_vlan_for_reused_client_mac() {
+        let f100 = make_ra(1800);
+        let mut f102 = f100.clone();
+        f102[14 + 40 + 15] ^= 0x5a;
+        let mut cache = RaCache::default();
+        cache.update(parse_ra_frame(&f100, 100, 1000).unwrap());
+        cache.update(parse_ra_frame(&f102, 102, 1000).unwrap());
+        let mut sched = RaRelayScheduler::new(1000);
+        let mac = [0x02, 0, 0, 0, 0, 0x44];
+        sched.register(mac, 102, 1000);
+        sched.ensure_registered(mac, 100, 2000);
+        let due = sched.poll(3000, &cache);
+        assert_eq!(due.len(), 1);
+        assert_eq!(&due[0].1[14..], &f100[14..], "must switch to the current VLAN's RA");
     }
 
     #[test]
