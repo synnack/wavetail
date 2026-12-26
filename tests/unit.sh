@@ -31,11 +31,12 @@ cc -Wall -Wextra -Werror -o "$sta_tmp" \
 echo "== Agent beacon policy desired-state overrides =="
 bp_tmp="/tmp/opencode/wifictl-beacon-policy-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp" "$bp_tmp"' EXIT
-sdkhost="$(ls -d /tmp/opencode/openwrt-sdk-*/staging_dir/host 2>/dev/null | head -1)"
+sdkhost="$(cd tests/.. && ls -d /tmp/opencode/openwrt-sdk-*/staging_dir/host 2>/dev/null | head -1)"
 bp_flags=""
 bp_libs="-ljson-c"
 if [ -n "$sdkhost" ]; then
   bp_flags="-I$sdkhost/include -L$sdkhost/lib"
+  bp_libs="-Wl,-Bstatic -ljson-c -Wl,-Bdynamic"
 fi
 cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bp_tmp" \
   ap/agent/tests/beacon_policy_test.c $bp_libs
