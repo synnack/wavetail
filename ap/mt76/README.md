@@ -20,6 +20,9 @@ With `options mt7915e wifictl_nokey=Y`:
 ## Experiment artifacts
 
 - `999-wifictl-nokey.patch` — the mt7915 patch (7 lines of effect)
+- `999-wifictl-sta-rate.patch` — optional STA-sim TX rate injection for
+  legacy, HT, VHT and HE SU (`sta_he=1` by default; injected VHT MCS 10/11
+  selects HE SU)
 - Built via OpenWrt 25.12.6 SDK as `kmod-mt7915e` replacement
 - Test: AP-B (sta1, 5 GHz) associated to AP-A (wifictl-lab-5g)
 

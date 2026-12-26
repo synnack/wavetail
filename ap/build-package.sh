@@ -3,8 +3,8 @@
 # Usage: ap/build-package.sh <telemetry|agent|sta-sim> /path/to/openwrt-sdk
 set -eu
 
-pkg="${1:?usage: $0 <telemetry|agent> /path/to/openwrt-sdk}"
-sdk="${2:?usage: $0 <telemetry|agent> /path/to/openwrt-sdk}"
+pkg="${1:?usage: $0 <telemetry|agent|sta-sim> /path/to/openwrt-sdk}"
+sdk="${2:?usage: $0 <telemetry|agent|sta-sim> /path/to/openwrt-sdk}"
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 case "$pkg" in
   telemetry) name=wifictl-telemetry; conf=telemetry.conf; set -- "$root/ap/telemetry/src/node_exp.c"; libs="-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include -I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include/libnl3" ;;
@@ -28,9 +28,19 @@ if [ "$pkg" = agent ]; then
 fi
 chmod 755 "$stage/usr/sbin/$name" "$stage/etc/init.d/$name"
 chmod 644 "$stage/etc/wifictl/$conf" "$stage/etc/config/$name"
-"$sdk/staging_dir/host/bin/apk" mkpkg \
+set -- "$sdk/staging_dir/host/bin/apk" mkpkg \
   --info "name:$name" --info "version:0.1.0-r1" \
-  --info "description:wifictl AP $pkg" --info "arch:aarch64_cortex-a53" \
+  --info "arch:aarch64_cortex-a53" \
   --info "license:GPL-3.0-only" --info "origin:$name" \
   --files "$stage" --output "$out"
+if [ "$pkg" = sta-sim ]; then
+  # A root service and a PSK-bearing UCI file must not belong to the SDK user.
+  find "$stage" -type d -exec chmod 755 {} +
+  chmod 600 "$stage/etc/config/$name"
+  STAGING_DIR_HOST="$sdk/staging_dir/host" "$sdk/staging_dir/host/bin/fakeroot" \
+    "$@" --info 'description:wifictl standalone STA simulator' \
+    --info 'depends:libopenssl3'
+else
+  "$@" --info "description:wifictl AP $pkg"
+fi
 echo "$out"

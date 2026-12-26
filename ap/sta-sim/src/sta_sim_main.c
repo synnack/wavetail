@@ -1,52 +1,48 @@
-/* sta_sim — runtime: N virtual clients against a configurable BSS.
- *
- * Injects/receives 802.11 frames on a monitor vif (radiotap-wrapped) and
- * drives the per-client state machine: auth -> assoc -> 4-way handshake ->
- * DHCP -> RS, then answers echo requests and keeps the association alive
- * with null-function frames. All protocol logic lives in sta_sim_core.c
- * (shared with the host test).
- */
+/* Standalone STA bench. The operator owns the monitor vif and its channel. */
 #define _GNU_SOURCE
 #include "sta_sim.h"
+#include "sta_sim_monitor.h"
 
 #include <arpa/inet.h>
-#include <net/ethernet.h>
-#include <linux/filter.h>
-#include <netpacket/packet.h>
-#include <net/if.h>
-#include <sys/ioctl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/ethernet.h>
 #include <net/if.h>
+#include <net/if_arp.h>
+#include <netpacket/packet.h>
+#include <openssl/crypto.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
-/* Optional client-MAC base override (-M). NULL = derive from the BSSID. */
-const uint8_t *mac_base = NULL;
+#define SIM_MAX_BSS 4
 
-/* TX rate in radiotap units (500 kbps); 0 = driver default. */
-static uint8_t g_txrate;
+struct bss_profile {
+	uint8_t bssid[6];
+	char ssid[33];
+	sim_suite_t suite;
+	uint8_t pmk[32];
+	int first;
+	int count;
+};
 
-static struct sim_client g_clients[SIM_MAX_CLIENTS];
-static int g_nclients = 32;
-static uint8_t g_bssid[6];
-static char g_iface[IFNAMSIZ] = "mon0";
-static char g_ssid[SIM_SSID_MAX], g_pass[SIM_PASS_MAX];
-static sim_suite_t g_suite = SIM_SUITE_PSK2;
-static int g_mic_algo = SIM_MIC_CMAC;
-static int g_start_ms = 250;  /* stagger between client startups */
-static volatile sig_atomic_t g_run = 1;
-static int g_debug;
-static int g_rxdbg;
-static time_t g_boot;
+static struct sim_client clients[SIM_MAX_CLIENTS];
+static int count = 32, start_ms = 250, debug;
+static struct bss_profile bss[SIM_MAX_BSS];
+static int bss_count;
+static int client_bss[SIM_MAX_CLIENTS];
+static sim_suite_t suite;
+static int mac_even;
+static volatile sig_atomic_t running = 1;
+static struct sim_tx_rate rate, data_rate;
+static unsigned tx_errors;
 
-static void on_signal(int sig) { (void)sig; g_run = 0; }
+static void on_signal(int sig) { (void)sig; running = 0; }
 
 static uint64_t now_ms(void)
 {
@@ -55,381 +51,439 @@ static uint64_t now_ms(void)
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-static int ifindex_of(const char *name)
+static int parse_mac(const char *s, uint8_t out[6], int base)
 {
-	struct ifreq ifr;
-	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return -1;
-	int rc = ioctl(fd, SIOCGIFINDEX, &ifr);
-	close(fd);
-	return rc == 0 ? ifr.ifr_ifindex : -1;
-}
-
-/* Radiotap header for injection: present = 0x04 (rate only), rate in
- * 500 kbps units (mt76 ignores zero-field radiotap on TX). */
-static uint8_t g_txrate_unused;
-static int g_txerr;
-
-static uint8_t rt_hdr[10] = {0x00, 0x00, 10, 0, 0x04, 0, 0, 0, 0, 0};
-
-static int inject(int fd, int idx, const uint8_t *frame, int len)
-{
-	uint8_t buf[2400];
-	int rtlen;
-	if (g_txrate) { /* rate-bearing radiotap */
-		rt_hdr[2] = 10; rt_hdr[3] = 0;
-		rt_hdr[4] = 0x04; rt_hdr[8] = g_txrate;
-		rtlen = 10;
-	} else { /* plain header, driver picks the rate */
-		rt_hdr[2] = 8; rt_hdr[3] = 0;
-		rt_hdr[4] = 0; rt_hdr[8] = 0;
-		rtlen = 8;
-	}
-	if (len < 0 || len > (int)sizeof(buf) - rtlen) return -1;
-	memcpy(buf, rt_hdr, (size_t)rtlen);
-	memcpy(buf + rtlen, frame, (size_t)len);
-	struct sockaddr_ll sll;
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_ifindex = idx;
-	sll.sll_protocol = 0;
-	int n = (int)sendto(fd, buf, len + rtlen, MSG_DONTWAIT,
-			    (struct sockaddr *)&sll, sizeof(sll));
-	if (n < 0 && g_txerr++ < 5)
-		fprintf(stderr, "tx failed (%d): %s\n", len, strerror(errno));
-	return n;
-}
-
-static int parse_mac(const char *s, uint8_t out[6])
-{
-	unsigned int m[6] = {0};
-	int n = sscanf(s, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3],
-		       &m[4], &m[5]);
-	if (n < 4) return 0; /* 4 groups = base (rest zero), 6 = full */
 	for (int i = 0; i < 6; i++) {
-		if (m[i] > 0xff) return 0;
-		out[i] = (uint8_t)m[i];
+		if (!s[0] || !s[1] || strspn(s, "0123456789abcdefABCDEF") != 2)
+			return 0;
+		out[i] = (uint8_t)strtoul(s, NULL, 16);
+		s += 2;
+		if (!*s) return i == 5 || (base && i == 3);
+		if (*s++ != ':') return 0;
 	}
-	return n;
+	return 0;
 }
 
-static sim_suite_t parse_suite(const char *s)
+static int number(const char *s, int min, int max)
 {
-	if (!strcmp(s, "psk3") || !strcmp(s, "wpa3")) return SIM_SUITE_PSK3;
-	return SIM_SUITE_PSK2; /* psk2, wpa2 */
+	char *end;
+	errno = 0;
+	long n = strtol(s, &end, 10);
+	return !errno && s != end && !*end && n >= min && n <= max ? (int)n : -1;
 }
 
-static int parse_mic(const char *s)
+static int open_monitor(const char *name)
 {
-	if (!strcmp(s, "sha1")) return SIM_MIC_SHA1;
-	return SIM_MIC_CMAC;
+	unsigned idx = if_nametoindex(name);
+	if (!idx) return -1;
+	int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	int sndbuf = 4 << 20;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+	struct ifreq ifr = {0};
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", name);
+	if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0) goto fail;
+	if (ifr.ifr_hwaddr.sa_family != ARPHRD_IEEE80211_RADIOTAP) {
+		errno = EPROTOTYPE;
+		goto fail;
+	}
+	uint8_t aps[SIM_MAX_BSS][6];
+	for (int i = 0; i < bss_count; i++)
+		memcpy(aps[i], bss[i].bssid, 6);
+	if (sim_attach_filter_multi(fd, aps, bss_count,
+				    clients[0].mac, clients[count - 1].mac) < 0) goto fail;
+	struct sockaddr_ll addr = {
+		.sll_family = AF_PACKET, .sll_ifindex = (int)idx,
+		.sll_protocol = htons(ETH_P_ALL),
+	};
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) goto fail;
+	return fd;
+fail:
+	close(fd);
+	return -1;
 }
 
-static int client_tx(int fd, int idx, struct sim_client *c)
+static int parse_data_rate(const char *s, struct sim_tx_rate *r)
 {
-	uint8_t out[2400];
-	int n = 0;
-	switch (c->state) {
-	case SIM_IDLE:
-		n = sim_build_auth_req(c->mac, g_bssid, c->seq++, out, sizeof(out));
-		c->state = SIM_AUTH_SENT;
-		time(&c->state_time);
-		break;
-	case SIM_AUTH_SENT:
-	case SIM_ASSOC_SENT:
-		/* retransmit (assoc uses the same seq; APs tolerate) */
-		if (c->state == SIM_AUTH_SENT)
-			n = sim_build_auth_req(c->mac, g_bssid, c->seq++,
-					       out, sizeof(out));
-		else
-			n = sim_build_assoc_req(c, g_bssid, g_suite, g_ssid,
-						out, sizeof(out));
-		break;
-	case SIM_WAIT_M1:
-	case SIM_SENT_M2:
-		return 0; /* AP-driven; M1 retransmit triggers a new M2 */
-	case SIM_CONNECTED:
-		/* DHCP with unbounded retry; null keepalives keep the AP's
-		 * inactivity timer fed even while DHCP is failing. */
-		if (!c->sent_discover ||
-		    (time(NULL) - c->state_time >= 2 && !c->got_offer)) {
-			n = sim_build_dhcp(c, 0, g_bssid, out, sizeof(out));
-			c->sent_discover = 1;
-			c->dhcp_tries++;
-			c->state_time = time(NULL);
-		} else if (c->got_offer && !c->sent_request) {
-			n = sim_build_dhcp(c, 1, g_bssid, out, sizeof(out));
-			c->sent_request = 1;
-			c->dhcp_tries++;
-		} else if (time(NULL) - c->state_time >= 5) {
-			n = sim_build_null(c, g_bssid, out, sizeof(out));
-			c->state_time = time(NULL);
-		}
-		break;
-	case SIM_DHCP_BOUND:
-		if (!c->sent_rs) {
-			n = sim_build_rs(c, g_bssid, out, sizeof(out));
-			c->sent_rs = 1;
-			c->state = SIM_SLAAC_READY;
-			time(&c->state_time);
-		} else if (time(NULL) - c->state_time >= 15) {
-			n = sim_build_null(c, g_bssid, out, sizeof(out));
-			c->state_time = time(NULL);
-		}
-		break;
-	case SIM_SLAAC_READY:
-		/* keepalive: refresh AP inactivity timers every 15 s */
-		if (time(NULL) - c->state_time >= 15) {
-			n = sim_build_null(c, g_bssid, out, sizeof(out));
-			c->state_time = time(NULL);
-		}
-		break;
+	static const struct {
+		const char *name;
+		enum sim_rt_mode mode;
+		uint8_t value, nss, bw;
+	} rates[] = {
+		{ "ht20",  SIM_RT_HT,  15, 2, 0 },
+		{ "ht40",  SIM_RT_HT,  15, 2, 1 },
+		{ "vht20", SIM_RT_VHT,  9, 2, 0 },
+		{ "vht40", SIM_RT_VHT,  9, 2, 1 },
+		{ "vht80", SIM_RT_VHT,  9, 2, 2 },
+		{ "he20",  SIM_RT_HE,  11, 2, 0 },
+		{ "he40",  SIM_RT_HE,  11, 2, 1 },
+		{ "he80",  SIM_RT_HE,  11, 2, 2 },
+	};
+	for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+		if (strcmp(s, rates[i].name)) continue;
+		r->mode = rates[i].mode;
+		r->value = rates[i].value;
+		r->nss = rates[i].nss;
+		r->bw = rates[i].bw;
+		r->sgi = 0;
+		return 1;
 	}
-	if (n <= 0) return 0;
-	return inject(fd, idx, out, n);
+	return 0;
 }
 
-static void drive(int fd, int idx, uint64_t now)
+#define SIM_ACK_SLOTS 32
+static int ack_fd = -1;
+static uint8_t ack_slots[SIM_ACK_SLOTS][6];
+static unsigned int ack_next;
+static int ack_owner[SIM_ACK_SLOTS] = { [0 ... SIM_ACK_SLOTS - 1] = -1 };
+
+static int open_ack_control(const char *iface)
 {
-	(void)now;
-	/* progress line every 10 s */
-	static time_t last;
-	if (time(NULL) - last >= 10) {
-		last = time(NULL);
-		int cnt[8] = {0};
-		for (int i = 0; i < g_nclients; i++) cnt[g_clients[i].state]++;
-		fprintf(stderr,
-			"wifictl-sta-sim: up %lds | idle %d auth %d assoc %d "
-			"m1 %d m2 %d connected %d dhcp %d slaac %d\n",
-			(long)(time(NULL) - g_boot), cnt[0], cnt[1],
-			cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7]);
+	(void)iface;
+	return open("/sys/module/mt7915e/parameters/sta_ack_slot",
+		    O_WRONLY | O_CLOEXEC);
+}
+
+static void ack_slot_map(struct sim_client *c, const uint8_t *frame)
+{
+	char buf[64];
+	int idx = (int)(c - clients);
+	int slot = -1;
+	int settled = c->state == SIM_DHCP_BOUND && c->slaac_ready;
+	uint8_t subtype = (frame[0] >> 4) & 0x0f;
+
+	if (ack_fd < 0) return;
+	if ((frame[0] & 0x0c) == 0x08 && (subtype == 4 || subtype == 12))
+		return; /* null-data keepalive does not need a downlink ACK slot */
+	for (int i = 0; i < SIM_ACK_SLOTS; i++) {
+		if (!memcmp(ack_slots[i], c->mac, 6)) return;
 	}
-	for (int i = 0; i < g_nclients; i++) {
-		struct sim_client *c = &g_clients[i];
-		if (now < (uint64_t)i * (uint64_t)g_start_ms) continue; /* stagger */
-		switch (c->state) {
-		case SIM_IDLE:
-			client_tx(fd, idx, c);
-			break;
-		case SIM_AUTH_SENT:
-		case SIM_ASSOC_SENT:
-			if (time(NULL) >= c->state_time + 20)
-				c->state = SIM_IDLE; /* give up, restart */
-			else if (time(NULL) >= c->state_time + 1)
-				client_tx(fd, idx, c);
-			break;
-		case SIM_WAIT_M1:
-		case SIM_SENT_M2:
-			if (time(NULL) >= c->state_time + 10)
-				c->state = SIM_IDLE;
-			break;
-		case SIM_CONNECTED:
-			client_tx(fd, idx, c); /* self-gating on time */
-			break;
-		case SIM_DHCP_BOUND:
-		case SIM_SLAAC_READY:
-			if (time(NULL) >= c->state_time + 15)
-				client_tx(fd, idx, c);
-			break;
+	for (int i = 0; i < SIM_ACK_SLOTS; i++) {
+		if (!ack_slots[i][0]) { slot = i; break; }
+	}
+	if (slot < 0) {
+		int start = (int)(ack_next++ % SIM_ACK_SLOTS);
+		for (int n = 0; n < SIM_ACK_SLOTS; n++) {
+			int i = (start + n) % SIM_ACK_SLOTS;
+			int owner = ack_owner[i];
+			int owner_settled = owner >= 0 &&
+				clients[owner].state == SIM_DHCP_BOUND &&
+				clients[owner].slaac_ready;
+			if (owner < 0 || owner_settled) { slot = i; break; }
 		}
 	}
+	if (slot < 0) return;
+	int n = snprintf(buf, sizeof(buf), "%d %d %02x:%02x:%02x:%02x:%02x:%02x\n",
+			 sim_band_5g ? 1 : 0, slot,
+			 c->mac[0], c->mac[1], c->mac[2], c->mac[3], c->mac[4], c->mac[5]);
+	if (lseek(ack_fd, 0, SEEK_SET) < 0 || write(ack_fd, buf, (size_t)n) != n)
+		return;
+	memcpy(ack_slots[slot], c->mac, 6);
+	ack_owner[slot] = idx;
+	(void)settled;
+}
+
+static void inject(int fd, struct sim_client *c, const uint8_t *frame, int len)
+{
+	if (len > 0) ack_slot_map(c, frame);
+	uint8_t buf[2400 + SIM_TX_RADIOTAP_MAX];
+	const struct sim_tx_rate *rt = &rate;
+	if (data_rate.mode != SIM_RT_NONE && sim_is_unicast_data(frame, len))
+		rt = &data_rate;
+	int header = sim_tx_radiotap(buf, rt);
+	if (len > 0 && len <= (int)sizeof(buf) - header) {
+		memcpy(buf + header, frame, (size_t)len);
+		if (send(fd, buf, len + header, 0) == len + header) return;
+	} else {
+		errno = EMSGSIZE;
+	}
+	if (tx_errors++ < 10) perror("monitor tx");
+	sim_client_tx_failed(c);
+}
+
+static void report(uint64_t elapsed)
+{
+	int states[SIM_DHCP_BOUND + 1] = {0}, slaac = 0;
+	for (int i = 0; i < count; i++) {
+		states[clients[i].state]++;
+		if (clients[i].slaac_ready) slaac++;
+	}
+	fprintf(stderr, "up %llus | idle %d auth %d assoc %d waiting-M1 %d waiting-M3 %d "
+		"connected %d dhcp %d slaac %d tx-errors %u\n", (unsigned long long)(elapsed / 1000),
+		states[SIM_IDLE], states[SIM_AUTH_SENT], states[SIM_ASSOC_SENT],
+		states[SIM_WAIT_M1], states[SIM_SENT_M2],
+		states[SIM_CONNECTED] + states[SIM_DHCP_BOUND], states[SIM_DHCP_BOUND], slaac, tx_errors);
+}
+
+static void receive_frame(int fd, const uint8_t *frame, int len)
+{
+	uint8_t reply[2400];
+	int group = frame[4] & 1;
+	for (int i = 0; i < count; i++) {
+		struct sim_client *c = clients + i;
+		if (!group && memcmp(frame + 4, c->mac, 6)) continue;
+		enum sim_state before = c->state;
+		int conflict = c->dad_conflict;
+		struct bss_profile *p = &bss[client_bss[i]];
+		int n = sim_handle_frame(c, p->bssid, p->suite, p->ssid, NULL,
+					 frame, len, reply, sizeof(reply));
+		if (n > 0) inject(fd, c, reply, n);
+		if (!conflict && c->dad_conflict)
+			fprintf(stderr, "sta %d duplicate %s address\n", i, c->ll_ready ? "SLAAC" : "link-local");
+		if (before >= SIM_CONNECTED && c->state == SIM_IDLE && (frame[1] & 0x40) && !n)
+			fprintf(stderr, "sta %d rekey: starting a fresh association\n", i);
+		if (before != SIM_DHCP_BOUND && c->state == SIM_DHCP_BOUND) {
+			char ip[INET_ADDRSTRLEN];
+			fprintf(stderr, "sta %d DHCP %s\n", i, inet_ntop(AF_INET, c->spa, ip, sizeof(ip)));
+		}
+		if (debug && (before != c->state || n > 0 || !group))
+			fprintf(stderr, "sta %d rx %02x%02x len %d state %d->%d reply %d\n",
+				i, frame[0], frame[1], len, before, c->state, n);
+		if (!group) break;
+	}
+}
+
+static int run(int fd)
+{
+	uint64_t start = now_ms(), next_report = 0, tick = 0;
+	struct pollfd pfd = {.fd = fd, .events = POLLIN};
+	uint8_t buf[2400];
+	int started = 0;
+	while (running) {
+		uint64_t now = now_ms();
+		if (now >= tick) {
+			int active = 0;
+			for (int i = 0; i < started; i++) {
+				struct sim_client *c = clients + i;
+				if (!(c->state == SIM_DHCP_BOUND && c->slaac_ready))
+					active++;
+			}
+			if (started < count && active < SIM_ACK_SLOTS &&
+			    now - start >= (uint64_t)started * start_ms)
+				started++;
+			for (int i = 0; i < started; i++) {
+				struct sim_client *c = clients + i;
+				struct bss_profile *p = &bss[client_bss[i]];
+				int ready = c->slaac_ready;
+				int n = sim_client_tick(c, p->bssid, p->ssid, now, buf, sizeof(buf));
+				if (n > 0) inject(fd, c, buf, n);
+				if (!ready && c->slaac_ready) {
+					uint8_t address[16];
+					char ip[INET6_ADDRSTRLEN];
+					memcpy(address, c->ra_prefix, 8);
+					memcpy(address + 8, c->eui64, 8);
+					fprintf(stderr, "sta %d SLAAC %s\n", i,
+						inet_ntop(AF_INET6, address, ip, sizeof(ip)));
+				}
+			}
+			tick = now + 20;
+		}
+		if (now >= next_report) {
+			report(now - start);
+			next_report = now + 10000;
+		}
+		int ready = poll(&pfd, 1, (int)(tick - now));
+		if (!ready || (ready < 0 && errno == EINTR)) continue;
+		if (ready < 0 || !(pfd.revents & POLLIN)) return 1;
+		int n = (int)recv(fd, buf, sizeof(buf), MSG_TRUNC);
+		if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+		if (n < 0) return 1;
+		if (n > (int)sizeof(buf)) continue;
+		const uint8_t *frame;
+		int len = sim_strip_radiotap(buf, n, &frame);
+		if (len > 0) receive_frame(fd, frame, len);
+	}
+	report(now_ms() - start);
+	return 0;
+}
+
+static int parse_profile(const char *arg, struct bss_profile *p)
+{
+	char buf[160];
+	if (strlen(arg) >= sizeof(buf))
+		return 0;
+	strcpy(buf, arg);
+	char *c1 = strchr(buf, ',');
+	char *c2 = strrchr(buf, ',');
+	if (!c1 || !c2 || c1 == c2)
+		return 0;
+	*c1 = 0;
+	*c2 = 0;
+	if (!parse_mac(buf, p->bssid, 0) || !c1[1] || strlen(c1 + 1) > 32)
+		return 0;
+	strcpy(p->ssid, c1 + 1);
+	int n = number(c2 + 1, 1, SIM_MAX_CLIENTS);
+	if (n < 1)
+		return 0;
+	p->count = n;
+	return 1;
 }
 
 int main(int argc, char **argv)
 {
-	int ch;
-	while ((ch = getopt(argc, argv, "i:b:s:p:n:r:k:m:M:R:dh")) != -1) {
+	const char *iface = "mon0";
+	char *pass = NULL;
+	char input[66];
+	enum sim_mic mic = SIM_MIC_SHA1;
+	uint8_t base[6] = {0}, single_bssid[6] = {0};
+	const char *single_ssid = NULL;
+	struct bss_profile parsed[SIM_MAX_BSS] = {0};
+	struct in_addr static_ip = {0};
+	int have_base = 0, have_b = 0, have_s = 0, count_set = 0;
+	int parsed_count = 0, ch;
+	while ((ch = getopt(argc, argv, "i:b:s:S:p:n:r:k:m:M:B:R:D:P:Edh")) != -1) {
 		switch (ch) {
-		case 'd': g_debug = 1; break;
-		case 'i': snprintf(g_iface, IFNAMSIZ, "%s", optarg); break;
-		case 'b': parse_mac(optarg, g_bssid); break;
-		case 'M': {
-			static uint8_t base[6];
-			if (parse_mac(optarg, base) >= 4) mac_base = base;
+		case 'd': debug = 1; break;
+		case 'i': iface = optarg; break;
+		case 'b': if (!parse_mac(optarg, single_bssid, 0)) goto usage; have_b = 1; break;
+		case 'M':
+			memset(base, 0, sizeof(base));
+			if (!parse_mac(optarg, base, 1) || (base[0] & 3) != 2) goto usage;
+			have_base = 1;
 			break;
-		}
-		case 's': snprintf(g_ssid, SIM_SSID_MAX, "%s", optarg); break;
-		case 'p': snprintf(g_pass, SIM_PASS_MAX, "%s", optarg); break;
-		case 'n': g_nclients = atoi(optarg); break;
-		case 'r': g_start_ms = atoi(optarg); break;
-		case 'k': g_suite = parse_suite(optarg); break;
-		case 'm': g_mic_algo = parse_mic(optarg); break;
+		case 's': single_ssid = optarg; have_s = 1; break;
+		case 'P':
+			if (parsed_count >= SIM_MAX_BSS || !parse_profile(optarg, &parsed[parsed_count]))
+				goto usage;
+			parsed_count++;
+			break;
+		case 'E': mac_even = 1; break;
+		case 'B':
+			if (!strcmp(optarg, "5g")) sim_band_5g = 1;
+			else if (!strcmp(optarg, "2g")) sim_band_5g = 0;
+			else goto usage;
+			break;
+		case 'S':
+			if (inet_pton(AF_INET, optarg, &static_ip) != 1 || !(ntohl(static_ip.s_addr) >> 24))
+				goto usage;
+			break;
+		case 'p': pass = optarg; break;
+		case 'n': count = number(optarg, 1, SIM_MAX_CLIENTS); count_set = 1; break;
+		case 'r': start_ms = number(optarg, 0, 60000); break;
+		case 'k':
+			if (!strcmp(optarg, "psk2") || !strcmp(optarg, "wpa2")) suite = SIM_SUITE_PSK2;
+			else if (!strcmp(optarg, "psk3") || !strcmp(optarg, "wpa3")) suite = SIM_SUITE_PSK3;
+			else goto usage;
+			break;
+		case 'm':
+			if (!strcmp(optarg, "sha1")) mic = SIM_MIC_SHA1;
+			else if (!strcmp(optarg, "cmac")) mic = SIM_MIC_CMAC;
+			else goto usage;
+			break;
 		case 'R': {
-			int r = atoi(optarg);
-			if (r > 0) g_txrate = (uint8_t)(r * 2); /* Mbps -> 500kbps units */
+			int r = number(optarg, 1, 54);
+			if (r != 24 && r != 36 && r != 48 && r != 54) goto usage;
+			rate.mode = SIM_RT_LEGACY;
+			rate.value = (uint8_t)r;
 			break;
 		}
-		default:
-			fprintf(stderr,
-				"usage: wifictl-sta-sim -i <mon vif> -b <bssid> "
-				"-s <ssid> -p <psk> [-n clients] [-r start-ms] "
-				"[-k psk2|psk3|wpa2|wpa3] [-m cmac|sha1] [-M mac-base] [-R tx-mbps]\n");
-			return ch == 'h' ? 0 : 1;
+		case 'D':
+			if (!parse_data_rate(optarg, &data_rate)) goto usage;
+			break;
+		default: goto usage;
 		}
 	}
-	if (g_nclients < 1) g_nclients = 1;
-	if (g_nclients > SIM_MAX_CLIENTS) g_nclients = SIM_MAX_CLIENTS;
-	if (!g_bssid[0] || !g_ssid[0] || !g_pass[0]) {
-		fprintf(stderr, "wifictl-sta-sim: -b, -s, -p are required\n");
+	if (pass && !strcmp(pass, "-")) {
+		if (!fgets(input, sizeof(input), stdin)) goto usage;
+		input[strcspn(input, "\n")] = 0;
+		pass = input;
+	}
+	if (optind != argc || start_ms < 0 || strlen(iface) >= IFNAMSIZ ||
+	    !pass || strlen(pass) < 8 || strlen(pass) > 63)
+		goto usage;
+	if (parsed_count > 0) {
+		if (have_b || have_s)
+			goto usage;
+		int total = 0;
+		for (int i = 0; i < parsed_count; i++) {
+			if (!memcmp(parsed[i].bssid, (uint8_t[6]){0}, 6) ||
+			    (parsed[i].bssid[0] & 1) || !parsed[i].ssid[0] ||
+			    strlen(parsed[i].ssid) > 32 || parsed[i].count < 1)
+				goto usage;
+			total += parsed[i].count;
+		}
+		if (total < 1 || total > SIM_MAX_CLIENTS ||
+		    (count_set && count != total))
+			goto usage;
+		count = total;
+		bss_count = parsed_count;
+		memcpy(bss, parsed, sizeof(bss[0]) * (size_t)bss_count);
+	} else {
+		if (!have_b || !have_s ||
+		    !memcmp(single_bssid, (uint8_t[6]){0}, 6) ||
+		    (single_bssid[0] & 1) || !single_ssid || !single_ssid[0] ||
+		    strlen(single_ssid) > 32 || count < 1 || count > SIM_MAX_CLIENTS)
+			goto usage;
+		bss_count = 1;
+		memcpy(bss[0].bssid, single_bssid, 6);
+		strcpy(bss[0].ssid, single_ssid);
+		bss[0].count = count;
+	}
+	if (bss_count > 1 && !have_base)
+		goto usage;
+	if (mac_even && (!have_base || (((base[4] << 8) | base[5]) & 1)))
+		goto usage;
+	int start_suffix = have_base ? ((base[4] << 8) | base[5]) : 0;
+	int last_suffix = start_suffix + (mac_even ? sim_mac_suffix_even(count - 1) : count - 1);
+	if (last_suffix > 65535)
+		goto usage;
+	uint32_t ip = ntohl(static_ip.s_addr);
+	if (ip && ip + (uint32_t)(count - 1) < ip) goto usage;
+	for (int i = 0; i < bss_count; i++)
+		bss[i].suite = suite;
+	int ok = 1;
+	for (int i = 0; i < bss_count; i++)
+		ok &= sim_derive_pmk(pass, bss[i].ssid, bss[i].pmk);
+	OPENSSL_cleanse(pass, strlen(pass));
+	if (!ok) return 1;
+	int idx = 0;
+	for (int bi = 0; bi < bss_count; bi++) {
+		bss[bi].first = idx;
+		for (int k = 0; k < bss[bi].count; k++, idx++) {
+			struct sim_client *c = clients + idx;
+			int suffix_idx = mac_even ? sim_mac_suffix_even(idx) : idx;
+			if (!sim_client_init_pmk(c, bss[bi].bssid, suffix_idx,
+						 bss[bi].suite, bss[bi].pmk,
+						 have_base ? base : NULL))
+				goto usage;
+			c->mic = mic;
+			client_bss[idx] = bi;
+			if (ip) {
+				uint32_t addr = htonl(ip + (uint32_t)idx);
+				memcpy(c->static_ip, &addr, 4);
+				if (c->static_ip[0] == 127 || c->static_ip[0] >= 224) goto usage;
+			}
+		}
+	}
+	for (int i = 0; i < bss_count; i++)
+		OPENSSL_cleanse(bss[i].pmk, sizeof(bss[i].pmk));
+	int fd = open_monitor(iface);
+	if (fd < 0) {
+		perror("open filtered monitor");
 		return 1;
 	}
+	ack_fd = open_ack_control(iface);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
-
-	int idx = ifindex_of(g_iface);
-	if (idx < 0) {
-		fprintf(stderr, "wifictl-sta-sim: no such interface: %s\n", g_iface);
-		return 1;
-	}
-	/* TX socket (raw, protocol 0) + RX socket (ETH_P_ALL so we see every
-	 * frame the monitor vif delivers). TX injection on the RX socket also
-	 * works in theory, but the split matches the known-good path. */
-	int fd = socket(AF_PACKET, SOCK_RAW, 0);
-	int rxfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-	if (fd < 0 || rxfd < 0) {
-		perror("socket");
-		return 1;
-	}
-	struct sockaddr_ll sll;
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_ifindex = idx;
-	sll.sll_protocol = 0;
-	sll.sll_hatype = 1; /* ARPHRD_IEEE80211 monitor vif */
-	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0 && errno != EINVAL) {
-		perror("bind tx");
-		close(fd);
-		close(rxfd);
-		return 1;
-	}
-	sll.sll_protocol = htons(ETH_P_ALL);
-	if (bind(rxfd, (struct sockaddr *)&sll, sizeof(sll)) < 0 && errno != EINVAL) {
-		perror("bind rx");
-		close(fd);
-		close(rxfd);
-		return 1;
-	}
-	int flags = fcntl(rxfd, F_GETFL, 0);
-	if (flags >= 0) fcntl(rxfd, F_SETFL, flags | O_NONBLOCK);
-
-	g_boot = time(NULL);
-	setvbuf(stderr, NULL, _IONBF, 0);
-	for (int i = 0; i < g_nclients; i++) {
-		sim_client_init(&g_clients[i], g_bssid, i, g_suite, g_pass, g_ssid,
-				      mac_base);
-		g_clients[i].mic = g_mic_algo;
-	}
-	fprintf(stderr, "wifictl-sta-sim: %d clients, %s (%s) on %s -> "
-			"%02x:%02x:%02x:%02x:%02x:%02x, start every %dms\n",
-		g_nclients, g_ssid, g_suite == SIM_SUITE_PSK3 ? "GCMP-128" : "CCMP-128",
-		g_iface, g_bssid[0], g_bssid[1], g_bssid[2],
-		g_bssid[3], g_bssid[4], g_bssid[5], g_start_ms);
-
-	/* Our clients' MACs share a 4-byte prefix (mac[0..3]); with -M it is
-	 * the base, without it 0x02 || bssid[3..5]. */
-	static uint8_t mac_prefix[4];
-	if (mac_base) {
-		memcpy(mac_prefix, mac_base, 4);
-	} else {
-		mac_prefix[0] = 0x02;
-		mac_prefix[1] = g_bssid[3];
-		mac_prefix[2] = g_bssid[4];
-		mac_prefix[3] = g_bssid[5];
-	}
-	/* RX: accept unicast to our clients, IPv6 solicited-node multicast
-	 * (33:33:ff:<low3 of client MAC>), and broadcast (ARP/DHCP). Beacon
-	 * noise is skipped cheaply in userspace; the blocking read is
-	 * latency-critical for the software-ACK so nothing may queue ahead
-	 * of an AP->client frame for long. */
-	struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
-	setsockopt(rxfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-	uint8_t buf[2400];
-	while (g_run) {
-		int n = (int)read(rxfd, buf, sizeof(buf));
-		static int frames_since_drive;
-		if (n <= 0 || ++frames_since_drive >= 500) {
-			/* timeout (scheduler tick) or periodic drive */
-			frames_since_drive = 0;
-			drive(fd, idx, now_ms());
-		}
-		if (n <= 0) continue;
-		if (n < 24) continue;
-		int rtlen = (int)(buf[2] | ((int)buf[3] << 8));
-		if (rtlen < 8 || rtlen >= n) continue;
-		const uint8_t *frame = buf + rtlen;
-		int flen = n - rtlen;
-		/* Software-ACK burst: unicast mgmt/data to one of our clients,
-		 * from our BSS. hostapd gates the auth/assoc completion on the
-		 * AP's hw seeing our ACK; our injection latency (~300 us)
-		 * loses the first window, but the AP's hw retries open more.
-		 * Three copies per received retry reliably catch one. Plain
-		 * radiotap (driver default rate): explicit CCK rates are
-		 * unreliable on mt76 injection. */
-		if ((frame[0] & 0x0c) != 0x04 && /* not ctrl */
-		    !(frame[4] & 0x01) &&        /* unicast DA */
-		    !memcmp(frame + 4, mac_prefix, 4) &&
-		    !memcmp(frame + 10, g_bssid, 6)) {
-			uint8_t ack[24];
-			ack[0] = 0xd4; ack[1] = 0x00;
-			ack[2] = 0; ack[3] = 0;
-			memcpy(ack + 4, frame + 10, 6); /* RA = AP */
-			/* Cycle rates across the burst: the ACK must be
-			 * decodable at one of the AP's basic rates, and the
-			 * driver's default for injected ctrl frames may be
-			 * undecodable. 1M/2M/6M/12M x2 (covers window span). */
-			static const uint8_t rates[] = {0x0c, 0x04, 0x02, 0x18,
-							0x0c, 0x04, 0x02, 0x18};
-			for (int k = 0; k < 8; k++) {
-				rt_hdr[2] = 10; rt_hdr[4] = 0x04;
-				rt_hdr[8] = rates[k];
-				inject(fd, idx, ack, 10);
-			}
-			rt_hdr[2] = 8; rt_hdr[4] = 0; rt_hdr[8] = 0;
-		}
-		if (n < 24 + 8) continue;
-		uint16_t fctmp = (uint16_t)(frame[0] | ((uint16_t)frame[1] << 8));
-		/* skip noise: beacons/probe-responses not addressed to our
-		 * BSS, and our own loopbacks */
-		static const uint8_t bcast_mac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-		if ((fctmp & 0x0300) == 0x0100 /* to-DS (our TX loopback) */)
-			continue;
-		if (memcmp(frame + 10, g_bssid, 6) != 0 && /* a2 != BSSID */
-		    memcmp(frame + 4, bcast_mac, 6) != 0 &&
-		    memcmp(frame + 4, "\x33\x33", 2) != 0)
-			continue;
-		/* which client? unicast by MAC; broadcast/mcast by content */
-		int ci = -1;
-		for (int i = 0; i < g_nclients; i++)
-			if (!memcmp(frame + 4, g_clients[i].mac, 6)) {
-				ci = i;
-				break;
-			}
-		if (ci < 0 && (memcmp(frame + 4, bcast_mac, 6) == 0 ||
-			       !memcmp(frame + 4, "\x33\x33", 2))) {
-			/* broadcast/multicast: EAPoL/MIPv6 to group or ARP.
-			 * Deliver to the client whose solicited-node multicast
-			 * matches, else to client 0 (DHCP/ARP handled there). */
-			if (!memcmp(frame + 4, "\x33\x33\xff", 3)) {
-				for (int i = 0; i < g_nclients; i++)
-					if (!memcmp(frame + 7, g_clients[i].mac + 3, 3)) {
-						ci = i;
-						break;
-					}
-			} else {
-				ci = 0; /* broadcast L2: ARP/DHCP -> client 0 */
-			}
-		}
-		if (ci < 0) continue;
-		struct sim_client *c = &g_clients[ci];
-		uint8_t reply[2400];
-		int rn = sim_handle_frame(c, g_bssid, g_suite,
-					  g_ssid, g_pass, frame,
-					  flen, reply, sizeof(reply));
-		if (rn > 0) inject(fd, idx, reply, rn);
-	}
-	close(fd); close(rxfd);
-	return 0;
+	fprintf(stderr, "%s: %d PSK clients (%s%s), %d BSS, interval %dms, %s\n", iface, count,
+		suite == SIM_SUITE_PSK3 ? "GCMP-128" : "CCMP-128",
+		mac_even ? ", even-parity MAC suffix" : "", bss_count, start_ms,
+		ip ? "static" : "DHCP");
+	if (rate.mode != SIM_RT_NONE)
+		fprintf(stderr, "Requested %d Mb/s; verify the actual RX rate on the AP\n", rate.value);
+	if (data_rate.mode != SIM_RT_NONE)
+		fprintf(stderr, "Requested unicast data rate mode %d, MCS %u, %u MHz; verify on the AP\n",
+			data_rate.mode, data_rate.value, data_rate.bw == 2 ? 80 : data_rate.bw == 1 ? 40 : 20);
+	int rc = run(fd);
+	close(fd);
+	OPENSSL_cleanse(clients, sizeof(clients));
+	return rc;
+usage:
+	fprintf(stderr, "usage: wifictl-sta-sim -i <monitor> -p <psk|-> "
+		"(-b <bssid> -s <ssid> | -P <bssid,ssid,count> ...) "
+		"[-n clients] [-r start-ms] [-B 2g|5g] [-M mac-base] [-E] [-S ipv4-base] "
+		"[-k psk2|wpa2 (CCMP) or psk3|wpa3 (GCMP)] [-m sha1|cmac] "
+		"[-R 24|36|48|54] [-D ht20|ht40|vht20|vht40|vht80|he20|he40|he80] [-d]\n"
+		"PSK only; no SAE, Enterprise EAP or PMF.\n");
+	return ch == 'h' ? 0 : 1;
 }

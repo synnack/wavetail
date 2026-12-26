@@ -10,51 +10,41 @@
  *   5. IPv6: router solicitation from EUI-64 link-local, process RA,
  *      derive SLAAC address
  *   6. answer ICMP echo (v4) and ICMPv6 echo (EUI-64) requests
- * All traffic is injected/received on a monitor vif sharing the AP's
- * channel; frames are addressed per virtual MAC. The AP sees N real
- * stations (hostapd default max_num_sta 2007).
+ * Run only on a separate STA bench with a monitor vif on the AP's channel.
  *
  * Cipher suites (802.11 selectors, matching controller/src/ptk.rs which
  * has exactly one GCMP variant, tag 16):
  *   psk2/wpa2 -> CCMP-128 (00-0F-AC:04)
  *   psk3/wpa3 -> GCMP-128 (00-0F-AC:08)
- * PSK AKMs always derive a 16-byte KCK/KEK and 16-byte TK; the suites
- * differ only in the cipher framing (CCMP: 8B header, 8B MIC, CCM with
- * 2-byte AAD length prefix; GCMP: 8B header, 16B tag, plain GCM AAD).
+ * These names select PSK cipher profiles. SAE, Enterprise EAP and
+ * protected management frames (PMF) are not implemented.
  *
- * EAPoL MIC: standard APs (hostapd) use AES-128-CMAC (descriptor v2).
- * Controller-keyed BSSes use the controller's eapol_mic, which is
- * HMAC-SHA1 (ptk.rs). M3 verification tries both and remembers which
- * matched; -m selects the M2 algorithm.
+ * PSK uses descriptor v2 and HMAC-SHA1-128. PSK-SHA256 uses v3 and CMAC.
  *
  * Usage:
  *   wifictl-sta-sim -i <mon> -b <bssid> -s <ssid> -p <psk>
  *                   [-n clients] [-r start-ms] [-k suite] [-m cmac|sha1]
  *
- * Build: ap/build-package.sh sta-sim <sdk>  (host test: cc tests/sta_sim_test.c)
+ * Build: ap/build-package.sh sta-sim <sdk>  (host tests: tests/unit.sh)
  */
 #ifndef WIFICTL_STA_SIM_H
 #define WIFICTL_STA_SIM_H
 
 #include <stdint.h>
 #include <stddef.h>
-#include <time.h>
 
 #define SIM_MAX_CLIENTS 256
-#define SIM_SSID_MAX 33
-#define SIM_PASS_MAX 129
-#define SIM_IFACE_MAX 16
 
 /* BSS security suite: determines AKM/cipher in the RSN IE and the uplink
  * data cipher. Key lengths are 16 bytes for both. */
 typedef enum {
 	SIM_SUITE_PSK2 = 0, /* WPA2-PSK (AKM 2), CCMP-128 */
-	SIM_SUITE_PSK3 = 1, /* WPA3-style PSK+PMF (AKM 2, MFPC), GCMP-128 */
+	SIM_SUITE_PSK3 = 1, /* PSK with GCMP-128 */
 } sim_suite_t;
 
 enum sim_mic {
-	SIM_MIC_CMAC = 0, /* AES-128-CMAC: standard hostapd BSSes */
-	SIM_MIC_SHA1 = 1, /* HMAC-SHA1: controller-keyed BSSes (ptk.rs) */
+	SIM_MIC_SHA1 = 2,
+	SIM_MIC_CMAC = 3,
 };
 
 enum sim_state {
@@ -65,42 +55,53 @@ enum sim_state {
 	SIM_SENT_M2,     /* M2 out, waiting M3 */
 	SIM_CONNECTED,   /* M3 verified (TK live), M4 sent */
 	SIM_DHCP_BOUND,  /* v4 address acknowledged */
-	SIM_SLAAC_READY, /* v6 EUI-64 + (RA prefix if any) */
 };
 
 struct sim_client {
 	uint8_t mac[6];
 	uint8_t pmk[32];  /* PSK suites: PBKDF2(pass, ssid) */
+	enum sim_mic mic;
+	int use_gcmp;
+	uint16_t seq;
+	uint8_t eui64[8];
+	uint8_t lladdr[16];
+	uint8_t static_ip[4]; /* all zero selects DHCP */
+	uint64_t now_ms; /* monotonic time of the most recent scheduler tick */
+	/* Everything below is per association; clear it together on reset. */
 	uint8_t kck[16];  /* PTK KCK (16 for both suites) */
 	uint8_t kek[16];  /* PTK KEK */
+	uint8_t pending_tk[16]; /* not installed until M3 is authenticated */
 	uint8_t tk[16];   /* temporal key (CCMP-128 or GCMP-128) */
 	uint8_t gtk[16];  /* from M3 KDE (if the AP provides one) */
 	int gtk_len;
+	uint8_t gtk_id;
 	uint8_t anonce[32], snonce[32];
 	uint64_t replay;  /* last AP replay counter */
 	uint64_t pn;      /* our CCMP/GCMP packet number */
+	uint64_t rx_pn[2][16]; /* pairwise/group, then QoS TID */
 	uint16_t aid;     /* from assoc response */
-	uint16_t seq;     /* mgmt frame sequence number */
 	enum sim_state state;
-	enum sim_mic mic; /* M2 algorithm (CLI); M3 auto-detects */
-	int use_gcmp;     /* cipher: 0 = CCMP-128 (psk2), 1 = GCMP-128 (psk3) */
-	/* sub-state flags driving the retry scheduler in sta_sim_main.c */
-	int sent_m4, sent_discover, sent_request, sent_rs, got_offer;
-	int dhcp_tries;
+	uint64_t next_tx, next_rs, next_keepalive, rx_deadline;
+	int retries, sent_m4, sent_discover, sent_rs, got_offer;
 	uint8_t dhcp_server[4];
+	uint8_t dhcp_peer[6];
 	uint32_t dhcp_xid;
+	uint64_t renew_at, rebind_at, lease_until;
+	int renewing;
 	uint8_t spa[4];        /* IPv4 (set by DHCP ACK) */
-	uint8_t eui64[8];      /* interface identifier */
-	uint8_t lladdr[16];    /* fe80::EUI-64 */
 	uint8_t ra_prefix[16]; /* RA PIO prefix if advertised */
+	uint8_t router_ip[16], router_mac[6];
+	uint64_t router_until, next_neighbor, next_arp;
 	uint8_t ra_prefix_len;
 	uint32_t ra_lifetime;
-	time_t state_time;     /* when the current state was entered */
+	uint64_t prefix_until;
+	uint64_t dad_until;
+	int ll_ready, slaac_ready, dad_conflict;
 };
 
 /* ---- crypto (mirrors ptk.rs; both suites use 16-byte keys) ---- */
-void sim_derive_pmk(const char *passphrase, const char *ssid, uint8_t out[32]);
-void sim_derive_ptk(const uint8_t pmk[32],
+int sim_derive_pmk(const char *passphrase, const char *ssid, uint8_t out[32]);
+int sim_derive_ptk(enum sim_mic mic, const uint8_t pmk[32],
 		    const uint8_t aa[6], const uint8_t spa[6],
 		    const uint8_t anonce[32], const uint8_t snonce[32],
 		    uint8_t kck[16], uint8_t kek[16], uint8_t tk[16]);
@@ -134,13 +135,19 @@ int sim_build_null(struct sim_client *c, const uint8_t bssid[6],
 
 /* Decrypt a protected downlink data frame with the client's TK (or GTK for
  * multicast). Returns the plaintext after the SNAP/ethertype header (i.e.
- * the L3 packet), or 0 on failure. Exposed for tests and diagnostics. */
+ * the L3 packet), or 0 on failure. If `etype` is non-NULL it receives the
+ * SNAP ethertype (0x0800 IPv4, 0x0806 ARP, 0x86dd IPv6). */
 int sim_decrypt_data(const struct sim_client *c, const uint8_t *frame,
-		     int len, uint8_t *out, int outsz);
+		     int len, uint8_t *out, int outsz, uint16_t *etype);
 
-/* Build an AP-shaped (downlink) protected data frame: addr1 = client,
- * addr2 = bssid, addr3 = src. Used by tests to emulate the AP and by
- * diagnostics; the real AP builds these. */
+/* Build an AP-shaped (downlink) protected data frame: addr1 = a1 (client
+ * MAC for unicast, ff:ff:ff:ff:ff:ff for broadcast), addr2 = bssid,
+ * addr3 = src. Used by tests to emulate the AP. */
+int sim_build_ap_data_to(const struct sim_client *c, const uint8_t bssid[6],
+			 const uint8_t a1[6], const uint8_t src[6],
+			 sim_suite_t suite, uint16_t ethertype,
+			 const uint8_t *payload, int plen,
+			 uint8_t *out, int outsz);
 int sim_build_ap_data(const struct sim_client *c, const uint8_t bssid[6],
 		      const uint8_t src[6], sim_suite_t suite,
 		      uint16_t ethertype, const uint8_t *payload, int plen,
@@ -154,8 +161,18 @@ int sim_handle_frame(struct sim_client *c, const uint8_t bssid[6],
 		     const uint8_t *frame, int len,
 		     uint8_t *reply_buf, int reply_sz);
 
+/* Band for association capabilities: set via -B before client init. */
+extern int sim_band_5g;
+
 /* ---- identity ---- */
-void sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,
+void sim_client_reset(struct sim_client *c);
+void sim_client_tx_failed(struct sim_client *c);
+int sim_client_tick(struct sim_client *c, const uint8_t bssid[6], const char *ssid,
+		    uint64_t now_ms, uint8_t *out, int outsz);
+int sim_mac_suffix_even(int idx);
+int sim_client_init_pmk(struct sim_client *c, const uint8_t bssid[6], int i,
+			sim_suite_t suite, const uint8_t pmk[32], const uint8_t mac_base[6]);
+int sim_client_init(struct sim_client *c, const uint8_t bssid[6], int i,
 		     sim_suite_t suite, const char *pass, const char *ssid,
 		     const uint8_t mac_base[6]);
 

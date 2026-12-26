@@ -1,0 +1,115 @@
+diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1,10 +1,15 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2020 MediaTek Inc. */
+ 
++#include <linux/module.h>
+ #include "mt76_connac.h"
+ #include "mt76_connac2_mac.h"
+ #include "dma.h"
+ 
++static bool sta_he = true;
++module_param_named(sta_he, sta_he, bool, 0644);
++MODULE_PARM_DESC(sta_he, "treat injected VHT MCS 10/11 as HE SU");
++
+ #define HE_BITS(f)		cpu_to_le16(IEEE80211_RADIOTAP_HE_##f)
+ #define HE_PREP(f, m, v)	le16_encode_bits(le32_get_bits(v, MT_CRXV_HE_##m),\
+ 						 IEEE80211_RADIOTAP_HE_##f)
+@@ -582,20 +587,90 @@
+ 	else
+ 		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, key);
+ 
++	if (!is_8023 && info->flags & IEEE80211_TX_CTL_INJECTED &&
++	    info->control.rates[0].idx >= 0)
++		txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE);
++
+ 	if (txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE)) {
+-		/* Fixed rata is available just for 802.11 txd */
++		/* Fixed rate is available just for 802.11 txd */
+ 		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 		bool multicast = ieee80211_is_data(hdr->frame_control) &&
+ 				 is_multicast_ether_addr(hdr->addr1);
+-		u16 rate = mt76_connac2_mac_tx_rate_val(mphy,
+-							vif ? &vif->bss_conf : NULL,
+-							beacon, multicast);
++		struct ieee80211_tx_rate *tx_rate = &info->control.rates[0];
++		u16 rate;
+ 		u32 val = MT_TXD6_FIXED_BW;
++		u8 bw = 0, sgi = 0, ldpc = 0, he_ltf = 0;
++
++		if (!is_8023 && info->flags & IEEE80211_TX_CTL_INJECTED &&
++		    tx_rate->idx >= 0) {
++			if (tx_rate->flags & IEEE80211_TX_RC_VHT_MCS) {
++				u8 mcs = ieee80211_rate_get_vht_mcs(tx_rate);
++				u8 nss = ieee80211_rate_get_vht_nss(tx_rate);
++				u8 mode = MT_PHY_TYPE_VHT;
++
++				if (!nss)
++					nss = 1;
++
++				if (sta_he && mcs >= 10) {
++					mode = MT_PHY_TYPE_HE_SU;
++					he_ltf = 1;
++					ldpc = 1;
++				}
++				if (tx_rate->flags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++					bw = 3;
++				else if (tx_rate->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
++					bw = 2;
++				else if (tx_rate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
++					bw = 1;
++				if (tx_rate->flags & IEEE80211_TX_RC_SHORT_GI)
++					sgi = 1;
++				rate = FIELD_PREP(MT_TX_RATE_MODE, mode) |
++				       FIELD_PREP(MT_TX_RATE_NSS, nss - 1) |
++				       FIELD_PREP(MT_TX_RATE_IDX, mcs);
++			} else if (tx_rate->flags & IEEE80211_TX_RC_MCS) {
++				u8 mcs = tx_rate->idx;
++				u8 nss = 1 + (mcs >> 3);
++				u8 mode = (tx_rate->flags & IEEE80211_TX_RC_GREEN_FIELD) ?
++					  MT_PHY_TYPE_HT_GF : MT_PHY_TYPE_HT;
++
++				if (tx_rate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
++					bw = 1;
++				if (tx_rate->flags & IEEE80211_TX_RC_SHORT_GI)
++					sgi = 1;
++				if (info->flags & IEEE80211_TX_CTL_LDPC)
++					ldpc = 1;
++				rate = FIELD_PREP(MT_TX_RATE_MODE, mode) |
++				       FIELD_PREP(MT_TX_RATE_NSS, nss - 1) |
++				       FIELD_PREP(MT_TX_RATE_IDX, mcs);
++			} else {
++				int band = info->band;
++				int idx = tx_rate->idx;
++
++				if (band != NL80211_BAND_2GHZ)
++					idx += 4;
++				if (idx >= ARRAY_SIZE(mt76_rates))
++					idx = 0;
++				u16 hw = mt76_rates[idx].hw_value;
++				rate = FIELD_PREP(MT_TX_RATE_MODE, hw >> 8) |
++				       FIELD_PREP(MT_TX_RATE_NSS, 0) |
++				       FIELD_PREP(MT_TX_RATE_IDX, hw & 0xff);
++			}
++		} else {
++			rate = mt76_connac2_mac_tx_rate_val(mphy,
++							    vif ? &vif->bss_conf : NULL,
++							    beacon, multicast);
++		}
+ 
+ 		/* hardware won't add HTC for mgmt/ctrl frame */
+ 		txwi[2] |= cpu_to_le32(MT_TXD2_HTC_VLD);
+ 
+-		val |= FIELD_PREP(MT_TXD6_TX_RATE, rate);
++		val |= FIELD_PREP(MT_TXD6_TX_RATE, rate) |
++		       FIELD_PREP(MT_TXD6_BW, bw) |
++		       FIELD_PREP(MT_TXD6_SGI, sgi);
++		if (ldpc)
++			val |= MT_TXD6_LDPC;
++		if (he_ltf)
++			val |= FIELD_PREP(MT_TXD6_HELTF, he_ltf);
+ 		txwi[6] |= cpu_to_le32(val);
+ 		txwi[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
+ 
