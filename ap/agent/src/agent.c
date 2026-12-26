@@ -957,6 +957,12 @@ static const char *bfd_state_name(uint8_t st)
 	}
 }
 
+static void bfd_shutdown_cb(int sig);
+static void bfd_shutdown_exec(struct uloop_timeout *t);
+static void bfd_send_admin_down(struct bfd_session *s);
+static void l2tun_peers_admin_down(void);
+static struct uloop_timeout g_shutdown_timer;
+
 static void bfd_peer_string(const struct bfd_session *s, char *out, size_t outlen)
 {
 	if (s->family == AF_INET6) {
@@ -4197,6 +4203,69 @@ static void upload_pstore(void)
 	closedir(d);
 }
 
+/* Graceful-shutdown path: mark every BFD session AdminDown and send a
+ * final control packet, then stop the loop. Runs from the signal handler
+ * context via uloop's safe pattern: only set a flag, the uloop end callback
+ * does the network work. */
+static struct uloop_timeout g_shutdown_timer;
+static void bfd_shutdown_cb(int sig)
+{
+	(void)sig;
+	g_shutdown_timer.cb = bfd_shutdown_exec;
+	uloop_timeout_set(&g_shutdown_timer, 1);
+}
+
+static void bfd_shutdown_exec(struct uloop_timeout *t)
+{
+	(void)t;
+	for (int i = 0; i < g_bfd_count; i++) {
+		struct bfd_session *s = &g_bfd[i];
+		if (s->local_state == BFD_STATE_ADMIN_DOWN)
+			continue;
+		char ip[INET6_ADDRSTRLEN];
+		bfd_peer_string(s, ip, sizeof(ip));
+		fprintf(stderr, "bfd peer %s state %s -> AdminDown (shutdown)\n",
+			ip, bfd_state_name(s->local_state));
+		s->local_state = BFD_STATE_ADMIN_DOWN;
+	}
+	/* One pass of explicit AdminDown sends (final=1), bypassing the
+	 * state machine: peers must learn we are intentionally leaving. */
+	for (int i = 0; i < g_bfd_count; i++)
+		bfd_send_admin_down(&g_bfd[i]);
+	l2tun_peers_admin_down();
+	uloop_end();
+}
+
+/* Send a single AdminDown packet with the Final bit set. */
+static void bfd_send_admin_down(struct bfd_session *s)
+{
+	uint8_t pkt[24];
+	memset(pkt, 0, sizeof(pkt));
+	pkt[0] = 1 << 5;
+	pkt[1] = (BFD_STATE_ADMIN_DOWN << 6) | 0x10;
+	pkt[2] = 0; /* detect mult 0 = we are leaving */
+	pkt[3] = sizeof(pkt);
+	put_be32(&pkt[4], s->local_disc);
+	put_be32(&pkt[8], s->remote_disc);
+	put_be32(&pkt[12], 0);
+	put_be32(&pkt[16], 0);
+	put_be32(&pkt[20], 0);
+	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
+	if (fd >= 0)
+		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);
+}
+
+/* Flip every l2tun peer to inactive so the controllers rehash clients the
+ * moment we exit instead of after their detect timers. */
+static void l2tun_peers_admin_down(void)
+{
+	for (int i = 0; i < g_bfd_count; i++) {
+		char ip[INET6_ADDRSTRLEN];
+		bfd_peer_string(&g_bfd[i], ip, sizeof(ip));
+		l2tun_update_peer_active(ip, false);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const bool bench = argc >= 5 && !strcmp(argv[1], "--pmksa-bench");
@@ -4275,6 +4344,16 @@ int main(int argc, char **argv)
 	 * bounded (5s connect + 5s r/w) so a dead controller cannot wedge it. */
 	upload_pstore();
 	report_ap_info();
+	/* Graceful shutdown: procd sends SIGTERM on stop/reboot. Tell every
+	 * BFD peer we are going away (AdminDown, final bit) so the controllers
+	 * fail over instantly instead of waiting out the detection timer —
+	 * a stale Up would otherwise blackhole tunnel traffic until the
+	 * detect window lapses. */
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = bfd_shutdown_cb;
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 	uloop_run();
 	return 0;
 }

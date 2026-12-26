@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::StateStore;
+use crate::{now_ms, StateStore};
 
 const VICI_SOCKET: &str = "/var/run/charon.vici";
 
@@ -123,6 +123,25 @@ fn run_cmd(cmd: &str) -> (bool, String) {
             String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)),
         Err(e) => (false, format!("exec error: {e}")),
     }
+}
+
+/// Distinct AP endpoint IPs known to the store (for shutdown AdminDown
+/// fan-out). Bounded by the fleet size; duplicates removed.
+pub async fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
+    let snapshot = store.snapshot(now_ms());
+    let mut out = Vec::new();
+    for u in snapshot {
+        if let crate::StateKey::UserField { client, field } = &u.key {
+            if field == "endpoint" {
+                if let Some(ip) = u.value.as_str() {
+                    if !ip.is_empty() && !out.iter().any(|x| x == ip) {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn discover_lan_ip() -> Option<String> {

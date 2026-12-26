@@ -377,6 +377,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         _ = term.recv() => {},
         _ = peer_task => {},
     }
+    // Graceful shutdown: tell FRR's bfdd to AdminDown our BFD peers so the
+    // APs fail over immediately instead of waiting out their detect timers
+    // with a stale Up (which blackholes tunnel traffic). Then flush state.
+    {
+        let lan_ip = wifictl_core::tunnel_state::discover_lan_ip().unwrap_or_default();
+        for ap_ip in wifictl_core::tunnel_state::known_ap_endpoints(&store).await {
+            if ap_ip == lan_ip { continue; }
+            let _ = std::process::Command::new("vtysh")
+                .args(["-c", &format!("bfd peer {ap_ip} shutdown")])
+                .status();
+        }
+    }
     if let Some(url) = cfg.clickhouse_url.as_deref() {
         if let Err(e) = wifictl_core::persist::flush_state(url, &store).await {
             eprintln!("final state flush error: {e}");
