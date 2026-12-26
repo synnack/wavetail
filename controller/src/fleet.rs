@@ -34,6 +34,8 @@ pub struct VlanConfig {
 pub struct Site {
     pub name: String,
     pub country: Option<String>,
+    /// Optional external/internal domain used by active DNS/internet probes.
+    pub probe_domain: Option<String>,
 }
 
 /// Browser UI account stored in fleet.kdl (settable via wifictl). The
@@ -1115,15 +1117,16 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                     return Err(format!("duplicate site '{name}'"));
                 }
                 let country = node_field_string(node, &["country"]);
+                let probe_domain = node_field_string(node, &["probe-domain"]);
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
                         match child.name().value() {
-                            "country" => {}
+                            "country" | "probe-domain" => {}
                             other => return Err(format!("site: unknown child node '{other}'")),
                         }
                     }
                 }
-                sites.insert(name.clone(), Site { name, country });
+                sites.insert(name.clone(), Site { name, country, probe_domain });
             }
             "syslog" => {
                 if syslog.is_some() { return Err("duplicate syslog node".into()); }
@@ -1327,6 +1330,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         site.push(KdlEntry::new(KdlValue::from(s.name.as_str())));
         let mut sc = KdlDocument::new();
         push_stmt_opt_str(&mut sc, "country", &s.country);
+        push_stmt_opt_str(&mut sc, "probe-domain", &s.probe_domain);
         if !sc.nodes().is_empty() { site.set_children(sc); }
         doc.nodes_mut().push(site);
     }
@@ -1748,6 +1752,13 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 None,
             );
         }
+    }
+    for (name, site) in &fleet.sites {
+        store.set_local(
+            StateKey::UserField { client: format!("site:{name}"), field: "probe_domain".into() },
+            serde_json::json!(site.probe_domain),
+            None,
+        );
     }
     for (vid, vc) in &fleet.vlans {
         let _: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
@@ -3618,4 +3629,13 @@ ssid-profiles {
         let err = crate::config::validate_fleet(&fleet).unwrap_err();
         assert!(err.contains("at most 29 bytes"), "{err}");
     }
+    #[test]
+    fn site_probe_domain_parses_and_renders() {
+        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n    probe-domain \"probe.test\"\n}");
+        let f = parse_kdl(&kdl).unwrap();
+        assert_eq!(f.sites["lab"].probe_domain.as_deref(), Some("probe.test"));
+        let rendered = render_kdl(&f).unwrap();
+        assert!(rendered.contains("probe-domain") && rendered.contains("probe.test"), "{rendered}");
+    }
+
 }

@@ -109,7 +109,7 @@ fn split_args(line: &str) -> Vec<String> {
 }
 
 const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
-const SITE_PROPS: &[&str] = &["name", "country"];
+const SITE_PROPS: &[&str] = &["name", "country", "probe-domain"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
     "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
@@ -761,6 +761,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "name" => "Name",
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
+            "probe-domain" => "Domain used for active DNS/internet probes",
             "ssid" => "SSID profile reference or SSID value",
             "encryption" => "Wireless encryption mode (wpa2-psk, wpa2-enterprise, wpa3-enterprise, wpa3-sae, open, enhanced-open, open+enhanced-open); open+enhanced-open doubles beacons per radio",
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",

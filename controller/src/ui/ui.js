@@ -492,10 +492,18 @@ async function renderAp(name) {
       $('ap-reasons').replaceChildren(mk('span', { class: 'ok' }, 'No problems detected.'));
     }
     const fmtBps = b => b == null ? '-' : (b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s');
+    const sw = d.switch || {};
+    const lk = d.link || {};
+    const mt = d.mtu_probe || {};
+    const poe = d.lldp || {};
     $('ap-cards').replaceChildren(...cardNodes([
       ['Model', d.model || '-'], ['Endpoint', d.endpoint || '-'], ['Clients', d.clients_count],
       ['Total bandwidth', fmtBps(d.bandwidth_total_bps || 0)], ['RX bandwidth', fmtBps(d.bandwidth_rx_bps || 0)], ['TX bandwidth', fmtBps(d.bandwidth_tx_bps || 0)],
       ['Max airtime', (d.max_airtime ?? 0).toFixed(2) + '%'], ['Max noise', d.max_noise_dbm != null ? d.max_noise_dbm.toFixed(1) + ' dBm' : '-'],
+      ['Switch', sw.name || sw.mgmt_ip || sw.id || '-'], ['Switch port', sw.port_id || '-'],
+      ['Link', (lk.speed_mbps ? lk.speed_mbps + ' Mbit/s' : '-') + ' / MTU ' + (lk.mtu ?? '-')],
+      ['PoE', poe.poe_power_mw != null ? (poe.poe_power_mw / 1000).toFixed(1) + ' W' : '-'],
+      ['Path MTU to controller', mt.path_mtu != null ? mt.path_mtu + ' / expected ' + (mt.expected_mtu ?? '-') : '-'],
     ]));
     const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
     lineChartMulti($('ap-chart-bandwidth'), [

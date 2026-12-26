@@ -29,6 +29,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wifictl-agent \
 		$(PKG_BUILD_DIR)/agent.c $(PKG_BUILD_DIR)/lb_proxy_agent.c \
 		$(PKG_BUILD_DIR)/lb_proxy_pkt.c \
+		$(PKG_BUILD_DIR)/probe_pkt.c $(PKG_BUILD_DIR)/ops_probe.c \
 		-lubus -lubox -lssl -lcrypto -ljson-c
 endef
 

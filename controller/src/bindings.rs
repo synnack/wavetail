@@ -1086,6 +1086,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
         "ondemand_pmksa_forget", "authorize %s on %s method=%s",
         "post_disconnect", "/v1/agent/disconnect",
+        "ops_probe", "/v1/agent/ops",
     ] {
         assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
     }

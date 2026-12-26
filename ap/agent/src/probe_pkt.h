@@ -1,0 +1,28 @@
+#ifndef WIFICTL_PROBE_PKT_H
+#define WIFICTL_PROBE_PKT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* Build an Ethernet/IPv4/UDP DHCPDISCOVER. Returns frame length or -1. */
+int probe_build_dhcp_discover(uint8_t *buf, size_t cap,
+			      const uint8_t mac[6], uint32_t xid);
+
+/* Parse a DHCPOFFER/ACK/NAK matching xid+mac. Returns 1 on match, 0 otherwise.
+ * offered_ip/server_ip/dns are network-order bytes; dns_count is capped at 4. */
+int probe_parse_dhcp_reply(const uint8_t *frame, size_t len,
+			   uint32_t xid, const uint8_t mac[6],
+			   uint8_t msg_type, uint8_t offered_ip[4],
+			   uint8_t server_ip[4], uint8_t dns[4][4],
+			   int *dns_count);
+
+/* Build a DNS A query for name. Returns length or -1. */
+int probe_build_dns_a(uint8_t *buf, size_t cap, uint16_t id, const char *name);
+
+/* Parse a DNS response for id; returns 1 and writes first A answer to out[4]. */
+int probe_parse_dns_a(const uint8_t *buf, size_t len, uint16_t id, uint8_t out[4]);
+
+/* 16-bit ones-complement checksum helper (IP/ICMP). */
+uint16_t probe_csum16(const void *data, size_t len, uint32_t init);
+
+#endif

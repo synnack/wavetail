@@ -44,7 +44,9 @@
 #include "beacon_policy.h"
 #include "poll_sched.h"
 #include "bfd_timer.h"
+#include "ops_probe.h"
 static volatile int g_bindings_dirty;
+static void controller_host_from_url(const char *url, char *out, size_t outlen);
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
@@ -4465,6 +4467,32 @@ static void run_btm(json_object *root)
 	}
 }
 
+static void apply_desired_ops(json_object *root)
+{
+	const char *domain = json_get_string(root, "probe_domain");
+	int expected = 0;
+	json_object *mo = NULL;
+	if (json_object_object_get_ex(root, "mtu", &mo) &&
+	    json_object_get_type(mo) == json_type_int)
+		expected = json_object_get_int(mo);
+	int vlans[16];
+	int nv = 0;
+	json_object *arr = NULL;
+	if (json_object_object_get_ex(root, "probe_vlans", &arr) &&
+	    json_object_get_type(arr) == json_type_array) {
+		size_t n = json_object_array_length(arr);
+		for (size_t i = 0; i < n && nv < 16; i++) {
+			json_object *v = json_object_array_get_idx(arr, i);
+			if (v && json_object_get_type(v) == json_type_int) {
+				int vid = json_object_get_int(v);
+				if (vid > 0 && vid < 4095)
+					vlans[nv++] = vid;
+			}
+		}
+	}
+	ops_probe_set_config(domain, expected, vlans, nv);
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count || !g_cfg.apply_profile)
@@ -4489,6 +4517,7 @@ static void poll_desired(void)
 				apply_controller_uplinks(root);
 				apply_desired_beacon_policy(root);
 				apply_desired_neighbors(root);
+				apply_desired_ops(root);
 				run_loc_req(root);
 				run_btm(root);
 				json_object_put(root);
@@ -4505,6 +4534,7 @@ static void poll_desired(void)
 		apply_controller_uplinks(root);
 		apply_desired_beacon_policy(root);
 		apply_desired_neighbors(root);
+		apply_desired_ops(root);
 		run_loc_req(root);
 		run_btm(root);
 		/* Preferred: "profiles" array of per-interface resolved profiles.
@@ -4887,6 +4917,51 @@ static void l2tun_peers_admin_down(void)
 	}
 }
 
+static char *g_ops_report;
+static pthread_mutex_t g_ops_report_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *ops_worker_main(void *arg)
+{
+	char host[128];
+	snprintf(host, sizeof(host), "%s", (const char *)arg);
+	free(arg);
+	for (;;) {
+		struct timespec ts = { .tv_sec = 15 };
+		nanosleep(&ts, NULL);
+		char *json = ops_probe_collect_json(host);
+		if (json) {
+			pthread_mutex_lock(&g_ops_report_lock);
+			free(g_ops_report);
+			g_ops_report = json;
+			pthread_mutex_unlock(&g_ops_report_lock);
+		}
+		ts.tv_sec = 60;
+		nanosleep(&ts, NULL);
+	}
+	return NULL;
+}
+
+static void ops_post_cb(struct uloop_timeout *timer)
+{
+	char *json = NULL;
+	pthread_mutex_lock(&g_ops_report_lock);
+	json = g_ops_report;
+	g_ops_report = NULL;
+	pthread_mutex_unlock(&g_ops_report_lock);
+	if (json) {
+		size_t n = strlen(json);
+		for (int i = 0; i < g_cfg.controller_count; i++) {
+			size_t rlen = 0;
+			char *resp = https_request(g_cfg.controllers[i], "POST",
+						   "/v1/agent/ops", json, n,
+						   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+			if (resp) { free(resp); break; }
+		}
+		free(json);
+	}
+	uloop_timeout_set(timer, 1000);
+}
+
 int main(int argc, char **argv)
 {
 	const bool bench = argc >= 5 && !strcmp(argv[1], "--pmksa-bench");
@@ -4961,6 +5036,19 @@ int main(int argc, char **argv)
 	static struct uloop_timeout timer;
 	timer.cb = policy_tick;
 	uloop_timeout_set(&timer, 5000);
+	static struct uloop_timeout ops_timer;
+	ops_timer.cb = ops_post_cb;
+	uloop_timeout_set(&ops_timer, 1000);
+	if (g_cfg.controller_count > 0) {
+		char host[128];
+		controller_host_from_url(g_cfg.controllers[0], host, sizeof(host));
+		char *h = strdup(host);
+		pthread_t ops_tid;
+		if (h && pthread_create(&ops_tid, NULL, ops_worker_main, h) != 0)
+			free(h);
+		else if (h)
+			pthread_detach(ops_tid);
+	}
 	/* Crash-log upload after the agent is fully up; every request is
 	 * bounded (5s connect + 5s r/w) so a dead controller cannot wedge it. */
 	upload_pstore();

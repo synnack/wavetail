@@ -414,6 +414,18 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
+    if path.starts_with("/v1/agent/") {
+        if let Some(cn) = client_cn {
+            if !cn.starts_with("controller") {
+                let now = now_ms();
+                store.set_local(
+                    StateKey::UserField { client: format!("ap:{cn}"), field: "last_contact".into() },
+                    serde_json::json!(now),
+                    Some(now.saturating_add(300_000)),
+                );
+            }
+        }
+    }
     match (method, path) {
         ("POST", "/v1/floorplan/import") => {
             if !is_admin {
@@ -443,6 +455,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
         }
         ("GET", "/v1/state/aps") => {
             response("200 OK", &crate::users::aps_json(store, now_ms()))
+        }
+        ("GET", "/v1/state/ops") => {
+            response("200 OK", &crate::ops::ops_state_json(store, now_ms()))
         }
         ("GET", "/v1/state/snapshot") => {
             let updates = store.snapshot(now_ms());
@@ -487,6 +502,15 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 None,
             );
             response("200 OK", &serde_json::json!({"ok": true, "healthy": req.healthy}))
+        }
+        ("POST", "/v1/agent/ops") => {
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            match crate::ops::handle_agent_ops(store, cn, body) {
+                Ok(()) => response("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
         }
         ("POST", "/v1/agent/ap-info") => {
             let Some(cn) = client_cn else {
@@ -788,6 +812,19 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     }
                 }
             }
+            let mut probe_vlans: Vec<u32> = profiles
+                .iter()
+                .filter_map(|p| {
+                    if p.get("tunnel_mode").and_then(|v| v.as_str()) == Some("local-breakout") {
+                        p.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u32)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            probe_vlans.sort_unstable();
+            probe_vlans.dedup();
+            let probe_domain = crate::ops::probe_domain(store, at);
             response(
                 "200 OK",
                 &serde_json::json!({
@@ -817,6 +854,8 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     // 11k neighbor reports per BSS ifname (empty = none)
                     "neighbors": neighbors,
+                    "probe_vlans": probe_vlans,
+                    "probe_domain": probe_domain,
                     // 11v BTM steering actions (agent dedupes repeats)
                     "btm": btm,
                     // Pending locate request (mac+seq), null when none
@@ -3355,6 +3394,51 @@ ap "ap1" {
             store.get(&StateKey::UserField { client: mac.into(), field: "fast_reconnects".into() }, now_ms()),
             Some(serde_json::json!(1))
         );
+    }
+
+    #[tokio::test]
+    async fn agent_ops_and_desired_probe_config_are_wired() {
+        let store = StateStore::new("ops-api");
+        store.set_local(
+            StateKey::UserField { client: "site:lab".into(), field: "probe_domain".into() },
+            serde_json::json!("probe.test"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5", "ssid": "local",
+                "encryption": "psk2", "key": "k", "vlan": 5,
+                "tunnel_mode": "local-breakout", "band": "2g",
+            }),
+            None,
+        );
+        let desired = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let body: serde_json::Value = serde_json::from_slice(
+            &desired[desired.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]
+        ).unwrap();
+        assert_eq!(body["probe_vlans"], serde_json::json!([5]));
+        assert_eq!(body["probe_domain"], "probe.test");
+
+        let ops = serde_json::json!({
+            "link": {"iface": "eth0", "carrier": true, "speed_mbps": 1000, "mtu": 1500},
+            "mtu_path": 1500,
+            "mtu_expected": 9000,
+            "probes": [{"vlan": 5, "probe": "dhcp", "ok": true, "offered_ip": "10.0.0.5"}]
+        }).to_string();
+        let r = route(&store, "POST", "/v1/agent/ops", ops.as_bytes(), false, Some("ap1"), None).await;
+        assert!(r.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let mtu = store.get(
+            &StateKey::UserField { client: "ap:ap1".into(), field: "mtu_probe".into() },
+            now_ms(),
+        ).unwrap();
+        assert_eq!(mtu["degraded"], true);
+        let state = route(&store, "GET", "/v1/state/ops", b"", true, Some("controller0"), None).await;
+        let sb: serde_json::Value = serde_json::from_slice(
+            &state[state.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]
+        ).unwrap();
+        assert!(sb["vlans"].as_array().unwrap().iter().any(|v| v["vlan"] == "5"));
+        assert!(sb.get("switches").is_some());
     }
 
     #[tokio::test]

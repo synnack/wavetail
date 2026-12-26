@@ -35,6 +35,7 @@ pub mod ptk;
 pub mod peer;
 pub mod oidc;
 pub mod okc;
+pub mod ops;
 pub mod persist;
 pub mod radius;
 pub mod radius_proxy;

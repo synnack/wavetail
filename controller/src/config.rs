@@ -110,6 +110,9 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if let Some(c) = &site.country {
             if c.trim().is_empty() { return Err(format!("site '{name}': country must not be empty")); }
         }
+        if let Some(d) = &site.probe_domain {
+            if d.trim().is_empty() { return Err(format!("site '{name}': probe-domain must not be empty")); }
+        }
     }
     let check_site_ref = |owner: &str, site: &Option<String>| -> Result<(), String> {
         if let Some(s) = site {
@@ -752,7 +755,8 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     Ok(())
                 }
                 "country" => set_kdl_property(site, "country", raw),
-                other => Err(format!("usage: set site name|country <value> (unknown property '{other}')")),
+                "probe-domain" => set_kdl_property(site, "probe-domain", raw),
+                other => Err(format!("usage: set site name|country|probe-domain <value> (unknown property '{other}')")),
             }
         }
         "ssid-profile" => {

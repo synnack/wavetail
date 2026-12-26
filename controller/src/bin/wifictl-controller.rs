@@ -142,6 +142,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         wifictl_core::dataplane::spawn(store.clone());
     }
     wifictl_core::proxy_io::spawn(store.clone(), cfg.controller_id.clone(), 200_000);
+    wifictl_core::ops::spawn(store.clone());
     {
         let uplink_store = store.clone();
         let cid = cfg.controller_id.clone();

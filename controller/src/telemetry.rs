@@ -660,6 +660,10 @@ pub struct ApDetail {
     pub local_endpoint: Option<String>,
     pub pair: Option<serde_json::Value>,
     pub bfd: std::collections::BTreeMap<String, bool>,
+    pub switch: Option<serde_json::Value>,
+    pub lldp: Option<serde_json::Value>,
+    pub link: Option<serde_json::Value>,
+    pub mtu_probe: Option<serde_json::Value>,
     pub controllers: Vec<ControllerHealth>,
     pub clients: Vec<serde_json::Value>,
     pub clients_count: usize,
@@ -841,6 +845,10 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     let mut local_endpoint = None;
     let mut pair = None;
     let mut bfd: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut switch: Option<serde_json::Value> = None;
+    let mut lldp: Option<serde_json::Value> = None;
+    let mut link: Option<serde_json::Value> = None;
+    let mut mtu_probe: Option<serde_json::Value> = None;
     let mut found = false;
     for a in &ov.aps {
         if a["name"].as_str() == Some(ap_name) {
@@ -862,6 +870,14 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
                     pair = Some(u.value.clone());
                 } else if let Some(cid) = field.strip_prefix("bfd:") {
                     if let Some(up) = u.value.as_bool() { bfd.insert(cid.to_string(), up); }
+                } else if field == "switch" {
+                    switch = Some(u.value.clone());
+                } else if field == "lldp" {
+                    lldp = Some(u.value.clone());
+                } else if field == "link" {
+                    link = Some(u.value.clone());
+                } else if field == "mtu_probe" {
+                    mtu_probe = Some(u.value.clone());
                 }
             }
         }
@@ -869,12 +885,26 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     let users = crate::users::build_users(store, at_ms);
     let ap_clients: Vec<_> = users.iter().filter(|u| u.ap.as_deref() == Some(ap_name)).collect();
     let clients_count = ap_clients.len();
+    let mtu_degraded = mtu_probe
+        .as_ref()
+        .and_then(|v| v.get("degraded"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let status = if endpoint.is_none() && clients_count == 0 {
         status_reasons.push("No AP endpoint reported and no clients associated".into());
         "offline"
-    } else if bfd.values().any(|up| !up) {
+    } else if mtu_degraded || bfd.values().any(|up| !up) {
         for (cid, up) in &bfd {
             if !up { status_reasons.push(format!("BFD session to {cid} is down")); }
+        }
+        if let Some(m) = &mtu_probe {
+            if m.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                status_reasons.push(format!(
+                    "Path MTU to controller is {} (expected {})",
+                    m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0),
+                    m.get("expected_mtu").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+                ));
+            }
         }
         "warning"
     } else {
@@ -899,6 +929,10 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         local_endpoint,
         pair,
         bfd,
+        switch,
+        lldp,
+        link,
+        mtu_probe,
         controllers: ov.controllers,
         clients: Vec::new(),
         clients_count,

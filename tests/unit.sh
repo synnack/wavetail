@@ -19,6 +19,11 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$poll_tmp" \
   ap/agent/tests/poll_sched_test.c
 "$poll_tmp"
+probe_tmp="/tmp/opencode/wifictl-probe-pkt-test.$$"
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$probe_tmp" \
+  ap/agent/tests/probe_test.c ap/agent/src/probe_pkt.c
+"$probe_tmp"
+rm -f "$probe_tmp"
 echo "== Standalone STA simulator tests =="
 sta_tmp=$(mktemp /tmp/opencode/wifictl-sta-sim-test.XXXXXX)
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp"' EXIT

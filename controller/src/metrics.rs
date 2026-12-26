@@ -402,6 +402,57 @@ pub fn prometheus(store: &StateStore) -> String {
             }
         }
     }
+    for sw in crate::ops::switch_rows(store, now) {
+        let status = match sw.status.as_str() {
+            "up" => 1.0,
+            "warning" => 0.5,
+            _ => 0.0,
+        };
+        metric(&mut out, "wifictl_switch_status", &[("switch", &sw.id), ("name", sw.name.as_deref().unwrap_or("")), ("status", &sw.status)], status);
+        metric(&mut out, "wifictl_switch_aps", &[("switch", &sw.id)], sw.aps.len() as f64);
+        metric(&mut out, "wifictl_switch_aps_down", &[("switch", &sw.id)], sw.down_aps.len() as f64);
+    }
+    for u in store.snapshot(now) {
+        let StateKey::UserField { client, field } = &u.key else { continue };
+        if let Some(ap) = client.strip_prefix("ap:") {
+            match field.as_str() {
+                "mtu_probe" => {
+                    if let Some(v) = u.value.get("path_mtu").and_then(|v| v.as_u64()) {
+                        metric(&mut out, "wifictl_ap_path_mtu", &[("ap", ap)], v as f64);
+                    }
+                    let deg = u.value.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false);
+                    metric(&mut out, "wifictl_ap_mtu_degraded", &[("ap", ap)], if deg { 1.0 } else { 0.0 });
+                }
+                "link" => {
+                    if let Some(v) = u.value.get("speed_mbps").and_then(|v| v.as_u64()) {
+                        metric(&mut out, "wifictl_ap_link_speed_mbps", &[("ap", ap)], v as f64);
+                    }
+                    let up = u.value.get("carrier").and_then(|v| v.as_bool()).unwrap_or(false);
+                    metric(&mut out, "wifictl_ap_link_carrier", &[("ap", ap)], if up { 1.0 } else { 0.0 });
+                }
+                "lldp" => {
+                    if let Some(v) = u.value.get("poe_power_mw").and_then(|v| v.as_u64()) {
+                        metric(&mut out, "wifictl_ap_poe_power_mw", &[("ap", ap)], v as f64);
+                    }
+                    if let Some(v) = u.value.get("poe_class").and_then(|v| v.as_u64()) {
+                        metric(&mut out, "wifictl_ap_poe_class", &[("ap", ap)], v as f64);
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(vid) = client.strip_prefix("vlan:") {
+            if field == "probe" {
+                if let Some(o) = u.value.as_object() {
+                    for (k, v) in o {
+                        if matches!(k.as_str(), "dhcp" | "dns" | "internet") {
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            metric(&mut out, "wifictl_vlan_probe_ok", &[("vlan", vid), ("probe", k)], if ok { 1.0 } else { 0.0 });
+                        }
+                    }
+                }
+            }
+        }
+    }
     metric(&mut out, "wifictl_clients_total", &[], users.len() as f64);
     metric(&mut out, "wifictl_clients_associated", &[], clients_associated as f64);
     metric(&mut out, "wifictl_clients_with_ipv4", &[], clients_ipv4 as f64);
