@@ -723,9 +723,9 @@ async function renderSta(mac) {
       ['Contention factor', ge.contention_factor != null ? (ge.contention_factor * 100).toFixed(1) + '%' : '-'],
       ['Usable airtime', ge.usable_airtime_pct != null ? ge.usable_airtime_pct.toFixed(1) + '%' : '-'],
       ['Measured uplink (counter)', fmtBps(rx)], ['Measured downlink (counter)', fmtBps(tx)],
-      ['TX retries', retries ?? '-'], ['TX failed', failed ?? '-'],
-      ['TX packets', latest('wlan_station_tx_packets')?.value ?? '-'], ['RX packets', latest('wlan_station_rx_packets')?.value ?? '-'],
-      ['TX bytes', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes', latest('wlan_station_rx_bytes')?.value ?? '-'],
+      ['TX retries (total)', retries ?? '-'], ['TX failed (total)', failed ?? '-'],
+      ['TX packets (total)', latest('wlan_station_tx_packets')?.value ?? '-'], ['RX packets (total)', latest('wlan_station_rx_packets')?.value ?? '-'],
+      ['TX bytes (total)', latest('wlan_station_tx_bytes')?.value ?? '-'], ['RX bytes (total)', latest('wlan_station_rx_bytes')?.value ?? '-'],
       ['Connected time', connected != null ? connected.toFixed(0) + ' s' : '-'],
       ['Telemetry samples', telemetry.length], ['Logs', (d.logs || []).length],
     ]));
