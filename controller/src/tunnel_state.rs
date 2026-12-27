@@ -1692,6 +1692,10 @@ mod tests {
     fn routed_interface_reconcile_contract_and_packages() {
         let ts = include_str!("../src/tunnel_state.rs");
         assert!(ts.contains("reconcile_routed_interfaces"), "routed-interface reconcile missing");
+        assert!(ts.contains("anycast_gateway_mac(ri.vid)"),
+            "routed-interface reconcile must program the shared anycast gateway MAC");
+        assert!(ts.contains("ip link set dev {vif} address {want_mac}"),
+            "routed-interface reconcile must set the gateway MAC on br100.<vid>");
         assert!(ts.contains("AdvRASolicitedUnicast on;"), "RA solicited unicast required");
         assert!(ts.contains("RDNSS"), "RDNSS required");
         assert!(ts.contains("/etc/radvd.conf"));

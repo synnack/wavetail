@@ -932,6 +932,10 @@ fn evpn_ownership_and_syslog_services_are_wired() {
     let vxlan = include_str!("../../ansible/roles/evpn/templates/wifictl-vxlan.service.j2");
     assert!(vxlan.contains("bridge fdb del 00:00:00:00:00:00"),
             "VXLAN service must prune stale static FDB entries (self-IP loop guard)");
+    assert!(vxlan.contains("grep \"^00:00:00:00:00:00 dst \"")
+            && vxlan.contains("cut -d\" \" -f3")
+            && vxlan.contains("case \"$ip\" in"),
+            "VXLAN FDB pruning must select only all-zero static dst entries");
     let tasks = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
     assert!(tasks.contains("wifictl-syslog"), "syslog service deployment missing");
     assert!(tasks.contains("syslog.toml.j2"), "syslog config template missing");
