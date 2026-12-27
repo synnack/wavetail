@@ -98,7 +98,7 @@ static void test_btm_args(void)
 {
 	char out[512];
 
-	/* With candidate NR: abridged + neighbors array, canonical MAC. */
+	/* With candidate neighbor report: abridged + neighbors array, canonical MAC. */
 	CHECK(steer_btm_args("AA:BB:CC:DD:EE:01",
 			     "0200000000020080248100006c02012c00", out, sizeof(out)));
 	CHECK(strstr(out, "\"addr\":\"aa:bb:cc:dd:ee:01\""));
@@ -107,13 +107,13 @@ static void test_btm_args(void)
 	/* The blob is single-quoted for shell-safe ubus invocation. */
 	CHECK(out[0] == '\'' && out[strlen(out) - 1] == '\'');
 
-	/* Without NR (empty or NULL): plain abridged request. */
+	/* Without a neighbor report (empty or NULL): plain abridged request. */
 	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", "", out, sizeof(out)));
 	CHECK(strstr(out, "\"addr\":\"aa:bb:cc:dd:ee:02\""));
 	CHECK(!strstr(out, "neighbors"));
 	CHECK(steer_btm_args("aa:bb:cc:dd:ee:02", NULL, out, sizeof(out)));
 
-	/* Invalid inputs rejected: bad MAC, odd-length hex, too-short NR. */
+	/* Invalid inputs rejected: bad MAC, odd-length hex, too-short report. */
 	CHECK(!steer_btm_args("zz", NULL, out, sizeof(out)));
 	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", "abcde", out, sizeof(out)));
 	CHECK(!steer_btm_args("aa:bb:cc:dd:ee:03", "aabb", out, sizeof(out)));

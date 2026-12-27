@@ -261,9 +261,9 @@ fn dedupe_btm(list: &[serde_json::Value]) -> Vec<serde_json::Value> {
         let Some(mac) = v.get("mac").and_then(|m| m.as_str()) else { continue };
         match best.get(mac) {
             Some(prev) => {
-                let prev_nr = prev.get("nr").and_then(|n| n.as_str()).unwrap_or("");
-                let this_nr = v.get("nr").and_then(|n| n.as_str()).unwrap_or("");
-                if this_nr.len() > prev_nr.len() {
+                let prev_report = prev.get("neighbor_report").and_then(|n| n.as_str()).unwrap_or("");
+                let this_report = v.get("neighbor_report").and_then(|n| n.as_str()).unwrap_or("");
+                if this_report.len() > prev_report.len() {
                     best.insert(mac.to_string(), v.clone());
                 }
             }
@@ -869,7 +869,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 if band_rank(crate::neighbor::op_class_band(b.op_class)) < client_rank {
                     continue;
                 }
-                let nr = crate::neighbor::NeighborEntry {
+                let neighbor = crate::neighbor::NeighborEntry {
                     bssid: b.bssid.clone(),
                     ssid: b.ssid.clone(),
                     op_class: b.op_class,
@@ -879,8 +879,8 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 };
                 btm.push(serde_json::json!({
                     "mac": client,
-                    "target": nr.bssid,
-                    "nr": crate::neighbor::neighbor_report_hex(&nr),
+                    "target": neighbor.bssid,
+                    "neighbor_report": crate::neighbor::neighbor_report_hex(&neighbor),
                 }));
                 // Record the steer for roam-back detection (assoc route).
                 {
@@ -3051,7 +3051,7 @@ ap "a1" {
         assert_eq!(btm.len(), 1, "{btm:?}");
         assert_eq!(btm[0]["target"], "02:00:00:00:10:02");
         // NR candidate present and client marked steered.
-        assert!(btm[0]["nr"].as_str().map(|s| s.len() >= 26).unwrap_or(false));
+        assert!(btm[0]["neighbor_report"].as_str().map(|s| s.len() >= 26).unwrap_or(false));
         let last = store.get(&StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "btm_last".into() }, now_ms()).unwrap();
         assert_eq!(last["from"], "ap1");
         assert_eq!(last["to"], "ap2");
@@ -3200,19 +3200,21 @@ ap "a1" {
 
     #[test]
     fn btm_dedupe_keeps_one_action_per_client() {
-        let mk = |mac: &str, nr: &str| serde_json::json!({"mac": mac, "target": "t", "nr": nr});
+        let mk = |mac: &str, report: &str| {
+            serde_json::json!({"mac": mac, "target": "t", "neighbor_report": report})
+        };
         let a = mk("02:00:00:00:00:01", "aabb");
         let longer = mk("02:00:00:00:00:01", "aabbccddeeff001122334455667788990011");
         let b = mk("02:00:00:00:00:02", "ccdd");
-        // Same client twice: the longer (richer) NR wins, order-independent.
+        // Same client twice: the richer neighbor report wins, order-independent.
         let out = dedupe_btm(&[a.clone(), b.clone(), longer.clone()]);
         assert_eq!(out.len(), 2);
         let first = out.iter().find(|v| v["mac"] == "02:00:00:00:00:01").unwrap();
-        assert_eq!(first["nr"], longer["nr"]);
+        assert_eq!(first["neighbor_report"], longer["neighbor_report"]);
         let out2 = dedupe_btm(&[b, longer.clone(), a]);
         assert_eq!(out2.len(), 2);
         let first2 = out2.iter().find(|v| v["mac"] == "02:00:00:00:00:01").unwrap();
-        assert_eq!(first2["nr"], longer["nr"]);
+        assert_eq!(first2["neighbor_report"], longer["neighbor_report"]);
         // Sorted by MAC for stable agent-side consumption.
         let macs: Vec<&str> = out.iter().filter_map(|v| v["mac"].as_str()).collect();
         assert!(macs.windows(2).all(|w| w[0] <= w[1]));

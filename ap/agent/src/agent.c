@@ -1710,9 +1710,9 @@ static char *read_http_body(SSL *ssl, int *reuse_ok)
 		if (have_need && len >= body_start + need) { *reuse_ok = 1; break; }
 		if (len + 1024 + 1 > cap) {
 			size_t ncap = cap * 2;
-			char *nr = realloc(raw, ncap);
-			if (!nr) break;
-			raw = nr; cap = ncap;
+			char *grown = realloc(raw, ncap);
+			if (!grown) break;
+			raw = grown; cap = ncap;
 		}
 		int n = SSL_read(ssl, raw + len, (int)(cap - len - 1));
 		if (n <= 0) {
@@ -4351,14 +4351,16 @@ static void apply_desired_beacon_policy(json_object *root)
 }
 
 /* ---- 11k neighbor reports (controller-computed) ----
- * The desired state carries {"neighbors":{ifname:[{bssid,ssid,nr},...]}}
- * where nr is the prebuilt Neighbor Report element body (hex). Push each
- * list into hostapd's neighbor DB via rrm_nr_set (which replaces the whole
- * DB for that BSS — idempotent full sync). Per-iface content hashes keep
- * the common no-change poll a no-op. */
+ * The desired state carries {"neighbors":{ifname:[{bssid,ssid,
+ * neighbor_report},...]}} where neighbor_report is the prebuilt Neighbor
+ * Report element body (hex). Push each list into hostapd's neighbor DB via
+ * rrm_nr_set (which replaces the whole DB for that BSS — idempotent full
+ * sync; the wire element inside the list keeps hostapd's positional
+ * layout). Per-iface content hashes keep the common no-change poll a
+ * no-op. */
 
-static struct { char ifname[32]; uint64_t hash; } g_nr_applied[MAX_IFACES];
-static int g_nr_applied_n;
+static struct { char ifname[32]; uint64_t hash; } g_neighbor_db_applied[MAX_IFACES];
+static int g_neighbor_db_applied_n;
 
 static bool ssid_ubus_safe(const char *s)
 {
@@ -4372,16 +4374,6 @@ static bool ssid_ubus_safe(const char *s)
 	return true;
 }
 
-static bool nr_hex_ok(const char *s)
-{
-	size_t n;
-	if (!s || (n = strlen(s)) < 26 || n > 512 || (n % 2))
-		return false;
-	for (const char *p = s; *p; p++)
-		if (!isxdigit((unsigned char)*p))
-			return false;
-	return true;
-}
 
 static void apply_desired_neighbors(json_object *root)
 {
@@ -4398,13 +4390,13 @@ static void apply_desired_neighbors(json_object *root)
 		const char *js = json_object_to_json_string(arr);
 		uint64_t h = js ? fnv1a(js) : 0;
 		int slot = -1;
-		for (int j = 0; j < g_nr_applied_n; j++) {
-			if (!strcmp(g_nr_applied[j].ifname, ifname)) {
+		for (int j = 0; j < g_neighbor_db_applied_n; j++) {
+			if (!strcmp(g_neighbor_db_applied[j].ifname, ifname)) {
 				slot = j;
 				break;
 			}
 		}
-		if (slot >= 0 && g_nr_applied[slot].hash == h) {
+		if (slot >= 0 && g_neighbor_db_applied[slot].hash == h) {
 			keep[slot] = true;
 			continue;
 		}
@@ -4416,23 +4408,23 @@ static void apply_desired_neighbors(json_object *root)
 			json_object *e = json_object_array_get_idx(arr, k);
 			const char *bssid = json_get_string(e, "bssid");
 			const char *ssid = json_get_string(e, "ssid");
-			const char *nr = json_get_string(e, "nr");
+			const char *report = json_get_string(e, "neighbor_report");
 			unsigned int m[6];
 			char extra[2];
-			if (!bssid || !ssid || !nr ||
+			if (!bssid || !ssid || !report ||
 			    sscanf(bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
 				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
 				   extra) != 6 ||
 			    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
 			    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff)
 				continue;
-			if (!ssid_ubus_safe(ssid) || !nr_hex_ok(nr))
+			if (!ssid_ubus_safe(ssid) || !steer_neighbor_report_ok(report))
 				continue;
 			int w = snprintf(list + off, sizeof(list) - (size_t)off,
 					 "%s[\"%02x:%02x:%02x:%02x:%02x:%02x\",\"%s\",\"%s\"]",
 					 count ? "," : "",
 					 m[0], m[1], m[2], m[3], m[4], m[5],
-					 ssid, nr);
+					 ssid, report);
 			if (w <= 0 || w >= (int)sizeof(list) - off)
 				break;
 			off += w;
@@ -4446,12 +4438,12 @@ static void apply_desired_neighbors(json_object *root)
 			 "ubus call hostapd.%s rrm_nr_set '%s' 2>/dev/null",
 			 ifname, list);
 		if (system(cmd) == 0) {
-			if (slot < 0 && g_nr_applied_n < MAX_IFACES)
-				slot = g_nr_applied_n++;
+			if (slot < 0 && g_neighbor_db_applied_n < MAX_IFACES)
+				slot = g_neighbor_db_applied_n++;
 			if (slot >= 0) {
-				snprintf(g_nr_applied[slot].ifname,
-					 sizeof(g_nr_applied[slot].ifname), "%s", ifname);
-				g_nr_applied[slot].hash = h;
+				snprintf(g_neighbor_db_applied[slot].ifname,
+					 sizeof(g_neighbor_db_applied[slot].ifname), "%s", ifname);
+				g_neighbor_db_applied[slot].hash = h;
 			}
 			fprintf(stderr, "neighbor db %s: %d entries\n", ifname, count);
 		}
@@ -4612,9 +4604,10 @@ static void run_loc_req(json_object *root)
 	}
 }
 
-/* 11v BTM steering from desired: {"btm":[{"mac":..,"target":..,"nr":hex}]}.
- * The candidate list carries the controller-built neighbor report. Same
- * (client,target) is not repeated for 10 minutes. */
+/* 11v BTM steering from desired: {"btm":[{"mac":..,"target":..,
+ * "neighbor_report":hex}]}. The candidate list carries the controller-built
+ * Neighbor Report element. Same (client,target) is not repeated for 10
+ * minutes. */
 static void run_btm(json_object *root)
 {
 	json_object *arr;
@@ -4627,7 +4620,7 @@ static void run_btm(json_object *root)
 		json_object *e = json_object_array_get_idx(arr, i);
 		const char *mac = json_get_string(e, "mac");
 		const char *target = json_get_string(e, "target");
-		const char *nr = json_get_string(e, "nr");
+		const char *neighbor_report = json_get_string(e, "neighbor_report");
 		unsigned int m[6];
 		char extra[2], cmac[18], ctgt[18];
 		if (!mac || !target ||
@@ -4645,7 +4638,7 @@ static void run_btm(json_object *root)
 			continue;
 		snprintf(ctgt, sizeof(ctgt), "%02x:%02x:%02x:%02x:%02x:%02x",
 			 m[0], m[1], m[2], m[3], m[4], m[5]);
-		if (nr && !nr_hex_ok(nr))
+		if (neighbor_report && !steer_neighbor_report_ok(neighbor_report))
 			continue;
 		/* 10-minute per-(client,target) dedupe. */
 		static struct { char mac[18]; char tgt[18]; time_t at; } last[AP_MAX_STAS * 4];
@@ -4661,7 +4654,7 @@ static void run_btm(json_object *root)
 			continue;
 		bool sent = false;
 		char list[512];
-		if (!steer_btm_args(cmac, nr, list, sizeof(list)))
+		if (!steer_btm_args(cmac, neighbor_report, list, sizeof(list)))
 			continue;
 		for (int j = 0; j < g_iface_count && !sent; j++) {
 			char cmd[640];
