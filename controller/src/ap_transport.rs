@@ -159,7 +159,7 @@ pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>
         out.push(Peer {
             name: name.into(), remote, local, wireguard: wg,
             public_key: get("wireguard_public_key"),
-            mtu: update.value["mtu"].as_u64().unwrap_or(1500).clamp(1500, 9000) as u32,
+            mtu: update.value["mtu"].as_u64().unwrap_or(2030).clamp(1500, 9000) as u32,
             slot,
         });
     }

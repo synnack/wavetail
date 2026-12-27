@@ -49,7 +49,7 @@ void ops_probe_set_config(const char *probe_domain, int expected_mtu,
 		}
 		if (ok) snprintf(g_probe_domain, sizeof(g_probe_domain), "%s", probe_domain);
 	}
-	g_expected_mtu = expected_mtu > 0 ? expected_mtu : 0;
+	g_expected_mtu = expected_mtu > 0 ? expected_mtu : 2030;
 	if (lb_count < 0) lb_count = 0;
 	if (lb_count > MAX_LB_VLANS) lb_count = MAX_LB_VLANS;
 	g_lb_count = 0;

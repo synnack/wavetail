@@ -2273,7 +2273,7 @@ fn effective_ap_settings(
     ap: &ApConfig,
 ) -> Result<(String, u32, HashMap<String, String>), String> {
     let country = effective_country(fleet, ap)?;
-    let mut mtu = 1500u32;
+    let mut mtu = 2030u32;
     let mut uci: HashMap<String, String> = HashMap::new();
     for gname in &ap.groups {
         let g = fleet
@@ -3013,6 +3013,10 @@ ap "a2" {
     ap-ipsec disable
     uci "system.led_blue.default" "1"
 }
+
+ap "a3" {
+    country "NL"
+}
 "#;
         let fleet = parse_kdl(kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
@@ -3032,6 +3036,10 @@ ap "a2" {
         assert_eq!(a2["mtu"], 9000);
         assert_eq!(a2["ap_ipsec"], false);
         assert_eq!(a2["uci"]["system.led_blue.default"], "1");
+        let a3 = store
+            .get(&StateKey::UserField { client: "ap:a3".into(), field: "fleet".into() }, now)
+            .unwrap();
+        assert_eq!(a3["mtu"], 2030, "unconfigured AP MTU must default to the 2030 underlay");
 
         let both = kdl.replace("ap-ipsec disable", "ap-wireguard enable");
         let conflict = parse_kdl(&both).unwrap();
