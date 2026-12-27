@@ -35,6 +35,8 @@ pub struct LocalRoute {
     pub vlan: Option<u16>,
     pub forward_via: Option<String>,
     pub peer_vtep: Option<String>,
+    pub ap_endpoint: Option<String>,
+    pub tunnel_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,7 @@ pub struct EvpnPlan {
 struct ApInfo {
     pair: Vec<String>,
     bfd: HashMap<String, bool>,
+    endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +147,7 @@ pub fn plan_from_store(
     let mut controllers: Vec<String> = Vec::new();
     let mut ctls: HashMap<String, ControllerInfo> = HashMap::new();
     let mut aps: HashMap<String, ApInfo> = HashMap::new();
+    let mut vlan_modes: HashMap<u16, String> = HashMap::new();
     let mut clients: BTreeMap<String, HashMap<String, serde_json::Value>> = BTreeMap::new();
     let mut local_macs: HashSet<String> = HashSet::new();
     for u in &snap {
@@ -169,9 +173,21 @@ pub fn plan_from_store(
                 if let Ok(p) = serde_json::from_value::<Vec<String>>(u.value.clone()) {
                     ent.pair = p;
                 }
+            } else if field == "endpoint" {
+                ent.endpoint = u.value.as_str().map(String::from);
             } else if let Some(ctl) = field.strip_prefix("bfd:") {
                 if let Some(up) = u.value.as_bool() {
                     ent.bfd.insert(ctl.to_string(), up);
+                }
+            }
+            continue;
+        }
+        if let Some(vid) = client.strip_prefix("vlan:") {
+            if field == "config" {
+                if let Ok(id) = vid.parse::<u16>() {
+                    if let Some(mode) = u.value.get("tunnel_mode").and_then(|v| v.as_str()) {
+                        vlan_modes.insert(id, mode.to_string());
+                    }
                 }
             }
             continue;
@@ -256,6 +272,8 @@ pub fn plan_from_store(
             }
             _ => (None, None),
         };
+        let ap_endpoint = aps.get(&ap).and_then(|a| a.endpoint.clone());
+        let tunnel_mode = vlan.and_then(|v| vlan_modes.get(&v).cloned());
         plan.routes.push(LocalRoute {
             mac,
             ips,
@@ -266,6 +284,8 @@ pub fn plan_from_store(
             vlan,
             forward_via,
             peer_vtep,
+            ap_endpoint,
+            tunnel_mode,
         });
     }
     plan.routes.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -312,16 +332,6 @@ pub fn local_route_present(store: &StateStore, local_controller: &str, mac: &str
         .routes
         .iter()
         .any(|r| r.mac == mac)
-}
-
-fn run(args: &[&str]) -> bool {
-    Command::new(args[0])
-        .args(&args[1..])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Apply many bridge/ip commands through one `-batch -` process. Avoids
@@ -381,7 +391,6 @@ pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
             || dev.starts_with("gre-")
             || dev.starts_with("split")
             || dev.starts_with("l2tun")
-            || *dev == "vxclients"
             || *dev == "br100"
         {
             continue;
@@ -399,12 +408,96 @@ pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
     out
 }
 
-fn list_vxclients_macs() -> Vec<(String, Option<u16>)> {
-    let out = output(&["bridge", "fdb", "show", "dev", "vxclients"]);
-    let mut macs = Vec::new();
-    for line in out.lines() {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FdbKey {
+    mac: String,
+    dev: String,
+    vlan: Option<u16>,
+    dst: Option<String>,
+    self_entry: bool,
+}
+
+/// FDB keys for a local Type-2 route on the real tunnel port. VXLAN routes
+/// get a static bridge FDB entry on `vxlan<vid>` (so the bridge forwards to
+/// the tunnel instead of a dummy registry port) plus a unicast VTEP `self`
+/// entry to the owning AP; GRE routes get a static entry on the AP's
+/// `gre-<tag>-<vid>` gretap port, which FRR also learns as a local MAC.
+fn tunnel_fdb_keys(r: &LocalRoute) -> Vec<FdbKey> {
+    let Some(vid) = r.vlan else { return Vec::new(); };
+    let Some(mode) = r.tunnel_mode.as_deref() else { return Vec::new(); };
+    let is_vxlan = mode == "vxlan";
+    let is_gre_bridged = matches!(mode, "gre-plain" | "gre-decrypted");
+    // Split-MAC gre (`gre-raw-crypted`/`gre`) terminates raw 802.11 in the
+    // controller userspace dataplane and injects plain frames through split0;
+    // its gre device is not a bridge port, so FRR learns those MACs from
+    // split0 dynamically.
+    if matches!(mode, "gre" | "gre-raw-crypted") {
+        return Vec::new();
+    }
+    let dev = if is_vxlan {
+        format!("vxlan{vid}")
+    } else if is_gre_bridged {
+        let Some(ep) = r.ap_endpoint.as_deref() else { return Vec::new(); };
+        format!("gre-{}-{vid}", crate::tunnel_state::endpoint_tag(ep))
+    } else {
+        return Vec::new();
+    };
+    let mut out = vec![FdbKey {
+        mac: r.mac.clone(),
+        dev: dev.clone(),
+        vlan: Some(vid),
+        dst: None,
+        self_entry: false,
+    }];
+    if is_vxlan {
+        if let Some(ep) = r.ap_endpoint.as_deref() {
+            out.push(FdbKey {
+                mac: r.mac.clone(),
+                dev,
+                vlan: None,
+                dst: Some(ep.to_string()),
+                self_entry: true,
+            });
+        }
+    }
+    out
+}
+
+fn fdb_replace_commands(keys: &[FdbKey]) -> Vec<String> {
+    keys.iter()
+        .map(|k| {
+            if k.self_entry {
+                format!(
+                    "fdb replace {} dev {} dst {} self static",
+                    k.mac,
+                    k.dev,
+                    k.dst.as_deref().unwrap_or_default()
+                )
+            } else if let Some(vid) = k.vlan {
+                format!("fdb replace {} dev {} vlan {} master static", k.mac, k.dev, vid)
+            } else {
+                format!("fdb replace {} dev {} master static", k.mac, k.dev)
+            }
+        })
+        .collect()
+}
+
+/// Parse static FDB entries installed on tunnel devices. Permanent entries
+/// are deliberately skipped: FRR drops NUD_PERMANENT FDB notifications, and
+/// older controller builds used permanent entries on the dummy `vxclients`
+/// port that stole forwarding from the real tunnel ports.
+fn parse_static_tunnel_fdb(text: &str) -> Vec<FdbKey> {
+    let mut out = Vec::new();
+    for line in text.lines() {
         let toks: Vec<&str> = line.split_whitespace().collect();
-        if toks.is_empty() || !is_valid_mac(toks[0]) {
+        if toks.len() < 3 || !is_valid_mac(toks[0]) {
+            continue;
+        }
+        if !toks.iter().any(|t| *t == "static") {
+            continue;
+        }
+        let Some(dev) = toks.iter().position(|t| *t == "dev").and_then(|i| toks.get(i + 1)) else { continue };
+        if !(dev.starts_with("vxlan") || dev.starts_with("gre-")) {
             continue;
         }
         let vlan = toks
@@ -413,14 +506,96 @@ fn list_vxclients_macs() -> Vec<(String, Option<u16>)> {
             .and_then(|i| toks.get(i + 1))
             .and_then(|v| v.parse::<u16>().ok())
             .map(|v| v & 0x0fff);
-        macs.push((toks[0].to_ascii_lowercase(), vlan));
+        let dst = toks
+            .iter()
+            .position(|t| *t == "dst")
+            .and_then(|i| toks.get(i + 1))
+            .map(|s| s.to_string());
+        let self_entry = toks.iter().any(|t| *t == "self");
+        out.push(FdbKey {
+            mac: toks[0].to_ascii_lowercase(),
+            dev: dev.to_string(),
+            vlan,
+            dst,
+            self_entry,
+        });
     }
-    macs.sort();
-    macs.dedup();
-    macs
+    out
 }
 
-fn list_client_neigh() -> Vec<(IpAddr, String, String)> {
+fn stale_fdb_delete_commands(existing: &[FdbKey], desired: &[FdbKey]) -> Vec<String> {
+    let wanted: HashSet<&FdbKey> = desired.iter().collect();
+    let mut out = Vec::new();
+    for k in existing {
+        if wanted.contains(k) {
+            continue;
+        }
+        if k.self_entry {
+            if let Some(dst) = k.dst.as_deref() {
+                out.push(format!("fdb del {} dev {} dst {} self", k.mac, k.dev, dst));
+            }
+        } else if let Some(vid) = k.vlan {
+            out.push(format!("fdb del {} dev {} vlan {} master", k.mac, k.dev, vid));
+        } else {
+            out.push(format!("fdb del {} dev {} master", k.mac, k.dev));
+        }
+    }
+    out
+}
+
+fn parse_neigh_line(line: &str, dev: &str) -> Option<(IpAddr, String, String, bool)> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    if toks.len() < 3 {
+        return None;
+    }
+    let ip = toks[0].parse::<IpAddr>().ok()?;
+    let ll = toks.iter().position(|t| *t == "lladdr").and_then(|i| toks.get(i + 1))?;
+    if !is_valid_mac(ll) {
+        return None;
+    }
+    let permanent = toks.iter().any(|t| t.eq_ignore_ascii_case("permanent"));
+    Some((ip, ll.to_ascii_lowercase(), dev.to_string(), permanent))
+}
+
+fn desired_neigh_keys(routes: &[LocalRoute]) -> HashSet<(IpAddr, String, String)> {
+    let mut out = HashSet::new();
+    for r in routes {
+        let dev = neighbor_dev(r.vlan);
+        for ip in &r.ips {
+            out.insert((*ip, r.mac.clone(), dev.clone()));
+        }
+    }
+    out
+}
+
+fn stale_neigh_delete_commands(
+    existing: &[(IpAddr, String, String, bool)],
+    desired: &HashSet<(IpAddr, String, String)>,
+    known_client_macs: &HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (ip, mac, dev, permanent) in existing {
+        if !desired.contains(&(*ip, mac.clone(), dev.clone()))
+            && (*permanent || known_client_macs.contains(mac))
+        {
+            out.push(format!("neigh del {ip} lladdr {mac} dev {dev}"));
+        }
+    }
+    out
+}
+
+fn neigh_replace_commands(routes: &[LocalRoute]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in routes {
+        let dev = neighbor_dev(r.vlan);
+        for ip in &r.ips {
+            out.push(format!("neigh replace {ip} lladdr {} nud reachable dev {dev}", r.mac));
+        }
+    }
+    out
+}
+
+fn list_client_neigh() -> Vec<(IpAddr, String, String, bool)> {
     let mut out = Vec::new();
     let mut devs: Vec<String> = vec!["br100".into()];
     if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
@@ -436,12 +611,8 @@ fn list_client_neigh() -> Vec<(IpAddr, String, String)> {
     for dev in devs {
         let text = output(&["ip", "neigh", "show", "dev", &dev]);
         for line in text.lines() {
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            if toks.len() < 5 || !is_valid_mac(toks[0]) { continue; }
-            let Some(ll) = toks.iter().position(|t| *t == "lladdr").and_then(|i| toks.get(i + 1)) else { continue };
-            if !is_valid_mac(ll) { continue; }
-            if let Ok(ip) = toks[0].parse::<IpAddr>() {
-                out.push((ip, ll.to_ascii_lowercase(), dev.clone()));
+            if let Some(entry) = parse_neigh_line(line, &dev) {
+                out.push(entry);
             }
         }
     }
@@ -482,14 +653,6 @@ fn redirect_state() -> &'static Mutex<RedirectState> {
     STATE.get_or_init(|| Mutex::new(RedirectState::default()))
 }
 
-fn ensure_vxclients() {
-    if !Path::new("/sys/class/net/vxclients").exists() {
-        run(&["ip", "link", "add", "vxclients", "type", "dummy"]);
-        run(&["ip", "link", "set", "vxclients", "master", "br100"]);
-        run(&["ip", "link", "set", "vxclients", "up"]);
-    }
-}
-
 fn bridge_redirect_add(lines: &mut Vec<String>, r: &Redirect) {
     if let Some(vid) = r.vlan {
         lines.push(format!("vlan add dev vxlan100 vid {vid}"));
@@ -515,12 +678,12 @@ pub fn sync(store: &StateStore, local_controller: &str) -> usize {
     if !Path::new("/sys/class/net/br100").exists() {
         return 0;
     }
-    ensure_vxclients();
     let now = now_ms();
-    let wired = parse_wired_macs(&output(&["bridge", "fdb", "show"]));
+    let fdb_out = output(&["bridge", "fdb", "show"]);
+    let wired = parse_wired_macs(&fdb_out);
+    let existing_static_fdb = parse_static_tunnel_fdb(&fdb_out);
     let plan = plan_from_store(store, local_controller, now, &wired);
-    let desired_macs: HashSet<&str> = plan.routes.iter().map(|r| r.mac.as_str()).collect();
-    let desired_ips: HashSet<IpAddr> = plan.routes.iter().flat_map(|r| r.ips.iter().copied()).collect();
+    let desired_neigh = desired_neigh_keys(&plan.routes);
     let known_client_macs: HashSet<String> = plan
         .withdraw
         .iter()
@@ -531,39 +694,30 @@ pub fn sync(store: &StateStore, local_controller: &str) -> usize {
     let mut bridge_cmds: Vec<String> = Vec::new();
     let mut ip_cmds: Vec<String> = Vec::new();
 
-    // Remove stale registry FDB entries (including entries left by a prior
-    // owner after roaming/failover or a controller restart).
-    for (mac, vlan) in list_vxclients_macs() {
-        if !desired_macs.contains(mac.as_str()) {
-            if let Some(vid) = vlan {
-                bridge_cmds.push(format!("fdb del {mac} dev vxclients vlan {vid} master"));
-            } else {
-                bridge_cmds.push(format!("fdb del {mac} dev vxclients master"));
+    // Program local Type-2 MAC/IP routes on the real tunnel ports (never a
+    // dummy registry port: its FDB entry would steal forwarding from the
+    // tunnel). Reconcile stale static entries keyed by (mac, dev, vlan/dst),
+    // including entries for the same MAC left on a different VLAN/port.
+    let mut desired_fdb: Vec<FdbKey> = Vec::new();
+    for r in &plan.routes {
+        for k in tunnel_fdb_keys(r) {
+            if Path::new(&format!("/sys/class/net/{}/brport", k.dev)).exists() {
+                desired_fdb.push(k);
             }
         }
     }
-    // Remove neighbor entries for clients that no longer have a local route.
-    for (ip, mac, dev) in list_client_neigh() {
-        if known_client_macs.contains(&mac) && !desired_ips.contains(&ip) {
-            ip_cmds.push(format!("neigh del {ip} lladdr {mac} dev {dev}"));
-        }
-    }
-    // Program local Type-2 MAC/IP routes on the registry port.
-    for r in &plan.routes {
-        if let Some(vid) = r.vlan {
-            bridge_cmds.push(format!("vlan add dev vxclients vid {vid}"));
-            bridge_cmds.push(format!("fdb replace {} dev vxclients vlan {vid} master", r.mac));
-        } else {
-            bridge_cmds.push(format!("fdb replace {} dev vxclients master", r.mac));
-        }
-        let dev = neighbor_dev(r.vlan);
-        for ip in &r.ips {
-            ip_cmds.push(format!(
-                "neigh replace {ip} lladdr {} nud permanent dev {dev}",
-                r.mac
-            ));
-        }
-    }
+    bridge_cmds.extend(stale_fdb_delete_commands(&existing_static_fdb, &desired_fdb));
+    bridge_cmds.extend(fdb_replace_commands(&desired_fdb));
+
+    // Remove stale neighbor entries (including legacy permanent entries) and
+    // refresh live bindings with normal aging instead of `nud permanent`.
+    let existing_neigh = list_client_neigh();
+    ip_cmds.extend(stale_neigh_delete_commands(
+        &existing_neigh,
+        &desired_neigh,
+        &known_client_macs,
+    ));
+    ip_cmds.extend(neigh_replace_commands(&plan.routes));
 
     // Reconcile ForwardVia redirects. Only entries previously installed by
     // this process are withdrawn, so FRR's own extern_learn remote FDB
@@ -756,6 +910,119 @@ mod tests {
             .expect("v6-only client gets a route");
         assert!(v6.ips.iter().all(|ip| ip.is_ipv6()), "v6-only route: {:?}", v6.ips);
         assert!(!v6.ips.is_empty());
+    }
+
+    fn route_for(
+        vlan: Option<u16>,
+        mode: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> LocalRoute {
+        LocalRoute {
+            mac: "02:00:00:00:00:01".into(),
+            ips: vec!["10.0.0.10".parse().unwrap()],
+            ap: "ap1".into(),
+            owner: "controller0".into(),
+            owner_epoch: 1,
+            attachment: "controller0".into(),
+            vlan,
+            forward_via: None,
+            peer_vtep: None,
+            ap_endpoint: endpoint.map(String::from),
+            tunnel_mode: mode.map(String::from),
+        }
+    }
+
+    #[test]
+    fn plan_carries_ap_endpoint_and_vlan_tunnel_mode() {
+        let store = base_store();
+        field(&store, "ap:ap1", "endpoint", serde_json::json!("10.0.0.43"));
+        field(&store, "vlan:100", "config",
+              serde_json::json!({"tunnel_mode": "vxlan", "vni": 100}));
+        let plan = plan_from_store(&store, "controller0", 0, &[]);
+        assert_eq!(plan.routes[0].ap_endpoint.as_deref(), Some("10.0.0.43"));
+        assert_eq!(plan.routes[0].tunnel_mode.as_deref(), Some("vxlan"));
+    }
+
+    #[test]
+    fn vxlan_routes_use_static_fdb_on_tunnel_port_not_a_dummy_registry() {
+        let keys = tunnel_fdb_keys(&route_for(Some(100), Some("vxlan"), Some("10.0.0.43")));
+        assert_eq!(keys.len(), 2);
+        let cmds = fdb_replace_commands(&keys);
+        assert!(cmds.contains(
+            &"fdb replace 02:00:00:00:00:01 dev vxlan100 vlan 100 master static".to_string()
+        ), "{cmds:?}");
+        assert!(cmds.contains(
+            &"fdb replace 02:00:00:00:00:01 dev vxlan100 dst 10.0.0.43 self static".to_string()
+        ), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !c.contains("vxclients")), "{cmds:?}");
+    }
+
+    #[test]
+    fn gre_routes_use_static_fdb_on_their_gretap_port() {
+        let keys = tunnel_fdb_keys(&route_for(Some(101), Some("gre-decrypted"), Some("10.0.0.43")));
+        assert_eq!(keys.len(), 1);
+        let cmds = fdb_replace_commands(&keys);
+        assert_eq!(
+            cmds,
+            vec!["fdb replace 02:00:00:00:00:01 dev gre-43-101 vlan 101 master static"]
+        );
+        assert!(tunnel_fdb_keys(&route_for(Some(102), Some("gre-raw-crypted"), Some("10.0.0.43"))).is_empty());
+        assert!(tunnel_fdb_keys(&route_for(Some(5), Some("local-breakout"), Some("10.0.0.43"))).is_empty());
+    }
+
+    #[test]
+    fn stale_static_tunnel_fdb_is_removed_per_vlan_and_port() {
+        let fdb = "\
+02:00:00:00:00:01 dev vxlan100 vlan 100 master br100 static\n\
+02:00:00:00:00:01 dev vxlan100 dst 10.0.0.43 self static\n\
+02:00:00:00:00:01 dev vxlan100 vlan 101 master br100 static\n\
+02:00:00:00:00:02 dev gre-43-101 vlan 101 master br100 static\n\
+02:00:00:00:00:03 dev vxlan100 vlan 100 master br100 permanent\n\
+02:00:00:00:00:04 dev veth100_br vlan 100 master br100 static\n";
+        let existing = parse_static_tunnel_fdb(fdb);
+        assert_eq!(existing.len(), 4, "{existing:?}");
+        let desired = tunnel_fdb_keys(&route_for(Some(100), Some("vxlan"), Some("10.0.0.43")));
+        let dels = stale_fdb_delete_commands(&existing, &desired);
+        assert!(dels.contains(
+            &"fdb del 02:00:00:00:00:01 dev vxlan100 vlan 101 master".to_string()
+        ), "{dels:?}");
+        assert!(dels.contains(
+            &"fdb del 02:00:00:00:00:02 dev gre-43-101 vlan 101 master".to_string()
+        ), "{dels:?}");
+        assert_eq!(dels.len(), 2, "{dels:?}");
+    }
+
+    #[test]
+    fn stale_permanent_and_known_client_neighbors_are_removed() {
+        let line = "10.255.100.43 dev br100.100 lladdr 36:9e:44:96:de:cb PERMANENT";
+        let parsed = parse_neigh_line(line, "br100.100").unwrap();
+        assert_eq!(parsed.0.to_string(), "10.255.100.43");
+        assert_eq!(parsed.1, "36:9e:44:96:de:cb");
+        assert_eq!(parsed.2, "br100.100");
+        assert!(parsed.3);
+
+        let existing = vec![
+            ("10.0.0.10".parse().unwrap(), "02:00:00:00:00:01".into(), "br100.100".into(), true),
+            ("10.0.0.11".parse().unwrap(), "02:00:00:00:00:02".into(), "br100.100".into(), false),
+            ("10.0.0.12".parse().unwrap(), "02:00:00:00:00:03".into(), "br100.100".into(), true),
+            ("10.0.0.12".parse().unwrap(), "02:00:00:00:00:05".into(), "br100.100".into(), true),
+            ("10.0.0.13".parse().unwrap(), "02:00:00:00:00:04".into(), "br100.100".into(), false),
+        ];
+        let desired: HashSet<(IpAddr, String, String)> =
+            [("10.0.0.12".parse().unwrap(), "02:00:00:00:00:03".to_string(), "br100.100".to_string())]
+                .into_iter().collect();
+        let known: HashSet<String> = ["02:00:00:00:00:02".to_string()].into_iter().collect();
+        let dels = stale_neigh_delete_commands(&existing, &desired, &known);
+        assert_eq!(dels, vec![
+            "neigh del 10.0.0.10 lladdr 02:00:00:00:00:01 dev br100.100",
+            "neigh del 10.0.0.11 lladdr 02:00:00:00:00:02 dev br100.100",
+            "neigh del 10.0.0.12 lladdr 02:00:00:00:00:05 dev br100.100",
+        ]);
+
+        let cmds = neigh_replace_commands(&[route_for(None, None, None)]);
+        assert!(cmds.iter().any(|c| c
+            == "neigh replace 10.0.0.10 lladdr 02:00:00:00:00:01 nud reachable dev br100"), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !c.contains("nud permanent")), "{cmds:?}");
     }
 
     #[test]

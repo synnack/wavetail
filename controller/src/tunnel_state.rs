@@ -495,7 +495,7 @@ fn vlan_host_ip(subnet: &str, last_octet: u8) -> Option<(String, u8)> {
     Some((std::net::Ipv4Addr::from(base_u32 | host).to_string(), prefix))
 }
 
-fn endpoint_tag(endpoint: &str) -> String {
+pub(crate) fn endpoint_tag(endpoint: &str) -> String {
     if let Ok(v4) = endpoint.parse::<Ipv4Addr>() {
         return v4.octets()[3].to_string();
     }
@@ -588,14 +588,10 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
     }
     run_cmd("ip link set dev br100 up");
     run_cmd("ip link set dev br100 type bridge vlan_filtering 1 2>/dev/null");
-    // Local EVPN Type-2 registry port: FRR advertise-all-vni exports local
-    // client FDB/neighbor entries from this dummy bridge port.
-    if !std::path::Path::new("/sys/class/net/vxclients").exists() {
-        run_cmd("ip link add vxclients type dummy");
-    }
-    run_cmd("ip link set vxclients master br100 2>/dev/null");
-    run_cmd("ip link set vxclients up 2>/dev/null");
-    run_cmd("bridge vlan del dev vxclients vid 1 2>/dev/null");
+    // Remove the old dummy EVPN registry port from prior builds. Local
+    // Type-2 FDB entries now live on the real tunnel ports (vxlan<vid> /
+    // gre-<tag>-<vid>); a dummy bridge port stole unicast forwarding.
+    run_cmd("ip link del vxclients 2>/dev/null");
     // Do not flush IPv4 on br100: operators/tests may terminate a local
     // upstream DHCP/RA service there, and per-VLAN gateways live on
     // br100.<vid> subinterfaces. Only remove the default VLAN 1.
@@ -640,7 +636,6 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
                 }
                 run_cmd(&format!("ip link set {dev} up"));
                 bridge_port_vlan(&dev, *vid);
-                run_cmd(&format!("bridge vlan add dev vxclients vid {vid} 2>/dev/null"));
                 run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
                 // FDB bootstrap entries for APs using this VLAN.
                 for ap in aps {
