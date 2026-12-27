@@ -2237,9 +2237,17 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
         return blocks.into_values().collect();
     }
     if ap.band == "2g" {
-        return base.into_iter()
-            .filter(|ch| channel_occupancy_mhz("2g", *ch, 40, ap.country.as_deref()).is_some())
-            .collect();
+        // Collapse primaries that map to the same 40 MHz occupancy block
+        // (e.g. primary 9 and 13 both occupy 2442-2482 MHz in ETSI), keeping
+        // the lowest allowed primary per block.
+        let mut blocks: std::collections::BTreeMap<(i64, i64), u32> = std::collections::BTreeMap::new();
+        for ch in base {
+            if let Some((low, high)) = channel_occupancy_mhz("2g", ch, 40, ap.country.as_deref()) {
+                let key = ((low * 10.0).round() as i64, (high * 10.0).round() as i64);
+                blocks.entry(key).and_modify(|e| { if ch < *e { *e = ch; } }).or_insert(ch);
+            }
+        }
+        return blocks.into_values().collect();
     }
     base
 }
@@ -2347,8 +2355,8 @@ pub struct RfPlanSummary {
     pub blind_cells_after: usize,
     pub covered_pct_before: f64,
     pub covered_pct_after: f64,
-    pub cochannel_pairs_before: usize,
-    pub cochannel_pairs_after: usize,
+    pub overlapping_pairs_before: usize,
+    pub overlapping_pairs_after: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2365,11 +2373,16 @@ pub struct RfPlan {
     pub history_channels: usize,
 }
 
-fn cochannel_pairs(aps: &[ApRfInput]) -> usize {
+fn overlapping_pairs(aps: &[ApRfInput]) -> usize {
     let mut n = 0;
     for i in 0..aps.len() {
         for j in i + 1..aps.len() {
-            if aps[i].band == aps[j].band && aps[i].channel == aps[j].channel && aps[i].channel.is_some() {
+            let (Some(a), Some(b)) = (aps[i].channel, aps[j].channel) else { continue; };
+            if aps[i].band != aps[j].band { continue; }
+            if channel_overlap_mhz(
+                &aps[i].band, a, channel_width_mhz(&aps[i]), aps[i].country.as_deref(),
+                b, channel_width_mhz(&aps[j]), aps[j].country.as_deref(),
+            ) > 0.0 {
                 n += 1;
             }
         }
@@ -2548,16 +2561,19 @@ pub fn plan_channels_and_power_with_override(
                             let dx = ap.x - other.x; let dy = ap.y - other.y;
                             let dz = floor_z.get(&ap.floor).copied().unwrap_or(0.0)
                                 - floor_z.get(&other.floor).copied().unwrap_or(0.0);
-                            let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                            let ratio = ov / width.min(ow) as f64;
+                            let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+                            let min_width = width.min(ow) as f64;
+                            let full_overlap = ov + 0.5 >= min_width;
+                            // One frame interfering with one frame (full overlap)
+                            // is one contention domain; a partial overlap makes
+                            // one frame interfere with two frames (both 20 MHz
+                            // halves of the offset channels), so penalize it 2x
+                            // over same-channel reuse.
+                            let overlap_factor = if full_overlap { 1.0 } else { 2.0 };
                             if ap_is_neighbor(ap, other, &floor_z) {
-                                if ch == och {
-                                    score += 1_000_000.0;
-                                } else {
-                                    score += 5000.0 * ratio + 1000.0 * ratio / d.max(1.0);
-                                }
+                                score += overlap_factor * (2_000.0 + 1_000.0 / d);
                             } else {
-                                score += 100.0 * ratio / d.max(1.0);
+                                score += overlap_factor * 50.0 / d;
                             }
                         }
                     }
@@ -2665,8 +2681,8 @@ pub fn plan_channels_and_power_with_override(
             blind_cells_after: blind_after,
             covered_pct_before: pct(covered_before, total_cells),
             covered_pct_after: pct(covered_after, total_cells),
-            cochannel_pairs_before: cochannel_pairs(&before_plan),
-            cochannel_pairs_after: cochannel_pairs(&sim_aps),
+            overlapping_pairs_before: overlapping_pairs(&before_plan),
+            overlapping_pairs_after: overlapping_pairs(&sim_aps),
         },
         requires_approval: true,
         history_days,
@@ -2807,6 +2823,9 @@ mod tests {
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
             band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
             allowed_channels: vec![] };
+        // 2.4 GHz HE40 collapses duplicate occupancy blocks (9 and 13 share
+        // the 2442-2482 MHz block in ETSI).
+        assert_eq!(channels_for_ap(&ap2g40, None), vec![1, 5, 9]);
         let mut ov2 = HashMap::new();
         ov2.insert("2g".to_string(), vec![1]);
         assert_eq!(channels_for_ap(&ap2g40, Some(&ov2)), vec![1]);
@@ -2902,6 +2921,45 @@ mod tests {
         let tx2 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "2g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
         let tx5 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "5g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
         assert!(tx2 <= tx5 - 5.0 + 0.01, "2.4GHz must not dominate 5GHz: tx2={tx2} tx5={tx5}");
+    }
+
+    #[test]
+    fn neighboring_2g40_prefers_same_channel_reuse_over_partial_overlap() {
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0) };
+        let mk_ap = |name: &str, x: f64, allowed: Vec<u32>| ApRfInput {
+            ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "2g".into(), channel: None, htmode: Some("HE40".into()),
+            country: Some("NL".into()), allowed_channels: allowed,
+        };
+        // With only two overlapping 40 MHz blocks available, two neighboring
+        // APs should reuse one block rather than offset by 20 MHz.
+        let two = vec![mk_ap("a1", 10.0, vec![1, 5]), mk_ap("a2", 14.0, vec![1, 5])];
+        let plan2 = plan_channels_and_power(&[fp.clone()], &profs, &mats, &two, 4.0, -67.0).unwrap();
+        let ch = |plan: &RfPlan, ap: &str| plan.changes.iter().find(|c| c.ap == ap).map(|c| c.recommended_channel).unwrap();
+        assert_eq!(ch(&plan2, "a1"), ch(&plan2, "a2"), "partial 20 MHz overlap must lose to same-channel reuse");
+
+        // Three neighboring APs have two non-overlapping blocks plus one
+        // partially-overlapping middle block; reuse a block instead of 1,5,9.
+        let three = vec![
+            mk_ap("a1", 10.0, vec![1, 5, 9, 13]),
+            mk_ap("a2", 14.0, vec![1, 5, 9, 13]),
+            mk_ap("a3", 18.0, vec![1, 5, 9, 13]),
+        ];
+        let plan3 = plan_channels_and_power(&[fp], &profs, &mats, &three, 4.0, -67.0).unwrap();
+        let channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| ch(&plan3, a)).collect();
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let ov = channel_overlap_mhz("2g", channels[i], 40, Some("NL"), channels[j], 40, Some("NL"));
+            assert!(ov == 0.0 || (ov - 40.0).abs() < 0.1,
+                "planner chose partial 20 MHz overlap: {channels:?}");
+        }
+        assert_eq!(plan3.summary.overlapping_pairs_after, 1, "{channels:?}");
     }
 
     #[test]

@@ -1943,7 +1943,7 @@ async function planRf() {
 function renderPlan() {
   if (!lastPlan) return;
   const p = lastPlan, s = p.summary;
-  const nodes = [mk('div', null, 'Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', co-channel pairs '+s.cochannel_pairs_before+' → '+s.cochannel_pairs_after)];
+  const nodes = [mk('div', null, 'Coverage '+s.covered_pct_before.toFixed(1)+'% → '+s.covered_pct_after.toFixed(1)+'%, blind cells '+s.blind_cells_before+' → '+s.blind_cells_after+', overlapping pairs '+s.overlapping_pairs_before+' → '+s.overlapping_pairs_after)];
   if (!p.changes.length) {
     nodes.push(mk('div', { class: 'ok' }, 'No channel/TX-power changes recommended.'));
   } else {
