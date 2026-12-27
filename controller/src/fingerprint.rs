@@ -1072,6 +1072,16 @@ fn host_type(host: &str) -> Option<&'static str> {
     None
 }
 
+fn vendor_class_os(vc: &str) -> Option<&'static str> {
+    let v = vc.to_ascii_lowercase();
+    if v.contains("udhcp") || v.contains("busybox") {
+        // udhcp/udhcpc is BusyBox's DHCP client. It is a strong embedded-Linux
+        // signal, but not a kernel/OS fingerprint by itself.
+        return Some("Embedded Linux (BusyBox)");
+    }
+    None
+}
+
 fn vendor_class_type(vc: &str) -> Option<&'static str> {
     let v = vc.to_ascii_lowercase();
     if v.contains("android") { return Some("phone"); }
@@ -1172,11 +1182,12 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             .unwrap_or_default();
         let msg_type = d4.get("msg_type").and_then(|v| v.as_u64()).and_then(|n| u8::try_from(n).ok());
         let vendor_class = d4.get("vendor_class").and_then(|v| v.as_str());
+        let vendor_os = vendor_class.and_then(vendor_class_os);
         if let Some(vc) = vendor_class {
             if !vc.is_empty() {
                 evidence.push(format!("dhcpv4:vendor_class={vc}"));
                 if let Some(t) = vendor_class_type(vc) {
-                    push_hit(&mut hits, t, 2, format!("dhcpv4:vendor_class={vc}"), None, None);
+                    push_hit(&mut hits, t, 2, format!("dhcpv4:vendor_class={vc}"), vendor_os.map(String::from), None);
                 }
             }
         }
@@ -1206,13 +1217,18 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                 let entry = &db.dhcp[m.idx];
                 let name = entry.name.clone();
                 evidence.push(format!("huginn:{name}"));
-                let os = if !entry.os_name.is_empty() {
+                let mut os = if !entry.os_name.is_empty() {
                     Some(entry.os_name.clone())
                 } else if !entry.os_class.is_empty() {
                     Some(entry.os_class.clone())
                 } else {
                     None
                 };
+                if entry.os_name.is_empty() && entry.os_class.eq_ignore_ascii_case("Linux") {
+                    if let Some(vos) = vendor_os {
+                        os = Some(vos.to_string());
+                    }
+                }
                 let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
                 if let Some(t) = satori_type(entry) {
                     let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
@@ -1588,7 +1604,7 @@ mod tests {
         }));
         let c = classify_with_db(&f, &db);
         assert_eq!(c.device_type.as_deref(), Some("computer"));
-        assert_eq!(c.device_os.as_deref(), Some("Linux"));
+        assert_eq!(c.device_os.as_deref(), Some("Embedded Linux (BusyBox)"));
         assert_eq!(c.device_db.as_deref(), Some("Linux"));
         assert_eq!(c.device_vendor, None);
         assert!(c.conflicts.is_empty(), "{:?}", c.conflicts);
