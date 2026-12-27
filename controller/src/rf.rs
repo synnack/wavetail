@@ -427,6 +427,89 @@ pub struct Wall {
     pub attenuation_db: Option<f64>,
 }
 
+/// Built-in antenna models. Directional profiles apply a beam pattern around
+/// the configured azimuth/elevation; omni profiles are orientation-independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntennaProfile {
+    CeilingOmni,
+    Omni,
+    WallPanel,
+    Directional,
+}
+
+impl AntennaProfile {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ceiling-omni" | "ceiling" => Some(Self::CeilingOmni),
+            "omni" => Some(Self::Omni),
+            "wall-panel" | "panel" => Some(Self::WallPanel),
+            "directional" => Some(Self::Directional),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CeilingOmni => "ceiling-omni",
+            Self::Omni => "omni",
+            Self::WallPanel => "wall-panel",
+            Self::Directional => "directional",
+        }
+    }
+
+    pub fn default_gain_dbi(self) -> f64 {
+        match self {
+            Self::CeilingOmni | Self::Omni => 3.0,
+            Self::WallPanel => 6.0,
+            Self::Directional => 8.0,
+        }
+    }
+
+    pub fn default_elevation_deg(self) -> f64 {
+        match self {
+            Self::CeilingOmni => -90.0,
+            Self::Omni | Self::WallPanel | Self::Directional => 0.0,
+        }
+    }
+
+    pub fn is_directional(self) -> bool {
+        matches!(self, Self::WallPanel | Self::Directional)
+    }
+
+    fn pattern_loss_db(self, azimuth_deg: Option<f64>, elevation_deg: Option<f64>, dx: f64, dy: f64, dz: f64) -> f64 {
+        let (hpbw_h, hpbw_v, ftb_db) = match self {
+            Self::CeilingOmni | Self::Omni => return 0.0,
+            Self::WallPanel => (90.0, 60.0, 20.0),
+            Self::Directional => (45.0, 45.0, 25.0),
+        };
+        let az = azimuth_deg.unwrap_or(0.0).to_radians();
+        let el = elevation_deg.unwrap_or(self.default_elevation_deg()).to_radians();
+        let (sa, ca, se, ce) = (az.sin(), az.cos(), el.sin(), el.cos());
+        // Boresight and local horizontal/vertical axes.
+        let b = [sa * ce, -ca * ce, se];
+        let h = [ca, sa, 0.0];
+        let v = [-sa * se, ca * se, ce];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len < 1e-9 { return 0.0; }
+        let (ux, uy, uz) = (dx / len, dy / len, dz / len);
+        let db = ux * b[0] + uy * b[1] + uz * b[2];
+        if db <= 0.0 { return ftb_db; }
+        let dh = ux * h[0] + uy * h[1] + uz * h[2];
+        let dv = ux * v[0] + uy * v[1] + uz * v[2];
+        let theta_h = (dh / db).atan();
+        let theta_v = (dv / db).atan();
+        let exponent = |hpbw_deg: f64| {
+            let c = (hpbw_deg.to_radians() * 0.5).cos();
+            0.5f64.ln() / c.ln()
+        };
+        let power_h = theta_h.cos().max(0.0).powf(exponent(hpbw_h));
+        let power_v = theta_v.cos().max(0.0).powf(exponent(hpbw_v));
+        let floor = 10.0f64.powf(-ftb_db / 10.0);
+        let power = (power_h * power_v).max(floor);
+        (-10.0 * power.log10()).clamp(0.0, ftb_db)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApPlacement {
     #[serde(default)]
@@ -447,6 +530,9 @@ pub struct ApPlacement {
     pub tx_power_dbm: Option<f64>,
     #[serde(default)]
     pub antenna_gain_dbi: Option<f64>,
+    /// Built-in antenna profile (ceiling-omni, omni, wall-panel, directional).
+    #[serde(default)]
+    pub antenna_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -588,6 +674,14 @@ impl Floorplan {
         for a in &self.ap_placements {
             if !a.x.is_finite() || !a.y.is_finite() || !a.height_m.is_finite() {
                 return Err("invalid AP placement".into());
+            }
+            if let Some(name) = &a.antenna_profile {
+                let Some(profile) = AntennaProfile::parse(name) else {
+                    return Err(format!("unknown antenna profile '{}'", name));
+                };
+                if profile.is_directional() && a.azimuth_deg.or(a.facing_deg).is_none() {
+                    return Err(format!("antenna profile '{}' requires azimuth", profile.as_str()));
+                }
             }
             if let Some(f) = a.facing_deg {
                 if !(f.is_finite() && (-360.0..=360.0).contains(&f)) {
@@ -1332,6 +1426,8 @@ pub struct ApRfInput {
     pub tx_power_dbm: f64,
     #[serde(default = "default_gain")]
     pub antenna_gain_dbi: f64,
+    #[serde(default)]
+    pub antenna_profile: Option<String>,
     pub band: String,
     #[serde(default)]
     pub channel: Option<u32>,
@@ -1478,7 +1574,14 @@ pub fn path_wall_loss_db(
     loss.max(0.0)
 }
 
-fn facing_penalty(azimuth_deg: Option<f64>, elevation_deg: Option<f64>, dx: f64, dy: f64, dz: f64) -> f64 {
+fn facing_penalty(
+    profile: Option<&str>, azimuth_deg: Option<f64>, elevation_deg: Option<f64>,
+    dx: f64, dy: f64, dz: f64,
+) -> f64 {
+    if let Some(profile) = profile.and_then(AntennaProfile::parse) {
+        return profile.pattern_loss_db(azimuth_deg, elevation_deg, dx, dy, dz);
+    }
+    // Legacy behaviour for placements without a named profile.
     let Some(az) = azimuth_deg else { return 0.0; };
     let elev = elevation_deg.unwrap_or(-90.0);
     // Ceiling-mounted omni: straight down, no horizontal pattern loss.
@@ -1820,7 +1923,7 @@ fn helmholtz_signals_for_ap(
             let ff = field_free[idx].abs2().sqrt().max(1e-12);
             let ratio = fw / ff;
             let excess_loss = (-20.0 * ratio.log10()).clamp(-6.0, 120.0);
-            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz) - excess_loss;
+            signals[idx] = eirp - fspl_db(dist, freq_hz) - facing_penalty(ap.antenna_profile.as_deref(), ap.azimuth_deg, ap.elevation_deg, dx, dy, dz) - excess_loss;
         }
     }
     Ok((signals, it1 + it2))
@@ -1893,7 +1996,7 @@ fn fdtd_signals_for_ap(
             let dz = ap.height_m - 1.0;
             let dist = (planar * planar + dz * dz).sqrt().max(0.5);
             signals[idx] = eirp - fspl_db(dist, freq_hz)
-                - facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz)
+                - facing_penalty(ap.antenna_profile.as_deref(), ap.azimuth_deg, ap.elevation_deg, dx, dy, dz)
                 - excess_loss;
         }
     }
@@ -1977,7 +2080,7 @@ pub fn simulate_with_filter(
                     let planar = (dx * dx + dy * dy).sqrt();
                     let dz = ap.height_m - 1.0;
                     let dist = (planar * planar + dz * dz).sqrt().max(0.5);
-                    let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz);
+                    let mut loss = fspl_db(dist, freq_hz) + facing_penalty(ap.antenna_profile.as_deref(), ap.azimuth_deg, ap.elevation_deg, dx, dy, dz);
                     if let Some(other_fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
                         loss += inter_floor_loss_db(floorplans, other_fp, fp, px, py);
                     }
@@ -2715,8 +2818,8 @@ fn ap_pair_attenuation_db(
     // Include the antenna patterns in both directions; an omni ceiling mount
     // contributes zero, directional APs are attenuated toward each other.
     loss += 0.5 * (
-        facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz)
-        + facing_penalty(other.azimuth_deg, other.elevation_deg, -dx, -dy, -dz)
+        facing_penalty(ap.antenna_profile.as_deref(), ap.azimuth_deg, ap.elevation_deg, dx, dy, dz)
+        + facing_penalty(other.antenna_profile.as_deref(), other.azimuth_deg, other.elevation_deg, -dx, -dy, -dz)
     );
     if ap.floor == other.floor {
         if let Some(fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
@@ -3174,7 +3277,7 @@ mod tests {
         let mk = |name: &str, x: f64, ch: Option<u32>| ApRfInput {
             ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
-            antenna_gain_dbi: 3.0, band: "5g".into(), channel: ch,
+            antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: ch,
             htmode: Some("HE80".into()), country: Some("NL".into()),
             allowed_channels: vec![],
         };
@@ -3216,7 +3319,7 @@ mod tests {
         let ap = |name: &str, x: f64| ApRfInput {
             ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
-            antenna_gain_dbi: 3.0, band: "2g".into(), channel: None,
+            antenna_gain_dbi: 3.0, antenna_profile: None, band: "2g".into(), channel: None,
             htmode: Some("HE20".into()), country: Some("NL".into()),
             allowed_channels: vec![1, 5],
         };
@@ -3297,7 +3400,7 @@ mod tests {
         let mk = |ap: &str, band: &str, htmode: &str, ch: u32| ApRfInput {
             ap: ap.into(), floor: "1".into(), x: 10.0, y: 5.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
-            antenna_gain_dbi: 3.0, band: band.into(), channel: None,
+            antenna_gain_dbi: 3.0, antenna_profile: None, band: band.into(), channel: None,
             htmode: Some(htmode.into()), country: Some("NL".into()),
             allowed_channels: vec![ch],
         };
@@ -3321,7 +3424,7 @@ mod tests {
         assert!(channels_for_band("5g", Some("NL")).contains(&165));
         assert!(channels_for_band("5g", Some("US")).contains(&149));
         let ap80 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] };
         // ETSI NL: 80 MHz blocks are 36-48, 52-64, 100-112, 132-144 and
         // 149-161. The 116-128 block overlaps 5600-5650 (10-minute CAC) and
@@ -3355,8 +3458,8 @@ mod tests {
             walls: vec![], ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let aps = vec![
-            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
-            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
+            ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
+            ApRfInput { ap: "a2".into(), floor: "1".into(), x: 15.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: Some(40), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
         ];
         let plan = plan_channels_and_power(&[fp], &profs, &mats, &aps, 2.0, -67.0).unwrap();
         let ch1_change = plan.changes.iter().find(|c| c.ap == "a1").unwrap();
@@ -3374,7 +3477,7 @@ mod tests {
         assert_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 9, 20, Some("NL")), 0.0);
         assert_eq!(channel_overlap_mhz("2g", 9, 40, Some("NL"), 13, 40, Some("NL")), 40.0);
         let ap2g40 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
             allowed_channels: vec![] };
         // 2.4 GHz HE40 collapses duplicate occupancy blocks (9 and 13 share
@@ -3386,7 +3489,7 @@ mod tests {
         // Explicit 5 GHz override overrides AP-group/config base and the
         // 10-minute-CAC default exclusion.
         let ap5 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
             allowed_channels: vec![36, 40, 44, 48, 100, 104, 108, 112] };
         let mut ov5 = HashMap::new();
@@ -3404,7 +3507,7 @@ mod tests {
             walls: vec![], ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let ap2 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 5.0, y: 5.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "2g".into(), channel: None, htmode: Some("HE20".into()), country: Some("NL".into()),
             allowed_channels: vec![1, 5] };
         let mut ov = HashMap::new();
@@ -3424,7 +3527,7 @@ mod tests {
         assert_eq!(dirty.history_channels, 2);
         // An HE80 block is penalized by interference on any 20 MHz subchannel.
         let ap80 = ApRfInput { ap: "b".into(), floor: "1".into(), x: 5.0, y: 5.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
             allowed_channels: vec![36, 52] };
         let mut ov5 = HashMap::new();
@@ -3446,11 +3549,11 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let aps = vec![
             ApRfInput { ap: "a1".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
-                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
                 band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
                 allowed_channels: vec![36, 52] },
             ApRfInput { ap: "a2".into(), floor: "1".into(), x: 16.0, y: 10.0, height_m: 3.0,
-                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
                 band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
                 allowed_channels: vec![36, 52] },
         ];
@@ -3463,11 +3566,11 @@ mod tests {
         // 2.4 GHz power is capped relative to the same AP's 5 GHz power.
         let aps2 = vec![
             ApRfInput { ap: "dual".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
-                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
                 band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
                 allowed_channels: vec![1, 5, 9, 13] },
             ApRfInput { ap: "dual".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
-                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
                 band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
                 allowed_channels: vec![36, 52] },
         ];
@@ -3488,7 +3591,7 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let mk_ap = |name: &str, x: f64, allowed: Vec<u32>| ApRfInput {
             ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "2g".into(), channel: None, htmode: Some("HE40".into()),
             country: Some("NL".into()), allowed_channels: allowed,
         };
@@ -3559,7 +3662,7 @@ mod tests {
         stable[1].channel = Some(1);
         stable[2].channel = Some(9);
         stable.push(ApRfInput { ap: "a1".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
             allowed_channels: vec![36, 52] });
         let plan_stable = plan_channels_and_power(&[fp], &profs, &mats, &stable, 4.0, -67.0).unwrap();
@@ -3584,7 +3687,7 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(z),
         };
         let aps = vec![ApRfInput { ap: "lower".into(), floor: "0".into(), x: 10.0, y: 5.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()),
             allowed_channels: vec![] }];
         let solid = base("1", 3.6, vec![]);
@@ -3740,12 +3843,60 @@ mod tests {
     }
 
     #[test]
+    fn antenna_profiles_shape_pattern_and_defaults() {
+        assert_eq!(AntennaProfile::parse("ceiling"), Some(AntennaProfile::CeilingOmni));
+        assert_eq!(AntennaProfile::parse("ceiling-omni"), Some(AntennaProfile::CeilingOmni));
+        assert_eq!(AntennaProfile::parse("omni"), Some(AntennaProfile::Omni));
+        assert_eq!(AntennaProfile::parse("panel"), Some(AntennaProfile::WallPanel));
+        assert_eq!(AntennaProfile::parse("wall-panel"), Some(AntennaProfile::WallPanel));
+        assert_eq!(AntennaProfile::parse("directional"), Some(AntennaProfile::Directional));
+        assert_eq!(AntennaProfile::parse("bogus"), None);
+        assert_eq!(AntennaProfile::CeilingOmni.default_gain_dbi(), 3.0);
+        assert_eq!(AntennaProfile::Omni.default_gain_dbi(), 3.0);
+        assert_eq!(AntennaProfile::WallPanel.default_gain_dbi(), 6.0);
+        assert_eq!(AntennaProfile::Directional.default_gain_dbi(), 8.0);
+        assert_eq!(AntennaProfile::WallPanel.default_elevation_deg(), 0.0);
+        assert_eq!(AntennaProfile::CeilingOmni.default_elevation_deg(), -90.0);
+
+        // North-facing (azimuth 0): straight ahead is 0 dB, 45° off-axis is
+        // attenuated, behind is limited by front-to-back.
+        let front = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.0, -1.0, 0.0);
+        let off45 = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.7071, -0.7071, 0.0);
+        let behind = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.0, 1.0, 0.0);
+        assert!(front < 0.01, "boresight loss {front}");
+        assert!((off45 - 3.0).abs() < 0.5, "wall-panel 45° loss {off45}");
+        assert!((behind - 20.0).abs() < 0.01, "wall-panel rear loss {behind}");
+        let dir45 = facing_penalty(Some("directional"), Some(0.0), Some(0.0), 0.7071, -0.7071, 0.0);
+        assert!(dir45 > off45 + 5.0, "directional must be narrower: {dir45} vs {off45}");
+        assert_eq!(facing_penalty(Some("omni"), Some(90.0), Some(0.0), 1.0, 0.0, 0.0), 0.0);
+        assert_eq!(facing_penalty(Some("ceiling-omni"), Some(90.0), Some(-90.0), 1.0, 0.0, 0.0), 0.0);
+
+        let fp = Floorplan {
+            floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 20.0, height_m: 10.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![ApPlacement {
+                ap: "panel".into(), x: 2.0, y: 5.0, height_m: 3.0,
+                facing_deg: None, azimuth_deg: None, elevation_deg: None,
+                tx_power_dbm: None, antenna_gain_dbi: None,
+                antenna_profile: Some("wall-panel".into()),
+            }],
+            areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        assert!(fp.validate().unwrap_err().contains("requires azimuth"));
+        let mut good = fp;
+        good.ap_placements[0].azimuth_deg = Some(90.0);
+        good.validate().unwrap();
+    }
+
+    #[test]
     fn floorplan_validation_and_override_profile() {
         let fp = Floorplan {
             floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 20.0, height_m: 10.0,
             image_svg: None, scale_m_per_unit: 0.1, scale_source: "explicit".into(), scale_confidence: 1.0,
             walls: vec![Wall { id: "w1".into(), start: Point2 { x: 5.0, y: 0.0 }, end: Point2 { x: 5.0, y: 10.0 }, profile: Some("brick".into()), attenuation_db: None }],
-            ap_placements: vec![ApPlacement { ap: "ap1".into(), x: 2.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: Some(90.0), elevation_deg: Some(-90.0), tx_power_dbm: None, antenna_gain_dbi: None }],
+            ap_placements: vec![ApPlacement { ap: "ap1".into(), x: 2.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: Some(90.0), elevation_deg: Some(-90.0), tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None }],
             areas: Vec::new(),
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
@@ -3769,7 +3920,7 @@ mod tests {
             };
             let aps = vec![ApRfInput {
                 ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
-                azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+                azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
                 band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![],
             }];
             let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
@@ -3805,7 +3956,7 @@ mod tests {
         };
         let aps = vec![ApRfInput {
             ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0,
-            azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            azimuth_deg: None, elevation_deg: None, tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![],
         }];
         let avg_behind = |pname: &str| {
@@ -3830,8 +3981,8 @@ mod tests {
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
-            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(40), htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 2.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap2".into(), floor: "1".into(), x: 10.0, y: 4.0, height_m: 3.0, azimuth_deg: None, elevation_deg: None, tx_power_dbm: 15.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: Some(40), htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate_with_filter("1", "5g", 2.0, &[fp], &profs, &mats, &aps, -67.0, Some("ap2")).unwrap();
         assert_eq!(sim.per_ap.len(), 1);
@@ -3849,9 +4000,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "ap2".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
-            ApRfInput { ap: "ap3".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
-            ApRfInput { ap: "ap1".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap2".into(), floor: "6".into(), x: 26.87, y: 4.18, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap3".into(), floor: "6".into(), x: 9.80, y: 10.67, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap1".into(), floor: "6".into(), x: 2.70, y: 16.36, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("6", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         let run = |wave: &WaveGrid, src: usize| -> Vec<f64> {
@@ -3929,9 +4080,9 @@ mod tests {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let aps = vec![
-            ApRfInput { ap: "ap2".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
-            ApRfInput { ap: "ap3".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
-            ApRfInput { ap: "ap1".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap2".into(), floor: "8".into(), x: 4.5386, y: 17.2829, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap3".into(), floor: "8".into(), x: 27.8433, y: 17.2993, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap1".into(), floor: "8".into(), x: 18.5346, y: 4.3927, height_m: 3.0, azimuth_deg: Some(0.0), elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None, htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("8", "5g", 0.5, &[fp.clone()], &profs, &mats, &aps, -67.0).expect("synthetic floor simulation must converge");
         assert_eq!(sim.method, "fdtd_2d");
@@ -3958,7 +4109,7 @@ mod tests {
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
-            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
+            ApRfInput { ap: "ap1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: Some(90.0), elevation_deg: Some(-30.0), tx_power_dbm: 5.0, antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: Some(36), htmode: None, country: None, allowed_channels: vec![] },
         ];
         let sim = simulate("1", "5g", 1.0, &[fp.clone()], &profs, &mats, &aps, -67.0).unwrap();
         assert_eq!(sim.method, "fdtd_2d");

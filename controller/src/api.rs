@@ -3210,7 +3210,7 @@ ap "a1" {
         crate::rf::ApPlacement {
             ap: ap.into(), x, y, height_m: 3.0,
             facing_deg: None, azimuth_deg: None, elevation_deg: None,
-            tx_power_dbm: None, antenna_gain_dbi: None,
+            tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
         }
     }
 
@@ -4108,12 +4108,12 @@ ap "ap1" {
                 crate::rf::ApPlacement {
                     ap: "ap1".into(), x: 5.0, y: 5.0, height_m: 3.0,
                     facing_deg: None, azimuth_deg: None, elevation_deg: None,
-                    tx_power_dbm: None, antenna_gain_dbi: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
                 },
                 crate::rf::ApPlacement {
                     ap: "ap2".into(), x: 10.0, y: 5.0, height_m: 3.0,
                     facing_deg: None, azimuth_deg: None, elevation_deg: None,
-                    tx_power_dbm: None, antenna_gain_dbi: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
                 },
             ],
             areas: Vec::new(),

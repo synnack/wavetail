@@ -695,7 +695,7 @@ mod tests {
             azimuth_deg: None,
             elevation_deg: None,
             tx_power_dbm: None,
-            antenna_gain_dbi: None,
+            antenna_gain_dbi: None, antenna_profile: None,
         });
         crate::rf::save_floorplan(store, &fp).unwrap();
     }

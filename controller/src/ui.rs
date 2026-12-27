@@ -466,8 +466,13 @@ async fn sync_ap_placement_to_config(
         if let Some(g) = p.antenna_gain_dbi {
             backend.set_path(&format!("{base}.antenna-gain"), &g.to_string()).await?;
         }
+        if let Some(profile) = p.antenna_profile.as_deref().filter(|v| !v.is_empty()) {
+            backend.set_path(&format!("{base}.antenna-profile"), profile).await?;
+        } else {
+            let _ = backend.delete_path(&format!("{base}.antenna-profile")).await;
+        }
     } else {
-        for field in ["floor", "position", "height", "azimuth", "elevation", "txpower", "antenna-gain"] {
+        for field in ["floor", "position", "height", "azimuth", "elevation", "txpower", "antenna-gain", "antenna-profile"] {
             let _ = backend.delete_path(&format!("{base}.{field}")).await;
         }
     }
@@ -596,6 +601,7 @@ pub(crate) fn ap_placements_with_fallback(
             elevation_deg: fv.get("elevation").and_then(|v| v.as_f64()),
             tx_power_dbm: fv.get("txpower").and_then(|v| v.as_f64()),
             antenna_gain_dbi: fv.get("antenna_gain").and_then(|v| v.as_f64()),
+            antenna_profile: fv.get("antenna_profile").and_then(|v| v.as_str()).map(String::from),
         }));
     }
     placements
@@ -641,6 +647,15 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
     let planned = planned_ap_map(store);
     let mut out = Vec::new();
     for (ap, (floor, p)) in placements {
+        // Config is authoritative when it sets a profile (including changes
+        // made through the CLI); otherwise fall back to the floorplan record.
+        let profile_name = fleet
+            .and_then(|f| f.aps.iter().find(|a| a.name == ap))
+            .and_then(|a| a.antenna_profile.clone())
+            .or_else(|| p.antenna_profile.clone());
+        let parsed_profile = profile_name.as_deref().and_then(rf::AntennaProfile::parse);
+        let default_gain = parsed_profile.map(|pr| pr.default_gain_dbi()).unwrap_or(3.0);
+        let default_elevation = parsed_profile.map(|pr| pr.default_elevation_deg()).unwrap_or(-90.0);
         if let Some(pa) = planned.get(&ap) {
             let mut allowed: HashMap<String, Vec<u32>> = HashMap::new();
             let mut site_name: Option<String> = None;
@@ -666,9 +681,10 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
                     ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
                     height_m: p.height_m,
                     azimuth_deg: p.azimuth_deg.or(p.facing_deg),
-                    elevation_deg: p.elevation_deg.or(Some(-90.0)),
+                    elevation_deg: p.elevation_deg.or(Some(default_elevation)),
                     tx_power_dbm: p.tx_power_dbm.or(r.tx_power_dbm).unwrap_or(20.0),
-                    antenna_gain_dbi: p.antenna_gain_dbi.or(r.antenna_gain_dbi).unwrap_or(3.0),
+                    antenna_gain_dbi: p.antenna_gain_dbi.or(r.antenna_gain_dbi).unwrap_or(default_gain),
+                    antenna_profile: profile_name.clone(),
                     band: r.band.clone(), channel: r.channel, htmode: r.htmode.clone(),
                     country: country.clone(),
                     allowed_channels: allowed.get(&r.band).cloned().unwrap_or_default(),
@@ -688,7 +704,7 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
             bands_seen.push(band.clone());
             let channel = pf.get("channel").and_then(|v| v.as_u64()).map(|v| v as u32);
             let txpower = p.tx_power_dbm.or_else(|| pf.get("txpower").and_then(|v| v.as_i64()).map(|v| v as f64)).unwrap_or(20.0);
-            let gain = p.antenna_gain_dbi.unwrap_or(3.0);
+            let gain = p.antenna_gain_dbi.unwrap_or(default_gain);
             let htmode = pf.get("htmode").and_then(|v| v.as_str()).map(String::from);
             let country = pf.get("country").and_then(|v| v.as_str()).map(String::from)
                 .or_else(|| fleet_country.clone());
@@ -700,8 +716,8 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
                 ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
                 height_m: p.height_m,
                 azimuth_deg: p.azimuth_deg.or(p.facing_deg),
-                elevation_deg: p.elevation_deg.or(Some(-90.0)),
-                tx_power_dbm: txpower, antenna_gain_dbi: gain,
+                elevation_deg: p.elevation_deg.or(Some(default_elevation)),
+                tx_power_dbm: txpower, antenna_gain_dbi: gain, antenna_profile: profile_name.clone(),
                 band, channel, htmode, country, allowed_channels,
             });
         }
@@ -711,9 +727,9 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
                     ap: ap.clone(), floor: floor.clone(), x: p.x, y: p.y,
                     height_m: p.height_m,
                     azimuth_deg: p.azimuth_deg.or(p.facing_deg),
-                    elevation_deg: p.elevation_deg.or(Some(-90.0)),
+                    elevation_deg: p.elevation_deg.or(Some(default_elevation)),
                     tx_power_dbm: p.tx_power_dbm.unwrap_or(20.0),
-                    antenna_gain_dbi: p.antenna_gain_dbi.unwrap_or(3.0),
+                    antenna_gain_dbi: p.antenna_gain_dbi.unwrap_or(default_gain), antenna_profile: profile_name.clone(),
                     band: band.to_string(), channel: None, htmode: None,
                     country: fleet_country.clone(), allowed_channels: Vec::new(),
                 });
@@ -989,8 +1005,13 @@ async fn route_ui_mode(
                                 Some("6g") => 48.0,
                                 _ => 40.0,
                             };
-                            let eirp = p.tx_power_dbm.unwrap_or(20.0)
-                                + p.antenna_gain_dbi.unwrap_or(3.0);
+                            let gain = p.antenna_gain_dbi.unwrap_or_else(|| {
+                                p.antenna_profile.as_deref()
+                                    .and_then(rf::AntennaProfile::parse)
+                                    .map(|pr| pr.default_gain_dbi())
+                                    .unwrap_or(3.0)
+                            });
+                            let eirp = p.tx_power_dbm.unwrap_or(20.0) + gain;
                             let radius_m = match crate::telemetry::latest_station_signal(&canonical).await {
                                 Some(rssi) => crate::locate::rssi_range_m(rssi, eirp, pl_1m)
                                     .map(crate::locate::rssi_outer_radius_m)
@@ -2401,7 +2422,7 @@ ap "ap1" {
         let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let place = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":15.0,"elevation_deg":-85.0,"tx_power_dbm":17.0,"antenna_gain_dbi":4.0}).to_string();
+        let place = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":15.0,"elevation_deg":-85.0,"tx_power_dbm":17.0,"antenna_gain_dbi":4.0,"antenna_profile":"wall-panel"}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", place.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let cand = mgr.candidate_text().unwrap();
@@ -2413,6 +2434,7 @@ ap "ap1" {
         assert_eq!(ap.elevation, Some(-85.0));
         assert_eq!(ap.tx_power_dbm, Some(17.0));
         assert_eq!(ap.antenna_gain_dbi, Some(4.0));
+        assert_eq!(ap.antenna_profile.as_deref(), Some("wall-panel"));
         // Returning to inventory clears the fleet placement fields.
         let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/ap1", b"").await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
@@ -2420,6 +2442,7 @@ ap "ap1" {
         let ap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
         assert_eq!(ap.floor, None);
         assert_eq!(ap.position, None);
+        assert_eq!(ap.antenna_profile, None);
     }
 
     #[tokio::test]

@@ -5,6 +5,12 @@ let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
 let locateFocusFloor = null;
 let activeStaBlacklisted = false;
 let csrfToken = '', currentUser = null;
+const ANTENNA_PROFILES = {
+  'ceiling-omni': { gain: 3, elevation: -90, directional: false },
+  'omni': { gain: 3, elevation: 0, directional: false },
+  'wall-panel': { gain: 6, elevation: 0, directional: true, hpbwH: 90, hpbwV: 60, ftb: 20 },
+  'directional': { gain: 8, elevation: 0, directional: true, hpbwH: 45, hpbwV: 45, ftb: 25 },
+};
 
 function mk(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -1295,7 +1301,8 @@ function renderApInspector(fp) {
   const planned = plannedAps.find(a => a.name === p.ap);
   const detail = mk('div', { class: 'muted mt8' },
     (planned ? 'PLANNED · ' : '') +
-    'height ' + p.height_m.toFixed(1) + ' m · azimuth ' + az.toFixed(0) + '° · elevation ' + elv.toFixed(0) +
+    'height ' + p.height_m.toFixed(1) + ' m · antenna ' + (p.antenna_profile || 'default') +
+    ' · azimuth ' + az.toFixed(0) + '° · elevation ' + elv.toFixed(0) +
     '° · tx ' + (p.tx_power_dbm != null ? p.tx_power_dbm.toFixed(0) + ' dBm' : 'default') +
     ' · gain ' + (p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3) + ' dBi');
   if (planned) {
@@ -1444,6 +1451,7 @@ function togglePlaceAp() {
 async function placeApAt(pos) {
   const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
   const body = {x:pos.x, y:pos.y, height_m:+$('fp-ap-height').value,
+    antenna_profile: $('fp-ap-profile') ? ($('fp-ap-profile').value || null) : null,
     azimuth_deg:+$('fp-ap-azimuth').value, elevation_deg:+$('fp-ap-elevation').value,
     tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
   try {
@@ -1463,7 +1471,8 @@ async function moveApOnPlan(pos) {
   if (!p) return status('selected AP is not on this floor','bad');
   const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
   const elv = p.elevation_deg != null ? p.elevation_deg : -90;
-  const body = { x: pos.x, y: pos.y, height_m: p.height_m, azimuth_deg: az, elevation_deg: elv,
+  const body = { x: pos.x, y: pos.y, height_m: p.height_m, antenna_profile: p.antenna_profile || null,
+    azimuth_deg: az, elevation_deg: elv,
     tx_power_dbm: p.tx_power_dbm, antenna_gain_dbi: p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3 };
   try {
     await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(selectedAp), {method:'POST', body:JSON.stringify(body)});
@@ -1584,6 +1593,30 @@ function stopWaveAnimation() {
   waveAnim = null;
 }
 function facingPenaltyJs(ap, dx, dy, dz) {
+  const profile = ap.antenna_profile ? ANTENNA_PROFILES[ap.antenna_profile] : null;
+  if (profile) {
+    if (!profile.directional) return 0;
+    const azr = (ap.azimuth_deg == null ? 0 : ap.azimuth_deg) * Math.PI / 180;
+    const elr = (ap.elevation_deg == null ? profile.elevation : ap.elevation_deg) * Math.PI / 180;
+    const sa = Math.sin(azr), ca = Math.cos(azr), se = Math.sin(elr), ce = Math.cos(elr);
+    const b = [sa * ce, -ca * ce, se];
+    const h = [ca, sa, 0];
+    const v = [-sa * se, ca * se, ce];
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-9) return 0;
+    const ux = dx / len, uy = dy / len, uz = dz / len;
+    const db = ux * b[0] + uy * b[1] + uz * b[2];
+    if (db <= 0) return profile.ftb;
+    const dh = ux * h[0] + uy * h[1] + uz * h[2];
+    const dv = ux * v[0] + uy * v[1] + uz * v[2];
+    const thetaH = Math.atan2(dh, db), thetaV = Math.atan2(dv, db);
+    const exponent = hpbw => Math.log(0.5) / Math.log(Math.cos(hpbw * Math.PI / 360));
+    const ph = Math.pow(Math.max(0, Math.cos(thetaH)), exponent(profile.hpbwH));
+    const pv = Math.pow(Math.max(0, Math.cos(thetaV)), exponent(profile.hpbwV));
+    const floor = Math.pow(10, -profile.ftb / 10);
+    const power = Math.max(floor, ph * pv);
+    return Math.max(0, Math.min(profile.ftb, -10 * Math.log10(power)));
+  }
   if (ap.azimuth_deg == null) return 0;
   const elev = ap.elevation_deg == null ? -90 : ap.elevation_deg;
   if (elev <= -89.5) return 0;
@@ -1860,7 +1893,9 @@ function drawFloor(fp) {
       ctx.fillStyle = '#102a43'; ctx.fillText(label, tx(p.x)+20, ty(p.y)-12);
       const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : null);
       const elv = p.elevation_deg != null ? p.elevation_deg : -90;
-      if (az != null && elv > -85) {
+      const prof = ANTENNA_PROFILES[p.antenna_profile];
+      const directional = prof ? prof.directional : true;
+      if (directional && az != null && (prof ? true : elv > -85)) {
         const a = (az - 90) * Math.PI / 180;
         const len = 40 * Math.max(0.15, Math.cos(elv * Math.PI / 180));
         ctx.strokeStyle='#d98b00'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(tx(p.x),ty(p.y)); ctx.lineTo(tx(p.x)+Math.cos(a)*len, ty(p.y)+Math.sin(a)*len); ctx.stroke();
@@ -2423,6 +2458,14 @@ document.addEventListener('change', ev => {
     case 'rf-band': refreshRfApOptions(); { const fp = floors.find(f => f.floor === currentFloor); if (fp) drawFloor(fp); } break;
     case 'wall-profile': overrideWall(el.dataset.wallId, el.value); break;
     case 'wall-atten': overrideWallAtt(el.dataset.wallId, el.value); break;
+    case 'ap-profile': {
+      const prof = ANTENNA_PROFILES[el.value];
+      if (prof) {
+        if ($('fp-ap-elevation')) $('fp-ap-elevation').value = prof.elevation;
+        if ($('fp-ap-gain')) $('fp-ap-gain').value = prof.gain;
+      }
+      break;
+    }
   }
 });
 const lp = $('login-pass');

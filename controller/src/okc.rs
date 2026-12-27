@@ -536,7 +536,7 @@ mod tests {
             });
         fp.ap_placements.push(crate::rf::ApPlacement {
             ap: ap.into(), x, y, height_m: 3.0, facing_deg: None, azimuth_deg: None,
-            elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None,
+            elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
         });
         crate::rf::save_floorplan(store, &fp).unwrap();
     }

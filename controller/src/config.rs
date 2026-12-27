@@ -624,6 +624,14 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("AP '{}': antenna-gain out of range", ap.name));
             }
         }
+        if let Some(profile) = &ap.antenna_profile {
+            let Some(parsed) = crate::rf::AntennaProfile::parse(profile) else {
+                return Err(format!("AP '{}': unknown antenna-profile '{}'", ap.name, profile));
+            };
+            if parsed.is_directional() && ap.azimuth.or(ap.facing).is_none() {
+                return Err(format!("AP '{}': antenna-profile '{}' requires azimuth or facing", ap.name, parsed.as_str()));
+            }
+        }
         crate::fleet::effective_country(fleet, ap)?;
     }
     Ok(())
@@ -818,6 +826,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
+        "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
@@ -4208,5 +4217,27 @@ mod blacklist_config_tests {
         let bad_text = format!("{base}blacklist \"aa:bb:cc:dd:ee:ff\" {{\n    reason \"{too_long}\"\n}}\n");
         let fleet = fleet::parse_kdl(&bad_text).unwrap();
         assert!(validate_fleet(&fleet).unwrap_err().contains("reason too long"));
+    }
+}
+
+
+#[cfg(test)]
+mod antenna_profile_config_tests {
+    use super::*;
+
+    #[test]
+    fn antenna_profile_path_roundtrip_and_validation() {
+        let base = "site \"lab\" {\n    country NL\n}\nap-group \"g\" {\n    site \"lab\"\n}\nap \"ap1\" {\n    ap-group \"g\"\n    azimuth 90\n}\n";
+        let text = set_config_path(base, "ap.ap1.antenna-profile", "wall-panel").unwrap();
+        let fleet = parse_fleet_text(&text).unwrap();
+        let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.antenna_profile.as_deref(), Some("wall-panel"));
+        let rendered = crate::fleet::render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("antenna-profile wall-panel"), "{rendered}");
+        let bad = set_config_path(base, "ap.ap1.antenna-profile", "bogus").unwrap();
+        assert!(parse_fleet_text(&bad).unwrap_err().contains("unknown antenna-profile"));
+        let no_az = "site \"lab\" {\n    country NL\n}\nap-group \"g\" {\n    site \"lab\"\n}\nap \"ap1\" {\n    ap-group \"g\"\n}\n";
+        let no_az = set_config_path(no_az, "ap.ap1.antenna-profile", "wall-panel").unwrap();
+        assert!(parse_fleet_text(&no_az).unwrap_err().contains("requires azimuth"));
     }
 }

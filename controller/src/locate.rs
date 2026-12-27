@@ -511,7 +511,13 @@ pub fn anchor_table(
     let placements = crate::ui::ap_placements_snapshot(store, at);
     for (ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
         let Some((floor, p)) = placements.get(&ap) else { continue };
-        let eirp = p.tx_power_dbm.unwrap_or(20.0) + p.antenna_gain_dbi.unwrap_or(3.0);
+        let gain = p.antenna_gain_dbi.unwrap_or_else(|| {
+            p.antenna_profile.as_deref()
+                .and_then(crate::rf::AntennaProfile::parse)
+                .map(|pr| pr.default_gain_dbi())
+                .unwrap_or(3.0)
+        });
+        let eirp = p.tx_power_dbm.unwrap_or(20.0) + gain;
         for b in bsses {
             out.insert(
                 b.bssid.to_ascii_lowercase(),
@@ -591,7 +597,7 @@ mod tests {
             ap_placements: vec![ApPlacement {
                 ap: "ap1".into(), x: 1.0, y: 1.0, height_m: 3.0,
                 facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
-                tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0),
+                tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0), antenna_profile: None,
             }],
             areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,

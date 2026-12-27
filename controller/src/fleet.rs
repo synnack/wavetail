@@ -433,6 +433,7 @@ pub struct ApConfig {
     pub elevation: Option<f64>,
     pub tx_power_dbm: Option<f64>,
     pub antenna_gain_dbi: Option<f64>,
+    pub antenna_profile: Option<String>,
     pub mdns_wireless_to_wired: Option<bool>,
     pub mdns_wired_2g: Option<bool>,
     pub mdns_wired_5g: Option<bool>,
@@ -1405,6 +1406,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
     let elevation = parse_f64_field(&["elevation"]);
     let tx_power_dbm = parse_f64_field(&["txpower"]);
     let antenna_gain_dbi = parse_f64_field(&["antenna-gain"]);
+    let antenna_profile = node_field_string(node, &["antenna-profile"]);
     let area = node_field_string(node, &["area"]);
     let radios = parse_radio_nodes(node, &format!("ap '{name}'"))?;
     let mut groups = Vec::new();
@@ -1427,7 +1429,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // (and rolling upgrades) still carry the node.
                 "radio" | "mgmt-ip" | "ap-ipsec" | "ap-wireguard" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
-                | "country" | "site" | "mdns-wireless-to-wired"
+                | "antenna-profile" | "country" | "site" | "mdns-wireless-to-wired"
                 | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm"
                 | "area" => {}
                 other => return Err(format!("ap '{name}': unknown child node '{other}'")),
@@ -1460,6 +1462,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         elevation,
         tx_power_dbm,
         antenna_gain_dbi,
+        antenna_profile,
         mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
         mdns_wired_2g: radios.mdns_wired_2g,
         mdns_wired_5g: radios.mdns_wired_5g,
@@ -2195,6 +2198,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         if let Some(v) = ap.elevation { push_stmt(&mut ac, "elevation", KdlValue::Float(v)); }
         if let Some(v) = ap.tx_power_dbm { push_stmt(&mut ac, "txpower", KdlValue::Float(v)); }
         if let Some(v) = ap.antenna_gain_dbi { push_stmt(&mut ac, "antenna-gain", KdlValue::Float(v)); }
+        if let Some(v) = &ap.antenna_profile { push_stmt_str(&mut ac, "antenna-profile", v); }
         for g in &ap.groups {
             push_stmt_str(&mut ac, "ap-group", g);
         }
@@ -2645,6 +2649,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "elevation": ap.elevation,
             "txpower": ap.tx_power_dbm,
             "antenna_gain": ap.antenna_gain_dbi,
+            "antenna_profile": ap.antenna_profile,
             "floorplan_assigned": ap.floor.is_some() || ap.position.is_some(),
         });
         store.set_local(

@@ -123,8 +123,9 @@ const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", 
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
-    "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
+    "azimuth", "elevation", "txpower", "antenna-gain", "antenna-profile", "uci", "radio", "ap-group",
 ];
+const ANTENNA_PROFILES: &[&str] = &["ceiling-omni", "omni", "wall-panel", "directional"];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
@@ -464,6 +465,7 @@ fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
         }
         "channel-width" => CHANNEL_WIDTHS.to_vec(),
         "htmode" => HTMODES.to_vec(),
+        "antenna-profile" => ANTENNA_PROFILES.to_vec(),
         "min-rate" | "basic-rate" => DATA_RATES.to_vec(),
         _ if is_bool_prop(prop) => BOOL_VALUES.to_vec(),
         _ => Vec::new(),
@@ -498,6 +500,13 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
         },
         "channel-width" => "Channel width in MHz",
         "htmode" => "HT/VHT/HE/EHT mode and channel width",
+        "antenna-profile" => match opt {
+            "ceiling-omni" => "Ceiling-mounted omnidirectional AP (3 dBi default)",
+            "omni" => "Omnidirectional AP (3 dBi default)",
+            "wall-panel" => "Wall-mounted panel AP, azimuth is outward normal (6 dBi default)",
+            "directional" => "Directional AP, azimuth/elevation select boresight (8 dBi default)",
+            _ => "Antenna profile",
+        },
         "min-rate" | "basic-rate" => "Rate in Mbps",
         _ if is_bool_prop(prop) => match opt {
             "enable" => "Enable",
@@ -1004,6 +1013,10 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "position" => "Floorplan x,y position in meters",
             "height" => "AP mounting height in meters",
             "facing" => "AP antenna facing azimuth in degrees (0=north, clockwise)",
+            "azimuth" => "AP antenna azimuth in degrees (0=north, clockwise)",
+            "elevation" => "AP antenna elevation in degrees (-90=down, 0=horizon)",
+            "antenna-gain" => "AP antenna gain in dBi (overrides antenna-profile default)",
+            "antenna-profile" => "Antenna model: ceiling-omni, omni, wall-panel, directional",
             "uci" => "Extra OpenWrt UCI key/value",
             "radio" => "Per-band radio assignment/override",
             "radio-profile" => "Radio profile reference",

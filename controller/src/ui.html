@@ -216,8 +216,14 @@
         <div class="row fp-edit-only hidden mt8">
           <label>AP <select id="fp-ap-select"></select></label>
           <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" class="w70"></label>
-          <label>azimuth ° <input id="fp-ap-azimuth" type="number" step="5" value="0" class="w70"></label>
-          <label title="Ceiling-mounted omni default: -90° points straight down">elevation ° <input id="fp-ap-elevation" type="number" step="5" min="-90" max="90" value="-90" class="w70"></label>
+          <label>antenna <select id="fp-ap-profile" data-change="ap-profile">
+            <option value="ceiling-omni" selected>Ceiling omni</option>
+            <option value="omni">Omni</option>
+            <option value="wall-panel">Wall panel</option>
+            <option value="directional">Directional</option>
+          </select></label>
+          <label title="0° = north (-y), clockwise positive; required for wall-panel and directional">azimuth ° <input id="fp-ap-azimuth" type="number" step="5" value="0" class="w70"></label>
+          <label title="Ceiling omni: -90° points straight down; wall-panel/directional: 0° = horizon">elevation ° <input id="fp-ap-elevation" type="number" step="5" min="-90" max="90" value="-90" class="w70"></label>
           <label>tx dBm <input id="fp-ap-tx" type="number" step="1" class="w70"></label>
           <label>gain dBi <input id="fp-ap-gain" type="number" step="0.5" value="3" class="w70"></label>
           <button id="fp-place-ap-btn" data-action="place-ap">Place AP on plan</button>
