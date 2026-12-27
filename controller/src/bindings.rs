@@ -236,6 +236,9 @@ fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     assert!(src.contains("nf_register_net_hook"), "netfilter decap hooks not registered");
     assert!(src.contains("NF_STOLEN"), "direct decap must consume outer packet");
     assert!(src.contains("l2tun_deliver"), "decapsulated frame delivery missing");
+    assert!(src.contains("SKB_GSO_FRAGLIST") && src.contains("frag_list"),
+            "outer UDP GRO fraglist splitting missing");
+    assert!(src.contains("skb_gso_segment"), "inner GRE/TCP GSO segmentation missing");
     assert!(src.contains("dev_attr_inject"), "raw direct inject attribute missing");
     assert!(src.contains("dstip=%pI4") && src.contains("dstip=%pI6c"), "l2tun peer must expose dstip for BFD gating");
     assert!(!src.contains("mtk_hnat"), "fast path must stay mainline-friendly");
@@ -814,7 +817,8 @@ fn evpn_ownership_and_syslog_services_are_wired() {
     let evpn = include_str!("../src/evpn.rs");
     for marker in [
         "plan_from_store", "LocalRoute", "forward_via", "peer_vtep",
-        "vxclients", "bridge_redirect_add", "run_batch", "owner_epoch",
+        "tunnel_fdb_keys", "bridge_redirect_add", "run_batch", "owner_epoch",
+        "nud reachable",
     ] {
         assert!(evpn.contains(marker), "EVPN ownership/mobility marker missing: {marker}");
     }
@@ -940,6 +944,25 @@ fn radio_profiles_floorplan_and_admin_ui_are_wired() {
     assert!(ui_js_src.contains("{fullScale:true}"), "percent bars must use a fixed 0-100 scale");
     let telemetry_src = include_str!("../src/telemetry.rs");
     assert!(telemetry_src.contains("fn normalize_airtime_points"), "overview airtime series must normalize pre-percent samples");
+}
+
+#[test]
+fn binding_snooper_ignores_ap_local_macs() {
+    // The AP's own ARP/ND for its overlay IPs originates from br100's MAC;
+    // reporting it as a client made the controller program EVPN/FDB state
+    // for its own tunnel peer and blackholed the tunnel.
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("snoop_local_macs_refresh"));
+    assert!(
+        agent.matches("snoop_mac_in_list(mac, g_local_mac_ptrs, g_local_macs_n)").count() >= 2,
+        "both ARP and ND snoop handlers must skip local interface MACs"
+    );
+    let pkt = include_str!("../../ap/agent/src/arp_snoop_pkt.c");
+    assert!(pkt.contains("int snoop_mac_in_list"));
+    assert!(
+        agent.matches("snoop_mac_is_associated(mac)").count() >= 2,
+        "snooper must only report associated client MACs (not AP/controller/router MACs)"
+    );
 }
 
 #[test]
