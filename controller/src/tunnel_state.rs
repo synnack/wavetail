@@ -586,8 +586,19 @@ fn controller_internal_offset(index: usize) -> u32 {
 /// Shared locally-administered anycast gateway MAC for a routed VLAN.
 /// Both controllers program the same MAC on br100.<vid> so the gateway
 /// MAC/IP pair survives controller failover.
+///
+/// Not in the 02:00:00:00:* block: everything tests on 02:00:00:00:* —
+/// it is the default hand-picked MAC for anything locally administered —
+/// so a gateway there is one `ip link set address` away from colliding
+/// with some device's real MAC. And a shared MAC means a shared EUI-64:
+/// any host that autoconfigs on the segment mints the same
+/// ::ff:fe00:<vlan> address and then the kernels fight over it.
+/// The middle two octets are the VLAN big-endian so VLANs never share a
+/// gateway MAC; the fixed head/tail make it unicast (bit 0 clear) and
+/// locally administered (bit 1 set).
 pub(crate) fn anycast_gateway_mac(vlan: u16) -> [u8; 6] {
-    [0x02, 0x00, 0x00, 0x00, (vlan >> 8) as u8, vlan as u8]
+    let [hi, lo] = vlan.to_be_bytes();
+    [0x7a, 0x5e, hi, lo, 0x1e, 0x5a]
 }
 
 fn format_mac(mac: [u8; 6]) -> String {
@@ -919,7 +930,27 @@ fn reconcile_routed_interfaces(
         if cur_mac.trim() != want_mac {
             run_cmd(&format!("ip link set dev {vif} address {want_mac}"));
         }
+        // Static addresses only: no SLAAC on a routed subinterface. The
+        // kernel would otherwise mint an EUI-64 from the (shared) gateway
+        // MAC when it sees an RA, and then fight any other holder of that
+        // address ("advertised our address"). accept_ra is per-interface,
+        // IPv6 forwarding on the host is unaffected.
+        run_cmd(&format!(
+            "cat /proc/sys/net/ipv6/conf/{vif}/accept_ra >/dev/null 2>&1 && echo 0 > /proc/sys/net/ipv6/conf/{vif}/accept_ra || true"
+        ));
         run_cmd(&format!("ip link set {vif} up"));
+        let line = routed_runtime_line(ri);
+        if old_lines.get(&ri.vid).map(|old| old != &line).unwrap_or(true) {
+            run_cmd(&format!("ip addr flush dev {vif}"));
+            run_cmd(&format!("ip -6 addr flush dev {vif}"));
+        }
+        // Purge an address the kernel may have autoconfed before this
+        // hardening existed (idempotent; no-op on a clean interface).
+        if ri.subnet_ipv6.is_some() {
+            run_cmd(&format!(
+                "ip -6 addr flush dev {vif} scope global dynamic 2>/dev/null || true"
+            ));
+        }
         let line = routed_runtime_line(ri);
         if old_lines.get(&ri.vid).map(|old| old != &line).unwrap_or(true) {
             run_cmd(&format!("ip addr flush dev {vif}"));
@@ -1672,7 +1703,12 @@ mod tests {
         assert_eq!(controller_internal_offset(0), 2);
         assert_eq!(controller_internal_offset(1), 3);
         let m100 = anycast_gateway_mac(100);
-        assert_eq!(m100, [0x02, 0x00, 0x00, 0x00, 0x00, 0x64]);
+        // Not in the 02:00:00:00:* block everything tests on, and the VLAN
+        // is encoded so VLANs never share a gateway MAC.
+        assert!(!m100.starts_with(&[0x02, 0x00, 0x00, 0x00]),
+            "gateway MAC must avoid the universal 02:00:00:00 hand-set MAC block");
+        assert_eq!(&m100[2..4], &100u16.to_be_bytes());
+        assert_eq!(&anycast_gateway_mac(101)[2..4], &101u16.to_be_bytes());
         assert_eq!(m100[0] & 0x01, 0, "anycast gateway MAC must be unicast");
         assert_ne!(m100[0] & 0x02, 0, "anycast gateway MAC must be locally administered");
         assert_ne!(anycast_gateway_mac(100), anycast_gateway_mac(101));
@@ -1696,6 +1732,12 @@ mod tests {
             "routed-interface reconcile must program the shared anycast gateway MAC");
         assert!(ts.contains("ip link set dev {vif} address {want_mac}"),
             "routed-interface reconcile must set the gateway MAC on br100.<vid>");
+        // No SLAAC on routed subinterfaces: the kernel would mint an EUI-64
+        // from the shared gateway MAC and fight other holders of it.
+        assert!(ts.contains("/accept_ra || true"),
+            "routed subinterface must disable accept_ra (static addresses only)");
+        assert!(ts.contains("scope global dynamic"),
+            "routed-interface reconcile must purge any kernel-autoconfed address");
         assert!(ts.contains("AdvRASolicitedUnicast on;"), "RA solicited unicast required");
         assert!(ts.contains("RDNSS"), "RDNSS required");
         assert!(ts.contains("/etc/radvd.conf"));
