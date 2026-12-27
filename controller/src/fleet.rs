@@ -128,6 +128,13 @@ pub struct SsidProfileConfig {
     /// Client-to-client isolation inside the BSS. Off by default; must be
     /// explicitly requested and applies identically to every tunnel mode.
     pub client_isolation: bool,
+    /// Explicit mobility domain (2-octet MDID, 4 hex digits). Overrides the
+    /// SSID-derived default. Set the same value on neighboring organizations'
+    /// profiles to form one mobility domain spanning infrastructures
+    /// (e.g. eduroam neighbors on a science park) — then their R0KH-IDs are
+    /// also exchanged, so roams across organizations use FT instead of
+    /// full auth.
+    pub mobility_domain: Option<String>,
 }
 
 /// Dynamic VLAN policy resolved from a profile: whether RADIUS may assign a
@@ -956,12 +963,22 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(true);
     let okc = node_field_bool(node, &["okc"])?.unwrap_or(true);
     let client_isolation = node_field_bool(node, &["client-isolation"])?.unwrap_or(false);
+    let mobility_domain = node_field_string(node, &["mobility-domain"]);
+    if let Some(md) = &mobility_domain {
+        let hex_ok = md.len() == 4 && md.chars().all(|c| c.is_ascii_hexdigit());
+        if !hex_ok {
+            return Err(format!(
+                "ssid-profile '{name}': mobility-domain must be exactly 4 hex digits (got '{md}')"
+            ));
+        }
+    }
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
                 "ssid" | "encryption" | "tunnel-mode" | "dtim-period" | "key"
                 | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
-                | "ft" | "ieee80211r" | "okc" | "client-isolation" => {}
+                | "ft" | "ieee80211r" | "okc" | "client-isolation"
+                | "mobility-domain" => {}
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -985,6 +1002,7 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
             ft,
             okc,
             client_isolation,
+            mobility_domain,
         },
     ))
 }
@@ -1818,6 +1836,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if !p.ft {
                 push_stmt_bool(&mut pc, "ft", false);
             }
+            if let Some(md) = &p.mobility_domain {
+                push_stmt_str(&mut pc, "mobility-domain", md);
+            }
             if !p.okc {
                 push_stmt_bool(&mut pc, "okc", false);
             }
@@ -2361,6 +2382,12 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             }
             if profile_cfg.ft && crate::encryption::supports_ft(effective_encryption) {
                 p.insert("ft".into(), serde_json::json!(true));
+                p.insert(
+                    "mobility_domain".into(),
+                    serde_json::json!(profile_cfg.mobility_domain.clone().unwrap_or_else(|| {
+                        crate::ft::mobility_domain_hex(&effective_ssid)
+                    })),
+                );
             }
             if profile_cfg.okc || profile_cfg.ft {
                 p.insert("okc".into(), serde_json::json!(true));
@@ -3158,6 +3185,86 @@ ap "test-ap" {
     }
 
     #[test]
+    fn cross_org_mobility_domain_exchanges_r0kh_ids() {
+        // Two organizations, different SSIDs and profile names, sharing one
+        // configured MDID (the science-park case): R0KH-IDs are exchanged for
+        // pull, no push (each side's clients only roam to their own SSID's
+        // candidates), and the self MD is the configured one.
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 5 {
+    }
+}
+ssid-profiles {
+    ssid-profile "ours" {
+        ssid "our-ssid"
+        encryption "wpa2"
+        radius-server "10.0.0.44"
+        radius-secret "s"
+        vlan 5
+        mobility-domain "ab01"
+    }
+    ssid-profile "theirs" {
+        ssid "eduroam"
+        encryption "wpa2"
+        radius-server "10.0.0.45"
+        radius-secret "s2"
+        mobility-domain "ab01"
+    }
+}
+ap-groups {
+    ap-group "g" {
+        site "lab"
+        country "NL"
+        radio "5g" {
+            ssid "ours"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        // Parse-side: both profiles expose the configured MD.
+        assert_eq!(fleet.ssid_profiles["ours"].mobility_domain.as_deref(), Some("ab01"));
+        // Store the peer AP's BSS so the R0KH list can resolve it.
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        store.set_local(
+            StateKey::UserField { client: "ap:neighbor".into(), field: "bss_map".into() },
+            serde_json::json!({"w5v6": "02:00:00:00:30:02"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:neighbor".into(), field: "profile:w5v6".into() },
+            serde_json::json!({"ifname": "w5v6", "ifaces": "w5v6", "profile_name": "theirs",
+                               "ssid": "eduroam", "encryption": "wpa2", "key": "",
+                               "ft": true, "mobility_domain": "ab01"}),
+            None,
+        );
+        let cfg = crate::ft::ft_peer_config(&store, "test-ap", "w5v5", crate::now_ms()).expect("FT config");
+        assert_eq!(cfg["mobility_domain"], "ab01", "self MD is the configured one");
+        let r0kh = cfg["r0kh"].as_array().unwrap();
+        assert_eq!(r0kh.len(), 1, "neighbor org R0KH pulled in: {cfg}");
+        assert!(r0kh[0].as_str().unwrap().starts_with("02:00:00:00:30:02 "));
+        // No push targets: different SSID.
+        assert!(cfg["r1kh"].as_array().unwrap().is_empty());
+        // Roundtrip: rendered KDL carries the explicit MD and re-parses.
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("mobility-domain ab01") || rendered.contains("mobility-domain \"ab01\""), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.ssid_profiles["ours"].mobility_domain.as_deref(), Some("ab01"));
+        // Bad MD rejected: wrong length / non-hex.
+        let bad = parse_kdl(kdl.replace("mobility-domain \"ab01\"", "mobility-domain \"ab012\"").as_str());
+        assert!(bad.is_err());
+        let bad = parse_kdl(kdl.replace("mobility-domain \"ab01\"", "mobility-domain \"zz01\"").as_str());
+        assert!(bad.is_err());
+    }
+
     fn beacon_policy_group_default_ap_override_resolve_render() {
         let kdl = r#"site "lab" {
     country "NL"
