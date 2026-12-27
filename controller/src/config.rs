@@ -227,12 +227,23 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             if ri.dhcp == Some(true) && ri.subnet_ipv4.is_none() && ri.subnet_ipv6.is_none() {
                 return Err(format!("vlan '{vid}': dhcp enable requires subnet-ipv4 or subnet-ipv6"));
             }
+            for server in &ri.dhcp_relay {
+                if server.parse::<std::net::Ipv4Addr>().is_err() {
+                    return Err(format!("vlan '{vid}': invalid dhcp-relay '{server}'"));
+                }
+            }
+            if !ri.dhcp_relay.is_empty() && ri.subnet_ipv4.is_none() {
+                return Err(format!("vlan '{vid}': dhcp-relay requires subnet-ipv4"));
+            }
             if ri.ipv6_only_preferred.is_some() {
                 if ri.subnet_ipv6.is_none() {
                     return Err(format!("vlan '{vid}': ipv6-only-preferred requires subnet-ipv6"));
                 }
                 if !ri.dhcp_enabled() {
                     return Err(format!("vlan '{vid}': ipv6-only-preferred requires dhcp enable"));
+                }
+                if !ri.dhcp_relay.is_empty() {
+                    return Err(format!("vlan '{vid}': ipv6-only-preferred is managed DHCP only; remove dhcp-relay"));
                 }
             }
             if ri.router_advertisements == Some(true) && ri.subnet_ipv6.is_none() {
@@ -737,7 +748,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
-        "name-server", "subnet-ipv4", "subnet-ipv6",
+        "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
@@ -1034,7 +1045,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
             if segs[2] == "routed-interface" {
                 if segs.len() != 4 {
-                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|router-advertisements|name-server> <value>".into());
+                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|dhcp-relay|router-advertisements|name-server> <value>".into());
                 }
                 let children = ensure_children(node);
                 let ri = if let Some(existing) = children.nodes_mut().iter_mut()
@@ -1047,7 +1058,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     children.nodes_mut().last_mut().unwrap()
                 };
                 let prop = &segs[3];
-                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "router-advertisements", "name-server"].contains(&prop.as_str()) {
+                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "dhcp-relay", "router-advertisements", "name-server"].contains(&prop.as_str()) {
                     return Err(format!("routed-interface: unknown property '{prop}'"));
                 }
                 if prop == "name-server" {
@@ -1061,6 +1072,22 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                             && n.get(0).and_then(|v| v.as_string()) == Some(addr.as_str())
                     }) {
                         let mut ns = new_kdl_node("name-server");
+                        ns.push(KdlEntry::new(KdlValue::from(addr.as_str())));
+                        push_kdl_child(rchildren, ns);
+                    }
+                    return Ok(());
+                }
+                if prop == "dhcp-relay" {
+                    let addr = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if addr.parse::<std::net::Ipv4Addr>().is_err() {
+                        return Err(format!("invalid dhcp-relay '{addr}'"));
+                    }
+                    let rchildren = ensure_children(ri);
+                    if !rchildren.nodes().iter().any(|n| {
+                        n.name().value() == "dhcp-relay"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(addr.as_str())
+                    }) {
+                        let mut ns = new_kdl_node("dhcp-relay");
                         ns.push(KdlEntry::new(KdlValue::from(addr.as_str())));
                         push_kdl_child(rchildren, ns);
                     }
@@ -2786,6 +2813,12 @@ ap "ap1" {{
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "ipv6-only-preferred 1800", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("ipv6-only-preferred requires subnet-ipv6"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp disable\n            ipv6-only-preferred 1800", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("ipv6-only-preferred requires dhcp enable"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp enable", "", "")).unwrap_err().contains("dhcp enable requires subnet-ipv4 or subnet-ipv6"));
+        let relayed = base("name-server \"10.0.0.53\"", "dhcp-relay \"10.0.0.10\"", "subnet-ipv4 \"10.0.100.0/24\"", "");
+        let fleet = parse_fleet_text(&relayed).unwrap();
+        assert_eq!(fleet.vlans["100"].routed_interface.as_ref().unwrap().dhcp_relay, vec!["10.0.0.10"]);
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp-relay \"bad\"", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("invalid dhcp-relay"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp-relay \"10.0.0.10\"", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("dhcp-relay requires subnet-ipv4"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"", "dhcp-relay \"10.0.0.10\"\n            ipv6-only-preferred 1800", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("managed DHCP only"));
     }
 
     #[test]
@@ -2967,6 +3000,7 @@ ap "ap1" {
         let text = set_config_path(&text, "vlan.100.routed-interface.subnet-ipv4", "10.0.100.0/24").unwrap();
         let text = set_config_path(&text, "vlan.100.routed-interface.subnet-ipv6", "2001:db8:100::/64").unwrap();
         let text = set_config_path(&text, "vlan.100.routed-interface.dhcp", "disable").unwrap();
+        let text = set_config_path(&text, "vlan.100.routed-interface.dhcp-relay", "10.0.0.10").unwrap();
         let text = set_config_path(&text, "vlan.100.routed-interface.name-server", "2001:db8::53").unwrap();
         let text = set_config_path(&text, "vlan.100.controller-port.eth1", "untagged").unwrap();
         assert!(text.contains("dhcp disable"), "{text}");
@@ -2977,6 +3011,7 @@ ap "ap1" {
         let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
         assert_eq!(ri.subnet_ipv4.as_deref(), Some("10.0.100.0/24"));
         assert_eq!(ri.dhcp, Some(false));
+        assert_eq!(ri.dhcp_relay, vec!["10.0.0.10"]);
         assert_eq!(ri.name_servers.as_deref(), Some(&["2001:db8::53".to_string()][..]));
         assert_eq!(fleet.vlans["100"].controller_ports[0].port, "eth1");
         assert!(!fleet.vlans["100"].controller_ports[0].tagged);

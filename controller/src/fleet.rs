@@ -40,6 +40,8 @@ pub struct RoutedInterfaceConfig {
     pub dhcp: Option<bool>,
     /// RFC 8925 IPv6-Only Preferred option value in seconds.
     pub ipv6_only_preferred: Option<u32>,
+    /// External DHCPv4 servers for L3 relay on this routed interface.
+    pub dhcp_relay: Vec<String>,
     /// None = auto (enabled when the matching subnet is configured).
     pub router_advertisements: Option<bool>,
     /// Overrides site name-servers when present.
@@ -1047,6 +1049,7 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
     let mut subnet_ipv6 = None;
     let mut dhcp = None;
     let mut ipv6_only_preferred = None;
+    let mut dhcp_relay = Vec::new();
     let mut router_advertisements = None;
     let mut name_servers = Vec::new();
     if let Some(children) = node.children() {
@@ -1062,6 +1065,9 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
                 "ipv6-only-preferred" => {
                     ipv6_only_preferred = Some(node_arg_u32(child, 0)?.ok_or("routed-interface: ipv6-only-preferred requires seconds")?);
                 }
+                "dhcp-relay" => {
+                    dhcp_relay.push(node_arg_string(child, 0).ok_or("routed-interface: dhcp-relay requires an IPv4 server address")?);
+                }
                 "router-advertisements" | "ra" => router_advertisements = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: router-advertisements requires enable/disable")?),
                 "name-server" => {
                     name_servers.push(node_arg_string(child, 0).ok_or("routed-interface: name-server requires an address")?);
@@ -1075,6 +1081,7 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
         subnet_ipv6,
         dhcp,
         ipv6_only_preferred,
+        dhcp_relay,
         router_advertisements,
         name_servers: if name_servers.is_empty() { None } else { Some(name_servers) },
     })
@@ -1898,6 +1905,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 if let Some(secs) = ri.ipv6_only_preferred {
                     push_stmt(&mut rc, "ipv6-only-preferred", KdlValue::from(secs as i128));
                 }
+                for server in &ri.dhcp_relay {
+                    push_stmt_str(&mut rc, "dhcp-relay", server);
+                }
                 if let Some(v) = ri.router_advertisements { push_stmt_bool(&mut rc, "router-advertisements", v); }
                 if let Some(ns) = &ri.name_servers {
                     for s in ns { push_stmt_str(&mut rc, "name-server", s); }
@@ -2302,6 +2312,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 "subnet_ipv6": ri.subnet_ipv6,
                 "dhcp": ri.dhcp_enabled(),
                 "ipv6_only_preferred": ri.v6_only_preferred_seconds(),
+                "dhcp_relay": ri.dhcp_relay,
                 "router_advertisements": ri.router_advertisements_enabled(),
                 "name_servers": effective_ns,
             })

@@ -22,6 +22,7 @@ pub struct ManagedVlanConfig {
     pub subnet_ipv4: Option<(u32, u8)>,
     pub subnet_ipv6: bool,
     pub ipv6_only_preferred: Option<u32>,
+    pub dhcp_relay: Vec<Ipv4Addr>,
     pub name_servers: Vec<Ipv4Addr>,
 }
 
@@ -58,9 +59,17 @@ struct VlanState {
     warned_pool: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRelay {
+    vlan: u16,
+    giaddr: Ipv4Addr,
+    expires_at_ms: u64,
+}
+
 #[derive(Default)]
 pub struct ManagedDhcp {
     vlans: HashMap<u16, VlanState>,
+    pending_relays: HashMap<(u32, [u8; 6]), PendingRelay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +77,7 @@ pub enum ManagedOutcome {
     NotManaged,
     Consumed,
     Reply(Vec<u8>),
+    Relay { servers: Vec<Ipv4Addr>, payload: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -210,11 +220,15 @@ fn load_vlan_config(store: &StateStore, vlan: u16, now: u64) -> Option<ManagedVl
     let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).and_then(parse_ipv4_cidr);
     let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).is_some();
     let ipv6_only_preferred = ri.get("ipv6_only_preferred").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let dhcp_relay = ri.get("dhcp_relay")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|s| s.parse::<Ipv4Addr>().ok()).collect())
+        .unwrap_or_default();
     let name_servers = ri.get("name_servers")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|s| s.parse::<Ipv4Addr>().ok()).collect())
         .unwrap_or_default();
-    Some(ManagedVlanConfig { subnet_ipv4, subnet_ipv6, ipv6_only_preferred, name_servers })
+    Some(ManagedVlanConfig { subnet_ipv4, subnet_ipv6, ipv6_only_preferred, dhcp_relay, name_servers })
 }
 
 fn parse_request(frame: &[u8]) -> Option<DhcpRequest> {
@@ -403,6 +417,61 @@ fn build_reply(
     out
 }
 
+fn extract_bootp(frame: &[u8]) -> Option<(usize, usize)> {
+    if frame.len() < 14 + 20 + 8 + 240 { return None; }
+    if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 { return None; }
+    let ip = &frame[14..];
+    if ip[0] >> 4 != 4 || ip[9] != 17 { return None; }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 + 240 { return None; }
+    let udp = &ip[ihl..];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if !((sport == 68 && dport == 67) || (sport == 67 && dport == 68)) { return None; }
+    let off = 14 + ihl + 8;
+    if frame[off + 236..off + 240] != [99, 130, 83, 99] { return None; }
+    Some((off, frame.len() - off))
+}
+
+fn build_bootp_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    bootp: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + bootp.len();
+    let mut udp = vec![0u8; udp_len];
+    udp[0..2].copy_from_slice(&sport.to_be_bytes());
+    udp[2..4].copy_from_slice(&dport.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[8..].copy_from_slice(bootp);
+    let src = src_ip.octets();
+    let dst = dst_ip.octets();
+    let csum = udp_checksum(src, dst, &udp);
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    let total_len = 20 + udp.len();
+    let mut ip = vec![0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&src);
+    ip[16..20].copy_from_slice(&dst);
+    let ipc = ipv4_checksum(&ip);
+    ip[10..12].copy_from_slice(&ipc.to_be_bytes());
+    ip.extend_from_slice(&udp);
+    let mut out = Vec::with_capacity(14 + ip.len());
+    out.extend_from_slice(&dst_mac);
+    out.extend_from_slice(&src_mac);
+    out.extend_from_slice(&0x0800u16.to_be_bytes());
+    out.extend_from_slice(&ip);
+    out
+}
+
 impl ManagedDhcp {
     pub fn new() -> Self { Self::default() }
 
@@ -442,6 +511,54 @@ impl ManagedDhcp {
             st.loaded = true;
             st.last_sync_ms = now;
         }
+    }
+
+    pub fn handle_relay_reply(
+        &mut self,
+        _store: &StateStore,
+        payload: &[u8],
+        server_ip: Ipv4Addr,
+        now: u64,
+    ) -> Option<(u16, [u8; 6], Vec<u8>)> {
+        if payload.len() < 240 || payload[0] != 2 || payload[236..240] != [99, 130, 83, 99] {
+            return None;
+        }
+        let xid = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&payload[28..34]);
+        let giaddr = Ipv4Addr::new(payload[24], payload[25], payload[26], payload[27]);
+        let pending = self.pending_relays.get(&(xid, mac))?.clone();
+        if pending.expires_at_ms <= now || pending.giaddr != giaddr {
+            return None;
+        }
+        let msg_type = {
+            let mut off = 240usize;
+            let mut t = None;
+            while off < payload.len() {
+                let code = payload[off];
+                if code == 255 { break; }
+                if code == 0 { off += 1; continue; }
+                if off + 2 > payload.len() { break; }
+                let len = payload[off + 1] as usize;
+                if off + 2 + len > payload.len() { break; }
+                if code == 53 && len == 1 { t = Some(payload[off + 2]); break; }
+                off += 2 + len;
+            }
+            t
+        };
+        if matches!(msg_type, Some(5) | Some(6)) {
+            self.pending_relays.remove(&(xid, mac));
+        }
+        let frame = build_bootp_frame(
+            mac,
+            [0x02, 0, 0, 0, 0, 0xfe],
+            server_ip,
+            Ipv4Addr::new(255, 255, 255, 255),
+            67,
+            68,
+            payload,
+        );
+        Some((pending.vlan, mac, frame))
     }
 
     pub fn sync_periodic(&mut self, store: &StateStore, now: u64) {
@@ -606,6 +723,27 @@ impl ManagedDhcp {
                 self.vlans.entry(vlan).or_default().warned_pool = true;
             }
         }
+        if !cfg.dhcp_relay.is_empty() {
+            if req.msg_type != 1 && req.msg_type != 3 && req.msg_type != 4 && req.msg_type != 7 && req.msg_type != 8 {
+                return ManagedOutcome::Consumed;
+            }
+            let Some(subnet) = cfg.subnet_ipv4 else { return ManagedOutcome::Consumed; };
+            let Some((off, len)) = extract_bootp(frame) else { return ManagedOutcome::Consumed; };
+            let mut payload = frame[off..off + len].to_vec();
+            if payload.len() < 240 { return ManagedOutcome::Consumed; }
+            if payload[3] >= 16 { return ManagedOutcome::Consumed; }
+            payload[3] = payload[3].saturating_add(1);
+            let (controller_index, _) = controller_index_and_count(store, now);
+            let giaddr = Ipv4Addr::from(subnet.0.saturating_add(controller_index as u32 + 2));
+            payload[24..28].copy_from_slice(&giaddr.octets());
+            self.pending_relays.retain(|_, p| p.expires_at_ms > now);
+            self.pending_relays.insert(
+                (req.xid, req.mac),
+                PendingRelay { vlan, giaddr, expires_at_ms: now.saturating_add(60_000) },
+            );
+            return ManagedOutcome::Relay { servers: cfg.dhcp_relay.clone(), payload };
+        }
+
         match req.msg_type {
             4 => {
                 if let Some(ip) = req.requested_ip.or_else(|| {
@@ -846,6 +984,61 @@ mod tests {
     }
 
     #[test]
+    fn dhcp_relay_sets_giaddr_and_returns_server_reply_to_client() {
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+            json!({
+                "routed_interface": {
+                    "dhcp": true,
+                    "subnet_ipv4": "10.0.100.0/24",
+                    "subnet_ipv6": null,
+                    "ipv6_only_preferred": null,
+                    "dhcp_relay": ["10.0.0.10"],
+                    "router_advertisements": false,
+                    "name_servers": ["10.0.0.53"],
+                }
+            }),
+            None,
+        );
+        let mac = [0x02, 0, 0, 0, 0, 9];
+        let disc = request_frame(1, mac, 0x4444, None, None, &[1, 3, 6]);
+        let mut managed = ManagedDhcp::new();
+        let (servers, payload) = match managed.handle_request(&store, 100, &disc, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
+            ManagedOutcome::Relay { servers, payload } => (servers, payload),
+            other => panic!("expected relay outcome, got {other:?}"),
+        };
+        assert_eq!(servers, vec![Ipv4Addr::new(10, 0, 0, 10)]);
+        assert_eq!(payload[3], 1, "relay hops incremented");
+        assert_eq!(&payload[24..28], &[10, 0, 100, 2], "giaddr is controller internal address");
+
+        let mut reply = vec![0u8; 244];
+        reply[0] = 2;
+        reply[1] = 1;
+        reply[2] = 6;
+        reply[4..8].copy_from_slice(&0x4444u32.to_be_bytes());
+        reply[16..20].copy_from_slice(&[10, 0, 100, 5]);
+        reply[24..28].copy_from_slice(&[10, 0, 100, 2]);
+        reply[28..34].copy_from_slice(&mac);
+        reply[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        reply[240..244].copy_from_slice(&[53, 1, 5, 255]);
+        let (vlan, got_mac, frame) = managed.handle_relay_reply(
+            &store, &reply, Ipv4Addr::new(10, 0, 0, 10), 2_000,
+        ).expect("relay reply matched pending request");
+        assert_eq!(vlan, 100);
+        assert_eq!(got_mac, mac);
+        let msg = crate::ha::parse_dhcpv4(&frame).unwrap();
+        assert_eq!(msg.msg_type, Some(5));
+        assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
+        assert_eq!(&frame[14 + 12..14 + 16], &[10, 0, 0, 10], "reply source is DHCP server");
+    }
+
+    #[test]
     fn fleet_warnings_use_controller_count() {
         let kdl = r#"site "lab" {
     name-server "10.0.0.53"
@@ -869,6 +1062,8 @@ vlans {
         let proxy = include_str!("proxy_io.rs");
         assert!(proxy.contains("managed_dhcp.handle_request"), "proxy must dispatch managed DHCP");
         assert!(proxy.contains("ManagedOutcome::Reply"), "proxy must send managed replies to client");
+        assert!(proxy.contains("ManagedOutcome::Relay") && proxy.contains("proxy-dhcp-relay"),
+            "proxy must support L3 DHCP relay socket handling");
         let lib = include_str!("lib.rs");
         assert!(lib.contains("dhcp_snapshot") && lib.contains("dhcp_entries"), "lease state must have a dedicated replicated index");
         let ts = include_str!("tunnel_state.rs");

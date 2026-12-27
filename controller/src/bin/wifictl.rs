@@ -120,7 +120,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
 const VLAN_PROPS: &[&str] = &["vni", "controller-port", "routed-interface"];
-const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "router-advertisements", "name-server"];
+const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "dhcp-relay", "router-advertisements", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
@@ -814,11 +814,12 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "vni" => "EVPN/VXLAN VNI",
             "tagged" => "Legacy tagged VLAN flag",
             "controller-port" => "Controller physical port bridged to this VLAN: <ifname> tagged|untagged",
-            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, ipv6-only-preferred, router-advertisements, name-server)",
+            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, ipv6-only-preferred, dhcp-relay, router-advertisements, name-server)",
             "subnet-ipv4" => "Routed interface IPv4 subnet CIDR",
             "subnet-ipv6" => "Routed interface IPv6 subnet CIDR",
             "dhcp" => "Enable/disable managed DHCPv4 service on the routed interface",
             "ipv6-only-preferred" => "RFC 8925 IPv6-Only Preferred option seconds",
+            "dhcp-relay" => "External DHCPv4 relay server address",
             "router-advertisements" => "Enable/disable IPv6 router advertisements with DNS/RDNSS on the routed interface",
             "subnet" => "Legacy per-device VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",

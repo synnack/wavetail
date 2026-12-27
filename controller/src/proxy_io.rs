@@ -389,6 +389,8 @@ pub(crate) struct ProxyShared {
     pub(crate) split_default_vlan: u16,
     /// Managed DHCPv4 lease state for routed interfaces.
     pub(crate) managed_dhcp: crate::managed_dhcp::ManagedDhcp,
+    /// UDP socket for L3 DHCPv4 relay replies (bound to port 67).
+    pub(crate) relay_socket: Option<Arc<std::net::UdpSocket>>,
 }
 
 impl ProxyShared {
@@ -403,6 +405,7 @@ impl ProxyShared {
             store,
             split_default_vlan: crate::dataplane::read_split_default_vlan(),
             managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
+            relay_socket: None,
         }
     }
     pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
@@ -416,6 +419,7 @@ impl ProxyShared {
             store: None,
             split_default_vlan: 0,
             managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
+            relay_socket: None,
         }
     }
     pub(crate) fn send_to_iface(&self, iface: &str, frame: &[u8]) {
@@ -1195,11 +1199,23 @@ pub(crate) fn handle_tunnel_frame(
                 if let Some(store) = managed_store {
                     let outcome = {
                         let mut sh = shared.lock().unwrap();
-                        sh.managed_dhcp.handle_request(&store, vlan, &clean, iface_mac(iface), now)
+                        sh.managed_dhcp.handle_request(
+                            &store, vlan, relay_frame.as_deref().unwrap_or(&clean), iface_mac(iface), now,
+                        )
                     };
                     match outcome {
                         crate::managed_dhcp::ManagedOutcome::NotManaged => {}
                         crate::managed_dhcp::ManagedOutcome::Consumed => return,
+                        crate::managed_dhcp::ManagedOutcome::Relay { servers, payload } => {
+                            let sock = shared.lock().unwrap().relay_socket.clone();
+                            if let Some(sock) = sock {
+                                for server in servers {
+                                    let _ = sock.send_to(&payload, (server, 67));
+                                }
+                                crate::metrics::proxy_dhcpv4_relayed();
+                            }
+                            return;
+                        }
                         crate::managed_dhcp::ManagedOutcome::Reply(reply) => {
                             if let Some(rmsg) = ha::parse_dhcpv4(&reply) {
                                 let mac_s = format!(
@@ -1608,6 +1624,59 @@ fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
     }
 }
 
+fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<ProxyShared>>, store: Arc<StateStore>) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                let std::net::IpAddr::V4(server_ip) = src.ip() else { continue; };
+                let now = crate::now_ms();
+                let out = {
+                    let mut sh = shared.lock().unwrap();
+                    sh.managed_dhcp.handle_relay_reply(&store, &buf[..n], server_ip, now)
+                };
+                let Some((vlan, mac, frame)) = out else { continue; };
+                if let Some(msg) = ha::parse_dhcpv4(&frame) {
+                    let mac_s = format!(
+                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
+                        msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]
+                    );
+                    match msg.msg_type {
+                        Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
+                        Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
+                        Some(5) => {
+                            crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
+                            if msg.yiaddr != [0, 0, 0, 0] {
+                                let ip = std::net::Ipv4Addr::new(
+                                    msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3],
+                                );
+                                let expires = Some(now.saturating_add(3_600_000));
+                                crate::bindings::record_client_addr(
+                                    &store, &mac_s, "ipv4", &ip.to_string(), expires,
+                                );
+                                crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(clean) = rewrite_dhcpv4_reply(&frame, mac) {
+                    let iface = shared.lock().unwrap().client_ifaces.get(&(vlan, mac)).cloned();
+                    if let Some(iface) = iface {
+                        shared.lock().unwrap().send_to_client_iface(&iface, vlan, &clean);
+                        crate::metrics::proxy_dhcpv4_relayed();
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 fn supervisor(store: Arc<StateStore>, controller_id: String) {
     let engine = Arc::new(Mutex::new(ProxyEngine::new(
         controller_id,
@@ -1625,6 +1694,19 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         let _ = std::thread::Builder::new()
             .name("proxy-ra-sender".into())
             .spawn(move || ra_sender(e, sh));
+    }
+    match std::net::UdpSocket::bind("0.0.0.0:67") {
+        Ok(sock) => {
+            let _ = sock.set_nonblocking(true);
+            let sock = Arc::new(sock);
+            shared.lock().unwrap().relay_socket = Some(sock.clone());
+            let sh = shared.clone();
+            let st = store.clone();
+            let _ = std::thread::Builder::new()
+                .name("proxy-dhcp-relay".into())
+                .spawn(move || relay_receiver(sock, sh, st));
+        }
+        Err(e) => eprintln!("proxy: DHCP relay socket bind failed: {e}"),
     }
     let mut spawned: HashSet<(String, i32)> = HashSet::new();
     let mut solicited_vlans: HashSet<u16> = HashSet::new();
