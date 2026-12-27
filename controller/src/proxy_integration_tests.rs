@@ -458,6 +458,8 @@ fn managed_dhcp_answers_tunnel_client_without_wired_relay() {
     let reply = one(&caps, "tun100");
     assert!(caps.iter().all(|(iface, _)| iface == "tun100"), "managed DHCP must not relay to wired: {caps:?}");
     assert_eq!(&reply[0..6], &mac);
+    assert_eq!(&reply[6..12], &crate::tunnel_state::anycast_gateway_mac(100),
+        "managed DHCP reply must use the shared anycast gateway MAC");
     let msg = crate::ha::parse_dhcpv4(&reply).expect("managed reply parses");
     assert_eq!(msg.msg_type, Some(2));
     assert_eq!(msg.yiaddr, [10, 0, 100, 5]);

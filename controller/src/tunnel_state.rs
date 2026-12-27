@@ -583,6 +583,20 @@ fn controller_internal_offset(index: usize) -> u32 {
     (index as u32).saturating_add(2)
 }
 
+/// Shared locally-administered anycast gateway MAC for a routed VLAN.
+/// Both controllers program the same MAC on br100.<vid> so the gateway
+/// MAC/IP pair survives controller failover.
+pub(crate) fn anycast_gateway_mac(vlan: u16) -> [u8; 6] {
+    [0x02, 0x00, 0x00, 0x00, (vlan >> 8) as u8, vlan as u8]
+}
+
+fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
 fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
     format!(
         "{} {} {} {} {} {}",
@@ -898,6 +912,12 @@ fn reconcile_routed_interfaces(
         let vif = format!("br100.{}", ri.vid);
         if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
             run_cmd(&format!("ip link add link br100 name {vif} type vlan id {}", ri.vid));
+        }
+        let want_mac = format_mac(anycast_gateway_mac(ri.vid));
+        let cur_mac = std::fs::read_to_string(format!("/sys/class/net/{vif}/address"))
+            .unwrap_or_default();
+        if cur_mac.trim() != want_mac {
+            run_cmd(&format!("ip link set dev {vif} address {want_mac}"));
         }
         run_cmd(&format!("ip link set {vif} up"));
         let line = routed_runtime_line(ri);
@@ -1651,6 +1671,11 @@ mod tests {
     fn routed_interface_address_plan_reserves_gateway_and_controllers() {
         assert_eq!(controller_internal_offset(0), 2);
         assert_eq!(controller_internal_offset(1), 3);
+        let m100 = anycast_gateway_mac(100);
+        assert_eq!(m100, [0x02, 0x00, 0x00, 0x00, 0x00, 0x64]);
+        assert_eq!(m100[0] & 0x01, 0, "anycast gateway MAC must be unicast");
+        assert_ne!(m100[0] & 0x02, 0, "anycast gateway MAC must be locally administered");
+        assert_ne!(anycast_gateway_mac(100), anycast_gateway_mac(101));
         let line = routed_runtime_line(&RoutedInterfaceDesired {
             vid: 100,
             subnet_ipv4: Some("10.0.100.0/24".into()),

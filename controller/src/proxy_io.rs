@@ -1204,7 +1204,11 @@ pub(crate) fn handle_tunnel_frame(
                     let outcome = {
                         let mut sh = shared.lock().unwrap();
                         sh.managed_dhcp.handle_request(
-                            &store, vlan, relay_frame.as_deref().unwrap_or(&clean), iface_mac(iface), now,
+                            &store,
+                            vlan,
+                            relay_frame.as_deref().unwrap_or(&clean),
+                            crate::tunnel_state::anycast_gateway_mac(vlan),
+                            now,
                         )
                     };
                     match outcome {
