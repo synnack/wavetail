@@ -29,7 +29,7 @@ fn usage() -> ! {
         "usage: wifictl [--config PATH] <command>\n\
          commands:\n\
            configure                       interactive CLI (tab/? completion)\n\
-           show configuration              show active fleet.kdl (secrets unredacted)\n\
+           show configuration [section]    show active fleet.kdl or a subconfig (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
            show users [prefix] [--tk]      central STA/user table (TK hidden by default)\n\
@@ -132,6 +132,32 @@ const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", 
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns"];
+const SHOW_CONFIG_SECTIONS: &[&str] = &[
+    "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
+    "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap",
+];
+const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
+    ("site", "site"),
+    ("syslog", "syslog"),
+    ("areas", "area"),
+    ("area", "area"),
+    ("mdns-devices", "mdns-device"),
+    ("mdns-device", "mdns-device"),
+    ("ui-users", "ui-user"),
+    ("ui-user", "ui-user"),
+    ("api-keys", "api-key"),
+    ("api-key", "api-key"),
+    ("vlans", "vlan"),
+    ("vlan", "vlan"),
+    ("radio-profiles", "radio-profile"),
+    ("radio-profile", "radio-profile"),
+    ("ssid-profiles", "ssid-profile"),
+    ("ssid-profile", "ssid-profile"),
+    ("ap-groups", "ap-group"),
+    ("ap-group", "ap-group"),
+    ("aps", "ap"),
+    ("ap", "ap"),
+];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
@@ -153,6 +179,7 @@ const DATA_RATES: &[&str] = &["6", "9", "12", "18", "24", "36", "48", "54"];
 
 #[derive(Default, Clone)]
 struct CompletionContext {
+    sites: Vec<String>,
     ui_users: Vec<String>,
     api_keys: Vec<String>,
     ssid_profiles: Vec<String>,
@@ -160,6 +187,8 @@ struct CompletionContext {
     vlans: Vec<String>,
     ap_groups: Vec<String>,
     aps: Vec<String>,
+    areas: Vec<String>,
+    mdns_devices: Vec<String>,
 }
 
 impl CompletionContext {
@@ -168,6 +197,12 @@ impl CompletionContext {
             return Self::default();
         };
         let mut ctx = Self::default();
+        ctx.sites = fleet.sites.keys().cloned().collect();
+        ctx.sites.sort();
+        ctx.areas = fleet.areas.keys().cloned().collect();
+        ctx.areas.sort();
+        ctx.mdns_devices = fleet.mdns_devices.keys().cloned().collect();
+        ctx.mdns_devices.sort();
         ctx.ui_users = fleet.ui_users.keys().cloned().collect();
         ctx.ui_users.sort();
         ctx.api_keys = fleet.api_keys.keys().cloned().collect();
@@ -187,6 +222,7 @@ impl CompletionContext {
 
     fn names_for_root(&self, root: &str) -> Vec<String> {
         match root {
+            "site" => self.sites.clone(),
             "ui-user" => self.ui_users.clone(),
             "api-key" => self.api_keys.clone(),
             "ssid-profile" => self.ssid_profiles.clone(),
@@ -194,6 +230,8 @@ impl CompletionContext {
             "vlan" => self.vlans.clone(),
             "ap-group" => self.ap_groups.clone(),
             "ap" => self.aps.clone(),
+            "area" => self.areas.clone(),
+            "mdns-device" => self.mdns_devices.clone(),
             _ => Vec::new(),
         }
     }
@@ -212,6 +250,26 @@ fn unique_prefix<'a>(token: &str, options: &'a [&'a str]) -> Result<&'a str, Str
         1 => Ok(matches[0]),
         0 => Err(format!("unknown '{token}'")),
         _ => Err(format!("ambiguous '{token}': {}", matches.join(", "))),
+    }
+}
+
+fn resolve_show_section(token: &str) -> Result<&'static str, String> {
+    if let Some((_, root)) = SHOW_SECTION_ALIASES.iter().find(|(name, _)| *name == token) {
+        return Ok(*root);
+    }
+    let matches: Vec<(&str, &str)> = SHOW_SECTION_ALIASES
+        .iter()
+        .copied()
+        .filter(|(name, _)| name.starts_with(token))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].1),
+        0 => Err(format!("unknown configuration section '{token}'")),
+        _ => Err(format!(
+            "ambiguous configuration section '{}': {}",
+            token,
+            matches.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -617,6 +675,21 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             if rest.is_empty() {
                 return SHOW_SUBS.iter().map(|s| s.to_string()).collect();
             }
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("configuration") {
+                if rest.len() == 1 {
+                    return SHOW_CONFIG_SECTIONS.iter().map(|s| s.to_string()).collect();
+                }
+                let Ok(root) = resolve_show_section(&rest[1]) else { return Vec::new(); };
+                if rest.len() == 2 {
+                    if root == "syslog" {
+                        return SYSLOG_PROPS.iter().map(|s| s.to_string()).collect();
+                    }
+                    return ctx.names_for_root(root);
+                }
+                if rest.len() == 3 {
+                    return props_for_root(root).iter().map(|s| s.to_string()).collect();
+                }
+            }
             Vec::new()
         }
         "load" => {
@@ -689,7 +762,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" | "cli" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, users, APs, controllers or mDNS database",
+        "show" => "Show active/candidate configuration (optionally a section), diff, users, APs, controllers or mDNS database",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -727,12 +800,23 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     let first = tokens.first().copied().unwrap_or("");
     if first == "show" {
         return match opt {
-            "configuration" => "Show active fleet.kdl configuration",
+            "configuration" => "Show active fleet.kdl configuration, or a section/name/path within it",
             "candidate" => "Show candidate configuration",
             "diff" => "Show unified diff candidate vs active",
             "users" => "Show central STA/user table",
             "aps" => "Show APs, models, endpoints and client counts",
             "mdns" => "Show passive mDNS device/service database per VLAN",
+            "site" => "Site-wide settings",
+            "syslog" => "Remote syslog-TLS forwarding",
+            "areas" | "area" => "Named coverage areas",
+            "mdns-devices" | "mdns-device" => "Approved mDNS devices",
+            "ui-users" | "ui-user" => "Browser UI user accounts",
+            "api-keys" | "api-key" => "Bearer API keys",
+            "vlans" | "vlan" => "VLANs, controller ports and routed interfaces",
+            "radio-profiles" | "radio-profile" => "Radio profiles",
+            "ssid-profiles" | "ssid-profile" => "SSID profiles",
+            "ap-groups" | "ap-group" => "AP groups",
+            "ap" => "Access points",
             _ => "Available option",
         };
     }
@@ -1663,11 +1747,14 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
         }
         "show" => {
             match rest {
-                [a] if a == "configuration" => {
+                [a, tail @ ..] if a == "configuration" => {
                     let v = api_json(cfg, "GET", "/v1/config/active", None).await?;
-                    Ok(CommandOutput::config(with_newline(
-                        v["config"].as_str().unwrap_or("").to_string(),
-                    )))
+                    let mut text = v["config"].as_str().unwrap_or("").to_string();
+                    if !tail.is_empty() {
+                        let root = resolve_show_section(&tail[0])?;
+                        text = wifictl_core::config::render_config_section(&text, root, &tail[1..])?;
+                    }
+                    Ok(CommandOutput::config(with_newline(text)))
                 }
                 [a] if a == "candidate" => {
                     let v = api_json(cfg, "GET", "/v1/config/candidate", None).await?;
@@ -1709,7 +1796,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
+                _ => Err("usage: show configuration [section [name] [path...]] | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
             }
         }
         "configure" => {
@@ -3030,5 +3117,80 @@ ap "ap1" {
         ed.set("one two three");
         ed.delete_word_back();
         assert_eq!(ed.text(), "one two ");
+    }
+}
+
+#[cfg(test)]
+mod show_config_section_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_configuration_section_names_and_aliases() {
+        assert_eq!(resolve_show_section("vlans").unwrap(), "vlan");
+        assert_eq!(resolve_show_section("vlan").unwrap(), "vlan");
+        assert_eq!(resolve_show_section("ssid-profiles").unwrap(), "ssid-profile");
+        assert_eq!(resolve_show_section("ap").unwrap(), "ap");
+        assert_eq!(resolve_show_section("aps").unwrap(), "ap");
+        assert!(resolve_show_section("nope").is_err());
+    }
+
+    #[test]
+    fn completes_configuration_section_and_item_names() {
+        let ctx = CompletionContext::from_text(
+            r#"site "lab" {
+}
+vlans {
+    vlan vlan100 {
+        vlan-id 100
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+    }
+}
+ap "ap1" {
+    ap-group "default"
+}
+"#,
+        );
+        let (_, cands) = complete_line("show configuration ", &ctx);
+        assert!(cands.contains(&"vlans".to_string()), "{cands:?}");
+        assert!(cands.contains(&"ap".to_string()), "{cands:?}");
+        let (line, _) = complete_line("show configuration vl", &ctx);
+        assert_eq!(line, "show configuration vlans ");
+        let (line, _) = complete_line("show configuration vlans ", &ctx);
+        assert_eq!(line, "show configuration vlans vlan100 ");
+        let (line, _) = complete_line("show configuration ap ", &ctx);
+        assert_eq!(line, "show configuration ap ap1 ");
+        let (line, _) = complete_line("show configuration vlans vlan100 vlan-", &ctx);
+        assert_eq!(line, "show configuration vlans vlan100 vlan-id ");
+    }
+
+    #[test]
+    fn show_configuration_section_filters_active_text() {
+        let text = r#"site "lab" {
+}
+vlans {
+    vlan vlan5 {
+        vlan-id 5
+    }
+    vlan vlan100 {
+        vlan-id 100
+        routed-interface {
+            subnet-ipv4 "10.0.100.0/24"
+        }
+    }
+}
+"#;
+        let root = resolve_show_section("vlan").unwrap();
+        let out = wifictl_core::config::render_config_section(
+            text,
+            root,
+            &["vlan100".to_string(), "routed-interface".to_string()],
+        )
+        .unwrap();
+        assert!(out.contains("routed-interface") && out.contains("subnet-ipv4"), "{out}");
+        assert!(!out.contains("vlan5") && !out.contains("vlan-id"), "{out}");
     }
 }

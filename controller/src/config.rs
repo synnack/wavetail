@@ -1869,6 +1869,12 @@ fn emit_set_leaf(out: &mut String, parent: &[String], node: &KdlNode) -> Result<
         idx += 1;
     }
     if args.is_empty() {
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                emit_set_leaf(out, &path, child)?;
+            }
+            return Ok(());
+        }
         return Err(format!("node '{}' has no value for display set", node.name().value()));
     }
     if node.name().value() == "uci" && args.len() >= 2 {
@@ -1878,6 +1884,130 @@ fn emit_set_leaf(out: &mut String, parent: &[String], node: &KdlNode) -> Result<
         out.push_str(&set_command_line(&path, &args.join(" ")));
     }
     Ok(())
+}
+
+/// Top-level KDL container holding nodes of a named configuration section.
+fn section_container(root: &str) -> Option<&'static str> {
+    match root {
+        "vlan" => Some("vlans"),
+        "ssid-profile" => Some("ssid-profiles"),
+        "radio-profile" => Some("radio-profiles"),
+        "ap-group" => Some("ap-groups"),
+        "ui-user" => Some("ui-users"),
+        "api-key" => Some("api-keys"),
+        "area" => Some("areas"),
+        "mdns-device" => Some("mdns-devices"),
+        _ => None,
+    }
+}
+
+/// Recursively keep only the child nodes matching a KDL path tail. A token
+/// matches a child node name, or the node's identifying argument (for
+/// example `radio "5g"` is selected with `radio 5g`). The matched node keeps
+/// its original formatting and comments.
+fn filter_node_tokens(node: &KdlNode, tokens: &[String]) -> Option<KdlNode> {
+    if tokens.is_empty() {
+        return Some(node.clone());
+    }
+    let children = node.children()?;
+    let first = tokens[0].as_str();
+    let mut selected_children = KdlDocument::new();
+    let mut matched = false;
+    for child in children.nodes() {
+        let child_ident = kdl_node_ident(child);
+        if child.name().value() == first {
+            matched = true;
+            let mut rest = &tokens[1..];
+            if !rest.is_empty() && child_ident.as_deref() == Some(rest[0].as_str()) {
+                rest = &rest[1..];
+            }
+            if let Some(selected) = filter_node_tokens(child, rest) {
+                selected_children.nodes_mut().push(selected);
+            }
+        } else if child_ident.as_deref() == Some(first) {
+            matched = true;
+            if let Some(selected) = filter_node_tokens(child, &tokens[1..]) {
+                selected_children.nodes_mut().push(selected);
+            }
+        }
+    }
+    if !matched || selected_children.nodes().is_empty() {
+        return None;
+    }
+    let mut out = node.clone();
+    out.set_children(selected_children);
+    Some(out)
+}
+
+/// Return a sub-configuration of `text`: one top-level section (canonical
+/// singular root name such as `vlan`, `ssid-profile` or `ap`), optionally
+/// narrowed by an item name and/or a nested node path. Returns an error when
+/// nothing matches so the CLI can report an unknown section/item.
+pub fn render_config_section(text: &str, root: &str, tokens: &[String]) -> Result<String, String> {
+    let doc: KdlDocument = text.parse().map_err(|e| format!("config parse: {e}"))?;
+    let container = section_container(root);
+    let mut out = KdlDocument::new();
+    for node in doc.nodes() {
+        let node_name = node.name().value();
+        if node_name == root {
+            // Repeated root nodes (site, ap, syslog) and legacy flattened
+            // section nodes (vlan, ssid-profile, ...).
+            let ident = kdl_node_ident(node);
+            if tokens.is_empty() {
+                out.nodes_mut().push(node.clone());
+                continue;
+            }
+            if let Some(name) = &ident {
+                if name == &tokens[0] {
+                    if let Some(selected) = filter_node_tokens(node, &tokens[1..]) {
+                        out.nodes_mut().push(selected);
+                    }
+                }
+            } else if let Some(selected) = filter_node_tokens(node, tokens) {
+                out.nodes_mut().push(selected);
+            }
+        } else if let Some(container_name) = container {
+            if node_name == container_name {
+                let Some(children) = node.children() else { continue };
+                if tokens.is_empty() {
+                    out.nodes_mut().push(node.clone());
+                    continue;
+                }
+                // Allow the singular child name to be repeated in the path
+                // (`vlans vlan vlan100` as well as `vlan vlan100`).
+                let tail = if tokens[0] == root { &tokens[1..] } else { tokens };
+                if tail.is_empty() {
+                    out.nodes_mut().push(node.clone());
+                    continue;
+                }
+                let mut selected_children = KdlDocument::new();
+                for child in children.nodes() {
+                    if child.name().value() != root {
+                        continue;
+                    }
+                    if kdl_node_ident(child).as_deref() == Some(tail[0].as_str()) {
+                        if let Some(selected) = filter_node_tokens(child, &tail[1..]) {
+                            selected_children.nodes_mut().push(selected);
+                        }
+                    }
+                }
+                if !selected_children.nodes().is_empty() {
+                    let mut selected_node = node.clone();
+                    selected_node.set_children(selected_children);
+                    out.nodes_mut().push(selected_node);
+                }
+            }
+        }
+    }
+    if out.nodes().is_empty() {
+        let what = if tokens.is_empty() {
+            root.to_string()
+        } else {
+            format!("{root} {}", tokens.join(" "))
+        };
+        return Err(format!("configuration section '{what}' not found"));
+    }
+    Ok(out.to_string())
 }
 
 /// Render a KDL configuration document as CLI `set` statements.
@@ -3489,5 +3619,87 @@ mod area_probe {
             Ok(t3) => eprintln!("delete ok: {t3}"),
             Err(e) => eprintln!("delete err: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"site "lab" {
+    name-server "10.0.0.53"
+}
+vlans {
+    vlan vlan5 {
+        vlan-id 5
+    }
+    vlan vlan100 {
+        vlan-id 100
+        routed-interface {
+            subnet-ipv4 "10.0.100.0/24"
+        }
+    }
+}
+ssid-profiles {
+    ssid-profile "lab-a" {
+        ssid "a"
+    }
+    ssid-profile "lab-b" {
+        ssid "b"
+    }
+}
+ap "ap1" {
+    radio "5g" {
+        channel 36
+    }
+}
+ap "ap2" {
+    radio "2g" {
+        channel 1
+    }
+}
+"#;
+
+    fn toks(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn section_returns_full_container_or_selected_child() {
+        let all = render_config_section(SAMPLE, "vlan", &[]).unwrap();
+        assert!(all.contains("vlan vlan5") && all.contains("vlan vlan100"), "{all}");
+        let one = render_config_section(SAMPLE, "vlan", &toks(&["vlan100"])).unwrap();
+        assert!(one.contains("vlan vlan100") && !one.contains("vlan vlan5"), "{one}");
+        let both_style = render_config_section(SAMPLE, "vlan", &toks(&["vlan", "vlan5"])).unwrap();
+        assert!(both_style.contains("vlan vlan5") && !both_style.contains("vlan100"), "{both_style}");
+    }
+
+    #[test]
+    fn section_narrows_nested_path_and_named_root_nodes() {
+        let nested = render_config_section(SAMPLE, "vlan", &toks(&["vlan100", "routed-interface"])).unwrap();
+        assert!(nested.contains("routed-interface") && nested.contains("subnet-ipv4"), "{nested}");
+        assert!(!nested.contains("vlan-id"), "only requested child: {nested}");
+        let ap = render_config_section(SAMPLE, "ap", &toks(&["ap1", "radio", "5g"])).unwrap();
+        assert!(ap.contains("ap \"ap1\"") && ap.contains("radio \"5g\""), "{ap}");
+        assert!(!ap.contains("ap2") && !ap.contains("channel 1"), "{ap}");
+        let prof = render_config_section(SAMPLE, "ssid-profile", &toks(&["lab-b"])).unwrap();
+        assert!(prof.contains("lab-b") && !prof.contains("lab-a"), "{prof}");
+    }
+
+    #[test]
+    fn section_errors_when_nothing_matches() {
+        let err = render_config_section(SAMPLE, "vlan", &toks(&["nope"])).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        let err = render_config_section(SAMPLE, "ap", &toks(&["ap1", "radio", "2g"])).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn section_output_still_works_with_display_set() {
+        let section = render_config_section(SAMPLE, "vlan", &toks(&["vlan100"])).unwrap();
+        let cmds = render_set_commands(&section).unwrap();
+        assert!(cmds.contains("set vlan vlan100 vlan-id 100"), "{cmds}");
+        assert!(cmds.contains("set vlan vlan100 routed-interface subnet-ipv4 10.0.100.0/24"), "{cmds}");
+        assert!(!cmds.contains("vlan5"), "{cmds}");
     }
 }
