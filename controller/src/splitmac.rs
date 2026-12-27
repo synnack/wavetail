@@ -25,7 +25,9 @@ pub const MAX_RAW_FRAME: usize = 16384;
 pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
     let base = if outer_v6 { 40 + 8 + 14 + 10 } else { 20 + 8 + 14 + 10 };
     let protection = if wireguard {
-        if outer_v6 { 80 } else { 60 }
+        // Match ap_transport::wireguard's worst-case MTU when a WG interface
+        // has any IPv6 peer.
+        80
     } else if ipsec {
         40
     } else {
@@ -72,11 +74,15 @@ struct PartialFrame {
     last_ms: u64,
 }
 
+const MAX_PARTIAL_FRAMES: usize = 64;
+type ReasmKey = (u32, u8, u16);
+
 /// Reassembles chunked raw 802.11 frames from the AP. Small frames pass
-/// through unchanged.
+/// through unchanged. Scope separates ingress interfaces; flow+id separate
+/// concurrent AP radios/workers.
 #[derive(Default)]
 pub struct ChunkReassembler {
-    partial: std::collections::HashMap<u16, PartialFrame>,
+    partial: std::collections::HashMap<ReasmKey, PartialFrame>,
 }
 
 impl ChunkReassembler {
@@ -89,43 +95,54 @@ impl ChunkReassembler {
     }
 
     pub fn push(&mut self, payload: &[u8], now_ms: u64) -> Result<Option<Vec<u8>>, String> {
+        self.push_scoped(0, payload, now_ms)
+    }
+
+    pub fn push_scoped(&mut self, scope: u32, payload: &[u8], now_ms: u64)
+        -> Result<Option<Vec<u8>>, String>
+    {
         if !is_chunked(payload) {
             return Ok(Some(payload.to_vec()));
         }
         let id = u16::from_be_bytes([payload[2], payload[3]]);
+        let flow = payload[5];
         let _flags = payload[4];
         let off = u16::from_be_bytes([payload[6], payload[7]]) as usize;
         let total = u16::from_be_bytes([payload[8], payload[9]]) as usize;
         let chunk = &payload[FRAG_HDR_LEN..];
-        if total == 0 || total > 16384 || off + chunk.len() > total {
+        if total == 0 || total > MAX_RAW_FRAME || off + chunk.len() > total || chunk.is_empty() {
             return Err("bad chunk header".into());
         }
+        let key = (scope, flow, id);
         if off == 0 {
-            let keep = self
-                .partial
-                .get(&id)
-                .map(|p| p.total == total && (p.got[0] & 1) == 0)
-                .unwrap_or(false);
-            if !keep {
-                self.partial.insert(
-                    id,
-                    PartialFrame {
-                        total,
-                        data: vec![0u8; total],
-                        got: vec![0u64; (total + 63) / 64],
-                        received: 0,
-                        last_ms: now_ms,
-                    },
-                );
+            let reset = self.partial.get(&key).map(|p| {
+                p.total != total
+                    || ((p.got[0] & 1) != 0 && p.data[..chunk.len()] != chunk[..])
+            }).unwrap_or(false);
+            if reset {
+                self.partial.remove(&key);
             }
         }
-        let p = self.partial.entry(id).or_insert_with(|| PartialFrame {
-            total,
-            data: vec![0u8; total],
-            got: vec![0u64; (total + 63) / 64],
-            received: 0,
-            last_ms: now_ms,
-        });
+        if !self.partial.contains_key(&key) {
+            if self.partial.len() >= MAX_PARTIAL_FRAMES {
+                self.expire(now_ms, 2000);
+                if self.partial.len() >= MAX_PARTIAL_FRAMES {
+                    if let Some(oldest) = self.partial.iter()
+                        .min_by_key(|(_, p)| p.last_ms).map(|(k, _)| *k)
+                    {
+                        self.partial.remove(&oldest);
+                    }
+                }
+            }
+            self.partial.insert(key, PartialFrame {
+                total,
+                data: vec![0u8; total],
+                got: vec![0u64; (total + 63) / 64],
+                received: 0,
+                last_ms: now_ms,
+            });
+        }
+        let p = self.partial.get_mut(&key).unwrap();
         if p.total != total {
             *p = PartialFrame {
                 total,
@@ -155,7 +172,7 @@ impl ChunkReassembler {
         }
         p.last_ms = now_ms;
         if p.received == p.total {
-            let done = self.partial.remove(&id).unwrap();
+            let done = self.partial.remove(&key).unwrap();
             Ok(Some(done.data))
         } else {
             Ok(None)
@@ -337,7 +354,13 @@ fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
     let fleet = store
         .get(&StateKey::UserField { client: ap_key.clone(), field: "fleet".into() }, at_ms)
         .unwrap_or(serde_json::Value::Null);
-    let mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(2030) as u32;
+    let fleet_mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(2030) as u32;
+    let link_mtu = store
+        .get(&StateKey::UserField { client: ap_key.clone(), field: "link".into() }, at_ms)
+        .and_then(|v| v.get("mtu").and_then(|m| m.as_u64()))
+        .filter(|v| *v > 0)
+        .map(|v| v as u32);
+    let mtu = link_mtu.map(|v| fleet_mtu.min(v)).unwrap_or(fleet_mtu);
     let ipsec = fleet.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
     let wireguard = fleet.get("ap_wireguard").and_then(|v| v.as_bool()).unwrap_or(false);
     let outer_v6 = store
@@ -1199,7 +1222,7 @@ mod tests {
         assert_eq!(raw_chunk_size(1492, false, false, false), 1440);
         assert_eq!(raw_chunk_size(1492, false, false, true), 1420);
         assert_eq!(raw_chunk_size(1492, true, false, false), 1400);
-        assert_eq!(raw_chunk_size(1492, false, true, false), 1380);
+        assert_eq!(raw_chunk_size(1492, false, true, false), 1360);
         assert_eq!(raw_chunk_size(1492, false, true, true), 1340);
         assert_eq!(raw_chunk_size(2030, false, false, false), 1900);
 
@@ -1215,6 +1238,46 @@ mod tests {
             done = r.push(chunk, i as u64 + 1).unwrap();
         }
         assert_eq!(done.unwrap(), full);
+    }
+
+    #[test]
+    fn chunk_reassembler_scopes_senders_and_caps_partials() {
+        let full: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let chunks = chunk_raw_80211(&full, 1340, 7);
+        let mut r = ChunkReassembler::new();
+        assert!(r.push_scoped(1, &chunks[0], 1).unwrap().is_none());
+        assert!(r.push_scoped(2, &chunks[0], 1).unwrap().is_none());
+        let mut a = None;
+        for chunk in &chunks[1..] {
+            if let Some(done) = r.push_scoped(1, chunk, 2).unwrap() { a = Some(done); }
+        }
+        let mut b = None;
+        for chunk in &chunks[1..] {
+            if let Some(done) = r.push_scoped(2, chunk, 3).unwrap() { b = Some(done); }
+        }
+        assert_eq!(a.unwrap(), full);
+        assert_eq!(b.unwrap(), full);
+
+        // A new frame reusing an ID/total must not merge stale chunks.
+        let mut other = full.clone();
+        other[0] ^= 0xff;
+        let chunks2 = chunk_raw_80211(&other, 1340, 7);
+        let mut r = ChunkReassembler::new();
+        r.push_scoped(1, &chunks[0], 1).unwrap();
+        r.push_scoped(1, &chunks[1], 2).unwrap();
+        r.push_scoped(1, &chunks2[0], 3).unwrap();
+        let mut done = None;
+        for chunk in &chunks2[1..] {
+            if let Some(v) = r.push_scoped(1, chunk, 4).unwrap() { done = Some(v); }
+        }
+        assert_eq!(done.unwrap(), other);
+
+        for id in 0..100u16 {
+            let mut hdr = vec![0x57, 0x43, (id >> 8) as u8, id as u8, 1, 0, 0, 0, 0, 0x20];
+            hdr.extend_from_slice(&[0u8; 16]);
+            r.push_scoped(9, &hdr, 10).unwrap();
+        }
+        assert!(r.partial.len() <= MAX_PARTIAL_FRAMES);
     }
 
     #[test]

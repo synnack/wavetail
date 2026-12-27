@@ -13,6 +13,7 @@ PROTECTION=none
 PROTECTION=ipsec
 [ "$(raw_chunk_size 192.0.2.1 1492)" = 1400 ]
 PROTECTION=wireguard
+[ "$(raw_chunk_size 192.0.2.1 1492)" = 1360 ]
 [ "$(raw_chunk_size 2001:db8::1 1492)" = 1340 ]
 PROTECTION=none
 detect_underlay_ip() {

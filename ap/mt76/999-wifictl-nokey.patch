@@ -1,10 +1,11 @@
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -4,8 +4,35 @@
+@@ -4,8 +4,36 @@
   */
  #include <linux/sched.h>
  #include <linux/of.h>
 +#include <linux/etherdevice.h>
++#include <linux/random.h>
 +#include <net/net_namespace.h>
  #include "mt76.h"
  
@@ -36,7 +37,7 @@
  #define CHAN2G(_idx, _freq) {			\
  	.band = NL80211_BAND_2GHZ,		\
  	.center_freq = (_freq),			\
-@@ -1519,22 +1546,211 @@
+@@ -1519,22 +1547,213 @@
  	ieee80211_sta_ps_transition(sta, ps);
  }
  
@@ -161,6 +162,8 @@
 +			for (i = 0; i < ETH_ALEN; i++)
 +				flow ^= fm[i];
 +	}
++	if (unlikely(!dev->wifictl_frag_id))
++		dev->wifictl_frag_id = (u16)get_random_u32();
 +	id = ++dev->wifictl_frag_id;
 +	for (pos = 0; pos < len; pos += frag_size) {
 +		u8 *p;
@@ -251,7 +254,7 @@
  
  		/* subsequent amsdu frames */
  		while (nskb) {
-@@ -1542,11 +1758,23 @@
+@@ -1542,11 +1761,23 @@
  			nskb = nskb->next;
  			skb->next = NULL;
  

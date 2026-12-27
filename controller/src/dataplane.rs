@@ -404,7 +404,20 @@ pub(crate) fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
 /// split into WC chunks sized to the AP's underlay MTU and reassembled by the
 /// AP before raw 802.11 injection.
 pub(crate) const MAX_AMSDU_PLAIN: usize = 1800;
-static RAW_FRAG_ID: AtomicU16 = AtomicU16::new(1);
+static RAW_FRAG_ID: std::sync::OnceLock<AtomicU16> = std::sync::OnceLock::new();
+
+fn next_raw_frag_id() -> u16 {
+    let seed = (std::process::id() as u16).wrapping_mul(0x9e37);
+    RAW_FRAG_ID.get_or_init(|| AtomicU16::new(seed)).fetch_add(1, Ordering::Relaxed)
+}
+
+fn raw_frag_flow() -> u8 {
+    static FLOW: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLOW.get_or_init(|| {
+        let pid = std::process::id();
+        ((pid ^ (pid >> 8)) & 0xff) as u8
+    })
+}
 
 pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
     if eth.len() < 14 {
@@ -568,7 +581,8 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
         send_wire_for_client_with(shared, client, aa, raw, send);
         return;
     }
-    let id = RAW_FRAG_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_raw_frag_id();
+    let flow = raw_frag_flow();
     let total = raw.len() as u16;
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -581,7 +595,7 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
         wire.extend_from_slice(&splitmac::FRAG_MAGIC);
         wire.extend_from_slice(&id.to_be_bytes());
         wire.push(if end == raw.len() { 0 } else { 1 });
-        wire.push(0);
+        wire.push(flow);
         wire.extend_from_slice(&(pos as u16).to_be_bytes());
         wire.extend_from_slice(&total.to_be_bytes());
         wire.extend_from_slice(chunk);
@@ -817,9 +831,11 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
         *last_expire = now;
     }
     let was_chunked = splitmac::is_chunked(raw);
+    let reasm_scope = ifname.as_bytes().iter()
+        .fold(2166136261u32, |h, b| (h ^ *b as u32).wrapping_mul(16777619));
     let full_buf;
     let full: &[u8] = if was_chunked {
-        match reasm.push(raw, now) {
+        match reasm.push_scoped(reasm_scope, raw, now) {
             Ok(Some(v)) => {
                 full_buf = v;
                 &full_buf

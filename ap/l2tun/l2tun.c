@@ -55,7 +55,7 @@
 #define L2TUN_RAW_ETH_P  htons(0x88B5)
 #define L2TUN_RAW_HDR_LEN 10
 #define L2TUN_RAW_MAX_FRAME 16384
-#define L2TUN_RAW_SLOTS 16
+#define L2TUN_RAW_SLOTS 32
 #define L2TUN_RAW_TIMEOUT (2 * HZ)
 
 enum l2tun_protection { L2TUN_PLAIN, L2TUN_IPSEC, L2TUN_WG };
@@ -77,6 +77,7 @@ struct l2tun_peer {
 struct l2tun_raw_reasm {
 	u16 id;
 	u16 total;
+	u8 flow;
 	u8 *data;
 	u8 *got;
 	unsigned int received;
@@ -602,6 +603,7 @@ static void l2tun_reasm_reset_locked(struct l2tun_raw_reasm *r)
 	r->got = NULL;
 	r->id = 0;
 	r->total = 0;
+	r->flow = 0;
 	r->received = 0;
 	r->last = 0;
 	r->used = false;
@@ -615,6 +617,17 @@ static void l2tun_reasm_clear(struct l2tun_priv *priv)
 	for (i = 0; i < L2TUN_RAW_SLOTS; i++)
 		l2tun_reasm_reset_locked(&priv->reasm[i]);
 	spin_unlock_bh(&priv->lock);
+}
+
+static int l2tun_stop(struct net_device *dev)
+{
+	l2tun_reasm_clear(netdev_priv(dev));
+	return 0;
+}
+
+static void l2tun_uninit(struct net_device *dev)
+{
+	l2tun_reasm_clear(netdev_priv(dev));
 }
 
 static bool l2tun_raw_chunked(struct sk_buff *skb)
@@ -651,6 +664,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 	const u8 *p;
 	u8 eth_copy[ETH_HLEN];
 	u16 id, off, total;
+	u8 flow;
 	unsigned int chunk_len, need_got;
 	int i, copy_len;
 
@@ -662,6 +676,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 	if (p[0] != 0x57 || p[1] != 0x43 || eth->h_proto != L2TUN_RAW_ETH_P)
 		goto drop;
 	id = get_unaligned_be16(p + 2);
+	flow = p[5];
 	off = get_unaligned_be16(p + 6);
 	total = get_unaligned_be16(p + 8);
 	chunk_len = skb->len - ETH_HLEN - L2TUN_RAW_HDR_LEN;
@@ -679,7 +694,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 			continue;
 		if (!oldest || time_after(oldest->last, r->last))
 			oldest = r;
-		if (r->id == id && r->total == total) {
+		if (r->id == id && r->flow == flow && r->total == total) {
 			slot = r;
 			if (off == 0) {
 				memset(r->got, 0, need_got);
@@ -709,6 +724,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 		}
 		slot->id = id;
 		slot->total = total;
+		slot->flow = flow;
 		slot->used = true;
 	}
 	if (slot->got) {
@@ -738,6 +754,7 @@ static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
 		slot->got = NULL;
 		slot->id = 0;
 		slot->total = 0;
+		slot->flow = 0;
 		slot->received = 0;
 		slot->last = 0;
 		spin_unlock_bh(&priv->lock);
@@ -1318,6 +1335,8 @@ drop:
 
 static const struct net_device_ops l2tun_netdev_ops = {
 	.ndo_start_xmit = l2tun_xmit,
+	.ndo_stop = l2tun_stop,
+	.ndo_uninit = l2tun_uninit,
 };
 
 static void l2tun_setup(struct net_device *dev)

@@ -453,7 +453,7 @@ raw_chunk_size() {
     prot=0
     case "${PROTECTION:-none}" in
         ipsec) prot=40 ;;
-        wireguard) if [ "$base" = 72 ]; then prot=80; else prot=60; fi ;;
+        wireguard) prot=80 ;;
     esac
     chunk=$((mtu - base - prot))
     [ "$chunk" -gt 1900 ] && chunk=1900
@@ -463,9 +463,13 @@ raw_chunk_size() {
 
 set_mt76_frag_size() {
     local chunk
-    [ -w /sys/module/mt76/parameters/wifictl_frag_size ] || return 0
+    if [ ! -w /sys/module/mt76/parameters/wifictl_frag_size ]; then
+        echo "tunnel-setup: WARNING: mt76 wifictl_frag_size unavailable; raw chunks stay at the module default" >&2
+        return 0
+    fi
     chunk=$(raw_chunk_size "$1") || return 0
-    echo "$chunk" > /sys/module/mt76/parameters/wifictl_frag_size 2>/dev/null || true
+    echo "$chunk" > /sys/module/mt76/parameters/wifictl_frag_size 2>/dev/null || \
+        echo "tunnel-setup: WARNING: failed to set mt76 wifictl_frag_size=$chunk" >&2
 }
 
 l2tun_available() {
