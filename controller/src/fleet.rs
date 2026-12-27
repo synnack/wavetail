@@ -39,7 +39,7 @@ pub struct RoutedInterfaceConfig {
     /// None = auto (enabled when the matching subnet is configured).
     pub dhcp: Option<bool>,
     /// None = auto (enabled when the matching subnet is configured).
-    pub ra: Option<bool>,
+    pub router_advertisements: Option<bool>,
     /// Overrides site name-servers when present.
     pub name_servers: Option<Vec<String>>,
 }
@@ -48,8 +48,8 @@ impl RoutedInterfaceConfig {
     pub fn dhcp_enabled(&self) -> bool {
         self.dhcp.unwrap_or(self.subnet_ipv4.is_some())
     }
-    pub fn ra_enabled(&self) -> bool {
-        self.ra.unwrap_or(self.subnet_ipv6.is_some())
+    pub fn router_advertisements_enabled(&self) -> bool {
+        self.router_advertisements.unwrap_or(self.subnet_ipv6.is_some())
     }
 }
 
@@ -1030,7 +1030,7 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
     let mut subnet_ipv4 = None;
     let mut subnet_ipv6 = None;
     let mut dhcp = None;
-    let mut ra = None;
+    let mut router_advertisements = None;
     let mut name_servers = Vec::new();
     if let Some(children) = node.children() {
         for child in children.nodes() {
@@ -1042,7 +1042,7 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
                     subnet_ipv6 = Some(node_arg_string(child, 0).ok_or("routed-interface: subnet-ipv6 requires CIDR")?);
                 }
                 "dhcp" => dhcp = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: dhcp requires enable/disable")?),
-                "ra" => ra = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: ra requires enable/disable")?),
+                "router-advertisements" | "ra" => router_advertisements = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: router-advertisements requires enable/disable")?),
                 "name-server" => {
                     name_servers.push(node_arg_string(child, 0).ok_or("routed-interface: name-server requires an address")?);
                 }
@@ -1054,7 +1054,7 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
         subnet_ipv4,
         subnet_ipv6,
         dhcp,
-        ra,
+        router_advertisements,
         name_servers: if name_servers.is_empty() { None } else { Some(name_servers) },
     })
 }
@@ -1874,7 +1874,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 push_stmt_opt_str(&mut rc, "subnet-ipv4", &ri.subnet_ipv4);
                 push_stmt_opt_str(&mut rc, "subnet-ipv6", &ri.subnet_ipv6);
                 if let Some(v) = ri.dhcp { push_stmt_bool(&mut rc, "dhcp", v); }
-                if let Some(v) = ri.ra { push_stmt_bool(&mut rc, "ra", v); }
+                if let Some(v) = ri.router_advertisements { push_stmt_bool(&mut rc, "router-advertisements", v); }
                 if let Some(ns) = &ri.name_servers {
                     for s in ns { push_stmt_str(&mut rc, "name-server", s); }
                 }
@@ -2266,7 +2266,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 "subnet_ipv4": ri.subnet_ipv4,
                 "subnet_ipv6": ri.subnet_ipv6,
                 "dhcp": ri.dhcp_enabled(),
-                "ra": ri.ra_enabled(),
+                "router_advertisements": ri.router_advertisements_enabled(),
                 "name_servers": effective_ns,
             })
         });

@@ -227,8 +227,8 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             if ri.dhcp == Some(true) && ri.subnet_ipv4.is_none() {
                 return Err(format!("vlan '{vid}': dhcp enable requires subnet-ipv4"));
             }
-            if ri.ra == Some(true) && ri.subnet_ipv6.is_none() {
-                return Err(format!("vlan '{vid}': ra enable requires subnet-ipv6"));
+            if ri.router_advertisements == Some(true) && ri.subnet_ipv6.is_none() {
+                return Err(format!("vlan '{vid}': router-advertisements enable requires subnet-ipv6"));
             }
             if ri.subnet_ipv4.is_none() && ri.subnet_ipv6.is_none() {
                 return Err(format!("vlan '{vid}': routed-interface requires subnet-ipv4 and/or subnet-ipv6"));
@@ -276,9 +276,9 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     "vlan '{vid}': routed-interface DHCP requires an IPv4 name-server (site or routed-interface)"
                 ));
             }
-            if ri.ra_enabled() && !effective_ns.iter().any(|s| s.parse::<std::net::Ipv6Addr>().is_ok()) {
+            if ri.router_advertisements_enabled() && !effective_ns.iter().any(|s| s.parse::<std::net::Ipv6Addr>().is_ok()) {
                 return Err(format!(
-                    "vlan '{vid}': routed-interface RA/RDNSS requires an IPv6 name-server (site or routed-interface)"
+                    "vlan '{vid}': routed-interface router-advertisements requires an IPv6 name-server (site or routed-interface)"
                 ));
             }
         }
@@ -735,7 +735,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     ];
     let bool_props = [
         "tagged", "dynamic-vlan", "ft", "okc", "client-isolation", "ap-ipsec", "ap-wireguard", "ofdma", "mu-mimo", "airtime-fairness",
-        "disabled", "enabled", "dhcp", "ra",
+        "disabled", "enabled", "dhcp", "router-advertisements",
     ];
     if string_props.contains(&prop) {
         match value {
@@ -1022,7 +1022,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
             if segs[2] == "routed-interface" {
                 if segs.len() != 4 {
-                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ra|name-server> <value>".into());
+                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|router-advertisements|name-server> <value>".into());
                 }
                 let children = ensure_children(node);
                 let ri = if let Some(existing) = children.nodes_mut().iter_mut()
@@ -1035,7 +1035,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     children.nodes_mut().last_mut().unwrap()
                 };
                 let prop = &segs[3];
-                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "ra", "name-server"].contains(&prop.as_str()) {
+                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "router-advertisements", "name-server"].contains(&prop.as_str()) {
                     return Err(format!("routed-interface: unknown property '{prop}'"));
                 }
                 if prop == "name-server" {
@@ -2727,18 +2727,18 @@ ap "ap1" {{
         };
         let ok = base("name-server \"10.0.0.53\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
         // IPv4 DHCP needs IPv4 NS; IPv6 RA needs IPv6 NS.
-        let no_v6_ns = base("name-server \"10.0.0.53\"", "ra disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        let no_v6_ns = base("name-server \"10.0.0.53\"", "router-advertisements disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
         parse_fleet_text(&no_v6_ns).unwrap();
         assert!(parse_fleet_text(&ok).unwrap_err().contains("IPv6 name-server"));
         let dual_ns = base("name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
         let fleet = parse_fleet_text(&dual_ns).unwrap();
         let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
-        assert!(ri.dhcp_enabled() && ri.ra_enabled());
-        let override_ns = base("name-server \"10.0.0.53\"", "name-server \"10.0.0.54\"\n            ra disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        assert!(ri.dhcp_enabled() && ri.router_advertisements_enabled());
+        let override_ns = base("name-server \"10.0.0.53\"", "name-server \"10.0.0.54\"\n            router-advertisements disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
         parse_fleet_text(&override_ns).unwrap();
         assert!(parse_fleet_text(&base("", "", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("IPv4 name-server"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp enable", "", "")).unwrap_err().contains("dhcp enable requires subnet-ipv4"));
-        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "ra enable", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("IPv6 name-server"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "router-advertisements enable", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("IPv6 name-server"));
         assert!(parse_fleet_text(&base("name-server \"bad\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("invalid name-server"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "", "subnet-ipv4 \"not-a-subnet\"", "")).unwrap_err().contains("invalid subnet-ipv4"));
     }

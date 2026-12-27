@@ -120,7 +120,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
 const VLAN_PROPS: &[&str] = &["vni", "controller-port", "routed-interface"];
-const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ra", "name-server"];
+const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "router-advertisements", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
@@ -377,7 +377,7 @@ fn is_bool_prop(prop: &str) -> bool {
         prop,
         "tagged" | "dynamic-vlan" | "ft" | "okc" | "client-isolation" |
         "ap-ipsec" | "ap-wireguard" | "ofdma" | "mu-mimo" | "airtime-fairness" |
-        "disabled" | "enabled" | "dhcp" | "ra"
+        "disabled" | "enabled" | "dhcp" | "router-advertisements"
     )
 }
 
@@ -814,11 +814,11 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "vni" => "EVPN/VXLAN VNI",
             "tagged" => "Legacy tagged VLAN flag",
             "controller-port" => "Controller physical port bridged to this VLAN: <ifname> tagged|untagged",
-            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, ra, name-server)",
+            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, router-advertisements, name-server)",
             "subnet-ipv4" => "Routed interface IPv4 subnet CIDR",
             "subnet-ipv6" => "Routed interface IPv6 subnet CIDR",
             "dhcp" => "Enable/disable DHCPv4 service on the routed interface",
-            "ra" => "Enable/disable IPv6 router advertisements (RDNSS) on the routed interface",
+            "router-advertisements" => "Enable/disable IPv6 router advertisements with DNS/RDNSS on the routed interface",
             "subnet" => "Legacy per-device VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",
             "ap-wireguard" => "Enable/disable WireGuard transport for the AP (exclusive with ap-ipsec)",

@@ -368,7 +368,7 @@ struct RoutedInterfaceDesired {
     subnet_ipv4: Option<String>,
     subnet_ipv6: Option<String>,
     dhcp: bool,
-    ra: bool,
+    router_advertisements: bool,
     name_servers: Vec<String>,
 }
 
@@ -514,12 +514,14 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
         let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
         let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
         let dhcp = ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false);
-        let ra = ri.get("ra").and_then(|v| v.as_bool()).unwrap_or(false);
+        let router_advertisements = ri.get("router_advertisements")
+            .or_else(|| ri.get("ra"))
+            .and_then(|v| v.as_bool()).unwrap_or(false);
         let name_servers = ri.get("name_servers")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
-        out.push(RoutedInterfaceDesired { vid, subnet_ipv4, subnet_ipv6, dhcp, ra, name_servers });
+        out.push(RoutedInterfaceDesired { vid, subnet_ipv4, subnet_ipv6, dhcp, router_advertisements, name_servers });
     }
     out.sort_by_key(|r| r.vid);
     out
@@ -576,7 +578,7 @@ fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
         ri.subnet_ipv4.as_deref().unwrap_or("-"),
         ri.subnet_ipv6.as_deref().unwrap_or("-"),
         if ri.dhcp { 1 } else { 0 },
-        if ri.ra { 1 } else { 0 },
+        if ri.router_advertisements { 1 } else { 0 },
         if ri.name_servers.is_empty() { "-".to_string() } else { ri.name_servers.join(",") },
     )
 }
@@ -655,7 +657,7 @@ fn render_dhcpd_conf(interfaces: &[RoutedInterfaceDesired], controllers: usize) 
 fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
     let mut out = String::new();
     for ri in interfaces {
-        if !ri.ra { continue; }
+        if !ri.router_advertisements { continue; }
         let Some(subnet) = &ri.subnet_ipv6 else { continue };
         let Some((network, prefix)) = parse_ipv6_cidr(subnet) else { continue };
         let ns: Vec<String> = ri.name_servers.iter()
@@ -938,7 +940,7 @@ fn reconcile_routed_interfaces(
                 // same segment; skip DAD so it is usable on every controller.
                 run_cmd(&format!("ip -6 addr replace {gateway}/{prefix} dev {vif} nodad"));
                 run_cmd(&format!("ip -6 addr replace {internal}/{prefix} dev {vif}"));
-                if ri.ra { ra_ifaces.push(vif.clone()); }
+                if ri.router_advertisements { ra_ifaces.push(vif.clone()); }
             }
         }
         run_cmd(&format!("bridge vlan add dev br100 vid {} self 2>/dev/null", ri.vid));
@@ -1631,7 +1633,7 @@ mod tests {
                     "subnet_ipv4": "10.0.100.0/24",
                     "subnet_ipv6": "2001:db8:100::/64",
                     "dhcp": true,
-                    "ra": true,
+                    "router_advertisements": true,
                     "name_servers": ["10.0.0.53", "2001:db8::53"]
                 }
             }),
@@ -1642,7 +1644,7 @@ mod tests {
         assert_eq!(routed[0].vid, 100);
         assert_eq!(routed[0].subnet_ipv4.as_deref(), Some("10.0.100.0/24"));
         assert_eq!(routed[0].subnet_ipv6.as_deref(), Some("2001:db8:100::/64"));
-        assert!(routed[0].dhcp && routed[0].ra);
+        assert!(routed[0].dhcp && routed[0].router_advertisements);
         assert_eq!(routed[0].name_servers, vec!["10.0.0.53", "2001:db8::53"]);
     }
 
@@ -1653,7 +1655,7 @@ mod tests {
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
-            ra: true,
+            router_advertisements: true,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
         let dhcp = render_dhcpd_conf(&[ri.clone()], 2);
@@ -1674,7 +1676,7 @@ mod tests {
             subnet_ipv4: Some("10.0.101.0/24".into()),
             subnet_ipv6: Some("2001:db8:101::/64".into()),
             dhcp: false,
-            ra: false,
+            router_advertisements: false,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
         assert!(!render_dhcpd_conf(&[disabled.clone()], 2).contains("10.0.101"));
@@ -1693,7 +1695,7 @@ mod tests {
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
-            ra: true,
+            router_advertisements: true,
             name_servers: vec!["10.0.0.53".into()],
         });
         let parsed = parse_routed_runtime(&line);
