@@ -100,14 +100,22 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if s.len() % 2 != 0 { return Err("odd hex length".into()); }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        out.push(u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "bad hex")?);
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("bad hex")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("bad hex")?;
+        out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)
 }
 
+fn valid_hex(s: &str) -> bool {
+    !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 const PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 
 /// Hash a password with Argon2id (PHC string format).
 pub fn hash_password(password: &str) -> Result<String, String> {
@@ -125,6 +133,7 @@ fn verify_pbkdf2(password: &str, encoded: &str) -> bool {
     let parts: Vec<&str> = encoded.split('$').collect();
     if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
     let Ok(iters) = parts[1].parse::<u32>() else { return false };
+    if iters > MAX_PBKDF2_ITERATIONS { return false; }
     let Some(iters) = NonZeroU32::new(iters) else { return false };
     let Ok(salt) = hex_decode(parts[2]) else { return false };
     let Ok(expected) = hex_decode(parts[3]) else { return false };
@@ -150,7 +159,13 @@ pub fn valid_password_hash(encoded: &str) -> bool {
     if encoded.starts_with("$argon2") {
         PasswordHash::new(encoded).is_ok()
     } else if encoded.starts_with("pbkdf2-sha256$") {
-        encoded.split('$').count() == 4
+        let parts: Vec<&str> = encoded.split('$').collect();
+        if parts.len() != 4 || parts[0] != "pbkdf2-sha256" { return false; }
+        let Ok(iters) = parts[1].parse::<u32>() else { return false };
+        iters > 0
+            && iters <= MAX_PBKDF2_ITERATIONS
+            && valid_hex(parts[2])
+            && valid_hex(parts[3])
     } else {
         false
     }
@@ -181,6 +196,37 @@ pub fn load_users_file(path: &std::path::Path) -> Result<Vec<User>, String> {
         }
     }
     Ok(parsed.users)
+}
+
+fn encode_session_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_session_component(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() { return None; }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 impl AuthState {
@@ -255,7 +301,13 @@ impl AuthState {
     }
 
     pub fn encode_session(&self, s: &Session) -> String {
-        let payload = format!("v1.{}.{}.{}.{}", s.username, s.role.as_str(), s.expires_ms, s.csrf);
+        let payload = format!(
+            "v1.{}.{}.{}.{}",
+            encode_session_component(&s.username),
+            s.role.as_str(),
+            s.expires_ms,
+            s.csrf,
+        );
         let sig = self.sign(&payload);
         format!("{payload}.{sig}")
     }
@@ -269,8 +321,10 @@ impl AuthState {
         let expires_ms: u64 = parts[3].parse().ok()?;
         if expires_ms <= now_ms() { return None; }
         let role = Role::parse(parts[2]).ok()?;
+        let username = decode_session_component(parts[1])?;
+        if username.is_empty() { return None; }
         Some(Session {
-            username: parts[1].to_string(),
+            username,
             role,
             expires_ms,
             csrf: parts[4].to_string(),
@@ -317,6 +371,13 @@ mod tests {
         assert!(verify_password("legacy", &legacy));
         assert!(!verify_password("wrong", &legacy));
         assert!(valid_password_hash(&legacy));
+        // Non-ASCII input must not panic in hex decoding or validation.
+        assert!(!verify_password("x", "pbkdf2-sha256$100000$aéa$aa"));
+        assert!(!valid_password_hash("pbkdf2-sha256$100000$aéa$aa"));
+        assert!(!valid_password_hash("pbkdf2-sha256$0$aa$bb"));
+        assert!(!valid_password_hash("pbkdf2-sha256$999999999$aa$bb"));
+        assert!(!valid_password_hash("pbkdf2-sha256$100000$zz$bb"));
+        assert!(valid_password_hash("pbkdf2-sha256$100000$aa$bb"));
     }
 
     #[test]
@@ -359,6 +420,23 @@ mod tests {
         expired.expires_ms = 0;
         let expired_token = auth.encode_session(&expired);
         assert!(auth.decode_session(&expired_token).is_none());
+    }
+
+    #[test]
+    fn session_username_with_dots_and_unicode_roundtrips() {
+        let auth = state();
+        for name in ["alice.smith", "a+b@example.com", "用户 name"] {
+            let s = Session {
+                username: name.into(),
+                role: Role::Operator,
+                expires_ms: now_ms() + 60_000,
+                csrf: "abcd".into(),
+            };
+            let token = auth.encode_session(&s);
+            assert_eq!(token.split('.').count(), 6, "encoded token must have 6 parts: {token}");
+            let decoded = auth.decode_session(&token).expect("session decodes");
+            assert_eq!(decoded.username, name);
+        }
     }
 
     #[test]

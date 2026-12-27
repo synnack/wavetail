@@ -580,7 +580,7 @@ pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<
     Ok(())
 }
 
-fn attach_bpf(fd: i32) {
+fn attach_bpf(fd: i32) -> Result<(), String> {
     #[repr(C)]
     struct SockFilter { code: u16, jt: u8, jf: u8, k: u32 }
     #[repr(C)]
@@ -594,15 +594,19 @@ fn attach_bpf(fd: i32) {
         SockFilter { code: 0x06, jt: 0, jf: 0, k: 0 },
     ];
     let prog = SockFprog { len: code.len() as u16, filter: code.as_ptr() };
-    unsafe {
+    let rc = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_ATTACH_FILTER,
             &prog as *const _ as *const libc::c_void,
             std::mem::size_of::<SockFprog>() as libc::socklen_t,
-        );
+        )
+    };
+    if rc < 0 {
+        return Err(format!("attach BPF filter: {}", std::io::Error::last_os_error()));
     }
+    Ok(())
 }
 
 fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Result<DhcpReplyInfo, String> {
@@ -611,7 +615,10 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
     if ifindex == 0 { return Err(format!("no such interface {iface}")); }
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (libc::ETH_P_IP as i32).to_be() & 0xffff) };
     if fd < 0 { return Err(format!("socket: {}", std::io::Error::last_os_error())); }
-    attach_bpf(fd);
+    if let Err(e) = attach_bpf(fd) {
+        unsafe { libc::close(fd); }
+        return Err(e);
+    }
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = (libc::ETH_P_IP as u16).to_be();

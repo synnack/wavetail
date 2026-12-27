@@ -23,4 +23,10 @@ oidc_issuer = "{{ wifictl_oidc_issuer }}"
 oidc_client_id = "{{ wifictl_oidc_client_id }}"
 oidc_client_secret = "{{ wifictl_oidc_client_secret }}"
 oidc_redirect_uri = "{{ wifictl_oidc_redirect_uri }}"
+{% if wifictl_oidc_ca_file is defined and wifictl_oidc_ca_file %}
+oidc_ca_file = "{{ wifictl_oidc_ca_file }}"
+{% endif %}
+{% if wifictl_oidc_role_claim is defined and wifictl_oidc_role_claim %}
+oidc_role_claim = "{{ wifictl_oidc_role_claim }}"
+{% endif %}
 {% endif %}

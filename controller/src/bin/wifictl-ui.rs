@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 use wifictl_core::{auth, remote::RemoteController, transport, ui_server, StateStore};
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct UiConfig {
     listen: String,
     cert: PathBuf,
@@ -35,6 +35,10 @@ struct UiConfig {
     oidc_client_secret: Option<String>,
     #[serde(default)]
     oidc_redirect_uri: Option<String>,
+    #[serde(default)]
+    oidc_ca_file: Option<PathBuf>,
+    #[serde(default)]
+    oidc_role_claim: Option<String>,
 }
 
 fn load_config(path: &str) -> Result<UiConfig, Box<dyn Error>> {
@@ -79,15 +83,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &cfg.controller_ca,
     )?);
     wifictl_core::telemetry::set_clickhouse_url(cfg.clickhouse_url.clone());
-    let oidc = if let (Some(issuer), Some(client_id), Some(client_secret), Some(redirect_uri)) = (
-        cfg.oidc_issuer.clone(), cfg.oidc_client_id.clone(),
-        cfg.oidc_client_secret.clone(), cfg.oidc_redirect_uri.clone(),
-    ) {
+    let oidc_fields = [
+        cfg.oidc_issuer.is_some(),
+        cfg.oidc_client_id.is_some(),
+        cfg.oidc_client_secret.is_some(),
+        cfg.oidc_redirect_uri.is_some(),
+    ];
+    let oidc = if oidc_fields.iter().all(|set| *set) {
+        let (Some(issuer), Some(client_id), Some(client_secret), Some(redirect_uri)) = (
+            cfg.oidc_issuer.clone(), cfg.oidc_client_id.clone(),
+            cfg.oidc_client_secret.clone(), cfg.oidc_redirect_uri.clone(),
+        ) else { unreachable!() };
         Some(Arc::new(wifictl_core::oidc::OidcClient::new(wifictl_core::oidc::OidcConfig {
             issuer, client_id, client_secret, redirect_uri,
-            ca_file: None, role_claim: None,
+            ca_file: cfg.oidc_ca_file.clone(),
+            role_claim: cfg.oidc_role_claim.clone(),
         })?))
-    } else { None };
+    } else if oidc_fields.iter().any(|set| *set) {
+        return Err("OIDC config requires oidc_issuer, oidc_client_id, oidc_client_secret and oidc_redirect_uri".into());
+    } else {
+        None
+    };
     let store = Arc::new(StateStore::new("ui"));
     let auth_state_sync = auth_state.clone();
     let server = Arc::new(ui_server::UiServer {
@@ -97,6 +113,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         audit_log: cfg.audit_log.clone(),
         oidc,
         oidc_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+        oidc_attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
     // UI accounts/password hashes live in fleet.kdl and are editable through
     // wifictl. Poll the controller's active config and refresh the user table.

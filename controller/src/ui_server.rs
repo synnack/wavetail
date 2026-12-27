@@ -18,6 +18,8 @@ use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
+const OIDC_STATE_COOKIE: &str = "wifictl_oidc_state";
+const MAX_OIDC_PENDING: usize = 4096;
 
 pub struct UiServer {
     pub store: Arc<StateStore>,
@@ -25,7 +27,8 @@ pub struct UiServer {
     pub auth: Arc<AuthState>,
     pub audit_log: Option<PathBuf>,
     pub oidc: Option<Arc<crate::oidc::OidcClient>>,
-    pub oidc_pending: std::sync::Mutex<HashMap<String, u64>>,
+    pub oidc_pending: std::sync::Mutex<HashMap<String, (u64, String, String)>>,
+    pub oidc_attempts: std::sync::Mutex<HashMap<String, (u64, u64)>>,
 }
 
 pub struct HttpRequest {
@@ -101,6 +104,9 @@ fn json_response(status: &str, body: &serde_json::Value, extra: &[(String, Strin
 fn error_json(status: &str, msg: impl Into<String>) -> Vec<u8> {
     json_response(status, &serde_json::json!({"error": msg.into()}), &[])
 }
+fn error_json_extra(status: &str, msg: impl Into<String>, extra: &[(String, String)]) -> Vec<u8> {
+    json_response(status, &serde_json::json!({"error": msg.into()}), extra)
+}
 
 fn parse_cookies(header: Option<&String>) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -130,12 +136,24 @@ pub async fn read_request<R: AsyncReadExt + Unpin>(stream: &mut R, peer: String)
     let method = parts.next().ok_or("missing method")?.to_string();
     let path = parts.next().ok_or("missing path")?.to_string();
     let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let Some((name, value)) = line.split_once(':') else { continue; };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name == "transfer-encoding" {
+            return Err("Transfer-Encoding is not supported".into());
         }
+        if name == "content-length" {
+            let n = value.parse::<usize>().map_err(|_| "invalid Content-Length".to_string())?;
+            if let Some(prev) = content_length {
+                if prev != n { return Err("conflicting Content-Length headers".into()); }
+            }
+            content_length = Some(n);
+        }
+        headers.insert(name, value);
     }
-    let content_length = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY { return Err("body too large".into()); }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
@@ -157,14 +175,82 @@ fn clear_cookie(name: &str, http_only: bool) -> (String, String) {
     cookie_header(name, "", 0, http_only)
 }
 
+fn oidc_state_cookie(state: &str, max_age: u64) -> (String, String) {
+    (
+        "Set-Cookie".into(),
+        format!("{OIDC_STATE_COOKIE}={state}; Path=/v1/ui/oidc; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"),
+    )
+}
+
 fn session_of(req: &HttpRequest, auth: &AuthState) -> Option<crate::auth::Session> {
     let cookies = parse_cookies(req.headers.get("cookie"));
     auth.decode_session(cookies.get(SESSION_COOKIE)?)
 }
 
+fn audit_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn audit_detail(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn insert_oidc_pending(
+    pending: &mut HashMap<String, (u64, String, String)>,
+    state: String,
+    nonce: String,
+    verifier: String,
+    now: u64,
+    max: usize,
+) {
+    pending.retain(|_, (exp, _, _)| *exp > now);
+    if pending.len() >= max {
+        if let Some(oldest) = pending
+            .iter()
+            .min_by_key(|(_, (exp, _, _))| *exp)
+            .map(|(k, _)| k.clone())
+        {
+            pending.remove(&oldest);
+        }
+    }
+    pending.insert(state, (now + 300_000, nonce, verifier));
+}
+
+fn allow_oidc_login_attempt(attempts: &mut HashMap<String, (u64, u64)>, peer: &str, now: u64) -> bool {
+    attempts.retain(|_, (window, _)| now.saturating_sub(*window) < 60_000);
+    let entry = attempts.entry(peer.to_string()).or_insert((now, 0));
+    if now.saturating_sub(entry.0) >= 60_000 {
+        *entry = (now, 0);
+    }
+    if entry.1 >= 60 {
+        return false;
+    }
+    entry.1 += 1;
+    true
+}
+
 impl UiServer {
     fn audit(&self, req: &HttpRequest, actor: &str, status: &str, detail: &str) {
-        let line = format!("{} peer={} actor={} {} {} -> {} {}\n", now_ms(), req.peer, actor, req.method, req.path, status, detail);
+        let line = format!(
+            "{} peer={} actor={} {} {} -> {} {}\n",
+            now_ms(),
+            audit_token(&req.peer),
+            audit_token(actor),
+            audit_token(&req.method),
+            audit_token(&req.path),
+            audit_token(status),
+            audit_detail(detail),
+        );
         if let Some(path) = &self.audit_log {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let _ = f.write_all(line.as_bytes());
@@ -228,27 +314,43 @@ impl UiServer {
         }
         if req.method == "GET" && path_only == "/v1/ui/oidc/login" {
             let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
+            {
+                let mut attempts = self.oidc_attempts.lock().unwrap_or_else(|e| e.into_inner());
+                if !allow_oidc_login_attempt(&mut attempts, &req.peer, now_ms()) {
+                    return error_json("429 Too Many Requests", "too many OIDC login attempts");
+                }
+            }
             let mut state_b = [0u8; 16];
             let mut nonce_b = [0u8; 16];
+            let mut verifier_b = [0u8; 32];
             let rng = ring::rand::SystemRandom::new();
             use ring::rand::SecureRandom;
-            if rng.fill(&mut state_b).is_err() || rng.fill(&mut nonce_b).is_err() {
+            if rng.fill(&mut state_b).is_err() || rng.fill(&mut nonce_b).is_err() || rng.fill(&mut verifier_b).is_err() {
                 return error_json("500 Internal Server Error", "rng failed");
             }
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             let state = hex(&state_b);
             let nonce = hex(&nonce_b);
+            let verifier = hex(&verifier_b);
+            let challenge = crate::oidc::pkce_s256_challenge(&verifier);
             {
-                let mut p = self.oidc_pending.lock().unwrap();
-                let now = now_ms();
-                p.retain(|_, exp| *exp > now);
-                p.insert(state.clone(), now + 300_000);
+                let mut p = self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner());
+                insert_oidc_pending(&mut p, state.clone(), nonce.clone(), verifier, now_ms(), MAX_OIDC_PENDING);
             }
-            match oidc.authorization_url(&state, &nonce).await {
-                Ok(url) => return http_response("302 Found", "text/plain", b"", &[("Location".into(), url)]),
+            match oidc.authorization_url(&state, &nonce, &challenge).await {
+                Ok(url) => {
+                    let state_cookie = oidc_state_cookie(&state, 300);
+                    return http_response(
+                        "302 Found",
+                        "text/plain",
+                        b"",
+                        &[("Location".into(), url), state_cookie],
+                    );
+                }
                 Err(e) => {
+                    self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&state);
                     self.audit(&req, "-", "502 Bad Gateway", &format!("oidc discovery: {e}"));
-                    return error_json("502 Bad Gateway", e);
+                    return error_json("502 Bad Gateway", "OIDC discovery failed");
                 }
             }
         }
@@ -268,30 +370,50 @@ impl UiServer {
                 }
             }
             let Some(state) = state else { return error_json("400 Bad Request", "missing state"); };
-            let valid = {
-                let mut p = self.oidc_pending.lock().unwrap();
-                let now = now_ms();
-                p.retain(|_, exp| *exp > now);
-                p.remove(&state).is_some()
+            let Some(state_cookie) = cookies.get(OIDC_STATE_COOKIE) else {
+                return error_json("400 Bad Request", "missing OIDC state cookie");
             };
-            if !valid { return error_json("400 Bad Request", "invalid or expired state"); }
-            let Some(code) = code else { return error_json("400 Bad Request", "missing code"); };
-            match oidc.exchange(&code).await {
+            if ring::constant_time::verify_slices_are_equal(state_cookie.as_bytes(), state.as_bytes()).is_err() {
+                return error_json("400 Bad Request", "invalid OIDC state cookie");
+            }
+            let clear_state = oidc_state_cookie("", 0);
+            let pending = {
+                let mut p = self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner());
+                let now = now_ms();
+                p.retain(|_, (exp, _, _)| *exp > now);
+                p.remove(&state)
+                    .and_then(|(exp, nonce, verifier)| (exp > now).then_some((nonce, verifier)))
+            };
+            let Some((nonce, verifier)) = pending else {
+                return error_json_extra("400 Bad Request", "invalid or expired state", &[clear_state]);
+            };
+            let Some(code) = code else {
+                return error_json_extra("400 Bad Request", "missing code", &[clear_state]);
+            };
+            match oidc.exchange(&code, &nonce, &verifier).await {
                 Ok(id) => {
                     let user = AuthUser { username: id.username.clone(), role: id.role };
-                    let Ok(sess) = self.auth.create_session(&user) else { return error_json("500 Internal Server Error", "session failed"); };
+                    let Ok(sess) = self.auth.create_session(&user) else {
+                        return error_json_extra("500 Internal Server Error", "session failed", &[clear_state]);
+                    };
                     let token = self.auth.encode_session(&sess);
                     let max_age = self.auth.session_ttl_ms / 1000;
                     let cookies = vec![
                         cookie_header(SESSION_COOKIE, &token, max_age, true),
                         cookie_header(CSRF_COOKIE, &sess.csrf, max_age, false),
+                        clear_state,
                     ];
                     self.audit(&req, &id.username, "302 Found", "oidc login");
-                    return http_response("302 Found", "text/plain", b"", &[("Location".into(), "/ui".into()), cookies[0].clone(), cookies[1].clone()]);
+                    return http_response("302 Found", "text/plain", b"", &[
+                        ("Location".into(), "/ui".into()),
+                        cookies[0].clone(),
+                        cookies[1].clone(),
+                        cookies[2].clone(),
+                    ]);
                 }
                 Err(e) => {
                     self.audit(&req, "-", "502 Bad Gateway", &format!("oidc exchange: {e}"));
-                    return error_json("502 Bad Gateway", e);
+                    return error_json_extra("502 Bad Gateway", "OIDC login failed", &[clear_state]);
                 }
             }
         }
@@ -543,5 +665,177 @@ mod tests {
         assert!(a.authenticate("viewer", "bad").is_none());
         assert_eq!(Role::parse("admin").unwrap(), Role::Admin);
         assert!(!Role::Viewer.can_write());
+    }
+
+    fn run_cmd(prog: &str, args: &[&str]) {
+        let status = std::process::Command::new(prog).args(args).status().unwrap();
+        assert!(status.success(), "{prog} {args:?} failed");
+    }
+
+    fn test_pki() -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "wifictl-ui-oidc-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_crt = dir.join("ca.crt");
+        let srv_key = dir.join("server.key");
+        let srv_csr = dir.join("server.csr");
+        let srv_crt = dir.join("server.crt");
+        let ext = dir.join("ext.cnf");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
+        let p = |path: &std::path::Path| path.to_string_lossy().to_string();
+        run_cmd("openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", &p(&ca_key)]);
+        run_cmd("openssl", &["req", "-x509", "-new", "-key", &p(&ca_key), "-subj", "/CN=test-ca", "-days", "1", "-out", &p(&ca_crt), "-addext", "basicConstraints=critical,CA:TRUE"]);
+        run_cmd("openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", &p(&srv_key)]);
+        run_cmd("openssl", &["req", "-new", "-key", &p(&srv_key), "-subj", "/CN=localhost", "-out", &p(&srv_csr)]);
+        run_cmd("openssl", &["x509", "-req", "-in", &p(&srv_csr), "-CA", &p(&ca_crt), "-CAkey", &p(&ca_key), "-set_serial", "0x1234", "-days", "1", "-sha256", "-extfile", &p(&ext), "-out", &p(&srv_crt)]);
+        (ca_crt, srv_crt, srv_key)
+    }
+
+    fn spawn_mock_idp() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_c = base.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break; };
+                let base_c = base_c.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else { return; };
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let (status, body) = if path.starts_with("/.well-known/openid-configuration") {
+                        ("200 OK", serde_json::json!({
+                            "issuer": base_c,
+                            "authorization_endpoint": format!("{base_c}/authorize"),
+                            "token_endpoint": format!("{base_c}/token"),
+                            "userinfo_endpoint": format!("{base_c}/userinfo"),
+                            "jwks_uri": format!("{base_c}/jwks"),
+                        }).to_string())
+                    } else {
+                        ("400 Bad Request", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn oidc_login_sets_state_cookie_and_callback_consumes_nonce_once() {
+        let (base, idp) = spawn_mock_idp();
+        let (ca, cert, key) = test_pki();
+        let remote = Arc::new(RemoteController::new("https://127.0.0.1:7444", &cert, &key, &ca).unwrap());
+        let auth_state = auth();
+        let oidc = Arc::new(crate::oidc::OidcClient::new(crate::oidc::OidcConfig {
+            issuer: base.clone(),
+            client_id: "wifictl-ui".into(),
+            client_secret: "secret".into(),
+            redirect_uri: format!("{base}/v1/ui/oidc/callback"),
+            ca_file: None,
+            role_claim: None,
+        }).unwrap());
+        let server = UiServer {
+            store: Arc::new(StateStore::new("ui-oidc-test")),
+            remote,
+            auth: auth_state,
+            audit_log: None,
+            oidc: Some(oidc),
+            oidc_pending: std::sync::Mutex::new(HashMap::new()),
+            oidc_attempts: std::sync::Mutex::new(HashMap::new()),
+        };
+        let req = |path: &str, cookie: Option<&str>| HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            headers: cookie.map(|c| HashMap::from([("cookie".to_string(), c.to_string())])).unwrap_or_default(),
+            body: Vec::new(),
+            peer: "127.0.0.1".into(),
+        };
+        let resp = server.handle(req("/v1/ui/oidc/login", None)).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 302 Found"), "{text}");
+        assert!(text.contains(&format!("Location: {base}/authorize?")), "{text}");
+        assert!(text.contains("Set-Cookie: wifictl_oidc_state="), "{text}");
+        assert!(text.contains("Path=/v1/ui/oidc"), "{text}");
+        assert!(text.contains("HttpOnly"), "{text}");
+        assert!(text.contains("SameSite=Lax"), "{text}");
+        let state_line = text
+            .lines()
+            .find(|l| l.starts_with("Set-Cookie: wifictl_oidc_state="))
+            .unwrap();
+        let state = state_line
+            .strip_prefix("Set-Cookie: wifictl_oidc_state=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.len(), 32);
+        {
+            let pending = server.oidc_pending.lock().unwrap();
+            let (exp, nonce, verifier) = pending.get(&state).expect("state stored");
+            assert!(*exp > now_ms());
+            assert_eq!(nonce.len(), 32);
+            assert_eq!(verifier.len(), 64);
+        }
+        let callback = format!("/v1/ui/oidc/callback?code=bad&state={state}");
+        let resp = server.handle(req(&callback, None)).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"), "{}", String::from_utf8_lossy(&resp));
+        assert!(server.oidc_pending.lock().unwrap().contains_key(&state), "missing cookie must not consume state");
+        let resp = server.handle(req(&callback, Some("wifictl_oidc_state=wrong"))).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"), "{}", String::from_utf8_lossy(&resp));
+        assert!(server.oidc_pending.lock().unwrap().contains_key(&state), "wrong cookie must not consume state");
+        let resp = server.handle(req(&callback, Some(&format!("wifictl_oidc_state={state}")))).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
+        assert!(text.contains("Set-Cookie: wifictl_oidc_state=; Path=/v1/ui/oidc"), "{text}");
+        assert!(text.contains("Max-Age=0"), "{text}");
+        assert!(!server.oidc_pending.lock().unwrap().contains_key(&state), "state must be consumed");
+        let resp = server.handle(req(&callback, Some(&format!("wifictl_oidc_state={state}")))).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
+        assert!(text.contains("invalid or expired state"), "{text}");
+        idp.abort();
+    }
+
+    #[test]
+    fn oidc_pending_evicts_oldest_and_rate_limits_logins() {
+        let mut pending = HashMap::new();
+        insert_oidc_pending(&mut pending, "s1".into(), "n1".into(), "v1".into(), 100, 2);
+        insert_oidc_pending(&mut pending, "s2".into(), "n2".into(), "v2".into(), 101, 2);
+        insert_oidc_pending(&mut pending, "s3".into(), "n3".into(), "v3".into(), 102, 2);
+        assert_eq!(pending.len(), 2);
+        assert!(!pending.contains_key("s1"), "oldest pending state must be evicted");
+        assert!(pending.contains_key("s2") && pending.contains_key("s3"));
+
+        assert_eq!(audit_token("bob peer=x"), "bob%20peer%3Dx");
+
+        let mut attempts = HashMap::new();
+        assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 1000));
+        for _ in 1..60 {
+            assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 1000));
+        }
+        assert!(!allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 1000));
+        assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.2", 1000));
+        assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 61_001));
     }
 }
