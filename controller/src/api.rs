@@ -433,6 +433,19 @@ fn hex_decode(s: &str, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[u8], is_admin: bool, client_cn: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
+    route_inner(store, method, path, body, is_admin, client_cn, peer_ip, None).await
+}
+
+async fn route_inner(
+    store: &StateStore,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    client_cn: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    config: Option<&ConfigManager>,
+) -> Vec<u8> {
     if path.starts_with("/v1/state/") && !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
@@ -547,6 +560,13 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
             let actor = client_cn.unwrap_or("controller");
+            if let Some(cfg) = config {
+                if cfg.active_text().is_some() {
+                    if let Err(e) = cfg.update_active_blacklist(&req.mac, req.reason.as_deref(), false, actor) {
+                        return error_response("400 Bad Request", e);
+                    }
+                }
+            }
             match crate::users::blacklist_client(store, &req.mac, req.reason.as_deref(), actor, now_ms()) {
                 Ok(entry) => {
                     eprintln!("blacklist add {} by {} reason={:?}", entry.mac, actor, entry.reason);
@@ -564,8 +584,17 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
             let actor = client_cn.unwrap_or("controller");
+            let existed = crate::users::is_client_blacklisted(store, &req.mac, now_ms());
+            if let Some(cfg) = config {
+                if cfg.active_text().is_some() {
+                    if let Err(e) = cfg.update_active_blacklist(&req.mac, None, true, actor) {
+                        return error_response("400 Bad Request", e);
+                    }
+                }
+            }
             match crate::users::unblacklist_client(store, &req.mac, now_ms()) {
                 Ok(removed) => {
+                    let removed = removed || existed;
                     eprintln!("blacklist remove {} by {} removed={}", req.mac, actor, removed);
                     response("200 OK", &serde_json::json!({"ok": true, "removed": removed}))
                 }
@@ -2609,7 +2638,7 @@ async fn route_one(
                 || path_only == "/v1/config/confirm");
             (resp, changed)
         } else if path_only.starts_with("/v1/admin/") {
-            let resp = route(store, &method, path_only, &body, true, Some(actor), peer_ip).await;
+            let resp = route_inner(store, &method, path_only, &body, true, Some(actor), peer_ip, Some(config)).await;
             (resp, false)
         } else {
             (error_response("404 Not Found", "unknown route"), false)
@@ -2623,7 +2652,7 @@ async fn route_one(
             || path_only == "/v1/config/confirm");
         (resp, changed)
     } else {
-        (route(store, &method, &path, &body, is_admin, cn, peer_ip).await, false)
+        (route_inner(store, &method, &path, &body, is_admin, cn, peer_ip, Some(config)).await, false)
     };
     Ok((response, config_changed, persistence))
 }
@@ -4470,4 +4499,49 @@ ap "ap1" {
         assert!(String::from_utf8_lossy(&unknown).contains("404"));
     }
 
+}
+
+
+#[cfg(test)]
+mod blacklist_config_api_tests {
+    use super::*;
+    use crate::config::{ConfigManager, GitConfig, GitMode};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn admin_blacklist_updates_config_and_hides_user_row() {
+        let dir = std::env::temp_dir().join(format!("wifictl-blacklist-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(StateStore::new("controller0"));
+        let mgr = Arc::new(ConfigManager::new(
+            store.clone(),
+            dir.join("fleet.kdl"),
+            GitConfig { dir: Some(dir.join("git")), mode: GitMode::Local, remote: None, branch: "main".into(), push: false, poll_s: 60 },
+        ));
+        let cfg = "site \"lab\" {\n}\n";
+        std::fs::write(&mgr.fleet_path, cfg).unwrap();
+        mgr.startup().unwrap();
+        let mac = "02:00:00:00:00:73";
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ap".into() },
+            serde_json::json!("ap1"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "last_seen".into() },
+            serde_json::json!(now_ms()), None,
+        );
+        let body = serde_json::json!({"mac": mac, "reason": "lost"}).to_string();
+        let resp = route_inner(&store, "POST", "/v1/admin/blacklist/add", body.as_bytes(), true, Some("controller0"), None, Some(&mgr)).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        assert!(mgr.active_text().unwrap().contains("02:00:00:00:00:73"), "{}", mgr.active_text().unwrap());
+        assert!(crate::users::is_client_blacklisted(&store, mac, now_ms()));
+        assert!(crate::users::build_users(&store, now_ms()).iter().all(|u| u.mac != mac));
+        let body = serde_json::json!({"mac": mac}).to_string();
+        let resp = route_inner(&store, "POST", "/v1/admin/blacklist/remove", body.as_bytes(), true, Some("controller0"), None, Some(&mgr)).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        assert!(!mgr.active_text().unwrap().contains("02:00:00:00:00:73"), "{}", mgr.active_text().unwrap());
+        assert!(!crate::users::is_client_blacklisted(&store, mac, now_ms()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -20,6 +20,8 @@ pub struct FleetConfig {
     pub areas: HashMap<String, AreaConfig>,
     /// Approved mDNS devices and the client lookup areas where they are allowed.
     pub mdns_devices: HashMap<String, MdnsDeviceConfig>,
+    /// Operator MAC blacklist entries (canonical lowercase MAC -> reason).
+    pub blacklist: HashMap<String, BlacklistConfig>,
     pub aps: Vec<ApConfig>,
 }
 
@@ -396,6 +398,11 @@ pub struct MdnsDeviceConfig {
     pub mac: String,
     pub lookup_areas: Vec<String>,
     pub services: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlacklistConfig {
+    pub reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1484,6 +1491,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let mut areas: HashMap<String, AreaConfig> = HashMap::new();
     let mut mdns_devices: HashMap<String, MdnsDeviceConfig> = HashMap::new();
     let mut root_mdns_device_nodes = Vec::new();
+    let mut blacklist: HashMap<String, BlacklistConfig> = HashMap::new();
     let mut aps = Vec::new();
     let mut root_ap_nodes = Vec::new();
     let mut root_profile_nodes = Vec::new();
@@ -1641,6 +1649,28 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 }
             }
             "mdns-device" => root_mdns_device_nodes.push(node),
+            "blacklist" => {
+                let raw_mac = node_arg_string(node, 0)
+                    .ok_or("blacklist entry missing MAC argument")?;
+                let parsed = crate::ha::parse_mac(&raw_mac)
+                    .map_err(|e| format!("blacklist '{raw_mac}': {e}"))?;
+                let mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]);
+                let reason = node_field_string(node, &["reason"])
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty());
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        match child.name().value() {
+                            "reason" => {}
+                            other => return Err(format!("blacklist '{mac}': unknown child node '{other}'")),
+                        }
+                    }
+                }
+                if blacklist.insert(mac.clone(), BlacklistConfig { reason }).is_some() {
+                    return Err(format!("duplicate blacklist entry '{mac}'"));
+                }
+            }
             "ap" => root_ap_nodes.push(node),
             "api-key" => root_api_key_nodes.push(node),
             "ssid-profile" => root_profile_nodes.push(node),
@@ -1762,7 +1792,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, aps })
+    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, aps })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -1855,6 +1885,22 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         }
         root.set_children(rc);
         doc.nodes_mut().push(root);
+    }
+
+    if !fleet.blacklist.is_empty() {
+        let mut macs: Vec<&String> = fleet.blacklist.keys().collect();
+        macs.sort();
+        for mac in macs {
+            let b = &fleet.blacklist[mac];
+            let mut n = KdlNode::new("blacklist");
+            n.push(KdlEntry::new(KdlValue::from(mac.as_str())));
+            if let Some(reason) = &b.reason {
+                let mut cc = KdlDocument::new();
+                push_stmt_str(&mut cc, "reason", reason);
+                n.set_children(cc);
+            }
+            doc.nodes_mut().push(n);
+        }
     }
 
     if let Some(sl) = &fleet.syslog {
@@ -2362,6 +2408,16 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         for warning in mtu_warnings(fleet) {
             eprintln!("fleet warning: {warning}");
         }
+    }
+
+    // Reconcile the declarative blacklist with runtime enforcement state.
+    {
+        let desired: HashMap<String, Option<String>> = fleet
+            .blacklist
+            .iter()
+            .map(|(mac, b)| (mac.clone(), b.reason.clone()))
+            .collect();
+        crate::users::sync_config_blacklist(store, &desired, crate::now_ms())?;
     }
 
     // Compute deterministic AP -> controller-pair assignment when the
@@ -4917,4 +4973,46 @@ ssid-profiles {
         assert!(rendered.contains("probe-domain") && rendered.contains("probe.test"), "{rendered}");
     }
 
+}
+
+
+#[cfg(test)]
+mod blacklist_config_tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_parses_renders_validates_and_applies() {
+        let kdl = r#"site "lab" {
+}
+blacklist "AA:BB:CC:DD:EE:FF" {
+    reason "stolen"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        let mac = "aa:bb:cc:dd:ee:ff";
+        assert_eq!(fleet.blacklist[mac].reason.as_deref(), Some("stolen"));
+        crate::config::validate_fleet(&fleet).unwrap();
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("blacklist aa:bb:cc:dd:ee:ff"), "{rendered}");
+        assert!(rendered.contains("stolen"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.blacklist[mac].reason.as_deref(), Some("stolen"));
+
+        let store = StateStore::new("controller0");
+        apply_fleet(&fleet, &store).unwrap();
+        let entry = crate::users::blacklist_entry_for(&store, mac, crate::now_ms()).unwrap();
+        assert_eq!(entry.reason.as_deref(), Some("stolen"));
+        assert_eq!(entry.added_by.as_deref(), Some("config"));
+        assert!(crate::users::is_client_blacklisted(&store, mac, crate::now_ms()));
+
+        // Removing the entry from config removes the runtime block.
+        let without = parse_kdl("site \"lab\" {\n}\n").unwrap();
+        apply_fleet(&without, &store).unwrap();
+        assert!(!crate::users::is_client_blacklisted(&store, mac, crate::now_ms()));
+
+        let bad = kdl.replace("AA:BB:CC:DD:EE:FF", "not-a-mac");
+        assert!(parse_kdl(&bad).unwrap_err().contains("blacklist"));
+        let dup = format!("{kdl}blacklist \"aa:bb:cc:dd:ee:ff\" {{\n}}\n");
+        assert!(parse_kdl(&dup).unwrap_err().contains("duplicate blacklist"));
+    }
 }

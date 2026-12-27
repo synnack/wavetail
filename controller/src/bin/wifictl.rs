@@ -22,7 +22,7 @@ const COMMANDS: &[&str] = &[
     "show", "configure", "set", "delete", "load", "commit", "confirm", "rollback", "discard", "git",
     "reload", "health", "snapshot", "get-field", "set-field", "get-pmk", "expire",
     "disconnect", "binding-add", "ap", "bindings", "users", "presence", "profiles",
-    "pmk", "help", "exit", "quit",
+    "pmk", "blacklist", "kick", "reauth", "help", "exit", "quit",
 ];
 
 fn usage() -> ! {
@@ -55,6 +55,11 @@ fn usage() -> ! {
            expire\n\
            disconnect <ap-ip> <client-mac> [port] [secret]\n\
            binding-add <ap-ip> <client-mac> <client-ip>\n\
+           blacklist [list]                list operator-blacklisted clients\n\
+           blacklist add <mac> [reason]    add a persistent blacklist entry\n\
+           blacklist remove <mac>          remove a blacklist entry\n\
+           kick <mac>                      disconnect a client from all APs\n\
+           reauth <mac>                    force a client to reauthenticate\n\
            ap [name]                       list AP profiles (optional name filter)\n\
            bindings                        list all MAC/IP bindings\n\
            users [mac-prefix]              list wireless clients (user table)\n\
@@ -111,7 +116,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist"];
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -131,12 +136,13 @@ const AP_PROPS: &[&str] = &[
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
 const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
+const BLACKLIST_PROPS: &[&str] = &["reason"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns"];
 const SHOW_CONFIG_SECTIONS: &[&str] = &[
     "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
-    "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap",
+    "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist",
 ];
 const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
     ("site", "site"),
@@ -159,10 +165,12 @@ const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
     ("ap-group", "ap-group"),
     ("aps", "ap"),
     ("ap", "ap"),
+    ("blacklist", "blacklist"),
 ];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
+const BLACKLIST_SUBS: &[&str] = &["list", "add", "remove"];
 const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 const TUNNEL_MODES: &[&str] = &["gre-raw-crypted", "gre-decrypted", "vxlan", "local-breakout"];
 const ENCRYPTION_MODES: &[&str] = &[
@@ -201,6 +209,7 @@ struct CompletionContext {
     aps: Vec<String>,
     areas: Vec<String>,
     mdns_devices: Vec<String>,
+    blacklist: Vec<String>,
 }
 
 impl CompletionContext {
@@ -229,6 +238,8 @@ impl CompletionContext {
         ctx.ap_groups.sort();
         ctx.aps = fleet.aps.iter().map(|a| a.name.clone()).collect();
         ctx.aps.sort();
+        ctx.blacklist = fleet.blacklist.keys().cloned().collect();
+        ctx.blacklist.sort();
         ctx
     }
 
@@ -244,6 +255,7 @@ impl CompletionContext {
             "ap" => self.aps.clone(),
             "area" => self.areas.clone(),
             "mdns-device" => self.mdns_devices.clone(),
+            "blacklist" => self.blacklist.clone(),
             _ => Vec::new(),
         }
     }
@@ -296,6 +308,7 @@ fn props_for_root(root: &str) -> &'static [&'static str] {
         "vlan" => VLAN_PROPS,
         "ap-group" => GROUP_PROPS,
         "ap" => AP_PROPS,
+        "blacklist" => BLACKLIST_PROPS,
         _ => &[],
     }
 }
@@ -711,6 +724,12 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             }
             Vec::new()
         }
+        "blacklist" => {
+            if rest.is_empty() {
+                return BLACKLIST_SUBS.iter().map(|s| s.to_string()).collect();
+            }
+            Vec::new()
+        }
         "load" => {
             if rest.is_empty() {
                 return LOAD_MODES.iter().map(|s| s.to_string()).collect();
@@ -799,6 +818,9 @@ fn command_description(cmd: &str) -> &'static str {
         "expire" => "Run the state expiry sweep",
         "disconnect" => "Send a RADIUS Disconnect-Request for a client",
         "binding-add" => "Add a client MAC/IP/AP binding",
+        "blacklist" => "List, add or remove persistent client blacklist entries (list | add <mac> [reason] | remove <mac>)",
+        "kick" => "Disconnect a client from all APs",
+        "reauth" => "Force a client to reauthenticate",
         "ap" | "profiles" => "List resolved AP profiles (optional name prefix)",
         "bindings" => "List all client MAC/IP bindings",
         "users" => "List wireless clients (optional MAC prefix)",
@@ -841,6 +863,15 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "ssid-profiles" | "ssid-profile" => "SSID profiles",
             "ap-groups" | "ap-group" => "AP groups",
             "ap" => "Access points",
+            "blacklist" => "Persistent client MAC blacklist",
+            _ => "Available option",
+        };
+    }
+    if first == "blacklist" {
+        return match opt {
+            "list" => "List current blacklist entries",
+            "add" => "Add a persistent blacklist entry: blacklist add <mac> [reason]",
+            "remove" => "Remove a blacklist entry: blacklist remove <mac>",
             _ => "Available option",
         };
     }
@@ -882,6 +913,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "vlan" => "VLAN VNI, controller ports and routed-interface configuration",
                 "ap-group" => "Group defaults for APs/radios/SSID profiles",
                 "ap" => "Per-AP identity, placement, overrides and profiles",
+                "blacklist" => "Persistent client MAC blacklist entry (reason)",
                 _ => "Configuration root",
             };
         }
@@ -897,6 +929,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "port" => "TCP port",
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
+            "reason" => "Reason for a blacklist entry",
             "name" => "Name",
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
@@ -1424,6 +1457,24 @@ fn system_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn render_blacklist(entries: &[serde_json::Value]) -> String {
+    let headers: Vec<String> = ["MAC", "REASON", "ADDED BY", "ADDED AT"]
+        .into_iter().map(String::from).collect();
+    let rows: Vec<Vec<String>> = entries.iter().map(|e| {
+        let s = |k: &str| e.get(k).and_then(|v| v.as_str()).map(String::from);
+        vec![
+            s("mac").unwrap_or_else(|| "-".into()),
+            s("reason").unwrap_or_else(|| "-".into()),
+            s("added_by").unwrap_or_else(|| "-".into()),
+            e.get("added_at_ms").and_then(|v| v.as_u64()).map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+        ]
+    }).collect();
+    if rows.is_empty() {
+        return "(none)\n".into();
+    }
+    render_aligned(&headers, &rows)
 }
 
 /// What to show from `show users`: the scan table (optionally by MAC
@@ -2288,6 +2339,17 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": secret}))).await?;
                 return Ok(CommandOutput::plain(format!("api key {}: {secret}\n", rest[1])));
             }
+            if rest.len() == 2 && rest[0] == "blacklist" {
+                let path = format!("blacklist.{}", rest[1]);
+                api_json(
+                    cfg,
+                    "POST",
+                    "/v1/config/set",
+                    Some(serde_json::json!({"path": path, "value": ""})),
+                )
+                .await?;
+                return Ok(CommandOutput::plain("set complete\n"));
+            }
             let (path, value) = set_path_and_value(&rest)
                 .ok_or("usage: set <path...> <value>")?;
             api_json(
@@ -2519,6 +2581,38 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             } else {
                 Ok(CommandOutput::plain(format!("{}\n", rows.join("\n"))))
             }
+        }
+        "blacklist" => {
+            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [] | ["list"] => {
+                    let v = api_json(cfg, "GET", "/v1/admin/blacklist", None).await?;
+                    let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                    Ok(CommandOutput::plain(render_blacklist(&entries)))
+                }
+                ["add", mac, reason @ ..] => {
+                    let mut body = serde_json::json!({"mac": mac});
+                    let reason = reason.join(" ");
+                    if !reason.trim().is_empty() {
+                        body["reason"] = serde_json::json!(reason);
+                    }
+                    let v = api_json(cfg, "POST", "/v1/admin/blacklist/add", Some(body)).await?;
+                    Ok(CommandOutput::plain(format!("blacklisted {}\n", v["entry"]["mac"].as_str().unwrap_or(mac))))
+                }
+                ["remove", mac] => {
+                    let v = api_json(cfg, "POST", "/v1/admin/blacklist/remove", Some(serde_json::json!({"mac": mac}))).await?;
+                    Ok(CommandOutput::plain(format!("removed {} (removed={})\n", mac, v["removed"])))
+                }
+                _ => Err("usage: blacklist [list] | blacklist add <mac> [reason] | blacklist remove <mac>".into()),
+            }
+        }
+        "kick" | "reauth" => {
+            let mac = rest.first().ok_or_else(|| format!("usage: {cmd} <mac>"))?;
+            if rest.len() != 1 {
+                return Err(format!("usage: {cmd} <mac>").into());
+            }
+            let path = if cmd == "kick" { "/v1/admin/client/kick" } else { "/v1/admin/client/reauth" };
+            let _ = api_json(cfg, "POST", path, Some(serde_json::json!({"mac": mac}))).await?;
+            Ok(CommandOutput::plain(format!("{} {}\n", cmd, mac)))
         }
         "health" | "snapshot" | "expire" | "get-field" | "get-pmk" | "set-field" => {
             let (method, path, body) = match cmd {
@@ -3882,5 +3976,33 @@ mod api_key_generate_cli_tests {
         let ctx = CompletionContext::default();
         let (line, _) = complete_line("set api-key mcp key-g", &ctx);
         assert_eq!(line, "set api-key mcp key-generate ");
+    }
+}
+
+
+#[cfg(test)]
+mod blacklist_cli_tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_kick_and_reauth_are_resolved_and_completed() {
+        let args: Vec<String> = ["set", "blacklist", "AA:BB:CC:DD:EE:FF", "reason", "lost"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "blacklist", "AA:BB:CC:DD:EE:FF", "reason", "lost"]);
+        let args: Vec<String> = ["delete", "blacklist", "aa:bb:cc:dd:ee:ff"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_command_tokens(&args).unwrap(), args);
+        for cmd in ["blacklist", "kick", "reauth"] {
+            let args: Vec<String> = [cmd, "02:00:00:00:00:01"].iter().map(|s| s.to_string()).collect();
+            assert_eq!(resolve_command_tokens(&args).unwrap()[0], cmd);
+        }
+        let ctx = CompletionContext::from_text(
+            "site \"lab\" {\n}\nblacklist \"aa:bb:cc:dd:ee:ff\" {\n    reason \"lost\"\n}\n",
+        );
+        let (line, _) = complete_line("set blacklist aa:bb:cc:dd:ee:ff r", &ctx);
+        assert_eq!(line, "set blacklist aa:bb:cc:dd:ee:ff reason ");
+        let (line, _) = complete_line("show configuration bl", &ctx);
+        assert_eq!(line, "show configuration blacklist ");
     }
 }

@@ -124,6 +124,19 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    for (mac, entry) in &fleet.blacklist {
+        if crate::ha::parse_mac(mac).is_err() {
+            return Err(format!("blacklist '{mac}': invalid MAC"));
+        }
+        if let Some(reason) = &entry.reason {
+            if reason.trim().is_empty() {
+                return Err(format!("blacklist '{mac}': reason must not be empty"));
+            }
+            if reason.chars().count() > 256 {
+                return Err(format!("blacklist '{mac}': reason too long"));
+            }
+        }
+    }
     let mut mdns_macs: HashSet<String> = HashSet::new();
     for (name, d) in &fleet.mdns_devices {
         if name.trim().is_empty() {
@@ -1018,6 +1031,41 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
         return Err("empty path".into());
     };
     match first {
+        "blacklist" => {
+            if segs.len() < 2 || segs.len() > 3 {
+                return Err("usage: set blacklist <mac> [reason <text>]".into());
+            }
+            let parsed = crate::ha::parse_mac(&segs[1])
+                .map_err(|e| format!("blacklist '{}': {e}", segs[1]))?;
+            let mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]);
+            let node = if let Some(existing) = doc.nodes_mut().iter_mut().find(|n| {
+                n.name().value() == "blacklist"
+                    && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false)
+            }) {
+                existing
+            } else {
+                let mut n = new_kdl_node("blacklist");
+                n.push(KdlEntry::new(KdlValue::from(mac.as_str())));
+                doc.nodes_mut().push(n);
+                doc.nodes_mut().last_mut().unwrap()
+            };
+            if segs.len() == 2 {
+                return Ok(());
+            }
+            if segs[2] != "reason" {
+                return Err(format!("blacklist: unknown property '{}'", segs[2]));
+            }
+            let reason = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+            if reason.is_empty() {
+                if let Some(children) = node.children_mut().as_mut() {
+                    children.nodes_mut().retain(|n| n.name().value() != "reason");
+                }
+            } else {
+                set_kdl_property(node, "reason", &reason)?;
+            }
+            Ok(())
+        }
         "site" => {
             if segs.len() != 2 {
                 return Err("usage: set site <property> <value>".into());
@@ -1474,6 +1522,34 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
         return Err("empty path".into());
     };
     match first {
+        "blacklist" => {
+            if segs.len() < 2 || segs.len() > 3 {
+                return Err("usage: delete blacklist <mac> [reason]".into());
+            }
+            let parsed = crate::ha::parse_mac(&segs[1])
+                .map_err(|e| format!("blacklist '{}': {e}", segs[1]))?;
+            let mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]);
+            if segs.len() == 3 {
+                if segs[2] != "reason" {
+                    return Err(format!("blacklist: unknown property '{}'", segs[2]));
+                }
+                let node = doc.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "blacklist"
+                        && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false)
+                }).ok_or_else(|| format!("blacklist '{mac}' not found"))?;
+                return remove_kdl_property(node, "reason");
+            }
+            let before = doc.nodes().len();
+            doc.nodes_mut().retain(|n| {
+                !(n.name().value() == "blacklist"
+                    && kdl_node_ident(n).map(|id| id.eq_ignore_ascii_case(&mac)).unwrap_or(false))
+            });
+            if doc.nodes().len() == before {
+                return Err(format!("blacklist '{mac}' not found"));
+            }
+            Ok(())
+        }
         "site" => {
             if segs.len() < 2 {
                 return Err("usage: delete site <property> [<value>]".into());
@@ -2032,6 +2108,25 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                     }
                 }
             }
+            "blacklist" => {
+                let Some(ident) = kdl_node_ident(node) else { continue };
+                let reason = node.children().and_then(|cs| {
+                    cs.nodes().iter().find(|n| n.name().value() == "reason")
+                        .and_then(|n| n.get(0))
+                        .map(kdl_value_set_repr)
+                });
+                if let Some(reason) = reason {
+                    out.push_str(&set_command_line(
+                        &["blacklist".to_string(), ident, "reason".to_string()],
+                        &reason,
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "set blacklist {}\n",
+                        quote_set_token(&ident),
+                    ));
+                }
+            }
             "syslog" => {
                 if let Some(cs) = node.children() {
                     for c in cs.nodes() { emit_set_leaf(&mut out, &["syslog".to_string()], c)?; }
@@ -2392,6 +2487,43 @@ impl ConfigManager {
         let active = self.active_text();
         let candidate = self.candidate_text();
         Ok(compare_texts_redacted(active.as_deref(), candidate.as_deref()))
+    }
+
+    /// Apply an immediate blacklist add/remove to the active configuration
+    /// and commit it, preserving any pending candidate edits. Used by the
+    /// admin API and UI blacklist actions so the permanent blacklist lives
+    /// in fleet.kdl rather than only in runtime state.
+    pub fn update_active_blacklist(
+        &self,
+        mac: &str,
+        reason: Option<&str>,
+        remove: bool,
+        actor: &str,
+    ) -> Result<(), String> {
+        let active = self.active_text().ok_or("no active configuration")?;
+        let edit = |text: &str| -> Result<String, String> {
+            if remove {
+                match delete_config_path(text, &format!("blacklist.{mac}")) {
+                    Ok(t) => Ok(t),
+                    Err(e) if e.contains("not found") => Ok(text.to_string()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                set_config_path(text, &format!("blacklist.{mac}.reason"), reason.unwrap_or(""))
+            }
+        };
+        let updated = edit(&active)?;
+        let _ = parse_fleet_text(&updated)?;
+        let pending = self.candidate_text();
+        let pending_updated = match &pending {
+            Some(cand) => Some(edit(cand)?),
+            None => None,
+        };
+        self.commit_with_deadline(&updated, actor, Some("blacklist update"), None)?;
+        if let Some(cand) = pending_updated {
+            *self.candidate.lock().unwrap() = Some(cand);
+        }
+        Ok(())
     }
 
     pub fn check_candidate(&self) -> Result<FleetConfig, String> {
@@ -4044,5 +4176,37 @@ mod redact_tests {
         assert!(!diff.contains("new-secret"), "{diff}");
         assert!(diff.contains("ssid \"new\""), "{diff}");
         assert!(diff.contains("key \"***\""), "{diff}");
+    }
+}
+
+
+#[cfg(test)]
+mod blacklist_config_tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_paths_set_delete_render_and_validate() {
+        let base = "site \"lab\" {\n}\n";
+        let text = set_config_path(base, "blacklist.AA:BB:CC:DD:EE:FF.reason", "lost phone").unwrap();
+        assert!(text.contains("blacklist aa:bb:cc:dd:ee:ff"), "{text}");
+        assert!(text.contains("reason \"lost phone\""), "{text}");
+        let fleet = fleet::parse_kdl(&text).unwrap();
+        validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.blacklist["aa:bb:cc:dd:ee:ff"].reason.as_deref(), Some("lost phone"));
+        let cmds = render_set_commands(&text).unwrap();
+        assert!(cmds.contains("set blacklist aa:bb:cc:dd:ee:ff reason \"lost phone\""), "{cmds}");
+        let bare = set_config_path(base, "blacklist.aa:bb:cc:dd:ee:ff", "").unwrap();
+        assert!(bare.contains("blacklist aa:bb:cc:dd:ee:ff"), "{bare}");
+        let cmds = render_set_commands(&bare).unwrap();
+        assert!(cmds.contains("set blacklist aa:bb:cc:dd:ee:ff"), "{cmds}");
+        let deleted = delete_config_path(&text, "blacklist.aa:bb:cc:dd:ee:ff").unwrap();
+        assert!(!deleted.contains("aa:bb:cc:dd:ee:ff"), "{deleted}");
+        let bad = set_config_path(base, "blacklist.not-a-mac.reason", "x").unwrap_err();
+        assert!(bad.contains("blacklist"), "{bad}");
+        // Validation rejects an overlong reason and malformed MAC.
+        let too_long = "x".repeat(257);
+        let bad_text = format!("{base}blacklist \"aa:bb:cc:dd:ee:ff\" {{\n    reason \"{too_long}\"\n}}\n");
+        let fleet = fleet::parse_kdl(&bad_text).unwrap();
+        assert!(validate_fleet(&fleet).unwrap_err().contains("reason too long"));
     }
 }

@@ -31,6 +31,9 @@ pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "rs", "ra", "rs_count",
     "eap_auth_at", "auth_method", "auth_at_ms",
     "first_ipv4", "first_ipv6",
+    // Set by kick/reauth/blacklist so the client leaves the active user table
+    // immediately; cleared when a fresh association resets session telemetry.
+    "session_reset",
 ];
 
 /// Markers of a *complete* handshake per phase. On re-association a
@@ -294,6 +297,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     }
     let mut rows = Vec::new();
     for (mac, f) in fields {
+        // Kick/reauth/blacklist mark the session withdrawn so the client
+        // disappears from the active table immediately, until it associates
+        // again (which clears session_reset in reset_session_telemetry).
+        if f.get("session_reset").map(|v| !v.is_null()).unwrap_or(false) {
+            continue;
+        }
         let activity = activities.get(&mac).map(|a| a.activity_ms()).unwrap_or(0);
         if at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
             continue;
@@ -780,6 +789,16 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
 
 const MAX_BLACKLIST_ENTRIES: usize = 1024;
 
+/// Mark the client withdrawn from the active user table until it associates
+/// again. The marker is cleared by reset_session_telemetry on new_assoc.
+fn mark_client_withdrawn(store: &StateStore, mac: &str, at_ms: u64) {
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "session_reset".into() },
+        serde_json::json!(at_ms),
+        None,
+    );
+}
+
 pub(crate) fn blacklist_client(
     store: &StateStore,
     mac: &str,
@@ -805,6 +824,7 @@ pub(crate) fn blacklist_client(
     });
     store.set_local(key, value, None);
     invalidate_client_sessions(store, &mac, at_ms);
+    mark_client_withdrawn(store, &mac, at_ms);
     Ok(BlacklistEntry {
         mac,
         reason,
@@ -863,13 +883,64 @@ pub(crate) fn queue_client_action(
 pub(crate) fn kick_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
     let mac = normalize_mac(mac)?;
     invalidate_client_sessions(store, &mac, at_ms);
+    mark_client_withdrawn(store, &mac, at_ms);
     queue_client_action(store, &mac, "kick", by, at_ms)
 }
 
 pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms: u64) -> Result<(), String> {
     let mac = normalize_mac(mac)?;
     invalidate_client_sessions(store, &mac, at_ms);
+    mark_client_withdrawn(store, &mac, at_ms);
     queue_client_action(store, &mac, "reauth", by, at_ms)
+}
+
+/// Reconcile the operator blacklist state with the declarative `blacklist`
+/// section in fleet.kdl. Config entries are authoritative: entries removed
+/// from config are unblacklisted, new entries are enforced immediately, and
+/// existing entries are kept (preserving their added_at metadata) while their
+/// reason/added_by are refreshed from config.
+pub(crate) fn sync_config_blacklist(
+    store: &StateStore,
+    desired: &HashMap<String, Option<String>>,
+    at_ms: u64,
+) -> Result<(), String> {
+    let existing = blacklist_entries(store, at_ms);
+    for entry in existing {
+        if !desired.contains_key(&entry.mac) {
+            let _ = unblacklist_client(store, &entry.mac, at_ms);
+        }
+    }
+    for (mac, reason) in desired {
+        let key = blacklist_key(mac);
+        let current = store.get(&key, at_ms).filter(|v| !v.is_null());
+        if let Some(value) = current {
+            let current_reason = value.get("reason").and_then(|v| v.as_str()).map(String::from);
+            if current_reason.as_deref() != reason.as_deref() {
+                let added_at = value
+                    .get("added_at_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(at_ms);
+                let added_by = value
+                    .get("added_by")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("config");
+                store.set_local(
+                    key,
+                    serde_json::json!({
+                        "mac": mac,
+                        "reason": reason,
+                        "added_by": added_by,
+                        "added_at_ms": added_at,
+                    }),
+                    None,
+                );
+            }
+            mark_client_withdrawn(store, mac, at_ms);
+        } else {
+            blacklist_client(store, mac, reason.as_deref(), "config", at_ms)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serde_json::Value> {
@@ -1530,5 +1601,80 @@ mod tests {
             version: crate::Version { timestamp_ms: ts_ms, controller_id: "t".into(), seq: 1 },
             expires_at_ms: None,
         });
+    }
+}
+
+
+#[cfg(test)]
+mod session_withdrawal_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn seed_active(store: &StateStore, mac: &str, now: u64) {
+        for (field, value) in [
+            ("ap", json!("ap1")),
+            ("ssid", json!("lab")),
+            ("ipv4", json!("10.0.0.5")),
+            ("last_seen", json!(now)),
+            ("tk", json!({"tk": "aa", "kck_verified": true, "at_ms": now})),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: field.into() },
+                value,
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn kick_reauth_and_blacklist_hide_client_until_new_association() {
+        for action in ["kick", "reauth", "blacklist"] {
+            let store = StateStore::new("controller0");
+            let now = crate::now_ms();
+            let mac = "02:00:00:00:00:a1";
+            seed_active(&store, mac, now);
+            assert_eq!(build_users(&store, now).len(), 1, "{action}: seeded row");
+            match action {
+                "kick" => kick_client(&store, mac, "tester", now).unwrap(),
+                "reauth" => force_reauth_client(&store, mac, "tester", now).unwrap(),
+                _ => { blacklist_client(&store, mac, Some("test"), "tester", now).unwrap(); }
+            }
+            assert!(build_users(&store, now).is_empty(), "{action}: row must disappear immediately");
+            // A fresh association clears the withdrawal marker.
+            reset_session_telemetry(&store, mac, now + 1000);
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: "ap".into() },
+                json!("ap2"),
+                None,
+            );
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: "last_seen".into() },
+                json!(now + 1000),
+                None,
+            );
+            let rows = build_users(&store, now + 1000);
+            assert!(rows.iter().any(|r| r.mac == mac), "{action}: row must return after reassociation");
+        }
+    }
+
+    #[test]
+    fn config_blacklist_syncs_and_removes_entries() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:b1";
+        let mut desired = HashMap::new();
+        desired.insert(mac.to_string(), Some("stolen".to_string()));
+        sync_config_blacklist(&store, &desired, now).unwrap();
+        let entry = blacklist_entry_for(&store, mac, now).unwrap();
+        assert_eq!(entry.reason.as_deref(), Some("stolen"));
+        assert_eq!(entry.added_by.as_deref(), Some("config"));
+        assert!(is_client_blacklisted(&store, mac, now));
+        // Reapplying config keeps the entry and its timestamp.
+        let added_at = entry.added_at_ms;
+        sync_config_blacklist(&store, &desired, now + 1000).unwrap();
+        assert_eq!(blacklist_entry_for(&store, mac, now + 1000).unwrap().added_at_ms, added_at);
+        // Removing it from config removes the runtime blacklist.
+        sync_config_blacklist(&store, &HashMap::new(), now + 2000).unwrap();
+        assert!(!is_client_blacklisted(&store, mac, now + 2000));
     }
 }

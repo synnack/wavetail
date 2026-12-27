@@ -206,6 +206,7 @@ fn client_relevant_key(key: &StateKey) -> bool {
                     | "rs" | "ra" | "rs_count"
                     | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
                     | "last_disconnect" | "disconnect_count" | "fast_reconnects"
+                    | "session_reset"
                     | "oui_vendor" | "mac_randomized" | "dhcp_fingerprint" | "dhcpv6_fingerprint" | "mdns_fingerprint"
                 )
         }

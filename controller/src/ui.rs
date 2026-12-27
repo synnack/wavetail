@@ -43,10 +43,25 @@ impl<'a> UiBackend<'a> {
                         .map(|_| serde_json::json!({"ok": true})),
                     "reauth" => crate::users::force_reauth_client(store, mac, "ui", at)
                         .map(|_| serde_json::json!({"ok": true})),
-                    "blacklist" => crate::users::blacklist_client(store, mac, reason, "ui", at)
-                        .map(|entry| serde_json::json!({"ok": true, "entry": entry})),
-                    "unblacklist" => crate::users::unblacklist_client(store, mac, at)
-                        .map(|removed| serde_json::json!({"ok": true, "removed": removed})),
+                    "blacklist" => {
+                        if let UiBackend::Local { config, .. } = self {
+                            if config.active_text().is_some() {
+                                config.update_active_blacklist(mac, reason, false, "ui")?;
+                            }
+                        }
+                        crate::users::blacklist_client(store, mac, reason, "ui", at)
+                            .map(|entry| serde_json::json!({"ok": true, "entry": entry}))
+                    }
+                    "unblacklist" => {
+                        let existed = crate::users::is_client_blacklisted(store, mac, at);
+                        if let UiBackend::Local { config, .. } = self {
+                            if config.active_text().is_some() {
+                                config.update_active_blacklist(mac, None, true, "ui")?;
+                            }
+                        }
+                        crate::users::unblacklist_client(store, mac, at)
+                            .map(|removed| serde_json::json!({"ok": true, "removed": removed || existed}))
+                    }
                     _ => Err("unknown client action".into()),
                 }
             }
@@ -1809,11 +1824,26 @@ ap "ap1" {
     #[tokio::test]
     async fn sta_blacklist_kick_and_reauth_routes_update_state() {
         let (mgr, _dir) = manager("blacklist-ui");
-        let store = Arc::new(StateStore::new("controller0"));
+        let store = mgr.store.clone();
         let backend = UiBackend::Local { store: &store, config: &mgr };
         let mac = "02:00:00:00:00:71";
+        // Seed an active client row; blacklisting must remove it immediately.
+        for (field, value) in [
+            ("ap", serde_json::json!("ap1")),
+            ("ipv4", serde_json::json!("10.0.0.71")),
+            ("last_seen", serde_json::json!(crate::now_ms())),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: field.into() },
+                value,
+                None,
+            );
+        }
+        assert!(crate::users::build_users(&store, crate::now_ms()).iter().any(|u| u.mac == mac));
         let r = route_ui(&backend, "POST", &format!("/v1/ui/sta/{mac}/blacklist"), br#"{"reason":"lost"}"#).await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        assert!(mgr.active_text().unwrap().contains("02:00:00:00:00:71"), "{}", mgr.active_text().unwrap());
+        assert!(crate::users::build_users(&store, crate::now_ms()).iter().all(|u| u.mac != mac));
         let list = json(&route_ui(&backend, "GET", "/v1/ui/blacklist", b"").await);
         assert_eq!(list["entries"][0]["mac"], mac);
         assert_eq!(list["entries"][0]["reason"], "lost");
@@ -1837,6 +1867,7 @@ ap "ap1" {
 
         let r = route_ui(&backend, "DELETE", &format!("/v1/ui/sta/{mac}/blacklist"), b"{}").await;
         assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        assert!(!mgr.active_text().unwrap().contains("02:00:00:00:00:71"), "{}", mgr.active_text().unwrap());
         let list = json(&route_ui(&backend, "GET", "/v1/ui/blacklist", b"").await);
         assert!(list["entries"].as_array().unwrap().is_empty());
         let bad = route_ui(&backend, "POST", "/v1/ui/sta/not-a-mac/blacklist", b"{}").await;
