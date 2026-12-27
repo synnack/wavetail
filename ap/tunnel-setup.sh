@@ -466,6 +466,32 @@ l2tun_dev() {
     local dev="$1" mode="$2" key="$3" vni="$4" ctl1="$5" ctl2="$6"
     local srcmac mac1 mac2 line
     ip link show "$dev" >/dev/null 2>&1 || ip link add "$dev" type l2tun || return 1
+    if [ "$PROTECTION" != none ]; then
+        # Older modules transmit straight to Ethernet. Never enable that
+        # path or a stock tunnel while encryption is requested.
+        [ -w "/sys/class/net/$dev/protection" ] || return 1
+        if [ "$(cat "/sys/class/net/$dev/protection")" != "$PROTECTION" ]; then
+            ip link set "$dev" down || return 1
+            echo "$PROTECTION" > "/sys/class/net/$dev/protection" || return 1
+        fi
+        [ "$(cat "/sys/class/net/$dev/protection")" = "$PROTECTION" ] || return 1
+        echo eth0 > "/sys/class/net/$dev/lower" || return 1
+        local slot=0 ctl src peer active
+        for ctl in "$ctl1" "$ctl2"; do
+            [ -n "$ctl" ] || continue
+            src=$(detect_underlay_ip "$ctl")
+            [ -n "$src" ] || return 1
+            peer="/sys/class/net/$dev/peer$slot"
+            active=$((1 - slot))
+            if grep -Fq "dstip=$ctl" "$peer"; then
+                active=$(sed -n 's/^active=\([01]\) .*/\1/p' "$peer")
+            fi
+            echo "mode=$mode active=$active srcip=$src dstip=$ctl key=$key vni=$vni" > "$peer" || return 1
+            slot=$((slot+1))
+        done
+        ip link set "$dev" up
+        return $?
+    fi
     echo eth0 > "/sys/class/net/$dev/lower" 2>/dev/null || return 1
     srcmac=$(cat /sys/class/net/eth0/address)
     mac1=$(neigh_mac "$ctl1")
@@ -511,8 +537,166 @@ l2tun_dev() {
     return 0
 }
 
+# Agent supplies validated peer records over a private descriptor.
+ipsec_config() {
+    local ctl secret src apts ctlts i=0 req
+    echo "connections {"
+    while read -r ctl secret; do
+        src=$(detect_underlay_ip "$ctl")
+        [ -n "$src" ] || return 1
+        case "$src" in *:*) apts="[$src]/128" ;; *) apts="$src/32" ;; esac
+        case "$ctl" in *:*) ctlts="[$ctl]/128" ;; *) ctlts="$ctl/32" ;; esac
+        # These reqids identify the two permitted SAs for this l2tun slot.
+        req=$((18000 + 2 * i))
+        cat <<CONF
+  ctl-$i {
+    version = 2
+    local_addrs = $src
+    remote_addrs = $ctl
+    proposals = aes128gcm16-prfsha256-modp2048
+    mobike = no
+    keyingtries = 0
+    dpd_delay = 20s
+    local {
+      auth = psk
+      id = $src
+    }
+    remote {
+      auth = psk
+      id = $ctl
+    }
+    children {
+      gre-$i {
+        local_ts = $apts[47]
+        remote_ts = $ctlts[47]
+        reqid = $req
+        mode = transport
+        esp_proposals = aes128gcm16
+        start_action = start
+        dpd_action = restart
+        close_action = start
+      }
+      vxlan-$i {
+        local_ts = $apts[udp/4789]
+        remote_ts = $ctlts[udp]
+        reqid = $((req+1))
+        mode = transport
+        esp_proposals = aes128gcm16
+        start_action = start
+        dpd_action = restart
+        close_action = start
+      }
+    }
+  }
+CONF
+        printf '  ike-%s {\n    id-1 = %s\n    secret = 0x%s\n  }\n' "$i" "$ctl" "$secret" >> "$secrets" || return 1
+        i=$((i+1))
+    done
+    [ "$i" -gt 0 ] || return 1
+    echo "}"
+    echo "secrets {"
+    cat "$secrets" || return 1
+    echo "}"
+}
+
+wg_key=/etc/wireguard/wifictl.key
+ipsec_file=/etc/swanctl/conf.d/wifictl.conf
+case "$1" in
+    wg-pubkey)
+        umask 077
+        mkdir -p /etc/wireguard || exit 1
+        if [ ! -f "$wg_key" ]; then
+            wg genkey > "$wg_key.tmp" && mv "$wg_key.tmp" "$wg_key" || exit 1
+        fi
+        exec wg pubkey < "$wg_key"
+        ;;
+    wireguard-config)
+        umask 077
+        tmp=$(mktemp /var/run/wifictl-wg.XXXXXX) || exit 1
+        trap 'rm -f "$tmp"' EXIT
+        {
+            echo '[Interface]'
+            printf 'PrivateKey = '
+            cat "$wg_key" || exit 1
+            echo 'ListenPort = 51820'
+            while read -r ctl key; do
+                case "$ctl" in
+                    *:*) endpoint="[$ctl]:51820"; bits=128 ;;
+                    *) endpoint="$ctl:51820"; bits=32 ;;
+                esac
+                echo '[Peer]'
+                echo "PublicKey = $key"
+                echo "AllowedIPs = $ctl/$bits"
+                echo "Endpoint = $endpoint"
+                echo 'PersistentKeepalive = 25'
+            done
+        } > "$tmp" || exit 1
+        # l2tun consumes only authenticated GRE/VXLAN at PRE_ROUTING.
+        # A WG peer must not be able to access local services or forward IP.
+        nft -f - <<'NFT' || exit 1
+add table inet wifictl_transport
+delete table inet wifictl_transport
+add table inet wifictl_transport
+add chain inet wifictl_transport input { type filter hook input priority -5; }
+add chain inet wifictl_transport forward { type filter hook forward priority -5; }
+add rule inet wifictl_transport input iifname "wifictl-wg" counter drop
+add rule inet wifictl_transport forward iifname "wifictl-wg" counter drop
+NFT
+        ip link show wifictl-wg >/dev/null 2>&1 || ip link add wifictl-wg type wireguard || exit 1
+        wg syncconf wifictl-wg "$tmp" || exit 1
+        mtu=$(cat /sys/class/net/eth0/mtu) || exit 1
+        overhead=60
+        while read -r key value; do
+            [ "$key" = "AllowedIPs" ] || continue
+            case "$value" in *:*) overhead=80 ;; esac
+        done < "$tmp"
+        ip link set wifictl-wg mtu "$((mtu - overhead))" up || exit 1
+        exit 0
+        ;;
+    ipsec-config)
+        umask 077
+        mkdir -p /etc/swanctl/conf.d /var/ipsec /var/swanctl || exit 1
+        tmp=$(mktemp /var/run/wifictl-ipsec.XXXXXX) || exit 1
+        secrets="$tmp.secrets"
+        trap 'rm -f "$tmp" "$secrets"' EXIT
+        ipsec_config > "$tmp" || exit 1
+        exec </dev/null
+        if ! cmp -s "$tmp" "$ipsec_file"; then
+            install_tmp=$(mktemp /etc/swanctl/conf.d/.wifictl.XXXXXX) || exit 1
+            cat "$tmp" > "$install_tmp" && mv "$install_tmp" "$ipsec_file" || { rm -f "$install_tmp"; exit 1; }
+            /etc/init.d/swanctl restart || exit 1
+        elif ! swanctl --stats >/dev/null 2>&1; then
+            /etc/init.d/swanctl start || exit 1
+        elif swanctl --list-conns 2>/dev/null | grep -q '^ctl-0:'; then
+            exit 0
+        fi
+        tries=0
+        until swanctl --stats >/dev/null 2>&1; do
+            [ "$tries" -lt 5 ] || exit 1
+            tries=$((tries+1))
+            sleep 1
+        done
+        swanctl --load-all --noprompt >/dev/null 2>&1 || exit 1
+        exit 0
+        ;;
+    transport-off)
+        if [ -f "$ipsec_file" ]; then
+            mkdir -p /var/ipsec /var/swanctl || exit 1
+            /etc/init.d/swanctl stop || exit 1
+            rm -f "$ipsec_file" || exit 1
+        fi
+        if [ -d /sys/class/net/wifictl-wg ]; then
+            ip link del wifictl-wg || exit 1
+        fi
+        if nft list table inet wifictl_transport >/dev/null 2>&1; then
+            nft delete table inet wifictl_transport || exit 1
+        fi
+        exit 0
+        ;;
+esac
+
 MYIP=$(detect_ip)
-[ -n "$MYIP" ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
+[ -n "$MYIP" ] || [ "$1" = teardown ] || { echo "tunnel-setup: cannot detect IP" >&2; exit 1; }
 
 case "$1" in
     teardown)
@@ -520,13 +704,19 @@ case "$1" in
             echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
             echo none > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+        failed=0
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
             [ -e "$d" ] || continue
-            ip link del "$(basename "$d")" 2>/dev/null || true
+            [ "${d##*/}" = gre0 ] && continue
+            ip link set "${d##*/}" down 2>/dev/null || true
+            ip link del "${d##*/}" 2>/dev/null || failed=1
         done
+        [ "$failed" = 0 ] || exit 1
         ;;
     multi)
         CTL1="${2:-}"; CTL2="${3:-}"
+        PROTECTION="${4:-none}"
+        case "$PROTECTION" in none|ipsec|wireguard) ;; *) exit 1 ;; esac
         [ -n "$CTL1" ] || { echo "tunnel-setup: multi requires controller IP" >&2; exit 1; }
         UNDERLAY_IP=$(detect_underlay_ip "$CTL1")
         [ -n "$UNDERLAY_IP" ] || UNDERLAY_IP="$MYIP"
@@ -567,7 +757,7 @@ case "$1" in
                 [ -e "$d" ] || continue
                 name=$(basename "$d")
                 [ "$name" = "gre0" ] && continue
-                ip link del "$name" 2>/dev/null || true
+                ip link del "$name" 2>/dev/null || [ "$PROTECTION" = none ] || exit 1
             done
         fi
 
@@ -585,6 +775,7 @@ case "$1" in
                         ip link set "l2tun${vid}" up
                         bridge_port_vlan "l2tun${vid}" "$vid"
                     else
+                        [ "$PROTECTION" = none ] || exit 1
                         ip link show "$dev" >/dev/null 2>&1 || \
                             ip link add "$dev" mtu 1500 type vxlan id "$vni" local "$UNDERLAY_IP" dstport 4789 nolearning
                         ip link set "$dev" up
@@ -605,6 +796,7 @@ case "$1" in
                         ip link set "l2tun${vid}" up
                         bridge_port_vlan "l2tun${vid}" "$vid"
                     else
+                        [ "$PROTECTION" = none ] || exit 1
                         ip link show "$dev" >/dev/null 2>&1 || \
                             ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                         ip link set "$dev" mtu 1500 2>/dev/null || true
@@ -626,6 +818,7 @@ case "$1" in
                         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
                             echo "l2tun${vid}" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
                     else
+                        [ "$PROTECTION" = none ] || exit 1
                         ip link show "$dev" >/dev/null 2>&1 || \
                             ip link add "$dev" type gretap local "$UNDERLAY_IP" remote "$CTL1" ikey "$vid" okey "$vid"
                         ip link set "$dev" mtu 9000 2>/dev/null || true
@@ -815,65 +1008,6 @@ case "$1" in
         ip link del vxlan100 2>/dev/null
         disable_unknown_unicast_flood
         disable_tunnel_learning
-        ;;
-    ipsec-config)
-        # Write the strongSwan transport-mode config for the underlay link
-        # to both controllers. This is wifictl's job (the AP role only
-        # installs the strongSwan package): the AP address is detected from
-        # the live route to the controllers, controller addresses come from
-        # the agent config.
-        CTL1="${2:-}"; CTL2="${3:-}"
-        if [ -z "$CTL1" ] || [ -z "$CTL2" ]; then
-            echo "ipsec-config requires two controller addresses" >&2
-            exit 1
-        fi
-        AP_ADDR=$(detect_underlay_ip "$CTL1")
-        [ -n "$AP_ADDR" ] || { echo "ipsec-config: cannot determine AP underlay address" >&2; exit 1; }
-        mkdir -p /etc/swanctl/conf.d
-        tmp=/etc/swanctl/conf.d/.wifictl.conf.tmp
-        {
-            echo "connections {"
-            i=0
-            for ctl in "$CTL1" "$CTL2"; do
-                case "$AP_ADDR" in *:*) apts="[$AP_ADDR]/128" ;; *) apts="$AP_ADDR/32" ;; esac
-                case "$ctl" in *:*) ctlts="[$ctl]/128" ;; *) ctlts="$ctl/32" ;; esac
-                cat <<CONF
-  ctl-$i {
-    version = 2
-    local_addrs = $AP_ADDR
-    remote_addrs = $ctl
-    proposals = aes128gcm16-prfsha256-modp2048
-    local { auth = psk }
-    remote { auth = psk }
-    children {
-      vxlan-$i {
-        local_ts = $apts
-        remote_ts = $ctlts
-        mode = transport
-        esp_proposals = aes128gcm16
-        start_action = start
-        dpd_action = restart
-      }
-    }
-  }
-CONF
-                i=$((i+1))
-            done
-            echo "}"
-            echo "secrets {"
-            echo "  ike-0 {"
-            echo "    id-1 = %any"
-            echo '    secret = "wifictl-ipsec-psk"'
-            echo "  }"
-            echo "  ike-1 {"
-            echo "    id-1 = %any"
-            echo '    secret = "wifictl-ipsec-psk"'
-            echo "  }"
-            echo "}"
-        } > "$tmp" || exit 1
-        mv "$tmp" /etc/swanctl/conf.d/wifictl.conf
-        chmod 640 /etc/swanctl/conf.d/wifictl.conf
-        chown root:root /etc/swanctl/conf.d/wifictl.conf 2>/dev/null || true
         ;;
     *)
         echo "usage: $0 {teardown|vxlan|ipsec|ipsec-config|gre-raw-crypted|gre-decrypted|local-breakout} ..." >&2

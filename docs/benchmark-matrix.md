@@ -80,3 +80,31 @@ IPsec off (plain underlay); `wifictl-controller` on controller0/controller1 and
   replay drops).
 - 2G DOWN remains radio-limited; run-to-run variance on this shared lab radio
   was ~10–20%, especially on 2G.
+
+## l2tun protected transports (IPsec / WireGuard)
+
+Same four-STA, two-radio workload, controller0 single-controller datapath, four
+STAs hashed to controller0. IPsec uses AES-128-GCM transport mode with per-AP
+PSKs; WireGuard uses UDP/51820 with per-controller keys exchanged over the AP's
+mTLS control connection. Capture checks confirmed zero plain GRE/VXLAN packets
+on the AP↔controller underlay and ESP or WireGuard packets throughout each
+run. Rates are Mbit/s (`sum_received`, UP = STA→controller0, DOWN = controller0→STA).
+
+| Protection | Mode | UP agg | DOWN agg |
+|---|---|---:|---:|
+| IPsec | vxlan | 268.6 | 198.5 |
+| IPsec | greplain (gre-decrypted) | 265.1 | 191.6 |
+| IPsec | gre (gre-raw-crypted / split-MAC) | 320.1 | 330.6 |
+| WireGuard | vxlan | 271.6 | 253.9 |
+| WireGuard | greplain (gre-decrypted) | 296.2 | 323.5 |
+| WireGuard | gre (gre-raw-crypted / split-MAC) | 320.0 | 350.4 |
+
+- Both transports preserve the l2tun source-MAC peer hash and BFD failover.
+  Local-breakout stays on br-lan and is not tunnel-encrypted.
+- Protected VXLAN and GRE packets are sent through the selected peer and
+  dropped if the authenticated transport is unavailable; there is no plaintext
+  fallback. IPsec uses separate GRE and VXLAN selectors so management, BFD and
+  IKE traffic stay outside the tunnel selectors.
+- WireGuard MTU is derived from the underlay MTU minus the outer IP/UDP
+  overhead; the protected path segments VXLAN GRO before bridge delivery.
+- 2G DOWN remains radio-limited; run-to-run variance was ~10–20%.

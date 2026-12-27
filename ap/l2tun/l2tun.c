@@ -21,6 +21,7 @@
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
+#include <linux/if_vlan.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/udp.h>
@@ -36,6 +37,9 @@
 #include <net/checksum.h>
 #include <net/gso.h>
 #include <net/gre.h>
+#include <net/route.h>
+#include <net/ip6_route.h>
+#include <net/xfrm.h>
 #include <linux/in.h>
 #include <linux/rculist.h>
 #include <linux/netfilter.h>
@@ -47,10 +51,14 @@
 #define L2TUN_GRE_PROTO  htons(ETH_P_TEB)
 #define L2TUN_GRE_KEY    htons(0x2000)
 
+enum l2tun_protection { L2TUN_PLAIN, L2TUN_IPSEC, L2TUN_WG };
+static const char *const protection_names[] = { "none", "ipsec", "wireguard" };
+
 struct l2tun_peer {
 	u8 active;
 	u8 mode;
 	u8 ip_ver;
+	u8 slot;
 	u8 src_mac[ETH_ALEN];
 	u8 dst_mac[ETH_ALEN];
 	u8 src_ip[16];
@@ -65,6 +73,7 @@ struct l2tun_priv {
 	struct net_device *lower;
 	struct net_device *decap;
 	struct net_device *inject;
+	enum l2tun_protection protection;
 	struct l2tun_peer peer[2];
 	struct list_head list;
 };
@@ -96,6 +105,8 @@ static rx_handler_result_t l2tun_rx_handler(struct sk_buff **pskb)
 
 	if (!l2tun || !netif_running(l2tun))
 		return RX_HANDLER_PASS;
+	if (READ_ONCE(((struct l2tun_priv *)netdev_priv(l2tun))->protection))
+		return RX_HANDLER_PASS;
 
 	skb->dev = l2tun;
 	dev_sw_netstats_rx_add(l2tun, skb->len);
@@ -106,7 +117,11 @@ static rx_handler_result_t l2tun_rx_handler(struct sk_buff **pskb)
 static ssize_t lower_show(struct device *d, struct device_attribute *attr, char *buf)
 {
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
-	return sysfs_emit(buf, "%s\n", priv->lower ? priv->lower->name : "");
+	ssize_t ret;
+	spin_lock_bh(&priv->lock);
+	ret = sysfs_emit(buf, "%s\n", priv->lower ? priv->lower->name : "");
+	spin_unlock_bh(&priv->lock);
+	return ret;
 }
 
 static ssize_t lower_store(struct device *d, struct device_attribute *attr,
@@ -136,10 +151,43 @@ static ssize_t lower_store(struct device *d, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(lower);
 
+/* Set before bringing the port up. BFD peer updates must never change this. */
+static ssize_t protection_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
+
+	return sysfs_emit(buf, "%s\n", protection_names[READ_ONCE(priv->protection)]);
+}
+
+static ssize_t protection_store(struct device *d, struct device_attribute *attr,
+				const char *buf, size_t len)
+{
+	struct net_device *dev = l2tun_dev_from_attr(d);
+	struct l2tun_priv *priv = netdev_priv(dev);
+	int mode = sysfs_match_string(protection_names, buf);
+
+	if (mode < 0)
+		return mode;
+	if (!rtnl_trylock())
+		return -EBUSY;
+	if ((netif_running(dev) && priv->protection != mode) || (mode && priv->decap)) {
+		rtnl_unlock();
+		return -EBUSY;
+	}
+	WRITE_ONCE(priv->protection, mode);
+	rtnl_unlock();
+	return len;
+}
+static DEVICE_ATTR_RW(protection);
+
 static ssize_t inject_show(struct device *d, struct device_attribute *attr, char *buf)
 {
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
-	return sysfs_emit(buf, "%s\n", priv->inject ? priv->inject->name : "");
+	ssize_t ret;
+	spin_lock_bh(&priv->lock);
+	ret = sysfs_emit(buf, "%s\n", priv->inject ? priv->inject->name : "");
+	spin_unlock_bh(&priv->lock);
+	return ret;
 }
 
 static ssize_t inject_store(struct device *d, struct device_attribute *attr,
@@ -177,7 +225,12 @@ static DEVICE_ATTR_RW(inject);
 static ssize_t decap_show(struct device *d, struct device_attribute *attr, char *buf)
 {
 	struct l2tun_priv *priv = netdev_priv(l2tun_dev_from_attr(d));
-	return sysfs_emit(buf, "%s\n", priv->decap ? priv->decap->name : "");
+	ssize_t ret;
+	if (!rtnl_trylock())
+		return -EBUSY;
+	ret = sysfs_emit(buf, "%s\n", priv->decap ? priv->decap->name : "");
+	rtnl_unlock();
+	return ret;
 }
 
 static ssize_t decap_store(struct device *d, struct device_attribute *attr,
@@ -199,13 +252,19 @@ static ssize_t decap_store(struct device *d, struct device_attribute *attr,
 			dev_put(new);
 			return -EINVAL;
 		}
-		if (priv->decap == new) {
-			dev_put(new);
-			return len;
-		}
 	}
-	rtnl_lock();
+	if (!rtnl_trylock()) {
+		if (new)
+			dev_put(new);
+		return -EBUSY;
+	}
 	if (new) {
+		if (priv->protection || priv->decap == new) {
+			ret = priv->protection ? -EPERM : len;
+			rtnl_unlock();
+			dev_put(new);
+			return ret;
+		}
 		ret = netdev_rx_handler_register(new, l2tun_rx_handler, dev);
 		if (ret) {
 			rtnl_unlock();
@@ -294,16 +353,27 @@ static int l2tun_parse_peer(struct l2tun_peer *p, char *buf)
 	return 0;
 }
 
+static bool l2tun_peer_matches(const struct l2tun_peer *p, u8 mode, u32 key, u32 vni);
+
 static ssize_t peer_store_common(struct device *d, int idx,
 				 const char *buf, size_t len)
 {
 	struct net_device *dev = l2tun_dev_from_attr(d);
 	struct l2tun_priv *priv = netdev_priv(dev);
 	struct l2tun_peer p;
+	struct l2tun_priv *other;
 	char *copy;
 	unsigned long flags;
 	int ret;
 
+	/* Change just the live bit, never reconstruct a peer from a diagnostic
+	 * dump (which omits its source address and L2 template). */
+	if (sysfs_streq(buf, "active=0") || sysfs_streq(buf, "active=1")) {
+		spin_lock_irqsave(&priv->lock, flags);
+		priv->peer[idx].active = buf[7] == '1';
+		spin_unlock_irqrestore(&priv->lock, flags);
+		return len;
+	}
 	copy = kstrndup(buf, len, GFP_KERNEL);
 	if (!copy)
 		return -ENOMEM;
@@ -311,9 +381,20 @@ static ssize_t peer_store_common(struct device *d, int idx,
 	kfree(copy);
 	if (ret)
 		return ret;
+	p.slot = idx;
+	mutex_lock(&l2tun_devs_lock);
+	list_for_each_entry(other, &l2tun_devs, list) {
+		if (other != priv &&
+		    (l2tun_peer_matches(&other->peer[0], p.mode, p.key, p.vni) ||
+		     l2tun_peer_matches(&other->peer[1], p.mode, p.key, p.vni))) {
+			mutex_unlock(&l2tun_devs_lock);
+			return -EEXIST;
+		}
+	}
 	spin_lock_irqsave(&priv->lock, flags);
 	priv->peer[idx] = p;
 	spin_unlock_irqrestore(&priv->lock, flags);
+	mutex_unlock(&l2tun_devs_lock);
 	return len;
 }
 
@@ -364,6 +445,7 @@ static DEVICE_ATTR(peer1, 0644, peer1_show, peer1_store);
 
 static struct attribute *l2tun_attrs[] = {
 	&dev_attr_lower.attr,
+	&dev_attr_protection.attr,
 	&dev_attr_inject.attr,
 	&dev_attr_decap.attr,
 	&dev_attr_peer0.attr,
@@ -386,7 +468,53 @@ static bool l2tun_peer_matches(const struct l2tun_peer *p, u8 mode,
 	return false;
 }
 
-static struct net_device *l2tun_find_dev(u8 mode, u32 key, u32 vni)
+static bool l2tun_wg_dev(const struct net_device *dev)
+{
+	return dev && dev->rtnl_link_ops &&
+		!strcmp(dev->rtnl_link_ops->kind, "wireguard") &&
+		!strcmp(dev->name, "wifictl-wg");
+}
+
+static bool l2tun_esp(const struct xfrm_state *x, const struct l2tun_peer *p, bool rx)
+{
+	size_t len = p->ip_ver == 6 ? 16 : 4;
+
+	return x && x->id.proto == IPPROTO_ESP &&
+		x->props.mode == XFRM_MODE_TRANSPORT && x->aead &&
+		!strcmp(x->aead->alg_name, "rfc4106(gcm(aes))") &&
+		x->props.family == (p->ip_ver == 6 ? AF_INET6 : AF_INET) &&
+		x->props.reqid == 18000 + 2 * p->slot + (p->mode == L2TUN_MODE_VXLAN) &&
+		!memcmp(&x->props.saddr, rx ? p->dst_ip : p->src_ip, len) &&
+		!memcmp(&x->id.daddr, rx ? p->src_ip : p->dst_ip, len);
+}
+
+static bool l2tun_endpoint_matches(const struct l2tun_peer *p, const struct sk_buff *skb)
+{
+	if (skb->protocol == htons(ETH_P_IPV6))
+		return p->ip_ver == 6 &&
+			!memcmp(p->dst_ip, &ipv6_hdr(skb)->saddr, 16) &&
+			!memcmp(p->src_ip, &ipv6_hdr(skb)->daddr, 16);
+	return p->ip_ver == 4 &&
+		!memcmp(p->dst_ip, &ip_hdr(skb)->saddr, 4) &&
+		!memcmp(p->src_ip, &ip_hdr(skb)->daddr, 4);
+}
+
+/* PRE_ROUTING runs again after transport ESP decapsulation. The normal
+ * INPUT policy check is still ahead of us, so enforce it here as well. */
+static bool l2tun_authenticated(struct sk_buff *skb, enum l2tun_protection protection,
+				 const struct l2tun_peer *p)
+{
+	if (protection == L2TUN_WG)
+		return l2tun_wg_dev(skb->dev);
+	if (protection != L2TUN_IPSEC || !secpath_exists(skb) ||
+	    skb_sec_path(skb)->len != 1 || !l2tun_esp(xfrm_input_state(skb), p, true))
+		return false;
+	return skb->protocol == htons(ETH_P_IPV6) ?
+		xfrm6_policy_check(NULL, XFRM_POLICY_IN, skb) :
+		xfrm4_policy_check(NULL, XFRM_POLICY_IN, skb);
+}
+
+static struct net_device *l2tun_find_dev(struct sk_buff *skb, u8 mode, u32 key, u32 vni)
 {
 	struct l2tun_priv *priv;
 	struct net_device *found = NULL;
@@ -394,14 +522,30 @@ static struct net_device *l2tun_find_dev(u8 mode, u32 key, u32 vni)
 	rcu_read_lock();
 	list_for_each_entry_rcu(priv, &l2tun_devs, list) {
 		unsigned long flags;
-		bool match = false;
+		bool match = false, endpoint = false;
+		struct l2tun_peer peer;
+		enum l2tun_protection protection = READ_ONCE(priv->protection);
+		int i;
 
 		spin_lock_irqsave(&priv->lock, flags);
-		if (l2tun_peer_matches(&priv->peer[0], mode, key, vni) ||
-		    l2tun_peer_matches(&priv->peer[1], mode, key, vni))
+		for (i = 0; i < ARRAY_SIZE(priv->peer); i++) {
+			if (!l2tun_peer_matches(&priv->peer[i], mode, key, vni))
+				continue;
 			match = true;
+			/* BFD selects TX only. A peer can still have downlink
+			 * traffic in flight during a handover. */
+			if (l2tun_endpoint_matches(&priv->peer[i], skb)) {
+				peer = priv->peer[i];
+				endpoint = true;
+			}
+		}
 		spin_unlock_irqrestore(&priv->lock, flags);
 		if (match) {
+			if (!netif_running(priv->dev) ||
+			    (protection && (!endpoint || !l2tun_authenticated(skb, protection, &peer)))) {
+				found = ERR_PTR(-EACCES);
+				break;
+			}
 			found = priv->dev;
 			dev_hold(found);
 			break;
@@ -438,6 +582,17 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
 	struct net_device *dev = priv->dev;
 	struct net_device *inject;
 	unsigned long flags;
+
+	if (READ_ONCE(priv->protection)) {
+		skb_scrub_packet(skb, true);
+		__vlan_hwaccel_clear_tag(skb);
+		skb_clear_hash(skb);
+		if (!skb_is_gso(skb)) {
+			skb->ip_summed = CHECKSUM_NONE;
+			skb->csum_level = 0;
+			skb_reset_transport_header(skb);
+		}
+	}
 
 	/* UDP GRO on the outer VXLAN socket can aggregate several complete
 	 * tunnel packets into a frag_list. The head skb has its outer headers
@@ -557,13 +712,8 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
 				    skb->len, skb_shinfo(skb)->gso_size,
 				    skb_shinfo(skb)->gso_type, ntohs(skb->protocol),
 				    IS_ERR(segs) ? PTR_ERR(segs) : 0);
-		if (skb_linearize(skb)) {
-			kfree_skb(skb);
-			return;
-		}
-		skb_shinfo(skb)->gso_size = 0;
-		skb_shinfo(skb)->gso_segs = 0;
-		skb_shinfo(skb)->gso_type = 0;
+		kfree_skb(skb);
+		return;
 	}
 	l2tun_deliver_skb(dev, skb);
 }
@@ -592,7 +742,9 @@ static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
 			key = get_unaligned_be32(skb->data + l3_len + sizeof(*gh));
 			ghlen += 4;
 		}
-		dev = l2tun_find_dev(L2TUN_MODE_GRE, key, 0);
+		dev = l2tun_find_dev(skb, L2TUN_MODE_GRE, key, 0);
+		if (IS_ERR(dev))
+			return NF_DROP;
 		if (!dev)
 			return NF_ACCEPT;
 		if (!pskb_may_pull(skb, l3_len + ghlen + ETH_HLEN)) {
@@ -621,9 +773,20 @@ static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
 		if (!(vx[0] & 0x08))
 			return NF_ACCEPT;
 		vni = ((u32)vx[4] << 16) | ((u32)vx[5] << 8) | vx[6];
-		dev = l2tun_find_dev(L2TUN_MODE_VXLAN, 0, vni);
+		dev = l2tun_find_dev(skb, L2TUN_MODE_VXLAN, 0, vni);
+		if (IS_ERR(dev))
+			return NF_DROP;
 		if (!dev)
 			return NF_ACCEPT;
+		uh = (struct udphdr *)(skb->data + l3_len);
+		/* A generic outer UDP aggregate may contain multiple VNIs. */
+		if (READ_ONCE(((struct l2tun_priv *)netdev_priv(dev))->protection) &&
+		    (vx[0] != 0x08 || vx[1] || vx[2] || vx[3] || vx[7] ||
+		     (!skb_is_gso(skb) && ntohs(uh->len) != skb->len - l3_len) ||
+		     (skb->protocol == htons(ETH_P_IPV6) && !uh->check))) {
+			dev_put(dev);
+			return NF_DROP;
+		}
 		if (!pskb_may_pull(skb, l3_len + sizeof(*uh) + 8 + ETH_HLEN)) {
 			dev_put(dev);
 			return NF_ACCEPT;
@@ -717,7 +880,91 @@ static bool l2tun_select_peer(struct l2tun_priv *priv, const u8 *src_mac,
 	if (idx < 0)
 		return false;
 	*out = idx ? p1 : p0;
-	return out->mode && out->ip_ver && is_valid_ether_addr(out->dst_mac);
+	return out->mode && out->ip_ver &&
+		(READ_ONCE(priv->protection) || is_valid_ether_addr(out->dst_mac));
+}
+
+/* Protected packets use the same GRE/VXLAN template and peer selection, but
+ * never submit the Ethernet header to the physical NIC. No plain fallback
+ * during a rekey, lost policy, route change or WireGuard link deletion. */
+static void l2tun_protected_xmit(struct sk_buff *skb, struct net_device *dev,
+				  enum l2tun_protection protection, int l3_len,
+				  const struct l2tun_peer *p)
+{
+	struct net *net = dev_net(dev);
+	struct dst_entry *dst;
+	bool v6 = skb->protocol == htons(ETH_P_IPV6);
+	__be16 port = 0;
+
+	skb_reset_mac_header(skb);
+	skb_pull(skb, ETH_HLEN);
+	skb_scrub_packet(skb, true);
+	skb_orphan(skb);
+	skb_clear_hash(skb);
+	__vlan_hwaccel_clear_tag(skb);
+	skb_reset_network_header(skb);
+	skb_set_transport_header(skb, l3_len);
+	skb->encapsulation = 0;
+	skb->mac_len = 0;
+	memset(skb->cb, 0, sizeof(skb->cb));
+	if (protection == L2TUN_WG) {
+		struct net_device *wg = dev_get_by_name(net, "wifictl-wg");
+
+		if (!l2tun_wg_dev(wg) || !netif_running(wg) || skb->len > READ_ONCE(wg->mtu)) {
+			if (wg)
+				dev_put(wg);
+			goto drop;
+		}
+		skb->dev = wg;
+		dev_sw_netstats_tx_add(dev, 1, skb->len);
+		dev_queue_xmit(skb);
+		dev_put(wg);
+		return;
+	}
+	if (protection != L2TUN_IPSEC)
+		goto drop;
+	if ((v6 ? ipv6_hdr(skb)->nexthdr : ip_hdr(skb)->protocol) == IPPROTO_UDP)
+		port = htons(4789);
+	if (v6) {
+		struct flowi6 flow = {
+			.saddr = ipv6_hdr(skb)->saddr, .daddr = ipv6_hdr(skb)->daddr,
+			.flowi6_proto = ipv6_hdr(skb)->nexthdr,
+			.fl6_sport = port, .fl6_dport = port,
+		};
+		if (!port)
+			flow.fl6_gre_key = htonl(p->key);
+		dst = ip6_dst_lookup_flow(net, NULL, &flow, NULL);
+		if (IS_ERR(dst))
+			goto drop;
+	} else {
+		struct flowi4 flow = {
+			.saddr = ip_hdr(skb)->saddr, .daddr = ip_hdr(skb)->daddr,
+			.flowi4_proto = ip_hdr(skb)->protocol,
+			.fl4_sport = port, .fl4_dport = port,
+		};
+		struct rtable *rt;
+
+		if (!port)
+			flow.fl4_gre_key = htonl(p->key);
+		rt = ip_route_output_flow(net, &flow, NULL);
+		if (IS_ERR(rt))
+			goto drop;
+		dst = &rt->dst;
+	}
+	if (!l2tun_esp(dst->xfrm, p, false) || dst->error || dst->dev == dev) {
+		dst_release(dst);
+		goto drop;
+	}
+	skb_dst_set(skb, dst);
+	skb->dev = dst->dev;
+	dev_sw_netstats_tx_add(dev, 1, skb->len);
+	/* Hand the verified transform directly to XFRM. LOCAL_OUT runs on
+	 * the resulting ESP packet; no hook can reroute the plaintext. */
+	xfrm_output(NULL, skb);
+	return;
+drop:
+	dev_core_stats_tx_dropped_inc(dev);
+	dev_kfree_skb_any(skb);
 }
 
 static netdev_tx_t l2tun_xmit(struct sk_buff *skb, struct net_device *dev)
@@ -730,7 +977,7 @@ static netdev_tx_t l2tun_xmit(struct sk_buff *skb, struct net_device *dev)
 	struct ethhdr *eth;
 	unsigned long flags;
 
-	if (skb->len < ETH_HLEN)
+	if (!pskb_may_pull(skb, ETH_HLEN))
 		goto drop;
 	if (!l2tun_select_peer(priv, skb->data + ETH_ALEN, &p))
 		goto drop;
@@ -854,6 +1101,11 @@ static netdev_tx_t l2tun_xmit(struct sk_buff *skb, struct net_device *dev)
 	skb->queue_mapping = 0;
 	skb_reset_mac_header(skb);
 	skb_set_network_header(skb, ETH_HLEN);
+	if (READ_ONCE(priv->protection)) {
+		l2tun_protected_xmit(skb, dev, READ_ONCE(priv->protection), l3_len, &p);
+		dev_put(lower);
+		return NETDEV_TX_OK;
+	}
 	dev_sw_netstats_tx_add(dev, 1, skb->len);
 	dev_queue_xmit(skb);
 	dev_put(lower);
@@ -873,6 +1125,9 @@ static const struct net_device_ops l2tun_netdev_ops = {
 static void l2tun_setup(struct net_device *dev)
 {
 	ether_setup(dev);
+	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+	dev->netns_local = true;
+	dev->needs_free_netdev = true;
 	dev->netdev_ops = &l2tun_netdev_ops;
 	dev->flags |= IFF_NOARP;
 	dev->lltx = 1;
@@ -890,7 +1145,10 @@ static int l2tun_newlink(struct net *src_net, struct net_device *dev,
 	struct l2tun_priv *priv = netdev_priv(dev);
 	int ret;
 
+	if (!net_eq(dev_net(dev), &init_net))
+		return -EOPNOTSUPP;
 	priv->dev = dev;
+	spin_lock_init(&priv->lock);
 	INIT_LIST_HEAD(&priv->list);
 	ret = register_netdevice(dev);
 	if (ret)

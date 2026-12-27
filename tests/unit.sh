@@ -3,6 +3,14 @@
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
+echo "== Protected AP tunnel peer and configuration tests =="
+(
+  tmp=$(mktemp /tmp/opencode/wifictl-transport.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  cc -Wall -Wextra -Werror -Iap/agent/src -o "$tmp" ap/agent/tests/transport_peer_test.c
+  "$tmp"
+  sh tests/ap-transport.sh
+)
 echo "== Agent local breakout proxy packet tests =="
 lb_tmp="/tmp/opencode/wifictl-lb-proxy-test.$$"
 trap 'rm -f "$lb_tmp"' EXIT

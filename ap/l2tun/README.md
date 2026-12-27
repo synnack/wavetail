@@ -32,6 +32,12 @@ Key properties:
 - Optional `decap` netdev: registers an `rx_handler` on an existing
   gretap/vxlan netdev and reinjects decapsulated frames as RX on the l2tun
   netdev (kept as a fallback for older tunnel setups).
+- Optional `protection` (`none`, `ipsec`, `wireguard`): protected GRE/VXLAN
+  packets use the same peer template and source-MAC hash, but are routed
+  through the selected authenticated transport (ESP transport mode or
+  `wifictl-wg`) and fail closed if it is unavailable. Inbound frames are
+  accepted only from the peer endpoint and authenticated transport; protected
+  VXLAN GRO is segmented before bridge delivery.
 
 The lab configuration is via per-netdev sysfs attributes (`lower`, `inject`,
 `decap`, `peer0`, `peer1`). This is deliberately small for prototyping; the

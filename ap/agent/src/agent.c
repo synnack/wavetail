@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/wait.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -32,6 +33,7 @@
 #include <openssl/x509v3.h>
 #include <json-c/json.h>
 #include "client_policy.h"
+#include "transport_peer.h"
 #include <net/if.h>
 #include <netinet/ether.h>
 #include <netpacket/packet.h>
@@ -544,6 +546,8 @@ static const char *agent_ap_name(void)
 	return host[0] ? host : "unknown";
 }
 static char g_active_tunnel_mode[32] = "local-breakout";
+static const char *g_protection = "none";
+static char g_transport_ip[2][INET6_ADDRSTRLEN];
 
 static const char *canonical_tunnel_mode(const char *mode)
 {
@@ -1209,6 +1213,10 @@ static void l2tun_update_peer_active(const char *ip, bool active)
 	while ((ent = readdir(d)) != NULL) {
 		if (strncmp(ent->d_name, "l2tun", 5) != 0)
 			continue;
+		char capability[320];
+		snprintf(capability, sizeof(capability), "/sys/class/net/%s/protection", ent->d_name);
+		if (access(capability, F_OK) != 0)
+			continue; /* legacy modules would replace the entire peer */
 		for (int idx = 0; idx < 2; idx++) {
 			char path[160], line[512];
 			snprintf(path, sizeof(path), "/sys/class/net/%s/peer%d", ent->d_name, idx);
@@ -1228,13 +1236,11 @@ static void l2tun_update_peer_active(const char *ip, bool active)
 			peer[n] = 0;
 			if (strcmp(peer, ip) != 0)
 				continue;
-			char *act = strstr(line, "active=");
-			if (!act) continue;
-			act[7] = active ? '1' : '0';
 			f = fopen(path, "w");
 			if (f) {
-				fputs(line, f);
-				fclose(f);
+				int written = fprintf(f, "active=%d\n", active ? 1 : 0);
+				if (fclose(f) || written < 0)
+					fprintf(stderr, "cannot update tunnel peer state for %s\n", ip);
 			}
 		}
 	}
@@ -1298,11 +1304,12 @@ static void bfd_force_rebalance(void)
 			if (changed) {
 				s->last_report_ms = 0;
 			}
-		} else if (s->effective_active) {
+		} else {
+			bool changed = s->effective_active;
 			s->effective_active = false;
 			s->stable_since_ms = 0;
 			l2tun_update_peer_active(ip, false);
-			s->last_report_ms = 0;
+			if (changed) s->last_report_ms = 0;
 		}
 	}
 }
@@ -1656,7 +1663,9 @@ static int tcp_connect_bounded(const char *host, const char *port)
 		fprintf(stderr, "tls resolve failed: %s\n", host);
 		return -1;
 	}
+	for (int pass = 0; pass < 2 && fd < 0; pass++)
 	for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
+		if (ai->ai_family != (pass ? AF_INET : AF_INET6)) continue;
 		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (sfd < 0) continue;
 		/* Small HTTPS header/body writes must not wait on Nagle +
@@ -2651,14 +2660,25 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	static char ip1[128], ip2[128];
 	controller_host_from_url(g_cfg.controllers[0], ip1, sizeof(ip1));
 	controller_host_from_url(g_cfg.controllers[1], ip2, sizeof(ip2));
+	if (strcmp(g_protection, "none")) {
+		/* The legacy direct tunnel commands do not implement protection. */
+		if (strcmp(mode, "multi") && strcmp(mode, "local-breakout"))
+			return -1;
+		if (!g_transport_ip[0][0]) return -1;
+		snprintf(ip1, sizeof(ip1), "%s", g_transport_ip[0]);
+		snprintf(ip2, sizeof(ip2), "%s", g_transport_ip[1]);
+	}
 
 	// Teardown only on a real mode change (destroys any existing tunnels);
 	// a periodic re-assert must be non-destructive.
-	if (teardown_first)
-		(void)system("/usr/sbin/tunnel-setup teardown");
+	if (teardown_first && system("/usr/sbin/tunnel-setup teardown") != 0)
+		return -1;
 
 	if (strcmp(mode, "multi") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi %s %s", ip1, ip2);
+		if (strspn(ip1, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_") != strlen(ip1) ||
+		    strspn(ip2, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_") != strlen(ip2))
+			return -1;
+		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi '%s' '%s' %s", ip1, ip2, g_protection);
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "local-breakout") == 0) {
 		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local-breakout");
@@ -2674,7 +2694,8 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 		if (system(cmd) != 0) return -1;
 	}
 
-	snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
+	if (mode != g_active_tunnel_mode)
+		snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
 	if (teardown_first) {
 		pthread_mutex_lock(&g_bfd_lock);
 		bfd_force_rebalance();
@@ -2689,41 +2710,139 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 	return 0;
 }
 
-/// Start or stop IPsec for the underlay link to the controllers.
-/// This is independent of the tunnel mode: IPsec encrypts the physical
-/// link, the tunnel mode describes what the SSID does with client traffic.
-static int g_active_ipsec = -1; // -1 = unknown
-
-static void apply_ipsec(bool enabled)
+static bool transport_peer_matches(const char *url, const char *ip)
 {
-	if (g_active_ipsec == (int)enabled)
-		return; // no change
-	char cmd[512];
-	if (enabled) {
-		// wifictl owns the swanctl config (the AP role only installs
-		// the strongSwan package): generate transport-mode config for
-		// the underlay link to both controllers, then start swanctl.
-		static char ip1[128], ip2[128];
-		ip1[0] = ip2[0] = 0;
-		if (g_cfg.controller_count > 0)
-			controller_host_from_url(g_cfg.controllers[0], ip1, sizeof(ip1));
-		if (g_cfg.controller_count > 1)
-			controller_host_from_url(g_cfg.controllers[1], ip2, sizeof(ip2));
-		if (!ip2[0])
-			snprintf(ip2, sizeof(ip2), "%s", ip1);
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup ipsec-config %s %s", ip1, ip2);
-		(void)system(cmd);
-		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl start");
-		(void)system(cmd);
-	} else {
-		snprintf(cmd, sizeof(cmd), "/etc/init.d/swanctl stop");
-		(void)system(cmd);
-		snprintf(cmd, sizeof(cmd), "ip xfrm policy flush; ip xfrm state flush; "
-			 "rm -f /etc/swanctl/conf.d/wifictl.conf");
-		(void)system(cmd);
+	char host[128], port[16] = "7444";
+	struct addrinfo hints = {0}, *res = NULL;
+	unsigned char addr[16];
+	controller_host_from_url(url, host, sizeof(host));
+	if (!host[0]) return false;
+	if (inet_pton(AF_INET, host, addr) == 1)
+		return inet_pton(AF_INET, ip, addr) == 1;
+	if (inet_pton(AF_INET6, host, addr) == 1)
+		return inet_pton(AF_INET6, ip, addr) == 1;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, port, &hints, &res) != 0 || !res)
+		return false;
+	bool match = false;
+	for (struct addrinfo *ai = res; ai && !match; ai = ai->ai_next) {
+		if (ai->ai_family == AF_INET)
+			match = inet_pton(AF_INET, ip, addr) == 1 &&
+				!memcmp(addr, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, 4);
+		else if (ai->ai_family == AF_INET6)
+			match = inet_pton(AF_INET6, ip, addr) == 1 &&
+				!memcmp(addr, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, 16);
 	}
-	g_active_ipsec = (int)enabled;
-	fprintf(stderr, "ipsec underlay: %s\n", enabled ? "enabled" : "disabled");
+	freeaddrinfo(res);
+	return match;
+}
+
+static struct {
+	char ip[INET6_ADDRSTRLEN], key[65];
+} transport_cache[2];
+
+/* Exchange secrets only on the controller's authenticated agent connection.
+ * The controller never sees our WG private key. Pass credentials to the
+ * helper on an unlinked descriptor, outside argv, logs and desired state. */
+static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
+{
+	char req[128] = "{\"mode\":\"ipsec\"}";
+	if (wg) {
+		char key[64] = "";
+		FILE *pub = popen("/usr/sbin/tunnel-setup wg-pubkey", "r");
+		if (!pub) return -1;
+		bool ok = fgets(key, sizeof(key), pub) != NULL;
+		key[strcspn(key, "\r\n")] = 0;
+		if (pclose(pub) || !ok || strlen(key) != 44) return -1;
+		snprintf(req, sizeof(req), "{\"mode\":\"wireguard\",\"public_key\":\"%s\"}", key);
+	}
+	char path[] = "/var/run/wifictl-peer.XXXXXX";
+	int fd = mkostemp(path, O_CLOEXEC);
+	if (fd < 0) return -1;
+	if (unlink(path)) { close(fd); return -1; }
+	int n = 0, rc = -1;
+	for (int i = 0; i < g_cfg.controller_count && n < 2; i++) {
+		char *body = https_request(g_cfg.controllers[i], "POST", "/v1/agent/transport",
+					   req, strlen(req), g_cfg.cert, g_cfg.key, g_cfg.ca, NULL);
+		if (body) {
+			json_object *reply = json_tokener_parse(body);
+			OPENSSL_cleanse(body, strlen(body));
+			free(body);
+			if (!reply) goto out;
+			const char *ip = json_get_string(reply, "endpoint");
+			const char *key = json_get_string(reply, wg ? "public_key" : "psk");
+			if (!transport_peer_valid(ip, key, wg) ||
+			    !transport_peer_matches(g_cfg.controllers[i], ip)) {
+				json_object_put(reply);
+				goto out;
+			}
+			snprintf(transport_cache[i].ip, INET6_ADDRSTRLEN, "%s", ip);
+			snprintf(transport_cache[i].key, sizeof(transport_cache[i].key), "%s", key);
+			json_object_put(reply);
+		}
+		/* Preserve established peer slots across a missed HTTPS poll. */
+		if (!transport_cache[i].ip[0]) continue;
+		if (i && (!strcmp(transport_cache[i].ip, transport_cache[0].ip) ||
+			  !strcmp(transport_cache[i].key, transport_cache[0].key)))
+			goto out;
+		if (dprintf(fd, "%s %s\n", transport_cache[i].ip, transport_cache[i].key) < 0)
+			goto out;
+		snprintf(addresses[n++], INET6_ADDRSTRLEN, "%s", transport_cache[i].ip);
+	}
+	if (!n || lseek(fd, 0, SEEK_SET) < 0) goto out;
+	pid_t child = fork();
+	if (!child) {
+		if (dup2(fd, STDIN_FILENO) < 0) _exit(126);
+		execl("/usr/sbin/tunnel-setup", "tunnel-setup",
+		      wg ? "wireguard-config" : "ipsec-config", (char *)NULL);
+		_exit(127);
+	}
+	if (child > 0) {
+		int status;
+		pid_t pid;
+		do { pid = waitpid(child, &status, 0); } while (pid < 0 && errno == EINTR);
+		if (pid == child && WIFEXITED(status)) rc = WEXITSTATUS(status);
+	}
+out:
+	close(fd);
+	return rc;
+}
+
+static int apply_transport(json_object *root)
+{
+	static bool configured;
+	json_object *a = NULL, *b = NULL;
+	if (!json_object_object_get_ex(root, "ap_ipsec", &a) || !json_object_is_type(a, json_type_boolean))
+		return -1;
+	bool ipsec = json_object_get_boolean(a);
+	bool have_wg = json_object_object_get_ex(root, "ap_wireguard", &b) &&
+		       json_object_is_type(b, json_type_boolean);
+	if (!have_wg && (ipsec || !strcmp(g_protection, "wireguard")))
+		return -1;
+	bool wg = have_wg && json_object_get_boolean(b);
+	const char *next = wg ? "wireguard" : ipsec ? "ipsec" : "none";
+	bool change = !configured || strcmp(next, g_protection);
+	if (change || (wg && ipsec)) {
+		OPENSSL_cleanse(transport_cache, sizeof(transport_cache));
+		configured = false;
+		g_profile_checked = false;
+		g_active_tunnel_mode[0] = 0;
+		if (system("/usr/sbin/tunnel-setup teardown") || (wg && ipsec))
+			return -1;
+		if (system("/usr/sbin/tunnel-setup transport-off"))
+			return -1;
+	}
+	char peers[2][INET6_ADDRSTRLEN] = {{0}};
+	if ((wg || ipsec) && transport_exchange(wg, peers))
+		return -1;
+	if (memcmp(g_transport_ip, peers, sizeof(peers)))
+		g_profile_checked = false;
+	memcpy(g_transport_ip, peers, sizeof(peers));
+	g_protection = next;
+	configured = true;
+	if (change) fprintf(stderr, "tunnel protection: %s\n", next);
+	return 0;
 }
 
 /// Apply one generic UCI setting from desired state ("section.option"=value).
@@ -5266,6 +5385,20 @@ static void poll_desired(void)
 			continue;
 		}
 		uint64_t hash = desired_profile_hash(body);
+		if (g_cfg.apply_profile) {
+			json_object *desired = json_tokener_parse(body);
+			if (!desired || apply_transport(desired)) {
+				fprintf(stderr, "tunnel protection setup failed; will retry\n");
+				if (desired) {
+					run_blacklist(desired);
+					run_client_actions(desired);
+				}
+				json_object_put(desired);
+				free(body);
+				return;
+			}
+			json_object_put(desired);
+		}
 		if (g_profile_checked && hash == g_last_profile_hash) {
 			/* Authorize actions ride every desired poll so a
 			 * controller-side M3 completion reaches the AP fast
@@ -5407,14 +5540,7 @@ static void poll_desired(void)
 				best_rank = r;
 				snprintf(mode, sizeof(mode), "%s", rank_names[r]);
 			}
-			json_object *ipsec_obj = NULL;
-			if (json_object_object_get_ex(root, "ap_ipsec", &ipsec_obj))
-				apply_ipsec(json_object_get_boolean(ipsec_obj));
 		}
-		// ap_ipsec is a per-AP global: encrypt the underlay link
-		json_object *ipsec_obj = NULL;
-		if (json_object_object_get_ex(root, "ap_ipsec", &ipsec_obj))
-			apply_ipsec(json_object_get_boolean(ipsec_obj));
 		// Generic extra UCI settings from desired state
 		json_object *uarr = NULL;
 		if (json_object_object_get_ex(root, "uci", &uarr) &&

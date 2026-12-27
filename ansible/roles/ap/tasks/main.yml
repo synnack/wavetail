@@ -132,6 +132,13 @@
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
 
+- name: Install AP WireGuard support
+  ansible.builtin.raw: |
+    set -e
+    for p in kmod-wireguard wireguard-tools nftables-json; do
+      apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
+    done
+
 - name: Ensure AP strongSwan packages are installed
   ansible.builtin.raw: |
     set -e
