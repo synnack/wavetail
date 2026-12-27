@@ -2110,10 +2110,11 @@ async function locateStaPoll() {
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
       const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';
-      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m' + coarseNote + ' — open Floorplan to see it');
+      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m' + coarseNote);
       const fp = floors.find(f=>f.floor===r.fix.floor);
       if (fp && currentFloor === r.fix.floor) drawFloor(fp);
       else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
+      else goto('/floorplan/' + encodeURIComponent(r.fix.floor));
     } else {
       status('locating… ' + (r.observed || 0) + ' beacon observations — waiting for AP report');
       setTimeout(locateStaPoll, 3000);

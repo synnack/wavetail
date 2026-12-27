@@ -129,6 +129,7 @@ eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:2.34}), "Located
 eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:20, coarse:true}), "Located client 02:00:00:00:00:01 near serving AP on floor 1 (±20.0 m)");
 if (!src.includes("locateFocusFloor")) throw new Error("locateFocusFloor routing missing");
 if (!src.includes("serving AP location")) throw new Error("coarse locate fallback missing");
+if (!src.includes("goto('/floorplan/' + encodeURIComponent(r.fix.floor))")) throw new Error("locate auto-floorplan navigation missing");
 console.log("locateNoteText tests OK");
 '
 echo "== UI chart gap-splitting (pathWithGaps) =="
