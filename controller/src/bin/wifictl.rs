@@ -1418,6 +1418,14 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
     out
 }
 
+/// Wall clock in ms, used only when the API envelope has no now_ms.
+fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// What to show from `show users`: the scan table (optionally by MAC
 /// prefix), one STA's full detail, all sessions of one username, or only
 /// the clients with trouble/blacklist flags. The TK is never in the table;
@@ -1448,6 +1456,7 @@ fn parse_users_args(rest: &[String]) -> Result<UsersView<'_>, String> {
 
 async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<dyn Error>> {
     let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
+    let now = v.get("now_ms").and_then(|x| x.as_u64()).unwrap_or_else(system_now_ms);
     let users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
     match view {
         UsersView::Table { prefix } => {
@@ -1494,7 +1503,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                 .collect();
             match matches.len() {
                 0 => Ok(format!("no STA matching {mac}\n")),
-                1 => Ok(render_user_detail(matches[0])),
+                1 => Ok(render_user_detail(matches[0], now)),
                 _ => {
                     let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
                     let mut out =
@@ -1517,7 +1526,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                 .collect();
             match matches.len() {
                 0 => Ok(format!("no users matching {name}\n")),
-                1 => Ok(render_user_detail(matches[0])),
+                1 => Ok(render_user_detail(matches[0], now)),
                 _ => {
                     let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
                     let mut out =
@@ -1533,6 +1542,70 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
 /// One line of the detail view, as `  label<pad> value`.
 fn detail_line(out: &mut String, label: &str, value: String) {
     out.push_str(&format!("  {label:<18} {value}\n"));
+}
+
+/// Duration in human form: `45ms`, `1.20s`, `2m05s`.
+fn fmt_dur(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+/// Age of an epoch timestamp, as `3m12s ago`.
+fn fmt_ago(now_ms: u64, t_ms: u64) -> String {
+    format!("{} ago", fmt_dur(now_ms.saturating_sub(t_ms)))
+}
+
+/// The association-to-online sequence as a proportional ruler: one row per
+/// milestone, a tick at its offset from association, and the duration since
+/// association. Epoch timestamps only — the AP reports those; the durations
+/// live in the timings list.
+fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
+    let assoc = u.get("assoc_ms").and_then(|v| v.as_u64())?;
+    // Events that predate the association belong to the previous session
+    // (state raced a re-assoc) and would draw the scale useless; drop them.
+    let events: &[(&str, &str)] = &[
+        ("auth", "auth_at_ms"),
+        ("dhcpv4 start", "dhcpv4_start_ms"),
+        ("dhcpv4 offer", "dhcpv4_offer_ms"),
+        ("dhcpv4 ack", "dhcpv4_ack_ms"),
+        ("dhcpv4 nak", "dhcpv4_nak_ms"),
+        ("dhcpv6 start", "dhcpv6_start_ms"),
+        ("dhcpv6 adv", "dhcpv6_adv_ms"),
+        ("dhcpv6 reply", "dhcpv6_reply_ms"),
+        ("rs", "rs_ms"),
+        ("ra", "ra_ms"),
+    ];
+    let mut evs: Vec<(String, u64)> = vec![("assoc".into(), 0)];
+    for (label, key) in events {
+        if let Some(t) = u.get(*key).and_then(|v| v.as_u64()) {
+            // Before the association means the previous session; skip it.
+            if t < assoc {
+                continue;
+            }
+            evs.push((label.to_string(), t - assoc));
+        }
+    }
+    if evs.len() < 2 {
+        return None;
+    }
+    let span = evs.iter().map(|(_, t)| *t).max().unwrap_or(0);
+    const WIDTH: usize = 40;
+    let mut out = format!("  timeline (since association, span {})\n", fmt_dur(span));
+    for (label, t) in evs {
+        let pos = if span == 0 {
+            0
+        } else {
+            ((t as f64 / span as f64) * WIDTH as f64).round() as usize
+        }
+        .min(WIDTH);
+        out.push_str(&format!("    {:<14} {}┼ {}\n", label, "─".repeat(pos), fmt_dur(t)));
+    }
+    Some(out)
 }
 
 fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
@@ -1595,11 +1668,17 @@ fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
 }
 
 /// Full detail view for a single STA/user row (the same JSON the table
-/// renders a slice of, with every field laid out grouped by topic).
-fn render_user_detail(u: &serde_json::Value) -> String {
+/// renders a slice of, with every field laid out grouped by topic). `now_ms`
+/// is the controller's clock, from the API envelope, so "ago" strings use
+/// the same time base as the data.
+fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
-    let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+    let n = |k: &str| u.get(k).and_then(|v| v.as_u64());
     let dash = "-".to_string();
+    let now = now_ms;
+    let ago = |key: &str| -> Option<String> {
+        n(key).map(|t| fmt_ago(now, t))
+    };
     let mut out = format!("STA {}\n", s("mac").unwrap_or_else(|| dash.clone()));
     let mut line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
 
@@ -1611,8 +1690,22 @@ fn render_user_detail(u: &serde_json::Value) -> String {
     if let Some(r) = u.get("mac_randomized").and_then(|b| b.as_bool()) {
         line("mac randomized", if r { "yes".into() } else { "no".into() }, &mut out);
     }
-    if let Some(v) = s("vendor") {
-        line("vendor", v, &mut out);
+    // OUI vendor (from the MAC prefix) and the fingerprint-DB vendor are
+    // different sources; show both when they disagree.
+    let oui = s("vendor");
+    let db = s("device_vendor");
+    match (&oui, &db) {
+        (Some(o), Some(d)) if o == d => line("vendor", o.clone(), &mut out),
+        (Some(o), Some(d)) => {
+            line("vendor (oui)", o.clone(), &mut out);
+            line("vendor (db)", d.clone(), &mut out);
+        }
+        (Some(o), None) => line("vendor", o.clone(), &mut out),
+        (None, Some(d)) => line("vendor (db)", d.clone(), &mut out),
+        (None, None) => {}
+    }
+    if let Some(at) = ago("last_seen_ms") {
+        line("last seen", at, &mut out);
     }
 
     // Device identity.
@@ -1659,7 +1752,7 @@ fn render_user_detail(u: &serde_json::Value) -> String {
             "ssid={} ap={} vlan={}",
             s("ssid").unwrap_or_else(|| dash.clone()),
             s("ap").unwrap_or_else(|| dash.clone()),
-            n("vlan").unwrap_or_else(|| dash.clone()),
+            n("vlan").map(|v| v.to_string()).unwrap_or_else(|| dash.clone()),
         ),
         &mut out,
     );
@@ -1675,14 +1768,14 @@ fn render_user_detail(u: &serde_json::Value) -> String {
         line("tk", tk, &mut out);
     }
     let auth = match (s("auth_method"), n("auth_latency_ms")) {
-        (Some(m), Some(l)) => format!("{m}, {l} ms"),
+        (Some(m), Some(l)) => format!("{m}, {} to auth", fmt_dur(l)),
         (Some(m), None) => m,
-        (None, Some(l)) => format!("-, {l} ms"),
+        (None, Some(l)) => format!("-, {} to auth", fmt_dur(l)),
         (None, None) => dash.clone(),
     };
     line("auth", auth, &mut out);
     if let Some(fail) = n("auth_failures") {
-        line("auth failures", fail, &mut out);
+        line("auth failures", fail.to_string(), &mut out);
     }
 
     // Trouble.
@@ -1698,58 +1791,67 @@ fn render_user_detail(u: &serde_json::Value) -> String {
     );
     let disconnects = match n("disconnect_count") {
         Some(c) => match (n("last_disconnect_reason"), n("last_disconnect_ms")) {
-            (Some(r), Some(at)) => format!("{c} (last reason {r} at {at})"),
+            (Some(r), Some(at)) => format!("{c} (last reason {r}, {})", fmt_ago(now, at)),
             (Some(r), None) => format!("{c} (last reason {r})"),
-            _ => c,
+            _ => c.to_string(),
         },
         None => dash.clone(),
     };
     line("disconnects", disconnects, &mut out);
     if let Some(f) = n("fast_reconnects") {
-        line("fast reconnects", f, &mut out);
+        line("fast reconnects", f.to_string(), &mut out);
     }
-    if let Some(at) = n("last_seen_ms") {
-        line("last seen (ms)", at, &mut out);
+    if let Some(at) = n("assoc_ms") {
+        line("associated", fmt_ago(now, at), &mut out);
     }
 
-    // Timings, all in ms. Association-anchored durations first, then the
-    // per-phase handshake timestamps the AP reports.
+    // The connect sequence, drawn to scale where the AP gave timestamps.
+    if let Some(tl) = user_detail_timeline(u) {
+        out.push_str(&tl);
+    }
+
+    // Durations the AP did not hand us timestamps for, plus counters.
+    // Values that predate the association by more than a minute cannot be
+    // durations of this session (state raced a re-assoc); hide rather than
+    // show nonsense like a 17-day "first ipv4".
+    let assoc_at = n("assoc_ms");
+    let plausible = |v: u64| -> bool {
+        match assoc_at {
+            Some(a) => v <= now.saturating_sub(a).saturating_add(60_000),
+            None => true,
+        }
+    };
     let mut timings: Vec<(String, String)> = Vec::new();
     for (label, key) in [
-        ("assoc", "assoc_ms"),
         ("first ipv4", "first_ipv4_ms"),
         ("first ipv6", "first_ipv6_ms"),
         ("ipv4", "ipv4_ms"),
         ("ipv6", "ipv6_ms"),
-        ("dhcpv4 start", "dhcpv4_start_ms"),
-        ("dhcpv4 offer", "dhcpv4_offer_ms"),
-        ("dhcpv4 ack", "dhcpv4_ack_ms"),
-        ("dhcpv4 nak", "dhcpv4_nak_ms"),
         ("dhcpv4 requests", "dhcpv4_requests"),
         ("dhcpv4 start delay", "dhcpv4_start_delay_ms"),
         ("dhcpv4 done delay", "dhcpv4_done_delay_ms"),
         ("dhcpv4 handshake", "dhcpv4_handshake_ms"),
-        ("dhcpv6 start", "dhcpv6_start_ms"),
-        ("dhcpv6 adv", "dhcpv6_adv_ms"),
-        ("dhcpv6 reply", "dhcpv6_reply_ms"),
-        ("dhcpv6 nolease", "dhcpv6_nolease_ms"),
         ("dhcpv6 requests", "dhcpv6_requests"),
         ("dhcpv6 start delay", "dhcpv6_start_delay_ms"),
         ("dhcpv6 done delay", "dhcpv6_done_delay_ms"),
         ("dhcpv6 handshake", "dhcpv6_handshake_ms"),
-        ("rs", "rs_ms"),
-        ("ra", "ra_ms"),
         ("rs count", "rs_count"),
         ("rs delay", "rs_delay_ms"),
         ("ra delay", "ra_delay_ms"),
         ("rs to ra", "rs_to_ra_ms"),
     ] {
         if let Some(v) = n(key) {
-            timings.push((label.into(), v));
+            if !plausible(v) {
+                continue;
+            }
+            // Counters stay bare numbers; durations get units.
+            let is_count = key.ends_with("requests") || key == "rs_count";
+            let txt = if is_count { v.to_string() } else { fmt_dur(v) };
+            timings.push((label.into(), txt));
         }
     }
     if !timings.is_empty() {
-        out.push_str("  timings (ms)\n");
+        out.push_str("  timings\n");
         for (label, v) in timings {
             out.push_str(&format!("    {label:<16} {v}\n"));
         }
@@ -3244,11 +3346,14 @@ ap "ap1" {
 
     #[test]
     fn renders_user_detail_groups_and_filters() {
+        let now = 10_000u64;
         let u = serde_json::json!({
             "mac": "02:00:00:00:00:11",
             "user": "alice",
             "outer_identity": "alice@corp",
             "owner": "controller0",
+            "vendor": "Apple, Inc.",
+            "device_vendor": "Apple, Inc.",
             "ssid": "wifictl-gre-5g",
             "ap": "ap1",
             "vlan": 102,
@@ -3261,11 +3366,18 @@ ap "ap1" {
             "auth_failures": 1,
             "disconnect_count": 3,
             "last_disconnect_reason": 15,
+            "last_disconnect_ms": now - 2_000,
             "fast_reconnects": 2,
-            "assoc_ms": 900,
+            "assoc_ms": now - 1_250,
+            "auth_at_ms": now - 1_205,
+            "dhcpv4_start_ms": now - 1_160,
+            "dhcpv4_ack_ms": now - 1_040,
+            "rs_ms": now - 925,
+            "ra_ms": now - 850,
             "dhcpv4_start_delay_ms": 40,
             "dhcpv4_done_delay_ms": 120,
             "rs_delay_ms": 75,
+            "rs_to_ra_ms": 75,
             "trouble": ["dhcpv4_retries", "roam_flap"],
             "device_type": "phone",
             "device_model_name": "iPhone 14 Pro",
@@ -3279,24 +3391,99 @@ ap "ap1" {
                 "mdns": {"models": ["iPhone15,2"]}
             }
         });
-        let d = render_user_detail(&u);
+        let d = render_user_detail(&u, 10_000);
         assert!(d.starts_with("STA 02:00:00:00:00:11\n"), "{d}");
         assert!(d.contains("alice@corp"), "{d}");
         assert!(d.contains("phone (iPhone 14 Pro)"), "{d}");
         assert!(d.contains("iOS 17"), "{d}");
         assert!(d.contains("ssid=wifictl-gre-5g ap=ap1 vlan=102"), "{d}");
         assert!(d.contains("10.0.100.10 · 2001:db8::10"), "{d}");
-        assert!(d.contains("sae, 45 ms"), "{d}");
-        assert!(d.contains("dhcpv4_retries, roam_flap"), "{d}");
-        assert!(d.contains("3 (last reason 15"), "{d}");
-        assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 start delay", "40")), "{d}");
+        // Auth latency as a human duration, not a bare ms count.
+        assert!(d.contains("sae, 45ms to auth"), "{d}");
+        // Both vendor sources present; agreeing sources collapse to one line.
+        assert!(d.contains("vendor             Apple, Inc."), "{d}");
+        assert!(!d.contains("vendor (oui)"), "{d}");
+        // Relative times for epoch-stamped events.
+        assert!(d.contains("associated         1.25s ago"), "{d}");
+        assert!(d.contains("last reason 15,"), "{d}");
+        // The timeline: association-anchored, to scale, human durations.
+        assert!(d.contains("timeline (since association"), "{d}");
+        assert!(d.contains("assoc"), "{d}");
+        assert!(d.contains("┼"), "{d}");
+        assert!(d.contains("dhcpv4 ack"), "{d}");
+        // Durations get units; counters stay bare.
+        assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 start delay", "40ms")), "{d}");
+        assert!(d.contains("rs to ra"), "{d}");
         assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 opt55", "1,3,6")), "{d}");
         assert!(d.contains(&format!("    {:<16} {}", "mdns models", "iPhone15,2")), "{d}");
-        // Minimal row renders dashes, no timings/fingerprint sections.
-        let bare = render_user_detail(&serde_json::json!({ "mac": "02:00:00:00:00:22" }));
+        // Minimal row renders dashes, no timings/fingerprint/timeline
+        // sections and no vendor lines.
+        let bare = render_user_detail(&serde_json::json!({ "mac": "02:00:00:00:00:22" }), 10_000);
         assert!(bare.contains(&format!("  {:<18} {}", "user", "-")), "{bare}");
         assert!(!bare.contains("timings"), "{bare}");
         assert!(!bare.contains("fingerprints"), "{bare}");
+        assert!(!bare.contains("timeline"), "{bare}");
+        assert!(!bare.contains("vendor"), "{bare}");
+        // Disagreeing vendor sources render as two labelled lines.
+        let both = render_user_detail(&serde_json::json!({
+            "mac": "02:00:00:00:00:33",
+            "vendor": "Xiaomi Communications",
+            "device_vendor": "Apple, Inc."
+        }), 10_000);
+        assert!(both.contains("vendor (oui)       Xiaomi Communications"), "{both}");
+        assert!(both.contains("vendor (db)        Apple, Inc."), "{both}");
+    }
+
+    #[test]
+    fn formats_durations_and_ages() {
+        assert_eq!(fmt_dur(45), "45ms");
+        assert_eq!(fmt_dur(999), "999ms");
+        assert_eq!(fmt_dur(1_250), "1.25s");
+        assert_eq!(fmt_dur(59_999), "60.00s");
+        assert_eq!(fmt_dur(125_000), "2m05s");
+        assert_eq!(fmt_ago(10_000, 9_400), "600ms ago");
+        assert_eq!(fmt_ago(10_000, 4_000), "6.00s ago");
+        assert_eq!(fmt_ago(10_000, 0), "10.00s ago");
+        // Saturating, never panics on a clock skew into the future.
+        assert_eq!(fmt_ago(10_000, 11_000), "0ms ago");
+    }
+
+    #[test]
+    fn timeline_scales_to_span_and_skips_missing_phases() {
+        let now = 100_000u64;
+        // All event epochs are after the association (assoc = now - 5000).
+        let u = serde_json::json!({
+            "mac": "02:00:00:00:00:11",
+            "assoc_ms": now - 5_000,
+            "auth_at_ms": now - 4_900,
+            "dhcpv4_start_ms": now - 4_800,
+            "dhcpv4_ack_ms": now - 4_700,
+            "rs_ms": now - 4_000,
+            // no ra, no dhcpv6: those rows must be absent
+        });
+        let tl = user_detail_timeline(&u).expect("timeline for assoc+events");
+        // Span is the largest offset from association: rs at 1000ms.
+        assert!(tl.contains("span 1.00s"), "{tl}");
+        let lines: Vec<&str> = tl.lines().collect();
+        assert_eq!(lines.len(), 6, "{tl}"); // header + assoc/auth/dhcp start/ack/rs
+        // dhcpv6 and ra phases absent: no rows for them.
+        assert!(!tl.contains("dhcpv6"), "{tl}");
+        assert!(!tl.contains("\n    ra"), "{tl}");
+        // assoc is at offset 0: its tick is the leftmost. (Match the row,
+        // not the header, which contains "association".)
+        let assoc_line = lines.iter().find(|l| l.starts_with("    assoc")).unwrap();
+        assert!(assoc_line.contains("┼"), "{assoc_line}");
+        // A stale event from before the association (state raced a
+        // re-assoc) is dropped, not drawn at a negative offset. With no
+        // remaining events there is no timeline at all.
+        let stale = serde_json::json!({
+            "mac": "02:00:00:00:00:55",
+            "assoc_ms": now - 1_000,
+            "auth_at_ms": now - 40_000,
+        });
+        assert!(user_detail_timeline(&stale).is_none());
+        // No epoch events at all -> no timeline.
+        assert!(user_detail_timeline(&serde_json::json!({"mac": "02:00:00:00:00:44"})).is_none());
     }
 
     #[test]

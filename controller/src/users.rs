@@ -30,6 +30,10 @@ pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease", "dhcpv6_requests",
     "rs", "ra", "rs_count",
     "eap_auth_at", "auth_method", "auth_at_ms",
+    // First-address markers: without these a previous session's value
+    // survives a re-association and ipv4_ms is computed across sessions
+    // (seen live as a 17-day "first ipv4" duration).
+    "first_ipv4", "first_ipv6",
 ];
 
 /// Record the first timestamp for a per-session event. Existing values win so
@@ -497,7 +501,9 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
 }
 
 pub fn users_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
-    serde_json::json!({ "users": build_users(store, at_ms) })
+    // now_ms tops the envelope so CLI renderers can age timestamps relative
+    // to the controller's clock instead of their own.
+    serde_json::json!({ "users": build_users(store, at_ms), "now_ms": at_ms })
 }
 
 /// Canonical lowercase MAC, or an error for malformed input. Used by the
