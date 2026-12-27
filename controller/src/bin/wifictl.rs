@@ -1003,16 +1003,13 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
     }
 }
 
-fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
-    let mut headers: Vec<String> = vec![
+fn render_users_table(users: &[serde_json::Value]) -> String {
+    let headers: Vec<String> = vec![
         "STA", "USER", "DEVICE", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "DHCPv4 s/c", "RSms", "AUTH", "TROUBLE",
     ]
     .into_iter()
     .map(String::from)
     .collect();
-    if include_tk {
-        headers.push("TK".into());
-    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     for u in users {
         let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -1053,9 +1050,6 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
                 if reasons.is_empty() { "-".into() } else { reasons }
             },
         ];
-        if include_tk {
-            row.push(s("tk").unwrap_or_else(|| "-".into()));
-        }
         rows.push(row);
     }
     if rows.is_empty() {
@@ -1416,27 +1410,28 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
 
 /// What to show from `show users`: the scan table (optionally by MAC
 /// prefix), one STA's full detail, all sessions of one username, or only
-/// the clients with trouble/blacklist flags.
+/// the clients with trouble/blacklist flags. The TK is never in the table;
+/// it lives in the per-STA detail view and `get-pmk`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UsersView<'a> {
-    Table { prefix: Option<&'a str>, include_tk: bool },
+    Table { prefix: Option<&'a str> },
     Sta(&'a str),
     Username(&'a str),
-    Troubled { include_tk: bool },
+    Troubled,
 }
 
 fn parse_users_args(rest: &[String]) -> Result<UsersView<'_>, String> {
-    const USAGE: &str =
-        "usage: show users [mac-prefix | sta <mac> | username <user> | troubled] [--tk]";
-    let args: Vec<&str> = rest.iter().filter(|a| a.as_str() != "--tk").map(String::as_str).collect();
-    let include_tk = args.len() != rest.len();
-    match args.as_slice() {
-        [] => Ok(UsersView::Table { prefix: None, include_tk }),
+    const USAGE: &str = "usage: show users [mac-prefix | sta <mac> | username <user> | troubled]";
+    match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => Ok(UsersView::Table { prefix: None }),
         ["sta", mac] => Ok(UsersView::Sta(mac)),
         ["username", name] => Ok(UsersView::Username(name)),
-        ["troubled"] => Ok(UsersView::Troubled { include_tk }),
+        ["troubled"] => Ok(UsersView::Troubled),
         ["sta" | "username"] => Err(format!("{USAGE}: missing argument")),
-        [prefix] => Ok(UsersView::Table { prefix: Some(prefix), include_tk }),
+        // No flags remain (--tk was removed); anything dash-prefixed is a
+        // mistake, not a MAC prefix.
+        [a, ..] if a.starts_with('-') => Err(format!("{USAGE}: unknown flag {a}")),
+        [prefix] => Ok(UsersView::Table { prefix: Some(prefix) }),
         _ => Err(USAGE.into()),
     }
 }
@@ -1445,7 +1440,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
     let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
     let users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
     match view {
-        UsersView::Table { prefix, include_tk } => {
+        UsersView::Table { prefix } => {
             let mut users = users;
             if let Some(prefix) = prefix {
                 users.retain(|u| {
@@ -1455,9 +1450,9 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                         .unwrap_or(false)
                 });
             }
-            Ok(render_users_table(&users, include_tk))
+            Ok(render_users_table(&users))
         }
-        UsersView::Troubled { include_tk } => {
+        UsersView::Troubled => {
             let troubled: Vec<serde_json::Value> = users
                 .into_iter()
                 .filter(|u| {
@@ -1474,7 +1469,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
             if troubled.is_empty() {
                 return Ok("(no troubled clients)\n".into());
             }
-            Ok(render_users_table(&troubled, include_tk))
+            Ok(render_users_table(&troubled))
         }
         UsersView::Sta(mac) => {
             let needle = mac.to_ascii_lowercase();
@@ -1494,7 +1489,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                     let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
                     let mut out =
                         format!("multiple STAs match {mac}, refine the prefix:\n");
-                    out.push_str(&render_users_table(&rows, false));
+                    out.push_str(&render_users_table(&rows));
                     Ok(out)
                 }
             }
@@ -1517,7 +1512,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                     let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
                     let mut out =
                         format!("{} sessions for user {name}:\n", rows.len());
-                    out.push_str(&render_users_table(&rows, false));
+                    out.push_str(&render_users_table(&rows));
                     Ok(out)
                 }
             }
@@ -3150,7 +3145,7 @@ ap "ap1" {
     }
 
     #[test]
-    fn renders_users_table_and_optional_tk() {
+    fn renders_users_table() {
         let users = vec![serde_json::json!({
             "mac": "02:00:00:00:00:11",
             "user": "alice",
@@ -3181,7 +3176,7 @@ ap "ap1" {
             "trouble": ["dhcpv4_retries"],
             "tk": "aabbccddeeff00112233445566778899"
         })];
-        let hidden = render_users_table(&users, false);
+        let hidden = render_users_table(&users);
         assert!(hidden.contains("STA"), "{hidden}");
         assert!(hidden.contains("USER"), "{hidden}");
         assert!(hidden.contains("SSID"), "{hidden}");
@@ -3193,15 +3188,18 @@ ap "ap1" {
         assert!(hidden.contains("40/120"), "{hidden}");
         assert!(hidden.contains("okc"), "{hidden}");
         assert!(hidden.contains("dhcpv4_retries"), "{hidden}");
+        // The TK is never in the table; it lives in the detail view and
+        // get-pmk.
         assert!(!hidden.contains("aabbccddeeff"), "{hidden}");
-        let shown = render_users_table(&users, true);
-        assert!(shown.contains("TK"), "{shown}");
-        assert!(shown.contains("aabbccddeeff00112233445566778899"), "{shown}");
-        assert_eq!(render_users_table(&[], false), "(none)\n");
+        assert!(!hidden.contains("TK"), "{hidden}");
+        assert_eq!(render_users_table(&[]), "(none)\n");
         assert_eq!(
-            parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(),
-            UsersView::Table { prefix: Some("02:00"), include_tk: true }
+            parse_users_args(&["02:00".into()]).unwrap(),
+            UsersView::Table { prefix: Some("02:00") }
         );
+        // --tk is gone; it is rejected like any other junk argument.
+        assert!(parse_users_args(&["--tk".into()]).is_err());
+        assert!(parse_users_args(&["02:00".into(), "--tk".into()]).is_err());
     }
 
     #[test]
@@ -3212,14 +3210,10 @@ ap "ap1" {
             UsersView::Sta("02:00:00:00:00:11")
         );
         assert_eq!(parse_users_args(&v(&["username", "alice"])).unwrap(), UsersView::Username("alice"));
+        assert_eq!(parse_users_args(&v(&["troubled"])).unwrap(), UsersView::Troubled);
+        assert_eq!(parse_users_args(&v(&[])).unwrap(), UsersView::Table { prefix: None });
         assert_eq!(
-            parse_users_args(&v(&["troubled", "--tk"])).unwrap(),
-            UsersView::Troubled { include_tk: true }
-        );
-        assert_eq!(parse_users_args(&v(&[])).unwrap(), UsersView::Table { prefix: None, include_tk: false });
-        // Flags may trail every selector form.
-        assert_eq!(
-            parse_users_args(&v(&["sta", "02:00:00:00:00:11", "--tk"])).unwrap(),
+            parse_users_args(&v(&["sta", "02:00:00:00:00:11"])).unwrap(),
             UsersView::Sta("02:00:00:00:00:11")
         );
         // Missing selector argument, or extra junk.
