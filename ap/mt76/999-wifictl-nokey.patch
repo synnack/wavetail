@@ -485,7 +485,7 @@
 +	}
 +	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
 +	phy = mt76_dev_phy(mdev, wcid->phy_idx);
-+	if (!phy) {
++	if (!phy || !phy->chandef.chan) {
 +		rcu_read_unlock();
 +		goto drop;
 +	}
@@ -523,6 +523,10 @@
 +	 * so the CCMP AAD sequence-control field matches what the client sees. */
 +	info->flags |= IEEE80211_TX_CTL_INJECTED;
 +	info->control.vif = vif;
++	/* The injected skb bypasses mac80211's tx path, which normally sets
++	 * info->band. Rate selection/fixup uses it to pick the right band's
++	 * rate table; leaving it at 0 made 5 GHz injections use 2 GHz rates. */
++	info->band = phy->chandef.chan->band;
 +
 +	mt76_tx(phy, sta, wcid, skb);
 +	rcu_read_unlock();

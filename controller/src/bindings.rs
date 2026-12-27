@@ -680,6 +680,8 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(mt76.contains("!ieee80211_has_protected(hdr->frame_control))") &&
             mt76.contains("wifictl_bssid_is_keyed(hdr->addr2)"),
             "downlink tx path must accept plaintext EAPoL for keyed BSSes");
+    assert!(mt76.contains("info->band = phy->chandef.chan->band;"),
+            "injected raw frames must set info->band for 5 GHz rate selection");
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(role.contains("wifictl_controller_keyed"),
             "AP role must emit wifictl_controller_keyed into the generated hostapd config");
