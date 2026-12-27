@@ -162,6 +162,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         Ok(())
     };
     let allowed_modes = ["", "local-breakout", "vxlan", "gre-raw-crypted", "gre-decrypted", "ipsec", "ipsec+vxlan"];
+    let mut port_untagged: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (vid, vc) in &fleet.vlans {
         let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
         if id == 0 || id > 4094 {
@@ -186,6 +187,29 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }).unwrap_or(false);
             if !ok {
                 return Err(format!("vlan '{vid}': invalid subnet '{subnet}'"));
+            }
+        }
+        if let Some(port) = &vc.controller_port {
+            let valid_chars = !port.is_empty()
+                && port.len() < 16
+                && port.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            let reserved = matches!(port.as_str(), "lo" | "eth0" | "br100" | "br-lan")
+                || port.starts_with("vxlan")
+                || port.starts_with("gre")
+                || port.starts_with("l2tun")
+                || port.starts_with("split")
+                || port.starts_with("br-");
+            if !valid_chars || reserved {
+                return Err(format!(
+                    "vlan '{vid}': invalid controller-port '{port}' (use a physical interface such as eth1)"
+                ));
+            }
+            if !vc.tagged.unwrap_or(false) {
+                if let Some(prev) = port_untagged.insert(port.clone(), id) {
+                    return Err(format!(
+                        "vlan '{vid}': controller-port '{port}' is already the untagged access port for vlan {prev}"
+                    ));
+                }
             }
         }
     }
@@ -616,7 +640,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let value = parse_kdl_value(raw);
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
-        "radius-server", "radius-secret", "floor", "position", "subnet",
+        "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
@@ -2390,6 +2414,68 @@ ap "ap1" {
         mgr.set_path("site.name", "renamed").unwrap();
         let diff = mgr.compare().unwrap();
         assert!(diff.contains("renamed"), "{diff}");
+    }
+
+    #[test]
+    fn validation_enforces_controller_port_safety() {
+        let base = |port: &str, tagged: bool| {
+            format!(r#"site "lab" {{
+}}
+vlans {{
+    vlan 105 {{
+        tunnel-mode "local-breakout"
+        tagged {}
+        controller-port "{port}"
+    }}
+}}
+ap-groups {{
+    ap-group "default" {{
+        country "NL"
+        radio "5g" {{
+            ssid "p"
+        }}
+    }}
+}}
+ssid-profiles {{
+    ssid-profile "p" {{
+        ssid "s"
+        encryption "psk2"
+        key "k"
+        vlan 105
+    }}
+}}
+ap "test-ap" {{
+    ap-group "default"
+}}
+"#, if tagged { "#true" } else { "#false" })
+        };
+        parse_fleet_text(&base("eth1", false)).unwrap();
+        parse_fleet_text(&base("eth1", true)).unwrap();
+        for bad in ["eth0", "lo", "br100", "br-lan", "vxlan105", "split0", "eth1;rm", "averylonginterfacename"] {
+            let err = parse_fleet_text(&base(bad, false)).unwrap_err();
+            assert!(err.contains("invalid controller-port"), "{bad}: {err}");
+        }
+        // Two untagged access VLANs cannot share one controller port.
+        let conflict = r#"site "lab" {
+}
+vlans {
+    vlan 105 {
+        tunnel-mode "local-breakout"
+        tagged #false
+        controller-port "eth1"
+    }
+    vlan 106 {
+        tunnel-mode "local-breakout"
+        tagged #false
+        controller-port "eth1"
+    }
+}
+"#;
+        let err = parse_fleet_text(conflict).unwrap_err();
+        assert!(err.contains("already the untagged access port"), "{err}");
+        // Multiple tagged VLANs on one trunk port are allowed.
+        let trunk = conflict.replace("tagged #false", "tagged #true");
+        parse_fleet_text(&trunk).unwrap();
     }
 
     #[test]

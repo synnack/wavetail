@@ -1403,3 +1403,23 @@ fn dynamic_vlan_agent_and_dataplane_contract() {
     let rad = include_str!("../src/radius.rs");
     assert!(rad.contains("parse_tunnel_vlan"), "RFC 2868 tunnel parser missing");
 }
+
+#[test]
+fn controller_vlan_port_configuration_contract() {
+    let fleet = include_str!("../src/fleet.rs");
+    assert!(fleet.contains("controller_port"), "VLAN controller-port config missing");
+    let cfg = include_str!("../src/config.rs");
+    assert!(cfg.contains("controller-port") && cfg.contains("invalid controller-port"),
+        "controller-port validation missing");
+    let cli = include_str!("../src/bin/wifictl.rs");
+    assert!(cli.contains("controller-port"), "wifictl controller-port option missing");
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains("desired_controller_ports") && ts.contains("reconcile_controller_ports"),
+        "controller port reconcile missing");
+    assert!(ts.contains("/etc/wifictl/controller-ports.runtime"),
+        "controller port runtime tracking missing");
+    assert!(ts.contains("bridge vlan add dev {port} vid {vid} pvid untagged"),
+        "untagged controller port attachment missing");
+    assert!(ts.contains("ip link set {port} master br100"),
+        "controller port must join br100, not br-lan");
+}

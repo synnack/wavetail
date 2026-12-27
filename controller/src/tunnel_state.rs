@@ -395,6 +395,27 @@ struct VlanDesired {
     mode: TunnelMode,
     vni: Option<u32>,
     subnet: Option<String>,
+    tagged: bool,
+    controller_port: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ControllerPortDesired {
+    port: String,
+    vid: u16,
+    tagged: bool,
+}
+
+fn safe_controller_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() < 16
+        && port.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !matches!(port, "lo" | "eth0" | "br100" | "br-lan")
+        && !port.starts_with("vxlan")
+        && !port.starts_with("gre")
+        && !port.starts_with("l2tun")
+        && !port.starts_with("split")
+        && !port.starts_with("br-")
 }
 
 #[derive(Debug, Clone)]
@@ -422,7 +443,11 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                         let mode = update.value.get("tunnel_mode").and_then(|v| v.as_str()).and_then(TunnelMode::from_str).unwrap_or(TunnelMode::LocalBreakout);
                         let vni = update.value.get("vni").and_then(|v| v.as_u64()).map(|v| v as u32);
                         let subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        vlans.insert(id, VlanDesired { id, mode, vni, subnet });
+                        let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let controller_port = update.value.get("controller_port").and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| safe_controller_port(s));
+                        vlans.insert(id, VlanDesired { id, mode, vni, subnet, tagged, controller_port });
                     }
                 }
             } else if field == "endpoint" {
@@ -476,6 +501,25 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn desired_controller_ports(store: &StateStore) -> Vec<ControllerPortDesired> {
+    let mut out = Vec::new();
+    for update in store.snapshot(0) {
+        let crate::StateKey::UserField { client, field } = &update.key else { continue };
+        if field != "config" { continue; }
+        let Some(vid_s) = client.strip_prefix("vlan:") else { continue };
+        let Ok(vid) = vid_s.parse::<u16>() else { continue };
+        if vid == 0 || vid > 4094 { continue; }
+        let Some(port) = update.value.get("controller_port").and_then(|v| v.as_str()) else { continue };
+        let port = port.trim();
+        if !safe_controller_port(port) { continue; }
+        let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
+    }
+    out.sort_by(|a, b| a.port.cmp(&b.port).then(a.vid.cmp(&b.vid)));
+    out.dedup();
     out
 }
 
@@ -580,7 +624,126 @@ fn write_file_atomic(path: &str, content: &str) {
     }
 }
 
-fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) -> Result<(), String> {
+fn parse_port_vlan_flags(
+    out: &str,
+    port: &str,
+) -> std::collections::BTreeMap<u16, (bool, bool)> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut in_port = false;
+    for line in out.lines().skip(1) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let (vid_s, rest) = if toks[0] == port {
+            if toks.len() < 2 {
+                continue;
+            }
+            in_port = true;
+            (toks[1], 2)
+        } else if in_port && toks[0].parse::<u16>().is_ok() {
+            (toks[0], 1)
+        } else {
+            in_port = false;
+            continue;
+        };
+        let Ok(vid) = vid_s.parse::<u16>() else { continue };
+        let mut pvid = false;
+        let mut untagged = false;
+        for t in &toks[rest..] {
+            if *t == "PVID" {
+                pvid = true;
+            } else if *t == "Untagged" {
+                untagged = true;
+            }
+        }
+        map.insert(vid, (pvid, untagged));
+    }
+    map
+}
+
+fn reconcile_controller_ports(ports: &[ControllerPortDesired]) {
+    let runtime = "/etc/wifictl/controller-ports.runtime";
+    let mut desired: std::collections::BTreeMap<String, Vec<(u16, bool)>> =
+        std::collections::BTreeMap::new();
+    for p in ports {
+        desired.entry(p.port.clone()).or_default().push((p.vid, p.tagged));
+    }
+    for vids in desired.values_mut() {
+        vids.sort_unstable();
+        vids.dedup();
+    }
+    let old = std::fs::read_to_string(runtime).unwrap_or_default();
+    let mut old_ports: std::collections::BTreeMap<String, Vec<(u16, bool)>> =
+        std::collections::BTreeMap::new();
+    for line in old.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 3 {
+            continue;
+        }
+        let port = toks[0];
+        if !safe_controller_port(port) {
+            continue;
+        }
+        let Ok(vid) = toks[1].parse::<u16>() else { continue };
+        let tagged = toks[2] == "1";
+        old_ports.entry(port.to_string()).or_default().push((vid, tagged));
+    }
+    for (port, vids) in &old_ports {
+        if desired.contains_key(port) {
+            continue;
+        }
+        for (vid, _) in vids {
+            run_cmd(&format!("bridge vlan del dev {port} vid {vid} 2>/dev/null"));
+        }
+        run_cmd(&format!("ip link set {port} nomaster 2>/dev/null"));
+    }
+    for (port, vids) in &desired {
+        if !std::path::Path::new(&format!("/sys/class/net/{port}")).exists() {
+            eprintln!("tunnel-state: controller-port {port} not present; skipping");
+            continue;
+        }
+        run_cmd(&format!("ip link set {port} master br100 2>/dev/null"));
+        run_cmd(&format!("ip link set {port} up 2>/dev/null"));
+        let (_, out) = run_cmd(&format!("bridge vlan show dev {port} 2>/dev/null"));
+        let current = parse_port_vlan_flags(&out, port);
+        for vid in current.keys() {
+            if !vids.iter().any(|(v, _)| v == vid) {
+                run_cmd(&format!("bridge vlan del dev {port} vid {vid} 2>/dev/null"));
+            }
+        }
+        for (vid, tagged) in vids {
+            let want = (!*tagged, !*tagged);
+            if current.get(vid) != Some(&want) {
+                if current.contains_key(vid) {
+                    run_cmd(&format!("bridge vlan del dev {port} vid {vid} 2>/dev/null"));
+                }
+                if *tagged {
+                    run_cmd(&format!("bridge vlan add dev {port} vid {vid} 2>/dev/null"));
+                } else {
+                    run_cmd(&format!(
+                        "bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"
+                    ));
+                }
+            }
+            run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
+        }
+    }
+    let mut content = String::new();
+    for (port, vids) in &desired {
+        for (vid, tagged) in vids {
+            content.push_str(&format!("{port} {vid} {}\n", if *tagged { 1 } else { 0 }));
+        }
+    }
+    write_file_atomic(runtime, &content);
+}
+
+fn reconcile_vlans(
+    store: &Arc<StateStore>,
+    my_lan_ip: &str,
+    aps: &[ApVlans],
+    controller_ports: &[ControllerPortDesired],
+) -> Result<(), String> {
     let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
     // Ensure VLAN-aware bridge exists.
     if !std::path::Path::new("/sys/class/net/br100").exists() {
@@ -696,11 +859,20 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
     // a tagged trunk member so per-client dynamic VLAN frames can be steered
     // by 802.1Q tag.
     let split_vid = all_vlans.iter().find(|(_, v)| v.mode.is_splitmac()).map(|(id, _)| *id);
-    let split_trunk: Vec<u16> = all_vlans
+    let mut split_trunk: Vec<u16> = all_vlans
         .iter()
-        .filter(|(_, v)| !matches!(v.mode, TunnelMode::LocalBreakout))
+        .filter(|(_, v)| {
+            !matches!(v.mode, TunnelMode::LocalBreakout) || v.controller_port.is_some()
+        })
         .map(|(id, _)| *id)
         .collect();
+    for p in controller_ports {
+        if !split_trunk.contains(&p.vid) {
+            split_trunk.push(p.vid);
+        }
+    }
+    split_trunk.sort_unstable();
+    split_trunk.dedup();
     if let Some(vid) = split_vid {
         let mut content = format!("{vid}\n");
         for other in split_trunk.iter().copied().filter(|v| *v != vid) {
@@ -744,6 +916,7 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
             }
         }
     }
+    reconcile_controller_ports(controller_ports);
     disable_bridge_unknown_unicast_flood();
     Ok(())
 }
@@ -753,8 +926,9 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     apply_ipsec_config(store, my_lan_ip, charon);
     if !charon { sweep_orphaned_xfrm(); }
     let ap_vlans = desired_state_vlans(store);
-    if !ap_vlans.is_empty() {
-        return reconcile_vlans(store, my_lan_ip, &ap_vlans);
+    let controller_ports = desired_controller_ports(store);
+    if !ap_vlans.is_empty() || !controller_ports.is_empty() {
+        return reconcile_vlans(store, my_lan_ip, &ap_vlans, &controller_ports);
     }
     let desired = desired_state(store);
 
@@ -961,6 +1135,36 @@ mod tests {
         assert_eq!(aps[0].vlans.len(), 1);
         assert_eq!(aps[0].vlans[0].id, 102);
         assert!(aps[0].vlans[0].mode.is_splitmac());
+    }
+
+    #[test]
+    fn desired_controller_ports_collects_access_and_tagged_ports() {
+        let store = crate::StateStore::new("test");
+        for (vid, port, tagged) in [
+            (105u16, "eth1", false),
+            (106u16, "eth1", true),
+            (107u16, "eth2", true),
+        ] {
+            store.set_local(
+                crate::StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
+                serde_json::json!({"vlan":vid,"tunnel_mode":"local-breakout",
+                    "tagged":tagged,"controller_port":port}),
+                None,
+            );
+        }
+        let ports = desired_controller_ports(&store);
+        assert_eq!(ports, vec![
+            ControllerPortDesired { port: "eth1".into(), vid: 105, tagged: false },
+            ControllerPortDesired { port: "eth1".into(), vid: 106, tagged: true },
+            ControllerPortDesired { port: "eth2".into(), vid: 107, tagged: true },
+        ]);
+        let parsed = parse_port_vlan_flags(
+            "port              vlan-id  \neth1              105 PVID Egress Untagged\n                  106\neth2              107 PVID Egress Untagged\n",
+            "eth1",
+        );
+        assert_eq!(parsed.get(&105), Some(&(true, true)));
+        assert_eq!(parsed.get(&106), Some(&(false, false)));
+        assert!(!parsed.contains_key(&107));
     }
 
     #[test]

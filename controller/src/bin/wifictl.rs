@@ -119,7 +119,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
-const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
+const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "controller-port", "subnet"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
@@ -787,6 +787,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "beacon-interval" => "Beacon interval in TU (20..1000)",
             "vni" => "EVPN/VXLAN VNI",
             "tagged" => "Tagged VLAN flag",
+            "controller-port" => "Controller physical port bridged to this VLAN (access port unless tagged #true)",
             "subnet" => "VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",
             "ap-wireguard" => "Enable/disable WireGuard transport for the AP (exclusive with ap-ipsec)",

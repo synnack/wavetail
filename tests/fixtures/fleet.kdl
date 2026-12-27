@@ -47,6 +47,11 @@ vlans {
         tunnel-mode "gre-raw-crypted"
         subnet "10.0.102.0/24"
     }
+    vlan 105 {
+        tunnel-mode "local-breakout"
+        tagged #false
+        controller-port "eth1"
+    }
 }
 
 // --- SSID profiles: 4 modes + 4 enterprise per radio (dev AP) ---

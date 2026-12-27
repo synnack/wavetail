@@ -30,6 +30,10 @@ pub struct VlanConfig {
     pub tunnel_mode: String,
     pub vni: Option<u32>,
     pub tagged: Option<bool>,
+    /// Optional controller physical interface attached to this VLAN in br100.
+    /// Untagged access port when `tagged` is false/unset, tagged trunk member
+    /// when true.
+    pub controller_port: Option<String>,
     /// Optional controller/AP data subnet (e.g. "10.0.101.0/24").
     pub subnet: Option<String>,
 }
@@ -160,7 +164,7 @@ pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, profile: &SsidProfileConfig) 
         let Ok(id) = vid.parse::<u16>() else { continue };
         let mode = effective_vlan_mode(vc);
         let compatible = if controller_keyed {
-            mode != "local-breakout"
+            mode != "local-breakout" || vc.controller_port.is_some()
         } else {
             // AP-authenticated local-breakout VLANs all share untagged br-lan,
             // so allow only the profile's own fallback VLAN there; distinct
@@ -992,10 +996,12 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     );
     let vni = node_field_u32(node, &["vni"])?;
     let tagged = node_field_bool(node, &["tagged"])?;
+    let controller_port = node_field_string(node, &["controller-port", "controller_port"])
+        .filter(|p| !p.trim().is_empty());
     let subnet = node_field_string(node, &["subnet"]);
     Ok((
         id.to_string(),
-        VlanConfig { tunnel_mode, vni, tagged, subnet },
+        VlanConfig { tunnel_mode, vni, tagged, controller_port, subnet },
     ))
 }
 
@@ -1743,6 +1749,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if let Some(t) = vc.tagged {
                 push_stmt_bool(&mut vc_children, "tagged", t);
             }
+            push_stmt_opt_str(&mut vc_children, "controller-port", &vc.controller_port);
             push_stmt_opt_str(&mut vc_children, "subnet", &vc.subnet);
             n.set_children(vc_children);
             children.nodes_mut().push(n);
@@ -2114,6 +2121,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 "tunnel_mode": mode,
                 "vni": vc.vni,
                 "tagged": vc.tagged.unwrap_or(false),
+                "controller_port": vc.controller_port,
                 "subnet": vc.subnet,
             }),
             None,
@@ -3440,6 +3448,68 @@ ap "a1" {
         assert_eq!(gre5["device"], "radio1");
         assert_eq!(gre5["band"], "5g");
         assert_eq!(gre5["bss_index"], 1);
+    }
+
+    #[test]
+    fn vlan_controller_port_parses_renders_and_publishes_state() {
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 102 {
+        tunnel-mode "gre-raw-crypted"
+        subnet "10.255.102.0/24"
+    }
+    vlan 105 {
+        tunnel-mode "local-breakout"
+        tagged #false
+        controller-port "eth1"
+    }
+}
+ssid-profiles {
+    ssid-profile "dyn" {
+        ssid "dyn"
+        encryption "wpa2-enterprise"
+        key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
+        vlan 102
+        dynamic-vlan #true
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "dyn"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.vlans["105"].controller_port.as_deref(), Some("eth1"));
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("controller-port eth1"), "{rendered}");
+        assert_eq!(parse_kdl(&rendered).unwrap().vlans["105"].controller_port.as_deref(), Some("eth1"));
+        assert_eq!(
+            crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
+            vec![102, 105],
+            "controller-attached local-breakout VLAN is reachable from keyed BSS"
+        );
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let v105 = store
+            .get(
+                &StateKey::UserField { client: "vlan:105".into(), field: "config".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(v105["controller_port"], "eth1");
+        assert_eq!(v105["tagged"], false);
     }
 
     #[test]
