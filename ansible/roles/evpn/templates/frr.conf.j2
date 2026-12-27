@@ -1,3 +1,10 @@
+{% set peer_host = wifictl_peer.split(':')[0] %}
+{% set ns = namespace(peer_ip=peer_host) %}
+{% for c in groups['controllers'] | default([]) %}
+{% if c != inventory_hostname and (c == peer_host or hostvars[c].ansible_host | default('') == peer_host or hostvars[c].pki_dns_name | default('') == peer_host) %}
+{% set ns.peer_ip = hostvars[c].wifictl_ip | default(hostvars[c].ansible_facts.default_ipv4.address | default(peer_host)) %}
+{% endif %}
+{% endfor %}
 frr defaults traditional
 hostname {{ inventory_hostname }}
 log syslog informational
@@ -6,12 +13,12 @@ service integrated-vtysh-config
 router bgp 65000
  bgp router-id {{ ansible_facts.default_ipv4.address }}
  no bgp ebgp-requires-policy
- neighbor {{ wifictl_peer.split(':')[0] }} remote-as 65000
- neighbor {{ wifictl_peer.split(':')[0] }} update-source {{ ansible_facts.default_ipv4.address }}
+ neighbor {{ ns.peer_ip }} remote-as 65000
+ neighbor {{ ns.peer_ip }} update-source {{ ansible_facts.default_ipv4.address }}
  !
  address-family l2vpn evpn
   advertise-all-vni
-  neighbor {{ wifictl_peer.split(':')[0] }} activate
+  neighbor {{ ns.peer_ip }} activate
  exit-address-family
 !
 !

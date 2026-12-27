@@ -928,6 +928,10 @@ fn evpn_ownership_and_syslog_services_are_wired() {
     assert!(frr.contains("groups['aps']"), "FRR BFD template must cover all inventory APs");
     assert!(frr.contains("peer {{ hostvars[ap].ansible_host }}"), "FRR BFD peer template missing AP loop");
     assert!(frr.contains("advertise-all-vni"), "FRR EVPN advertise-all-vni missing");
+    assert!(frr.contains("ns.peer_ip"), "FRR BGP peer must use resolved inventory IPv4, not DNS hostname");
+    let vxlan = include_str!("../../ansible/roles/evpn/templates/wifictl-vxlan.service.j2");
+    assert!(vxlan.contains("bridge fdb del 00:00:00:00:00:00"),
+            "VXLAN service must prune stale static FDB entries (self-IP loop guard)");
     let tasks = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
     assert!(tasks.contains("wifictl-syslog"), "syslog service deployment missing");
     assert!(tasks.contains("syslog.toml.j2"), "syslog config template missing");
