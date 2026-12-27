@@ -544,7 +544,7 @@ async function renderAp(name) {
       ['Switch', sw.name || sw.mgmt_ip || sw.id || '-'], ['Switch port', sw.port_id || '-'],
       ['Link', (lk.speed_mbps ? lk.speed_mbps + ' Mbit/s' : '-') + ' / MTU ' + (lk.mtu ?? '-')],
       ['PoE', poe.poe_power_mw != null ? (poe.poe_power_mw / 1000).toFixed(1) + ' W' : '-'],
-      ['Path MTU to controller', mt.path_mtu != null ? mt.path_mtu + ' / expected ' + (mt.expected_mtu ?? '-') : '-'],
+      ['Path MTU to controller', mt.path_mtu != null ? mt.path_mtu + ' / expected ' + ((mt.expected_mtu ?? 0) > 0 ? mt.expected_mtu : '-') : '-'],
     ]));
     const fmtBpsAxis = v => { const a=Math.abs(v); const s=v<0?'-':''; return s+(a>=1e9?(a/1e9).toFixed(1)+' Gbit/s':a>=1e6?(a/1e6).toFixed(1)+' Mbit/s':a>=1e3?(a/1e3).toFixed(1)+' kbit/s':a.toFixed(0)+' bit/s'); };
     lineChartMulti($('ap-chart-bandwidth'), [

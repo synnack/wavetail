@@ -913,7 +913,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
                 status_reasons.push(format!(
                     "Path MTU to controller is {} (expected {})",
                     m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0),
-                    m.get("expected_mtu").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+                    m.get("expected_mtu").and_then(|v| v.as_u64()).filter(|v| *v > 0).map(|v| v.to_string()).unwrap_or_else(|| "?".into())
                 ));
             }
         }

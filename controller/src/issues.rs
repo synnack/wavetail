@@ -224,7 +224,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
         if let Some(m) = ap_mtu.get(&ap.name) {
             if m.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let path = m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0);
-                let exp = m.get("expected_mtu").and_then(|v| v.as_u64());
+                let exp = m.get("expected_mtu").and_then(|v| v.as_u64()).filter(|v| *v > 0);
                 push_issue(
                     &mut out,
                     "warning",

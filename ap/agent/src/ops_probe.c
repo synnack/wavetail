@@ -386,8 +386,12 @@ char *ops_probe_collect_json(const char *controller_host)
 	}
 	int path = mtu_probe(controller_host, expected);
 	if (path > 0 && off >= 0) {
-		off = json_append(buf, 16384, off, "%s\"mtu_path\":%d,\"mtu_expected\":%d",
-				  first ? "" : ",", path, expected);
+		if (expected > 0)
+			off = json_append(buf, 16384, off, "%s\"mtu_path\":%d,\"mtu_expected\":%d",
+					  first ? "" : ",", path, expected);
+		else
+			off = json_append(buf, 16384, off, "%s\"mtu_path\":%d",
+					  first ? "" : ",", path);
 		first = false;
 	}
 	if (vcount > 0 && off >= 0) {

@@ -545,7 +545,7 @@ pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<
         );
     }
     if let Some(path) = req.mtu_path {
-        let expected = req.mtu_expected;
+        let expected = req.mtu_expected.filter(|v| *v > 0);
         let degraded = path <= 1500 || expected.map(|e| path < e).unwrap_or(false);
         store.set_local(
             StateKey::UserField { client: format!("ap:{ap_cn}"), field: "mtu_probe".into() },
@@ -987,5 +987,16 @@ mod tests {
         let pr = s.get(&StateKey::UserField { client: "vlan:5".into(), field: "probe".into() }, now).unwrap();
         assert_eq!(pr["dhcp"]["ok"], true);
         assert_eq!(pr["source"], "ap:ap1");
+
+        let zero = serde_json::json!({"mtu_path": 1500, "mtu_expected": 0}).to_string();
+        handle_agent_ops(&s, "ap1", zero.as_bytes()).unwrap();
+        let mtu = s.get(&StateKey::UserField { client: "ap:ap1".into(), field: "mtu_probe".into() }, now).unwrap();
+        assert!(mtu["expected_mtu"].is_null(), "zero expected MTU must not be displayed: {mtu}");
+        assert_eq!(mtu["degraded"], true);
+
+        let omitted = serde_json::json!({"mtu_path": 1500}).to_string();
+        handle_agent_ops(&s, "ap1", omitted.as_bytes()).unwrap();
+        let mtu = s.get(&StateKey::UserField { client: "ap:ap1".into(), field: "mtu_probe".into() }, now).unwrap();
+        assert!(mtu["expected_mtu"].is_null(), "missing expected MTU must stay unknown: {mtu}");
     }
 }

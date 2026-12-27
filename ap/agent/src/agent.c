@@ -5419,6 +5419,7 @@ static void poll_desired(void)
 			if (!desired || apply_transport(desired)) {
 				fprintf(stderr, "tunnel protection setup failed; will retry\n");
 				if (desired) {
+					apply_desired_ops(desired);
 					run_blacklist(desired);
 					run_client_actions(desired);
 				}

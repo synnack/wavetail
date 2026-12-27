@@ -1264,6 +1264,12 @@ fn controller_keyed_ft_and_okc_are_wired() {
     ] {
         assert!(agent.contains(marker), "agent FT/OKC wiring missing: {marker}");
     }
+    let ops_probe = include_str!("../../ap/agent/src/ops_probe.c");
+    assert!(ops_probe.contains("if (expected > 0)"),
+            "ops probe must omit unset expected MTU instead of reporting 0");
+    let ui = include_str!("../src/ui/ui.js");
+    assert!(ui.contains("(mt.expected_mtu ?? 0) > 0"),
+            "AP detail must not display a zero expected path MTU");
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
     for marker in [
         "wifictl_sta_key", "wifictl_sta_pmk", "wifictl_sta_info",
