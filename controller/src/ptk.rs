@@ -3364,6 +3364,14 @@ pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
     keyed_rsn_ie_for(enc, false, None)
 }
 
+/// RSN IE for controller-keyed M3. The FT AKM is present in the beacon
+/// whenever the profile enables FT, even if this association did not use FT;
+/// wpa_supplicant compares M3's RSN IE byte-for-byte against the beacon's
+/// (only adding PMKR1Name when the association is FT).
+fn keyed_m3_rsn_ie(enc: &str, profile_ft: bool, pmkr1_name: Option<&[u8; 16]>) -> Vec<u8> {
+    keyed_rsn_ie_for(enc, profile_ft || pmkr1_name.is_some(), pmkr1_name)
+}
+
 /// IGTK KDE per 802.11-2020 / hostapd `ieee80211w_kde_add`: selector
 /// `00:0f:ac:09`, body = keyID (2, little-endian) + IPN (6) + IGTK.
 /// Required in M3 whenever PMF is negotiated, or clients with
@@ -5829,9 +5837,9 @@ pub fn handle_eapol(
                 serde_json::json!(rc),
                 Some(now + 300_000),
             );
-            let mut rsn_ie = keyed_rsn_ie_for(
+            let mut rsn_ie = keyed_m3_rsn_ie(
                 &enc,
-                ft_ctx.is_some(),
+                ft_profile,
                 ft_ctx.as_ref().map(|c| &c.pmk_r1_name),
             );
             if crate::encryption::is_sae(&enc) {
@@ -6807,6 +6815,25 @@ mod ft_controller_tests {
         assert_eq!(&ftie[92..95], &[3, 12, b'w']);
         let tie = crate::ft_keys::tie(1, 20_000);
         assert_eq!(tie, vec![56, 5, 1, 0x20, 0x4e, 0, 0]);
+    }
+
+    #[test]
+    fn keyed_non_ft_m3_on_ft_profile_matches_beacon_rsn_ie() {
+        // Beacon advertises PSK + FT-PSK when profile.ft is enabled; a
+        // non-FT association's M3 must carry the same RSN IE (no PMKR1Name).
+        let rsn = keyed_m3_rsn_ie("psk2", true, None);
+        let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
+        assert_eq!(info.akms, vec![2, 4]);
+        assert!(info.pmkids.is_empty());
+        // Without FT in the profile, M3 keeps the base AKM only.
+        let no_ft = keyed_m3_rsn_ie("psk2", false, None);
+        assert_eq!(crate::ft_keys::parse_rsn_ie(&no_ft).unwrap().akms, vec![2]);
+        // FT association inserts PMKR1Name as PMKID in the same RSN IE.
+        let pmkr1 = [0x55u8; 16];
+        let ft = keyed_m3_rsn_ie("psk2", true, Some(&pmkr1));
+        let info = crate::ft_keys::parse_rsn_ie(&ft).unwrap();
+        assert_eq!(info.akms, vec![2, 4]);
+        assert_eq!(info.pmkids, vec![pmkr1]);
     }
 
     #[test]
