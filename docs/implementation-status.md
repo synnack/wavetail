@@ -21,7 +21,7 @@ Two parts:
   LWW, TTL), ClickHouse persistence (`wifictl.state`, ReplacingMergeTree),
   mTLS peer snapshot/update/ack sync, first-join gated on NTP sync.
 - **Admin API** on `:7444` (mTLS, controller-cert role check; AP certs limited
-  to `/health` and `/v1/pmk/get`), plus bearer **API keys** (viewer/operator,
+  to `/health` and `/v1/pmk/get`), plus bearer **API keys** (redacted-viewer/full-viewer/redacted-viewer+basic-operations/admin,
   plaintext token, stored in fleet config; legacy PBKDF2 hashes accepted) for automation and MCP.
 - **MCP endpoint** at `https://<controller>/mcp` (port 443, public ACME
   certificate): tools for config, live state, telemetry, logs, diff. A stdio

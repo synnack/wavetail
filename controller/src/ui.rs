@@ -155,11 +155,14 @@ impl<'a> UiBackend<'a> {
             }
         }
     }
-    async fn compare(&self) -> Result<String, String> {
+    async fn compare_with(&self, redact: bool) -> Result<String, String> {
         match self {
-            UiBackend::Local { config, .. } => config.compare(),
+            UiBackend::Local { config, .. } => {
+                if redact { config.compare_redacted() } else { config.compare() }
+            }
             UiBackend::Remote { client, .. } => {
-                let v = client.json("GET", "/v1/config/compare", None).await?;
+                let path = if redact { "/v1/config/compare?redact=1" } else { "/v1/config/compare" };
+                let v = client.json("GET", path, None).await?;
                 Ok(v.get("diff").and_then(|d| d.as_str()).unwrap_or("").to_string())
             }
         }
@@ -684,7 +687,7 @@ fn gather_ap_inputs(store: &StateStore, floors: &[Floorplan], fleet: Option<&cra
     out
 }
 
-async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> Result<serde_json::Value, String> {
+async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, redact_diff: bool) -> Result<serde_json::Value, String> {
     let planned = planned_ap_map(backend.store());
     let mut planned_updates: HashMap<String, PlannedAp> = HashMap::new();
     let mut real_changes: Vec<&rf::RfChange> = Vec::new();
@@ -764,7 +767,7 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan) -> 
             Ok(serde_json::json!({
                 "status": "candidate_updated",
                 "changes": plan.changes.len(),
-                "diff": backend.compare().await.unwrap_or_default(),
+                "diff": backend.compare_with(redact_diff).await.unwrap_or_default(),
             }))
         }
     }.await;
@@ -782,6 +785,27 @@ pub async fn route_ui(
     method: &str,
     path: &str,
     body: &[u8],
+) -> Vec<u8> {
+    route_ui_mode(backend, method, path, body, false).await
+}
+
+/// UI routes for an authenticated session; redacted roles get redacted diffs.
+pub async fn route_ui_for_role(
+    backend: &UiBackend<'_>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    redact_diffs: bool,
+) -> Vec<u8> {
+    route_ui_mode(backend, method, path, body, redact_diffs).await
+}
+
+async fn route_ui_mode(
+    backend: &UiBackend<'_>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    redact_diffs: bool,
 ) -> Vec<u8> {
     let store = backend.store();
     let (path_only, query) = split_path_query(path);
@@ -1646,12 +1670,12 @@ pub async fn route_ui(
             struct ApplyReq { plan: rf::RfPlan, #[serde(default)] approve: bool }
             let req: ApplyReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             if !req.approve { return err_resp("400 Bad Request", "explicit approve=true required"); }
-            match apply_plan_to_candidate(backend, &req.plan).await {
+            match apply_plan_to_candidate(backend, &req.plan, redact_diffs).await {
                 Ok(v) => json_resp("200 OK", &v),
                 Err(e) => err_resp("400 Bad Request", e),
             }
         }
-        ("GET", ["config", "diff"]) => match backend.compare().await {
+        ("GET", ["config", "diff"]) => match backend.compare_with(redact_diffs).await {
             Ok(diff) => json_resp("200 OK", &serde_json::json!({"diff": diff})),
             Err(e) => err_resp("400 Bad Request", e),
         },
@@ -1735,6 +1759,28 @@ ap "ap1" {
     fn json(resp: &[u8]) -> serde_json::Value {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         serde_json::from_slice(&resp[split + 4..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn viewer_config_diff_redacts_secrets_for_normalized_paths() {
+        let (mgr, _dir) = manager("redactdiff");
+        let store = Arc::new(StateStore::new("controller0"));
+        mgr.configure().unwrap();
+        let changed = CFG
+            .replace("ssid \"s\"", "ssid \"new\"")
+            .replace("key \"k\"", "key \"new-secret\"");
+        mgr.load_override(&changed).unwrap();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let resp = route_ui_for_role(&backend, "GET", "/v1/ui/config/%64iff/", b"", true).await;
+        let v = json(&resp);
+        let diff = v["diff"].as_str().unwrap_or("");
+        assert!(!diff.contains("new-secret"), "{diff}");
+        assert!(diff.contains("ssid \"new\""), "{diff}");
+        assert!(diff.contains("key \"***\""), "{diff}");
+        let resp = route_ui(&backend, "GET", "/v1/ui/config/diff", b"").await;
+        let v = json(&resp);
+        let diff = v["diff"].as_str().unwrap_or("");
+        assert!(diff.contains("new-secret"), "admin diff must stay unredacted: {diff}");
     }
 
     #[tokio::test]

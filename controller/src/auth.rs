@@ -20,29 +20,41 @@ pub const CSRF_COOKIE: &str = "wifictl_csrf";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Viewer,
-    Operator,
+    RedactedViewer,
+    FullViewer,
+    RedactedBasicOps,
     Admin,
 }
 
 impl Role {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Role::Viewer => "viewer",
-            Role::Operator => "operator",
+            Role::RedactedViewer => "redacted-viewer",
+            Role::FullViewer => "full-viewer",
+            Role::RedactedBasicOps => "redacted-viewer+basic-operations",
             Role::Admin => "admin",
         }
     }
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "viewer" | "readonly" | "read-only" => Ok(Role::Viewer),
-            "operator" | "editor" => Ok(Role::Operator),
+            "redacted-viewer" => Ok(Role::RedactedViewer),
+            "full-viewer" => Ok(Role::FullViewer),
+            "redacted-viewer+basic-operations" => Ok(Role::RedactedBasicOps),
             "admin" | "administrator" => Ok(Role::Admin),
             other => Err(format!("unknown role '{other}'")),
         }
     }
+    pub fn needs_redacted_config(&self) -> bool {
+        matches!(self, Role::RedactedViewer | Role::RedactedBasicOps)
+    }
+    pub fn can_view_full_config(&self) -> bool {
+        matches!(self, Role::FullViewer | Role::Admin)
+    }
+    pub fn can_basic_ops(&self) -> bool {
+        matches!(self, Role::RedactedBasicOps | Role::Admin)
+    }
     pub fn can_write(&self) -> bool {
-        matches!(self, Role::Operator | Role::Admin)
+        matches!(self, Role::Admin)
     }
     pub fn can_commit(&self) -> bool {
         matches!(self, Role::Admin)
@@ -53,12 +65,10 @@ impl Role {
 pub struct User {
     pub username: String,
     pub password_hash: String,
-    #[serde(default = "default_role")]
     pub role: String,
     #[serde(default)]
     pub disabled: bool,
 }
-fn default_role() -> String { "viewer".into() }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct UsersFile {
@@ -385,7 +395,7 @@ mod tests {
         let plain = crate::fleet::ApiKeyConfig {
             key: "wfk-plain-token".into(),
             key_hash: None,
-            role: "viewer".into(),
+            role: "redacted-viewer".into(),
         };
         assert!(verify_api_key_secret("wfk-plain-token", &plain));
         assert!(!verify_api_key_secret("wrong", &plain));
@@ -393,7 +403,7 @@ mod tests {
         let legacy = crate::fleet::ApiKeyConfig {
             key: String::new(),
             key_hash: Some(h),
-            role: "viewer".into(),
+            role: "redacted-viewer".into(),
         };
         assert!(verify_api_key_secret("legacy-secret", &legacy));
         assert!(!verify_api_key_secret("wrong", &legacy));
@@ -428,7 +438,7 @@ mod tests {
         for name in ["alice.smith", "a+b@example.com", "用户 name"] {
             let s = Session {
                 username: name.into(),
-                role: Role::Operator,
+                role: Role::RedactedBasicOps,
                 expires_ms: now_ms() + 60_000,
                 csrf: "abcd".into(),
             };
@@ -443,19 +453,27 @@ mod tests {
     fn users_can_be_replaced_from_fleet_config() {
         let auth = AuthState::new(vec![], vec![3u8; 32], 60_000).unwrap();
         let hash = hash_password("fleetpw").unwrap();
-        let kdl = format!("site \"lab\" {{}}\nui-users {{\n    ui-user \"ops\" {{\n        password-hash \"{hash}\"\n        role \"operator\"\n    }}\n}}\n");
+        let kdl = format!("site \"lab\" {{}}\nui-users {{\n    ui-user \"ops\" {{\n        password-hash \"{hash}\"\n        role \"redacted-viewer+basic-operations\"\n    }}\n}}\n");
         let users = AuthState::users_from_fleet_text(&kdl).unwrap();
         auth.replace_users(users).unwrap();
         let u = auth.authenticate("ops", "fleetpw").unwrap();
-        assert_eq!(u.role, Role::Operator);
+        assert_eq!(u.role, Role::RedactedBasicOps);
         assert!(auth.authenticate("ops", "wrong").is_none());
     }
 
     #[test]
     fn roles_are_ordered_for_rbac() {
         assert!(Role::Admin.can_write() && Role::Admin.can_commit());
-        assert!(Role::Operator.can_write() && !Role::Operator.can_commit());
-        assert!(!Role::Viewer.can_write());
-        assert!(Role::Admin > Role::Operator && Role::Operator > Role::Viewer);
+        assert!(Role::Admin.can_basic_ops() && Role::Admin.can_view_full_config());
+        assert!(Role::RedactedBasicOps.can_basic_ops() && !Role::RedactedBasicOps.can_write());
+        assert!(Role::RedactedBasicOps.needs_redacted_config());
+        assert!(Role::FullViewer.can_view_full_config() && !Role::FullViewer.can_basic_ops());
+        assert!(Role::RedactedViewer.needs_redacted_config() && !Role::RedactedViewer.can_basic_ops());
+        assert!(Role::Admin > Role::RedactedBasicOps && Role::RedactedBasicOps > Role::FullViewer && Role::FullViewer > Role::RedactedViewer);
+        for name in ["redacted-viewer", "full-viewer", "redacted-viewer+basic-operations", "admin"] {
+            assert_eq!(Role::parse(name).unwrap().as_str(), name);
+        }
+        assert!(Role::parse("viewer").is_err());
+        assert!(Role::parse("operator").is_err());
     }
 }

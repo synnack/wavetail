@@ -167,8 +167,18 @@ const ENCRYPTION_MODES: &[&str] = &[
     "wpa2-psk", "wpa2-enterprise", "wpa3-enterprise", "wpa3-sae",
     "open", "enhanced-open", "open+enhanced-open",
 ];
-const UI_ROLES: &[&str] = &["viewer", "operator", "admin"];
-const API_KEY_ROLES: &[&str] = &["viewer", "operator"];
+const UI_ROLES: &[&str] = &[
+    "redacted-viewer",
+    "full-viewer",
+    "redacted-viewer+basic-operations",
+    "admin",
+];
+const API_KEY_ROLES: &[&str] = &[
+    "redacted-viewer",
+    "full-viewer",
+    "redacted-viewer+basic-operations",
+    "admin",
+];
 const BOOL_VALUES: &[&str] = &["enable", "disable"];
 const CHANNEL_WIDTHS: &[&str] = &["20", "40", "80", "160", "320"];
 const HTMODES: &[&str] = &[
@@ -474,9 +484,10 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
             _ => "Wireless encryption mode",
         },
         "role" => match opt {
-            "viewer" => "Read-only access",
-            "operator" => "Read/write access",
-            "admin" => "Administrator access",
+            "redacted-viewer" => "Read-only access with secrets redacted",
+            "full-viewer" => "Read-only access including configuration secrets",
+            "redacted-viewer+basic-operations" => "Redacted viewer plus kick and reauth",
+            "admin" => "Full administrator access",
             _ => "Role",
         },
         "channel-width" => "Channel width in MHz",
@@ -865,7 +876,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
         return match opt {
             "password" => "Set the UI user's password (Argon2id-hashed locally into password-hash)",
             "password-hash" => "Argon2id password hash (legacy pbkdf2-sha256 accepted)",
-            "role" => "UI role: viewer, operator or admin",
+            "role" => "Role: redacted-viewer, full-viewer, redacted-viewer+basic-operations or admin",
             "disabled" => "Disable this UI user account",
             "enabled" => "Enable/disable this feature",
             "host" => "Remote host",
@@ -2716,9 +2727,9 @@ ap "ap1" {
         assert_eq!(line, "set ap-group default radio 2g ssid lab-eap ");
         let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
         assert_eq!(line, "set ap-group default radio 2g radio-profile rp1 ");
-        let args: Vec<String> = ["set", "ui-user", "admin", "role", "operator"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["set", "ui-user", "admin", "role", "redacted-viewer"].iter().map(|s| s.to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
-        assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "operator"]);
+        assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "redacted-viewer"]);
         let args: Vec<String> = ["set", "ui-user", "admin", "password", "secret"].iter().map(|s| s.to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ui-user", "admin", "password", "secret"]);
@@ -2764,9 +2775,9 @@ ap "ap1" {
         assert!(cands.contains(&"key-hash".to_string()) || cands.contains(&"role".to_string()) || cands.is_empty());
         let (line, _) = complete_line("set api-keys api-key mcp ro", &ctx);
         assert_eq!(line, "set api-keys api-key mcp role ");
-        let args: Vec<String> = ["api-keys", "api-key", "mcp", "role", "operator"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["api-keys", "api-key", "mcp", "role", "redacted-viewer"].iter().map(|s| s.to_string()).collect();
         let resolved = resolve_path_args(&args).unwrap();
-        assert_eq!(resolved, vec!["api-key".to_string(), "mcp".to_string(), "role".to_string(), "operator".to_string()]);
+        assert_eq!(resolved, vec!["api-key".to_string(), "mcp".to_string(), "role".to_string(), "redacted-viewer".to_string()]);
     }
 
         #[test]
@@ -2992,13 +3003,23 @@ ap "ap1" {
     #[test]
     fn value_completions_cover_roles_booleans_and_encryption() {
         let ctx = CompletionContext::default();
-        let (line, _) = complete_line("set ui-user admin role o", &ctx);
-        assert_eq!(line, "set ui-user admin role operator ");
+        let (line, _) = complete_line("set ui-user admin role fu", &ctx);
+        assert_eq!(line, "set ui-user admin role full-viewer ");
+        let (line, _) = complete_line("set ui-user admin role red", &ctx);
+        assert_eq!(line, "set ui-user admin role redacted-viewer");
         let (line, _) = complete_line("set api-key mcp role a", &ctx);
-        assert_eq!(line, "set api-key mcp role a");
+        assert_eq!(line, "set api-key mcp role admin ");
         let (line, cands) = complete_line("set api-key mcp role ", &ctx);
         assert_eq!(line, "set api-key mcp role ");
-        assert_eq!(cands, vec!["viewer".to_string(), "operator".to_string()]);
+        assert_eq!(
+            cands,
+            vec![
+                "redacted-viewer".to_string(),
+                "full-viewer".to_string(),
+                "redacted-viewer+basic-operations".to_string(),
+                "admin".to_string(),
+            ]
+        );
         let (line, _) = complete_line("set ssid-profile p ft e", &ctx);
         assert_eq!(line, "set ssid-profile p ft enable ");
         let (line, cands) = complete_line("set vlan 100 routed-interface ", &ctx);

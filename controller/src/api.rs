@@ -2123,18 +2123,34 @@ async fn route_config(
     is_admin: bool,
     actor: Option<&str>,
 ) -> Vec<u8> {
+    route_config_inner(cfg, method, path, body, is_admin, actor, false).await
+}
+
+async fn route_config_inner(
+    cfg: &ConfigManager,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    is_admin: bool,
+    actor: Option<&str>,
+    redact: bool,
+) -> Vec<u8> {
     if !is_admin {
         return error_response("403 Forbidden", "controller certificate required");
     }
     match (method, path) {
-        ("GET", "/v1/config/active") => response(
-            "200 OK",
-            &serde_json::json!({"config": cfg.active_text()}),
-        ),
-        ("GET", "/v1/config/candidate") => response(
-            "200 OK",
-            &serde_json::json!({"config": cfg.candidate_text()}),
-        ),
+        ("GET", "/v1/config/active") => {
+            let text = cfg
+                .active_text()
+                .map(|t| if redact { crate::config::redact_config_text(&t) } else { t });
+            response("200 OK", &serde_json::json!({"config": text}))
+        }
+        ("GET", "/v1/config/candidate") => {
+            let text = cfg
+                .candidate_text()
+                .map(|t| if redact { crate::config::redact_config_text(&t) } else { t });
+            response("200 OK", &serde_json::json!({"config": text}))
+        }
         ("POST", "/v1/config/configure") => match cfg.configure() {
             Ok(text) => response("200 OK", &serde_json::json!({"config": text})),
             Err(e) => error_response("400 Bad Request", e),
@@ -2180,10 +2196,13 @@ async fn route_config(
                 Err(e) => error_response("400 Bad Request", e),
             }
         }
-        ("GET", "/v1/config/compare") => match cfg.compare() {
-            Ok(diff) => response("200 OK", &serde_json::json!({"diff": diff})),
-            Err(e) => error_response("400 Bad Request", e),
-        },
+        ("GET", "/v1/config/compare") => {
+            let result = if redact { cfg.compare_redacted() } else { cfg.compare() };
+            match result {
+                Ok(diff) => response("200 OK", &serde_json::json!({"diff": diff})),
+                Err(e) => error_response("400 Bad Request", e),
+            }
+        }
         ("POST", "/v1/config/commit") => {
             #[derive(Deserialize)]
             struct CommitReq {
@@ -2308,33 +2327,76 @@ fn api_key_auth(cfg: &ConfigManager, headers: &[(String, String)]) -> Option<(St
     None
 }
 
-/// Which routes a bearer API key may touch. viewer = read-only; operator =
-/// the full configuration API (view + candidate/commit workflow).
+fn path_without_query(path: &str) -> &str {
+    path.split_once('?').map(|(p, _)| p).unwrap_or(path)
+}
+
+fn query_requests_redaction(path: &str) -> bool {
+    path.split_once('?')
+        .map(|(_, q)| q.split('&').any(|kv| kv == "redact=1" || kv == "redact=true"))
+        .unwrap_or(false)
+}
+
+/// Which routes a bearer API key may touch.
 fn api_role_allows(role: crate::auth::Role, method: &str, path: &str) -> bool {
-    let read_only = path.starts_with("/v1/read/")
-        || path == "/v1/config/active"
-        || path == "/v1/config/candidate"
-        || path == "/v1/config/compare";
-    let _ = read_only;
+    let path = path_without_query(path);
+    if path.starts_with("/v1/read/") {
+        return method == "GET";
+    }
+    let config_read = matches!(
+        path,
+        "/v1/config/active" | "/v1/config/candidate" | "/v1/config/compare"
+    );
     match role {
-        crate::auth::Role::Viewer => method == "GET" && read_only,
-        // operator: the read surface plus the full configuration workflow
-        _ => path.starts_with("/v1/read/") || path.starts_with("/v1/config/"),
+        crate::auth::Role::Admin => {
+            path.starts_with("/v1/config/")
+                || (method == "POST"
+                    && matches!(
+                        path,
+                        "/v1/admin/client/kick"
+                            | "/v1/admin/client/reauth"
+                            | "/v1/admin/blacklist/add"
+                            | "/v1/admin/blacklist/remove"
+                    ))
+        }
+        crate::auth::Role::FullViewer => {
+            method == "GET"
+                && (config_read
+                    || matches!(
+                        path,
+                        "/v1/config/log"
+                            | "/v1/config/git/status"
+                            | "/v1/config/git/history"
+                    ))
+        }
+        crate::auth::Role::RedactedViewer => method == "GET" && config_read,
+        crate::auth::Role::RedactedBasicOps => {
+            (method == "GET" && config_read)
+                || (method == "POST"
+                    && matches!(path, "/v1/admin/client/kick" | "/v1/admin/client/reauth"))
+        }
     }
 }
 
 /// Read-only JSON state for API-key/MCP clients. Read-only by construction:
 /// no key material beyond what the UI already shows, bounded result sizes.
-async fn route_read(store: &std::sync::Arc<StateStore>, cfg: &ConfigManager, path: &str) -> Vec<u8> {
+async fn route_read(
+    store: &std::sync::Arc<StateStore>,
+    cfg: &ConfigManager,
+    path: &str,
+    redact_config: bool,
+) -> Vec<u8> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let q = |key: &str| {
         query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == key).map(|(_, v)| v.to_string())
     };
     match route {
-        "/v1/read/config" => response(
-            "200 OK",
-            &serde_json::json!({"config": cfg.active_text(), "candidate": cfg.candidate_text()}),
-        ),
+        "/v1/read/config" => {
+            let redact = redact_config || query_requests_redaction(path);
+            let active = cfg.active_text().map(|t| if redact { crate::config::redact_config_text(&t) } else { t });
+            let candidate = cfg.candidate_text().map(|t| if redact { crate::config::redact_config_text(&t) } else { t });
+            response("200 OK", &serde_json::json!({"config": active, "candidate": candidate}))
+        }
         "/v1/read/status" => {
             let at = now_ms();
             let aps = crate::users::build_aps(store, at);
@@ -2472,18 +2534,32 @@ async fn route_one(
         Ok(r) => r,
         Err(_) => return Err(()),
     };
-    // Bearer API-key auth (automation/MCP): viewer keys get the read-only
-    // surface, operator keys the full configuration workflow. Certificate
-    // identity (cn) takes precedence when present.
+    // Bearer API-key auth (automation/MCP): role gates read/config access
+    // and basic client operations; admin keys run the full workflow.
+    // Certificate identity (cn) takes precedence when present.
     let api_auth = api_key_auth(config, &headers);
     let api_actor = api_auth.as_ref().map(|(n, _)| format!("api-key:{n}"));
+    let path_only = path_without_query(&path);
+    let redact_query = query_requests_redaction(&path);
     let (response, config_changed) = if path.starts_with("/v1/read/") {
-        if cn.is_none() && api_auth.is_none() {
+        let read_config = path_only == "/v1/read/config";
+        if read_config && api_auth.is_none() && !is_admin {
+            (error_response("403 Forbidden", "API key required to read configuration"), false)
+        } else if cn.is_none() && api_auth.is_none() {
             (error_response("403 Forbidden", "client certificate or API key required"), false)
         } else if method != "GET" {
             (error_response("405 Method Not Allowed", "read routes are GET only"), false)
         } else {
-            (route_read(store, config, &path).await, false)
+            let redact = if is_admin && api_auth.is_none() {
+                redact_query
+            } else {
+                api_auth
+                    .as_ref()
+                    .map(|(_, role)| role.needs_redacted_config())
+                    .unwrap_or(false)
+                    || redact_query
+            };
+            (route_read(store, config, &path, redact).await, false)
         }
     } else if path == "/v1/agent/transport" && method == "POST" {
         let local = tls.get_ref().0.local_addr().ok()
@@ -2517,29 +2593,33 @@ async fn route_one(
                 Err(e) => (error_response("400 Bad Request", e), false),
             }
         }
-    } else if let (true, Some(actor), Some(_role)) = (cn.is_none(), api_actor.as_ref(), api_auth.as_ref()) {
-        // Bearer-authenticated request: operator keys run the config
-        // workflow; anything else was already filtered by api_role_allows.
-        if !api_role_allows(_role.1, &method, &path) {
+    } else if let (true, Some(actor), Some(role)) = (cn.is_none(), api_actor.as_ref(), api_auth.as_ref()) {
+        // Bearer-authenticated request: role gates the config workflow and
+        // basic client operations.
+        if !api_role_allows(role.1, &method, &path) {
             (error_response("403 Forbidden", "api key role does not permit this route"), false)
-        } else if path.starts_with("/v1/config") {
-            let resp = route_config(config, &method, &path, &body, true, Some(actor)).await;
+        } else if path_only.starts_with("/v1/config") {
+            let redact = role.1.needs_redacted_config() || redact_query;
+            let resp = route_config_inner(config, &method, path_only, &body, true, Some(actor), redact).await;
             let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-            let changed = ok && (path == "/v1/config/commit"
-                || path == "/v1/config/rollback"
-                || path == "/v1/config/git/pull"
-                || path == "/v1/config/confirm");
+            let changed = ok && (path_only == "/v1/config/commit"
+                || path_only == "/v1/config/rollback"
+                || path_only == "/v1/config/git/pull"
+                || path_only == "/v1/config/confirm");
             (resp, changed)
+        } else if path_only.starts_with("/v1/admin/") {
+            let resp = route(store, &method, path_only, &body, true, Some(actor), peer_ip).await;
+            (resp, false)
         } else {
             (error_response("404 Not Found", "unknown route"), false)
         }
-    } else if path.starts_with("/v1/config") {
-        let resp = route_config(config, &method, &path, &body, is_admin, cn).await;
+    } else if path_only.starts_with("/v1/config") {
+        let resp = route_config_inner(config, &method, path_only, &body, is_admin, cn, redact_query).await;
         let ok = String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200");
-        let changed = ok && (path == "/v1/config/commit"
-            || path == "/v1/config/rollback"
-            || path == "/v1/config/git/pull"
-            || path == "/v1/config/confirm");
+        let changed = ok && (path_only == "/v1/config/commit"
+            || path_only == "/v1/config/rollback"
+            || path_only == "/v1/config/git/pull"
+            || path_only == "/v1/config/confirm");
         (resp, changed)
     } else {
         (route(store, &method, &path, &body, is_admin, cn, peer_ip).await, false)
@@ -4066,7 +4146,7 @@ ap "ap1" {
             serde_json::json!(false), None,
         );
         let (cfg, _dir) = manager("read-issues");
-        let resp = route_read(&store, &cfg, "/v1/read/issues").await;
+        let resp = route_read(&store, &cfg, "/v1/read/issues", false).await;
         let body = json_body(&resp);
         assert_eq!(body["counts"]["critical"], 1, "{body}");
         assert_eq!(body["issues"][0]["kind"], "controller_uplink_down", "{body}");
@@ -4294,16 +4374,27 @@ ap "ap1" {
         assert_eq!(api_bearer(&[("x-api-key".into(), "wfk_alt".into())]).as_deref(), Some("wfk_alt"));
         assert_eq!(api_bearer(&[]), None);
         assert_eq!(api_bearer(&[("authorization".into(), "Basic zzz".into())]), None);
-        // viewer: GET reads only
-        assert!(api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/read/status"));
-        assert!(api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/config/active"));
-        assert!(!api_role_allows(crate::auth::Role::Viewer, "POST", "/v1/config/set"));
-        assert!(!api_role_allows(crate::auth::Role::Viewer, "GET", "/v1/config/log"));
-        // operator: reads + full config workflow
-        assert!(api_role_allows(crate::auth::Role::Operator, "POST", "/v1/config/set"));
-        assert!(api_role_allows(crate::auth::Role::Operator, "POST", "/v1/config/commit"));
-        assert!(api_role_allows(crate::auth::Role::Operator, "GET", "/v1/read/logs?q=x"));
-        assert!(!api_role_allows(crate::auth::Role::Operator, "POST", "/v1/agent/client"));
+        use crate::auth::Role;
+        // redacted viewer: reads + redacted config only
+        assert!(api_role_allows(Role::RedactedViewer, "GET", "/v1/read/status"));
+        assert!(api_role_allows(Role::RedactedViewer, "GET", "/v1/config/active"));
+        assert!(!api_role_allows(Role::RedactedViewer, "POST", "/v1/config/set"));
+        assert!(!api_role_allows(Role::RedactedViewer, "GET", "/v1/config/log"));
+        // full viewer: full read-only config including history/log
+        assert!(api_role_allows(Role::FullViewer, "GET", "/v1/config/active"));
+        assert!(api_role_allows(Role::FullViewer, "GET", "/v1/config/log"));
+        assert!(!api_role_allows(Role::FullViewer, "POST", "/v1/config/set"));
+        // basic operations: redacted config reads + kick/reauth
+        assert!(api_role_allows(Role::RedactedBasicOps, "POST", "/v1/admin/client/kick"));
+        assert!(api_role_allows(Role::RedactedBasicOps, "POST", "/v1/admin/client/reauth"));
+        assert!(!api_role_allows(Role::RedactedBasicOps, "POST", "/v1/admin/blacklist/add"));
+        assert!(!api_role_allows(Role::RedactedBasicOps, "POST", "/v1/config/set"));
+        // admin: full config workflow + admin client actions
+        assert!(api_role_allows(Role::Admin, "POST", "/v1/config/set"));
+        assert!(api_role_allows(Role::Admin, "POST", "/v1/config/commit"));
+        assert!(api_role_allows(Role::Admin, "GET", "/v1/read/logs?q=x"));
+        assert!(api_role_allows(Role::Admin, "POST", "/v1/admin/blacklist/add"));
+        assert!(!api_role_allows(Role::Admin, "POST", "/v1/agent/client"));
     }
 
     #[tokio::test]
@@ -4325,29 +4416,56 @@ ap "ap1" {
             serde_json::json!({"tk":"aabb","kck_verified":true}), None,
         );
         let (cfg, _dir) = manager("read-api");
-        let resp = route_read(&store, &cfg, "/v1/read/status").await;
+        let resp = route_read(&store, &cfg, "/v1/read/status", false).await;
         let body = json_body(&resp);
         assert!(body["aps"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{body}");
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
-        let resp = route_read(&store, &cfg, "/v1/read/client?mac=02:00:00:00:00:42").await;
+        let raw_cfg = route_read(&store, &cfg, "/v1/read/config", false).await;
+        let raw_text = json_body(&raw_cfg)["config"].as_str().unwrap_or("").to_string();
+        assert!(raw_text.contains("psk-public"), "{raw_text}");
+        let redacted_cfg = route_read(&store, &cfg, "/v1/read/config", true).await;
+        let redacted_text = json_body(&redacted_cfg)["config"].as_str().unwrap_or("").to_string();
+        assert!(!redacted_text.contains("psk-public"), "{redacted_text}");
+        assert!(redacted_text.contains("key \"***\""), "{redacted_text}");
+        let query_redacted = route_read(&store, &cfg, "/v1/read/config?redact=1", false).await;
+        let query_text = json_body(&query_redacted)["config"].as_str().unwrap_or("").to_string();
+        assert!(!query_text.contains("psk-public"), "{query_text}");
+        let active_red = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), true).await;
+        let active_text = json_body(&active_red)["config"].as_str().unwrap_or("").to_string();
+        assert!(!active_text.contains("psk-public"), "{active_text}");
+        assert!(active_text.contains("key \"***\""), "{active_text}");
+        let active_full = route_config_inner(&cfg, "GET", "/v1/config/active", b"", true, Some("controller0"), false).await;
+        assert!(json_body(&active_full)["config"].as_str().unwrap_or("").contains("psk-public"));
+        let resp = route_read(&store, &cfg, "/v1/read/client?mac=02:00:00:00:00:42", false).await;
         let body = json_body(&resp);
         assert_eq!(body["ap"], "ap1");
         assert_eq!(body["ssid"], "lab");
         // tk object exposed, raw key bytes stripped.
         assert!(body["tk"].get("tk").is_none(), "{body}");
         assert_eq!(body["tk"]["kck_verified"], true);
-        let bad = route_read(&store, &cfg, "/v1/read/client").await;
+        cfg.configure().unwrap();
+        let changed = CFG
+            .replace("ssid \"ssid\"", "ssid \"changed\"")
+            .replace("key \"psk-public\"", "key \"new-secret\"");
+        cfg.load_override(&changed).unwrap();
+        let cmp_red = route_config_inner(&cfg, "GET", "/v1/config/compare", b"", true, Some("controller0"), true).await;
+        let diff = json_body(&cmp_red)["diff"].as_str().unwrap_or("").to_string();
+        assert!(!diff.contains("new-secret"), "{diff}");
+        assert!(!diff.contains("psk-public"), "{diff}");
+        assert!(diff.contains("ssid \"changed\""), "{diff}");
+        assert!(diff.contains("key \"***\""), "{diff}");
+        let bad = route_read(&store, &cfg, "/v1/read/client", false).await;
         assert!(String::from_utf8_lossy(&bad).contains("400"));
-        let mdns = route_read(&store, &cfg, "/v1/read/mdns").await;
+        let mdns = route_read(&store, &cfg, "/v1/read/mdns", false).await;
         assert!(String::from_utf8_lossy(&mdns).starts_with("HTTP/1.1 200"));
         // logs without a backend degrade to an explicit telemetry_error.
         let saved = crate::telemetry::clickhouse_url();
         crate::telemetry::set_clickhouse_url(None);
-        let resp = route_read(&store, &cfg, "/v1/read/logs?minutes=5").await;
+        let resp = route_read(&store, &cfg, "/v1/read/logs?minutes=5", false).await;
         let body = json_body(&resp);
         assert!(body["telemetry_error"].is_string(), "{body}");
         crate::telemetry::set_clickhouse_url(saved);
-        let unknown = route_read(&store, &cfg, "/v1/read/nope").await;
+        let unknown = route_read(&store, &cfg, "/v1/read/nope", false).await;
         assert!(String::from_utf8_lossy(&unknown).contains("404"));
     }
 

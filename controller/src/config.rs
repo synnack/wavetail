@@ -319,7 +319,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
             return Err(format!("ui-user '{name}': invalid username"));
         }
-        if !["viewer", "operator", "admin"].contains(&u.role.as_str()) {
+        if !matches!(u.role.as_str(), "redacted-viewer" | "full-viewer" | "redacted-viewer+basic-operations" | "admin") {
             return Err(format!("ui-user '{name}': invalid role '{}'", u.role));
         }
         if !crate::auth::valid_password_hash(&u.password_hash) {
@@ -330,8 +330,11 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
             return Err(format!("api-key '{name}': invalid name"));
         }
-        if !["viewer", "operator"].contains(&k.role.as_str()) {
-            return Err(format!("api-key '{name}': role must be viewer or operator, not '{}'", k.role));
+        if !matches!(k.role.as_str(), "redacted-viewer" | "full-viewer" | "redacted-viewer+basic-operations" | "admin") {
+            return Err(format!(
+                "api-key '{name}': role must be redacted-viewer, full-viewer, redacted-viewer+basic-operations or admin, not '{}'",
+                k.role
+            ));
         }
         let has_key = !k.key.trim().is_empty();
         let legacy = k.key_hash.as_deref().filter(|h| !h.is_empty());
@@ -2384,6 +2387,13 @@ impl ConfigManager {
         Ok(unified_diff(&active, &candidate))
     }
 
+    /// Pending diff with secret-bearing values redacted in-place for viewers.
+    pub fn compare_redacted(&self) -> Result<String, String> {
+        let active = self.active_text();
+        let candidate = self.candidate_text();
+        Ok(compare_texts_redacted(active.as_deref(), candidate.as_deref()))
+    }
+
     pub fn check_candidate(&self) -> Result<FleetConfig, String> {
         let candidate = self.candidate_text().ok_or_else(|| {
             "nothing to commit: no candidate configuration (start one with 'wifictl configure', then make changes)".to_string()
@@ -2782,6 +2792,63 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+const REDACTED_CONFIG_FIELDS: &[&str] = &["key", "key-hash", "radius-secret", "password-hash"];
+
+fn collect_redaction_spans(doc: &KdlDocument, spans: &mut Vec<(usize, usize)>) {
+    for node in doc.nodes() {
+        let node_sensitive = REDACTED_CONFIG_FIELDS.contains(&node.name().value());
+        for entry in node.entries() {
+            let property_sensitive = entry
+                .name()
+                .map(|n| REDACTED_CONFIG_FIELDS.contains(&n.value()))
+                .unwrap_or(false);
+            if node_sensitive || property_sensitive {
+                let span = entry.span();
+                let end = span.offset().saturating_add(span.len());
+                let value_len = entry.format().map(|f| f.value_repr.len()).unwrap_or(0);
+                if value_len > 0 && end >= value_len {
+                    spans.push((end - value_len, end));
+                }
+            }
+        }
+        if let Some(children) = node.children() {
+            collect_redaction_spans(children, spans);
+        }
+    }
+}
+
+/// Replace secret values in place, preserving the rest of the KDL text
+/// (formatting, comments and node structure) byte-for-byte.
+pub fn redact_config_text(text: &str) -> String {
+    let Ok(doc) = text.parse::<KdlDocument>() else { return text.to_string(); };
+    let mut spans = Vec::new();
+    collect_redaction_spans(&doc, &mut spans);
+    spans.sort_unstable();
+    spans.dedup();
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    for (start, end) in spans {
+        if start < pos || end > bytes.len() || start >= end {
+            continue;
+        }
+        out.extend_from_slice(&bytes[pos..start]);
+        out.extend_from_slice(b"\"***\"");
+        pos = end;
+    }
+    out.extend_from_slice(&bytes[pos..]);
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Diff two configuration texts after text-preserving redaction of both sides.
+pub fn compare_texts_redacted(active: Option<&str>, candidate: Option<&str>) -> String {
+    let active_redacted = active.map(redact_config_text).unwrap_or_default();
+    let candidate_redacted = candidate
+        .map(redact_config_text)
+        .unwrap_or_else(|| active_redacted.clone());
+    unified_diff(&active_redacted, &candidate_redacted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3155,7 +3222,7 @@ ap "ap1" {
     #[test]
     fn set_ui_user_password_hash_and_role_paths() {
         let text = set_config_path(BASE, "ui-user.admin.password-hash", "pbkdf2-sha256$100000$aa$bb").unwrap();
-        let text = set_config_path(&text, "ui-user.admin.role", "operator").unwrap();
+        let text = set_config_path(&text, "ui-user.admin.role", "redacted-viewer").unwrap();
         assert!(text.contains("ui-user") && text.contains("admin"), "{text}");
         assert!(text.contains("password-hash"), "{text}");
         let deleted = delete_config_path(&text, "ui-user.admin").unwrap();
@@ -3239,20 +3306,20 @@ ap "ap1" {
     fn api_key_set_delete_and_display_roundtrip() {
         let text = "site \"s\" {\n}\n";
         let t = set_config_path(text, "api-key.mcp.key", "plain-secret-token").unwrap();
-        let t = set_config_path(&t, "api-key.mcp.role", "operator").unwrap();
+        let t = set_config_path(&t, "api-key.mcp.role", "redacted-viewer+basic-operations").unwrap();
         assert!(t.contains("api-keys") && t.contains("api-key"), "{t}");
         assert!(t.contains("plain-secret-token"), "{t}");
         let fleet = crate::fleet::parse_kdl(&t).unwrap();
         validate_fleet(&fleet).unwrap();
         assert_eq!(fleet.api_keys["mcp"].key, "plain-secret-token");
-        assert_eq!(fleet.api_keys["mcp"].role, "operator");
+        assert_eq!(fleet.api_keys["mcp"].role, "redacted-viewer+basic-operations");
         // The display/set conversion must reproduce it as set commands.
         let cmds = render_set_commands(&t).unwrap();
         assert!(cmds.contains("set api-key mcp key plain-secret-token"), "{cmds}");
-        assert!(cmds.contains("set api-key mcp role operator"), "{cmds}");
+        assert!(cmds.contains("set api-key mcp role redacted-viewer+basic-operations"), "{cmds}");
         // Property and whole-node delete.
         let no_role = delete_config_path(&t, "api-key.mcp.role").unwrap();
-        assert!(!no_role.contains("operator"), "{no_role}");
+        assert!(!no_role.contains("redacted-viewer+basic-operations"), "{no_role}");
         let gone = delete_config_path(&t, "api-key.mcp").unwrap();
         assert!(!gone.contains("mcp") && !gone.contains("plain-secret-token"), "{gone}");
         // Deleting an absent property errors cleanly.
@@ -3703,5 +3770,48 @@ ap "ap2" {
         assert!(cmds.contains("set vlan vlan100 vlan-id 100"), "{cmds}");
         assert!(cmds.contains("set vlan vlan100 routed-interface subnet-ipv4 10.0.100.0/24"), "{cmds}");
         assert!(!cmds.contains("vlan5"), "{cmds}");
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn text_preserving_redaction_handles_all_kdl_value_forms() {
+        let text = "// keep this comment\napi-keys {\n    api-key \"mcp\" {\n        key plain-secret-token\n        key-hash pbkdf2-sha256$100000$aa$bb\n        role \"redacted-viewer\"\n    }\n}\nssid-profiles {\n    ssid-profile \"p\" {\n        ssid \"lab\"\n        key \"wifi-secret\"\n        radius-secret #\"raw-secret\"#\n    }\n}\n/* block comment */\n\"key\" \"quoted-node-secret\"; password-hash \"esc\\\"secret\"\n";
+        let redacted = redact_config_text(text);
+        for secret in ["plain-secret-token", "pbkdf2-sha256", "wifi-secret", "raw-secret", "quoted-node-secret", "esc\\\"secret"] {
+            assert!(!redacted.contains(secret), "{secret} leaked in {redacted}");
+        }
+        assert!(redacted.contains("// keep this comment"), "{redacted}");
+        assert!(redacted.contains("/* block comment */"), "{redacted}");
+        assert!(redacted.contains("role \"redacted-viewer\""), "{redacted}");
+        assert!(redacted.contains("key \"***\""), "{redacted}");
+        assert!(redacted.contains("radius-secret \"***\""), "{redacted}");
+        assert!(redacted.contains("password-hash \"***\""), "{redacted}");
+        assert!(redacted.parse::<KdlDocument>().is_ok(), "{redacted}");
+
+        let multi = "ssid-profile \"p\" {\n    key \"\"\"\nline one\nsecret line\n\"\"\"\n    ssid \"lab\"\n}\n";
+        let redacted_multi = redact_config_text(multi);
+        assert!(!redacted_multi.contains("secret line"), "{redacted_multi}");
+        assert!(redacted_multi.contains("line one") == false, "{redacted_multi}");
+        assert!(redacted_multi.contains("ssid \"lab\""), "{redacted_multi}");
+
+        // Non-ASCII text before a secret must not corrupt byte offsets.
+        let unicode = "site \"café\" {\n}\nssid-profile \"p\" {\n    key \"unicode-secret\"\n}\n";
+        let redacted_unicode = redact_config_text(unicode);
+        assert!(!redacted_unicode.contains("unicode-secret"), "{redacted_unicode}");
+        assert!(redacted_unicode.contains("café"), "{redacted_unicode}");
+        assert!(redacted_unicode.parse::<KdlDocument>().is_ok(), "{redacted_unicode}");
+
+        let diff = compare_texts_redacted(
+            Some("ssid-profile \"p\" {\n    ssid \"old\"\n    key \"old-secret\"\n}\n"),
+            Some("ssid-profile \"p\" {\n    ssid \"new\"\n    key \"new-secret\"\n}\n"),
+        );
+        assert!(!diff.contains("old-secret"), "{diff}");
+        assert!(!diff.contains("new-secret"), "{diff}");
+        assert!(diff.contains("ssid \"new\""), "{diff}");
+        assert!(diff.contains("key \"***\""), "{diff}");
     }
 }

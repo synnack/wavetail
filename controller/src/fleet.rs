@@ -118,7 +118,7 @@ pub struct UiUserConfig {
 
 /// Bearer API key for automation/MCP clients, stored in fleet.kdl. The
 /// secret is a plaintext long-lived bearer token in fleet.kdl (legacy key-hash entries remain accepted); the role gates
-/// the key to read-only (viewer) or read-write (operator) API access.
+/// the key to redacted-viewer, full-viewer, basic-operations or admin access.
 #[derive(Debug, Clone)]
 pub struct ApiKeyConfig {
     /// Plaintext bearer token stored in fleet.kdl (used directly per request).
@@ -1654,7 +1654,8 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ui_user_nodes {
         let name = node_arg_string(node, 0).ok_or("ui-user missing name argument")?;
         let password_hash = node_field_string(node, &["password-hash"]).unwrap_or_default();
-        let role = node_field_string(node, &["role"]).unwrap_or_else(|| "viewer".into());
+        let role = node_field_string(node, &["role"])
+            .ok_or_else(|| format!("ui-user '{name}': role is required"))?;
         let disabled = node_field_bool(node, &["disabled"])?.unwrap_or(false);
         if let Some(children) = node.children() {
             for child in children.nodes() {
@@ -1672,7 +1673,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         let name = node_arg_string(node, 0).ok_or("api-key missing name argument")?;
         let key = node_field_string(node, &["key"]).unwrap_or_default();
         let key_hash = node_field_string(node, &["key-hash"]).filter(|h| !h.is_empty());
-        let role = node_field_string(node, &["role"]).unwrap_or_else(|| "viewer".into());
+        let role = node_field_string(node, &["role"]).unwrap_or_else(|| "redacted-viewer".into());
         if let Some(children) = node.children() {
             for child in children.nodes() {
                 match child.name().value() {
@@ -2854,26 +2855,31 @@ ap "test-ap" {
 api-keys {
     api-key "mcp" {
         key "plain-secret-token"
-        role "operator"
+        role "redacted-viewer+basic-operations"
     }
 }
 api-key "probe" {
     key-hash "pbkdf2-sha256$100000$cc$dd"
-    role "viewer"
+    role "full-viewer"
+}
+api-key "defaulted" {
+    key "default-secret"
 }
 "#;
         let fleet = parse_kdl(kdl).unwrap();
         assert_eq!(fleet.api_keys["mcp"].key, "plain-secret-token");
-        assert_eq!(fleet.api_keys["mcp"].role, "operator");
+        assert_eq!(fleet.api_keys["mcp"].role, "redacted-viewer+basic-operations");
         assert_eq!(fleet.api_keys["probe"].key_hash.as_deref(), Some("pbkdf2-sha256$100000$cc$dd"));
-        assert_eq!(fleet.api_keys["probe"].role, "viewer");
+        assert_eq!(fleet.api_keys["probe"].role, "full-viewer");
+        assert_eq!(fleet.api_keys["defaulted"].role, "redacted-viewer");
         let out = render_kdl(&fleet).unwrap();
         let reparsed = parse_kdl(&out).unwrap();
         assert_eq!(reparsed.api_keys["mcp"].key, "plain-secret-token");
         assert_eq!(reparsed.api_keys["probe"].key_hash.as_deref(), Some("pbkdf2-sha256$100000$cc$dd"));
-        assert_eq!(reparsed.api_keys["probe"].role, "viewer");
+        assert_eq!(reparsed.api_keys["probe"].role, "full-viewer");
+        assert_eq!(reparsed.api_keys["defaulted"].role, "redacted-viewer");
         // Validation: bad role and malformed legacy hash are rejected.
-        let bad_role = kdl.replace("role \"operator\"", "role \"admin\"");
+        let bad_role = kdl.replace("role \"redacted-viewer+basic-operations\"", "role \"superuser\"");
         assert!(crate::config::validate_fleet(&parse_kdl(&bad_role).unwrap()).is_err());
         let bad_hash = kdl.replace("pbkdf2-sha256$100000$cc$dd", "secret");
         assert!(crate::config::validate_fleet(&parse_kdl(&bad_hash).unwrap()).is_err());
@@ -2921,6 +2927,8 @@ ap "a" {
         let bad_role = kdl.replace("role \"admin\"", "role \"superuser\"");
         let bad = parse_kdl(&bad_role).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("invalid role"));
+        let missing_role = kdl.replace("        role \"admin\"\n", "");
+        assert!(parse_kdl(&missing_role).unwrap_err().contains("role is required"));
         let bad_hash = kdl.replace("pbkdf2-sha256$100000$aa$bb", "plaintext");
         let bad = parse_kdl(&bad_hash).unwrap();
         assert!(crate::config::validate_fleet(&bad).unwrap_err().contains("password-hash"));

@@ -592,10 +592,19 @@ fn parse_role(claims: &Claims, role_claim: Option<&str>) -> Role {
         .collect();
     if lower.iter().any(|v| v == "admin" || v == "administrator" || v.ends_with("/admin")) {
         Role::Admin
-    } else if lower.iter().any(|v| v == "operator" || v == "editor" || v.ends_with("/operator")) {
-        Role::Operator
+    } else if lower.iter().any(|v| {
+        v == "redacted-viewer+basic-operations"
+            || v == "basic-operations"
+            || v == "operator"
+            || v == "editor"
+            || v.ends_with("/redacted-viewer+basic-operations")
+            || v.ends_with("/operator")
+    }) {
+        Role::RedactedBasicOps
+    } else if lower.iter().any(|v| v == "full-viewer" || v.ends_with("/full-viewer")) {
+        Role::FullViewer
     } else {
-        Role::Viewer
+        Role::RedactedViewer
     }
 }
 
@@ -874,7 +883,7 @@ mod tests {
             "iat": now - 10,
             "nonce": nonce,
             "preferred_username": "alice",
-            "wifictl_role": "operator",
+            "wifictl_role": "redacted-viewer+basic-operations",
         });
         if alg != "ES256" && alg != "ES384" {
             obj["at_hash"] = Value::String(at_hash_for(alg, access_token).unwrap());
@@ -922,16 +931,18 @@ mod tests {
     fn role_mapping_uses_configured_claim_and_defaults_to_viewer() {
         let admin = Claims { wifictl_role: Some("admin".into()), ..Default::default() };
         assert_eq!(parse_role(&admin, None), Role::Admin);
+        let full = Claims { wifictl_role: Some("full-viewer".into()), ..Default::default() };
+        assert_eq!(parse_role(&full, None), Role::FullViewer);
         let op = Claims { wifictl_role: Some("operator".into()), ..Default::default() };
-        assert_eq!(parse_role(&op, None), Role::Operator);
+        assert_eq!(parse_role(&op, None), Role::RedactedBasicOps);
         let none = Claims { email: Some("x@example.com".into()), ..Default::default() };
-        assert_eq!(parse_role(&none, None), Role::Viewer);
+        assert_eq!(parse_role(&none, None), Role::RedactedViewer);
         // Arbitrary groups/roles claims do not grant privileges unless selected.
         let groups = Claims { groups: Some(vec!["/admin".into()]), ..Default::default() };
-        assert_eq!(parse_role(&groups, None), Role::Viewer);
+        assert_eq!(parse_role(&groups, None), Role::RedactedViewer);
         assert_eq!(parse_role(&groups, Some("groups")), Role::Admin);
         let roles = Claims { roles: Some(vec!["admin".into()]), ..Default::default() };
-        assert_eq!(parse_role(&roles, None), Role::Viewer);
+        assert_eq!(parse_role(&roles, None), Role::RedactedViewer);
         assert_eq!(parse_role(&roles, Some("roles")), Role::Admin);
         let custom = Claims {
             extra: HashMap::from([("wifictl_roles".to_string(), Value::String("admin".into()))]),
@@ -995,7 +1006,7 @@ mod tests {
         let token = sign_rsa(&kp, &header, &payload);
         let claims = verify_id_token(&token, &cfg, &jwks, "nonce-1", "access-1").unwrap();
         assert_eq!(claims.sub.as_deref(), Some("user-123"));
-        assert_eq!(parse_role(&claims, None), Role::Operator);
+        assert_eq!(parse_role(&claims, None), Role::RedactedBasicOps);
         assert!(verify_id_token(&token, &cfg, &jwks, "wrong", "access-1").is_err());
 
         let mut wrong_aud = payload.clone();
@@ -1249,7 +1260,7 @@ mod tests {
         let client = OidcClient::new(mock_cfg(&base)).unwrap();
         let identity = client.exchange("code-1", "nonce-1", "verifier-1").await.unwrap();
         assert_eq!(identity.username, "alice");
-        assert_eq!(identity.role, Role::Operator);
+        assert_eq!(identity.role, Role::RedactedBasicOps);
         assert!(client.exchange("code-1", "wrong-nonce", "verifier-1").await.is_err());
         handle.abort();
     }
@@ -1298,7 +1309,7 @@ mod tests {
         let client = OidcClient::new(mock_cfg(&base)).unwrap();
         let identity = client.exchange("code-2", "nonce-2", "verifier-2").await.unwrap();
         assert_eq!(identity.username, "alice");
-        assert_eq!(identity.role, Role::Operator);
+        assert_eq!(identity.role, Role::RedactedBasicOps);
         handle.abort();
 
         // Discovery issuer mismatch.
@@ -1423,7 +1434,7 @@ mod tests {
         let client = OidcClient::new(mock_cfg(&base)).unwrap();
         let identity = client.exchange("code-5", "nonce-5", "verifier-5").await.unwrap();
         assert_eq!(identity.username, "alice");
-        assert_eq!(identity.role, Role::Operator);
+        assert_eq!(identity.role, Role::RedactedBasicOps);
         handle.abort();
     }
 }

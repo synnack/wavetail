@@ -79,7 +79,7 @@ automatically on GitHub.
 - Web UI and CLI for live state, configuration editing/commit review, client
   lookup, telemetry dashboards and RF planning.
 - Bearer API keys (`api-key` in fleet config, plaintext token, read-only
-  `viewer` or read-write `operator`) for automation against the HTTPS API,
+  `redacted-viewer`, `full-viewer`, `redacted-viewer+basic-operations` or `admin`) for automation against the HTTPS API,
   including read-only JSON state/telemetry/log endpoints under `/v1/read/`.
 - MCP endpoint (`https://<controller>/mcp`, Streamable HTTP JSON-RPC on 443)
   exposing the configuration, live state, telemetry aggregates and logs as
@@ -163,7 +163,7 @@ API keys and MCP:
 # on the controller (admin cert via CLI): create a key and commit it
 wifictl configure
 wifictl set api-key mcp key $(openssl rand -hex 16)   # stored plaintext in fleet.kdl
-wifictl set api-key mcp role operator                  # or viewer for read-only
+wifictl set api-key mcp role redacted-viewer           # default; or full-viewer / redacted-viewer+basic-operations / admin
 wifictl commit
 ```
 

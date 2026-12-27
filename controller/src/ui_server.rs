@@ -239,6 +239,19 @@ fn allow_oidc_login_attempt(attempts: &mut HashMap<String, (u64, u64)>, peer: &s
     true
 }
 
+fn is_basic_ops_ui_path(method: &str, path_only: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let decoded = crate::ui::percent_decode_public(path_only);
+    let segs: Vec<&str> = decoded.trim_matches('/').split('/').collect();
+    matches!(segs.as_slice(), ["v1", "ui", "sta", _, "kick"] | ["v1", "ui", "sta", _, "reauth"])
+}
+
+fn role_allows_ui_mutation(role: Role, method: &str, path_only: &str) -> bool {
+    role.can_write() || (role.can_basic_ops() && is_basic_ops_ui_path(method, path_only))
+}
+
 impl UiServer {
     fn audit(&self, req: &HttpRequest, actor: &str, status: &str, detail: &str) {
         let line = format!(
@@ -265,10 +278,15 @@ impl UiServer {
     async fn handle_mcp(&self, req: HttpRequest, session: Option<crate::auth::Session>) -> Vec<u8> {
         let headers: Vec<(String, String)> =
             req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let authorized = session.is_some()
-            || crate::mcp::bearer_from_headers(&headers)
-                .and_then(|secret| crate::mcp::verify_api_key(&self.store, &secret))
-                .is_some();
+        let (authorized, role) = if let Some(sess) = &session {
+            (true, sess.role)
+        } else if let Some((_, role)) = crate::mcp::bearer_from_headers(&headers)
+            .and_then(|secret| crate::mcp::verify_api_key(&self.store, &secret))
+        {
+            (true, role)
+        } else {
+            (false, Role::RedactedViewer)
+        };
         if !authorized {
             return error_json("401 Unauthorized", "API key or session required");
         }
@@ -281,7 +299,7 @@ impl UiServer {
             }
             _ => return error_json("405 Method Not Allowed", "method not allowed"),
         }
-        match crate::mcp::dispatch_streamable_http(&self.remote, &req.body).await {
+        match crate::mcp::dispatch_streamable_http(&self.remote, &req.body, role.needs_redacted_config()).await {
             Ok((200, Some(v))) => json_response("200 OK", &v, &[]),
             Ok((202, _)) => http_response("202 Accepted", "application/json", b"", &[]),
             Ok(_) => unreachable!(),
@@ -469,9 +487,9 @@ impl UiServer {
         };
         let mutating = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
         if mutating {
-            if !sess.role.can_write() {
+            if !role_allows_ui_mutation(sess.role, &req.method, path_only) {
                 self.audit(&req, &sess.username, "403 Forbidden", "role cannot write");
-                return error_json("403 Forbidden", "operator or admin role required");
+                return error_json("403 Forbidden", "admin or redacted-viewer+basic-operations role required");
             }
             if !self.auth.csrf_ok(&sess, req.headers.get("x-csrf-token").map(|x| x.as_str())) {
                 self.audit(&req, &sess.username, "403 Forbidden", "csrf");
@@ -483,7 +501,13 @@ impl UiServer {
             }
         }
         let backend = crate::ui::UiBackend::Remote { store: &self.store, client: &self.remote };
-        let resp = crate::ui::route_ui(&backend, &req.method, &req.path, &req.body).await;
+        let resp = crate::ui::route_ui_for_role(
+            &backend,
+            &req.method,
+            &req.path,
+            &req.body,
+            sess.role.needs_redacted_config(),
+        ).await;
         let resp = add_security_headers(resp);
         let status = String::from_utf8_lossy(&resp).lines().next().unwrap_or("HTTP/1.1 500").to_string();
         let status = status.strip_prefix("HTTP/1.1 ").unwrap_or(&status).to_string();
@@ -550,7 +574,7 @@ mod tests {
         let hash = hash_password("pw").unwrap();
         Arc::new(AuthState::new(vec![
             User { username: "admin".into(), password_hash: hash.clone(), role: "admin".into(), disabled: false },
-            User { username: "viewer".into(), password_hash: hash, role: "viewer".into(), disabled: false },
+            User { username: "viewer".into(), password_hash: hash, role: "redacted-viewer".into(), disabled: false },
         ], vec![9u8; 32], 60_000).unwrap())
     }
 
@@ -664,7 +688,8 @@ mod tests {
         assert!(a.authenticate("admin", "pw").is_some());
         assert!(a.authenticate("viewer", "bad").is_none());
         assert_eq!(Role::parse("admin").unwrap(), Role::Admin);
-        assert!(!Role::Viewer.can_write());
+        assert!(!Role::RedactedViewer.can_write());
+        assert!(Role::parse("redacted-viewer+basic-operations").unwrap().can_basic_ops());
     }
 
     fn run_cmd(prog: &str, args: &[&str]) {
@@ -837,5 +862,16 @@ mod tests {
         assert!(!allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 1000));
         assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.2", 1000));
         assert!(allow_oidc_login_attempt(&mut attempts, "127.0.0.1", 61_001));
+        assert!(is_basic_ops_ui_path("POST", "/v1/ui/sta/02:00:00:00:00:01/kick"));
+        assert!(is_basic_ops_ui_path("POST", "/v1/ui/sta/02%3A00%3A00%3A00%3A00%3A01/reauth"));
+        assert!(!is_basic_ops_ui_path("POST", "/v1/ui/sta/02:00:00:00:00:01/blacklist"));
+        assert!(!is_basic_ops_ui_path("POST", "/v1/ui/config/commit"));
+        assert!(!role_allows_ui_mutation(Role::RedactedViewer, "POST", "/v1/ui/sta/aa/kick"));
+        assert!(!role_allows_ui_mutation(Role::FullViewer, "POST", "/v1/ui/sta/aa/kick"));
+        assert!(role_allows_ui_mutation(Role::RedactedBasicOps, "POST", "/v1/ui/sta/aa/kick"));
+        assert!(role_allows_ui_mutation(Role::RedactedBasicOps, "POST", "/v1/ui/sta/aa/reauth"));
+        assert!(!role_allows_ui_mutation(Role::RedactedBasicOps, "POST", "/v1/ui/sta/aa/blacklist"));
+        assert!(!role_allows_ui_mutation(Role::RedactedBasicOps, "POST", "/v1/ui/config/commit"));
+        assert!(role_allows_ui_mutation(Role::Admin, "POST", "/v1/ui/config/commit"));
     }
 }

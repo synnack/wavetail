@@ -94,11 +94,20 @@ fn minutes_arg(args: &Value) -> Result<u64, String> {
     }
 }
 
+fn config_tool_paths(redact_config: bool) -> (&'static str, &'static str) {
+    if redact_config {
+        ("/v1/read/config?redact=1", "/v1/config/compare?redact=1")
+    } else {
+        ("/v1/read/config", "/v1/config/compare")
+    }
+}
+
 /// Execute one tool call against the controller read API.
-pub async fn call_tool(client: &RemoteController, name: &str, args: &Value) -> Result<Value, String> {
+pub async fn call_tool(client: &RemoteController, name: &str, args: &Value, redact_config: bool) -> Result<Value, String> {
+    let (config_path, diff_path) = config_tool_paths(redact_config);
     match name {
-        "get_config" => client.json("GET", "/v1/read/config", None).await,
-        "get_diff" => client.json("GET", "/v1/config/compare", None).await,
+        "get_config" => client.json("GET", config_path, None).await,
+        "get_diff" => client.json("GET", diff_path, None).await,
         "list_aps" | "list_clients" => {
             let v = client.json("GET", "/v1/read/status", None).await?;
             Ok(if name == "list_aps" { json!({"aps": v["aps"]}) } else { json!({"clients": v["clients"]}) })
@@ -194,6 +203,7 @@ pub fn bearer_from_headers(headers: &[(String, String)]) -> Option<String> {
 pub async fn dispatch_streamable_http(
     remote: &RemoteController,
     body: &[u8],
+    redact_config: bool,
 ) -> Result<(u16, Option<Value>), String> {
     let text = std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string())?;
     let parsed: Value = serde_json::from_str(text.trim()).map_err(|e| format!("bad JSON: {e}"))?;
@@ -203,7 +213,7 @@ pub async fn dispatch_streamable_http(
         }
         let mut responses = Vec::new();
         for msg in batch {
-            if let Some(resp) = handle_message(msg, Some(remote)).await {
+            if let Some(resp) = handle_message_with_redact(msg, Some(remote), redact_config).await {
                 responses.push(resp);
             }
         }
@@ -212,7 +222,7 @@ pub async fn dispatch_streamable_http(
         }
         return Ok((200, Some(Value::Array(responses))));
     }
-    match handle_message(&parsed, Some(remote)).await {
+    match handle_message_with_redact(&parsed, Some(remote), redact_config).await {
         Some(resp) => Ok((200, Some(resp))),
         None => Ok((202, None)),
     }
@@ -237,6 +247,14 @@ fn urlencode(s: &str) -> String {
 pub async fn handle_message(
     msg: &Value,
     client: Option<&RemoteController>,
+) -> Option<Value> {
+    handle_message_with_redact(msg, client, false).await
+}
+
+pub async fn handle_message_with_redact(
+    msg: &Value,
+    client: Option<&RemoteController>,
+    redact_config: bool,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str())?;
     let id = msg.get("id").cloned();
@@ -276,7 +294,7 @@ pub async fn handle_message(
             let Some(client) = client else {
                 return respond(Err("no controller connection configured".into()));
             };
-            let text = match call_tool(client, &name, &args).await {
+            let text = match call_tool(client, &name, &args, redact_config).await {
                 Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|e| e.to_string()),
                 Err(e) => return respond(Err(e)),
             };
@@ -299,12 +317,15 @@ mod tests {
     #[test]
     fn api_key_verification_against_store() {
         let store = crate::StateStore::new("mcp-key-test");
-        let kdl = "site \"s\" {\n}\napi-key \"mcp\" {\n    key \"wfk-secret\"\n    role \"viewer\"\n}\n".to_string();
+        let kdl = "site \"s\" {\n}\napi-key \"mcp\" {\n    key \"wfk-secret\"\n}\n".to_string();
         store.set_local(
             crate::StateKey::UserField { client: "fleet".into(), field: "active".into() },
             serde_json::json!(kdl), None,
         );
         assert_eq!(verify_api_key(&store, "wfk-secret").map(|(n, _)| n).as_deref(), Some("mcp"));
+        assert_eq!(verify_api_key(&store, "wfk-secret").map(|(_, role)| role), Some(crate::auth::Role::RedactedViewer));
+        assert_eq!(config_tool_paths(true), ("/v1/read/config?redact=1", "/v1/config/compare?redact=1"));
+        assert_eq!(config_tool_paths(false), ("/v1/read/config", "/v1/config/compare"));
         assert!(verify_api_key(&store, "wrong").is_none());
         assert!(verify_api_key(&store, "").is_none());
         // No fleet text at all → None, not panic.
