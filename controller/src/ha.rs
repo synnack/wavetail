@@ -777,14 +777,14 @@ impl RaRelayScheduler {
         self.clients.remove(client_mac);
     }
 
-    /// Return due (client_mac, exact unicast RA frame) pairs and reschedule.
-    pub fn poll(&mut self, now_ms: u64, cache: &RaCache) -> Vec<([u8; 6], Vec<u8>)> {
+    /// Return due (client_mac, vlan, exact unicast RA frame) triples and reschedule.
+    pub fn poll(&mut self, now_ms: u64, cache: &RaCache) -> Vec<([u8; 6], u16, Vec<u8>)> {
         let mut due = Vec::new();
         let mut next = Vec::new();
         for (mac, (vlan, next_due)) in self.clients.iter() {
             if *next_due <= now_ms {
                 for entry in cache.for_vlan(*vlan, now_ms) {
-                    due.push((*mac, entry.unicast_frame_for(*mac)));
+                    due.push((*mac, *vlan, entry.unicast_frame_for(*mac)));
                 }
                 next.push((*mac, (*vlan, now_ms.saturating_add(self.interval_ms))));
             }
@@ -1230,7 +1230,7 @@ mod tests {
         let due = sched.poll(6000, &cache);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, [0x02, 0, 0, 0, 0, 1]);
-        assert_eq!(&due[0].1[14..], &frame[14..]);
+        assert_eq!(&due[0].2[14..], &frame[14..]);
         sched.remove(&[0x02, 0, 0, 0, 0, 1]);
         assert!(sched.poll(20000, &cache).is_empty());
     }
@@ -1249,7 +1249,7 @@ mod tests {
         sched.ensure_registered(mac, 100, 2000);
         let due = sched.poll(3000, &cache);
         assert_eq!(due.len(), 1);
-        assert_eq!(&due[0].1[14..], &f100[14..], "must switch to the current VLAN's RA");
+        assert_eq!(&due[0].2[14..], &f100[14..], "must switch to the current VLAN's RA");
     }
 
     #[test]
@@ -1299,7 +1299,7 @@ mod tests {
         sched.register([0x02, 0, 0, 0, 0, 1], 100, 2001);
         let due = sched.poll(3001, &cache);
         assert_eq!(due.len(), 2, "every cached real router RA must be relayed");
-        assert_ne!(due[0].1, due[1].1);
+        assert_ne!(due[0].2, due[1].2);
     }
 
     #[test]

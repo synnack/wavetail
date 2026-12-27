@@ -1318,3 +1318,65 @@ fn client_blacklist_and_kick_reauth_are_wired() {
         assert!(html.contains(m), "UI client policy markup missing: {m}");
     }
 }
+
+#[test]
+fn dynamic_vlan_agent_and_dataplane_contract() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("dynamic_vlans"), "profile allowlist input missing");
+    assert!(
+        agent.contains("dynamic_vlan && !controller_keyed"),
+        "hostapd dynamic_vlan must be AP-authenticated only"
+    );
+    assert!(
+        agent.contains("uci set wireless.%s.vlan_no_bridge='1'"),
+        "hostapd must not auto-bridge dynamic VLAN interfaces"
+    );
+    assert!(
+        agent.contains("uci set wireless.%s.vlan_file='%s'"),
+        "hostapd vlan_file option missing"
+    );
+    assert!(
+        agent.contains("/etc/wifictl/dvlan-%s.vlan"),
+        "allowlist vlan_file path missing"
+    );
+    assert!(
+        agent.contains("dvif_wait"),
+        "agent must wait for dynamic VLAN AP_VLAN netdevs"
+    );
+    assert!(
+        agent.contains("O_NOFOLLOW") && agent.contains("rename(dvtmp, dvpath)"),
+        "dynamic VLAN vlan_file must be written atomically without following symlinks"
+    );
+    assert!(
+        agent.contains("ferror(fdv)"),
+        "dynamic VLAN vlan_file write errors must be checked"
+    );
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(
+        script.contains("/sys/class/net/w[0-9]d*"),
+        "dynamic VLAN interfaces need the same BUM flood policy as BSS ports"
+    );
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains("dynamic_vlans"), "controller desired VLANs must include allowlist");
+    assert!(ts.contains("split_trunk"), "split-MAC TAP must be a multi-VLAN trunk");
+    let dp = include_str!("../src/dataplane.rs");
+    assert!(dp.contains("strip_tap_vlan_in_place"), "TAP VLAN tag stripping missing");
+    assert!(dp.contains("uplink_emit_with_vlan"), "uplink VLAN tagging missing");
+    assert!(dp.contains("effective_client_vlan"), "per-client VLAN filtering missing");
+    assert!(
+        dp.contains("client_tagged") && dp.contains("Strip any client-supplied outer"),
+        "client-supplied 802.1Q tags must be stripped before TAP injection"
+    );
+    assert!(
+        dp.contains("read_split_default_vlan_opt"),
+        "split0.vlan readers must retain last known-good PVID"
+    );
+    let ts2 = include_str!("../src/tunnel_state.rs");
+    assert!(ts2.contains("write_file_atomic"), "split0.vlan must be written atomically");
+    let proxy = include_str!("../src/proxy_io.rs");
+    assert!(proxy.contains("send_to_client_iface"), "client reply VLAN tagging missing");
+    let proto = include_str!("../src/dp_protocol.rs");
+    assert!(proto.contains("pub vlan: u16"), "worker crypto snapshot must carry client VLAN");
+    let rad = include_str!("../src/radius.rs");
+    assert!(rad.contains("parse_tunnel_vlan"), "RFC 2868 tunnel parser missing");
+}

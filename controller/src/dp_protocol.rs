@@ -58,6 +58,9 @@ pub struct CryptoEntry {
     pub tk: String,
     /// BSSID/AA in `aa:bb:...` form.
     pub aa: String,
+    /// Effective per-client VLAN (0 = default split-MAC PVID).
+    #[serde(default)]
+    pub vlan: u16,
     pub expires_at_ms: u64,
 }
 

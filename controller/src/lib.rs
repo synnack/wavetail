@@ -270,7 +270,7 @@ impl StateStore {
             if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
-            } else if matches!(&update.key, StateKey::UserField { field, .. } if field == "open_bss") {
+            } else if matches!(&update.key, StateKey::UserField { field, .. } if field == "open_bss" || field == "vlan") {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
             if client_relevant_key(&update.key) {

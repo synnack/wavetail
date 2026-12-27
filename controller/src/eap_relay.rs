@@ -633,11 +633,64 @@ pub fn handle_eap_response(
         ACCESS_ACCEPT => {
             // Conversation complete: the session socket goes with it.
             drop_session_socket(&client);
+            let policy = crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, iface, now);
+            let tunnel = radius::parse_tunnel_vlan(&resp);
+            let valid = match &tunnel {
+                Err(e) => {
+                    eprintln!("eap-relay: invalid tunnel VLAN attributes: {e}");
+                    false
+                }
+                Ok(None) => true,
+                Ok(Some(vid)) => match &policy {
+                    Some(p) if p.dynamic_vlan && p.allowed.contains(vid) => true,
+                    Some(p) if p.dynamic_vlan => {
+                        eprintln!("eap-relay: dynamic VLAN {vid} not in profile allowlist");
+                        false
+                    }
+                    Some(_) => {
+                        eprintln!("eap-relay: dynamic VLAN {vid} sent for profile without dynamic-vlan");
+                        false
+                    }
+                    None => {
+                        eprintln!("eap-relay: dynamic VLAN {vid} sent but no matching profile policy");
+                        false
+                    }
+                },
+            };
+            if !valid {
+                if let Ok(mut map) = sessions().lock() {
+                    map.remove(&client);
+                }
+                crate::users::invalidate_client_sessions(store, &client_s, crate::now_ms());
+                crate::users::bump_counter(store, &client_s, "auth_failures");
+                let mut eap_bytes = Vec::new();
+                for a in resp.get_all(ATTR_EAP_MESSAGE) {
+                    eap_bytes.extend_from_slice(a);
+                }
+                let id = if eap_bytes.len() >= 2 {
+                    eap_bytes[1]
+                } else if eap.len() >= 2 {
+                    eap[1]
+                } else {
+                    1
+                };
+                return vec![eapol_frame(&client, &bssid, &[4, id, 0, 4])];
+            }
             // Capture the MSK/PMK exactly as the AP-side proxy does.
             if let Err(e) =
                 radius::capture_pmk_from_accept(&resp, &req, &cfg.secret, &req_auth, &Arc::new(store.clone()))
             {
                 eprintln!("eap-relay: key capture error: {e}");
+            }
+            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+                crate::users::invalidate_client_sessions(store, &client_s, crate::now_ms());
+                return Vec::new();
+            }
+            if let Ok(v) = tunnel {
+                let policy_dynamic = policy.as_ref().map(|p| p.dynamic_vlan).unwrap_or(false);
+                if v.is_some() || policy_dynamic {
+                    crate::users::apply_radius_vlan(store, &client_s, policy.as_ref(), v, now);
+                }
             }
             if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
                 crate::users::invalidate_client_sessions(store, &client_s, crate::now_ms());
@@ -670,6 +723,8 @@ pub fn handle_eap_response(
             if let Ok(mut map) = sessions().lock() {
                 map.remove(&client);
             }
+            let policy = crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, iface, now);
+            crate::users::apply_radius_vlan(store, &client_s, policy.as_ref(), None, now);
             // Record identities even on reject: the user table should show
             // failed attempts (outer identity + whatever User-Name came back).
             let outer = crate::splitmac::mac_str(&client);
@@ -1786,6 +1841,121 @@ mod eap_relay_tests {
         // Session closed on Accept
         assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
         let _ = cfg;
+    }
+
+    fn spawn_mock_radius_vlan(group: Option<&'static [u8]>) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).expect("relay req 1");
+            let mut ch = Packet {
+                code: ACCESS_CHALLENGE,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            ch.add(ATTR_EAP_MESSAGE, vec![1, 1, 0, 5, 1]);
+            ch.add(ATTR_STATE, vec![0xde, 0xad, 0xbe, 0xef]);
+            set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
+            srv.send_to(&ch.encode(), peer).unwrap();
+
+            let (n2, peer2) = srv.recv_from(&mut buf).unwrap();
+            let req2 = Packet::parse(&buf[..n2]).expect("relay req 2");
+            let mut acc = access_accept_with_msk(req2.id, &req2.authenticator);
+            if let Some(g) = group {
+                acc.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
+                acc.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                acc.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g.to_vec());
+            }
+            set_message_authenticator(&mut acc, Some(&req2.authenticator), SECRET);
+            sign_response_authenticator(&mut acc, &req2.authenticator, SECRET);
+            srv.send_to(&acc.encode(), peer2).unwrap();
+        });
+        (h, addr)
+    }
+
+    fn seed_keyed_profile(store: &Arc<crate::StateStore>, dynamic: bool, allowed: &[u16]) {
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "keyed_bss".into(),
+            },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField {
+                client: "ap:ap2".into(),
+                field: "profile:default_radio0".into(),
+            },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5",
+                "ssid": "wifictl-eap", "encryption": "wpa2-enterprise", "key": "",
+                "vlan": 102, "dynamic_vlan": dynamic, "dynamic_vlans": allowed,
+            }),
+            None,
+        );
+    }
+
+    #[test]
+    fn dynamic_vlan_accept_assigns_vlan_and_invalid_rejects_with_eap_failure() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4];
+
+        // Valid allowlisted VLAN is recorded before M1/accounting.
+        let (srv, addr) = spawn_mock_radius_vlan(Some(b"100"));
+        install_cfg(addr);
+        let store1 = store();
+        seed_keyed_profile(&store1, true, &[100, 102]);
+        let out = submit(&store1, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter"));
+        assert_eq!(out.len(), 1);
+        let out2 = submit(&store1, "ap2", "w2v5", CLIENT, BSSID, md5_resp.clone());
+        srv.join().unwrap();
+        assert_eq!(out2.len(), 2, "EAP-Success + M1");
+        assert_eq!(out2[1][33], 3, "M1 follows EAP-Success");
+        assert_eq!(
+            crate::users::radius_vlan_for(&store1, &crate::splitmac::mac_str(&CLIENT), crate::now_ms()),
+            Some(100)
+        );
+        assert_eq!(
+            store1.get(
+                &crate::StateKey::UserField {
+                    client: crate::splitmac::mac_str(&CLIENT),
+                    field: "vlan".into(),
+                },
+                crate::now_ms(),
+            ),
+            Some(serde_json::json!(100))
+        );
+
+        // Undeclared VLAN fails closed: EAP-Failure, no M1, no PMK/VLAN state.
+        let (srv, addr) = spawn_mock_radius_vlan(Some(b"101"));
+        install_cfg(addr);
+        let store2 = store();
+        seed_keyed_profile(&store2, true, &[100, 102]);
+        let _ = submit(&store2, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter"));
+        let out2 = submit(&store2, "ap2", "w2v5", CLIENT, BSSID, md5_resp);
+        srv.join().unwrap();
+        assert_eq!(out2.len(), 1, "only EAP-Failure, no M1");
+        assert_eq!(out2[0][33], 0, "EAPoL type EAP");
+        assert_eq!(out2[0][36], 4, "EAP-Failure code");
+        assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
+        assert!(store2
+            .get(
+                &crate::StateKey::Pmk {
+                    client: crate::splitmac::mac_str(&CLIENT),
+                    pmkid: "wifictl-eap".into(),
+                },
+                crate::now_ms(),
+            )
+            .is_none());
+        assert_eq!(
+            crate::users::radius_vlan_for(&store2, &crate::splitmac::mac_str(&CLIENT), crate::now_ms()),
+            None
+        );
     }
 
     // --- reauthentication storm: 1024 concurrent TTLS/PAP conversations ----

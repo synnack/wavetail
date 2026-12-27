@@ -5704,6 +5704,7 @@ pub fn handle_eapol(
             serde_json::json!(ap_cn),
             Some(now + 24 * 3600 * 1000),
         );
+        let radius_vlan = crate::users::radius_vlan_for(store, &client, now);
         let profile_meta = store
             .snapshot(now)
             .into_iter()
@@ -5714,7 +5715,8 @@ pub fn handle_eapol(
                     if u.value.get("ssid").and_then(|v| v.as_str()) == Some(ssid.as_str()) {
                         Some((
                             u.value.get("band").and_then(|v| v.as_str()).map(String::from),
-                            u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16),
+                            radius_vlan
+                                .or_else(|| u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16)),
                         ))
                     } else {
                         None

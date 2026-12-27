@@ -339,6 +339,28 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("ssid-profile '{name}': unknown vlan {vid}"));
             }
         }
+        if profile.dynamic_vlan {
+            if !crate::encryption::is_enterprise(&profile.encryption) {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires an enterprise (802.1X/RADIUS) encryption mode"
+                ));
+            }
+            if profile.radius_server.trim().is_empty() || profile.radius_secret.is_empty() {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires radius-server and radius-secret"
+                ));
+            }
+            if profile.vlan.is_none() {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires a static fallback vlan"
+                ));
+            }
+            if fleet::dynamic_vlan_allowlist(fleet, profile).is_empty() {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires at least one declared vlan compatible with the profile tunnel mode"
+                ));
+            }
+        }
     }
     let validate_radio_list = |owner: &str, band: &str, list: &[String]| -> Result<(), String> {
         for p in list {
@@ -2364,6 +2386,64 @@ ap "ap1" {
         mgr.set_path("site.name", "renamed").unwrap();
         let diff = mgr.compare().unwrap();
         assert!(diff.contains("renamed"), "{diff}");
+    }
+
+    #[test]
+    fn validation_enforces_dynamic_vlan_policy() {
+        let base = |enc: &str, radius: &str, vlan: &str, extra_vlan: &str| {
+            format!(r#"site "lab" {{
+}}
+vlans {{
+    vlan 100 {{
+        tunnel-mode "vxlan"
+        vni 5000
+    }}
+    {extra_vlan}
+}}
+ssid-profiles {{
+    ssid-profile "dyn" {{
+        ssid "dyn"
+        encryption "{enc}"
+        key "k"
+        {radius}
+        {vlan}
+        dynamic-vlan #true
+    }}
+}}
+ap-groups {{
+    ap-group "default" {{
+        country "NL"
+        radio "5g" {{
+            ssid "dyn"
+        }}
+    }}
+}}
+ap "test-ap" {{
+    ap-group "default"
+}}
+"#)
+        };
+        let ok = base(
+            "wpa2-enterprise",
+            "radius-server \"10.0.0.44\"\n        radius-secret \"s\"",
+            "vlan 100",
+            "",
+        );
+        parse_fleet_text(&ok).unwrap();
+        // Non-enterprise encryption.
+        let psk = base("wpa2-psk", "radius-server \"10.0.0.44\"\n        radius-secret \"s\"", "vlan 100", "");
+        assert!(parse_fleet_text(&psk).unwrap_err().contains("enterprise"));
+        // Missing RADIUS server/secret.
+        let noradius = base("wpa2-enterprise", "", "vlan 100", "");
+        assert!(parse_fleet_text(&noradius).unwrap_err().contains("radius-server"));
+        // Missing static fallback vlan.
+        let novlan = base("wpa2-enterprise", "radius-server \"10.0.0.44\"\n        radius-secret \"s\"", "", "");
+        assert!(parse_fleet_text(&novlan).unwrap_err().contains("fallback vlan"));
+        let fleet = parse_fleet_text(&ok).unwrap();
+        assert_eq!(
+            fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
+            vec![100]
+        );
     }
 
     #[test]

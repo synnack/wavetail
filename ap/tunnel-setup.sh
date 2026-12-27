@@ -401,7 +401,7 @@ disable_unknown_unicast_flood() {
     # Tunnel ports keep flood enabled so a client's broadcast/multicast is
     # delivered to its controller owner once; local-breakout ports on br-lan
     # are intentionally left untouched.
-    for w in /sys/class/net/w[0-9]v* /sys/class/net/phy[0-9]*-ap /sys/class/net/wifictl0; do
+    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap /sys/class/net/wifictl0; do
         [ -e "$w" ] || continue
         name=$(basename "$w")
         [ -e "/sys/class/net/br100/brif/$name" ] || continue

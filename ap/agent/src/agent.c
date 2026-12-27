@@ -3661,6 +3661,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	int npmksa = 0;
 	char wait_ifnames[64][32];
 	int nwait = 0;
+	char dvif_wait[256][IFNAMSIZ];
+	int ndvif_wait = 0;
 
 	FILE *fv = fopen("/etc/wifictl/vlans.runtime", "w");
 	if (fv) {
@@ -3709,6 +3711,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (json_object_object_get_ex(pf, "vlan", &vlan_o) && vlan_o)
 			vlan = json_object_get_int(vlan_o);
 		bool controller_keyed = json_get_bool_or(pf, "controller_keyed", false);
+		bool dynamic_vlan = json_get_bool_or(pf, "dynamic_vlan", false);
+		json_object *dv_arr = NULL;
+		bool have_dv = json_object_object_get_ex(pf, "dynamic_vlans", &dv_arr) &&
+			       dv_arr && json_object_get_type(dv_arr) == json_type_array;
 		bool client_isolation = json_get_bool_or(pf, "client_isolation", false);
 		bool ft = json_get_bool_or(pf, "ft", false);
 		bool okc = json_get_bool_or(pf, "okc", false);
@@ -3755,9 +3761,148 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				json_get_bool_or(pf, "splitmac", false) ? 1 : 0,
 				controller_keyed ? 1 : 0);
 		if (fs) fprintf(fs, "%s\n", sec);
+		/* Dynamic VLAN (AP-authenticated BSS): hostapd creates one AP_VLAN
+		 * interface per declared allowlist VLAN up front from vlan_file;
+		 * tunnel-setup bridges each per its VLAN's tunnel mode via the
+		 * bss.runtime entries written here. Controller-keyed BSSes carry
+		 * the VLAN in the controller dataplane instead (hostapd does not
+		 * authenticate them), so only non-keyed profiles get hostapd
+		 * dynamic_vlan. */
+		char cmd[1024];
+		snprintf(cmd, sizeof(cmd),
+			"for opt in dynamic_vlan vlan_file vlan_naming vlan_no_bridge "
+			"vlan_bridge vlan_tagged_interface; do "
+			"uci -q delete wireless.%s.$opt; done", sec);
+		(void)system(cmd);
+		if (dynamic_vlan && !controller_keyed && have_dv) {
+			char dvpath[160], dvtmp[200];
+			int np = snprintf(dvpath, sizeof(dvpath), "/etc/wifictl/dvlan-%s.vlan", sec);
+			int nt = np >= 0 && np < (int)sizeof(dvpath)
+				? snprintf(dvtmp, sizeof(dvtmp), "%s.tmp", dvpath) : -1;
+			if (np < 0 || np >= (int)sizeof(dvpath) || nt < 0 || nt >= (int)sizeof(dvtmp)) {
+				fprintf(stderr, "multi profile %s dynamic vlan path too long\n", sec);
+			} else {
+				int fd = open(dvtmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+				FILE *fdv = fd >= 0 ? fdopen(fd, "w") : NULL;
+				if (fd >= 0 && !fdv)
+					close(fd);
+				if (fdv) {
+					size_t dlen = json_object_array_length(dv_arr);
+					int ndv = 0;
+					char pfx[3] = "w2";
+					if (ifname[0] == 'w' &&
+					    (ifname[1] == '2' || ifname[1] == '5' || ifname[1] == '6')) {
+						pfx[0] = ifname[0];
+						pfx[1] = ifname[1];
+						pfx[2] = 0;
+					}
+					for (size_t k = 0; k < dlen; k++) {
+						json_object *vo = json_object_array_get_idx(dv_arr, k);
+						if (!vo || json_object_get_type(vo) != json_type_int)
+							continue;
+						int vid = json_object_get_int(vo);
+						if (vid < 1 || vid > 4094)
+							continue;
+						char vkey[16];
+						snprintf(vkey, sizeof(vkey), "%d", vid);
+						json_object *vobj = NULL;
+						const char *vtm = NULL;
+						if (json_object_object_get_ex(vlans_obj, vkey, &vobj) && vobj)
+							vtm = canonical_tunnel_mode(json_get_string(vobj, "tunnel_mode"));
+						if (!vtm || !*vtm)
+							vtm = tm;
+						if (!vtm || !*vtm || !safe_value(vtm))
+							continue;
+						char seed[160];
+						int ns = snprintf(seed, sizeof(seed), "%s:%s:%d", sec, ifname, vid);
+						if (ns < 0 || ns >= (int)sizeof(seed))
+							continue;
+						unsigned int h = (unsigned int)(fnv1a(seed) & 0x0fffffff);
+						char dvif[IFNAMSIZ];
+						snprintf(dvif, sizeof(dvif), "%sd%d_%07x", pfx, vid, h);
+						if (strlen(dvif) >= IFNAMSIZ || !safe_ifaces(dvif))
+							continue;
+						if (fprintf(fdv, "%d %s\n", vid, dvif) < 0)
+							break;
+						ndv++;
+					}
+					bool ok = !ferror(fdv);
+					if (fclose(fdv) != 0)
+						ok = false;
+					if (ok && ndv > 0) {
+						if (rename(dvtmp, dvpath) != 0) {
+							unlink(dvtmp);
+							ok = false;
+						}
+					} else {
+						unlink(dvtmp);
+						if (ok)
+							unlink(dvpath);
+					}
+					if (!ok) {
+						fprintf(stderr, "multi profile %s dynamic vlan file write failed\n", sec);
+					} else if (ndv > 0) {
+						int nc = snprintf(cmd, sizeof(cmd),
+							"uci set wireless.%s.dynamic_vlan='1'; "
+							"uci set wireless.%s.vlan_naming='1'; "
+							"uci set wireless.%s.vlan_no_bridge='1'; "
+							"uci set wireless.%s.vlan_file='%s'",
+							sec, sec, sec, sec, dvpath);
+						if (nc < 0 || nc >= (int)sizeof(cmd) || system(cmd) != 0) {
+							fprintf(stderr, "multi profile %s dynamic vlan apply failed\n", sec);
+						} else if (fb) {
+							/* Publish the AP_VLAN interfaces only after the vlan_file
+							 * is installed so tunnel-setup never waits on a
+							 * non-existent netdev. */
+							for (size_t k = 0; k < dlen; k++) {
+								json_object *vo = json_object_array_get_idx(dv_arr, k);
+								if (!vo || json_object_get_type(vo) != json_type_int)
+									continue;
+								int vid = json_object_get_int(vo);
+								if (vid < 1 || vid > 4094)
+									continue;
+								char vkey[16];
+								snprintf(vkey, sizeof(vkey), "%d", vid);
+								json_object *vobj = NULL;
+								const char *vtm = NULL;
+								if (json_object_object_get_ex(vlans_obj, vkey, &vobj) && vobj)
+									vtm = canonical_tunnel_mode(json_get_string(vobj, "tunnel_mode"));
+								if (!vtm || !*vtm)
+									vtm = tm;
+								if (!vtm || !*vtm || !safe_value(vtm))
+									continue;
+								char seed[160];
+								int ns = snprintf(seed, sizeof(seed), "%s:%s:%d", sec, ifname, vid);
+								if (ns < 0 || ns >= (int)sizeof(seed))
+									continue;
+								unsigned int h = (unsigned int)(fnv1a(seed) & 0x0fffffff);
+								char dvif[IFNAMSIZ];
+								snprintf(dvif, sizeof(dvif), "%sd%d_%07x", pfx, vid, h);
+								if (strlen(dvif) >= IFNAMSIZ || !safe_ifaces(dvif))
+									continue;
+								fprintf(fb, "%s %d %s %s 0\n", dvif, vid, vtm, sec);
+								bool seen_dv = false;
+								for (int wi = 0; wi < ndvif_wait; wi++) {
+									if (!strcmp(dvif_wait[wi], dvif)) {
+										seen_dv = true;
+										break;
+									}
+								}
+								if (!seen_dv &&
+								    ndvif_wait < (int)(sizeof(dvif_wait) / sizeof(dvif_wait[0]))) {
+									snprintf(dvif_wait[ndvif_wait], sizeof(dvif_wait[ndvif_wait]), "%s", dvif);
+									ndvif_wait++;
+								} else if (!seen_dv) {
+									fprintf(stderr, "dynamic vlan wait table full; %s not waited\n", dvif);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		bool enabled = json_get_bool_or(pf, "enabled", true);
 		const char *uci_enc = uci_encryption_for(enc);
-		char cmd[1024];
 		snprintf(cmd, sizeof(cmd),
 			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
 			"uci set wireless.%s.device='%s'; uci set wireless.%s.mode='ap'; "
@@ -3994,6 +4139,11 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(path, sizeof(path), "/sys/class/net/%s/address", wait_ifnames[j]);
 			if (access(path, R_OK) != 0) { all = false; break; }
 			(void)mac;
+		}
+		for (int j = 0; all && j < ndvif_wait; j++) {
+			char path[128];
+			snprintf(path, sizeof(path), "/sys/class/net/%s/address", dvif_wait[j]);
+			if (access(path, R_OK) != 0) { all = false; break; }
 		}
 		if (all) break;
 		usleep(200000);

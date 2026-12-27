@@ -442,11 +442,19 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 let ent = aps.entry(client.clone()).or_insert((false, std::collections::HashSet::new()));
                 ent.0 = ipsec;
             } else if field.starts_with("profile:") {
+                let mut vids: Vec<u16> = Vec::new();
                 if let Some(vid) = update.value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
-                    if let Some(ent) = aps.get_mut(client) {
+                    vids.push(vid);
+                }
+                if let Some(arr) = update.value.get("dynamic_vlans").and_then(|v| v.as_array()) {
+                    for vid in arr.iter().filter_map(|v| v.as_u64()).filter_map(|v| u16::try_from(v).ok()) {
+                        vids.push(vid);
+                    }
+                }
+                if !vids.is_empty() {
+                    let ent = aps.entry(client.clone()).or_insert((false, std::collections::HashSet::new()));
+                    for vid in vids {
                         ent.1.insert(vid);
-                    } else {
-                        aps.insert(client.clone(), (false, [vid].into_iter().collect()));
                     }
                 }
             }
@@ -555,6 +563,21 @@ fn disable_bridge_unknown_unicast_flood() {
 fn bridge_port_vlan(port: &str, vid: u16) {
     run_cmd(&format!("bridge vlan del dev {port} vid 1 2>/dev/null"));
     run_cmd(&format!("bridge vlan add dev {port} vid {vid} pvid untagged 2>/dev/null"));
+}
+
+fn write_file_atomic(path: &str, content: &str) {
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) -> Result<(), String> {
@@ -673,15 +696,44 @@ fn reconcile_vlans(store: &Arc<StateStore>, my_lan_ip: &str, aps: &[ApVlans]) ->
     }
 
     // Split-MAC TAP(s): the controller userspace dataplane creates split0 and
-    // attaches it to br100. Put it in the split-MAC VLAN (dev uses one).
+    // attaches it to br100. The first split-MAC VLAN is the untagged PVID
+    // (legacy single-VLAN fallback); every other controller-reachable VLAN is
+    // a tagged trunk member so per-client dynamic VLAN frames can be steered
+    // by 802.1Q tag.
     let split_vid = all_vlans.iter().find(|(_, v)| v.mode.is_splitmac()).map(|(id, _)| *id);
+    let split_trunk: Vec<u16> = all_vlans
+        .iter()
+        .filter(|(_, v)| !matches!(v.mode, TunnelMode::LocalBreakout))
+        .map(|(id, _)| *id)
+        .collect();
     if let Some(vid) = split_vid {
-        let _ = std::fs::write("/etc/wifictl/split0.vlan", format!("{vid}\n"));
+        let mut content = format!("{vid}\n");
+        for other in split_trunk.iter().copied().filter(|v| *v != vid) {
+            content.push_str(&format!("{other}\n"));
+        }
+        write_file_atomic("/etc/wifictl/split0.vlan", &content);
         if std::path::Path::new("/sys/class/net/split0").exists() {
             run_cmd("ip link set split0 master br100 2>/dev/null");
             run_cmd("ip link set split0 up 2>/dev/null");
+            // Drop stale VLAN memberships from a previous configuration.
+            let (_, out) = run_cmd("bridge vlan show dev split0 2>/dev/null");
+            for line in out.lines().skip(1) {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                if toks.len() >= 3 && toks[0] == "split0" {
+                    if let Ok(v) = toks[1].parse::<u16>() {
+                        if !split_trunk.contains(&v) {
+                            run_cmd(&format!("bridge vlan del dev split0 vid {v} 2>/dev/null"));
+                        }
+                    }
+                }
+            }
             bridge_port_vlan("split0", vid);
-            run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
+            for other in split_trunk.iter().copied().filter(|v| *v != vid) {
+                run_cmd(&format!("bridge vlan add dev split0 vid {other} 2>/dev/null"));
+            }
+            for v in &split_trunk {
+                run_cmd(&format!("bridge vlan add dev br100 vid {v} self 2>/dev/null"));
+            }
         }
     } else {
         let _ = std::fs::remove_file("/etc/wifictl/split0.vlan");
@@ -914,6 +966,33 @@ mod tests {
         assert_eq!(aps[0].vlans.len(), 1);
         assert_eq!(aps[0].vlans[0].id, 102);
         assert!(aps[0].vlans[0].mode.is_splitmac());
+    }
+
+    #[test]
+    fn desired_vlans_include_dynamic_allowlist() {
+        let store = crate::StateStore::new("test");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"),
+            None,
+        );
+        for (vid, mode) in [(100u16, "vxlan"), (101u16, "vxlan"), (102u16, "gre-raw-crypted")] {
+            store.set_local(
+                crate::StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
+                serde_json::json!({"vlan":vid,"tunnel_mode":mode,"vni":5000}),
+                None,
+            );
+        }
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:wifictl_5g_102".into() },
+            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,
+                "dynamic_vlan":true,"dynamic_vlans":[100,101,102]}),
+            None,
+        );
+        let aps = desired_state_vlans(&store);
+        assert_eq!(aps.len(), 1);
+        let ids: Vec<u16> = aps[0].vlans.iter().map(|v| v.id).collect();
+        assert_eq!(ids, vec![100, 101, 102]);
     }
 
     #[test]

@@ -351,17 +351,20 @@ fn open_send_socket() -> Option<RawFd> {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingClient {
     iface: String,
+    vlan: u16,
     client_link_local: Option<[u8; 16]>,
 }
 
 pub(crate) struct ProxyShared {
     pub(crate) send_fd: RawFd,
     pub(crate) wired_by_vlan: HashMap<u16, String>,
-    pub(crate) pending_v4: HashMap<[u8; 6], PendingClient>,
-    pub(crate) pending_v6: HashMap<Vec<u8>, PendingClient>,
-    pub(crate) client_ifaces: HashMap<[u8; 6], String>,
+    pub(crate) pending_v4: HashMap<(u16, [u8; 6]), PendingClient>,
+    pub(crate) pending_v6: HashMap<(u16, Vec<u8>), PendingClient>,
+    pub(crate) client_ifaces: HashMap<(u16, [u8; 6]), String>,
     pub(crate) captured: Option<Mutex<Vec<(String, Vec<u8>)>>>,
     pub(crate) store: Option<Arc<StateStore>>,
+    /// Untagged PVID of the split-MAC TAP; 0 disables VLAN tagging (legacy).
+    pub(crate) split_default_vlan: u16,
 }
 
 impl ProxyShared {
@@ -374,6 +377,7 @@ impl ProxyShared {
             client_ifaces: HashMap::new(),
             captured: None,
             store,
+            split_default_vlan: crate::dataplane::read_split_default_vlan(),
         }
     }
     pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
@@ -385,6 +389,7 @@ impl ProxyShared {
             client_ifaces: HashMap::new(),
             captured: Some(Mutex::new(Vec::new())),
             store: None,
+            split_default_vlan: 0,
         }
     }
     pub(crate) fn send_to_iface(&self, iface: &str, frame: &[u8]) {
@@ -396,6 +401,30 @@ impl ProxyShared {
             if let Some(idx) = ifindex(iface) {
                 send_frame(self.send_fd, idx, frame);
             }
+        }
+    }
+    /// Reply to a client on a tunnel port. Multi-VLAN split-MAC TAPs use
+    /// 802.1Q tags for every VLAN except the default untagged PVID.
+    pub(crate) fn send_to_client_iface(&self, iface: &str, vlan: u16, frame: &[u8]) {
+        let already_tagged =
+            frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100;
+        if iface.starts_with("split")
+            && self.split_default_vlan != 0
+            && vlan != 0
+            && vlan != self.split_default_vlan
+            && frame.len() >= 14
+            && !already_tagged
+        {
+            let mut out = Vec::with_capacity(frame.len() + 4);
+            out.extend_from_slice(&frame[..12]);
+            out.push(0x81);
+            out.push(0x00);
+            out.push(((vlan >> 8) as u8) & 0x0f);
+            out.push(vlan as u8);
+            out.extend_from_slice(&frame[12..]);
+            self.send_to_iface(iface, &out);
+        } else {
+            self.send_to_iface(iface, frame);
         }
     }
     pub(crate) fn take_captured(&mut self) -> Vec<(String, Vec<u8>)> {
@@ -1019,7 +1048,7 @@ pub(crate) fn handle_tunnel_frame(
     if clean.len() >= 12 {
         let mut src_mac = [0u8; 6];
         src_mac.copy_from_slice(&clean[6..12]);
-        shared.lock().unwrap().client_ifaces.insert(src_mac, iface.to_string());
+        shared.lock().unwrap().client_ifaces.insert((vlan, src_mac), iface.to_string());
     }
     if is_mdns_frame(&clean) {
         let mut src_mac = [0u8; 6];
@@ -1067,10 +1096,10 @@ pub(crate) fn handle_tunnel_frame(
         if !all_targets.is_empty() {
             let sh = shared.lock().unwrap();
             for t in all_targets {
-                if let Some(tif) = sh.client_ifaces.get(&t) {
+                if let Some(tif) = sh.client_ifaces.get(&(vlan, t)) {
                     let mut out = clean.clone();
                     out[0..6].copy_from_slice(&t);
-                    sh.send_to_iface(tif, &out);
+                    sh.send_to_client_iface(tif, vlan, &out);
                     crate::metrics::proxy_mdns_relayed();
                 }
             }
@@ -1080,7 +1109,7 @@ pub(crate) fn handle_tunnel_frame(
     if ethertype == ETH_P_ARP {
         let reply = engine.lock().unwrap().handle_arp(&clean);
         if let Some(reply) = reply {
-            shared.lock().unwrap().send_to_iface(iface, &reply);
+            shared.lock().unwrap().send_to_client_iface(iface, vlan, &reply);
             crate::metrics::proxy_arp_reply();
         }
         return;
@@ -1120,10 +1149,10 @@ pub(crate) fn handle_tunnel_frame(
                     {
                         let mut sh = shared.lock().unwrap();
                         sh.pending_v4.insert(
-                            msg.client_mac,
-                            PendingClient { iface: iface.to_string(), client_link_local: None },
+                            (vlan, msg.client_mac),
+                            PendingClient { iface: iface.to_string(), vlan, client_link_local: None },
                         );
-                        sh.client_ifaces.insert(msg.client_mac, iface.to_string());
+                        sh.client_ifaces.insert((vlan, msg.client_mac), iface.to_string());
                     }
                     let sh = shared.lock().unwrap();
                     match &relay_frame {
@@ -1163,16 +1192,17 @@ pub(crate) fn handle_tunnel_frame(
                         }
                     }
                     let mut sh = shared.lock().unwrap();
-                    sh.client_ifaces.insert(mac, iface.to_string());
+                    sh.client_ifaces.insert((vlan, mac), iface.to_string());
                 }
                 let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
                 if let Some(wired) = wired {
                     {
                         let mut sh = shared.lock().unwrap();
                         sh.pending_v6.insert(
-                            cid,
+                            (vlan, cid),
                             PendingClient {
                                 iface: iface.to_string(),
+                                vlan,
                                 client_link_local: Some(src_ll),
                             },
                         );
@@ -1236,11 +1266,11 @@ pub(crate) fn handle_tunnel_frame(
         }
     }
     if let Some(reply) = ns_reply {
-        shared.lock().unwrap().send_to_iface(iface, &reply);
+        shared.lock().unwrap().send_to_client_iface(iface, vlan, &reply);
         crate::metrics::proxy_nd_reply();
     } else {
         for reply in rs_replies {
-            shared.lock().unwrap().send_to_iface(iface, &reply);
+            shared.lock().unwrap().send_to_client_iface(iface, vlan, &reply);
             crate::metrics::proxy_ra_relayed();
         }
     }
@@ -1249,7 +1279,7 @@ pub(crate) fn handle_tunnel_frame(
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&clean[6..12]);
         if icmpv6_type(&clean) == Some(133) {
-            shared.lock().unwrap().client_ifaces.insert(mac, iface.to_string());
+            shared.lock().unwrap().client_ifaces.insert((vlan, mac), iface.to_string());
         }
     }
 }
@@ -1278,10 +1308,10 @@ pub(crate) fn handle_wired_frame(
             let targets = engine.lock().unwrap().mdns_wired_to_wireless_targets(vlan, &src_mac, &services);
             let sh = shared.lock().unwrap();
             for t in targets {
-                if let Some(iface) = sh.client_ifaces.get(&t) {
+                if let Some(iface) = sh.client_ifaces.get(&(vlan, t)) {
                     let mut out = clean.clone();
                     out[0..6].copy_from_slice(&t);
-                    sh.send_to_iface(iface, &out);
+                    sh.send_to_client_iface(iface, vlan, &out);
                     crate::metrics::proxy_mdns_relayed();
                 }
             }
@@ -1306,7 +1336,7 @@ pub(crate) fn handle_wired_frame(
                 if msg.op != 2 {
                     return;
                 }
-                let pending = shared.lock().unwrap().pending_v4.get(&msg.client_mac).cloned();
+                let pending = shared.lock().unwrap().pending_v4.get(&(vlan, msg.client_mac)).cloned();
                 if let Some(p) = pending {
                     if let Some(reply) = rewrite_dhcpv4_reply(&clean, msg.client_mac) {
                         if let Some(store) = shared.lock().unwrap().store.clone() {
@@ -1333,7 +1363,7 @@ pub(crate) fn handle_wired_frame(
                             }
                         }
                         let sh = shared.lock().unwrap();
-                        sh.send_to_iface(&p.iface, &reply);
+                        sh.send_to_client_iface(&p.iface, p.vlan, &reply);
                         crate::metrics::proxy_dhcpv4_relayed();
                     }
                 }
@@ -1349,7 +1379,7 @@ pub(crate) fn handle_wired_frame(
                     return;
                 }
                 let Some(cid) = msg.client_id.clone() else { return };
-                let pending = shared.lock().unwrap().pending_v6.get(&cid).cloned();
+                let pending = shared.lock().unwrap().pending_v6.get(&(vlan, cid.clone())).cloned();
                 if let Some(p) = pending {
                     if let (Some(ll), Some(mac)) = (p.client_link_local, ha::dhcpv6_client_mac(&cid)) {
                         if let Some(reply) = rewrite_dhcpv6_reply(&clean, mac, ll) {
@@ -1368,7 +1398,7 @@ pub(crate) fn handle_wired_frame(
                                 }
                             }
                             let sh = shared.lock().unwrap();
-                            sh.send_to_iface(&p.iface, &reply);
+                            sh.send_to_client_iface(&p.iface, p.vlan, &reply);
                             crate::metrics::proxy_dhcpv6_relayed();
                         }
                     }
@@ -1472,9 +1502,9 @@ fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
         };
         if !due.is_empty() {
             let sh = shared.lock().unwrap();
-            for (client, frame) in due {
-                if let Some(iface) = sh.client_ifaces.get(&client) {
-                    sh.send_to_iface(iface, &frame);
+            for (client, vlan, frame) in due {
+                if let Some(iface) = sh.client_ifaces.get(&(vlan, client)) {
+                    sh.send_to_client_iface(iface, vlan, &frame);
                     if let Some(store) = &sh.store {
                         let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                             client[0], client[1], client[2], client[3], client[4], client[5]);
@@ -1510,7 +1540,14 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
     let mut last_seq = u64::MAX;
     loop {
         let wired = build_wired_map();
-        shared.lock().unwrap().wired_by_vlan = wired;
+        let split_vlan = crate::dataplane::read_split_default_vlan_opt();
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.wired_by_vlan = wired;
+            if let Some(v) = split_vlan {
+                sh.split_default_vlan = v;
+            }
+        }
         let seq = store.client_mutation_seq();
         if seq != last_seq {
             engine.lock().unwrap().sync_from_store(&store);
@@ -2102,6 +2139,83 @@ mod tests {
         assert!(poll_needs_backoff(libc::POLLNVAL));
         assert!(!poll_needs_backoff(libc::POLLIN));
         assert!(!poll_needs_backoff(0));
+    }
+
+    #[test]
+    fn client_reply_tags_non_default_split_vlan() {
+        let mut sh = ProxyShared::new_sim(HashMap::new());
+        sh.split_default_vlan = 102;
+        let frame = vec![0xaa; 60];
+        sh.send_to_client_iface("split0", 100, &frame);
+        sh.send_to_client_iface("split0", 102, &frame);
+        sh.send_to_client_iface("vxlan100", 100, &frame);
+        let cap = sh.take_captured();
+        assert_eq!(cap.len(), 3);
+        assert_eq!(cap[0].0, "split0");
+        assert_eq!(cap[0].1.len(), 64);
+        assert_eq!(&cap[0].1[12..16], &[0x81, 0x00, 0x00, 0x64]);
+        assert_eq!(cap[1].1.len(), 60);
+        assert_eq!(cap[2].1.len(), 60, "non-split tunnel ports stay untagged");
+    }
+
+    fn dhcpv4_offer_frame(client_mac: [u8; 6]) -> Vec<u8> {
+        let mut offer = vec![0u8; 14 + 20 + 8 + 240 + 4];
+        offer[0..6].copy_from_slice(&[0xff; 6]);
+        offer[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xaa]);
+        offer[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut offer[14..];
+        ip[0] = 0x45;
+        ip[9] = 17;
+        ip[2..4].copy_from_slice(&((20 + 8 + 240 + 4) as u16).to_be_bytes());
+        ip[12..16].copy_from_slice(&[10, 0, 100, 1]);
+        ip[16..20].copy_from_slice(&[10, 0, 100, 5]);
+        let udp = &mut ip[20..];
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&((240 + 4) as u16).to_be_bytes());
+        let bootp = &mut udp[8..];
+        bootp[0] = 2;
+        bootp[28..34].copy_from_slice(&client_mac);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240] = 53;
+        bootp[241] = 1;
+        bootp[242] = 2; // OFFER
+        bootp[243] = 255;
+        offer
+    }
+
+    #[test]
+    fn dhcpv4_reply_is_scoped_to_client_vlan() {
+        let mac = [0x02, 0, 0, 0, 0, 0x21];
+        let mut sh = ProxyShared::new_sim(HashMap::from([
+            (100u16, "wired100".to_string()),
+            (200u16, "wired200".to_string()),
+        ]));
+        sh.split_default_vlan = 102;
+        let shared = Arc::new(Mutex::new(sh));
+        let engine = Arc::new(Mutex::new(ProxyEngine::new("controller0", vec![], 1000)));
+        handle_tunnel_frame(
+            "split0",
+            100,
+            &dhcpv4_request_frame(mac),
+            crate::now_ms(),
+            &engine,
+            &shared,
+        );
+        {
+            let mut sh = shared.lock().unwrap();
+            let cap = sh.take_captured();
+            assert!(cap.iter().any(|(i, _)| i == "wired100"));
+        }
+        let offer = dhcpv4_offer_frame(mac);
+        // Offer arriving on another VLAN must not be delivered to this client.
+        handle_wired_frame(200, &offer, crate::now_ms(), &engine, &shared);
+        assert!(shared.lock().unwrap().take_captured().is_empty());
+        handle_wired_frame(100, &offer, crate::now_ms(), &engine, &shared);
+        let cap = shared.lock().unwrap().take_captured();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].0, "split0");
+        assert_eq!(&cap[0].1[12..16], &[0x81, 0x00, 0x00, 0x64]);
     }
 
 }

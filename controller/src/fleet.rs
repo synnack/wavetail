@@ -126,6 +126,181 @@ pub struct SsidProfileConfig {
     pub client_isolation: bool,
 }
 
+/// Dynamic VLAN policy resolved from a profile: whether RADIUS may assign a
+/// VLAN, the declared-VLAN allowlist for this profile's data path, and the
+/// static fallback VLAN used when Access-Accept carries no tunnel attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicVlanPolicy {
+    pub dynamic_vlan: bool,
+    pub allowed: Vec<u16>,
+    pub static_vlan: Option<u16>,
+}
+
+pub fn effective_vlan_mode(vc: &VlanConfig) -> &str {
+    if vc.tunnel_mode.is_empty() {
+        "local-breakout"
+    } else {
+        vc.tunnel_mode.as_str()
+    }
+}
+
+/// Declared `vlans {}` entries compatible with a profile's data path. For
+/// controller-keyed split-MAC profiles, local-breakout VLANs cannot be
+/// reached from the controller; for AP-authenticated profiles, split-MAC
+/// VLANs require controller-keyed EAP/4WH and are incompatible.
+pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, profile: &SsidProfileConfig) -> Vec<u16> {
+    let static_mode = profile
+        .vlan
+        .and_then(|vid| fleet.vlans.get(&vid.to_string()))
+        .map(effective_vlan_mode)
+        .unwrap_or("local-breakout");
+    let controller_keyed = static_mode == "gre-raw-crypted";
+    let mut out = Vec::new();
+    for (vid, vc) in &fleet.vlans {
+        let Ok(id) = vid.parse::<u16>() else { continue };
+        let mode = effective_vlan_mode(vc);
+        let compatible = if controller_keyed {
+            mode != "local-breakout"
+        } else {
+            // AP-authenticated local-breakout VLANs all share untagged br-lan,
+            // so allow only the profile's own fallback VLAN there; distinct
+            // local-breakout IDs would collapse into one broadcast domain.
+            mode != "gre-raw-crypted"
+                && (mode != "local-breakout" || profile.vlan == Some(id))
+        };
+        if compatible {
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanPolicy> {
+    let obj = v.as_object()?;
+    let dynamic_vlan = obj.get("dynamic_vlan").and_then(|x| x.as_bool()).unwrap_or(false);
+    let allowed = obj
+        .get("dynamic_vlans")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64())
+                .filter(|n| (1..=4094).contains(n))
+                .map(|n| n as u16)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let static_vlan = obj
+        .get("vlan")
+        .and_then(|x| x.as_u64())
+        .filter(|n| (1..=4094).contains(n))
+        .map(|n| n as u16);
+    Some(DynamicVlanPolicy { dynamic_vlan, allowed, static_vlan })
+}
+
+pub fn dynamic_vlan_policy_for_profile(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Option<DynamicVlanPolicy> {
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
+        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
+        if matches {
+            return profile_dynamic_vlan_policy(&value);
+        }
+    }
+    None
+}
+
+/// Resolve the dynamic-VLAN policy for a RADIUS Access-Accept arriving from
+/// an AP-authenticated BSS: match the Called-Station-Id BSSID against the
+/// AP BSS maps first, then fall back to the SSID if unambiguous.
+pub fn dynamic_vlan_policy_for_bss(
+    store: &StateStore,
+    bssid: Option<[u8; 6]>,
+    ssid: Option<&str>,
+    at: u64,
+) -> Option<DynamicVlanPolicy> {
+    if let Some(bssid) = bssid {
+        let want = crate::splitmac::mac_str(&bssid);
+        for ap in store.ap_names() {
+            let mut iface: Option<String> = None;
+            if let Some(v) = store.get(
+                &StateKey::UserField { client: format!("ap:{ap}"), field: "bss".into() },
+                at,
+            ) {
+                if let Some(obj) = v.as_object() {
+                    for (ifn, e) in obj {
+                        if e.get("bssid")
+                            .and_then(|m| m.as_str())
+                            .map(|m| m.eq_ignore_ascii_case(&want))
+                            .unwrap_or(false)
+                        {
+                            iface = Some(ifn.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if iface.is_none() {
+                for field in ["bss_map", "keyed_bss"] {
+                    if let Some(v) = store.get(
+                        &StateKey::UserField {
+                            client: format!("ap:{ap}"),
+                            field: field.into(),
+                        },
+                        at,
+                    ) {
+                        if let Some(obj) = v.as_object() {
+                            for (ifn, m) in obj {
+                                if m.as_str()
+                                    .map(|s| s.eq_ignore_ascii_case(&want))
+                                    .unwrap_or(false)
+                                {
+                                    iface = Some(ifn.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if iface.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(ifn) = iface {
+                if let Some(p) = dynamic_vlan_policy_for_profile(store, &ap, &ifn, at) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let ssid = ssid?;
+    let mut policies: Vec<DynamicVlanPolicy> = Vec::new();
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { field, .. } = &u.key {
+            if !field.starts_with("profile:") {
+                continue;
+            }
+            if u.value.get("ssid").and_then(|v| v.as_str()) != Some(ssid) {
+                continue;
+            }
+            if let Some(p) = profile_dynamic_vlan_policy(&u.value) {
+                if !policies.contains(&p) {
+                    policies.push(p);
+                }
+            }
+        }
+    }
+    if policies.len() == 1 {
+        return Some(policies[0].clone());
+    }
+    None
+}
+
 /// AP group: per-band SSID profile assignment + shared AP policy.
 /// band_2g / band_5g / band_6g name the SSID profile for radios of that band.
 /// AP-level settings in a group are defaults; per-AP settings override them.
@@ -2146,7 +2321,13 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             } else {
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
-            if profile_cfg.dynamic_vlan { p.insert("dynamic_vlan".into(), serde_json::json!(true)); }
+            if profile_cfg.dynamic_vlan {
+                p.insert("dynamic_vlan".into(), serde_json::json!(true));
+                let allowed = dynamic_vlan_allowlist(&fleet, profile_cfg);
+                if !allowed.is_empty() {
+                    p.insert("dynamic_vlans".into(), serde_json::json!(allowed));
+                }
+            }
             if profile_cfg.client_isolation {
                 p.insert("client_isolation".into(), serde_json::json!(true));
             }
@@ -2461,8 +2642,10 @@ ssid-profiles {
     }
     ssid-profile "gre-5g" {
         ssid "gre-5g"
-        encryption "psk2"
+        encryption "wpa2-enterprise"
         key "public-psk"
+        radius-server "10.0.0.44"
+        radius-secret "wifictl-ap-secret"
         vlan 102
         dynamic-vlan #true
     }
@@ -3223,10 +3406,124 @@ ap "a1" {
         assert_eq!(gre5["tunnel_mode"], "gre-raw-crypted");
         assert_eq!(gre5["splitmac"], true);
         assert_eq!(gre5["dynamic_vlan"], true);
+        assert_eq!(gre5["dynamic_vlans"], serde_json::json!([100, 102]));
         assert_eq!(gre5["ifname"], "w5v102");
         assert_eq!(gre5["device"], "radio1");
         assert_eq!(gre5["band"], "5g");
         assert_eq!(gre5["bss_index"], 1);
+    }
+
+    #[test]
+    fn dynamic_vlan_allowlist_keeps_only_fallback_local_breakout() {
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 5 {
+        tunnel-mode "local-breakout"
+    }
+    vlan 6 {
+        tunnel-mode "local-breakout"
+    }
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 5000
+    }
+}
+ssid-profiles {
+    ssid-profile "dyn" {
+        ssid "dyn"
+        encryption "wpa2-enterprise"
+        key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
+        vlan 5
+        dynamic-vlan #true
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "dyn"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(
+            crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
+            vec![5, 100]
+        );
+    }
+
+    #[test]
+    fn dynamic_vlan_profile_publishes_declared_allowlist() {
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 5 {
+        tunnel-mode "local-breakout"
+    }
+    vlan 100 {
+        tunnel-mode "vxlan"
+        vni 5000
+    }
+    vlan 102 {
+        tunnel-mode "gre-raw-crypted"
+    }
+    vlan 103 {
+        tunnel-mode "vxlan"
+        vni 5103
+    }
+}
+ssid-profiles {
+    ssid-profile "dyn" {
+        ssid "dyn"
+        encryption "wpa2-enterprise"
+        key "k"
+        radius-server "10.0.0.44"
+        radius-secret "s"
+        vlan 102
+        dynamic-vlan #true
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "dyn"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let store = Arc::new(StateStore::new("test"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let now = crate::now_ms();
+        let p = store
+            .get(
+                &StateKey::UserField {
+                    client: "ap:test-ap".into(),
+                    field: "profile:wifictl_5g_102".into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(p["dynamic_vlan"], true);
+        assert_eq!(p["dynamic_vlans"], serde_json::json!([100, 102, 103]));
+        assert_eq!(
+            crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
+            vec![100, 102, 103]
+        );
     }
 
     #[test]

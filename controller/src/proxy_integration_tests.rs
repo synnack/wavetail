@@ -792,7 +792,7 @@ fn fake_router_relays_all_cached_real_routers_exactly() {
     sim.engine.lock().unwrap().schedule_ra_for_client(mac, 100, sim.now);
     let due = sim.engine.lock().unwrap().poll_ra(sim.now + 1000);
     assert_eq!(due.len(), 2);
-    assert_ne!(due[0].1, due[1].1);
+    assert_ne!(due[0].2, due[1].2);
 }
 
 #[test]
@@ -1243,8 +1243,8 @@ fn ra_rs_immediate_and_per_client_timers() {
     let due = e.poll_ra(1000);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].0, mac1);
-    assert_eq!(&due[0].1[14..], &ra[14..]);
-    assert_ne!(due[0].1[14 + 40 + 5] & 0x40, 0);
+    assert_eq!(&due[0].2[14..], &ra[14..]);
+    assert_ne!(due[0].2[14 + 40 + 5] & 0x40, 0);
     assert!(e.poll_ra(1001).is_empty());
     let due = e.poll_ra(1500);
     assert_eq!(due.len(), 1);

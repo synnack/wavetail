@@ -567,7 +567,7 @@ impl ProxyEngine {
     }
 
     /// Emit due exact-copy unicast RA frames (client MAC, Ethernet frame).
-    pub fn poll_ra(&mut self, now_ms: u64) -> Vec<([u8; 6], Vec<u8>)> {
+    pub fn poll_ra(&mut self, now_ms: u64) -> Vec<([u8; 6], u16, Vec<u8>)> {
         self.ra_cache.prune(now_ms);
         self.ra_scheduler.poll(now_ms, &self.ra_cache)
     }
@@ -719,9 +719,9 @@ mod tests {
         e.schedule_ra_for_client([0x02, 0, 0, 0, 0, 1], 100, 1000);
         let due = e.poll_ra(1000);
         assert_eq!(due.len(), 1);
-        assert_eq!(&due[0].1[0..6], &[0x02, 0, 0, 0, 0, 1]);
-        assert_eq!(&due[0].1[6..14], &ra[6..14]);
-        assert_eq!(&due[0].1[14..], &ra[14..]);
+        assert_eq!(&due[0].2[0..6], &[0x02, 0, 0, 0, 0, 1]);
+        assert_eq!(&due[0].2[6..14], &ra[6..14]);
+        assert_eq!(&due[0].2[14..], &ra[14..]);
         // Not due again immediately; expired cache emits no frame.
         assert!(e.poll_ra(1001).is_empty());
         assert!(e.poll_ra(1000 + 1800 * 1000 + 1).is_empty());

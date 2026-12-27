@@ -22,6 +22,11 @@ pub const COA_NAK: u8 = 45;
 pub const ATTR_USER_NAME: u8 = 1;
 pub const ATTR_CALLED_STATION_ID: u8 = 30;
 pub const ATTR_CALLING_STATION_ID: u8 = 31;
+pub const ATTR_TUNNEL_TYPE: u8 = 64;
+pub const ATTR_TUNNEL_MEDIUM_TYPE: u8 = 65;
+pub const ATTR_TUNNEL_PRIVATE_GROUP_ID: u8 = 81;
+pub const TUNNEL_TYPE_VLAN: u32 = 13;
+pub const TUNNEL_MEDIUM_TYPE_IEEE_802: u32 = 6;
 pub const ATTR_VENDOR_SPECIFIC: u8 = 26;
 pub const ATTR_EAP_MESSAGE: u8 = 79;
 pub const ATTR_MESSAGE_AUTHENTICATOR: u8 = 80;
@@ -149,6 +154,128 @@ impl Packet {
             .iter()
             .find(|a| a.typ == ATTR_MESSAGE_AUTHENTICATOR && a.value.len() == 16)
     }
+
+    /// Parse RFC 2868 tunnel attributes into the dynamic VLAN ID assigned by
+    /// RADIUS, if any. Malformed, incomplete, conflicting, or tag-mismatched
+    /// tunnel attributes fail closed with an error. No VLAN assignment yields
+    /// `Ok(None)` (the caller falls back to the profile's static VLAN).
+    pub fn tunnel_vlan(&self) -> Result<Option<u16>, String> {
+        parse_tunnel_vlan(self)
+    }
+}
+
+#[derive(Default)]
+struct TunnelAttrs {
+    typ: Option<u32>,
+    medium: Option<u32>,
+    group_id: Option<u16>,
+}
+
+fn parse_tunnel_type_value(v: &[u8]) -> Result<(u8, u32), String> {
+    if v.len() != 4 || v[0] >= 32 {
+        return Err("bad Tunnel-Type/Tunnel-Medium-Type attribute".into());
+    }
+    let tag = v[0];
+    let val = ((v[1] as u32) << 16) | ((v[2] as u32) << 8) | v[3] as u32;
+    Ok((tag, val))
+}
+
+fn parse_tunnel_group_id_value(v: &[u8]) -> Result<(u8, u16), String> {
+    if v.is_empty() {
+        return Err("empty Tunnel-Private-Group-ID".into());
+    }
+    let (tag, digits) = if v[0] < 32 {
+        (v[0], &v[1..])
+    } else {
+        (0, v)
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return Err("invalid Tunnel-Private-Group-ID".into());
+    }
+    let mut id: u32 = 0;
+    for b in digits {
+        id = id * 10 + (b - b'0') as u32;
+    }
+    if id == 0 || id > 4094 {
+        return Err(format!("VLAN id {id} out of range (1..4094)"));
+    }
+    Ok((tag, id as u16))
+}
+
+pub fn parse_tunnel_vlan(packet: &Packet) -> Result<Option<u16>, String> {
+    let mut entries: std::collections::BTreeMap<u8, TunnelAttrs> = std::collections::BTreeMap::new();
+    let mut saw_any = false;
+    for attr in &packet.attrs {
+        match attr.typ {
+            ATTR_TUNNEL_TYPE => {
+                saw_any = true;
+                let (tag, typ) = parse_tunnel_type_value(&attr.value)?;
+                let e = entries.entry(tag).or_default();
+                if let Some(prev) = e.typ {
+                    if prev != typ {
+                        return Err("conflicting Tunnel-Type for tag".into());
+                    }
+                }
+                e.typ = Some(typ);
+            }
+            ATTR_TUNNEL_MEDIUM_TYPE => {
+                saw_any = true;
+                let (tag, medium) = parse_tunnel_type_value(&attr.value)?;
+                let e = entries.entry(tag).or_default();
+                if let Some(prev) = e.medium {
+                    if prev != medium {
+                        return Err("conflicting Tunnel-Medium-Type for tag".into());
+                    }
+                }
+                e.medium = Some(medium);
+            }
+            ATTR_TUNNEL_PRIVATE_GROUP_ID => {
+                saw_any = true;
+                let (tag, vid) = parse_tunnel_group_id_value(&attr.value)?;
+                let e = entries.entry(tag).or_default();
+                if let Some(prev) = e.group_id {
+                    if prev != vid {
+                        return Err("conflicting Tunnel-Private-Group-ID for tag".into());
+                    }
+                }
+                e.group_id = Some(vid);
+            }
+            _ => {}
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    let mut assigned: Option<u16> = None;
+    for (_tag, e) in entries {
+        if e.group_id.is_none() && matches!(e.typ, Some(t) if t != TUNNEL_TYPE_VLAN) {
+            // Complete non-VLAN tunnel attributes (e.g. GRE/PPTP) are not our concern.
+            continue;
+        }
+        let touches_vlan = e.typ == Some(TUNNEL_TYPE_VLAN)
+            || e.medium == Some(TUNNEL_MEDIUM_TYPE_IEEE_802)
+            || e.group_id.is_some();
+        if !touches_vlan {
+            continue;
+        }
+        let Some(vid) = e.group_id else {
+            return Err("incomplete VLAN tunnel attributes".into());
+        };
+        if e.typ != Some(TUNNEL_TYPE_VLAN) || e.medium != Some(TUNNEL_MEDIUM_TYPE_IEEE_802) {
+            return Err("Tunnel-Private-Group-ID missing matching Tunnel-Type=VLAN/Tunnel-Medium-Type=IEEE-802".into());
+        }
+        if let Some(prev) = assigned {
+            if prev != vid {
+                return Err("conflicting dynamic VLAN assignments".into());
+            }
+        }
+        assigned = Some(vid);
+    }
+    Ok(assigned)
+}
+
+pub fn remove_mppe_keys(packet: &mut Packet) {
+    remove_ms_mppe_keys(packet);
 }
 
 pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
@@ -583,7 +710,7 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn bssid_from_called_station(s: &str) -> Option<[u8; 6]> {
+pub(crate) fn bssid_from_called_station(s: &str) -> Option<[u8; 6]> {
     let head = s.split(':').take(6).collect::<Vec<_>>();
     if head.len() < 6 {
         return None;
@@ -593,7 +720,7 @@ fn bssid_from_called_station(s: &str) -> Option<[u8; 6]> {
 }
 
 /// Extract SSID from Called-Station-Id (format: "AA-BB-CC-DD-EE-FF:SSID")
-fn ssid_from_called_station(s: &str) -> Option<String> {
+pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
     // Called-Station-Id uses colons in the MAC but the SSID follows the last
     // MAC-colon. Format: "AA-BB-CC-DD-EE-FF:SSID" (or "AA:BB:CC:DD:EE:FF:SSID")
     // The MAC is exactly 6 fields; anything after is the SSID.
@@ -877,6 +1004,72 @@ mod tests {
         assert_eq!(stored["framed_ip"], "10.0.0.7");
         assert_eq!(stored["input_octets"], 256);
         assert_eq!(stored["session_time_s"], 42);
+    }
+
+    fn accept_with_tunnel(tag: Option<u8>, typ: Option<u32>, medium: Option<u32>, group: Option<&[u8]>) -> Packet {
+        let mut p = Packet { code: ACCESS_ACCEPT, id: 1, authenticator: [0; 16], attrs: Vec::new() };
+        let mut enc3 = |v: u32, t: u8| {
+            let mut b = vec![t];
+            b.push((v >> 16) as u8);
+            b.push((v >> 8) as u8);
+            b.push(v as u8);
+            b
+        };
+        if let Some(t) = typ { p.add(ATTR_TUNNEL_TYPE, enc3(t, tag.unwrap_or(0))); }
+        if let Some(m) = medium { p.add(ATTR_TUNNEL_MEDIUM_TYPE, enc3(m, tag.unwrap_or(0))); }
+        if let Some(g) = group {
+            let mut b = Vec::new();
+            if let Some(t) = tag { b.push(t); }
+            b.extend_from_slice(g);
+            p.add(ATTR_TUNNEL_PRIVATE_GROUP_ID, b);
+        }
+        p
+    }
+
+    #[test]
+    fn tunnel_vlan_parses_valid_untagged_and_tagged() {
+        let p = accept_with_tunnel(None, Some(13), Some(6), Some(b"100"));
+        assert_eq!(p.tunnel_vlan().unwrap(), Some(100));
+        let p = accept_with_tunnel(Some(7), Some(13), Some(6), Some(b"4094"));
+        assert_eq!(p.tunnel_vlan().unwrap(), Some(4094));
+        let p = accept_with_tunnel(Some(0), Some(13), Some(6), Some(b"5"));
+        assert_eq!(p.tunnel_vlan().unwrap(), Some(5));
+        let mut none = Packet { code: ACCESS_ACCEPT, id: 1, authenticator: [0; 16], attrs: vec![] };
+        none.add(ATTR_USER_NAME, b"alice".to_vec());
+        assert_eq!(none.tunnel_vlan().unwrap(), None);
+        // A non-VLAN tunnel type without a private group id is ignored.
+        let other = accept_with_tunnel(None, Some(10), Some(6), None);
+        assert_eq!(other.tunnel_vlan().unwrap(), None);
+    }
+
+    #[test]
+    fn tunnel_vlan_fails_closed_on_malformed_or_mismatched() {
+        for bad in [b"0".as_slice(), b"4095", b"abc", b"10a", b"", b"+10", b" 10", b"65535"] {
+            let p = accept_with_tunnel(None, Some(13), Some(6), Some(bad));
+            assert!(p.tunnel_vlan().is_err(), "group {:?} must fail", String::from_utf8_lossy(bad));
+        }
+        // Missing type/medium.
+        assert!(accept_with_tunnel(None, None, Some(6), Some(b"10")).tunnel_vlan().is_err());
+        assert!(accept_with_tunnel(None, Some(13), None, Some(b"10")).tunnel_vlan().is_err());
+        // Wrong type/medium.
+        assert!(accept_with_tunnel(None, Some(10), Some(6), Some(b"10")).tunnel_vlan().is_err());
+        assert!(accept_with_tunnel(None, Some(13), Some(1), Some(b"10")).tunnel_vlan().is_err());
+        // Tag mismatch: VLAN tuple tagged 7, group id tagged 8.
+        let mut p = accept_with_tunnel(Some(7), Some(13), Some(6), None);
+        p.add(ATTR_TUNNEL_PRIVATE_GROUP_ID, [8u8].into_iter().chain(*b"10").collect());
+        assert!(p.tunnel_vlan().is_err());
+        // Incomplete VLAN tuple (no group id).
+        assert!(accept_with_tunnel(None, Some(13), Some(6), None).tunnel_vlan().is_err());
+        // Bad Tunnel-Type attribute length/tag.
+        let mut p = Packet { code: ACCESS_ACCEPT, id: 1, authenticator: [0; 16], attrs: vec![] };
+        p.add(ATTR_TUNNEL_TYPE, vec![0, 0, 13]);
+        assert!(p.tunnel_vlan().is_err());
+        // Conflicting VLAN assignments on different tags.
+        let mut p = accept_with_tunnel(Some(1), Some(13), Some(6), Some(b"10"));
+        p.add(ATTR_TUNNEL_TYPE, vec![2, 0, 0, 13]);
+        p.add(ATTR_TUNNEL_MEDIUM_TYPE, vec![2, 0, 0, 6]);
+        p.add(ATTR_TUNNEL_PRIVATE_GROUP_ID, [2u8].into_iter().chain(*b"20").collect());
+        assert!(p.tunnel_vlan().is_err());
     }
 
     #[test]

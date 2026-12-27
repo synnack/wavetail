@@ -38,6 +38,7 @@ fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
         .into(),
         tk: crate::dp_protocol::hex_encode(&c.tk),
         aa: splitmac::mac_str(&c.aa),
+        vlan: c.vlan,
         expires_at_ms: c.expires_at_ms,
     }
 }
@@ -163,9 +164,16 @@ fn attach_split_taps(shards: usize) {
     if !std::path::Path::new("/sys/class/net/br100").exists() {
         return;
     }
-    let vlan = std::fs::read_to_string("/etc/wifictl/split0.vlan")
+    let split_vlans = std::fs::read_to_string("/etc/wifictl/split0.vlan")
         .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok());
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| l.trim().parse::<u16>().ok())
+                .filter(|v| (1..=4094).contains(v))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let vlan = split_vlans.first().copied();
     for shard in 0..shards {
         let name = format!("split{shard}");
         if !std::path::Path::new(&format!("/sys/class/net/{name}")).exists() {
@@ -175,22 +183,40 @@ fn attach_split_taps(shards: usize) {
             .ok()
             .and_then(|p| p.file_name().map(|n| n == "br100"))
             .unwrap_or(false);
-        if linked {
-            continue;
+        if !linked {
+            let _ = Command::new("ip")
+                .args(["link", "set", &name, "mtu", "1500"])
+                .status();
+            let _ = Command::new("ip")
+                .args(["link", "set", &name, "txqueuelen", "5000"])
+                .status();
+            let _ = Command::new("ip")
+                .args(["link", "set", &name, "master", "br100"])
+                .status();
+            let _ = Command::new("ip")
+                .args(["link", "set", &name, "up"])
+                .status();
         }
-        let _ = Command::new("ip")
-            .args(["link", "set", &name, "mtu", "1500"])
-            .status();
-        let _ = Command::new("ip")
-            .args(["link", "set", &name, "txqueuelen", "5000"])
-            .status();
-        let _ = Command::new("ip")
-            .args(["link", "set", &name, "master", "br100"])
-            .status();
-        let _ = Command::new("ip")
-            .args(["link", "set", &name, "up"])
-            .status();
         if let Some(vid) = vlan {
+            // Remove stale VLAN memberships from a previous configuration.
+            if let Ok(out) = Command::new("bridge")
+                .args(["vlan", "show", "dev", &name])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().skip(1) {
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    if toks.len() >= 3 && toks[0] == name {
+                        if let Ok(v) = toks[1].parse::<u16>() {
+                            if !split_vlans.contains(&v) {
+                                let _ = Command::new("bridge")
+                                    .args(["vlan", "del", "dev", &name, "vid", &v.to_string()])
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
             let _ = Command::new("bridge")
                 .args(["vlan", "del", "dev", &name, "vid", "1"])
                 .status();
@@ -206,6 +232,11 @@ fn attach_split_taps(shards: usize) {
                     "untagged",
                 ])
                 .status();
+            for extra in split_vlans.iter().copied().filter(|v| *v != vid) {
+                let _ = Command::new("bridge")
+                    .args(["vlan", "add", "dev", &name, "vid", &extra.to_string()])
+                    .status();
+            }
         }
     }
 }

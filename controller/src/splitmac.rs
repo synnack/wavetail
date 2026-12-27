@@ -177,6 +177,9 @@ pub struct ClientCrypto {
     pub kind: CryptoKind,
     pub tk: [u8; 16],
     pub aa: [u8; 6],
+    /// Effective per-client VLAN (RADIUS dynamic VLAN or static profile VLAN);
+    /// 0 means unknown (dataplane falls back to the split-MAC default PVID).
+    pub vlan: u16,
     pub expires_at_ms: u64,
 }
 
@@ -190,6 +193,7 @@ impl ClientCrypto {
             kind,
             tk: entry.tk,
             aa: entry.aa,
+            vlan: 0,
             expires_at_ms,
         }
     }
@@ -199,6 +203,7 @@ impl ClientCrypto {
             kind: CryptoKind::Open,
             tk: [0u8; 16],
             aa: bssid,
+            vlan: 0,
             expires_at_ms,
         }
     }
@@ -230,9 +235,19 @@ fn parse_tk_update(v: &serde_json::Value, expires_at_ms: u64) -> Option<ClientCr
 /// Load one client's dataplane crypto entry from state. Used only on a cache
 /// miss/invalidation, never on the per-packet hot path.
 pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Option<ClientCrypto> {
+    let vlan = store
+        .get(
+            &StateKey::UserField { client: client.to_string(), field: "vlan".into() },
+            at_ms,
+        )
+        .and_then(|v| v.as_u64())
+        .filter(|n| (1..=4094).contains(n))
+        .map(|n| n as u16)
+        .unwrap_or(0);
     let tk_key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
     if let Some(u) = store.get_update(&tk_key, at_ms) {
-        if let Some(c) = parse_tk_update(&u.value, u.expires_at_ms.unwrap_or(u64::MAX)) {
+        if let Some(mut c) = parse_tk_update(&u.value, u.expires_at_ms.unwrap_or(u64::MAX)) {
+            c.vlan = vlan;
             return Some(c);
         }
     }
@@ -240,7 +255,9 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
         StateKey::UserField { client: client.to_string(), field: "open_bss".into() };
     if let Some(u) = store.get_update(&open_key, at_ms) {
         if let Some(open) = parse_open_value(&u.value) {
-            return Some(ClientCrypto::open(open.bssid, u.expires_at_ms.unwrap_or(u64::MAX)));
+            let mut c = ClientCrypto::open(open.bssid, u.expires_at_ms.unwrap_or(u64::MAX));
+            c.vlan = vlan;
+            return Some(c);
         }
     }
     None
@@ -252,6 +269,7 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
 pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], ClientCrypto)> {
     let mut out: std::collections::HashMap<[u8; 6], ClientCrypto> =
         std::collections::HashMap::new();
+    let mut vlans: std::collections::HashMap<[u8; 6], u16> = std::collections::HashMap::new();
     for update in store.snapshot(at_ms) {
         let StateKey::UserField { client, field } = update.key else {
             continue;
@@ -272,7 +290,19 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
                     out.entry(mac).or_insert_with(|| ClientCrypto::open(open.bssid, expires));
                 }
             }
+            "vlan" => {
+                if let Some(v) = update.value.as_u64() {
+                    if (1..=4094).contains(&v) {
+                        vlans.insert(mac, v as u16);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    for (mac, c) in out.iter_mut() {
+        if let Some(v) = vlans.get(mac) {
+            c.vlan = *v;
         }
     }
     out.into_iter().collect()

@@ -596,8 +596,87 @@ pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<Blacklist
 /// Drop cached session material for a client so a kick/blacklist/forced
 /// reauthentication cannot be bypassed by the controller's old PTK, EAP
 /// session, PMK/XXKey or an AP-preloaded PMKSA.
+pub(crate) fn radius_vlan_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<u16> {
+    store
+        .get(
+            &StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+            at_ms,
+        )
+        .and_then(|v| v.as_u64())
+        .filter(|n| (1..=4094).contains(n))
+        .map(|n| n as u16)
+}
+
+/// Record the RADIUS-assigned dynamic VLAN as the client's effective VLAN.
+/// With no Tunnel-Private-Group-ID (optional dynamic VLAN) the override is
+/// cleared and the profile's static fallback VLAN is restored.
+pub(crate) fn apply_radius_vlan(
+    store: &StateStore,
+    mac: &str,
+    policy: Option<&crate::fleet::DynamicVlanPolicy>,
+    assigned: Option<u16>,
+    at_ms: u64,
+) {
+    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    match assigned {
+        Some(vid) => {
+            store.set_local(
+                StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+                serde_json::json!(vid),
+                ttl,
+            );
+            store.set_local(
+                StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+                serde_json::json!(vid),
+                ttl,
+            );
+        }
+        None => {
+            store.set_local(
+                StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+                serde_json::Value::Null,
+                None,
+            );
+            match policy.and_then(|p| p.static_vlan) {
+                Some(static_vid) => {
+                    store.set_local(
+                        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+                        serde_json::json!(static_vid),
+                        ttl,
+                    );
+                }
+                None => {
+                    store.set_local(
+                        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+                        serde_json::Value::Null,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_radius_vlan(store: &StateStore, mac: &str) {
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
+}
+
 pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u64) {
     crate::ptk::invalidate_client_handshake(store, mac);
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
     if let Ok(m) = crate::ha::parse_mac(mac) {
         crate::eap_relay::reset_session(&m);
     }

@@ -50,6 +50,38 @@ async fn upstream_exchange(
     Ok(buf)
 }
 
+fn eap_failure_from_request(request: &Packet) -> Option<Vec<u8>> {
+    let mut eap = Vec::new();
+    for chunk in request.get_all(crate::radius::ATTR_EAP_MESSAGE) {
+        eap.extend_from_slice(chunk);
+    }
+    if eap.len() < 4 {
+        return None;
+    }
+    Some(vec![4, eap[1], 0, 4])
+}
+
+fn make_accept_reject(resp: &Packet, request: &Packet) -> Packet {
+    let mut p = Packet {
+        code: ACCESS_REJECT,
+        id: resp.id,
+        authenticator: [0u8; 16],
+        attrs: Vec::new(),
+    };
+    for a in &resp.attrs {
+        if a.typ == 33 {
+            p.add(33, a.value.clone());
+        }
+    }
+    if let Some(eap) = eap_failure_from_request(request) {
+        p.add(crate::radius::ATTR_EAP_MESSAGE, eap);
+    }
+    if resp.message_authenticator_attr().is_some() {
+        p.add(crate::radius::ATTR_MESSAGE_AUTHENTICATOR, vec![0u8; 16]);
+    }
+    p
+}
+
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     match packet.code {
@@ -72,6 +104,12 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
             if let Some(client) = calling.as_deref() {
                 if crate::users::is_client_blacklisted(&proxy.store, client, crate::now_ms()) {
                     return None;
+                }
+            }
+            if let Some(mac) = calling_mac {
+                if packet.get(crate::radius::ATTR_STATE).is_none() && packet.has_eap_message() {
+                    let client = crate::splitmac::mac_str(&mac);
+                    crate::users::clear_radius_vlan(&proxy.store, &client);
                 }
             }
             let req_auth = packet.authenticator;
@@ -119,6 +157,59 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 }
                 return None;
             }
+            let mut accept_vlan: Option<(Option<crate::fleet::DynamicVlanPolicy>, Option<u16>)> = None;
+            if resp.code == ACCESS_ACCEPT {
+                let called = packet
+                    .get_string(crate::radius::ATTR_CALLED_STATION_ID)
+                    .or_else(|| resp.get_string(crate::radius::ATTR_CALLED_STATION_ID))
+                    .unwrap_or_default();
+                let bssid = crate::radius::bssid_from_called_station(&called);
+                let ssid = crate::radius::ssid_from_called_station(&called);
+                let tunnel = crate::radius::parse_tunnel_vlan(&resp);
+                let policy = crate::fleet::dynamic_vlan_policy_for_bss(
+                    &proxy.store,
+                    bssid,
+                    ssid.as_deref(),
+                    now_after,
+                );
+                let valid = match &tunnel {
+                    Err(e) => {
+                        eprintln!("radius: invalid tunnel VLAN attributes: {e}");
+                        false
+                    }
+                    Ok(None) => true,
+                    Ok(Some(vid)) => match &policy {
+                        Some(p) if p.dynamic_vlan && p.allowed.contains(vid) => true,
+                        Some(p) if p.dynamic_vlan => {
+                            eprintln!("radius: dynamic VLAN {vid} not in profile allowlist");
+                            false
+                        }
+                        Some(_) => {
+                            eprintln!("radius: dynamic VLAN {vid} sent for profile without dynamic-vlan");
+                            false
+                        }
+                        None => {
+                            eprintln!("radius: dynamic VLAN {vid} sent but no matching profile policy");
+                            false
+                        }
+                    },
+                };
+                if !valid {
+                    if let Some(mac) = calling_mac {
+                        let client = crate::splitmac::mac_str(&mac);
+                        crate::users::invalidate_client_sessions(&proxy.store, &client, now_after);
+                    }
+                    resp = make_accept_reject(&resp, &packet);
+                } else if let Ok(v) = tunnel {
+                    let policy_dynamic = policy
+                        .as_ref()
+                        .map(|p| p.dynamic_vlan)
+                        .unwrap_or(false);
+                    if v.is_some() || policy_dynamic {
+                        accept_vlan = Some((policy, v));
+                    }
+                }
+            }
             if resp.code == ACCESS_ACCEPT {
                 if let Ok(Some((recv, send))) = extract_msk(&resp, &proxy.upstream_secret, &req_auth) {
                     if let Err(e) = capture_pmk_from_accept(&resp, &packet, &proxy.upstream_secret, &req_auth, &proxy.store) {
@@ -137,9 +228,57 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 }
             }
             if resp.code == ACCESS_ACCEPT || resp.code == ACCESS_REJECT || resp.code == ACCESS_CHALLENGE {
+                if resp.code == ACCESS_ACCEPT {
+                    if let Some((policy, vid)) = accept_vlan {
+                        if let Some(mac) = calling_mac {
+                            let client = crate::splitmac::mac_str(&mac);
+                            let now_vlan = crate::now_ms();
+                            if crate::users::is_client_blacklisted(&proxy.store, &client, now_vlan)
+                                || crate::eap_relay::session_generation(&mac) != gen_before
+                            {
+                                crate::users::invalidate_client_sessions(&proxy.store, &client, now_vlan);
+                                return None;
+                            }
+                            crate::users::apply_radius_vlan(
+                                &proxy.store,
+                                &client,
+                                policy.as_ref(),
+                                vid,
+                                now_vlan,
+                            );
+                            let recheck_now = crate::now_ms();
+                            if crate::users::is_client_blacklisted(&proxy.store, &client, recheck_now)
+                                || crate::eap_relay::session_generation(&mac) != gen_before
+                            {
+                                crate::users::invalidate_client_sessions(&proxy.store, &client, recheck_now);
+                                return None;
+                            }
+                        }
+                    }
+                }
                 if resp.code == ACCESS_REJECT {
                     if let Some(client) = packet.get_string(ATTR_CALLING_STATION_ID) {
                         crate::users::bump_counter(&proxy.store, &client, "auth_failures");
+                    }
+                    if let Some(mac) = calling_mac {
+                        let called = packet
+                            .get_string(crate::radius::ATTR_CALLED_STATION_ID)
+                            .or_else(|| resp.get_string(crate::radius::ATTR_CALLED_STATION_ID))
+                            .unwrap_or_default();
+                        let policy = crate::fleet::dynamic_vlan_policy_for_bss(
+                            &proxy.store,
+                            crate::radius::bssid_from_called_station(&called),
+                            crate::radius::ssid_from_called_station(&called).as_deref(),
+                            crate::now_ms(),
+                        );
+                        let client = crate::splitmac::mac_str(&mac);
+                        crate::users::apply_radius_vlan(
+                            &proxy.store,
+                            &client,
+                            policy.as_ref(),
+                            None,
+                            crate::now_ms(),
+                        );
                     }
                 }
                 match resp.code {
@@ -449,6 +588,130 @@ mod tests {
 
     fn hex_pmk(pmk: &[u8]) -> String {
         pmk.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn seed_dynamic_vlan_profile(store: &StateStore, dynamic: bool, allowed: &[u16]) {
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() },
+            json!({
+                "ifaces": "wifictl_5g_102",
+                "ifname": "w5v102",
+                "vlan": 102,
+                "dynamic_vlan": dynamic,
+                "dynamic_vlans": allowed,
+                "ssid": "wifictl-lab",
+                "encryption": "wpa2-enterprise",
+            }),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "bss_map".into() },
+            json!({"w5v102": "6e:63:f8:51:d9:51"}),
+            None,
+        );
+    }
+
+    async fn accept_with_tunnel_case(
+        store: Arc<StateStore>,
+        group: Option<&[u8]>,
+    ) -> (Packet, [u8; 16]) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let group = group.map(|g| g.to_vec());
+        let upstream = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut resp = Packet {
+                code: ACCESS_ACCEPT,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
+            if let Some(g) = group {
+                resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
+                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g);
+            }
+            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]);
+            set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
+            sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+            sock.send_to(&resp.encode(), src).await.unwrap();
+        });
+        let p = proxy(addr, addr, store);
+        let req = make_request(21, b"ap-secret");
+        let req_auth = req.authenticator;
+        let bytes = handle_packet(&p, &req.encode()).await.expect("response");
+        upstream.await.unwrap();
+        (Packet::parse(&bytes).unwrap(), req_auth)
+    }
+
+    #[tokio::test]
+    async fn access_accept_dynamic_vlan_validates_allowlist_and_records_state() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        // Valid declared allowlist VLAN is accepted and recorded.
+        let store = Arc::new(StateStore::new("dvlan-ok"));
+        seed_dynamic_vlan_profile(&store, true, &[100, 102]);
+        let (resp, req_auth) = accept_with_tunnel_case(store.clone(), Some(b"100")).await;
+        assert_eq!(resp.code, ACCESS_ACCEPT);
+        assert!(verify_response_authenticator(&resp, &req_auth, b"ap-secret"));
+        assert_eq!(
+            crate::users::radius_vlan_for(&store, mac, crate::now_ms()),
+            Some(100)
+        );
+        assert_eq!(
+            store.get(
+                &crate::StateKey::UserField { client: mac.into(), field: "vlan".into() },
+                crate::now_ms(),
+            ),
+            Some(json!(100))
+        );
+
+        // Undeclared VLAN, malformed id, out-of-range id, and VLAN sent to a
+        // non-dynamic profile all fail closed as Access-Reject with no PMK.
+        for (dynamic, allowed, group) in [
+            (true, &[100u16, 102][..], b"101".as_slice()),
+            (true, &[100u16, 102][..], b"abc".as_slice()),
+            (true, &[100u16, 102][..], b"4095".as_slice()),
+            (true, &[100u16, 102][..], b"0".as_slice()),
+            (false, &[100u16, 102][..], b"100".as_slice()),
+        ] {
+            let store = Arc::new(StateStore::new("dvlan-reject"));
+            seed_dynamic_vlan_profile(&store, dynamic, allowed);
+            let (resp, req_auth) = accept_with_tunnel_case(store.clone(), Some(group)).await;
+            assert_eq!(resp.code, ACCESS_REJECT, "group {:?}", String::from_utf8_lossy(group));
+            assert!(verify_response_authenticator(&resp, &req_auth, b"ap-secret"));
+            assert!(resp.get(ATTR_EAP_MESSAGE).is_some(), "reject carries EAP-Failure");
+            assert_eq!(crate::users::radius_vlan_for(&store, mac, crate::now_ms()), None);
+            assert!(store
+                .get(
+                    &crate::StateKey::Pmk { client: mac.into(), pmkid: "wifictl-lab".into() },
+                    crate::now_ms(),
+                )
+                .is_none());
+        }
+
+        // Missing policy with tunnel attributes also fails closed.
+        let store = Arc::new(StateStore::new("dvlan-nopolicy"));
+        let (resp, _) = accept_with_tunnel_case(store, Some(b"100")).await;
+        assert_eq!(resp.code, ACCESS_REJECT);
+
+        // No tunnel attributes falls back to the static VLAN and clears a
+        // stale dynamic override.
+        let store = Arc::new(StateStore::new("dvlan-fallback"));
+        seed_dynamic_vlan_profile(&store, true, &[100, 102]);
+        crate::users::apply_radius_vlan(&store, mac, None, Some(100), crate::now_ms());
+        let (resp, _) = accept_with_tunnel_case(store.clone(), None).await;
+        assert_eq!(resp.code, ACCESS_ACCEPT);
+        assert_eq!(crate::users::radius_vlan_for(&store, mac, crate::now_ms()), None);
+        assert_eq!(
+            store.get(
+                &crate::StateKey::UserField { client: mac.into(), field: "vlan".into() },
+                crate::now_ms(),
+            ),
+            Some(json!(102))
+        );
     }
 
     #[tokio::test]

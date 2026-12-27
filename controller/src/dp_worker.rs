@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ struct Worker {
     ctrl: UnixStream,
     ctrl_inbuf: Vec<u8>,
     last_octet_flush: Instant,
+    last_vlan_refresh: Instant,
 }
 
 fn send_ctrl(ctrl: &mut UnixStream, msg: &WorkerMsg) -> std::io::Result<()> {
@@ -60,6 +61,15 @@ fn apply_crypto_snapshot(shared: &Shared, entries: &[CryptoEntry], known: &mut H
         let Some(mac) = crate::splitmac::parse_mac(&e.mac) else { continue };
         new_clients.insert(mac);
         let client = e.mac.clone();
+        if e.vlan != 0 {
+            shared.store.replace_local(
+                StateKey::UserField { client: client.clone(), field: "vlan".into() },
+                serde_json::json!(e.vlan),
+                Some(e.expires_at_ms),
+            );
+        } else {
+            expire_key(&shared.store, &client, "vlan");
+        }
         match e.kind.as_str() {
             "open" => {
                 expire_key(&shared.store, &client, "tk");
@@ -89,6 +99,7 @@ fn apply_crypto_snapshot(shared: &Shared, entries: &[CryptoEntry], known: &mut H
             let client = crate::splitmac::mac_str(mac);
             expire_key(&shared.store, &client, "tk");
             expire_key(&shared.store, &client, "open_bss");
+            expire_key(&shared.store, &client, "vlan");
         }
     }
     *known = new_clients;
@@ -115,10 +126,11 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
     }
 }
 
-fn handle_downlink_frame(w: &mut Worker, frame: &[u8], now: u64) {
+fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
     if frame.len() < 14 {
         return;
     }
+    let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
     let mut dst = [0u8; 6];
     dst.copy_from_slice(&frame[0..6]);
     let seq = w.shared.store.crypto_mutation_seq();
@@ -131,7 +143,10 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], now: u64) {
         let clients: Vec<([u8; 6], crate::splitmac::ClientCrypto)> = w
             .crypto_cache
             .iter()
-            .filter(|(_, c)| now < c.expires_at_ms)
+            .filter(|(_, c)| {
+                now < c.expires_at_ms
+                    && dataplane::effective_client_vlan(c.vlan, default_vlan) == vid
+            })
             .map(|(m, c)| (*m, *c))
             .collect();
         for (client, crypto) in clients {
@@ -156,6 +171,9 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], now: u64) {
     ) else {
         return;
     };
+    if dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid {
+        return;
+    }
     dataplane::send_downlink_single_with(
         &w.shared,
         &mut w.tx_state,
@@ -227,6 +245,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         active_ifaces: Arc::new(RwLock::new(FastMap::default())),
         iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
+        split_default_vlan: AtomicU16::new(dataplane::read_split_default_vlan()),
     };
 
     let mut w = Worker {
@@ -246,6 +265,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         ctrl,
         ctrl_inbuf: Vec::new(),
         last_octet_flush: Instant::now(),
+        last_vlan_refresh: Instant::now() - Duration::from_secs(1),
     };
     send_ctrl(&mut w.ctrl, &WorkerMsg::Ready { shard })?;
 
@@ -291,6 +311,12 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => return Err(e.into()),
             }
         }
+        if w.last_vlan_refresh.elapsed() >= Duration::from_millis(500) {
+            w.last_vlan_refresh = Instant::now();
+            if let Some(v) = dataplane::read_split_default_vlan_opt() {
+                w.shared.split_default_vlan.store(v, Ordering::Relaxed);
+            }
+        }
         if fds[0].revents & libc::POLLIN != 0 {
             let n = unsafe {
                 libc::read(
@@ -300,9 +326,10 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                 )
             };
             if n > 0 {
-                let frame = &tap_buf[..n as usize];
+                let default_vlan = w.shared.split_default_vlan.load(Ordering::Relaxed);
+                let (vid, clean) = dataplane::parse_tap_vlan(&tap_buf[..n as usize], default_vlan);
                 let now = crate::now_ms_coarse();
-                handle_downlink_frame(&mut w, frame, now);
+                handle_downlink_frame(&mut w, &clean, vid, now);
             }
         }
         if fds[1].revents & libc::POLLIN != 0 {
@@ -406,6 +433,7 @@ mod tests {
             active_ifaces: Arc::new(RwLock::new(FastMap::default())),
             iface_gen: AtomicU64::new(0),
             log_count: AtomicU64::new(0),
+            split_default_vlan: AtomicU16::new(0),
         };
         let mut known = HashSet::new();
         let client = [0x02, 0, 0, 0, 0, 0x21];
@@ -420,6 +448,7 @@ mod tests {
                 kind: "gcmp".into(),
                 tk: "11".repeat(16),
                 aa: aa.clone(),
+                vlan: 0,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,
@@ -436,6 +465,7 @@ mod tests {
                 kind: "open".into(),
                 tk: String::new(),
                 aa: aa.clone(),
+                vlan: 0,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,

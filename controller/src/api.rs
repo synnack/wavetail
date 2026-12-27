@@ -755,7 +755,16 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
             }
             let mut used_vlans = serde_json::Map::new();
             for p in &profiles {
+                let mut vids: Vec<u64> = Vec::new();
                 if let Some(vid) = p.get("vlan").and_then(|v| v.as_u64()) {
+                    vids.push(vid);
+                }
+                if let Some(arr) = p.get("dynamic_vlans").and_then(|v| v.as_array()) {
+                    for vid in arr.iter().filter_map(|v| v.as_u64()) {
+                        vids.push(vid);
+                    }
+                }
+                for vid in vids {
                     let key = vid.to_string();
                     if let Some(vc) = all_vlans.get(&key) {
                         used_vlans.insert(key, vc.clone());
@@ -1321,7 +1330,22 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 serde_json::json!(ap_id),
                 expires,
             );
-            if let Some(vlan) = req.vlan {
+            let profile_policy = req.iface.as_deref().and_then(|iface| {
+                crate::fleet::dynamic_vlan_policy_for_profile(store, cn, iface, assoc_now)
+            });
+            let validated_reported = match (req.vlan, &profile_policy) {
+                (Some(v), Some(p)) => {
+                    if Some(v) == p.static_vlan || (p.dynamic_vlan && p.allowed.contains(&v)) {
+                        Some(v)
+                    } else {
+                        p.static_vlan
+                    }
+                }
+                (v, _) => v,
+            };
+            let effective_vlan = crate::users::radius_vlan_for(store, &req.mac, assoc_now)
+                .or(validated_reported);
+            if let Some(vlan) = effective_vlan {
                 store.set_local(
                     StateKey::UserField { client: req.mac.clone(), field: "vlan".into() },
                     serde_json::json!(vlan),
@@ -1524,6 +1548,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         // session and start a fresh 4-way handshake.
                         crate::ptk::invalidate_client_handshake(&store, &req.mac);
                         crate::eap_relay::reset_session(&client_mac);
+                        crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     } else if is_keyed {
                         // Keyed EAP/SAE: EAPOL-Start normally already started
                         // the exchange. Only clear stale state and send an
@@ -1538,6 +1563,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         } else if assoc_ft {
                             crate::ptk::invalidate_client_handshake(&store, &req.mac);
                             crate::eap_relay::reset_session(&client_mac);
+                            crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                         } else {
                             let ssid = crate::ptk::find_ap_profile(
                                 &store, cn, Some(iface), now,
@@ -1547,6 +1573,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                                 &store, &req.mac, ssid.as_deref(),
                             );
                             crate::eap_relay::reset_session(&client_mac);
+                            crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                         }
                     }
                 } else if fresh_tk {
@@ -3371,6 +3398,75 @@ ap "a1" {
     }
 
     #[tokio::test]
+    async fn dynamic_vlan_assoc_reports_preserve_override_and_validate_vlan() {
+        let store = StateStore::new("dvlan-api");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:wifictl_5g_102".into() },
+            serde_json::json!({
+                "ifaces": "wifictl_5g_102", "ifname": "w5v102", "vlan": 102,
+                "dynamic_vlan": true, "dynamic_vlans": [100, 102],
+                "ssid": "gr", "encryption": "wpa2-enterprise", "key": "",
+            }),
+            None,
+        );
+        // A delayed new_assoc report must not wipe the RADIUS-assigned VLAN.
+        let mac1 = "02:00:00:00:00:11";
+        store.set_local(
+            StateKey::UserField { client: mac1.into(), field: "radius_vlan".into() },
+            serde_json::json!(100),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac1.into(), field: "vlan".into() },
+            serde_json::json!(100),
+            None,
+        );
+        let body = serde_json::json!({
+            "mac": mac1, "vlan": 102, "band": "5g", "iface": "w5v102",
+            "authorized": true, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(crate::users::radius_vlan_for(&store, mac1, crate::now_ms()), Some(100));
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: mac1.into(), field: "vlan".into() },
+                crate::now_ms(),
+            ),
+            Some(serde_json::json!(100))
+        );
+        // Forged out-of-allowlist AP-reported VLAN falls back to static 102.
+        let mac2 = "02:00:00:00:00:12";
+        let body = serde_json::json!({
+            "mac": mac2, "vlan": 999, "band": "5g", "iface": "w5v102",
+            "authorized": true, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: mac2.into(), field: "vlan".into() },
+                crate::now_ms(),
+            ),
+            Some(serde_json::json!(102))
+        );
+        // An allowlisted dynamic VLAN reported on an AP_VLAN iface is kept.
+        let body = serde_json::json!({
+            "mac": mac2, "vlan": 100, "band": "5g", "iface": "w5v102",
+            "authorized": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(
+            store.get(
+                &StateKey::UserField { client: mac2.into(), field: "vlan".into() },
+                crate::now_ms(),
+            ),
+            Some(serde_json::json!(100))
+        );
+    }
+
+    #[tokio::test]
     async fn keyed_registry_stores_and_drives_m1() {
         let store = StateStore::new("keyed-api");
         // Register a keyed BSS.
@@ -3590,10 +3686,10 @@ ap "a1" {
         );
         store.set_local(
             StateKey::UserField { client: "ap:dev1".into(), field: "profile:wifictl_5g_102".into() },
-            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"tunnel_mode":"gre-raw-crypted","ssid":"gr","encryption":"psk2","key":"k"}),
+            serde_json::json!({"ifaces":"wifictl_5g_102","ifname":"w5v102","vlan":102,"dynamic_vlan":true,"dynamic_vlans":[100,101],"tunnel_mode":"gre-raw-crypted","ssid":"gr","encryption":"psk2","key":"k"}),
             None,
         );
-        for vid in [100, 102, 999] {
+        for vid in [100, 101, 102, 999] {
             store.set_local(
                 StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
                 serde_json::json!({"vlan":vid,"tunnel_mode":"vxlan","vni":vid}),
@@ -3604,6 +3700,7 @@ ap "a1" {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let body: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert!(body["vlans"].get("100").is_some());
+        assert!(body["vlans"].get("101").is_some(), "dynamic VLAN allowlist must provision VLAN 101");
         assert!(body["vlans"].get("102").is_some());
         assert!(body["vlans"].get("999").is_none(), "unused VLANs must not leak to AP");
         assert_eq!(body["profiles"].as_array().unwrap().len(), 2);

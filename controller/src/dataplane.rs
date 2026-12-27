@@ -21,7 +21,7 @@ use std::ffi::CString;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -83,6 +83,59 @@ pub(crate) struct Shared {
     pub(crate) active_ifaces: Arc<RwLock<FastMap<String, i32>>>,
     pub(crate) iface_gen: AtomicU64,
     pub(crate) log_count: AtomicU64,
+    /// Default untagged PVID of the split-MAC TAP (first line of
+    /// /etc/wifictl/split0.vlan). Other VLANs travel 802.1Q-tagged.
+    pub(crate) split_default_vlan: AtomicU16,
+}
+
+/// First line of /etc/wifictl/split0.vlan: the untagged split-MAC PVID.
+/// Returns None on a missing/partial/invalid file so callers can retain the
+/// last known-good value.
+pub(crate) fn read_split_default_vlan_opt() -> Option<u16> {
+    std::fs::read_to_string("/etc/wifictl/split0.vlan")
+        .ok()
+        .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u16>().ok()))
+        .filter(|v| (1..=4094).contains(v))
+}
+
+pub(crate) fn read_split_default_vlan() -> u16 {
+    read_split_default_vlan_opt().unwrap_or(0)
+}
+
+/// Strip an outer 802.1Q tag from a TAP frame in place and return its VLAN.
+/// Untagged frames belong to `default_vlan`.
+pub(crate) fn strip_tap_vlan_in_place(frame: &mut Vec<u8>, default_vlan: u16) -> u16 {
+    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100 {
+        let vid = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
+        frame.drain(12..16);
+        vid
+    } else {
+        default_vlan
+    }
+}
+
+pub(crate) fn parse_tap_vlan<'a>(
+    frame: &'a [u8],
+    default_vlan: u16,
+) -> (u16, std::borrow::Cow<'a, [u8]>) {
+    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100 {
+        let vid = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
+        let mut clean = Vec::with_capacity(frame.len() - 4);
+        clean.extend_from_slice(&frame[0..12]);
+        clean.extend_from_slice(&frame[16..]);
+        (vid, std::borrow::Cow::Owned(clean))
+    } else {
+        (default_vlan, std::borrow::Cow::Borrowed(frame))
+    }
+}
+
+#[inline]
+pub(crate) fn effective_client_vlan(client_vlan: u16, default_vlan: u16) -> u16 {
+    if client_vlan != 0 {
+        client_vlan
+    } else {
+        default_vlan
+    }
 }
 
 /// Cumulative (in, out) octet counters for one client.
@@ -359,8 +412,72 @@ pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
 
 thread_local! {
     static WIRE_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+    static UPLINK_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
     static TARGET_CACHE: std::cell::RefCell<[Option<(u64, [u8; 6], i32)>; 4]> =
         const { std::cell::RefCell::new([None; 4]) };
+}
+
+fn uplink_emit_with_vlan_slow<F: FnMut(&[u8])>(
+    eth: &[u8],
+    vlan: u16,
+    default_vlan: u16,
+    client_tagged: bool,
+    sink: &mut F,
+) {
+    let controller_tag = vlan != 0 && vlan != default_vlan && eth.len() >= 14;
+    UPLINK_SCRATCH.with(|cell| {
+        let mut out = cell.borrow_mut();
+        out.clear();
+        out.reserve(eth.len() + 4);
+        if eth.len() >= 12 {
+            out.extend_from_slice(&eth[0..12]);
+        }
+        if controller_tag {
+            out.push(0x81);
+            out.push(0x00);
+            out.push(((vlan >> 8) as u8) & 0x0f);
+            out.push(vlan as u8);
+        }
+        // Strip any client-supplied outer 802.1Q/802.1ad tag(s) so a client
+        // cannot choose a different bridge VLAN than the controller assigned.
+        let mut off = 12usize;
+        let mut stripped = 0usize;
+        if client_tagged {
+            while off + 4 <= eth.len() && stripped < 4 {
+                let et = u16::from_be_bytes([eth[off], eth[off + 1]]);
+                if et == 0x8100 || et == 0x88a8 || et == 0x9100 {
+                    off += 4;
+                    stripped += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if off < eth.len() {
+            out.extend_from_slice(&eth[off..]);
+        }
+        sink(&out);
+    });
+}
+
+#[inline(always)]
+fn uplink_emit_with_vlan<F: FnMut(&[u8])>(
+    shared: &Shared,
+    client_vlan: u16,
+    eth: &[u8],
+    sink: &mut F,
+) {
+    let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
+    let vlan = effective_client_vlan(client_vlan, default_vlan);
+    let client_tagged = eth.len() >= 18 && {
+        let et = u16::from_be_bytes([eth[12], eth[13]]);
+        et == 0x8100 || et == 0x88a8 || et == 0x9100
+    };
+    if !client_tagged && (vlan == 0 || vlan == default_vlan) {
+        sink(eth);
+        return;
+    }
+    uplink_emit_with_vlan_slow(eth, vlan, default_vlan, client_tagged, sink);
 }
 
 fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
@@ -724,7 +841,7 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
             }
             for eth in eths {
                 octets_add(&client, true, eth.len());
-                sink(&eth);
+                uplink_emit_with_vlan(shared, crypto.vlan, &eth, sink);
             }
         }
         Err(e) => {
@@ -831,10 +948,9 @@ pub(crate) fn handle_raw_eapol_frame(
     match typ {
         1 => {
             if keyed.is_some() {
-                crate::ptk::invalidate_client_handshake(
-                    &store,
-                    &splitmac::mac_str(&ta),
-                );
+                let client = splitmac::mac_str(&ta);
+                crate::ptk::invalidate_client_handshake(&store, &client);
+                crate::users::clear_radius_vlan(&store, &client);
                 crate::eap_relay::reset_session(&ta);
                 if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
                     send_raw_client_frame(out);
@@ -928,16 +1044,23 @@ pub fn spawn(store: Arc<StateStore>) {
         active_ifaces: Arc::new(RwLock::new(FastMap::default())),
         iface_gen: AtomicU64::new(0),
         log_count: AtomicU64::new(0),
+        split_default_vlan: AtomicU16::new(0),
     });
 
     // Attach/re-assert the TAP as a br100 port. br100 may not exist yet at
     // startup (tunnel_state creates it on config reconcile).
     {
         let tap_name = TAP_NAME.to_string();
+        let shared_attach = shared.clone();
         std::thread::Builder::new()
             .name("split-tap-attach".into())
             .spawn(move || loop {
                 if Path::new("/sys/class/net/br100").exists() {
+                    let mut split_default = None;
+                    if let Some(vid) = read_split_default_vlan_opt() {
+                        shared_attach.split_default_vlan.store(vid, Ordering::Relaxed);
+                        split_default = Some(vid);
+                    }
                     let linked = std::fs::read_link(format!("/sys/class/net/{tap_name}/master"))
                         .ok()
                         .and_then(|p| p.file_name().map(|n| n == "br100"))
@@ -955,14 +1078,21 @@ pub fn spawn(store: Arc<StateStore>) {
                         let _ = std::process::Command::new("ip")
                             .args(["link", "set", &tap_name, "up"])
                             .status();
-                        if let Ok(v) = std::fs::read_to_string("/etc/wifictl/split0.vlan") {
-                            if let Ok(vid) = v.trim().parse::<u16>() {
+                        if let Some(vid) = split_default {
+                            if let Ok(v) = std::fs::read_to_string("/etc/wifictl/split0.vlan") {
                                 let _ = std::process::Command::new("bridge")
                                     .args(["vlan", "del", "dev", &tap_name, "vid", "1"])
                                     .status();
                                 let _ = std::process::Command::new("bridge")
                                     .args(["vlan", "add", "dev", &tap_name, "vid", &vid.to_string(), "pvid", "untagged"])
                                     .status();
+                                for extra in v.lines().skip(1).filter_map(|l| l.trim().parse::<u16>().ok()) {
+                                    if extra != vid {
+                                        let _ = std::process::Command::new("bridge")
+                                            .args(["vlan", "add", "dev", &tap_name, "vid", &extra.to_string()])
+                                            .status();
+                                    }
+                                }
                             }
                         }
                     }
@@ -1100,7 +1230,7 @@ pub fn spawn(store: Arc<StateStore>) {
             .spawn(move || {
                 let mut buf = vec![0u8; 4096];
                 let mut tx_state: FastMap<[u8; 6], ClientTx> = FastMap::default();
-                let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+                let mut batch: Vec<(u16, Vec<u8>)> = Vec::with_capacity(64);
                 let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
                 let mut crypto_seq = u64::MAX;
                 loop {
@@ -1114,13 +1244,16 @@ pub fn spawn(store: Arc<StateStore>) {
                     if n <= 0 {
                         continue;
                     }
+                    let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
+                    let mut first = buf[..n as usize].to_vec();
+                    let first_vid = strip_tap_vlan_in_place(&mut first, default_vlan);
                     batch.clear();
-                    batch.push(buf[..n as usize].to_vec());
+                    batch.push((first_vid, first));
                     // Small unicast frames (TCP ACKs etc.) are coalesced into
                     // A-MSDU MPDUs. Give a short window to collect a burst so
                     // the downlink does not encrypt/transmit one tiny frame at
                     // a time; large data frames are sent immediately.
-                    if is_amsdu_candidate(&batch[0]) {
+                    if is_amsdu_candidate(&batch[0].1) {
                         let deadline = std::time::Instant::now() + Duration::from_micros(300);
                         loop {
                             let rem = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1150,14 +1283,18 @@ pub fn spawn(store: Arc<StateStore>) {
                             if n <= 0 {
                                 break;
                             }
-                            batch.push(buf[..n as usize].to_vec());
+                            let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
+                            let mut next = buf[..n as usize].to_vec();
+                            let next_vid = strip_tap_vlan_in_place(&mut next, default_vlan);
+                            batch.push((next_vid, next));
                         }
                     }
                     let mut agg: Option<DownlinkAgg> = None;
-                    for frame in batch.drain(..) {
+                    for (vid, frame) in batch.drain(..) {
                         if frame.len() < 14 {
                             continue;
                         }
+                        let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
                         let mut dst = [0u8; 6];
                         dst.copy_from_slice(&frame[0..6]);
                         let now = crate::now_ms_coarse();
@@ -1169,7 +1306,9 @@ pub fn spawn(store: Arc<StateStore>) {
                         if dst[0] & 0x01 != 0 {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             for (client, crypto) in crypto_cache.iter() {
-                                if now < crypto.expires_at_ms {
+                                if now < crypto.expires_at_ms
+                                    && effective_client_vlan(crypto.vlan, default_vlan) == vid
+                                {
                                     send_downlink_single(
                                         &shared, tx_fd, &mut tx_state, client, crypto, &frame, now,
                                     );
@@ -1186,6 +1325,9 @@ pub fn spawn(store: Arc<StateStore>) {
                         ) else {
                             continue;
                         };
+                        if effective_client_vlan(crypto.vlan, default_vlan) != vid {
+                            continue;
+                        }
                         let candidate =
                             is_amsdu_candidate(&frame) && crypto.kind != splitmac::CryptoKind::Open;
                         if !candidate {
@@ -1488,6 +1630,7 @@ mod tests {
             active_ifaces: Arc::new(RwLock::new(active_ifaces)),
             iface_gen: AtomicU64::new(0),
             log_count: AtomicU64::new(0),
+            split_default_vlan: AtomicU16::new(0),
         };
 
         let mk_eth = |client: [u8; 6]| {
@@ -1765,4 +1908,70 @@ mod tests {
             gbps_at_2_4ghz(gcmp_ul)
         );
     }
+    #[test]
+    fn tap_vlan_tag_helpers_preserve_default_and_strip_tags() {
+        let mut untagged = vec![0u8; 60];
+        untagged[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        assert_eq!(strip_tap_vlan_in_place(&mut untagged, 102), 102);
+        assert_eq!(untagged.len(), 60);
+
+        let mut tagged = vec![0u8; 64];
+        tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        tagged[14..16].copy_from_slice(&100u16.to_be_bytes());
+        tagged[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        assert_eq!(strip_tap_vlan_in_place(&mut tagged, 102), 100);
+        assert_eq!(tagged.len(), 60);
+        assert_eq!(&tagged[12..14], &0x0800u16.to_be_bytes());
+
+        let tagged_slice = [&[0u8; 12][..], &[0x81, 0x00, 0x00, 0x64], &[0x08, 0x00][..]].concat();
+        let (vid, clean) = parse_tap_vlan(&tagged_slice, 102);
+        assert_eq!(vid, 100);
+        assert_eq!(clean.len(), 14);
+        assert_eq!(&clean[12..14], &0x0800u16.to_be_bytes());
+        assert_eq!(effective_client_vlan(0, 102), 102);
+        assert_eq!(effective_client_vlan(100, 102), 100);
+    }
+
+    #[test]
+    fn uplink_emits_8021q_for_non_default_client_vlan() {
+        let store = Arc::new(StateStore::new("vlan-uplink"));
+        let shared = Shared {
+            store,
+            client_ifaces: RwLock::new(FastMap::default()),
+            active_ifaces: Arc::new(RwLock::new(FastMap::default())),
+            iface_gen: AtomicU64::new(0),
+            log_count: AtomicU64::new(0),
+            split_default_vlan: AtomicU16::new(102),
+        };
+        let eth = vec![0xaa; 60];
+        let mut out = Vec::new();
+        uplink_emit_with_vlan(&shared, 100, &eth, &mut |f| out.push(f.to_vec()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 64);
+        assert_eq!(&out[0][12..16], &[0x81, 0x00, 0x00, 0x64]);
+        out.clear();
+        uplink_emit_with_vlan(&shared, 102, &eth, &mut |f| out.push(f.to_vec()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 60);
+        assert_eq!(out[0], eth);
+        out.clear();
+        uplink_emit_with_vlan(&shared, 0, &eth, &mut |f| out.push(f.to_vec()));
+        assert_eq!(out[0].len(), 60);
+        // Client-supplied 802.1Q tag is stripped; default VLAN stays untagged.
+        let mut client_tagged = vec![0xbb; 64];
+        client_tagged[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        client_tagged[14..16].copy_from_slice(&200u16.to_be_bytes());
+        client_tagged[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        out.clear();
+        uplink_emit_with_vlan(&shared, 102, &client_tagged, &mut |f| out.push(f.to_vec()));
+        assert_eq!(out[0].len(), 60, "client tag stripped on default VLAN");
+        assert_eq!(&out[0][12..14], &0x0800u16.to_be_bytes());
+        // Non-default VLAN gets exactly one controller-assigned tag.
+        out.clear();
+        uplink_emit_with_vlan(&shared, 100, &client_tagged, &mut |f| out.push(f.to_vec()));
+        assert_eq!(out[0].len(), 64);
+        assert_eq!(&out[0][12..16], &[0x81, 0x00, 0x00, 0x64]);
+        assert_eq!(&out[0][16..18], &0x0800u16.to_be_bytes());
+    }
+
 }
