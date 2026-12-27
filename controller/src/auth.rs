@@ -17,8 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SESSION_COOKIE: &str = "wifictl_session";
 pub const CSRF_COOKIE: &str = "wifictl_csrf";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     RedactedViewer,
     FullViewer,
@@ -36,11 +35,11 @@ impl Role {
         }
     }
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
+        match s {
             "redacted-viewer" => Ok(Role::RedactedViewer),
             "full-viewer" => Ok(Role::FullViewer),
             "redacted-viewer+basic-operations" => Ok(Role::RedactedBasicOps),
-            "admin" | "administrator" => Ok(Role::Admin),
+            "admin" => Ok(Role::Admin),
             other => Err(format!("unknown role '{other}'")),
         }
     }

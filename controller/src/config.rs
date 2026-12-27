@@ -319,7 +319,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
             return Err(format!("ui-user '{name}': invalid username"));
         }
-        if !matches!(u.role.as_str(), "redacted-viewer" | "full-viewer" | "redacted-viewer+basic-operations" | "admin") {
+        if crate::auth::Role::parse(&u.role).is_err() {
             return Err(format!("ui-user '{name}': invalid role '{}'", u.role));
         }
         if !crate::auth::valid_password_hash(&u.password_hash) {
@@ -330,7 +330,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if name.trim().is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
             return Err(format!("api-key '{name}': invalid name"));
         }
-        if !matches!(k.role.as_str(), "redacted-viewer" | "full-viewer" | "redacted-viewer+basic-operations" | "admin") {
+        if crate::auth::Role::parse(&k.role).is_err() {
             return Err(format!(
                 "api-key '{name}': role must be redacted-viewer, full-viewer, redacted-viewer+basic-operations or admin, not '{}'",
                 k.role
@@ -2794,6 +2794,223 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 const REDACTED_CONFIG_FIELDS: &[&str] = &["key", "key-hash", "radius-secret", "password-hash"];
 
+#[derive(Clone, Debug)]
+enum RedactTokenKind {
+    Word(String),
+    Str(String),
+    Punct(char),
+    Sep,
+}
+
+#[derive(Clone, Debug)]
+struct RedactToken {
+    kind: RedactTokenKind,
+    start: usize,
+    end: usize,
+}
+
+fn decode_kdl_string(raw: &str) -> String {
+    let mut s = raw;
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if hashes > 0 {
+        s = &s[hashes..];
+        if s.len() >= hashes && s.as_bytes()[s.len() - hashes..].iter().all(|&b| b == b'#') {
+            s = &s[..s.len() - hashes];
+        }
+    }
+    if s.starts_with("\"\"\"") && s.ends_with("\"\"\"") && s.len() >= 6 {
+        s = &s[3..s.len() - 3];
+    } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        s = &s[1..s.len() - 1];
+    }
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                match n {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn scan_kdl_string(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut i = start;
+    let hashes = bytes[start..end].iter().take_while(|&&b| b == b'#').count();
+    i += hashes;
+    if i >= end || bytes[i] != b'"' {
+        return (start + 1).min(end);
+    }
+    let triple = i + 3 <= end && &bytes[i..i + 3] == b"\"\"\"";
+    let quote_len = if triple { 3 } else { 1 };
+    i += quote_len;
+    while i < end {
+        if hashes == 0 && bytes[i] == b'\\' {
+            i = (i + 2).min(end);
+            continue;
+        }
+        if hashes > 0 {
+            let close = if triple { b"\"\"\"".as_slice() } else { b"\"".as_slice() };
+            if i + close.len() + hashes <= end
+                && &bytes[i..i + close.len()] == close
+                && bytes[i + close.len()..i + close.len() + hashes].iter().all(|&b| b == b'#')
+            {
+                return i + close.len() + hashes;
+            }
+            i += 1;
+        } else if triple {
+            if i + 3 <= end && &bytes[i..i + 3] == b"\"\"\"" {
+                return i + 3;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    end
+}
+
+fn is_sensitive_token(kind: &RedactTokenKind) -> bool {
+    match kind {
+        RedactTokenKind::Word(w) => REDACTED_CONFIG_FIELDS.contains(&w.as_str()),
+        RedactTokenKind::Str(raw) => REDACTED_CONFIG_FIELDS.contains(&decode_kdl_string(raw).as_str()),
+        _ => false,
+    }
+}
+
+fn collect_token_redactions(tokens: &[RedactToken], spans: &mut Vec<(usize, usize)>) {
+    for (i, tok) in tokens.iter().enumerate() {
+        if !is_sensitive_token(&tok.kind) {
+            continue;
+        }
+        let mut j = i + 1;
+        if matches!(tokens.get(j).map(|t| &t.kind), Some(RedactTokenKind::Punct('='))) {
+            j += 1;
+        }
+        while matches!(tokens.get(j).map(|t| &t.kind), Some(RedactTokenKind::Punct('('))) {
+            let mut depth = 0usize;
+            while let Some(t) = tokens.get(j) {
+                match t.kind {
+                    RedactTokenKind::Punct('(') => depth += 1,
+                    RedactTokenKind::Punct(')') => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        if let Some(val) = tokens.get(j) {
+            if matches!(val.kind, RedactTokenKind::Word(_) | RedactTokenKind::Str(_)) {
+                spans.push((val.start, val.end));
+            }
+        }
+    }
+}
+
+fn lex_redaction_region(bytes: &[u8], start: usize, end: usize, tokens: &mut Vec<RedactToken>, spans: &mut Vec<(usize, usize)>, comments: bool) {
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' || b == b';' {
+            tokens.push(RedactToken { kind: RedactTokenKind::Sep, start: i, end: i + 1 });
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if comments && i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let cstart = i + 2;
+            let mut j = cstart;
+            while j < end && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                j += 1;
+            }
+            let mut inner = Vec::new();
+            lex_redaction_region(bytes, cstart, j, &mut inner, spans, false);
+            collect_token_redactions(&inner, spans);
+            i = j;
+            continue;
+        }
+        if comments && i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let cstart = i + 2;
+            let mut j = cstart;
+            let mut depth = 1usize;
+            while j + 1 < end {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            let cend = if depth == 0 { j - 2 } else { j };
+            let mut inner = Vec::new();
+            lex_redaction_region(bytes, cstart, cend, &mut inner, spans, false);
+            collect_token_redactions(&inner, spans);
+            i = j;
+            continue;
+        }
+        if comments && i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            i += 2;
+            continue;
+        }
+        let hashes = bytes[i..end].iter().take_while(|&&b| b == b'#').count();
+        if b == b'"' || (hashes > 0 && i + hashes < end && bytes[i + hashes] == b'"') {
+            let j = scan_kdl_string(bytes, i, end);
+            let raw = String::from_utf8_lossy(&bytes[i..j]).to_string();
+            tokens.push(RedactToken { kind: RedactTokenKind::Str(raw), start: i, end: j });
+            i = j;
+            continue;
+        }
+        if b"{}[]()=".contains(&b) {
+            tokens.push(RedactToken { kind: RedactTokenKind::Punct(b as char), start: i, end: i + 1 });
+            i += 1;
+            continue;
+        }
+        let wstart = i;
+        while i < end {
+            let c = bytes[i];
+            if c.is_ascii_whitespace() || b"{}[]();=\"#".contains(&c) {
+                break;
+            }
+            if comments && i + 1 < end && ((c == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*' || bytes[i + 1] == b'-'))) {
+                break;
+            }
+            i += 1;
+        }
+        if i == wstart {
+            i += 1;
+        } else {
+            let raw = String::from_utf8_lossy(&bytes[wstart..i]).to_string();
+            tokens.push(RedactToken { kind: RedactTokenKind::Word(raw), start: wstart, end: i });
+        }
+    }
+}
+
 fn collect_redaction_spans(doc: &KdlDocument, spans: &mut Vec<(usize, usize)>) {
     for node in doc.nodes() {
         let node_sensitive = REDACTED_CONFIG_FIELDS.contains(&node.name().value());
@@ -2820,12 +3037,17 @@ fn collect_redaction_spans(doc: &KdlDocument, spans: &mut Vec<(usize, usize)>) {
 /// Replace secret values in place, preserving the rest of the KDL text
 /// (formatting, comments and node structure) byte-for-byte.
 pub fn redact_config_text(text: &str) -> String {
-    let Ok(doc) = text.parse::<KdlDocument>() else { return text.to_string(); };
+    let Ok(doc) = text.parse::<KdlDocument>() else {
+        return "// configuration unavailable\n".to_string();
+    };
     let mut spans = Vec::new();
     collect_redaction_spans(&doc, &mut spans);
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    lex_redaction_region(bytes, 0, bytes.len(), &mut tokens, &mut spans, true);
+    collect_token_redactions(&tokens, &mut spans);
     spans.sort_unstable();
     spans.dedup();
-    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
     for (start, end) in spans {
@@ -2837,7 +3059,7 @@ pub fn redact_config_text(text: &str) -> String {
         pos = end;
     }
     out.extend_from_slice(&bytes[pos..]);
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    String::from_utf8(out).unwrap_or_else(|_| "// configuration unavailable\n".to_string())
 }
 
 /// Diff two configuration texts after text-preserving redaction of both sides.
@@ -3787,6 +4009,15 @@ mod redact_tests {
         assert!(redacted.contains("// keep this comment"), "{redacted}");
         assert!(redacted.contains("/* block comment */"), "{redacted}");
         assert!(redacted.contains("role \"redacted-viewer\""), "{redacted}");
+        let comments = "// key \"line-comment-secret\"\n/- key \"slash-node-secret\"\nkey /- \"slash-entry-secret\"\nssid-profile \"p\" {\n    key \"real-secret\" // key \"trailing-secret\"\n}\n/* key \"block-secret\" */\n";
+        let redacted_comments = redact_config_text(comments);
+        for secret in ["line-comment-secret", "slash-node-secret", "slash-entry-secret", "real-secret", "trailing-secret", "block-secret"] {
+            assert!(!redacted_comments.contains(secret), "{secret} leaked in {redacted_comments}");
+        }
+        assert!(redacted_comments.contains("// key \"***\""), "{redacted_comments}");
+        assert!(redacted_comments.contains("/- key \"***\""), "{redacted_comments}");
+        assert!(redacted_comments.contains("/* key \"***\" */"), "{redacted_comments}");
+        assert_eq!(redact_config_text("key \"secret\" {"), "// configuration unavailable\n");
         assert!(redacted.contains("key \"***\""), "{redacted}");
         assert!(redacted.contains("radius-secret \"***\""), "{redacted}");
         assert!(redacted.contains("password-hash \"***\""), "{redacted}");
