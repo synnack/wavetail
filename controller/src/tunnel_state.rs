@@ -645,7 +645,7 @@ fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
             .cloned().collect();
         if ns.is_empty() { continue; }
         out.push_str(&format!(
-            "interface br100.{vid}\n{{\n  AdvSendAdvert on;\n  AdvRASolicitedUnicast on;\n  AdvManagedFlag off;\n  AdvOtherConfigFlag on;\n  prefix {}/{} {{\n    AdvOnLink on;\n    AdvAutonomous on;\n  }};\n  RDNSS {} {{\n    AdvRDNSSLifetime 3600;\n  }};\n}};\n",
+            "interface br100.{vid}\n{{\n  AdvSendAdvert on;\n  AdvRASolicitedUnicast on;\n  AdvManagedFlag off;\n  AdvOtherConfigFlag off;\n  prefix {}/{} {{\n    AdvOnLink on;\n    AdvAutonomous on;\n  }};\n  RDNSS {} {{\n    AdvRDNSSLifetime 3600;\n  }};\n}};\n",
             Ipv6Addr::from(network),
             prefix,
             ns.join(" "),
@@ -1635,7 +1635,7 @@ mod tests {
         assert!(ra.contains("AdvRASolicitedUnicast on;"), "{ra}");
         assert!(ra.contains("RDNSS 2001:db8::53"), "{ra}");
         assert!(ra.contains("prefix 2001:db8:100::/64"), "{ra}");
-        assert!(!ra.contains("DHCPv6") && !ra.contains("AdvManagedFlag on"), "{ra}");
+        assert!(!ra.contains("DHCPv6") && !ra.contains("AdvManagedFlag on") && !ra.contains("AdvOtherConfigFlag on"), "{ra}");
         let disabled = RoutedInterfaceDesired {
             vid: 101,
             subnet_ipv4: Some("10.0.101.0/24".into()),
