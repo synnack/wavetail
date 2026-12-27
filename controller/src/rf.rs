@@ -2580,7 +2580,6 @@ pub fn plan_channels_and_power_with_override(
                 }
                 let (hist_penalty, _, _) = channel_history_penalty(&history, ap, &host_positions, &ap.band, ch, width, ap.country.as_deref());
                 score += hist_penalty;
-                if ap.channel == Some(ch) { score -= 0.25; }
                 if score < best_score { best_score = score; best_ch = ch; }
             }
             sim_aps[idx].channel = Some(best_ch);
@@ -2952,7 +2951,7 @@ mod tests {
             mk_ap("a2", 14.0, vec![1, 5, 9, 13]),
             mk_ap("a3", 18.0, vec![1, 5, 9, 13]),
         ];
-        let plan3 = plan_channels_and_power(&[fp], &profs, &mats, &three, 4.0, -67.0).unwrap();
+        let plan3 = plan_channels_and_power(&[fp.clone()], &profs, &mats, &three, 4.0, -67.0).unwrap();
         let channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| ch(&plan3, a)).collect();
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
             let ov = channel_overlap_mhz("2g", channels[i], 40, Some("NL"), channels[j], 40, Some("NL"));
@@ -2960,6 +2959,21 @@ mod tests {
                 "planner chose partial 20 MHz overlap: {channels:?}");
         }
         assert_eq!(plan3.summary.overlapping_pairs_after, 1, "{channels:?}");
+
+        // Existing channels must not trap the greedy pass on channel 5: with
+        // every AP currently on 5, the planner should still discover the two
+        // non-overlapping blocks and reuse one instead of putting all APs on 5.
+        let mut stuck = three;
+        for ap in &mut stuck { ap.channel = Some(5); }
+        let plan_stuck = plan_channels_and_power(&[fp.clone()], &profs, &mats, &stuck, 4.0, -67.0).unwrap();
+        let stuck_channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| ch(&plan_stuck, a)).collect();
+        assert!(stuck_channels.contains(&1) && stuck_channels.contains(&9), "{stuck_channels:?}");
+        assert!(!stuck_channels.contains(&5), "{stuck_channels:?}");
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let ov = channel_overlap_mhz("2g", stuck_channels[i], 40, Some("NL"), stuck_channels[j], 40, Some("NL"));
+            assert!(ov == 0.0 || (ov - 40.0).abs() < 0.1,
+                "stuck plan has partial 20 MHz overlap: {stuck_channels:?}");
+        }
     }
 
     #[test]
