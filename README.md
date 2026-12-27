@@ -63,8 +63,11 @@ automatically on GitHub.
 - EVPN/FRR Type-2 MAC/IP binding registry with BFD, VXLAN/GRE overlays and
   binding expiry when an AP stops reporting.
 - Declarative KDL fleet configuration with sites, per-site regulatory country,
-  AP groups, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
+  AP groups, areas, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
   planned (unprovisioned) APs and configuration history.
+- Device fingerprinting/classification and passive mDNS service inventory from
+  traffic already observed by the proxies, using the Huginn-Muninn datasets;
+  mDNS lookup policy is scoped per device lookup area.
 - Web UI and CLI for live state, configuration editing/commit review, client
   lookup, telemetry dashboards and RF planning.
 - Bearer API keys (`api-key` in fleet config, plaintext token, read-only
@@ -107,6 +110,10 @@ automatically on GitHub.
 - EVPN client binding reporting from APs and controller-side proxy ARP/ND,
   DHCPv4/DHCPv6 relay and IPv6 RA relay. APs stay L2 bridges and do not emit
   router advertisements; IPv6 is preserved as a first-class protocol.
+- Local-breakout parity for fingerprinting and mDNS: APs report raw observed
+  DHCPv4/DHCPv6/mDNS traffic to the controller for classification, insert
+  DHCPv4 option 82 and DHCPv6 Interface-ID for upstream DHCP, and enforce the
+  controller's effective per-area mDNS whitelist.
 - Optional per-AP IPsec transport mode between APs and controllers.
 - Client-sharded multi-process data-plane workers (kernel fanout, bridge-FDB
   downlink) for the raw split-MAC path.

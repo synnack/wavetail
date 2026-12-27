@@ -770,8 +770,10 @@ controller or that it pushes keys to APs by itself.
     multicast RA); the controller/EVPN gateway compensates by sending a
     **unicast RA per known client, spoofed from the real router** (same source
     L2/L3 and RA payload) using a **per-client timer**. APs need not convert
-    multicast RA; if they do, only RA is converted. Do not convert NS/NA, mDNS,
-    SSDP, DHCP, or any other multicast to unicast.
+    multicast RA; if they do, only RA is converted. Do not use generic
+    multicast-to-unicast for NS/NA, mDNS, SSDP, DHCP, or other multicast;
+    policy-filtered mDNS relay to wireless clients is an explicit opt-in
+    exception where local breakout has no BUM flooding.
   - **Only known unicast RA refreshes and unicast RA replies pass.** Unknown
     unicast/multicast RA is dropped; known unicast RA refreshes and unicast RA
     replies (e.g. reply to RS) are forwarded unchanged.
@@ -780,10 +782,9 @@ controller or that it pushes keys to APs by itself.
     preserve the router's RA cadence and contents; every RA refresh is delivered
     to each known client (source/payload unchanged except unicast L2 delivery).
     Do not use generic `multicast_to_unicast` for everything.
-  - **DHCP must still work** (relay/proxy or hostapd/AP handling). mDNS/SSDP
-    breaking is acceptable/desired by default; do not proxy them by default.
-    Later the controller may add explicit multicast whitelists or an mDNS
-    service (whitelist or static table). **SSDP must never work.**
+  - **DHCP must still work** (relay/proxy or hostapd/AP handling). mDNS is
+    policy-filtered through the controller's per-device lookup-area whitelist;
+    passive mDNS inventory is kept for visibility. **SSDP must never work.**
   - **ProxyARP/ProxyNDP belongs in the EVPN/VXLAN gateway/controller, not on the
     AP.** The AP registers the client's IPv4/IPv6 binding in EVPN (Type-2 MAC/IP
     via ARP/ND/DHCP/control-plane learning); the EVPN gateway does ARP/ND
@@ -919,14 +920,16 @@ controller or that it pushes keys to APs by itself.
   CPU cost.
 - **Broadcast/multicast drop:** drop broadcast/multicast/unknown-unicast by
   default. Do not use generic `multicast_to_unicast`; only RA gets that
-  exception. mDNS/SSDP breaking is acceptable/desired by default; later add
-  controller whitelists or an mDNS service (whitelist/static table). **SSDP is
-  never allowed.** Do not rely on switch IGMP/MLD snooping. DHCP must still
-  work; ARP/ND is handled by EVPN gateway suppression with AP-registered
-  IP/IPv6 bindings.
+  exception. mDNS is policy-filtered through the per-device lookup-area
+  whitelist; passive inventory does not imply forwarding. **SSDP is never
+  allowed.** Do not rely on switch IGMP/MLD snooping. DHCP must still work;
+  ARP/ND is handled by EVPN gateway suppression with AP-registered IP/IPv6
+  bindings.
 - **IP inventory:** EVPN Type-2 MAC/IP routes + DHCP server/leases + ARP/ND
-  tables + probing; best-effort, privacy-sensitive. No switch DHCP snooping or
-  option 82 dependency.
+  tables + probing, plus passive mDNS inventory and DHCP/mDNS fingerprinting
+  from proxy-observed traffic; best-effort, privacy-sensitive. No switch DHCP
+  snooping dependency; local-breakout APs insert DHCPv4 option 82 and DHCPv6
+  Interface-ID for upstream DHCP logging.
 - **ProxyARP/ProxyNDP:** EVPN gateway/controller proxy handling must not break
   IPv6 Neighbor Discovery or send RA MTU values below 1500. AP registers
   IPv4/IPv6 bindings in EVPN; test with 1500-byte IPv6 packets and ND/NS/NA
@@ -1204,8 +1207,8 @@ Remaining to validate/decide:
 - **BUM drop + RA:** `disable_dgaf=1` breaks IPv6 multicast; controller must
   send per-client unicast RA spoofed from the real router on a per-client timer,
   unthrottled and payload-preserving. DHCP must still work (relay/proxy/hostapd
-  handling). mDNS/SSDP breaking is desired; later optional controller
-  whitelists/mDNS service (whitelist or static table), SSDP never. ProxyARP/NDP is handled by the EVPN
+  handling). mDNS is policy-filtered through the per-device lookup-area
+  whitelist; SSDP never. ProxyARP/NDP is handled by the EVPN
   gateway with AP-registered IPv4/IPv6 bindings, not AP-local proxy. Old MIPS
   APs may lack eBPF/tc performance for BUM handling; unicast RA moves RA work to
   the controller.
@@ -1296,7 +1299,10 @@ Remaining gaps versus typical commercial high-density controllers:
   spares out of scope; fast replacement workflow still a gap.
 - **Remote troubleshooting/API:** CLI required; packet capture, NetFlow/IPFIX/
   SNMP, and a full northbound API are not designed. Tenancy not needed now.
-- **Client fingerprinting/device classification:** not a priority.
+- **Client fingerprinting/device classification:** coarse OS/device-class
+  fingerprinting from proxy-observed DHCPv4/DHCPv6/mDNS and Huginn-Muninn
+  datasets is implemented; DPI/application classification remains out of
+  scope.
 - **Controller scale:** two-node active/active is the target; no >2 controller
   cluster. 80 Gbps worst-case data plane requires VPP/DPDK or dedicated
   data-plane VMs.
