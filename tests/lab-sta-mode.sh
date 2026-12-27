@@ -2,7 +2,7 @@
 # Configure two STA interfaces on a lab STA test box for one tunnel mode.
 # Runs on the STA box. Usage:
 #   lab-sta-mode.sh <if2g> <ssid2g> <bssid2g> <if5g> <ssid5g> <bssid5g> <psk>
-set -eu
+set -u
 
 if [ "$#" -ne 7 ]; then
     echo "usage: $0 <if2g> <ssid2g> <bssid2g> <if5g> <ssid5g> <bssid5g> <psk>" >&2
@@ -103,12 +103,17 @@ wait_assoc() {
     done
     return 1
 }
-wait_assoc "$if_2g" "$bssid_2g"
-wait_assoc "$if_5g" "$bssid_5g"
+wait_assoc "$if_2g" "$bssid_2g" || echo "ASSOC_FAILED $if_2g"
+wait_assoc "$if_5g" "$bssid_5g" || echo "ASSOC_FAILED $if_5g"
 
 for iface in "$if_2g" "$if_5g"; do
-    udhcpc -B -f -i "$iface" -n -q -t 8 -T 2 \
-        -s /usr/share/udhcpc/default.script >/dev/null 2>&1
+    for attempt in 1 2; do
+        if udhcpc -B -f -i "$iface" -n -q -t 8 -T 2 \
+            -s /usr/share/udhcpc/default.script >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
 done
 
 configure_iface() {
@@ -133,5 +138,6 @@ configure_iface() {
     echo "RESULT $iface $ip_addr $gateway"
 }
 
-configure_iface "$if_2g" 100
-configure_iface "$if_5g" 101
+configure_iface "$if_2g" 100 || echo "NO_LEASE $if_2g"
+configure_iface "$if_5g" 101 || echo "NO_LEASE $if_5g"
+exit 0
