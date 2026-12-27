@@ -220,11 +220,6 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   are not yet implemented end-to-end.
 - **Captive portal and advanced client policy:** guest/captive portals, PPSK,
   dynamic role assignment, ACLs, QoS and per-client rate limits.
-  Hotspot 2.0 / Passpoint (ANQP,
-  interworking) is out of scope; the one
-  802.11u behaviour we rely on — DGAF-style multicast restriction so clients
-  do not drown in neighbour-network chatter — is already handled by the AP
-  data plane (BUM suppression) and the agent/controller RA and DHCP proxies.
 - **WAN/uplink router functions:** the controller does not create uplink/WAN
   interfaces, PPPoE/NAT, or default-route policy; those stay with the existing
   wired router. Per-VLAN L3 routed interfaces, DHCPv4 server/relay, DHCPv6
@@ -248,7 +243,8 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   hitless single-AP upgrades and fleet-scale image rollout workflows; initial
   OpenWrt conversion and recovery remain manual/serial/TFTP work.
 - **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
-  tunneled/IPsec throughput; the current controller data plane is CPU-bound.
+  tunneled/IPsec throughput. The current controller data plane is CPU-bound,
+  but should reach about 30 Gbps per core at 2.4 GHz on a modern core.
 - **More than two controllers per site:** untested beyond a pair, but not
   architecturally capped — the BGP/EVPN control plane meshes N controllers and
   each AP dual-homes to exactly two of them; the two-peer limit is per AP
