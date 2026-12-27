@@ -98,12 +98,12 @@ struct DhcpRequest {
 /// Warnings for all managed routed interfaces in a fleet.
 pub fn fleet_warnings(fleet: &crate::fleet::FleetConfig, controllers: usize) -> Vec<String> {
     let mut out = Vec::new();
-    for (vid, vc) in &fleet.vlans {
+    for (vlan_name, vc) in &fleet.vlans {
         let Some(ri) = &vc.routed_interface else { continue };
         if !ri.dhcp_enabled() { continue; }
         let Some(subnet) = &ri.subnet_ipv4 else { continue };
         for w in partition_warnings(subnet, controllers) {
-            out.push(format!("vlan {vid}: {w}"));
+            out.push(format!("vlan {vlan_name}: {w}"));
         }
     }
     out
@@ -1044,7 +1044,8 @@ mod tests {
     name-server "10.0.0.53"
 }
 vlans {
-    vlan 100 {
+    vlan vlan100 {
+        vlan-id 100
         routed-interface {
             subnet-ipv4 "10.0.100.0/24"
         }

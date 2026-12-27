@@ -32,25 +32,30 @@ radio-profiles {
 
 // --- VLANs: forwarding domains + controller-side wiring/routing ---
 vlans {
-    vlan 5 {
+    vlan vlan5 {
+        vlan-id 5
     }
-    vlan 100 {
+    vlan vlan100 {
+        vlan-id 100
         vni 100
         routed-interface {
             subnet-ipv4 "10.0.100.0/24"
         }
     }
-    vlan 101 {
+    vlan vlan101 {
+        vlan-id 101
         routed-interface {
             subnet-ipv4 "10.0.101.0/24"
         }
     }
-    vlan 102 {
+    vlan vlan102 {
+        vlan-id 102
         routed-interface {
             subnet-ipv4 "10.0.102.0/24"
         }
     }
-    vlan 105 {
+    vlan vlan105 {
+        vlan-id 105
         controller-port eth1 untagged
     }
 }

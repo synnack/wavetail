@@ -119,7 +119,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
-const VLAN_PROPS: &[&str] = &["name", "vni", "controller-port", "routed-interface"];
+const VLAN_PROPS: &[&str] = &["vlan-id", "vni", "controller-port", "routed-interface"];
 const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "dhcp-relay", "router-advertisements", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
@@ -176,13 +176,7 @@ impl CompletionContext {
         ctx.ssid_profiles.sort();
         ctx.radio_profiles = fleet.radio_profiles.keys().cloned().collect();
         ctx.radio_profiles.sort();
-        ctx.vlans = fleet
-            .vlans
-            .iter()
-            .flat_map(|(id, vc)| {
-                std::iter::once(id.clone()).chain(vc.name.iter().cloned())
-            })
-            .collect();
+        ctx.vlans = fleet.vlans.keys().cloned().collect();
         ctx.vlans.sort();
         ctx.ap_groups = fleet.groups.keys().cloned().collect();
         ctx.ap_groups.sort();
@@ -794,7 +788,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "port" => "TCP port",
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
-            "name" => "Name (for VLAN: unique alias usable in config/CLI)",
+            "name" => "Name",
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "probe-domain" => "Domain used for active DNS/internet probes",
@@ -805,7 +799,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
             "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
-            "vlan" => "Default VLAN id or name",
+            "vlan" => "Default VLAN name (or numeric VLAN id)",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",
             "okc" => "Enable Opportunistic Key Caching (PMKSA distribution to neighbor APs)",
@@ -820,6 +814,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "mu-mimo" => "Enable/disable MU-MIMO beamformer",
             "airtime-fairness" => "Enable/disable airtime fairness",
             "beacon-interval" => "Beacon interval in TU (20..1000)",
+            "vlan-id" => "IEEE 802.1Q VLAN id (1..4094)",
             "vni" => "EVPN/VXLAN VNI",
             "tagged" => "Legacy tagged VLAN flag",
             "controller-port" => "Controller physical port bridged to this VLAN: <ifname> tagged|untagged",
@@ -1229,7 +1224,7 @@ async fn controllers_detail(cfg: &CliConfig) -> Result<String, Box<dyn Error>> {
 }
 
 fn render_controllers_table(controllers: &[serde_json::Value]) -> String {
-    let headers: Vec<String> = ["CONTROLLER", "MGMT IP", "OVERLAY IP (br100)", "EVPN VTEP", "UPLINK", "APS"]
+    let headers: Vec<String> = ["CONTROLLER", "MGMT IP", "UPLINK", "APS"]
         .into_iter()
         .map(String::from)
         .collect();
@@ -1251,8 +1246,6 @@ fn render_controllers_table(controllers: &[serde_json::Value]) -> String {
         rows.push(vec![
             s("id").unwrap_or_else(|| "-".into()),
             mgmt,
-            s("overlay_ip").unwrap_or_else(|| "-".into()),
-            s("vtep_ip").unwrap_or_else(|| "-".into()),
             match c.get("uplink_healthy") {
                 Some(serde_json::Value::Bool(true)) => "healthy".into(),
                 Some(serde_json::Value::Bool(false)) => "DOWN".into(),
@@ -1295,10 +1288,6 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
             s("vtep_ip").unwrap_or_else(|| "-".into())
         ));
         out.push_str(&format!(
-            "  overlay (br100):  {}\n",
-            s("overlay_ip").unwrap_or_else(|| "-".into())
-        ));
-        out.push_str(&format!(
             "  uplink:           {}\n",
             match c.get("uplink_healthy") {
                 Some(serde_json::Value::Bool(true)) => "healthy",
@@ -1310,6 +1299,29 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
             "  APs served:       {}\n",
             c.get("aps_served").and_then(|v| v.as_u64()).unwrap_or(0)
         ));
+        // Routed interfaces: assigned IPs per VLAN subinterface.
+        let rifs = c.get("routed_interfaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if rifs.is_empty() {
+            out.push_str("  routed interfaces: (none)\n");
+        } else {
+            out.push_str("  routed interfaces:\n");
+            for ri in &rifs {
+                let vid = ri.get("vid").and_then(|v| v.as_u64()).unwrap_or(0);
+                let fmt = |field: &str| {
+                    ri.get(field)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                        .to_string()
+                };
+                out.push_str(&format!(
+                    "    br100.{vid}: gw {} / {} · internal {} / {}\n",
+                    fmt("gateway_v4"),
+                    fmt("gateway_v6"),
+                    fmt("internal_v4"),
+                    fmt("internal_v6"),
+                ));
+            }
+        }
         out.push('\n');
     }
     out
@@ -2869,6 +2881,18 @@ ap "ap1" {
         );
         let d = split_args("show configuration|grep 'foo|bar'");
         assert_eq!(d, vec!["show", "configuration", "|", "grep", "foo|bar"]);
+    }
+
+    #[test]
+    fn vlan_name_completion_uses_named_vlan_keys() {
+        let ctx = CompletionContext::from_text(
+            "site \"lab\" {\n}\nvlans {\n    vlan office {\n        vlan-id 100\n    }\n}\n",
+        );
+        let (line, _) = complete_line("set vlan o", &ctx);
+        assert_eq!(line, "set vlan office ");
+        let (line, cands) = complete_line("set ssid-profile p vlan ", &ctx);
+        assert_eq!(line, "set ssid-profile p vlan office ");
+        assert!(cands.is_empty(), "{cands:?}");
     }
 
     #[test]

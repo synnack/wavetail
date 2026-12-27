@@ -339,10 +339,8 @@ fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
 async fn vlan_names_json(backend: &UiBackend<'_>) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     if let Some(fleet) = current_fleet(backend).await {
-        for (id, vc) in &fleet.vlans {
-            if let Some(name) = &vc.name {
-                map.insert(id.clone(), serde_json::json!(name));
-            }
+        for (name, vc) in &fleet.vlans {
+            map.insert(vc.vlan_id.to_string(), serde_json::json!(name));
         }
     }
     serde_json::Value::Object(map)
@@ -1729,7 +1727,7 @@ ap "ap1" {
     #[tokio::test]
     async fn ui_responses_include_vlan_names_for_display() {
         let (mgr, _dir) = manager("vlanname");
-        mgr.set_path("vlan.100.name", "office").unwrap();
+        mgr.set_path("vlan.office.vlan-id", "100").unwrap();
         let store = Arc::new(StateStore::new("controller0"));
         let backend = UiBackend::Local { store: &store, config: &mgr };
         let overview = json(&route_ui(&backend, "GET", "/v1/ui/overview", b"").await);
