@@ -2694,22 +2694,57 @@ fn channel_history_penalty(
     (noise_pen + util_pen, noise, util)
 }
 
-fn ap_is_neighbor(a: &ApRfInput, b: &ApRfInput, z_map: &HashMap<String, f64>) -> bool {
-    let dx = a.x - b.x;
-    let dy = a.y - b.y;
-    let dxy = (dx * dx + dy * dy).sqrt();
-    let dz = (z_map.get(&a.floor).copied().unwrap_or(0.0) - z_map.get(&b.floor).copied().unwrap_or(0.0)).abs();
-    if dz < 1.0 {
-        dxy <= 20.0
-    } else if dz <= 4.5 {
-        dxy <= 10.0
+/// Path attenuation between two APs: free-space loss, antenna facing, walls on
+/// the same floor, and intervening floor slabs (respecting floor holes).
+fn ap_pair_attenuation_db(
+    floorplans: &[Floorplan],
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    floor_z: &HashMap<String, f64>,
+    ap: &ApRfInput,
+    other: &ApRfInput,
+) -> f64 {
+    let freq_hz = band_frequency_hz(&ap.band).unwrap_or(5.0e9);
+    let z_ap = floor_z.get(&ap.floor).copied().unwrap_or(0.0) + ap.height_m;
+    let z_other = floor_z.get(&other.floor).copied().unwrap_or(0.0) + other.height_m;
+    let dx = ap.x - other.x;
+    let dy = ap.y - other.y;
+    let dz = z_ap - z_other;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.5);
+    let mut loss = fspl_db(dist, freq_hz);
+    // Include the antenna patterns in both directions; an omni ceiling mount
+    // contributes zero, directional APs are attenuated toward each other.
+    loss += 0.5 * (
+        facing_penalty(ap.azimuth_deg, ap.elevation_deg, dx, dy, dz)
+        + facing_penalty(other.azimuth_deg, other.elevation_deg, -dx, -dy, -dz)
+    );
+    if ap.floor == other.floor {
+        if let Some(fp) = floorplans.iter().find(|f| f.floor == ap.floor) {
+            loss += path_wall_loss_db(
+                fp, profiles, materials,
+                Point2 { x: ap.x, y: ap.y }, Point2 { x: other.x, y: other.y }, freq_hz,
+            );
+        }
     } else {
-        false
+        if let (Some(from_fp), Some(to_fp)) = (
+            floorplans.iter().find(|f| f.floor == ap.floor),
+            floorplans.iter().find(|f| f.floor == other.floor),
+        ) {
+            let mx = (ap.x + other.x) * 0.5;
+            let my = (ap.y + other.y) * 0.5;
+            loss += inter_floor_loss_db(floorplans, from_fp, to_fp, mx, my);
+        }
     }
+    loss
 }
 
+const INTERFERENCE_REFERENCE_LOSS_DB: f64 = 65.0;
+const INTERFERENCE_PAIR_SCALE: f64 = 1_000.0;
+const CHANNEL_CHANGE_PREFERENCE: f64 = 0.25;
+const DFS_CHANNEL_PENALTY: f64 = 50.0;
+
 fn channel_pair_penalty(
-    ap: &ApRfInput, ch: u32, other: &ApRfInput, och: u32, floor_z: &HashMap<String, f64>,
+    ap: &ApRfInput, ch: u32, other: &ApRfInput, och: u32, path_loss_db: f64,
 ) -> f64 {
     let width = channel_width_mhz(ap);
     let ow = channel_width_mhz(other);
@@ -2720,11 +2755,6 @@ fn channel_pair_penalty(
     if ov <= 0.0 {
         return 0.0;
     }
-    let dx = ap.x - other.x;
-    let dy = ap.y - other.y;
-    let dz = floor_z.get(&ap.floor).copied().unwrap_or(0.0)
-        - floor_z.get(&other.floor).copied().unwrap_or(0.0);
-    let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
     let min_width = width.min(ow) as f64;
     let full_overlap = ov + 0.5 >= min_width;
     // One frame interfering with one frame (full overlap) is one contention
@@ -2732,15 +2762,12 @@ fn channel_pair_penalty(
     // (both 20 MHz halves of the offset channels), so penalize it 2x over
     // same-channel reuse.
     let overlap_factor = if full_overlap { 1.0 } else { 2.0 };
-    if ap_is_neighbor(ap, other, floor_z) {
-        overlap_factor * (2_000.0 + 1_000.0 / d)
-    } else {
-        overlap_factor * 50.0 / d
-    }
+    // Convert the total path attenuation to relative interference power. Walls
+    // and floor slabs (and floor holes) therefore determine reuse distance;
+    // there is no hard neighbor-radius cutoff.
+    let interference = 10.0f64.powf((INTERFERENCE_REFERENCE_LOSS_DB - path_loss_db) / 10.0);
+    overlap_factor * INTERFERENCE_PAIR_SCALE * interference
 }
-
-const CHANNEL_CHANGE_PREFERENCE: f64 = 0.25;
-const DFS_CHANNEL_PENALTY: f64 = 50.0;
 
 fn channel_regulatory_penalty(ap: &ApRfInput, ch: u32, width: u32) -> f64 {
     if channel_is_dfs(&ap.band, ch, width, ap.country.as_deref()) {
@@ -2754,7 +2781,7 @@ fn assign_channels_for_band(
     band_aps: &[usize],
     sim_aps: &[ApRfInput],
     before_plan: &[ApRfInput],
-    floor_z: &HashMap<String, f64>,
+    pair_loss_db: &[Vec<f64>],
     history: &HashMap<(String, u32), Vec<ChannelObservation>>,
     host_positions: &HashMap<String, (String, f64, f64, f64)>,
     override_channels: Option<&HashMap<String, Vec<u32>>>,
@@ -2780,7 +2807,8 @@ fn assign_channels_for_band(
             for prev_pos in 0..pos {
                 if let Some(och) = assigned[prev_pos] {
                     let pidx = band_aps[prev_pos];
-                    score += channel_pair_penalty(ap, ch, &sim_aps[pidx], och, floor_z);
+                    score += channel_pair_penalty(
+                        ap, ch, &sim_aps[pidx], och, pair_loss_db[pos][prev_pos]);
                 }
             }
             let (hist_penalty, _, _) = channel_history_penalty(
@@ -2802,7 +2830,7 @@ fn channel_assignment_total_score(
     band_aps: &[usize],
     sim_aps: &[ApRfInput],
     before_plan: &[ApRfInput],
-    floor_z: &HashMap<String, f64>,
+    pair_loss_db: &[Vec<f64>],
     history: &HashMap<(String, u32), Vec<ChannelObservation>>,
     host_positions: &HashMap<String, (String, f64, f64, f64)>,
 ) -> f64 {
@@ -2821,7 +2849,8 @@ fn channel_assignment_total_score(
         for j in i + 1..band_aps.len() {
             if let Some(och) = assigned[j] {
                 let jdx = band_aps[j];
-                total += channel_pair_penalty(ap, ch, &sim_aps[jdx], och, floor_z);
+                total += channel_pair_penalty(
+                    ap, ch, &sim_aps[jdx], och, pair_loss_db[i][j]);
             }
         }
     }
@@ -2885,6 +2914,20 @@ pub fn plan_channels_and_power_with_override(
                 total_cells += sim.total_cells;
             }
         }
+        // Path attenuation between every AP pair in this band, including wall
+        // and floor-slab losses (and floor holes). Channel reuse is scored from
+        // this attenuation rather than a hard distance/neighbor cutoff.
+        let mut pair_loss_db = vec![vec![0.0; band_aps.len()]; band_aps.len()];
+        for i in 0..band_aps.len() {
+            for j in i + 1..band_aps.len() {
+                let loss = ap_pair_attenuation_db(
+                    floorplans, profiles, materials, &floor_z,
+                    &sim_aps[band_aps[i]], &sim_aps[band_aps[j]],
+                );
+                pair_loss_db[i][j] = loss;
+                pair_loss_db[j][i] = loss;
+            }
+        }
         // Greedy channel assignment with regulatory domain and channel-width
         // overlap awareness (36/40/44/48 are one 80 MHz channel, not four).
         // Run once without current-channel preference (to avoid getting stuck
@@ -2899,10 +2942,10 @@ pub fn plan_channels_and_power_with_override(
         let mut best_score = f64::INFINITY;
         let mut consider = |prefer_current: bool, forced_first: Option<u32>| {
             let assigned = assign_channels_for_band(
-                &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
+                &band_aps, &sim_aps, &before_plan, &pair_loss_db, &history, &host_positions,
                 override_channels, prefer_current, forced_first);
             let score = channel_assignment_total_score(
-                &assigned, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
+                &assigned, &band_aps, &sim_aps, &before_plan, &pair_loss_db, &history, &host_positions);
             if score < best_score {
                 best_score = score;
                 best_assignment = Some(assigned);
@@ -3157,6 +3200,80 @@ mod tests {
         }).collect();
         assert!(channels2.contains(&36), "{channels2:?}");
         assert!(channels2.contains(&149), "{channels2:?}");
+    }
+
+    #[test]
+    fn channel_reuse_is_attenuation_based() {
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let floorplan = |walls: Vec<Wall>| Floorplan {
+            floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None,
+            default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        let ap = |name: &str, x: f64| ApRfInput {
+            ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
+            antenna_gain_dbi: 3.0, band: "2g".into(), channel: None,
+            htmode: Some("HE20".into()), country: Some("NL".into()),
+            allowed_channels: vec![1, 5],
+        };
+        let aps = vec![ap("a1", 10.0), ap("a2", 16.0)];
+        let obs = vec![ChannelObservation {
+            host: String::new(), band: "2g".into(), channel: 5, frequency_mhz: 2432,
+            noise_dbm: Some(-60.0), not_ours_util_pct: Some(50.0),
+            noise_samples: 100, airtime_samples: 100,
+        }];
+        let open = floorplan(vec![]);
+        let walled = floorplan(vec![Wall {
+            id: "w1".into(),
+            start: Point2 { x: 13.0, y: 0.0 }, end: Point2 { x: 13.0, y: 20.0 },
+            profile: None, attenuation_db: Some(40.0),
+        }]);
+        let floor_z: HashMap<String, f64> = [("1".to_string(), 0.0)].into_iter().collect();
+        let open_loss = ap_pair_attenuation_db(&[open.clone()], &profs, &mats, &floor_z, &aps[0], &aps[1]);
+        let wall_loss = ap_pair_attenuation_db(&[walled.clone()], &profs, &mats, &floor_z, &aps[0], &aps[1]);
+        assert!(wall_loss >= open_loss + 39.9,
+            "wall attenuation must be part of AP pair loss: open {open_loss:.1} walled {wall_loss:.1}");
+
+        let plan_open = plan_channels_and_power_with_override(
+            &[open], &profs, &mats, &aps, 4.0, -67.0, None, &obs, 7).unwrap();
+        let plan_wall = plan_channels_and_power_with_override(
+            &[walled], &profs, &mats, &aps, 4.0, -67.0, None, &obs, 7).unwrap();
+        let ch = |plan: &RfPlan, ap_name: &str| plan.changes.iter()
+            .find(|c| c.ap == ap_name && c.band == "2g")
+            .map(|c| c.recommended_channel)
+            .unwrap();
+        let open_ch = [ch(&plan_open, "a1"), ch(&plan_open, "a2")];
+        let wall_ch = [ch(&plan_wall, "a1"), ch(&plan_wall, "a2")];
+        assert_ne!(open_ch[0], open_ch[1],
+            "without attenuation the second AP should avoid the noisy alternate: {open_ch:?}");
+        assert_eq!(wall_ch[0], wall_ch[1],
+            "a high-loss wall should make co-channel reuse cheaper than the noisy alternate: {wall_ch:?}");
+
+        // Floor slabs attenuate cross-floor interference; a floor hole removes
+        // that attenuation.
+        let lower = Floorplan { floor: "0".into(), z_m: Some(0.0), ..floorplan(vec![]) };
+        let mut upper = Floorplan { floor: "1".into(), z_m: Some(3.6), floor_attenuation_db: 30.0, ..floorplan(vec![]) };
+        let mut lower_ap = aps[0].clone();
+        lower_ap.floor = "0".into();
+        let mut upper_ap = aps[1].clone();
+        upper_ap.floor = "1".into();
+        upper_ap.x = lower_ap.x;
+        upper_ap.y = lower_ap.y;
+        let floor_z: HashMap<String, f64> = [("0".to_string(), 0.0), ("1".to_string(), 3.6)].into_iter().collect();
+        let solid_loss = ap_pair_attenuation_db(
+            &[lower.clone(), upper.clone()], &profs, &mats, &floor_z, &lower_ap, &upper_ap);
+        upper.holes.push(FloorHole { points: vec![
+            Point2 { x: 0.0, y: 0.0 }, Point2 { x: 40.0, y: 0.0 },
+            Point2 { x: 40.0, y: 20.0 }, Point2 { x: 0.0, y: 20.0 },
+        ] });
+        let hole_loss = ap_pair_attenuation_db(
+            &[lower, upper], &profs, &mats, &floor_z, &lower_ap, &upper_ap);
+        assert!(solid_loss >= hole_loss + 29.9,
+            "floor slab must attenuate cross-floor AP pair: solid {solid_loss:.1} hole {hole_loss:.1}");
     }
 
     #[test]
