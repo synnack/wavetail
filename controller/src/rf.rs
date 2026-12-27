@@ -455,6 +455,41 @@ pub struct FloorHole {
     pub points: Vec<Point2>,
 }
 
+/// Named coverage-area boundary drawn on one floorplan. Geometry only: the
+/// authoritative area assignment lives in fleet config (`ap.<name>.area`);
+/// polygons exist so the UI can derive which APs a region covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AreaPolygon {
+    #[serde(default)]
+    pub area: String,
+    #[serde(default)]
+    pub points: Vec<Point2>,
+}
+
+impl AreaPolygon {
+    /// Even-odd ray casting; boundary points count as inside.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let pts = &self.points;
+        if pts.len() < 3 {
+            return false;
+        }
+        let mut inside = false;
+        let mut j = pts.len() - 1;
+        for i in 0..pts.len() {
+            let (xi, yi) = (pts[i].x, pts[i].y);
+            let (xj, yj) = (pts[j].x, pts[j].y);
+            if ((yi > y) != (yj > y))
+                && (x < (xj - xi) * (y - yi) / (yj - yi) + xi
+                    || (y - yi).abs() < 1e-12 && ((x - xi).signum() == (xj - xi).signum()))
+            {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Floorplan {
     pub floor: String,
@@ -479,6 +514,9 @@ pub struct Floorplan {
     pub walls: Vec<Wall>,
     #[serde(default)]
     pub ap_placements: Vec<ApPlacement>,
+    /// Coverage-area polygons drawn on this floor (see [`AreaPolygon`]).
+    #[serde(default)]
+    pub areas: Vec<AreaPolygon>,
     #[serde(default)]
     pub default_wall_profile: Option<String>,
     #[serde(default)]
@@ -525,6 +563,26 @@ impl Floorplan {
                 if !(db.is_finite() && (0.0..=200.0).contains(&db)) {
                     return Err("wall attenuation_db out of range".into());
                 }
+            }
+        }
+        if self.areas.len() > 64 { return Err("too many area polygons".into()); }
+        for a in &self.areas {
+            if a.area.trim().is_empty() || a.area.len() > 128 {
+                return Err("area polygon name required".into());
+            }
+            if !(a.points.len() >= 3 && a.points.len() <= 64) {
+                return Err("area polygon must have 3..64 points".into());
+            }
+            for p in &a.points {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return Err("invalid area polygon coordinate".into());
+                }
+            }
+        }
+        let mut seen_area = std::collections::HashSet::new();
+        for a in &self.areas {
+            if !seen_area.insert(a.area.clone()) {
+                return Err(format!("duplicate area polygon '{}'", a.area));
             }
         }
         for a in &self.ap_placements {
@@ -3068,7 +3126,7 @@ mod tests {
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
             width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let mk = |name: &str, x: f64, ch: Option<u32>| ApRfInput {
             ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
@@ -3117,7 +3175,7 @@ mod tests {
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
             width_m: 20.0, height_m: 10.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let mk = |ap: &str, band: &str, htmode: &str, ch: u32| ApRfInput {
             ap: ap.into(), floor: "1".into(), x: 10.0, y: 5.0, height_m: 3.0,
@@ -3177,7 +3235,7 @@ mod tests {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 20.0, height_m: 10.0,
             image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
-            walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            walls: vec![], ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let aps = vec![
             ApRfInput { ap: "a1".into(), floor: "1".into(), x: 3.0, y: 5.0, height_m: 3.0, azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0, band: "5g".into(), channel: Some(36), htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] },
@@ -3226,7 +3284,7 @@ mod tests {
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 20.0, height_m: 10.0,
             image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
-            walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            walls: vec![], ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let ap2 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 5.0, y: 5.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 14.0, antenna_gain_dbi: 3.0,
@@ -3267,7 +3325,7 @@ mod tests {
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
             width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let aps = vec![
             ApRfInput { ap: "a1".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
@@ -3309,7 +3367,7 @@ mod tests {
         let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
             width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0) };
         let mk_ap = |name: &str, x: f64, allowed: Vec<u32>| ApRfInput {
             ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
@@ -3405,7 +3463,7 @@ mod tests {
             floor: floor.into(), site: String::new(), holes, name: floor.into(),
             width_m: 20.0, height_m: 10.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(z),
         };
         let aps = vec![ApRfInput { ap: "lower".into(), floor: "0".into(), x: 10.0, y: 5.0, height_m: 3.0,
@@ -3571,6 +3629,7 @@ mod tests {
             image_svg: None, scale_m_per_unit: 0.1, scale_source: "explicit".into(), scale_confidence: 1.0,
             walls: vec![Wall { id: "w1".into(), start: Point2 { x: 5.0, y: 0.0 }, end: Point2 { x: 5.0, y: 10.0 }, profile: Some("brick".into()), attenuation_db: None }],
             ap_placements: vec![ApPlacement { ap: "ap1".into(), x: 2.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: Some(90.0), elevation_deg: Some(-90.0), tx_power_dbm: None, antenna_gain_dbi: None }],
+            areas: Vec::new(),
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         fp.validate().unwrap();
@@ -3588,7 +3647,7 @@ mod tests {
                 floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 12.0, height_m: 8.0,
                 image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
                 walls: vec![Wall { id: "w1".into(), start: Point2 { x: 6.0, y: 0.0 }, end: Point2 { x: 6.0, y: 8.0 }, profile: Some(pname.into()), attenuation_db: None }],
-                ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+                ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
                 floor_attenuation_db: 12.0, z_m: Some(0.0),
             };
             let aps = vec![ApRfInput {
@@ -3624,7 +3683,7 @@ mod tests {
             floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 12.0, height_m: 8.0,
             image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
             walls: vec![Wall { id: "w1".into(), start: Point2 { x: 6.0, y: 0.0 }, end: Point2 { x: 6.0, y: 8.0 }, profile: Some(pname.into()), attenuation_db: None }],
-            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![ApRfInput {
@@ -3650,7 +3709,7 @@ mod tests {
         let fp = Floorplan {
             floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(), width_m: 12.0, height_m: 8.0,
             image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
-            walls: vec![], ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            walls: vec![], ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![
@@ -3668,7 +3727,7 @@ mod tests {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/wavetail-stacked-offices");
         let svg = std::fs::read_to_string(base.join("svg/06-thin-frame.svg")).unwrap();
         let tr = trace_svg(&svg, None, None, None).unwrap();
-        let fp = Floorplan { floor: "6".into(), site: String::new(), holes: vec![], name: "Sixth".into(), width_m: tr.width_m, height_m: tr.height_m, image_svg: None, scale_m_per_unit: tr.scale_m_per_unit, scale_source: tr.scale_source.clone(), scale_confidence: tr.scale_confidence, walls: tr.walls.clone(), ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 6.0, floor_attenuation_db: 12.0, z_m: Some(21.6) };
+        let fp = Floorplan { floor: "6".into(), site: String::new(), holes: vec![], name: "Sixth".into(), width_m: tr.width_m, height_m: tr.height_m, image_svg: None, scale_m_per_unit: tr.scale_m_per_unit, scale_source: tr.scale_source.clone(), scale_confidence: tr.scale_confidence, walls: tr.walls.clone(), ap_placements: vec![], areas: Vec::new(), default_wall_profile: None, default_wall_attenuation_db: 6.0, floor_attenuation_db: 12.0, z_m: Some(21.6) };
         let fp_free = Floorplan { walls: vec![], ..fp.clone() };
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -3747,6 +3806,7 @@ mod tests {
             floor: "8".into(), site: String::new(), holes: vec![], name: "Eighth".into(), width_m: tr.width_m, height_m: tr.height_m,
             image_svg: None, scale_m_per_unit: tr.scale_m_per_unit, scale_source: tr.scale_source.clone(),
             scale_confidence: tr.scale_confidence, walls: tr.walls.clone(), ap_placements: vec![],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 6.0, floor_attenuation_db: 12.0, z_m: Some(28.8),
         };
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
@@ -3777,6 +3837,7 @@ mod tests {
             image_svg: None, scale_m_per_unit: 1.0, scale_source: "explicit".into(), scale_confidence: 1.0,
             walls: vec![Wall { id: "w1".into(), start: Point2 { x: 10.0, y: 0.0 }, end: Point2 { x: 10.0, y: 10.0 }, profile: Some("concrete".into()), attenuation_db: None }],
             ap_placements: vec![],
+            areas: Vec::new(),
             default_wall_profile: Some("wood_gypsum".into()), default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
         let aps = vec![

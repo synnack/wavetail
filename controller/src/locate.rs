@@ -593,6 +593,7 @@ mod tests {
                 facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
                 tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0),
             }],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };

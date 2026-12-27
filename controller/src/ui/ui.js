@@ -941,7 +941,7 @@ function gotoFloor(id) { goto('/floorplan/' + encodeURIComponent(id)); }
 
 async function selectFloor(id) {
   const changed = currentFloor !== id;
-  if (changed) { selectedWallId = null; selectedAp = null; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
+  if (changed) { selectedWallId = null; selectedAp = null; selectedAreaName = null; areaDraft = []; areaDrawMode = false; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
   currentFloor = id;
   reflectFloorInHash(id);
   document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
@@ -960,8 +960,11 @@ async function selectFloor(id) {
     $('fp-title').textContent = '— floor '+fp.floor+' (length '+fp.width_m.toFixed(1)+'m × width '+fp.height_m.toFixed(1)+'m, scale '+fp.scale_m_per_unit+' m/unit '+fp.scale_source+')';
     if (selectedWallId && !(fp.walls || []).some(w => w.id === selectedWallId)) selectedWallId = null;
     if (selectedAp && !(fp.ap_placements || []).some(p => p.ap === selectedAp)) selectedAp = null;
+    if (selectedAreaName && !areaPolygonFor(fp, selectedAreaName)) selectedAreaName = null;
     renderWallInspector(fp);
     renderApInspector(fp);
+    renderAreaInspector(fp);
+    refreshAreaPolygonSelect();
     drawFloor(fp);
   } catch(e) { status(e.message,'bad'); }
 }
@@ -982,16 +985,19 @@ async function saveFloorSettings() {
 let pendingImport = null;
 let fpEditMode = false;
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
+let areaDrawMode = false, areaDraft = [], selectedAreaName = null;
 function updateModeButtons() {
   const pb = $('fp-place-ap-btn'); if (pb) pb.textContent = placeApMode ? 'Cancel placing' : 'Place AP on plan';
   const pr = $('fp-probe-btn'); if (pr) pr.textContent = probeMode ? 'Cancel probe' : 'Probe signal at point';
   const mb = document.querySelector('[data-action="move-ap-on-plan"]'); if (mb) mb.textContent = moveApMode ? 'Cancel moving' : 'Move on plan';
-  const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode || moveApMode));
+  const ab = $('fp-area-polygon-btn'); if (ab) ab.textContent = areaDrawMode ? 'Cancel drawing' : 'Draw area boundary (click points, double-click to close)';
+  const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode || moveApMode || areaDrawMode));
 }
 function updateFpHint(msg) {
   if (msg) { $('fp-hint').textContent = msg; return; }
   if (measureMode) $('fp-hint').textContent = 'Calibration: click two points on a known wall.';
   else if (drawWallMode) $('fp-hint').textContent = 'Draw wall: click start and end points.';
+  else if (areaDrawMode) $('fp-hint').textContent = 'Area boundary: click vertices for '+(($('fp-area-polygon-select')||{}).value||'the selected area')+', double-click to close the polygon.';
   else if (placeApMode) $('fp-hint').textContent = 'Click the plan to place '+($('fp-ap-select').value || 'the selected AP')+'.';
   else if (moveApMode) $('fp-hint').textContent = 'Click the plan to move '+(selectedAp || 'the selected AP')+'.';
   else if (probeMode) $('fp-hint').textContent = 'Click the plan to probe predicted signal at that point.';
@@ -1000,7 +1006,7 @@ function updateFpHint(msg) {
 }
 function toggleFloorEdit() {
   fpEditMode = !fpEditMode;
-  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; moveApMode = false; }
+  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; moveApMode = false; areaDrawMode = false; areaDraft = []; }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
   $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
@@ -1035,8 +1041,161 @@ function b64FromBuffer(buf) {
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
-function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; moveApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
-function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; placeApMode = false; moveApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleAreaDraw() {
+  areaDrawMode = !areaDrawMode;
+  areaDraft = [];
+  measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  placeApMode = false; moveApMode = false; probeMode = false;
+  updateModeButtons(); updateFpHint();
+  const fp = floors.find(f=>f.floor===currentFloor); if (fp) { drawFloor(fp); renderAreaInspector(fp); }
+}
+function areaPolygonFor(fp, name) { return (fp.areas || []).find(a => a.area === name) || null; }
+function areaAtCanvasPoint(fp, px, py, t) {
+  // Topmost (last drawn) polygon whose filled region contains the point.
+  const polys = fp.areas || [];
+  for (let i = polys.length - 1; i >= 0; i--) {
+    const poly = polys[i];
+    if (pointInPolygonScreen(poly, px, py, t)) return poly;
+  }
+  return null;
+}
+function pointInPolygonScreen(poly, px, py, t) {
+  const pts = poly.points || [];
+  if (pts.length < 3) return false;
+  let inside = false;
+  let j = pts.length - 1;
+  for (let i = 0; i < pts.length; i++) {
+    const xi = t.pad + pts[i].x * t.scale, yi = t.pad + pts[i].y * t.scale;
+    const xj = t.pad + pts[j].x * t.scale, yj = t.pad + pts[j].y * t.scale;
+    if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) inside = !inside;
+    j = i;
+  }
+  return inside;
+}
+function traceAreaPolygon(pts, tx, ty, close) {
+  if (!pts.length) return;
+  ctx.beginPath();
+  ctx.moveTo(tx(pts[0].x), ty(pts[0].y));
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(tx(pts[i].x), ty(pts[i].y));
+  if (close && pts.length > 2) ctx.closePath();
+}
+const AREA_FILL = 'rgba(244,119,33,0.16)';
+const AREA_STROKE = '#f47721';
+function drawAreaPolygons(ctx, fp, tx, ty, opts) {
+  const draft = opts && opts.draft;
+  for (const poly of (fp.areas || [])) {
+    if (poly.points.length < 3) continue;
+    const selected = selectedAreaName === poly.area && !(draft && draft.name === poly.area);
+    traceAreaPolygon(poly.points, tx, ty, true);
+    ctx.fillStyle = selected ? 'rgba(244,119,33,0.30)' : AREA_FILL;
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffb066' : AREA_STROKE;
+    ctx.lineWidth = selected ? 3 : 2;
+    ctx.stroke();
+    const label = poly.area;
+    ctx.font = '600 13px sans-serif';
+    const lx = tx(Math.min(...poly.points.map(p => p.x)));
+    const ly = ty(Math.min(...poly.points.map(p => p.y))) - 6;
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, lx + 4, ly);
+    ctx.fillStyle = '#102a43'; ctx.fillText(label, lx + 4, ly);
+  }
+  if (draft && draft.points && draft.points.length) {
+    const closing = draft.points.length > 2;
+    traceAreaPolygon(draft.points, tx, ty, false);
+    if (closing) {
+      ctx.fillStyle = 'rgba(244,119,33,0.10)';
+      ctx.fill();
+    }
+    ctx.strokeStyle = AREA_STROKE;
+    ctx.setLineDash([8, 5]);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const p of draft.points) {
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tx(p.x), ty(p.y), 5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = AREA_STROKE; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+}
+async function saveAreaPolygon() {
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
+  const name = $('fp-area-polygon-select') ? $('fp-area-polygon-select').value : '';
+  if (!name) return setPlanMsg('Select an area to trace its boundary.', true);
+  if (areaDraft.length < 3) return setPlanMsg('Click at least 3 boundary points first.', true);
+  const pts = areaDraft.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+  try {
+    await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/areas',
+      { method: 'POST', body: JSON.stringify({ area: name, points: pts }) });
+    areaDraft = []; areaDrawMode = false;
+    updateModeButtons(); updateFpHint();
+    setPlanMsg('boundary for area ' + name + ' saved (geometry only; use Assign to stage memberships)');
+    await loadFloorData();
+  } catch (e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
+}
+async function assignAreaPolygon() {
+  if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
+  const name = $('fp-area-polygon-select') ? $('fp-area-polygon-select').value : '';
+  if (!name) return setPlanMsg('Select an area first.', true);
+  try {
+    const r = await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/areas/' + encodeURIComponent(name) + '/assign',
+      { method: 'POST', body: '{}' });
+    const skipped = (r.not_in_fleet || []);
+    setPlanMsg('area ' + name + ': staged ' + (r.assigned || []).length + ' AP membership(s)'
+      + (skipped.length ? ' (not in fleet: ' + skipped.join(', ') + ')' : '')
+      + ' — review pending changes to commit');
+    await loadFloorData();
+  } catch (e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
+}
+function renderAreaInspector(fp) {
+  const el = $('fp-area-inspector');
+  if (!el) return;
+  if (areaDraft.length) {
+    el.replaceChildren(mk('span', { class: 'muted' },
+      'Draft boundary for ' + ($('fp-area-polygon-select') ? $('fp-area-polygon-select').value : '?') +
+      ': ' + areaDraft.length + ' point(s) — double-click to finish, then Save boundary.'));
+    return;
+  }
+  const poly = selectedAreaName ? areaPolygonFor(fp, selectedAreaName) : null;
+  if (!poly) {
+    el.replaceChildren(mk('span', { class: 'muted' }, 'Click a shaded area on the plan to inspect it.'));
+    return;
+  }
+  const inside = (fp.ap_placements || []).filter(p => polygonContains(poly, p.x, p.y)).map(p => p.ap);
+  const fleetArea = areas.find(a => a.name === poly.area);
+  const apList = inside.length ? inside.join(', ') : '(no placed APs inside)';
+  const head = mk('div', null, mk('b', null, poly.area), ' · floor ' + fp.floor + ' · ' + poly.points.length + ' vertices');
+  const detail = mk('div', { class: 'muted mt8' },
+    'APs inside: ' + apList +
+    (fleetArea && fleetArea.aps && fleetArea.aps.length ? ' · configured membership: ' + fleetArea.aps.join(', ') : ''));
+  if (!fpEditMode) { el.replaceChildren(head, detail); return; }
+  const assignBtn = mk('button', { 'data-action': 'assign-area-polygon' }, 'Assign APs inside boundary');
+  const delBtn = mk('button', { class: 'danger', 'data-action': 'delete-area-polygon' }, 'Delete boundary');
+  el.replaceChildren(head, detail, mk('div', { class: 'fp-wall-controls' }, assignBtn, delBtn));
+}
+function polygonContains(poly, x, y) {
+  const pts = poly.points || [];
+  if (pts.length < 3) return false;
+  let inside = false;
+  let j = pts.length - 1;
+  for (let i = 0; i < pts.length; i++) {
+    const yi = pts[i].y, yj = pts[j].y, xi = pts[i].x, xj = pts[j].x;
+    if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+    j = i;
+  }
+  return inside;
+}
+async function deleteAreaPolygon() {
+  if (!fpEditMode || !selectedAreaName) return;
+  try {
+    await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/areas/' + encodeURIComponent(selectedAreaName),
+      { method: 'DELETE' });
+    status('boundary for ' + selectedAreaName + ' removed');
+    selectedAreaName = null;
+    await loadFloorData();
+  } catch (e) { status(e.message, 'bad'); }
+}
 async function importFloor() {
   if (!currentFloor) return status('select/create a floor first','bad');
   const file = $('fp-file').files[0]; if (!file) return status('choose a file','bad');
@@ -1686,6 +1845,7 @@ function drawFloor(fp) {
     }
     if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=3; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); if (measurePts[1]) ctx.lineTo(tx(measurePts[1].x),ty(measurePts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
     if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=4; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); if (wallPts[1]) ctx.lineTo(tx(wallPts[1].x),ty(wallPts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
+    drawAreaPolygons(ctx, fp, tx, ty, { draft: areaDrawMode ? { name: ($('fp-area-polygon-select')||{}).value, points: areaDraft } : null });
     const activeBand = $('rf-band') ? $('rf-band').value : '';
     for (const p of fp.ap_placements) {
       const info = apInputs.find(a => a.ap === p.ap && a.band === activeBand);
@@ -1822,6 +1982,30 @@ $('fp-canvas').addEventListener('click', ev => {
   if (moveApMode) { moveApOnPlan(pos); return; }
   if (placeApMode) { placeApAt(pos); return; }
   if (probeMode) { probeAt(pos); return; }
+  if (areaDrawMode) {
+    // Double click finishes the polygon; a plain click appends a vertex.
+    if (ev.detail >= 2) {
+      if (areaDraft.length >= 3) {
+        const name = ($('fp-area-polygon-select')||{}).value;
+        const pts = areaDraft.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+        areaDraft = []; areaDrawMode = false;
+        updateModeButtons(); updateFpHint();
+        api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas', {method:'POST', body:JSON.stringify({area:name, points:pts})})
+          .then(()=>{ setPlanMsg('boundary for area ' + name + ' saved (geometry only; use Assign to stage memberships)'); return loadFloorData(); })
+          .catch(e=>{ status(e.message,'bad'); const fp2 = floors.find(f=>f.floor===currentFloor); if (fp2) drawFloor(fp2); });
+      } else {
+        status('need at least 3 points for an area','bad');
+        areaDraft = []; areaDrawMode = false;
+        updateModeButtons(); updateFpHint();
+        drawFloor(fp);
+      }
+    } else {
+      areaDraft.push(pos); drawFloor(fp);
+      const fpLive = floors.find(f=>f.floor===currentFloor);
+      if (fpLive) renderAreaInspector({...fpLive, areas: fp.areas || []});
+    }
+    return;
+  }
   const hitAp = apAtCanvasPoint(fp, px, py, t);
   if (hitAp) {
     selectedAp = hitAp.ap;
@@ -1842,11 +2026,21 @@ $('fp-canvas').addEventListener('click', ev => {
     status('wall ' + hit.id + ' selected');
     return;
   }
-  if (selectedWallId || selectedAp) {
+  const hitArea = areaAtCanvasPoint(fp, px, py, t);
+  if (hitArea) {
+    selectedAreaName = hitArea.area;
+    renderAreaInspector(fp);
+    drawFloor(fp);
+    status('area ' + hitArea.area + ' selected');
+    return;
+  }
+  if (selectedWallId || selectedAp || selectedAreaName) {
     selectedWallId = null;
     selectedAp = null;
+    selectedAreaName = null;
     renderWallInspector(fp);
     renderApInspector(fp);
+    renderAreaInspector(fp);
     drawFloor(fp);
   }
 });
@@ -2013,6 +2207,14 @@ function renderAreaControls() {
   const sel = $('fp-area-del');
   if (!sel) return;
   sel.replaceChildren(...areas.map(a => mk('option', { value: a.name }, a.name + (a.aps && a.aps.length ? ' (' + a.aps.length + ')' : ''))));
+  refreshAreaPolygonSelect();
+}
+function refreshAreaPolygonSelect() {
+  const sel = $('fp-area-polygon-select');
+  if (!sel) return;
+  const current = sel.value;
+  sel.replaceChildren(...areas.map(a => mk('option', { value: a.name }, a.name)));
+  if (current && areas.some(a => a.name === current)) sel.value = current;
 }
 async function saveArea() {
   if (!fpEditMode) { setPlanMsg('Click Edit floorplan to modify.', true); return; }
@@ -2163,6 +2365,11 @@ document.addEventListener('click', ev => {
     case 'save-floor-settings': saveFloorSettings(); break;
     case 'toggle-measure': toggleMeasure(); break;
     case 'toggle-draw-wall': toggleDrawWall(); break;
+    case 'draw-area-polygon': toggleAreaDraw(); break;
+    case 'save-area-polygon': saveAreaPolygon(); break;
+    case 'clear-area-polygon': areaDraft = []; areaDrawMode = false; updateModeButtons(); updateFpHint(); { const fpX = floors.find(f=>f.floor===currentFloor); if (fpX) { drawFloor(fpX); renderAreaInspector(fpX); } } break;
+    case 'assign-area-polygon': assignAreaPolygon(); break;
+    case 'delete-area-polygon': deleteAreaPolygon(); break;
     case 'place-ap': togglePlaceAp(); break;
     case 'move-ap-on-plan': if (selectedAp) { moveApMode = !moveApMode; placeApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp); } break;
     case 'move-ap-floor': moveApToFloor(); break;

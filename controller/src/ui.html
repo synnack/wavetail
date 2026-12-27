@@ -207,6 +207,13 @@
           <button data-action="toggle-draw-wall">Draw wall (2 points)</button>
         </div>
         <div class="row fp-edit-only hidden mt8">
+          <label>area <select id="fp-area-polygon-select"></select></label>
+          <button id="fp-area-polygon-btn" data-action="draw-area-polygon">Draw area boundary (click points, double-click to close)</button>
+          <button data-action="save-area-polygon">Save boundary</button>
+          <button data-action="clear-area-polygon">Discard draft</button>
+          <button data-action="assign-area-polygon">Assign APs inside boundary</button>
+        </div>
+        <div class="row fp-edit-only hidden mt8">
           <label>AP <select id="fp-ap-select"></select></label>
           <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" class="w70"></label>
           <label>azimuth ° <input id="fp-ap-azimuth" type="number" step="5" value="0" class="w70"></label>
@@ -238,6 +245,7 @@
       <div class="panel"><h2>Selected wall</h2><div id="fp-wall-inspector" class="muted">Click a wall on the plan to select it.</div></div>
       <div class="panel"><h2>Selected AP</h2><div id="fp-ap-inspector" class="muted">Click an AP marker to inspect or move it.</div></div>
     </div>
+    <div class="panel"><h2>Selected area boundary</h2><div id="fp-area-inspector" class="muted">Click a shaded area on the plan to inspect it.</div></div>
     <div class="panel fp-edit-only hidden"><h2>Wall profiles &amp; materials</h2>
       <label>profile <select id="wp-select" data-change="load-profile-editor"></select></label>
       <button data-action="new-profile">New profile</button>

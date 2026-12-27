@@ -643,6 +643,7 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
             scale_confidence: f.scale_confidence,
             walls,
             ap_placements: Vec::new(),
+            areas: Vec::new(),
             default_wall_profile: Some("wood_gypsum".into()),
             default_wall_attenuation_db: 6.0,
             floor_attenuation_db: 12.0,

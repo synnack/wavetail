@@ -407,6 +407,7 @@ struct FloorplanPatch {
     holes: Option<Vec<rf::FloorHole>>,
     walls: Option<Vec<Wall>>,
     ap_placements: Option<Vec<ApPlacement>>,
+    areas: Option<Vec<rf::AreaPolygon>>,
 }
 
 #[derive(Debug, serde::Serialize, Deserialize)]
@@ -489,7 +490,28 @@ fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) -> Result<(), String> 
     if let Some(v) = patch.holes { fp.holes = v; }
     if let Some(v) = patch.walls { fp.walls = v; }
     if let Some(v) = patch.ap_placements { fp.ap_placements = v; }
+    if let Some(v) = patch.areas { fp.areas = v; }
     Ok(())
+}
+
+/// Insert or replace the polygon boundary for one named area on a floorplan.
+fn upsert_area_polygon(fp: &mut Floorplan, area: &str, points: Vec<rf::Point2>) {
+    fp.areas.retain(|a| a.area != area);
+    fp.areas.push(rf::AreaPolygon { area: area.to_string(), points });
+}
+
+/// APs whose placement on this floor falls inside the named area polygon.
+fn aps_in_area_polygon(fp: &Floorplan, area: &str) -> Vec<String> {
+    let Some(poly) = fp.areas.iter().find(|a| a.area == area) else { return Vec::new() };
+    let mut out: Vec<String> = fp
+        .ap_placements
+        .iter()
+        .filter(|p| !p.ap.is_empty() && poly.contains(p.x, p.y))
+        .map(|p| p.ap.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn radio_profile_for_band(fleet: &crate::fleet::FleetConfig, ap: &crate::fleet::ApConfig, band: &str) -> Option<String> {
@@ -1176,7 +1198,7 @@ async fn route_ui_mode(
                         scale_m_per_unit: patch.scale_m_per_unit.unwrap_or(1.0),
                         scale_source: patch.scale_source.clone().unwrap_or_else(|| "explicit".into()),
                         scale_confidence: patch.scale_confidence.unwrap_or(1.0),
-                        walls: Vec::new(), ap_placements: Vec::new(),
+                        walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
                         default_wall_profile: patch.default_wall_profile.clone(),
                         default_wall_attenuation_db: patch.default_wall_attenuation_db.unwrap_or(6.0),
                         floor_attenuation_db: patch.floor_attenuation_db.unwrap_or(12.0),
@@ -1238,6 +1260,7 @@ async fn route_ui_mode(
                     scale_confidence: tr.scale_confidence,
                     walls: tr.walls,
                     ap_placements: fp.as_ref().map(|f| f.ap_placements.clone()).unwrap_or_default(),
+                    areas: fp.as_ref().map(|f| f.areas.clone()).unwrap_or_default(),
                     default_wall_profile: req.default_wall_profile.clone().or_else(|| fp.as_ref().and_then(|f| f.default_wall_profile.clone())),
                     default_wall_attenuation_db: req.default_wall_attenuation_db.unwrap_or_else(|| fp.as_ref().map(|f| f.default_wall_attenuation_db).unwrap_or(6.0)),
                     floor_attenuation_db: req.floor_attenuation_db.unwrap_or_else(|| fp.as_ref().map(|f| f.floor_attenuation_db).unwrap_or(12.0)),
@@ -1268,7 +1291,7 @@ async fn route_ui_mode(
                     width_m: req.width_m.unwrap_or(10.0), height_m: req.height_m.unwrap_or(10.0),
                     image_svg: None, scale_m_per_unit: req.scale_m_per_unit.unwrap_or(1.0),
                     scale_source: "explicit".into(), scale_confidence: 1.0,
-                    walls: Vec::new(), ap_placements: Vec::new(),
+                    walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
                     default_wall_profile: None, default_wall_attenuation_db: 6.0,
                     floor_attenuation_db: 12.0, z_m: None,
                 });
@@ -1531,6 +1554,95 @@ async fn route_ui_mode(
                 return err_resp("400 Bad Request", e);
             }
             json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap, "area": area}))
+        }
+        // --- Floorplan area polygons: drawing geometry + config-backed bulk
+        // assignment. The polygon lives in floorplan state (like walls); the
+        // assignment it stages is the normal `ap.<name>.area` config path.
+        ("POST", ["floorplans", floor, "areas"]) => {
+            if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
+            let v: serde_json::Value = match parse_json(body) {
+                Ok(v) => v,
+                Err(e) => return err_resp("400 Bad Request", e),
+            };
+            let area = v.get("area").and_then(|a| a.as_str()).unwrap_or("").trim().to_string();
+            if area.is_empty() {
+                return err_resp("400 Bad Request", "area required");
+            }
+            let points: Vec<rf::Point2> = match v.get("points").and_then(|p| p.as_array()) {
+                Some(arr) => {
+                    let mut pts = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        let (Some(x), Some(y)) = (p.get(0).and_then(|v| v.as_f64()), p.get(1).and_then(|v| v.as_f64())) else {
+                            return err_resp("400 Bad Request", "each point must be [x,y]");
+                        };
+                        pts.push(rf::Point2 { x, y });
+                    }
+                    pts
+                }
+                None => return err_resp("400 Bad Request", "points array required"),
+            };
+            if let Some(f) = current_fleet(backend).await {
+                if !f.areas.contains_key(&area) {
+                    return err_resp("400 Bad Request", &format!("unknown area '{area}' (create it first)"));
+                }
+            }
+            let mut fp = match find_floor(store, floor) {
+                Ok(fp) => fp,
+                Err(e) => return err_resp("404 Not Found", &e),
+            };
+            upsert_area_polygon(&mut fp, &area, points);
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+            json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
+        }
+        ("DELETE", ["floorplans", floor, "areas", name]) => {
+            if !valid_name(floor) || !valid_name(name) {
+                return err_resp("400 Bad Request", "invalid floor or area");
+            }
+            let mut fp = match find_floor(store, floor) {
+                Ok(fp) => fp,
+                Err(e) => return err_resp("404 Not Found", &e),
+            };
+            let before = fp.areas.len();
+            fp.areas.retain(|a| a.area != *name);
+            if fp.areas.len() == before {
+                return err_resp("404 Not Found", &format!("no boundary drawn for area '{name}'"));
+            }
+            if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
+            json_resp("200 OK", &serde_json::json!({"ok": true, "area": name}))
+        }
+        ("POST", ["floorplans", floor, "areas", name, "assign"]) => {
+            if !valid_name(floor) || !valid_name(name) {
+                return err_resp("400 Bad Request", "invalid floor or area");
+            }
+            let fleet = match current_fleet(backend).await {
+                Some(f) => f,
+                None => return err_resp("400 Bad Request", "no active fleet configuration"),
+            };
+            if !fleet.areas.contains_key(&name.to_string()) {
+                return err_resp("400 Bad Request", &format!("unknown area '{name}'"));
+            }
+            let fp = match find_floor(store, floor) {
+                Ok(fp) => fp,
+                Err(e) => return err_resp("404 Not Found", &e),
+            };
+            let inside = aps_in_area_polygon(&fp, name);
+            let mut assigned: Vec<String> = Vec::new();
+            let mut unknown: Vec<String> = Vec::new();
+            for ap in &inside {
+                if !fleet.aps.iter().any(|a| &a.name == ap) {
+                    unknown.push(ap.clone());
+                    continue;
+                }
+                if let Err(e) = backend.set_path(&format!("ap.{ap}.area"), name).await {
+                    return err_resp("400 Bad Request", e);
+                }
+                assigned.push(ap.clone());
+            }
+            json_resp("200 OK", &serde_json::json!({
+                "ok": true, "area": name, "floor": floor,
+                "inside": inside, "assigned": assigned,
+                "not_in_fleet": unknown,
+            }))
         }
         ("GET", ["planned-aps"]) => {
             let mut planned_aps: Vec<PlannedAp> = planned_ap_map(store).into_values().collect();
@@ -2227,6 +2339,58 @@ ap "ap1" {
         // Deleting an unknown area 404s.
         let r = route_ui(&backend, "DELETE", "/v1/ui/areas/ghost", b"").await;
         assert!(String::from_utf8_lossy(&r).contains("404"));
+    }
+
+    #[tokio::test]
+    async fn floorplan_area_polygon_draw_assign_and_delete() {
+        let (mgr, _dir) = manager("area-poly");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        // The area must exist in config before a boundary can be drawn.
+        let r = route_ui(&backend, "POST", "/v1/ui/areas/lobby", br#"{"description":"front"}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        // Draw a rectangle boundary covering x 0..10, y 0..5.
+        let poly = serde_json::json!({"area":"lobby","points":[[0,0],[10,0],[10,5],[0,5]]}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", poly.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        let v = json(&r);
+        assert_eq!(v["areas"].as_array().unwrap().len(), 1);
+        assert_eq!(v["areas"][0]["area"], "lobby");
+        // Unknown area rejected; malformed points rejected.
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"ghost","points":[[0,0],[1,1],[2,2]]}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("400"));
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"lobby","points":[[0,0]]}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("400"), "{}", String::from_utf8_lossy(&r));
+        // Place an AP inside the polygon (needs fleet AP; use the manager fleet).
+        let place = serde_json::json!({"x":3.0,"y":2.0,"height_m":3.0}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", place.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas/lobby/assign", b"{}").await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
+        let v = json(&r);
+        assert_eq!(v["inside"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["assigned"].as_array().unwrap().len(), 1, "{v}");
+        // The staged assignment is the normal config path.
+        let cf = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        assert_eq!(cf.aps.iter().find(|a| a.name == "ap1").unwrap().area.as_deref(), Some("lobby"));
+        // Drawing a second boundary for the same area replaces the first.
+        let poly2 = serde_json::json!({"area":"lobby","points":[[1,1],[9,1],[9,4],[1,4]]}).to_string();
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", poly2.as_bytes()).await;
+        let v = json(&r);
+        assert_eq!(v["areas"].as_array().unwrap().len(), 1, "{v}");
+        // Delete the boundary.
+        let r = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/areas/lobby", b"").await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"));
+        let r = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/areas/lobby", b"").await;
+        assert!(String::from_utf8_lossy(&r).contains("404"));
+        // Area polygon validation: <3 points never persists.
+        let r = route_ui(&backend, "POST", "/v1/ui/areas/yard", b"{}").await;
+        assert!(String::from_utf8_lossy(&r).contains("200 OK"));
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"yard","points":[[0,0],[1,1]]}"#).await;
+        assert!(String::from_utf8_lossy(&r).contains("400"), "{}", String::from_utf8_lossy(&r));
     }
 
     #[tokio::test]

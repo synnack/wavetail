@@ -531,7 +531,7 @@ mod tests {
                 floor: "1".into(), site: "s".into(), holes: vec![], name: "1".into(),
                 width_m: 100.0, height_m: 100.0, image_svg: None, scale_m_per_unit: 1.0,
                 scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
-                ap_placements: vec![], default_wall_profile: None,
+                ap_placements: vec![], areas: Vec::new(), default_wall_profile: None,
                 default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(0.0),
             });
         fp.ap_placements.push(crate::rf::ApPlacement {

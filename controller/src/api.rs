@@ -3181,6 +3181,7 @@ ap "a1" {
                 placement("ap1", 5.0, 5.0),
                 placement("ap2", 10.0, 5.0),
             ],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
@@ -3254,6 +3255,7 @@ ap "a1" {
             width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
             ap_placements: vec![placement("ap1", 5.0, 5.0), placement("ap2", 10.0, 5.0)],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
@@ -3319,6 +3321,7 @@ ap "a1" {
             width_m: 50.0, height_m: 50.0, image_svg: None, scale_m_per_unit: 1.0,
             scale_source: String::new(), scale_confidence: 1.0, walls: vec![],
             ap_placements: vec![placement("ap1", 5.0, 5.0), placement("ap2", 8.0, 5.0)],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };
@@ -4113,6 +4116,7 @@ ap "ap1" {
                     tx_power_dbm: None, antenna_gain_dbi: None,
                 },
             ],
+            areas: Vec::new(),
             default_wall_profile: None, default_wall_attenuation_db: 3.0,
             floor_attenuation_db: 12.0, z_m: Some(0.0),
         };

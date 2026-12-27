@@ -633,6 +633,12 @@ mod tests {
         }
         assert!(html.contains("id=\"fp-wall-inspector\""), "ui.html missing wall inspector");
         assert!(html.contains("id=\"fp-ap-inspector\""), "ui.html missing AP inspector");
+        assert!(html.contains("id=\"fp-area-inspector\""), "ui.html missing area boundary inspector");
+        assert!(html.contains("draw-area-polygon") && html.contains("save-area-polygon")
+            && html.contains("assign-area-polygon"), "area polygon drawing controls missing");
+        for marker in ["toggleAreaDraw", "drawAreaPolygons", "areaAtCanvasPoint", "saveAreaPolygon", "assignAreaPolygon", "renderAreaInspector", "pointInPolygonScreen"] {
+            assert!(js.contains(marker), "ui.js missing area polygon behavior: {marker}");
+        }
         assert!(html.contains("id=\"fp-ap-azimuth\"") && html.contains("id=\"fp-ap-elevation\""), "AP orientation controls missing");
         assert!(html.contains("id=\"fp-ap-elevation\" type=\"number\" step=\"5\" min=\"-90\" max=\"90\" value=\"-90\""), "default AP elevation must be -90");
         assert!(html.contains("length m <input id=\"fp-width\""), "X dimension label must be length");

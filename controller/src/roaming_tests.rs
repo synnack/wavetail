@@ -313,6 +313,7 @@ fn place_aps(store: &StateStore) {
                 tx_power_dbm: None, antenna_gain_dbi: None,
             },
         ],
+        areas: Vec::new(),
         default_wall_profile: None,
         default_wall_attenuation_db: 3.0,
         floor_attenuation_db: 12.0,
@@ -884,6 +885,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
             crate::rf::ApPlacement { ap: "ap4".into(), x: 30.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
             crate::rf::ApPlacement { ap: "ap6".into(), x: 6.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
         ],
+        areas: Vec::new(),
         default_wall_profile: None,
         default_wall_attenuation_db: 3.0,
         floor_attenuation_db: 12.0,
@@ -898,6 +900,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
         ap_placements: vec![
             crate::rf::ApPlacement { ap: "ap5".into(), x: 5.0, y: 5.0, height_m: 3.0, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None },
         ],
+        areas: Vec::new(),
         default_wall_profile: None, default_wall_attenuation_db: 3.0,
         floor_attenuation_db: 12.0, z_m: Some(3.6),
     };

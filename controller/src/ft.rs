@@ -680,6 +680,7 @@ mod tests {
                 scale_confidence: 1.0,
                 walls: vec![],
                 ap_placements: vec![],
+                areas: Vec::new(),
                 default_wall_profile: None,
                 default_wall_attenuation_db: 3.0,
                 floor_attenuation_db: 12.0,
