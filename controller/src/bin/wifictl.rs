@@ -119,7 +119,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
-const VLAN_PROPS: &[&str] = &["vni", "controller-port", "routed-interface"];
+const VLAN_PROPS: &[&str] = &["name", "vni", "controller-port", "routed-interface"];
 const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "dhcp-relay", "router-advertisements", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
@@ -176,7 +176,13 @@ impl CompletionContext {
         ctx.ssid_profiles.sort();
         ctx.radio_profiles = fleet.radio_profiles.keys().cloned().collect();
         ctx.radio_profiles.sort();
-        ctx.vlans = fleet.vlans.keys().cloned().collect();
+        ctx.vlans = fleet
+            .vlans
+            .iter()
+            .flat_map(|(id, vc)| {
+                std::iter::once(id.clone()).chain(vc.name.iter().cloned())
+            })
+            .collect();
         ctx.vlans.sort();
         ctx.ap_groups = fleet.groups.keys().cloned().collect();
         ctx.ap_groups.sort();
@@ -491,6 +497,9 @@ fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -
     if root == "ap" && prop == "ap-group" {
         return ctx.ap_groups.clone();
     }
+    if root == "ssid-profile" && prop == "vlan" {
+        return ctx.vlans.clone();
+    }
     value_options_for(root, prop).iter().map(|s| s.to_string()).collect()
 }
 
@@ -785,7 +794,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "port" => "TCP port",
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
-            "name" => "Name",
+            "name" => "Name (for VLAN: unique alias usable in config/CLI)",
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "probe-domain" => "Domain used for active DNS/internet probes",
@@ -796,7 +805,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "dtim-period" => "DTIM period (default 5)",
             "key" => "Pre-shared key",
             "radius-server" | "radius-secret" => "RADIUS server/secret for enterprise SSID",
-            "vlan" => "Default VLAN id",
+            "vlan" => "Default VLAN id or name",
             "dynamic-vlan" => "Honor RADIUS Tunnel-Private-Group-ID",
             "ft" | "ieee80211r" => "Enable 802.11r fast BSS transition (FT-EAP/FT-PSK/FT-SAE)",
             "okc" => "Enable Opportunistic Key Caching (PMKSA distribution to neighbor APs)",

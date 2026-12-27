@@ -336,6 +336,18 @@ fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
         .ok_or_else(|| format!("unknown floor '{floor}'"))
 }
 
+async fn vlan_names_json(backend: &UiBackend<'_>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(fleet) = current_fleet(backend).await {
+        for (id, vc) in &fleet.vlans {
+            if let Some(name) = &vc.name {
+                map.insert(id.clone(), serde_json::json!(name));
+            }
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
 async fn current_fleet(backend: &UiBackend<'_>) -> Option<crate::fleet::FleetConfig> {
     let text = backend.candidate_text().await.ok().flatten().or(backend.active_text().await.ok().flatten())?;
     crate::fleet::parse_kdl(&text).ok()
@@ -800,23 +812,37 @@ pub async fn route_ui(
                     });
                 }
             }
+            if let Some(o) = v.as_object_mut() {
+                o.insert("vlan_names".into(), vlan_names_json(backend).await);
+            }
             json_resp("200 OK", &v)
         }
         ("GET", ["dashboard"]) => {
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3600);
             let data = crate::telemetry::dashboard(store, now_ms(), range).await;
-            json_resp("200 OK", &serde_json::to_value(data).unwrap_or_default())
+            let mut v = serde_json::to_value(data).unwrap_or_default();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("vlan_names".into(), vlan_names_json(backend).await);
+            }
+            json_resp("200 OK", &v)
         }
         ("GET", ["ap", name]) => {
             if !valid_name(name) { return err_resp("400 Bad Request", "invalid ap"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(3600);
             let detail = crate::telemetry::ap_detail(store, name, now_ms(), range).await;
-            json_resp("200 OK", &serde_json::to_value(detail).unwrap_or_default())
+            let mut v = serde_json::to_value(detail).unwrap_or_default();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("vlan_names".into(), vlan_names_json(backend).await);
+            }
+            json_resp("200 OK", &v)
         }
         ("GET", ["sta-history"]) => {
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(86_400);
             let q = query_param(query, "q").unwrap_or_default();
-            let v = crate::telemetry::sta_history(store, range, &q).await;
+            let mut v = crate::telemetry::sta_history(store, range, &q).await;
+            if let Some(o) = v.as_object_mut() {
+                o.insert("vlan_names".into(), vlan_names_json(backend).await);
+            }
             json_resp("200 OK", &v)
         }
         ("POST", ["locate", mac]) => {
@@ -924,6 +950,7 @@ pub async fn route_ui(
             if let Some(o) = v.as_object_mut() {
                 o.insert("blacklisted".into(), serde_json::json!(entry.is_some()));
                 o.insert("blacklist".into(), serde_json::to_value(entry).unwrap_or(serde_json::Value::Null));
+                o.insert("vlan_names".into(), vlan_names_json(backend).await);
             }
             json_resp("200 OK", &v)
         }
@@ -1697,6 +1724,20 @@ ap "ap1" {
         assert!(list["entries"].as_array().unwrap().is_empty());
         let bad = route_ui(&backend, "POST", "/v1/ui/sta/not-a-mac/blacklist", b"{}").await;
         assert!(String::from_utf8_lossy(&bad).starts_with("HTTP/1.1 400"));
+    }
+
+    #[tokio::test]
+    async fn ui_responses_include_vlan_names_for_display() {
+        let (mgr, _dir) = manager("vlanname");
+        mgr.set_path("vlan.100.name", "office").unwrap();
+        let store = Arc::new(StateStore::new("controller0"));
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let overview = json(&route_ui(&backend, "GET", "/v1/ui/overview", b"").await);
+        assert_eq!(overview["vlan_names"]["100"], "office");
+        let dashboard = json(&route_ui(&backend, "GET", "/v1/ui/dashboard", b"").await);
+        assert_eq!(dashboard["vlan_names"]["100"], "office");
+        let history = json(&route_ui(&backend, "GET", "/v1/ui/sta-history?range=86400", b"").await);
+        assert_eq!(history["vlan_names"]["100"], "office");
     }
 
     #[tokio::test]

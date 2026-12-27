@@ -616,6 +616,37 @@ fn kdl_node_ident(node: &KdlNode) -> Option<String> {
     })
 }
 
+fn node_child_string(node: &KdlNode, child: &str) -> Option<String> {
+    node.children()?
+        .nodes()
+        .iter()
+        .find(|n| n.name().value() == child)?
+        .get(0)
+        .and_then(|v| match v {
+            KdlValue::String(s) => Some(s.clone()),
+            KdlValue::Integer(i) => Some(i.to_string()),
+            _ => None,
+        })
+}
+
+/// Resolve a VLAN reference in a CLI path: numeric ids pass through, names
+/// resolve to the matching declared VLAN's numeric id.
+fn resolve_vlan_ident(doc: &KdlDocument, ident: &str) -> Result<String, String> {
+    if ident.parse::<u16>().is_ok() {
+        return Ok(ident.to_string());
+    }
+    if let Some(vlans) = doc.get("vlans").and_then(|n| n.children()) {
+        for node in vlans.nodes() {
+            if node.name().value() == "vlan" && node_child_string(node, "name").as_deref() == Some(ident) {
+                if let Some(id) = kdl_node_ident(node) {
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    Err(format!("unknown vlan '{ident}'"))
+}
+
 fn merge_kdl_node(base: &mut KdlNode, overlay: &KdlNode) {
     for entry in overlay.entries() {
         if let Some(name) = entry.name() {
@@ -752,7 +783,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
-        "dtim-period", "vlan", "vni", "mtu", "bss-index", "txpower", "channel",
+        "dtim-period", "vni", "mtu", "bss-index", "txpower", "channel",
         "min-rate", "basic-rate", "channel-width", "beacon-interval", "port",
         "ipv6-only-preferred",
     ];
@@ -766,6 +797,21 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
             KdlValue::Integer(i) => Ok(KdlValue::String(i.to_string())),
             KdlValue::Bool(b) => Ok(KdlValue::String(b.to_string())),
             _ => Ok(value),
+        }
+    } else if prop == "vlan" {
+        match value {
+            KdlValue::Integer(_) => Ok(value),
+            KdlValue::String(s) => {
+                if s.trim().is_empty() {
+                    return Err("property 'vlan': expected VLAN id or name".into());
+                }
+                if let Ok(i) = s.parse::<i128>() {
+                    Ok(KdlValue::Integer(i))
+                } else {
+                    Ok(KdlValue::String(s))
+                }
+            }
+            _ => Err("property 'vlan': expected VLAN id or name".into()),
         }
     } else if int_props.contains(&prop) {
         match value {
@@ -1040,12 +1086,13 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
         }
         "vlan" => {
             if segs.len() < 3 {
-                return Err("usage: set vlan <id> <property> <value>".into());
+                return Err("usage: set vlan <id|name> <property> <value>".into());
             }
-            let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
+            let vlan_ident = resolve_vlan_ident(doc, &segs[1])?;
+            let node = ensure_container_node(doc, "vlans", "vlan", &vlan_ident, true)?;
             if segs[2] == "routed-interface" {
                 if segs.len() != 4 {
-                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|dhcp-relay|router-advertisements|name-server> <value>".into());
+                    return Err("usage: set vlan <id|name> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|dhcp-relay|router-advertisements|name-server> <value>".into());
                 }
                 let children = ensure_children(node);
                 let ri = if let Some(existing) = children.nodes_mut().iter_mut()
@@ -1097,7 +1144,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             }
             if segs[2] == "controller-port" {
                 if segs.len() != 4 {
-                    return Err("usage: set vlan <id> controller-port <ifname> <tagged|untagged>".into());
+                    return Err("usage: set vlan <id|name> controller-port <ifname> <tagged|untagged>".into());
                 }
                 let port = &segs[3];
                 let tag = raw.trim();
@@ -1476,15 +1523,20 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             if segs.len() < 2 {
                 return Err(format!("usage: delete {first} <name> [<property>]"));
             }
+            let ident = if first == "vlan" {
+                resolve_vlan_ident(doc, &segs[1])?
+            } else {
+                segs[1].clone()
+            };
             if segs.len() == 2 {
                 let cont = doc.get_mut(container).ok_or_else(|| format!("missing {container} node"))?;
                 let children = cont.children_mut().as_mut().ok_or_else(|| format!("missing {container} children"))?;
                 let before = children.nodes().len();
                 children.nodes_mut().retain(|n| {
-                    !(n.name().value() == child && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                    !(n.name().value() == child && kdl_node_ident(n).as_deref() == Some(ident.as_str()))
                 });
                 if children.nodes().len() == before {
-                    return Err(format!("{first} '{}' not found", segs[1]));
+                    return Err(format!("{first} '{}' not found", ident));
                 }
                 return Ok(());
             }
@@ -1506,8 +1558,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 }
                 return Ok(());
             }
-            let node = find_container_node_mut(doc, container, child, &segs[1])
-                .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
+            let node = find_container_node_mut(doc, container, child, &ident)
+                .ok_or_else(|| format!("{first} '{}' not found", ident))?;
             if first == "vlan" && segs[2] == "routed-interface" {
                 if segs.len() == 3 {
                     return remove_kdl_property(node, "routed-interface");
@@ -1531,13 +1583,13 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                     return Ok(());
                 }
                 if segs.len() != 4 {
-                    return Err("usage: delete vlan <id> routed-interface [<property>]".into());
+                    return Err("usage: delete vlan <id|name> routed-interface [<property>]".into());
                 }
                 return remove_kdl_property(ri, &segs[3]);
             }
             if first == "vlan" && segs[2] == "controller-port" {
                 if segs.len() != 4 {
-                    return Err("usage: delete vlan <id> controller-port <ifname>".into());
+                    return Err("usage: delete vlan <id|name> controller-port <ifname>".into());
                 }
                 let children = node.children_mut().as_mut().ok_or("no controller-port entries")?;
                 let before = children.nodes().len();
@@ -3083,6 +3135,34 @@ ap "ap1" {
         let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
         assert_eq!(ap.radio_overrides_5g.as_ref().unwrap().channel, None);
         assert_eq!(ap.radio_overrides_5g.as_ref().unwrap().txpower, Some(14));
+    }
+
+    #[test]
+    fn vlan_names_work_in_config_paths_and_profile_references() {
+        let base = BASE.replace(
+            "ap-groups {",
+            "vlans {\n    vlan 100 {\n        name \"office\"\n    }\n}\n\nap-groups {",
+        );
+        let text = set_config_path(&base, "vlan.office.vni", "5000").unwrap();
+        let fleet = parse_fleet_text(&text).unwrap();
+        assert_eq!(fleet.vlans["100"].name.as_deref(), Some("office"));
+        assert_eq!(fleet.vlans["100"].vni, Some(5000));
+
+        let text = set_config_path(&text, "ssid-profile.lab-psk.vlan", "office").unwrap();
+        let fleet = parse_fleet_text(&text).unwrap();
+        assert_eq!(fleet.ssid_profiles["lab-psk"].vlan, Some(100));
+
+        let text = set_config_path(&text, "vlan.office.name", "corp").unwrap();
+        assert!(parse_fleet_text(&text).unwrap_err().contains("unknown vlan 'office'"));
+        let text = set_config_path(&text, "ssid-profile.lab-psk.vlan", "corp").unwrap();
+        let fleet = parse_fleet_text(&text).unwrap();
+        assert_eq!(fleet.vlans["100"].name.as_deref(), Some("corp"));
+        assert_eq!(fleet.ssid_profiles["lab-psk"].vlan, Some(100));
+
+        let deleted = delete_config_path(&text, "vlan.corp").unwrap();
+        assert!(!deleted.contains("name \"corp\"") && !deleted.contains("vlan 100"), "{deleted}");
+        assert!(delete_config_path(&base, "vlan.missing").is_err());
+        assert!(set_config_path(&base, "vlan.missing.vni", "1").is_err());
     }
 
     #[test]

@@ -71,6 +71,9 @@ impl RoutedInterfaceConfig {
 /// identifier, never derived from the VLAN ID.
 #[derive(Debug, Clone)]
 pub struct VlanConfig {
+    /// Optional human-friendly name; unique across VLANs and usable in place
+    /// of the numeric VLAN id in profile references and CLI paths.
+    pub name: Option<String>,
     pub vni: Option<u32>,
     /// Controller physical port edges for this VLAN.
     pub controller_ports: Vec<ControllerPortBinding>,
@@ -979,7 +982,10 @@ fn canonical_tunnel_mode(mode: &str) -> String {
     }
 }
 
-fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), String> {
+fn parse_profile_node(
+    node: &KdlNode,
+    vlans: &HashMap<String, VlanConfig>,
+) -> Result<(String, SsidProfileConfig), String> {
     let name = node_arg_string(node, 0).ok_or("profile missing name argument")?;
     let ssid = node_field_string(node, &["ssid"]).unwrap_or_default();
     let raw_encryption = node_field_string(node, &["encryption"]).unwrap_or_default();
@@ -993,7 +999,29 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let key = node_field_string(node, &["key"]).unwrap_or_default();
     let radius_server = node_field_string(node, &["radius-server"]).unwrap_or_default();
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
-    let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
+    let vlan = match node_field_string(node, &["vlan"]) {
+        None => None,
+        Some(raw) => {
+            let raw = raw.trim();
+            if let Ok(id) = raw.parse::<u16>() {
+                Some(id)
+            } else {
+                let mut found: Option<u16> = None;
+                for (id, vc) in vlans {
+                    if vc.name.as_deref() == Some(raw) {
+                        let vid = id.parse::<u16>().map_err(|_| {
+                            format!("profile '{name}': invalid vlan id '{id}'")
+                        })?;
+                        if found.is_some() {
+                            return Err(format!("profile '{name}': ambiguous vlan name '{raw}'"));
+                        }
+                        found = Some(vid);
+                    }
+                }
+                Some(found.ok_or_else(|| format!("profile '{name}': unknown vlan '{raw}'"))?)
+            }
+        }
+    };
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
     // FT and OKC are shipped on by default; explicit `ft disable` /
     // `okc disable` remain as debugging overrides.
@@ -1087,8 +1115,25 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
     })
 }
 
+fn validate_vlan_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("name must not be empty".into());
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!("invalid name '{name}' (use letters, digits, '_' or '-')"));
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid name '{name}' (must not be purely numeric)"));
+    }
+    Ok(())
+}
+
 fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
+    let name = node_field_string(node, &["name"]);
+    if let Some(n) = &name {
+        validate_vlan_name(n).map_err(|e| format!("vlan '{id}': {e}"))?;
+    }
     let vni = node_field_u32(node, &["vni"])?;
     let legacy_tunnel_mode = node_field_string(node, &["tunnel-mode"])
         .map(|m| canonical_tunnel_mode(&m))
@@ -1100,7 +1145,7 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
-                "vni" | "tunnel-mode" | "tagged" | "subnet" => {}
+                "name" | "vni" | "tunnel-mode" | "tagged" | "subnet" => {}
                 "controller-port" => {
                     let port = node_arg_string(child, 0)
                         .ok_or("vlan: controller-port requires an interface name")?;
@@ -1128,6 +1173,7 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     Ok((
         id.to_string(),
         VlanConfig {
+            name,
             vni,
             controller_ports,
             routed_interface,
@@ -1655,16 +1701,22 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
             return Err(format!("duplicate radio-profile '{name}'"));
         }
     }
-    for node in root_profile_nodes {
-        let (name, p) = parse_profile_node(node)?;
-        if ssid_profiles.insert(name.clone(), p).is_some() {
-            return Err(format!("duplicate ssid-profile '{name}'"));
-        }
-    }
+    let mut vlan_names: HashMap<String, String> = HashMap::new();
     for node in root_vlan_nodes {
         let (id, v) = parse_vlan_node(node)?;
+        if let Some(name) = &v.name {
+            if let Some(other) = vlan_names.insert(name.clone(), id.clone()) {
+                return Err(format!("duplicate vlan name '{name}' (vlans {other} and {id})"));
+            }
+        }
         if vlans.insert(id.clone(), v).is_some() {
             return Err(format!("duplicate vlan '{id}'"));
+        }
+    }
+    for node in root_profile_nodes {
+        let (name, p) = parse_profile_node(node, &vlans)?;
+        if ssid_profiles.insert(name.clone(), p).is_some() {
+            return Err(format!("duplicate ssid-profile '{name}'"));
         }
     }
     for node in root_group_nodes {
@@ -1884,6 +1936,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("vlan");
             n.push(KdlEntry::new(KdlValue::from(id as i128)));
             let mut vc_children = KdlDocument::new();
+            push_stmt_opt_str(&mut vc_children, "name", &vc.name);
             push_stmt_opt_u32(&mut vc_children, "vni", vc.vni);
             if let Some(mode) = &vc.tunnel_mode {
                 if !mode.is_empty() {
@@ -1978,7 +2031,17 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 push_stmt_str(&mut pc, "radius-server", &p.radius_server);
                 push_stmt_str(&mut pc, "radius-secret", &p.radius_secret);
             }
-            push_stmt_opt_u32(&mut pc, "vlan", p.vlan.map(|v| v as u32));
+            if let Some(vid) = p.vlan {
+                if let Some(name) = fleet
+                    .vlans
+                    .get(&vid.to_string())
+                    .and_then(|vc| vc.name.as_deref())
+                {
+                    push_stmt_str(&mut pc, "vlan", name);
+                } else {
+                    push_stmt_opt_u32(&mut pc, "vlan", Some(vid as u32));
+                }
+            }
             if p.dynamic_vlan {
                 push_stmt_bool(&mut pc, "dynamic-vlan", true);
             }
@@ -2322,6 +2385,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         }).collect();
         let mut vlan_state = serde_json::Map::new();
         vlan_state.insert("vlan".into(), serde_json::json!(vid.parse::<u16>().unwrap_or(0)));
+        if let Some(name) = &vc.name {
+            vlan_state.insert("name".into(), serde_json::json!(name));
+        }
         vlan_state.insert("vni".into(), serde_json::json!(vc.vni));
         vlan_state.insert("controller_ports".into(), serde_json::json!(controller_ports));
         vlan_state.insert("routed_interface".into(), serde_json::json!(routed));
@@ -3751,6 +3817,66 @@ ap "a1" {
         assert_eq!(gre5["device"], "radio1");
         assert_eq!(gre5["band"], "5g");
         assert_eq!(gre5["bss_index"], 1);
+    }
+
+    #[test]
+    fn vlan_names_parse_resolve_render_and_validate() {
+        let kdl = r#"site "lab" {
+}
+vlans {
+    vlan 100 {
+        name "office"
+        vni 5000
+    }
+    vlan 105 {
+        name "guest"
+    }
+}
+ssid-profiles {
+    ssid-profile "corp" {
+        ssid "corp"
+        encryption "psk2"
+        key "k"
+        vlan office
+    }
+    ssid-profile "guest" {
+        ssid "guest"
+        encryption "psk2"
+        key "k"
+        vlan guest
+    }
+}
+ap-groups {
+    ap-group "default" {
+        country "NL"
+        radio "5g" {
+            ssid "corp"
+        }
+    }
+}
+ap "test-ap" {
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        assert_eq!(fleet.vlans["100"].name.as_deref(), Some("office"));
+        assert_eq!(fleet.vlans["105"].name.as_deref(), Some("guest"));
+        assert_eq!(fleet.ssid_profiles["corp"].vlan, Some(100));
+        assert_eq!(fleet.ssid_profiles["guest"].vlan, Some(105));
+        crate::config::validate_fleet(&fleet).unwrap();
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("name office") || rendered.contains("name \"office\""), "{rendered}");
+        assert!(rendered.contains("vlan office") || rendered.contains("vlan \"office\""), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.vlans["100"].name.as_deref(), Some("office"));
+        assert_eq!(reparsed.ssid_profiles["corp"].vlan, Some(100));
+
+        let duplicate = kdl.replace("name \"guest\"", "name \"office\"");
+        assert!(parse_kdl(&duplicate).unwrap_err().contains("duplicate vlan name"));
+        let numeric = kdl.replace("name \"guest\"", "name \"105\"");
+        assert!(parse_kdl(&numeric).unwrap_err().contains("purely numeric"));
+        let unknown = kdl.replace("vlan office", "vlan missing");
+        assert!(parse_kdl(&unknown).unwrap_err().contains("unknown vlan 'missing'"));
     }
 
     #[test]

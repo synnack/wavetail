@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null;
+let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null, vlanNames = {};
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
 let activeStaBlacklisted = false;
@@ -234,6 +234,14 @@ function fmtBandChan(band, channel, widthMhz) {
   if (channel != null) s += ' - Ch ' + channel;
   if (widthMhz != null) s += ' @ ' + widthMhz + ' MHz';
   return s;
+}
+
+function fmtVlan(v, names) {
+  if (v == null || v === '') return '-';
+  const key = String(v);
+  if (key === 'none') return key;
+  const n = (names || vlanNames || {})[key];
+  return n ? n + ' (' + key + ')' : key;
 }
 
 function donut(el, data) {
@@ -500,6 +508,7 @@ async function renderAp(name) {
   try {
     const range = $('ov-range') ? ($('ov-range').value || 21600) : 21600;
     const d = await api('/v1/ui/ap/' + encodeURIComponent(name) + '?range=' + encodeURIComponent(range));
+    const vlanMap = d.vlan_names || {};
     $('ap-status').replaceChildren(mk('span', { class: 'pill ' + d.status }, d.status));
     const reasons = d.status_reasons || [];
     if (reasons.length) {
@@ -536,7 +545,7 @@ async function renderAp(name) {
     table($('ap-interfaces'), ['Device', 'Band', 'Channel', 'Airtime', 'Noise dBm'], (d.interfaces || []).map(i => [i.device, i.band || '-', i.channel ?? '-', i.airtime_utilization.toFixed(2) + '%', i.noise_dbm != null ? i.noise_dbm.toFixed(1) : '-']));
     const clients = d.clients || [];
     table($('ap-clients'), ['STA','User','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','Signal','TX Mbit/s','RX Mbit/s','Expected bps','Retries','Failed'], clients.map(c => [
-      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', fmtBandChan(c.band, c.channel, c.channel_width_mhz), c.vlan ?? '-', c.ipv4 || '-', c.ipv6 || '-',
+      c.mac, c.user || '-', c.outer_identity || '-', c.ssid || '-', fmtBandChan(c.band, c.channel, c.channel_width_mhz), fmtVlan(c.vlan, vlanMap), c.ipv4 || '-', c.ipv6 || '-',
       c.signal_dbm != null ? c.signal_dbm.toFixed(1) : '-', c.tx_bitrate_mbps != null ? c.tx_bitrate_mbps.toFixed(1) : '-',
       c.rx_bitrate_mbps != null ? c.rx_bitrate_mbps.toFixed(1) : '-', c.expected_bps != null ? c.expected_bps.toFixed(0) : '-',
       c.tx_retries ?? '-', c.tx_failed ?? '-'
@@ -557,6 +566,7 @@ async function loadOverview() {
   try {
     const range = $('ov-range').value || 21600;
     const d = await api('/v1/ui/dashboard?range=' + encodeURIComponent(range));
+    vlanNames = d.vlan_names || {};
     const fmtBps = b => b >= 1e9 ? (b/1e9).toFixed(2)+' Gbit/s' : b >= 1e6 ? (b/1e6).toFixed(2)+' Mbit/s' : b >= 1e3 ? (b/1e3).toFixed(1)+' kbit/s' : b.toFixed(0)+' bit/s';
     $('ov-cards').replaceChildren(...cardNodes([
       ['APs', d.aps_total], ['Online', d.aps_online], ['Warning', d.aps_warning], ['Offline', d.aps_offline],
@@ -577,7 +587,7 @@ async function loadOverview() {
     donut($('chart-ap-status'), d.ap_status_pie);
     donut($('chart-band'), d.clients_by_band);
     donut($('chart-ssid'), d.clients_by_ssid);
-    donut($('chart-vlan'), d.clients_by_vlan);
+    donut($('chart-vlan'), (d.clients_by_vlan || []).map(x => ({...x, label: fmtVlan(x.label, d.vlan_names || {})})));
     donut($('chart-area'), d.clients_by_area);
     barList($('top-aps-clients'), (d.top_aps_by_clients||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'clients');
     barList($('top-aps-bandwidth'), (d.top_aps_by_bandwidth||[]).map(x=>({label:x.ap, value:x.value, ap:x.ap})), 'bit/s');
@@ -599,7 +609,7 @@ async function loadOverview() {
     stackedAreaChart($('chart-assoc-ssid'), d.associations_by_ssid_series || [], v => v.toFixed(0));
     renderApStatusTable($('ov-aps'), d.ap_status);
     table($('ov-controllers'), ['Controller','Local IP','Uplink'], d.controllers.map(c=>[c.controller,c.local_ip||'-',c.uplink_healthy?'healthy':'DOWN']));
-    table($('ov-clients'), ['STA','User','Vendor','Device','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.vendor||'-',fmtDevice(u),u.outer_identity||'-',u.ssid||'-',fmtBandChan(u.band,u.channel,u.channel_width_mhz),u.vlan??'-',u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
+    table($('ov-clients'), ['STA','User','Vendor','Device','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner'], d.users.map(u=>[u.mac,u.user||'-',u.vendor||'-',fmtDevice(u),u.outer_identity||'-',u.ssid||'-',fmtBandChan(u.band,u.channel,u.channel_width_mhz),fmtVlan(u.vlan,d.vlan_names||{}),u.ipv4||'-',u.ipv6||'-',u.ap||'-',u.owner||'-']), (i,row)=>gotoSta(row[0]), {sortable:true, defaultSort:1, maxRows: 200});
     status('loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -643,10 +653,12 @@ async function loadClientsView() {
     let data, total;
     if (mode === 'active') {
       const d = await api('/v1/ui/overview' + (q ? '?q=' + encodeURIComponent(q) : ''));
+      vlanNames = d.vlan_names || vlanNames;
       data = d.users || [];
       total = d.clients_total ?? data.length;
     } else {
       const d = await api('/v1/ui/sta-history?range=86400' + (q ? '&q=' + encodeURIComponent(q) : ''));
+      vlanNames = d.vlan_names || vlanNames;
       data = d.stations || [];
       total = data.length;
       if (!data.length && d.telemetry_error && seq === clientsSeq) { $('clients-note').textContent = d.telemetry_error; return; }
@@ -674,7 +686,7 @@ function drawClients(data, total, q) {
     ? ['STA','User','Vendor','Device','Outer identity','SSID','Band / Ch','VLAN','IPv4','IPv6','AP','Owner','Last seen']
     : ['STA','User','Outer identity','Last seen'];
   let rows = active
-    ? data.map(u => [u.mac, u.user||'-', u.vendor||'-', fmtDevice(u), u.outer_identity||'-', u.ssid||'-', fmtBandChan(u.band,u.channel,u.channel_width_mhz), u.vlan??'-', u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
+    ? data.map(u => [u.mac, u.user||'-', u.vendor||'-', fmtDevice(u), u.outer_identity||'-', u.ssid||'-', fmtBandChan(u.band,u.channel,u.channel_width_mhz), fmtVlan(u.vlan), u.ipv4||'-', u.ipv6||'-', u.ap||'-', u.owner||'-', u.last_seen_ms?new Date(u.last_seen_ms).toISOString():'-'])
     : data.map(s => [s.mac, s.user||'-', s.outer_identity||'-', s.last_seen_ms?new Date(s.last_seen_ms).toISOString():'-']);
   const needle = clientsFilter.trim().toLowerCase();
   if (needle && needle.length < 3) rows = rows.filter(r => r.some(c => String(c).toLowerCase().includes(needle)));
@@ -725,7 +737,7 @@ async function renderSta(mac) {
     const tbody = mk('tbody');
     Object.entries({
       mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: fmtBandChan(u.band, u.channel, u.channel_width_mhz),
-      vlan: u.vlan, ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
+      vlan: fmtVlan(u.vlan, d.vlan_names || vlanNames), ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
       assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
       vendor: u.vendor, device_vendor: u.device_vendor,
       device_type: u.device_type, device_model: u.device_model, device_model_name: u.device_model_name,
