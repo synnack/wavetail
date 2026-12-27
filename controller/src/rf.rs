@@ -2100,7 +2100,9 @@ fn all_regulatory_channels(band: &str, country: Option<&str>) -> Vec<u32> {
         "5g" => {
             let mut ch: Vec<u32> = (36..=64).step_by(4).collect();
             ch.extend((100..=144).step_by(4));
-            if region == "FCC" { ch.extend([149, 153, 157, 161, 165]); }
+            if region == "FCC" || region == "ETSI" {
+                ch.extend([149, 153, 157, 161, 165]);
+            }
             ch
         }
         "6g" => {
@@ -2120,9 +2122,10 @@ pub fn valid_channel_number(band: &str, ch: u32) -> bool {
     }
 }
 
-/// Default planning candidates. 5 GHz 100-144 require a 10-minute DFS CAC in
-/// ETSI/FCC and are excluded unless explicitly allowed by AP-group config or a
-/// plan override.
+/// Default planning candidates. All regulatory channels for the region are
+/// returned here; channels_for_ap applies the default ETSI 10-minute CAC
+/// exclusion (channels/blocks overlapping 5600-5650 MHz) unless the AP
+/// explicitly allows them.
 pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
     let region = regulatory_region(country);
     match band {
@@ -2131,11 +2134,7 @@ pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
             "JP" => vec![1, 6, 11, 14],
             _ => vec![1, 5, 9, 13],
         },
-        "5g" => {
-            let mut ch: Vec<u32> = (36..=64).step_by(4).collect();
-            if region == "FCC" { ch.extend([149, 153, 157, 161, 165]); }
-            ch
-        }
+        "5g" => all_regulatory_channels("5g", country),
         "6g" => all_regulatory_channels("6g", country),
         _ => Vec::new(),
     }
@@ -2210,8 +2209,21 @@ fn channel_block_start(band: &str, ch: u32, width: u32) -> Option<u32> {
     }
 }
 
+fn is_10min_cac_channel(ap: &ApRfInput, ch: u32, width: u32) -> bool {
+    if ap.band != "5g" || regulatory_region(ap.country.as_deref()) != "ETSI" {
+        return false;
+    }
+    let Some((low, high)) = channel_occupancy_mhz("5g", ch, width, ap.country.as_deref()) else {
+        return false;
+    };
+    // ETSI weather-radar sub-band: nominal channel bandwidth partly within
+    // 5600-5650 MHz requires a 10-minute CAC; other DFS channels are 60 s.
+    high > 5600.0 && low < 5650.0
+}
+
 fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Vec<u32>>>) -> Vec<u32> {
     let width = channel_width_mhz(ap);
+    let explicit = override_channels.and_then(|m| m.get(&ap.band)).is_some() || !ap.allowed_channels.is_empty();
     let mut base: Vec<u32> = if let Some(list) = override_channels.and_then(|m| m.get(&ap.band)) {
         list.clone()
     } else if !ap.allowed_channels.is_empty() {
@@ -2221,7 +2233,12 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
     };
     base.retain(|ch| valid_channel_number(&ap.band, *ch));
     base.sort_unstable(); base.dedup();
-    if width <= 20 { return base; }
+    if width <= 20 {
+        if !explicit {
+            base.retain(|ch| !is_10min_cac_channel(ap, *ch, width));
+        }
+        return base;
+    }
     if ap.band == "5g" || ap.band == "6g" {
         // Collapse channels into their width-sized block (36/40/44/48 are one
         // HE80 block), and recommend the lowest allowed primary in each block.
@@ -2234,7 +2251,11 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
                 }
             }
         }
-        return blocks.into_values().collect();
+        let mut out: Vec<u32> = blocks.into_values().collect();
+        if !explicit {
+            out.retain(|ch| !is_10min_cac_channel(ap, *ch, width));
+        }
+        return out;
     }
     if ap.band == "2g" {
         // Collapse primaries that map to the same 40 MHz occupancy block
@@ -2869,14 +2890,24 @@ mod tests {
         assert_eq!(channels_for_band("2g", Some("NL")), vec![1, 5, 9, 13]);
         assert_eq!(channels_for_band("2g", Some("US")), vec![1, 6, 11]);
         assert!(channels_for_band("5g", Some("NL")).contains(&36));
-        assert!(!channels_for_band("5g", Some("NL")).contains(&149));
-        assert!(!channels_for_band("5g", Some("NL")).contains(&100), "default must exclude 10-minute CAC channels");
+        assert!(channels_for_band("5g", Some("NL")).contains(&100));
+        assert!(channels_for_band("5g", Some("NL")).contains(&149));
+        assert!(channels_for_band("5g", Some("NL")).contains(&165));
         assert!(channels_for_band("5g", Some("US")).contains(&149));
         let ap80 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
             band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()), allowed_channels: vec![] };
+        // ETSI NL: 80 MHz blocks are 36-48, 52-64, 100-112, 132-144 and
+        // 149-161. The 116-128 block overlaps 5600-5650 (10-minute CAC) and
+        // is excluded by default; 52/100/132 need only the 60 s CAC.
         let cand = channels_for_ap(&ap80, None);
-        assert_eq!(cand, vec![36, 52]);
+        assert_eq!(cand, vec![36, 52, 100, 132, 149]);
+        let ap20 = ApRfInput { htmode: Some("HE20".into()), ..ap80.clone() };
+        let cand20 = channels_for_ap(&ap20, None);
+        assert!(cand20.contains(&116) && cand20.contains(&132) && cand20.contains(&149));
+        assert!(!cand20.contains(&120) && !cand20.contains(&124) && !cand20.contains(&128));
+        let ap80_10min = ApRfInput { allowed_channels: vec![116, 120, 124, 128], ..ap80.clone() };
+        assert_eq!(channels_for_ap(&ap80_10min, None), vec![116]);
         assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 36).is_ok());
         assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 40).is_ok());
         assert!(validate_channel_for_width("5g", Some("HE80"), Some("NL"), 100).is_ok());
