@@ -1400,6 +1400,25 @@ fn wall_loss_db(wall: &Wall, fp: &Floorplan, profiles: &HashMap<String, WallProf
     fp.default_wall_attenuation_db.max(0.0)
 }
 
+/// Total wall attenuation (dB) along a straight path between two points on
+/// the same floor, using the floorplan wall geometry and material profiles.
+pub fn path_wall_loss_db(
+    fp: &Floorplan,
+    profiles: &HashMap<String, WallProfile>,
+    materials: &HashMap<String, Material>,
+    from: Point2,
+    to: Point2,
+    freq_hz: f64,
+) -> f64 {
+    let mut loss = 0.0;
+    for w in &fp.walls {
+        if segment_intersect(from, to, w.start, w.end) {
+            loss += wall_loss_db(w, fp, profiles, materials, freq_hz);
+        }
+    }
+    loss.max(0.0)
+}
+
 fn facing_penalty(azimuth_deg: Option<f64>, elevation_deg: Option<f64>, dx: f64, dy: f64, dz: f64) -> f64 {
     let Some(az) = azimuth_deg else { return 0.0; };
     let elev = elevation_deg.unwrap_or(-90.0);

@@ -66,6 +66,13 @@ pub struct Fix {
     pub radius_m: f64,
     /// Anchors used, strongest last.
     pub anchors: Vec<String>,
+    /// Wall-aware uncertainty region on the floorplan, as closed polygons
+    /// (outer boundaries and holes). Empty for legacy circle-only fixes.
+    #[serde(default)]
+    pub region: Vec<Vec<[f64; 2]>>,
+    /// True when the fix/region used wall attenuation from the floorplan.
+    #[serde(default)]
+    pub wall_aware: bool,
 }
 
 /// An anchor BSS: position + EIRP (dBm).
@@ -223,6 +230,224 @@ pub fn laterate(
         y,
         radius_m: radius.min(40.0),
         anchors: pts.into_iter().map(|p| p.3).collect(),
+        region: Vec::new(),
+        wall_aware: false,
+    })
+}
+
+/// Wall-aware grid localization over the floorplan.
+///
+/// For each candidate grid cell on a floor, predict RSSI from every observed
+/// anchor using free-space path loss plus wall attenuation along the straight
+/// AP→cell segment. The likelihood is compared with the measured RCPI; cells
+/// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
+/// uncertainty region constrained by the floorplan walls.
+pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
+    if obs.is_empty() {
+        return None;
+    }
+    let anchors = anchor_table(store, at);
+    if anchors.is_empty() {
+        return None;
+    }
+    let floors = crate::rf::load_floorplans(store, at);
+    if floors.is_empty() {
+        return None;
+    }
+    let profiles = crate::rf::load_wall_profiles(store, at);
+    let materials = crate::rf::load_materials(store, at);
+    let mut freq_by_bssid: HashMap<String, f64> = HashMap::new();
+    for (_ap, bsses) in crate::neighbor::all_ap_bss(store, at) {
+        for b in bsses {
+            if let Some(freq) = crate::rf::band_frequency_hz(crate::neighbor::op_class_band(b.op_class)) {
+                freq_by_bssid.insert(b.bssid.to_ascii_lowercase(), freq);
+            }
+        }
+    }
+    struct Measured<'a> {
+        bssid: &'a str,
+        floor: &'a str,
+        ax: f64,
+        ay: f64,
+        eirp: f64,
+        freq_hz: f64,
+        rssi_dbm: f64,
+    }
+    let mut measured = Vec::new();
+    for o in obs {
+        if o.rcpi == 0 {
+            continue;
+        }
+        let key = o.bssid.to_ascii_lowercase();
+        let Some((floor, ax, ay, eirp)) = anchors.get(&key) else { continue };
+        let freq_hz = freq_by_bssid
+            .get(&key)
+            .copied()
+            .unwrap_or(5_500_000_000.0);
+        measured.push(Measured {
+            bssid: &o.bssid,
+            floor: floor.as_str(),
+            ax: *ax,
+            ay: *ay,
+            eirp: *eirp,
+            freq_hz,
+            rssi_dbm: rcpi_to_dbm(o.rcpi),
+        });
+    }
+    if measured.is_empty() {
+        return None;
+    }
+
+    const STEP_M: f64 = 0.5;
+    const SIGMA_DB: f64 = 6.0;
+    const DELTA_CHI2: f64 = 2.30; // ~1 sigma, 2D position (68%)
+    let pl_1m = |freq_hz: f64| 20.0 * (freq_hz / 1e6).log10() - 27.55;
+
+    struct Grid {
+        fp_index: usize,
+        cols: usize,
+        rows: usize,
+        chi2: Vec<f64>,
+        best: f64,
+    }
+    let mut best_grid: Option<Grid> = None;
+    for (fi, fp) in floors.iter().enumerate() {
+        let on_floor: Vec<&Measured> = measured.iter().filter(|m| m.floor == fp.floor).collect();
+        if on_floor.is_empty() {
+            continue;
+        }
+        let cols = (fp.width_m / STEP_M).ceil().max(1.0) as usize;
+        let rows = (fp.height_m / STEP_M).ceil().max(1.0) as usize;
+        let mut chi2 = vec![0.0_f64; cols * rows];
+        let mut best = f64::INFINITY;
+        for r in 0..rows {
+            let y = (r as f64 + 0.5) * STEP_M;
+            for c in 0..cols {
+                let x = (c as f64 + 0.5) * STEP_M;
+                let mut sum = 0.0_f64;
+                for m in &on_floor {
+                    let d = ((x - m.ax).powi(2) + (y - m.ay).powi(2)).sqrt().max(0.25);
+                    let wall_db = crate::rf::path_wall_loss_db(
+                        fp,
+                        &profiles,
+                        &materials,
+                        crate::rf::Point2 { x: m.ax, y: m.ay },
+                        crate::rf::Point2 { x, y },
+                        m.freq_hz,
+                    );
+                    let predicted = m.eirp - (pl_1m(m.freq_hz) + 10.0 * PATH_LOSS_EXPONENT * d.log10()) - wall_db;
+                    let diff = (predicted - m.rssi_dbm) / SIGMA_DB;
+                    sum += diff * diff;
+                }
+                let idx = r * cols + c;
+                chi2[idx] = sum;
+                if sum < best {
+                    best = sum;
+                }
+            }
+        }
+        let replace = best_grid.as_ref().map(|g| best < g.best).unwrap_or(true);
+        if replace {
+            best_grid = Some(Grid { fp_index: fi, cols, rows, chi2, best });
+        }
+    }
+    let grid = best_grid?;
+    let fp = &floors[grid.fp_index];
+    let threshold = grid.best + DELTA_CHI2;
+    let mut mask = vec![false; grid.cols * grid.rows];
+    let mut weight_sum = 0.0_f64;
+    let mut wx = 0.0_f64;
+    let mut wy = 0.0_f64;
+    for r in 0..grid.rows {
+        let y = (r as f64 + 0.5) * STEP_M;
+        for c in 0..grid.cols {
+            let idx = r * grid.cols + c;
+            if grid.chi2[idx] <= threshold {
+                mask[idx] = true;
+                let x = (c as f64 + 0.5) * STEP_M;
+                let w = (-0.5 * (grid.chi2[idx] - grid.best)).exp();
+                weight_sum += w;
+                wx += x * w;
+                wy += y * w;
+            }
+        }
+    }
+    if weight_sum <= 0.0 {
+        return None;
+    }
+    let x = wx / weight_sum;
+    let y = wy / weight_sum;
+    // Trace boundary loops of the filled-cell mask (integer grid corners).
+    let mut edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    let filled = |c: isize, r: isize| -> bool {
+        if c < 0 || r < 0 || c >= grid.cols as isize || r >= grid.rows as isize {
+            return false;
+        }
+        mask[r as usize * grid.cols + c as usize]
+    };
+    for r in 0..grid.rows {
+        for c in 0..grid.cols {
+            if !mask[r * grid.cols + c] {
+                continue;
+            }
+            let (ci, ri) = (c as isize, r as isize);
+            let mut add = |a: (usize, usize), b: (usize, usize)| {
+                edges.entry(a).or_default().push(b);
+            };
+            if !filled(ci, ri - 1) { add((c, r), (c + 1, r)); }
+            if !filled(ci + 1, ri) { add((c + 1, r), (c + 1, r + 1)); }
+            if !filled(ci, ri + 1) { add((c + 1, r + 1), (c, r + 1)); }
+            if !filled(ci - 1, ri) { add((c, r + 1), (c, r)); }
+        }
+    }
+    let mut region: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut max_r = 0.0_f64;
+    while let Some((&start, _)) = edges.iter().find(|(_, v)| !v.is_empty()) {
+        let mut loop_pts: Vec<(usize, usize)> = Vec::new();
+        let mut cur = start;
+        for _ in 0..100_000 {
+            loop_pts.push(cur);
+            let Some(nexts) = edges.get_mut(&cur) else { break };
+            let Some(next) = nexts.pop() else { break };
+            if next == start {
+                break;
+            }
+            cur = next;
+        }
+        if loop_pts.len() < 3 {
+            continue;
+        }
+        // Drop collinear interior points to keep the payload small.
+        let mut simplified: Vec<[f64; 2]> = Vec::new();
+        let n = loop_pts.len();
+        for i in 0..n {
+            let prev = loop_pts[(i + n - 1) % n];
+            let curp = loop_pts[i];
+            let next = loop_pts[(i + 1) % n];
+            let cross = (curp.0 as isize - prev.0 as isize) * (next.1 as isize - curp.1 as isize)
+                - (curp.1 as isize - prev.1 as isize) * (next.0 as isize - curp.0 as isize);
+            if cross != 0 {
+                simplified.push([curp.0 as f64 * STEP_M, curp.1 as f64 * STEP_M]);
+            }
+        }
+        if simplified.len() >= 3 {
+            for p in &simplified {
+                let d = ((p[0] - x).powi(2) + (p[1] - y).powi(2)).sqrt();
+                if d > max_r {
+                    max_r = d;
+                }
+            }
+            region.push(simplified);
+        }
+    }
+    Some(Fix {
+        floor: fp.floor.clone(),
+        x,
+        y,
+        radius_m: max_r.clamp(1.0, 40.0),
+        anchors: measured.iter().map(|m| m.bssid.to_string()).collect(),
+        region,
+        wall_aware: true,
     })
 }
 
@@ -346,6 +571,47 @@ mod tests {
         assert!(fix.radius_m < 12.0, "radius {}", fix.radius_m);
         assert_eq!(fix.floor, "1");
         assert_eq!(fix.anchors.len(), 3);
+    }
+
+    #[test]
+    fn wall_aware_region_does_not_cross_attenuating_wall() {
+        use crate::rf::{ApPlacement, Floorplan, Point2, Wall};
+        let store = StateStore::new("t");
+        let fp = Floorplan {
+            floor: "0".into(), site: String::new(), holes: vec![], name: "Lab".into(),
+            width_m: 12.0, height_m: 12.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "test".into(), scale_confidence: 1.0,
+            walls: vec![Wall {
+                id: "w1".into(),
+                start: Point2 { x: 5.0, y: 0.0 },
+                end: Point2 { x: 5.0, y: 12.0 },
+                profile: Some("concrete".into()),
+                attenuation_db: None,
+            }],
+            ap_placements: vec![ApPlacement {
+                ap: "ap1".into(), x: 1.0, y: 1.0, height_m: 3.0,
+                facing_deg: None, azimuth_deg: None, elevation_deg: Some(-90.0),
+                tx_power_dbm: Some(20.0), antenna_gain_dbi: Some(3.0),
+            }],
+            default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        crate::neighbor::set_ap_bss(&store, "ap1", &[crate::neighbor::BssEntry {
+            iface: "w2v102".into(), bssid: "02:00:00:00:00:01".into(),
+            ssid: "net".into(), op_class: 83, channel: 1,
+        }]);
+        // Client at (3, 5): 4.47 m from the AP, on the AP side of the wall.
+        let d = ((3.0_f64 - 1.0).powi(2) + (5.0_f64 - 1.0).powi(2)).sqrt();
+        let pl1m = 20.0 * (2437.0_f64).log10() - 27.55;
+        let rx = 23.0 - (pl1m + 30.0 * d.log10());
+        let rcpi = ((rx + 110.0) * 2.0).round() as u32;
+        let obs = vec![Observation { bssid: "02:00:00:00:00:01".into(), rcpi }];
+        let fix = localize(&store, &obs, crate::now_ms()).expect("wall-aware fix");
+        assert!(fix.wall_aware);
+        assert!(!fix.region.is_empty(), "region polygons required");
+        let max_x = fix.region.iter().flatten().map(|p| p[0]).fold(0.0_f64, f64::max);
+        assert!(max_x <= 5.5, "region must not extend behind concrete wall: max_x={max_x}");
     }
 
     #[test]

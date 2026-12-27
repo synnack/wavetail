@@ -1715,12 +1715,26 @@ function drawFloor(fp) {
     if (locateFix && locateFix.floor === fp.floor) {
       const r = Math.max(8, locateFix.radius_m * scale);
       ctx.fillStyle = 'rgba(198,40,40,0.18)';
-      ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.fill();
-      ctx.strokeStyle = '#c62828'; ctx.lineWidth = 2; ctx.setLineDash([6,4]);
-      ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.stroke();
-      ctx.setLineDash([]);
+      ctx.strokeStyle = '#c62828';
+      ctx.lineWidth = 2;
+      if (locateFix.region && locateFix.region.length) {
+        ctx.beginPath();
+        for (const poly of locateFix.region) {
+          if (!poly || poly.length < 3) continue;
+          ctx.moveTo(tx(poly[0][0]), ty(poly[0][1]));
+          for (let i = 1; i < poly.length; i++) ctx.lineTo(tx(poly[i][0]), ty(poly[i][1]));
+          ctx.closePath();
+        }
+        ctx.fill('evenodd');
+        ctx.stroke();
+      } else {
+        ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.fill();
+        ctx.setLineDash([6,4]);
+        ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),r,0,Math.PI*2); ctx.stroke();
+        ctx.setLineDash([]);
+      }
       ctx.fillStyle = '#c62828'; ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),5,0,Math.PI*2); ctx.fill();
-      const lbl = (locateFix.mac || 'client') + ' ±' + locateFix.radius_m.toFixed(1) + ' m';
+      const lbl = (locateFix.mac || 'client') + (locateFix.region ? ' (wall-aware)' : ' ±' + locateFix.radius_m.toFixed(1) + ' m');
       ctx.font = '600 13px sans-serif';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
       ctx.fillStyle = '#102a43'; ctx.fillText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
@@ -2106,7 +2120,7 @@ async function locateStaPoll() {
   try {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
     if (r.fix && r.fix.floor) {
-      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m, coarse: !!r.coarse };
+      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m, coarse: !!r.coarse, region: r.fix.region || null, wall_aware: !!r.fix.wall_aware };
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
       const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';

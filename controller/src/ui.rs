@@ -913,7 +913,8 @@ async fn route_ui_mode(
             let now = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, now);
             let anchors = crate::locate::anchor_table(store, now);
-            let mut fix = crate::locate::laterate(&obs, &anchors);
+            let mut fix = crate::locate::localize(store, &obs, now)
+                .or_else(|| crate::locate::laterate(&obs, &anchors));
             let mut coarse = false;
             if fix.is_none() {
                 // Clients without 11k support never produce beacon reports.
@@ -965,6 +966,8 @@ async fn route_ui_mode(
                                 y: p.y,
                                 radius_m,
                                 anchors: vec![ap.clone()],
+                                region: Vec::new(),
+                                wall_aware: false,
                             });
                             coarse = true;
                         }

@@ -2437,7 +2437,8 @@ async fn route_read(
             let at = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, at);
             let anchors = crate::locate::anchor_table(store, at);
-            let fix = crate::locate::laterate(&obs, &anchors);
+            let fix = crate::locate::localize(store, &obs, at)
+                .or_else(|| crate::locate::laterate(&obs, &anchors));
             let map_svg = fix.as_ref().and_then(|f| locate_map_svg(store, f, at));
             response(
                 "200 OK",

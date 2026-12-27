@@ -130,6 +130,7 @@ eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:20, coarse:true}
 if (!src.includes("locateFocusFloor")) throw new Error("locateFocusFloor routing missing");
 if (!src.includes("serving AP location")) throw new Error("coarse locate fallback missing");
 if (!src.includes("goto('/floorplan/' + encodeURIComponent(r.fix.floor))")) throw new Error("locate auto-floorplan navigation missing");
+if (!src.includes("locateFix.region")) throw new Error("wall-aware locate region drawing missing");
 console.log("locateNoteText tests OK");
 '
 echo "== UI chart gap-splitting (pathWithGaps) =="
