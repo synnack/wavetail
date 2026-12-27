@@ -34,7 +34,7 @@ kill_iface_wpa() {
 wait_iface_wpa_gone() {
     iface="$1"
     attempts=0
-    while [ "$attempts" -lt 50 ]; do
+    while [ "$attempts" -lt 10 ]; do
         found=0
         for proc_dir in /proc/[0-9]*; do
             [ -r "$proc_dir/cmdline" ] || continue
@@ -44,7 +44,7 @@ wait_iface_wpa_gone() {
             esac
         done
         [ "$found" = "0" ] && return 0
-        sleep 0.1
+        sleep 1
         attempts=$((attempts + 1))
     done
     return 1
@@ -94,11 +94,11 @@ wait_assoc() {
     iface="$1"
     bssid="$2"
     attempts=0
-    while [ "$attempts" -lt 250 ]; do
+    while [ "$attempts" -lt 25 ]; do
         if iw dev "$iface" link 2>/dev/null | grep -Fq "$bssid"; then
             return 0
         fi
-        sleep 0.1
+        sleep 1
         attempts=$((attempts + 1))
     done
     return 1
