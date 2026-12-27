@@ -12,6 +12,7 @@ use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 const C0: f64 = 299_792_458.0;
 const EPS0: f64 = 8.854_187_8128e-12;
@@ -2081,11 +2082,141 @@ pub fn build_wave_grid(
     })
 }
 
+#[derive(Debug, Clone)]
+struct RegRule {
+    start_mhz: f64,
+    end_mhz: f64,
+    max_bw_mhz: f64,
+    max_eirp_dbm: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CountryReg {
+    region: String,
+    rules: Vec<RegRule>,
+}
+
+struct RegDb {
+    countries: HashMap<String, CountryReg>,
+}
+
+fn parse_reg_rule(line: &str) -> Option<RegRule> {
+    let inner = line.strip_prefix('(')?;
+    let (band, rest) = inner.split_once("), (")?;
+    let (power, _flags) = rest.split_once(')')?;
+    let parts: Vec<&str> = band.split_whitespace().collect();
+    if parts.len() != 5 || parts[1] != "-" || parts[3] != "@" {
+        return None;
+    }
+    let start_mhz = parts[0].parse::<f64>().ok()?;
+    let end_mhz = parts[2].parse::<f64>().ok()?;
+    let max_bw_mhz = parts[4].parse::<f64>().ok()?;
+    let p = power.trim();
+    let max_eirp_dbm = if let Some(mw) = p.strip_suffix("mW") {
+        let mw = mw.trim().parse::<f64>().ok()?;
+        if mw <= 0.0 { 0.0 } else { (10.0 * mw.log10()).floor() }
+    } else {
+        p.parse::<f64>().ok()?.floor()
+    };
+    Some(RegRule { start_mhz, end_mhz, max_bw_mhz, max_eirp_dbm })
+}
+
+fn parse_regdb(text: &str) -> RegDb {
+    let mut countries: HashMap<String, CountryReg> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("country ") {
+            let Some((code, region)) = rest.split_once(':') else {
+                current = None;
+                continue;
+            };
+            let code = code.trim().to_ascii_uppercase();
+            if code == "00" || code.len() == 2 {
+                countries.insert(code.clone(), CountryReg {
+                    region: region.trim().to_string(),
+                    rules: Vec::new(),
+                });
+                current = Some(code);
+            } else {
+                current = None;
+            }
+            continue;
+        }
+        let Some(code) = &current else { continue; };
+        if !s.starts_with('(') {
+            continue;
+        }
+        if let Some(rule) = parse_reg_rule(s) {
+            if let Some(country) = countries.get_mut(code) {
+                country.rules.push(rule);
+            }
+        }
+    }
+    RegDb { countries }
+}
+
+fn regdb() -> &'static RegDb {
+    static DB: OnceLock<RegDb> = OnceLock::new();
+    DB.get_or_init(|| parse_regdb(include_str!("regdb/db.txt")))
+}
+
+fn country_reg(country: Option<&str>) -> &'static CountryReg {
+    let db = regdb();
+    let code = country.unwrap_or("").trim().to_ascii_uppercase();
+    if let Some(reg) = db.countries.get(&code) {
+        return reg;
+    }
+    if let Some(reg) = db.countries.get("00") {
+        return reg;
+    }
+    static EMPTY: OnceLock<CountryReg> = OnceLock::new();
+    EMPTY.get_or_init(CountryReg::default)
+}
+
+fn reg_rule_for_center(country: Option<&str>, center_mhz: f64, width: u32) -> Option<&'static RegRule> {
+    let mut best: Option<&'static RegRule> = None;
+    for rule in &country_reg(country).rules {
+        if center_mhz >= rule.start_mhz
+            && center_mhz <= rule.end_mhz
+            && rule.max_bw_mhz + 0.5 >= width as f64
+        {
+            if best.map_or(true, |b| rule.max_eirp_dbm < b.max_eirp_dbm) {
+                best = Some(rule);
+            }
+        }
+    }
+    best
+}
+
+pub fn max_eirp_dbm(band: &str, ch: u32, width: u32, country: Option<&str>) -> Option<f64> {
+    let (low, high) = channel_occupancy_mhz(band, ch, width, country)?;
+    let center = (low + high) / 2.0;
+    reg_rule_for_center(country, center, width).map(|r| r.max_eirp_dbm)
+}
+
 fn regulatory_region(country: Option<&str>) -> &'static str {
-    match country.unwrap_or("").trim().to_ascii_uppercase().as_str() {
-        "US" | "CA" | "MX" | "PR" => "FCC",
-        "JP" => "JP",
-        _ => "ETSI",
+    let region = &country_reg(country).region;
+    if region.contains("FCC") {
+        "FCC"
+    } else if region.contains("JP") {
+        "JP"
+    } else {
+        "ETSI"
+    }
+}
+
+fn standard_channels(band: &str) -> Vec<u32> {
+    match band {
+        "5g" => vec![
+            36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128,
+            132, 136, 140, 144, 149, 153, 157, 161, 165,
+        ],
+        "6g" => (1..=233).step_by(4).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -2097,18 +2228,14 @@ fn all_regulatory_channels(band: &str, country: Option<&str>) -> Vec<u32> {
             "JP" => (1..=14).collect(),
             _ => (1..=13).collect(),
         },
-        "5g" => {
-            let mut ch: Vec<u32> = (36..=64).step_by(4).collect();
-            ch.extend((100..=144).step_by(4));
-            if region == "FCC" || region == "ETSI" {
-                ch.extend([149, 153, 157, 161, 165]);
-            }
-            ch
-        }
-        "6g" => {
-            let max = if region == "FCC" { 233 } else { 93 };
-            (1..=max).step_by(4).collect()
-        }
+        "5g" | "6g" => standard_channels(band)
+            .into_iter()
+            .filter(|&ch| {
+                channel_freq_mhz(band, ch)
+                    .and_then(|f| reg_rule_for_center(country, f, 20))
+                    .is_some()
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -2174,7 +2301,9 @@ pub fn validate_channel_for_width(
     } else {
         htmode_width_mhz(htmode)
     };
-    if channel_occupancy_mhz(band, ch, width, country).is_none() {
+    if channel_occupancy_mhz(band, ch, width, country).is_none()
+        || max_eirp_dbm(band, ch, width, country).is_none()
+    {
         return Err(format!("channel {ch} cannot be used with {width} MHz on band {band}"));
     }
     Ok(())
@@ -2209,6 +2338,12 @@ fn channel_block_start(band: &str, ch: u32, width: u32) -> Option<u32> {
     }
 }
 
+fn max_tx_power_dbm(ap: &ApRfInput, ch: u32) -> Option<f64> {
+    let width = channel_width_mhz(ap);
+    max_eirp_dbm(&ap.band, ch, width, ap.country.as_deref())
+        .map(|eirp| (eirp - ap.antenna_gain_dbi).clamp(0.0, 33.0))
+}
+
 fn is_10min_cac_channel(ap: &ApRfInput, ch: u32, width: u32) -> bool {
     if ap.band != "5g" || regulatory_region(ap.country.as_deref()) != "ETSI" {
         return false;
@@ -2233,6 +2368,7 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
     };
     base.retain(|ch| valid_channel_number(&ap.band, *ch));
     base.sort_unstable(); base.dedup();
+    base.retain(|ch| max_eirp_dbm(&ap.band, *ch, width, ap.country.as_deref()).is_some());
     if width <= 20 {
         if !explicit {
             base.retain(|ch| !is_10min_cac_channel(ap, *ch, width));
@@ -2245,7 +2381,7 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
         let mut blocks: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
         for ch in base {
             if let Some(start) = channel_block_start(&ap.band, ch, width) {
-                if channel_occupancy_mhz(&ap.band, start, width, ap.country.as_deref()).is_some() {
+                if max_eirp_dbm(&ap.band, start, width, ap.country.as_deref()).is_some() {
                     let entry = blocks.entry(start).or_insert(ch);
                     if ch < *entry { *entry = ch; }
                 }
@@ -2264,6 +2400,9 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
         let mut blocks: std::collections::BTreeMap<(i64, i64), u32> = std::collections::BTreeMap::new();
         for ch in base {
             if let Some((low, high)) = channel_occupancy_mhz("2g", ch, 40, ap.country.as_deref()) {
+                if max_eirp_dbm("2g", ch, 40, ap.country.as_deref()).is_none() {
+                    continue;
+                }
                 let key = ((low * 10.0).round() as i64, (high * 10.0).round() as i64);
                 blocks.entry(key).and_modify(|e| { if ch < *e { *e = ch; } }).or_insert(ch);
             }
@@ -2709,9 +2848,22 @@ pub fn plan_channels_and_power_with_override(
         for _round in 0..2 {
             for &idx in &band_aps {
                 let old = sim_aps[idx].tx_power_dbm;
+                let max_tx = sim_aps[idx].channel
+                    .and_then(|ch| max_tx_power_dbm(&sim_aps[idx], ch))
+                    .unwrap_or(20.0);
+                let mut steps: Vec<f64> = power_steps.iter().copied()
+                    .filter(|p| *p <= max_tx + 1e-6)
+                    .collect();
+                if max_tx > 0.0 && !steps.iter().any(|p| (p - max_tx).abs() < 0.01) {
+                    steps.push(max_tx);
+                }
+                if steps.is_empty() {
+                    steps.push(max_tx.max(0.0));
+                }
+                steps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let mut best_power = old;
                 let mut best_score = f64::INFINITY;
-                for &p in &power_steps {
+                for &p in &steps {
                     sim_aps[idx].tx_power_dbm = p;
                     let mut score = p * 0.05;
                     for fp in floorplans {
@@ -2740,7 +2892,10 @@ pub fn plan_channels_and_power_with_override(
         if sim_aps[idx].band != "2g" { continue; }
         let ap_name = sim_aps[idx].ap.clone();
         if let Some(i5) = sim_aps.iter().position(|a| a.ap == ap_name && a.band == "5g") {
-            let max_2g = (sim_aps[i5].tx_power_dbm - 5.0).max(5.0);
+            let max_2g_tx = sim_aps[idx].channel
+                .and_then(|ch| max_tx_power_dbm(&sim_aps[idx], ch))
+                .unwrap_or(20.0);
+            let max_2g = (sim_aps[i5].tx_power_dbm - 5.0).max(5.0).min(max_2g_tx);
             if sim_aps[idx].tx_power_dbm > max_2g {
                 sim_aps[idx].tx_power_dbm = max_2g;
             }
@@ -2883,6 +3038,41 @@ mod tests {
             let r = wall_response(&profs["low_e_glazing"], &mats, f);
             assert!(r.reflectance > 0.5 && r.attenuation_db > 5.0, "low-e response implausible at {f}: {r:?}");
         }
+    }
+
+    #[test]
+    fn regulatory_eirp_limits_are_enforced() {
+        assert_eq!(max_eirp_dbm("2g", 1, 40, Some("NL")), Some(20.0));
+        assert_eq!(max_eirp_dbm("5g", 36, 80, Some("NL")), Some(23.0));
+        assert_eq!(max_eirp_dbm("5g", 52, 80, Some("NL")), Some(20.0));
+        assert_eq!(max_eirp_dbm("5g", 100, 80, Some("NL")), Some(26.0));
+        assert_eq!(max_eirp_dbm("5g", 132, 80, Some("NL")), Some(26.0));
+        assert_eq!(max_eirp_dbm("5g", 149, 80, Some("NL")), Some(13.0));
+        assert_eq!(max_eirp_dbm("5g", 149, 80, Some("US")), Some(30.0));
+        assert_eq!(max_eirp_dbm("6g", 1, 320, Some("NL")), Some(23.0));
+
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 20.0, height_m: 10.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0) };
+        let mk = |ap: &str, band: &str, htmode: &str, ch: u32| ApRfInput {
+            ap: ap.into(), floor: "1".into(), x: 10.0, y: 5.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
+            antenna_gain_dbi: 3.0, band: band.into(), channel: None,
+            htmode: Some(htmode.into()), country: Some("NL".into()),
+            allowed_channels: vec![ch],
+        };
+        // 5725-5875 MHz is 13 dBm EIRP in NL -> max 10 dBm TX with 3 dBi gain.
+        let plan5 = plan_channels_and_power(&[fp.clone()], &profs, &mats, &[mk("a", "5g", "HE80", 149)], 4.0, -67.0).unwrap();
+        let c5 = plan5.changes.iter().find(|c| c.band == "5g").unwrap();
+        assert!(c5.recommended_txpower_dbm <= 10.0 + 1e-6, "{c5:?}");
+        // 2.4 GHz is 20 dBm EIRP in NL -> max 17 dBm TX.
+        let plan2 = plan_channels_and_power(&[fp], &profs, &mats, &[mk("a", "2g", "HE20", 1)], 4.0, -67.0).unwrap();
+        let c2 = plan2.changes.iter().find(|c| c.band == "2g").unwrap();
+        assert!(c2.recommended_txpower_dbm <= 17.0 + 1e-6, "{c2:?}");
     }
 
     #[test]
