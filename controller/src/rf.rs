@@ -2480,6 +2480,109 @@ fn ap_is_neighbor(a: &ApRfInput, b: &ApRfInput, z_map: &HashMap<String, f64>) ->
     }
 }
 
+fn channel_pair_penalty(
+    ap: &ApRfInput, ch: u32, other: &ApRfInput, och: u32, floor_z: &HashMap<String, f64>,
+) -> f64 {
+    let width = channel_width_mhz(ap);
+    let ow = channel_width_mhz(other);
+    let ov = channel_overlap_mhz(
+        &ap.band, ch, width, ap.country.as_deref(),
+        och, ow, other.country.as_deref(),
+    );
+    if ov <= 0.0 {
+        return 0.0;
+    }
+    let dx = ap.x - other.x;
+    let dy = ap.y - other.y;
+    let dz = floor_z.get(&ap.floor).copied().unwrap_or(0.0)
+        - floor_z.get(&other.floor).copied().unwrap_or(0.0);
+    let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+    let min_width = width.min(ow) as f64;
+    let full_overlap = ov + 0.5 >= min_width;
+    // One frame interfering with one frame (full overlap) is one contention
+    // domain; a partial overlap makes one frame interfere with two frames
+    // (both 20 MHz halves of the offset channels), so penalize it 2x over
+    // same-channel reuse.
+    let overlap_factor = if full_overlap { 1.0 } else { 2.0 };
+    if ap_is_neighbor(ap, other, floor_z) {
+        overlap_factor * (2_000.0 + 1_000.0 / d)
+    } else {
+        overlap_factor * 50.0 / d
+    }
+}
+
+const CHANNEL_CHANGE_PREFERENCE: f64 = 0.25;
+
+fn assign_channels_for_band(
+    band_aps: &[usize],
+    sim_aps: &[ApRfInput],
+    before_plan: &[ApRfInput],
+    floor_z: &HashMap<String, f64>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
+    host_positions: &HashMap<String, (String, f64, f64, f64)>,
+    override_channels: Option<&HashMap<String, Vec<u32>>>,
+    prefer_current: bool,
+) -> Vec<Option<u32>> {
+    let mut assigned = vec![None; band_aps.len()];
+    for pos in 0..band_aps.len() {
+        let idx = band_aps[pos];
+        let ap = &sim_aps[idx];
+        let channels = channels_for_ap(ap, override_channels);
+        if channels.is_empty() { continue; }
+        let width = channel_width_mhz(ap);
+        let mut best_ch = channels[0];
+        let mut best_score = f64::INFINITY;
+        for &ch in &channels {
+            let mut score = 0.0;
+            for prev_pos in 0..pos {
+                if let Some(och) = assigned[prev_pos] {
+                    let pidx = band_aps[prev_pos];
+                    score += channel_pair_penalty(ap, ch, &sim_aps[pidx], och, floor_z);
+                }
+            }
+            let (hist_penalty, _, _) = channel_history_penalty(
+                history, ap, host_positions, &ap.band, ch, width, ap.country.as_deref());
+            score += hist_penalty;
+            if prefer_current && before_plan[idx].channel == Some(ch) {
+                score -= CHANNEL_CHANGE_PREFERENCE;
+            }
+            if score < best_score { best_score = score; best_ch = ch; }
+        }
+        assigned[pos] = Some(best_ch);
+    }
+    assigned
+}
+
+fn channel_assignment_total_score(
+    assigned: &[Option<u32>],
+    band_aps: &[usize],
+    sim_aps: &[ApRfInput],
+    before_plan: &[ApRfInput],
+    floor_z: &HashMap<String, f64>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
+    host_positions: &HashMap<String, (String, f64, f64, f64)>,
+) -> f64 {
+    let mut total = 0.0;
+    for i in 0..band_aps.len() {
+        let idx = band_aps[i];
+        let Some(ch) = assigned[i] else { continue; };
+        let ap = &sim_aps[idx];
+        let (hist_penalty, _, _) = channel_history_penalty(
+            history, ap, host_positions, &ap.band, ch, channel_width_mhz(ap), ap.country.as_deref());
+        total += hist_penalty;
+        if before_plan[idx].channel != Some(ch) {
+            total += CHANNEL_CHANGE_PREFERENCE;
+        }
+        for j in i + 1..band_aps.len() {
+            if let Some(och) = assigned[j] {
+                let jdx = band_aps[j];
+                total += channel_pair_penalty(ap, ch, &sim_aps[jdx], och, floor_z);
+            }
+        }
+    }
+    total
+}
+
 pub fn plan_channels_and_power(
     floorplans: &[Floorplan],
     profiles: &HashMap<String, WallProfile>,
@@ -2539,50 +2642,22 @@ pub fn plan_channels_and_power_with_override(
         }
         // Greedy channel assignment with regulatory domain and channel-width
         // overlap awareness (36/40/44/48 are one 80 MHz channel, not four).
-        for (pos, &idx) in band_aps.iter().enumerate() {
-            let ap = &sim_aps[idx];
-            let channels = channels_for_ap(ap, override_channels);
-            if channels.is_empty() { continue; }
-            let width = channel_width_mhz(ap);
-            let mut best_ch = channels[0];
-            let mut best_score = f64::INFINITY;
-            for &ch in &channels {
-                let mut score = 0.0;
-                for (prev_pos, &pidx) in band_aps.iter().enumerate() {
-                    if prev_pos >= pos { break; }
-                    let other = &sim_aps[pidx];
-                    if let Some(och) = other.channel {
-                        let ow = channel_width_mhz(other);
-                        let ov = channel_overlap_mhz(
-                            &ap.band, ch, width, ap.country.as_deref(),
-                            och, ow, other.country.as_deref(),
-                        );
-                        if ov > 0.0 {
-                            let dx = ap.x - other.x; let dy = ap.y - other.y;
-                            let dz = floor_z.get(&ap.floor).copied().unwrap_or(0.0)
-                                - floor_z.get(&other.floor).copied().unwrap_or(0.0);
-                            let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
-                            let min_width = width.min(ow) as f64;
-                            let full_overlap = ov + 0.5 >= min_width;
-                            // One frame interfering with one frame (full overlap)
-                            // is one contention domain; a partial overlap makes
-                            // one frame interfere with two frames (both 20 MHz
-                            // halves of the offset channels), so penalize it 2x
-                            // over same-channel reuse.
-                            let overlap_factor = if full_overlap { 1.0 } else { 2.0 };
-                            if ap_is_neighbor(ap, other, &floor_z) {
-                                score += overlap_factor * (2_000.0 + 1_000.0 / d);
-                            } else {
-                                score += overlap_factor * 50.0 / d;
-                            }
-                        }
-                    }
-                }
-                let (hist_penalty, _, _) = channel_history_penalty(&history, ap, &host_positions, &ap.band, ch, width, ap.country.as_deref());
-                score += hist_penalty;
-                if score < best_score { best_score = score; best_ch = ch; }
-            }
-            sim_aps[idx].channel = Some(best_ch);
+        // Run once without current-channel preference (to avoid getting stuck
+        // on a suboptimal channel) and once with a mild preference to keep the
+        // existing channel, then pick the lower total score.
+        let no_pref = assign_channels_for_band(
+            &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
+            override_channels, false);
+        let with_pref = assign_channels_for_band(
+            &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
+            override_channels, true);
+        let no_pref_score = channel_assignment_total_score(
+            &no_pref, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
+        let with_pref_score = channel_assignment_total_score(
+            &with_pref, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
+        let chosen = if with_pref_score <= no_pref_score { with_pref } else { no_pref };
+        for (i, &idx) in band_aps.iter().enumerate() {
+            sim_aps[idx].channel = chosen[i];
         }
         // Coordinate-descent TX power search: raise to fill blind spots, lower
         // to reduce overlap while keeping coverage above threshold.
@@ -2963,7 +3038,7 @@ mod tests {
         // Existing channels must not trap the greedy pass on channel 5: with
         // every AP currently on 5, the planner should still discover the two
         // non-overlapping blocks and reuse one instead of putting all APs on 5.
-        let mut stuck = three;
+        let mut stuck = three.clone();
         for ap in &mut stuck { ap.channel = Some(5); }
         let plan_stuck = plan_channels_and_power(&[fp.clone()], &profs, &mats, &stuck, 4.0, -67.0).unwrap();
         let stuck_channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| ch(&plan_stuck, a)).collect();
@@ -2974,6 +3049,26 @@ mod tests {
             assert!(ov == 0.0 || (ov - 40.0).abs() < 0.1,
                 "stuck plan has partial 20 MHz overlap: {stuck_channels:?}");
         }
+
+        // An already-optimal assignment should be preserved (mild preference
+        // to keep the changeset small). Add a 5 GHz twin so the 2.4 GHz TX
+        // power changes and all 2.4 GHz changes appear in the plan.
+        let mut stable = three.clone();
+        stable[0].channel = Some(9);
+        stable[1].channel = Some(1);
+        stable[2].channel = Some(9);
+        stable.push(ApRfInput { ap: "a1".into(), floor: "1".into(), x: 10.0, y: 10.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0,
+            band: "5g".into(), channel: None, htmode: Some("HE80".into()), country: Some("NL".into()),
+            allowed_channels: vec![36, 52] });
+        let plan_stable = plan_channels_and_power(&[fp], &profs, &mats, &stable, 4.0, -67.0).unwrap();
+        let kept: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| {
+            plan_stable.changes.iter()
+                .find(|c| c.ap == *a && c.band == "2g")
+                .map(|c| c.recommended_channel)
+                .unwrap()
+        }).collect();
+        assert_eq!(kept, vec![9, 1, 9], "equivalent existing assignment must stay unchanged");
     }
 
     #[test]
