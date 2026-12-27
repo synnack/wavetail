@@ -259,7 +259,17 @@ pub async fn run_peer_server(
                 Ok(t) => t,
                 Err(e) => { eprintln!("peer server: tls accept failed: {e}"); return; }
             };
-            eprintln!("peer server: tls established");
+            let peer_cn = tls.get_ref().1.peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(|c| crate::api::cert_cn(c.as_ref()));
+            let controller_cn = peer_cn.as_deref().is_some_and(|cn| {
+                cn.starts_with("controller") || cn == "localhost"
+            });
+            if !controller_cn {
+                eprintln!("peer server: rejecting non-controller client {peer_cn:?}");
+                return;
+            }
+            eprintln!("peer server: tls established cn={peer_cn:?}");
             PEER_CONNECTED.store(true, Ordering::Relaxed);
             joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);

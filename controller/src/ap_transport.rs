@@ -1,0 +1,307 @@
+//! AP tunnel protection. Each controller owns its credentials. Only the AP's
+//! WireGuard public key is replicated. Route GRE and VXLAN by protocol, so
+//! IKE, BFD, management and the WireGuard socket keep the original underlay.
+use crate::{now_ms, StateKey, StateStore};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+const DIR: &str = "/etc/wifictl/transport";
+const WG: &str = "wifictl-wg";
+const TABLE: &str = "51820";
+const PORT: u16 = 51820;
+static CREDENTIALS: Mutex<()> = Mutex::new(());
+
+pub(crate) struct Peer {
+    pub name: String,
+    pub remote: IpAddr,
+    pub local: IpAddr,
+    pub wireguard: bool,
+    pub public_key: Option<String>,
+    pub mtu: u32,
+    pub slot: usize,
+}
+
+fn field(client: &str, name: &str) -> StateKey {
+    StateKey::UserField { client: client.into(), field: name.into() }
+}
+
+fn valid_key(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 44 && b[43] == b'=' && b"AEIMQUYcgkosw048".contains(&b[42])
+        && b[..43].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+        && b[..43].iter().any(|c| *c != b'A')
+}
+
+// Never forward process stderr to a client or log a config line containing
+// a secret. Key material is passed on stdin, never in argv.
+pub(crate) fn run(tool: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let mut child = Command::new(tool).args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|e| format!("{tool}: {e}"))?;
+    let written = input.map(|v| child.stdin.take().unwrap().write_all(v.as_bytes()));
+    let output = child.wait_with_output().map_err(|e| format!("{tool}: {e}"))?;
+    if !output.status.success() || matches!(written, Some(Err(_))) {
+        return Err(format!("{tool} {} failed ({})", args[0], output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub(crate) fn atomic_secret(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    let save = || -> std::io::Result<()> {
+        let _ = fs::remove_file(&tmp);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    save().map_err(|e| format!("saving {}: {e}", path.display()))
+}
+
+fn credential(name: &str, generate: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let _guard = CREDENTIALS.lock().map_err(|_| "credential lock")?;
+    fs::create_dir_all(DIR).map_err(|e| e.to_string())?;
+    fs::set_permissions(DIR, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let path = Path::new(DIR).join(name);
+    match fs::read_to_string(&path) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = generate()?;
+            atomic_secret(&path, &key)?;
+            Ok(key)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(crate) fn psk(name: &str) -> Result<String, String> {
+    if !crate::tunnel_state::safe_ipsec_name(name) { return Err("invalid AP name".into()); }
+    let key = credential(&format!("ike-{name}.key"), || {
+        let mut bytes = [0; 32];
+        SystemRandom::new().fill(&mut bytes).map_err(|_| "random IKE secret")?;
+        Ok(crate::dp_protocol::hex_encode(&bytes))
+    })?;
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid IKE secret".into());
+    }
+    Ok(key)
+}
+
+fn private_key() -> Result<String, String> {
+    let key = credential("wireguard.key", || run("wg", &["genkey"], None))?;
+    if !valid_key(key.trim()) { return Err("invalid WireGuard key".into()); }
+    Ok(key)
+}
+
+/// Called only on the mTLS listener. Neither the AP name nor either peer
+/// address is taken from the body. An AP gets just this controller's key.
+pub(crate) fn exchange(store: &StateStore, cn: &str, body: &[u8], local: IpAddr)
+    -> Result<(Value, bool), String>
+{
+    let client = format!("ap:{cn}");
+    let fleet = store.get(&field(&client, "fleet"), now_ms()).ok_or("unknown AP")?;
+    let req: Value = serde_json::from_slice(body).map_err(|_| "bad transport request")?;
+    let ipsec = fleet["ap_ipsec"] == true;
+    let wg = fleet["ap_wireguard"] == true;
+    if !crate::tunnel_state::safe_ipsec_name(cn) || ipsec == wg {
+        return Err("no enabled AP transport".into());
+    }
+    if ipsec && req["mode"] == "ipsec" {
+        return Ok((json!({"endpoint": local, "psk": psk(cn)?}), false));
+    }
+    if !wg || req["mode"] != "wireguard" { return Err("transport mismatch".into()); }
+    let key = req["public_key"].as_str().filter(|s| valid_key(s)).ok_or("invalid public key")?;
+    let public = run("wg", &["pubkey"], Some(&private_key()?))?;
+    if public.trim() == key || !valid_key(public.trim()) { return Err("invalid WG peer".into()); }
+    let k = field(&client, "wireguard_public_key");
+    let changed = store.get(&k, now_ms()).as_ref() != Some(&req["public_key"]);
+    if changed {
+        store.set_local(k, json!(key), None);
+    }
+    Ok((json!({"endpoint": local, "public_key": public.trim()}), changed))
+}
+
+pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>, String> {
+    let mut out = Vec::new();
+    let mut endpoints = BTreeSet::new();
+    for update in store.snapshot(now_ms()) {
+        let StateKey::UserField { client, field: prop } = &update.key else { continue };
+        let Some(name) = client.strip_prefix("ap:") else { continue };
+        if prop != "fleet" { continue; }
+        let wg = update.value["ap_wireguard"] == true;
+        if !wg && update.value["ap_ipsec"] != true { continue; }
+        let get = |key: &str| store.get(&field(client, key), now_ms())
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let Some(ip) = get("endpoint") else { continue };
+        let remote: IpAddr = ip.parse().map_err(|_| "invalid AP endpoint")?;
+        let local: IpAddr = get(&format!("local_endpoint:{}", store.controller_id()))
+            .or_else(|| get("local_endpoint")).as_deref().unwrap_or(local_default)
+            .parse().map_err(|_| "invalid controller endpoint")?;
+        if !endpoints.insert(remote) || remote == local || remote.is_unspecified()
+            || remote.is_multicast() || remote.is_loopback() || local.is_ipv4() != remote.is_ipv4()
+            || (wg && update.value["ap_ipsec"] == true)
+        {
+            return Err(format!("invalid or conflicting protected endpoint for {name}"));
+        }
+        let slot = store.get(&field(client, "pair"), now_ms())
+            .and_then(|v| v.as_array().cloned())
+            .and_then(|a| a.iter().position(|x| x.as_str() == Some(store.controller_id())))
+            .unwrap_or(0).min(1);
+        out.push(Peer {
+            name: name.into(), remote, local, wireguard: wg,
+            public_key: get("wireguard_public_key"),
+            mtu: update.value["mtu"].as_u64().unwrap_or(1500).clamp(1500, 9000) as u32,
+            slot,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+// One atomic nft transaction. These checks cover cached tunnel routes,
+// absent SAs, and the interval before a peer has supplied its public key.
+fn guard_rules(peers: &[Peer]) -> String {
+    let table = "inet wifictl_transport";
+    let mut s = format!("add table {table}\ndelete table {table}\n");
+    if peers.is_empty() { return s; }
+    s.push_str(&format!("add table {table}\n"));
+    for hook in ["input", "output", "forward"] {
+        s.push_str(&format!("add chain {table} {hook} {{ type filter hook {hook} priority -5; policy accept; }}\n"));
+    }
+    for p in peers {
+        let family = if p.remote.is_ipv6() { "ip6" } else { "ip" };
+        for proto in ["meta l4proto gre", "udp dport 4789"] {
+            let inbound = if p.wireguard { "iifname \"wifictl-wg\"" } else { "meta ipsec exists" };
+            let outbound = if p.wireguard { "oifname \"wifictl-wg\"" } else { "rt ipsec exists" };
+            for (hook, dir, check) in [("input", "saddr", inbound), ("output", "daddr", outbound)] {
+                let rule = format!("add rule {table} {hook} {family} {dir} {} {proto}", p.remote);
+                s.push_str(&format!("{rule} {check} return\n{rule} counter drop\n"));
+            }
+        }
+    }
+    s.push_str(&format!("add rule {table} input iifname \"{WG}\" counter drop\nadd rule {table} forward iifname \"{WG}\" counter drop\n"));
+    s
+}
+
+pub(crate) fn guard(peers: &[Peer]) -> Result<(), String> {
+    if peers.is_empty() && run("nft", &["list", "table", "inet", "wifictl_transport"], None).is_err() {
+        return Ok(());
+    }
+    run("nft", &["-f", "-"], Some(&guard_rules(peers))).map(|_| ())
+}
+
+fn wg_config(peers: &[Peer], key: &str) -> Result<String, String> {
+    let mut conf = format!("[Interface]\nPrivateKey = {}\nListenPort = {PORT}\n", key.trim());
+    let mut seen = BTreeSet::new();
+    for peer in peers.iter().filter(|p| p.wireguard) {
+        let Some(public) = peer.public_key.as_deref() else { continue };
+        if !valid_key(public) || !seen.insert(public) { return Err("invalid or duplicate WireGuard peer".into()); }
+        let ip = peer.remote;
+        let bits = if ip.is_ipv6() { 128 } else { 32 };
+        conf.push_str(&format!("[Peer]\nPublicKey = {public}\nAllowedIPs = {ip}/{bits}\nEndpoint = {}\n", SocketAddr::new(ip, PORT)));
+    }
+    Ok(conf)
+}
+
+fn wg_rules(family: &str, enabled: bool) -> Result<(), String> {
+    for (pref, selector) in [("15180", &["ipproto", "gre"][..]), ("15181", &["ipproto", "udp", "dport", "4789"][..])] {
+        let mut args = vec![family, "rule", "show", "pref", pref];
+        args.extend_from_slice(selector);
+        args.extend_from_slice(&["lookup", TABLE]);
+        let exists = !run("ip", &args, None)?.trim().is_empty();
+        if exists != enabled {
+            args[2] = if enabled { "add" } else { "del" };
+            run("ip", &args, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn wireguard(peers: &[Peer]) -> Result<(), String> {
+    let wg: Vec<_> = peers.iter().filter(|p| p.wireguard).collect();
+    let exists = Path::new("/sys/class/net/wifictl-wg").exists();
+    if wg.is_empty() && !exists { return Ok(()); }
+    if exists {
+        run("wg", &["show", WG, "public-key"], None)?;
+    }
+    if wg.is_empty() {
+        wg_rules("-4", false)?;
+        wg_rules("-6", false)?;
+        run("ip", &["link", "del", WG], None)?;
+        return Ok(());
+    }
+    let conf = wg_config(peers, &private_key()?)?;
+    if !exists {
+        run("ip", &["link", "add", WG, "type", "wireguard"], None)?;
+    }
+    run("wg", &["syncconf", WG, "/dev/stdin"], Some(&conf))?;
+    let overhead = if wg.iter().any(|p| p.remote.is_ipv6()) { 80 } else { 60 };
+    let mtu = wg.iter().map(|p| p.mtu.saturating_sub(overhead)).min().unwrap();
+    run("ip", &["link", "set", WG, "mtu", &mtu.to_string(), "up"], None)?;
+    for family in ["-6", "-4"] {
+        let wanted: BTreeSet<_> = wg.iter().filter(|p| p.remote.is_ipv6() == (family == "-6"))
+            .map(|p| p.remote.to_string()).collect();
+        // Only host routes in our private table. Never replace a connected
+        // route or route the peer's UDP/51820 socket back through WireGuard.
+        let old = run("ip", &[family, "route", "show", "table", TABLE, "dev", WG], None).unwrap_or_default();
+        let old: BTreeSet<_> = old.lines().filter_map(|line| line.split_whitespace().next())
+            .filter_map(|s| s.parse::<IpAddr>().ok()).map(|a| a.to_string()).collect();
+        for ip in old.difference(&wanted) {
+            run("ip", &[family, "route", "del", "table", TABLE, ip, "dev", WG], None)?;
+        }
+        for ip in wanted.difference(&old) {
+            run("ip", &[family, "route", "add", "table", TABLE, ip, "dev", WG], None)?;
+        }
+        wg_rules(family, !wanted.is_empty())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_guards_and_wireguard_routes_are_peer_specific() {
+        let mut peers = vec![Peer {
+            name: "test".into(), remote: "2001:db8::2".parse().unwrap(),
+            local: "2001:db8::1".parse().unwrap(), wireguard: true, public_key: None, mtu: 2000, slot: 0,
+        }];
+        let rules = guard_rules(&peers);
+        assert!(rules.contains("ip6 daddr 2001:db8::2 meta l4proto gre oifname \"wifictl-wg\" return"));
+        assert!(rules.contains("ip6 saddr 2001:db8::2 udp dport 4789 counter drop"));
+        assert!(!wg_config(&peers, "test").unwrap().contains("[Peer]"));
+        peers[0].public_key = Some(format!("{}=", "B".repeat(43)));
+        assert!(wg_config(&peers, "test").is_err());
+        peers[0].public_key = Some(format!("{}A=", "B".repeat(42)));
+        let conf = wg_config(&peers, "test").unwrap();
+        assert!(conf.contains("AllowedIPs = 2001:db8::2/128\nEndpoint = [2001:db8::2]:51820"));
+        peers[0].wireguard = false;
+        let rules = guard_rules(&peers);
+        assert!(rules.contains("meta ipsec exists return"));
+        assert!(rules.contains("rt ipsec exists return"));
+        assert!(!rules.contains("tcp"));
+        assert!(!guard_rules(&[]).contains("add rule"));
+    }
+
+    #[test]
+    fn key_exchange_is_restricted_to_enrolled_enabled_aps() {
+        let store = StateStore::new("test");
+        let addr = "2001:db8::1".parse().unwrap();
+        let req = br#"{"mode":"wireguard","public_key":"bad\n[Peer]"}"#;
+        assert!(exchange(&store, "ap", req, addr).is_err());
+        store.set_local(field("ap:ap", "fleet"), json!({"ap_wireguard":true}), None);
+        assert!(exchange(&store, "ap", req, addr).is_err());
+        assert!(exchange(&store, "ap", br#"{"mode":"ipsec"}"#, addr).is_err());
+        assert!(store.get(&field("ap:ap", "wireguard_public_key"), now_ms()).is_none());
+    }
+}

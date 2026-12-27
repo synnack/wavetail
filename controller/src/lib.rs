@@ -52,6 +52,7 @@ pub mod syslog;
 pub mod transport;
 pub mod telemetry;
 pub mod tunnel_state;
+mod ap_transport;
 pub mod ui;
 pub mod ui_server;
 pub mod users;

@@ -222,6 +222,29 @@ fn ap_raw_splitmac_bypasses_bridge() {
 }
 
 #[test]
+fn protected_fast_path_requires_authenticated_input_and_output() {
+    let driver = include_str!("../../ap/l2tun/l2tun.c");
+    let tx = driver.split("static void l2tun_protected_xmit(").nth(1).unwrap()
+        .split("static netdev_tx_t l2tun_xmit(").next().unwrap();
+    assert!(tx.contains("ip_route_output_flow") && tx.contains("ip6_dst_lookup_flow"));
+    assert!(tx.contains("!l2tun_esp(dst->xfrm, p, false)") && tx.contains("xfrm_output(NULL, skb)"));
+    assert!(tx.contains("!l2tun_wg_dev(wg)") && !tx.contains("lower"));
+    assert!(driver.contains("skb_sec_path(skb)->len != 1"));
+    assert!(driver.contains("l2tun_authenticated(skb, protection, &peer)"));
+    assert!(driver.contains("x->props.reqid == 18000 + 2 * p->slot"));
+    assert!(driver.contains("mode && priv->decap"));
+    assert!(driver.contains("priv->peer[idx].active = buf[7] == '1'"));
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.matches("[ \"$PROTECTION\" = none ] || exit 1").count() >= 3);
+    assert!(script.contains("echo \"$PROTECTION\" >"));
+    assert!(script.contains("AllowedIPs = $ctl/$bits"));
+    assert!(!script.contains("wifictl-ipsec-psk"));
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(!agent.contains("ip xfrm policy flush"));
+    assert!(agent.contains("/v1/agent/transport"));
+}
+
+#[test]
 fn l2tun_fast_path_covers_gre_vxlan_and_dual_l2_hash() {
     let src = include_str!("../../ap/l2tun/l2tun.c");
     assert!(src.contains("L2TUN_MODE_GRE"), "GRE tunnel mode missing");
@@ -485,7 +508,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     );
     assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
     assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
-    assert!(src.contains("/usr/sbin/tunnel-setup multi %s %s"), "multi tunnel-setup call missing");
+    assert!(src.contains("/usr/sbin/tunnel-setup multi '%s' '%s' %s") &&
+        src.contains("ip1, ip2, g_protection"), "multi tunnel-setup protection argument missing");
     assert!(src.contains("l2tun_update_peer_active"), "BFD must gate l2tun peer active state");
     assert!(src.contains("delete wireless.%s.proxy_arp"), "stale hostapd proxy_arp cleanup missing");
     assert!(src.contains("delete wireless.%s.na_mcast_to_ucast"), "stale hostapd ND conversion cleanup missing");
@@ -669,7 +693,7 @@ fn ap_role_is_bootstrap_only() {
     assert!(ts.contains("ipsec-config)") && ts.contains("/etc/swanctl/conf.d/wifictl.conf"),
             "wifictl tunnel-setup must generate the IPsec config");
     let src = include_str!("../../ap/agent/src/agent.c");
-    assert!(src.contains("tunnel-setup ipsec-config"),
+    assert!(src.contains("execl(\"/usr/sbin/tunnel-setup\"") && src.contains("\"ipsec-config\""),
             "agent must invoke tunnel-setup ipsec-config when ipsec is enabled");
 }
 
@@ -1403,6 +1427,7 @@ fn dynamic_vlan_agent_and_dataplane_contract() {
     let rad = include_str!("../src/radius.rs");
     assert!(rad.contains("parse_tunnel_vlan"), "RFC 2868 tunnel parser missing");
 }
+
 
 #[test]
 fn controller_vlan_port_configuration_contract() {

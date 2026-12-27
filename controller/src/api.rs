@@ -912,9 +912,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         continue;
                     }
                     if c == &client && field == "fleet" {
-                        if let Some(v) = update.value.get("ap_ipsec").and_then(|v| v.as_bool()) {
-                            ap_ipsec = v;
-                        }
+                        ap_ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
                         if let Some(v) = update.value.get("uci").and_then(|v| v.as_object()) {
                             extra_uci = v.clone();
                         }
@@ -962,6 +960,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                     "profile_state": if assigned { "assigned" } else { "unassigned" },
                     "controller_pair": controller_pair,
                     "ap_ipsec": ap_ipsec,
+                    "ap_wireguard": ap_fleet.get("ap_wireguard").and_then(|v| v.as_bool()).unwrap_or(false),
                     "min_rate_2g": min_rate_2g,
                     "min_rate_5g": min_rate_5g,
                     "basic_rate_2g": basic_rate_2g,
@@ -2456,6 +2455,23 @@ async fn route_one(
         } else {
             (route_read(store, config, &path).await, false)
         }
+    } else if path == "/v1/agent/transport" && method == "POST" {
+        let local = tls.get_ref().0.local_addr().ok()
+            .and_then(|a| normalize_endpoint_ip(a.ip()).parse().ok());
+        if let (Some(ap), Some(local)) = (cn.filter(|_| !is_admin), local) {
+            let ap = ap.to_owned();
+            let s = Arc::clone(store);
+            match tokio::task::spawn_blocking(move || crate::ap_transport::exchange(&s, &ap, &body, local)).await {
+                Ok(Ok((result, updated))) => (response("200 OK", &result), updated),
+                Ok(Err(e)) => {
+                    eprintln!("agent transport: {e}");
+                    (error_response("403 Forbidden", "transport unavailable"), false)
+                }
+                Err(_) => (error_response("503 Service Unavailable", "transport unavailable"), false),
+            }
+        } else {
+            (error_response("403 Forbidden", "AP certificate required"), false)
+        }
     } else if path == "/v1/admin/reload" && method == "POST" {
         if !is_admin {
             (error_response("403 Forbidden", "controller certificate required"), false)
@@ -2541,7 +2557,14 @@ async fn handle_conn(
                 if tls.write_all(&response).await.is_err() || tls.flush().await.is_err() {
                     break;
                 }
-                changed = changed_now;
+                // A pooled agent connection may remain open indefinitely.
+                // Apply endpoint/key changes as soon as the reply is sent.
+                if changed || changed_now {
+                    changed = false;
+                    if let Err(e) = crate::tunnel_state::reconcile(&store, &lan_ip).await {
+                        eprintln!("API tunnel reconcile failed: {e}");
+                    }
+                }
                 if persistence == ClientPersistence::Close {
                     break;
                 }
