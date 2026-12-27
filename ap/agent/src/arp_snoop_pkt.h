@@ -40,6 +40,11 @@ int arp_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 		   char *ip6, int ipsz);
 
+/* Case-insensitive membership test for a MAC address string. Used to skip
+ * the AP's own bridge/local interface MACs so their ARP/ND frames are not
+ * reported to the controller as client bindings. */
+int snoop_mac_in_list(const char *mac, const char *const *macs, int n);
+
 /* Insert or refresh a binding in a pair table keyed by (mac, addr):
  * - an existing pair only refreshes `seen` (DHCP renew / ND refresh),
  * - a new pair for a MAC at its cap evicts that MAC's oldest entry,

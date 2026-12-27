@@ -238,10 +238,20 @@ static void test_post_cadence(void)
 	assert(snoop_needs_post(1000, 1000, 1000 + 3600) == 1);
 }
 
+static void test_local_mac_filter(void)
+{
+	const char *locals[] = {"36:9e:44:96:de:cb", "6c:63:f8:51:d9:51"};
+	assert(snoop_mac_in_list("36:9e:44:96:de:cb", locals, 2) == 1);
+	assert(snoop_mac_in_list("36:9E:44:96:DE:CB", locals, 2) == 1);
+	assert(snoop_mac_in_list("02:00:00:00:00:01", locals, 2) == 0);
+	assert(snoop_mac_in_list("02:00:00:00:00:01", NULL, 0) == 0);
+}
+
 int main(void)
 {
 	test_arp_parse();
 	test_nd_parse();
+	test_local_mac_filter();
 	test_per_mac_cap();
 	test_pair_refresh();
 	test_global_eviction();

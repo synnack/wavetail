@@ -88,6 +88,34 @@ static void seen_client_forget(const char *iface, const char *mac)
 		}
 	}
 }
+
+static void seen_client_add(const char *iface, const char *mac)
+{
+	if (!iface || !*iface || !mac || !*mac)
+		return;
+	for (int i = 0; i < g_seen_clients_n; i++) {
+		if (!strcmp(g_seen_clients[i].iface, iface) &&
+		    !strcasecmp(g_seen_clients[i].mac, mac))
+			return;
+	}
+	if (g_seen_clients_n >= MAX_SEEN_CLIENTS)
+		return;
+	snprintf(g_seen_clients[g_seen_clients_n].iface,
+		 sizeof(g_seen_clients[0].iface), "%s", iface);
+	snprintf(g_seen_clients[g_seen_clients_n].mac,
+		 sizeof(g_seen_clients[0].mac), "%s", mac);
+	g_seen_clients_n++;
+}
+
+static bool snoop_mac_is_associated(const char *mac)
+{
+	if (!mac || !*mac)
+		return false;
+	for (int i = 0; i < g_seen_clients_n; i++)
+		if (!strcasecmp(g_seen_clients[i].mac, mac))
+			return true;
+	return false;
+}
 /* wifictl controller-keyed BSSes: MAC -> BSS netdev, rebuilt on each
  * desired-state apply, used by the authorize path below. The AP holds no
  * group keys: under RSNA the client protects its group-addressed uplink
@@ -226,6 +254,7 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 		return;
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	seen_client_add(ifname, cmac);
 	/* Drop duplicate pending entries for the same (ifname, client). */
 	for (int i = 0; i < g_pending_assoc_n; i++) {
 		if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
@@ -2498,6 +2527,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 {
 	if (!ifname || !mac || !*mac)
 		return;
+	seen_client_add(ifname, mac);
 	if (authorized) {
 		/* The station is already authorized; drop any queued delayed
 		 * new_assoc report so it cannot trigger a redundant M1/rekey. */
@@ -2906,6 +2936,17 @@ static struct uloop_fd g_arp_ufd;
 static struct uloop_fd g_nd_ufd;
 static int g_snoop_announced;
 
+/* Local interface MACs (bridge/BSS/tunnel devices). The snooper sees the
+ * AP's own ARP/ND for its overlay IPs on the client bridge; reporting the
+ * bridge MAC as a client makes the controller program EVPN/FDB state for
+ * its own peer MAC and blackholes the tunnel. Refresh periodically because
+ * tunnel/bridge devices can be recreated. */
+#define SNOOP_MAX_LOCAL_MACS 64
+static char g_local_macs[SNOOP_MAX_LOCAL_MACS][18];
+static const char *g_local_mac_ptrs[SNOOP_MAX_LOCAL_MACS];
+static int g_local_macs_n;
+static void snoop_local_macs_refresh(void);
+
 /* Cap binding-report work per 30s cycle while keeping the steady-state
  * re-announcement rate of a full AP well inside one cycle (2048 STAs x 2
  * addresses / 600s ~= 7 posts/s ~= 205 per 30s cycle). */
@@ -2956,6 +2997,8 @@ static void arp_snoop_frame(const unsigned char *buf, int n)
 {
 	char mac[18], addr[46];
 	if (!arp_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
+	if (!snoop_mac_is_associated(mac)) return;
+	if (snoop_mac_in_list(mac, g_local_mac_ptrs, g_local_macs_n)) return;
 	if (ip_excluded(addr)) return;
 	snoop_record(g_v4_snoop, &g_v4_snoop_n, SNOOP_MAX_V4, SNOOP_MAX_V4_PER_MAC,
 		     mac, addr, time(NULL));
@@ -2966,6 +3009,8 @@ static void nd_snoop_frame(const unsigned char *buf, int n)
 {
 	char mac[18], addr[46];
 	if (!nd_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
+	if (!snoop_mac_is_associated(mac)) return;
+	if (snoop_mac_in_list(mac, g_local_mac_ptrs, g_local_macs_n)) return;
 	snoop_record(g_v6_snoop, &g_v6_snoop_n, SNOOP_MAX_V6, SNOOP_MAX_V6_PER_MAC,
 		     mac, addr, time(NULL));
 }
@@ -3033,6 +3078,7 @@ static void nd_fd_cb(struct uloop_fd *u, unsigned int events)
 static void arp_snoop_start(void)
 {
 	if (!g_cfg.binding_iface || !*g_cfg.binding_iface) return;
+	snoop_local_macs_refresh();
 	if (g_arp_fd < 0)
 		g_arp_fd = open_packet_socket(&g_arp_ufd, arp_fd_cb, ETH_P_ALL,
 					      arp_bpf, sizeof(arp_bpf) / sizeof(arp_bpf[0]));
@@ -3587,6 +3633,30 @@ static int read_iface_mac(const char *ifname, char *out, size_t outlen)
 	char *nl = strchr(out, '\n');
 	if (nl) *nl = 0;
 	return 0;
+}
+
+static void snoop_local_macs_refresh(void)
+{
+	g_local_macs_n = 0;
+	DIR *d = opendir("/sys/class/net");
+	if (!d)
+		return;
+	struct dirent *e;
+	while ((e = readdir(d)) && g_local_macs_n < SNOOP_MAX_LOCAL_MACS) {
+		if (e->d_name[0] == '.')
+			continue;
+		char mac[18];
+		if (read_iface_mac(e->d_name, mac, sizeof(mac)) != 0)
+			continue;
+		if (strlen(mac) != 17)
+			continue;
+		for (char *p = mac; *p; p++)
+			*p = (char)tolower((unsigned char)*p);
+		snprintf(g_local_macs[g_local_macs_n], sizeof(g_local_macs[0]), "%s", mac);
+		g_local_mac_ptrs[g_local_macs_n] = g_local_macs[g_local_macs_n];
+		g_local_macs_n++;
+	}
+	closedir(d);
 }
 
 static void tsv_sanitize(const char *in, char *out, size_t cap)

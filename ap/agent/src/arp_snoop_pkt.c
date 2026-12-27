@@ -1,5 +1,6 @@
 #include "arp_snoop_pkt.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -69,6 +70,26 @@ int nd_parse_frame(const unsigned char *buf, int n, char *mac, int macsz,
 	format_mac(mac, macsz, buf + 6);              /* ethernet src */
 	format_ipv6(ip6, ipsz, src6);
 	return 1;
+}
+
+int snoop_mac_in_list(const char *mac, const char *const *macs, int n)
+{
+	if (!mac)
+		return 0;
+	for (int i = 0; i < n; i++) {
+		const char *m = macs ? macs[i] : NULL;
+		if (!m)
+			continue;
+		const char *a = mac, *b = m;
+		while (*a && *b &&
+		       tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+			a++;
+			b++;
+		}
+		if (!*a && !*b)
+			return 1;
+	}
+	return 0;
 }
 
 void snoop_record(struct snoop_pair *t, int *n, int max_total, int per_mac,
