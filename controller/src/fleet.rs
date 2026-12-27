@@ -320,6 +320,7 @@ pub struct GroupConfig {
     pub site: Option<String>,
     pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
+    pub ap_wireguard: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
     pub mdns_wireless_to_wired: Option<bool>,
@@ -367,6 +368,7 @@ pub struct ApConfig {
     pub site: Option<String>,
     pub country: Option<String>,
     pub ap_ipsec: Option<bool>,
+    pub ap_wireguard: Option<bool>,
     pub mtu: Option<u32>,
     pub uci: std::collections::HashMap<String, String>,
     pub floor: Option<String>,
@@ -1164,6 +1166,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
         site: node_field_string(node, &["site"]),
         country: node_field_string(node, &["country"]),
         ap_ipsec: node_field_bool(node, &["ap-ipsec"])?,
+        ap_wireguard: node_field_bool(node, &["ap-wireguard"])?,
         mtu: node_field_u32(node, &["mtu"])?,
         uci: HashMap::new(),
         mdns_wireless_to_wired: node_field_bool(node, &["mdns-wireless-to-wired"])?,
@@ -1186,7 +1189,7 @@ fn parse_group_node(node: &KdlNode) -> Result<(String, GroupConfig), String> {
                     let v = node_arg_string(child, 1).unwrap_or_default();
                     group.uci.insert(k, v);
                 }
-                "radio" | "ap-ipsec" | "mtu" | "country" | "site" | "mdns-wireless-to-wired"
+                "radio" | "ap-ipsec" | "ap-wireguard" | "mtu" | "country" | "site" | "mdns-wireless-to-wired"
                 | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm" => {}
                 other => return Err(format!("{owner}: unknown child node '{other}'")),
             }
@@ -1240,7 +1243,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
                 // mgmt-ip is legacy: AP endpoints now come from the
                 // authenticated agent connection, but old active configs
                 // (and rolling upgrades) still carry the node.
-                "radio" | "mgmt-ip" | "ap-ipsec" | "mtu" | "floor" | "position"
+                "radio" | "mgmt-ip" | "ap-ipsec" | "ap-wireguard" | "mtu" | "floor" | "position"
                 | "height" | "facing" | "azimuth" | "elevation" | "txpower" | "antenna-gain"
                 | "country" | "site" | "mdns-wireless-to-wired"
                 | "beacon-snr-dbm" | "beacon-report-interval" | "beacon-all-clients" | "steer-btm"
@@ -1264,6 +1267,7 @@ fn parse_ap_node(node: &KdlNode) -> Result<ApConfig, String> {
         site: node_field_string(node, &["site"]),
         country: node_field_string(node, &["country"]),
         ap_ipsec,
+        ap_wireguard: node_field_bool(node, &["ap-wireguard"])?,
         mtu,
         uci,
         floor,
@@ -1835,6 +1839,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if let Some(v) = g.ap_ipsec {
                 push_stmt_bool(&mut gc, "ap-ipsec", v);
             }
+            if let Some(v) = g.ap_wireguard {
+                push_stmt_bool(&mut gc, "ap-wireguard", v);
+            }
             push_stmt_opt_u32(&mut gc, "mtu", g.mtu);
             push_stmt_opt_i32(&mut gc, "beacon-snr-dbm", g.beacon_snr_dbm);
             push_stmt_opt_u32(&mut gc, "beacon-report-interval", g.beacon_report_interval_s);
@@ -1893,6 +1900,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut ac, "country", &ap.country);
         if let Some(v) = ap.ap_ipsec {
             push_stmt_bool(&mut ac, "ap-ipsec", v);
+        }
+        if let Some(v) = ap.ap_wireguard {
+            push_stmt_bool(&mut ac, "ap-wireguard", v);
         }
         push_stmt_opt_u32(&mut ac, "mtu", ap.mtu);
         push_stmt_opt_i32(&mut ac, "beacon-snr-dbm", ap.beacon_snr_dbm);
@@ -2018,12 +2028,21 @@ fn effective_radio_profile_name(
     Ok(name)
 }
 
+pub(crate) fn ap_transport(fleet: &FleetConfig, ap: &ApConfig) -> Result<(bool, bool), String> {
+    let groups = || ap.groups.iter().filter_map(|name| fleet.groups.get(name));
+    let ipsec = ap.ap_ipsec.or_else(|| groups().rev().find_map(|g| g.ap_ipsec)).unwrap_or(false);
+    let wg = ap.ap_wireguard.or_else(|| groups().rev().find_map(|g| g.ap_wireguard)).unwrap_or(false);
+    if ipsec && wg {
+        return Err(format!("ap '{}': ap-ipsec and ap-wireguard cannot both be enabled", ap.name));
+    }
+    Ok((ipsec, wg))
+}
+
 fn effective_ap_settings(
     fleet: &FleetConfig,
     ap: &ApConfig,
-) -> Result<(String, bool, u32, HashMap<String, String>), String> {
+) -> Result<(String, u32, HashMap<String, String>), String> {
     let country = effective_country(fleet, ap)?;
-    let mut ap_ipsec = false;
     let mut mtu = 1500u32;
     let mut uci: HashMap<String, String> = HashMap::new();
     for gname in &ap.groups {
@@ -2031,9 +2050,6 @@ fn effective_ap_settings(
             .groups
             .get(gname)
             .ok_or_else(|| format!("ap '{}': unknown ap-group '{gname}'", ap.name))?;
-        if let Some(v) = g.ap_ipsec {
-            ap_ipsec = v;
-        }
         if let Some(v) = g.mtu {
             mtu = v;
         }
@@ -2041,16 +2057,13 @@ fn effective_ap_settings(
             uci.insert(k.clone(), v.clone());
         }
     }
-    if let Some(v) = ap.ap_ipsec {
-        ap_ipsec = v;
-    }
     if let Some(v) = ap.mtu {
         mtu = v;
     }
     for (k, v) in &ap.uci {
         uci.insert(k.clone(), v.clone());
     }
-    Ok((country, ap_ipsec, mtu, uci))
+    Ok((country, mtu, uci))
 }
 
 /// Apply an already-parsed fleet config to the derived per-AP state. This does
@@ -2136,7 +2149,8 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             .next()
             .unwrap_or_default();
 
-        let (eff_country, eff_ipsec, eff_mtu, eff_uci) = effective_ap_settings(fleet, ap)?;
+        let (eff_country, eff_mtu, eff_uci) = effective_ap_settings(fleet, ap)?;
+        let (eff_ipsec, eff_wireguard) = ap_transport(fleet, ap)?;
         let min_rate_2g = effective_radio_profile_name(fleet, ap, "2g")?
             .and_then(|n| fleet.radio_profiles.get(&n))
             .and_then(|r| r.min_rate);
@@ -2208,6 +2222,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "groups": ap.groups,
             "country": eff_country,
             "ap_ipsec": eff_ipsec,
+            "ap_wireguard": eff_wireguard,
             "mtu": eff_mtu,
             "min_rate_2g": min_rate_2g,
             "min_rate_5g": min_rate_5g,
@@ -2719,6 +2734,7 @@ ap "a2" {
             .unwrap();
         assert_eq!(a1["mtu"], 1650);
         assert_eq!(a1["ap_ipsec"], true);
+        assert_eq!(a1["ap_wireguard"], false);
         assert_eq!(a1["uci"]["system.led_blue.default"], "0");
         let a2 = store
             .get(&StateKey::UserField { client: "ap:a2".into(), field: "fleet".into() }, now)
@@ -2726,6 +2742,19 @@ ap "a2" {
         assert_eq!(a2["mtu"], 9000);
         assert_eq!(a2["ap_ipsec"], false);
         assert_eq!(a2["uci"]["system.led_blue.default"], "1");
+
+        let both = kdl.replace("ap-ipsec #false", "ap-wireguard #true");
+        let conflict = parse_kdl(&both).unwrap();
+        assert!(crate::config::validate_fleet(&conflict).unwrap_err().contains("ap-wireguard"));
+        let text = kdl.replace("ap-ipsec #true", "ap-wireguard #true")
+            .replace("ap-ipsec #false", "ap-wireguard #false\n    ap-ipsec #true");
+        let fleet = parse_kdl(&text).unwrap();
+        let fleet = parse_kdl(&render_kdl(&fleet).unwrap()).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        assert_eq!(ap_transport(&fleet, &fleet.aps[0]).unwrap(), (false, true));
+        assert_eq!(ap_transport(&fleet, &fleet.aps[1]).unwrap(), (true, false));
+        let text = crate::config::set_config_path(&text, "ap.a2.ap-wireguard", "true").unwrap();
+        assert!(crate::config::validate_fleet(&parse_kdl(&text).unwrap()).is_err());
     }
 
     #[test]

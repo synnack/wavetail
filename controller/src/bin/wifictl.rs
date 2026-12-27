@@ -120,9 +120,9 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
 const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "subnet"];
-const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "mtu", "uci", "radio"];
+const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
-    "site", "country", "ap-ipsec", "mtu", "floor", "position", "height", "facing",
+    "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
     "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
@@ -367,7 +367,7 @@ fn is_bool_prop(prop: &str) -> bool {
     matches!(
         prop,
         "tagged" | "dynamic-vlan" | "ft" | "okc" | "client-isolation" |
-        "ap-ipsec" | "ofdma" | "mu-mimo" | "airtime-fairness" |
+        "ap-ipsec" | "ap-wireguard" | "ofdma" | "mu-mimo" | "airtime-fairness" |
         "disabled" | "enabled"
     )
 }
@@ -391,8 +391,8 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
     match prop {
         "tunnel-mode" => match opt {
             "gre-raw-crypted" => "Raw 802.11 frames encrypted by the client; all crypto on controllers, APs need not be trusted",
-            "gre-decrypted" => "GRE tunnel; plaintext unless ap-ipsec is enabled",
-            "vxlan" => "VXLAN tunnel; plaintext unless ap-ipsec is enabled",
+            "gre-decrypted" => "GRE tunnel; plaintext unless ap-ipsec or ap-wireguard is enabled",
+            "vxlan" => "VXLAN tunnel; plaintext unless ap-ipsec or ap-wireguard is enabled",
             "local-breakout" => "Bridge directly to the local Ethernet port; never encrypted",
             _ => "Tunnel mode",
         },
@@ -789,6 +789,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "tagged" => "Tagged VLAN flag",
             "subnet" => "VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",
+            "ap-wireguard" => "Enable/disable WireGuard transport for the AP (exclusive with ap-ipsec)",
             "mtu" => "Tunnel/underlay MTU",
             "floor" => "Floorplan floor id",
             "position" => "Floorplan x,y position in meters",
@@ -2691,7 +2692,7 @@ ap "ap1" {
         assert!(h.contains("gre-raw-crypted") && h.contains("gre-decrypted"), "{h}");
         assert!(h.contains("vxlan") && h.contains("local-breakout"), "{h}");
         assert!(h.contains("all crypto on controllers"), "{h}");
-        assert!(h.contains("plaintext unless ap-ipsec is enabled"), "{h}");
+        assert!(h.contains("plaintext unless ap-ipsec or ap-wireguard is enabled"), "{h}");
         assert!(!h.contains("No further options"), "{h}");
     }
 

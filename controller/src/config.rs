@@ -383,6 +383,9 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
     };
     for (group_name, group) in &fleet.groups {
         let owner = format!("ap-group '{group_name}'");
+        if group.ap_ipsec == Some(true) && group.ap_wireguard == Some(true) {
+            return Err(format!("{owner}: ap-ipsec and ap-wireguard cannot both be enabled"));
+        }
         check_site_ref(&owner, &group.site)?;
         validate_radio_list(&owner, "2g", &group.profiles_2g)?;
         validate_radio_list(&owner, "5g", &group.profiles_5g)?;
@@ -427,6 +430,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
         let owner = format!("ap '{}'", ap.name);
+        crate::fleet::ap_transport(fleet, ap)?;
         if let Some(list) = &ap.profiles_2g { validate_radio_list(&owner, "2g", list)?; }
         if let Some(list) = &ap.profiles_5g { validate_radio_list(&owner, "5g", list)?; }
         if let Some(list) = &ap.profiles_6g { validate_radio_list(&owner, "6g", list)?; }
@@ -620,7 +624,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "min-rate", "basic-rate", "channel-width", "beacon-interval", "port",
     ];
     let bool_props = [
-        "tagged", "dynamic-vlan", "ft", "okc", "client-isolation", "ap-ipsec", "ofdma", "mu-mimo", "airtime-fairness",
+        "tagged", "dynamic-vlan", "ft", "okc", "client-isolation", "ap-ipsec", "ap-wireguard", "ofdma", "mu-mimo", "airtime-fairness",
         "disabled", "enabled",
     ];
     if string_props.contains(&prop) {
