@@ -248,7 +248,8 @@ function fmtVlan(v, names) {
 
 function locateNoteText(fix) {
   if (!fix) return '';
-  return 'Located client ' + (fix.mac || 'client') + ' on floor ' + fix.floor +
+  const where = fix.coarse ? ' near serving AP on floor ' : ' on floor ';
+  return 'Located client ' + (fix.mac || 'client') + where + fix.floor +
     ' (±' + Number(fix.radius_m || 0).toFixed(1) + ' m)';
 }
 
@@ -2105,15 +2106,16 @@ async function locateStaPoll() {
   try {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
     if (r.fix && r.fix.floor) {
-      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m };
+      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m, coarse: !!r.coarse };
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
-      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m — open Floorplan to see it');
+      const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';
+      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m' + coarseNote + ' — open Floorplan to see it');
       const fp = floors.find(f=>f.floor===r.fix.floor);
       if (fp && currentFloor === r.fix.floor) drawFloor(fp);
       else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
     } else {
-      status('locating… ' + (r.observed || 0) + ' recent beacon observations');
+      status('locating… ' + (r.observed || 0) + ' beacon observations — waiting for AP report');
       setTimeout(locateStaPoll, 3000);
     }
   } catch(e) { /* keep the previous state; button can be pressed again */ }

@@ -46,6 +46,7 @@
 #include "arp_snoop_pkt.h"
 #include "beacon_policy.h"
 #include "beacon_obs.h"
+#include "locate_req.h"
 #include "steer.h"
 #include "iface_cache.h"
 #include "poll_sched.h"
@@ -4742,10 +4743,12 @@ static void flush_beacon_obs(void)
 	}
 }
 
-/* Locate request from desired: {"loc_req":{"mac":..,"seq":..}}.
- * Runs an 802.11k beacon-table measurement (mode 2): the client reports
- * EVERY bss it hears from its cache — no off-channel tuning. Reports flow
- * back through beacon-report notifications. */
+/* Locate request from desired:
+ * {"loc_req":{"mac":..,"seq":..,"iface":"w2v102"}}.
+ * Runs an 802.11k beacon report measurement. Beacon table mode (2) reports
+ * every BSS in the client cache without off-channel tuning; clients that do
+ * not advertise table support fall back to active mode (1) on the serving
+ * channel. Reports flow back through beacon-report notifications. */
 static void run_loc_req(json_object *root)
 {
 	json_object *o;
@@ -4754,13 +4757,19 @@ static void run_loc_req(json_object *root)
 		return;
 	const char *mac = json_get_string(o, "mac");
 	json_object *seqo = NULL;
-	if (!mac || !json_object_object_get_ex(o, "seq", &seqo))
+	if (!mac || !json_object_object_get_ex(o, "seq", &seqo) ||
+	    json_object_get_type(seqo) != json_type_int)
 		return;
 	long long seq = json_object_get_int64(seqo);
-	static long long last_seq;
-	static bool have_seq;
-	if (have_seq && seq == last_seq)
-		return;
+	const char *want_iface = NULL;
+	json_object *ifaceo = NULL;
+	if (json_object_object_get_ex(o, "iface", &ifaceo)) {
+		if (json_object_get_type(ifaceo) != json_type_string)
+			return;
+		want_iface = json_object_get_string(ifaceo);
+		if (!want_iface)
+			return;
+	}
 	unsigned int m[6];
 	char extra[2], cmac[18];
 	if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
@@ -4770,27 +4779,47 @@ static void run_loc_req(json_object *root)
 		return;
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
+	char key[128];
+	snprintf(key, sizeof(key), "%s|%lld|%s", cmac, seq,
+		 want_iface ? want_iface : "");
+	static char last_key[sizeof(key)];
+	if (!strcmp(last_key, key))
+		return;
+	bool matched = false;
 	for (int i = 0; i < g_iface_count; i++) {
+		if (!locate_req_iface_selected(want_iface, g_ifaces[i].name))
+			continue;
 		if (!g_ifaces[i].channel || !g_ifaces[i].op_class)
 			continue; /* status not yet polled */
-		struct blob_buf b = {0};
-		blob_buf_init(&b, 0);
-		blobmsg_add_string(&b, "addr", cmac);
-		blobmsg_add_u32(&b, "mode", 2); /* beacon table */
-		blobmsg_add_u32(&b, "op_class", g_ifaces[i].op_class);
-		blobmsg_add_u32(&b, "channel", g_ifaces[i].channel);
-		blobmsg_add_u32(&b, "duration", 20);
-		int ret = ubus_invoke(g_ubus, g_ifaces[i].id, "rrm_beacon_req",
-				      b.head, NULL, NULL, 500);
-		blob_buf_free(&b);
-		if (ret == 0) {
-			fprintf(stderr, "locate %s: beacon table via %s\n",
-				cmac, g_ifaces[i].name);
-			have_seq = true;
-			last_seq = seq;
-			return;
+		matched = true;
+		for (int attempt = 0; attempt < locate_req_attempts(); attempt++) {
+			int mode = locate_req_mode(attempt);
+			struct blob_buf b = {0};
+			blob_buf_init(&b, 0);
+			blobmsg_add_string(&b, "addr", cmac);
+			blobmsg_add_u32(&b, "mode", (uint32_t)mode);
+			blobmsg_add_u32(&b, "op_class", g_ifaces[i].op_class);
+			blobmsg_add_u32(&b, "channel", g_ifaces[i].channel);
+			blobmsg_add_u32(&b, "duration",
+					(uint32_t)locate_req_duration(mode));
+			int ret = ubus_invoke(g_ubus, g_ifaces[i].id,
+					      "rrm_beacon_req", b.head, NULL,
+					      NULL, 500);
+			blob_buf_free(&b);
+			if (ret == 0) {
+				snprintf(last_key, sizeof(last_key), "%s", key);
+				fprintf(stderr,
+					"locate %s: beacon report mode %d via %s\n",
+					cmac, mode, g_ifaces[i].name);
+				return;
+			}
 		}
+		fprintf(stderr, "locate %s: request failed via %s\n",
+			cmac, g_ifaces[i].name);
 	}
+	if (!matched)
+		fprintf(stderr, "locate %s: no ready interface%s%s\n", cmac,
+			want_iface ? " " : "", want_iface ? want_iface : "");
 }
 
 /* 11v BTM steering from desired: {"btm":[{"mac":..,"target":..,

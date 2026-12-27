@@ -70,6 +70,12 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bo_tmp" \
   ap/agent/tests/beacon_obs_test.c $bp_libs
 "$bo_tmp"
+echo "== Agent locate request mode fallback =="
+lr_tmp="/tmp/opencode/wifictl-locate-req-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$lr_tmp"' EXIT
+cc -Wall -Wextra -Werror -Iap/agent/src -o "$lr_tmp" \
+  ap/agent/tests/locate_req_test.c
+"$lr_tmp"
 echo "== Agent iface cache identity merge =="
 ic_tmp="/tmp/opencode/wifictl-iface-cache-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp"' EXIT
@@ -120,7 +126,9 @@ eval(m[0]);
 const eq = (a,b) => { if (a!==b) throw new Error(a+" != "+b); };
 eq(locateNoteText(null), "");
 eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:2.34}), "Located client 02:00:00:00:00:01 on floor 1 (±2.3 m)");
+eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:20, coarse:true}), "Located client 02:00:00:00:00:01 near serving AP on floor 1 (±20.0 m)");
 if (!src.includes("locateFocusFloor")) throw new Error("locateFocusFloor routing missing");
+if (!src.includes("serving AP location")) throw new Error("coarse locate fallback missing");
 console.log("locateNoteText tests OK");
 '
 echo "== UI chart gap-splitting (pathWithGaps) =="

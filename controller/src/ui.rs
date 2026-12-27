@@ -845,13 +845,13 @@ pub async fn route_ui(
         }
         ("POST", ["locate", mac]) => {
             // Locate button: ask the client's serving AP to run an 11k
-            // beacon-table measurement (client reports every BSS it hears;
-            // no off-channel tuning). The fix matures as reports land.
+            // beacon report measurement. The fix matures as reports land.
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let canonical = match crate::ha::parse_mac(mac) {
                 Ok(m) => crate::splitmac::mac_str(&m),
                 Err(_) => return err_resp("400 Bad Request", "invalid mac"),
             };
+            let _ = backend.sync_remote().await;
             let serving_ap = store
                 .get(
                     &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
@@ -861,11 +861,22 @@ pub async fn route_ui(
             let Some(ap) = serving_ap.filter(|a| !a.is_empty()) else {
                 return err_resp("404 Not Found", "client has no serving AP");
             };
-            store.set_local(
-                StateKey::UserField { client: format!("ap:{ap}"), field: "loc_req".into() },
-                serde_json::json!({"mac": canonical, "seq": now_ms()}),
-                Some(now_ms() + 120_000),
-            );
+            let iface = store
+                .get(
+                    &StateKey::UserField { client: canonical.clone(), field: "iface".into() },
+                    now_ms(),
+                )
+                .and_then(|v| v.as_str().map(String::from));
+            let mut req = serde_json::json!({"mac": canonical, "seq": now_ms()});
+            if let Some(iface) = iface {
+                req["iface"] = serde_json::json!(iface);
+            }
+            if let Err(e) = backend
+                .set_state(format!("ap:{ap}"), "loc_req", req, Some(120_000))
+                .await
+            {
+                return err_resp("502 Bad Gateway", e);
+            }
             json_resp("200 OK", &serde_json::json!({"ok": true, "ap": ap}))
         }
         ("GET", ["locate", mac]) => {
@@ -874,16 +885,56 @@ pub async fn route_ui(
                 return err_resp("400 Bad Request", "invalid mac");
             };
             let canonical = crate::splitmac::mac_str(&m);
+            let _ = backend.sync_remote().await;
             let now = now_ms();
             let obs = crate::locate::client_observations(store, &canonical, now);
             let anchors = crate::locate::anchor_table(store, now);
-            let fix = crate::locate::laterate(&obs, &anchors);
+            let mut fix = crate::locate::laterate(&obs, &anchors);
+            let mut coarse = false;
+            if fix.is_none() {
+                // Clients without 11k support never produce beacon reports.
+                // After one AP poll interval, fall back to the serving AP's
+                // floorplan position as a deliberately coarse fix.
+                let serving_ap = store
+                    .get(
+                        &StateKey::UserField { client: canonical.clone(), field: "ap".into() },
+                        now,
+                    )
+                    .and_then(|v| v.as_str().map(String::from));
+                if let Some(ap) = serving_ap {
+                    let req = store.get(
+                        &StateKey::UserField { client: format!("ap:{ap}"), field: "loc_req".into() },
+                        now,
+                    );
+                    let req_age = req.as_ref().and_then(|r| {
+                        if r.get("mac").and_then(|v| v.as_str()) == Some(canonical.as_str()) {
+                            r.get("seq").and_then(|v| v.as_u64())
+                                .map(|seq| now.saturating_sub(seq))
+                        } else {
+                            None
+                        }
+                    });
+                    if req_age.is_some_and(|a| (35_000..=120_000).contains(&a)) {
+                        if let Some((floor, p)) = crate::ui::ap_placements_snapshot(store, now).get(&ap) {
+                            fix = Some(crate::locate::Fix {
+                                floor: floor.clone(),
+                                x: p.x,
+                                y: p.y,
+                                radius_m: 20.0,
+                                anchors: vec![ap.clone()],
+                            });
+                            coarse = true;
+                        }
+                    }
+                }
+            }
             json_resp(
                 "200 OK",
                 &serde_json::json!({
                     "mac": canonical,
                     "observed": obs.len(),
                     "fix": fix,
+                    "coarse": coarse,
                 }),
             )
         }
@@ -1722,6 +1773,73 @@ ap "ap1" {
         assert!(list["entries"].as_array().unwrap().is_empty());
         let bad = route_ui(&backend, "POST", "/v1/ui/sta/not-a-mac/blacklist", b"{}").await;
         assert!(String::from_utf8_lossy(&bad).starts_with("HTTP/1.1 400"));
+    }
+
+    #[tokio::test]
+    async fn locate_route_queues_ap_request_and_reports_observations() {
+        let (mgr, _dir) = manager("locate-ui");
+        let store = Arc::new(StateStore::new("controller0"));
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let mac = "02:00:00:00:00:81";
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "iface".into() },
+            serde_json::json!("w2v5"),
+            None,
+        );
+        let r = route_ui(&backend, "POST", &format!("/v1/ui/locate/{mac}"), b"{}").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&r));
+        let req = store
+            .get(&StateKey::UserField { client: "ap:ap1".into(), field: "loc_req".into() }, now_ms())
+            .expect("loc_req queued");
+        assert_eq!(req["mac"], mac);
+        assert_eq!(req["iface"], "w2v5");
+        assert!(req["seq"].as_u64().is_some());
+
+        crate::locate::record_observations(
+            &store,
+            mac,
+            &[crate::locate::Observation {
+                bssid: "02:00:00:00:06:01".into(),
+                rcpi: 120,
+            }],
+        );
+        let r = route_ui(&backend, "GET", &format!("/v1/ui/locate/{mac}"), b"").await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let v = json(&r);
+        assert_eq!(v["observed"], 1);
+        assert!(v["fix"].is_null(), "one observation is not enough for a fix");
+        assert_eq!(v["coarse"], false);
+
+        // A client without 11k support gets a coarse serving-AP fix after one
+        // AP poll interval instead of polling forever.
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"floor": "1", "position": "2,5"}),
+            None,
+        );
+        let old_seq = now_ms().saturating_sub(40_000);
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "loc_req".into() },
+            serde_json::json!({"mac": mac, "iface": "w2v5", "seq": old_seq}),
+            Some(now_ms() + 60_000),
+        );
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "beacon_obs".into() },
+            serde_json::json!({"02:00:00:00:06:01": {"rcpi": 120, "at_ms": old_seq}}),
+            None,
+        );
+        let r = route_ui(&backend, "GET", &format!("/v1/ui/locate/{mac}"), b"").await;
+        let v = json(&r);
+        assert_eq!(v["coarse"], true, "{v}");
+        assert_eq!(v["fix"]["floor"], "1");
+        assert_eq!(v["fix"]["x"], 2.0);
+        assert_eq!(v["fix"]["y"], 5.0);
+        assert_eq!(v["fix"]["radius_m"], 20.0);
     }
 
     #[tokio::test]
