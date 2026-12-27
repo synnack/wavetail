@@ -1109,6 +1109,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             }
                         }
                     }
+                    crate::tunnel_state::ensure_bridge_hairpin(&tap_name);
                 }
                 std::thread::sleep(Duration::from_millis(500));
             })

@@ -133,6 +133,24 @@ fn run_cmd(cmd: &str) -> (bool, String) {
     }
 }
 
+/// The split-MAC TAP is a single bridge port carrying all controller-keyed
+/// clients. Client-to-client frames enter and leave that same port, so the
+/// bridge must hairpin them back out splitN.
+pub(crate) fn ensure_bridge_hairpin(ifname: &str) {
+    let path = format!("/sys/class/net/{ifname}/brport/hairpin_mode");
+    if let Ok(v) = std::fs::read_to_string(&path) {
+        if v.trim() == "1" {
+            return;
+        }
+        if std::fs::write(&path, "1\n").is_ok() {
+            return;
+        }
+    }
+    let _ = Command::new("bridge")
+        .args(["link", "set", "dev", ifname, "hairpin", "on"])
+        .status();
+}
+
 /// Distinct AP endpoint IPs known to the store (for shutdown AdminDown
 /// fan-out). Bounded by the fleet size; duplicates removed.
 pub async fn known_ap_endpoints(store: &StateStore) -> Vec<String> {
@@ -1138,6 +1156,7 @@ fn reconcile_vlans(
         if std::path::Path::new("/sys/class/net/split0").exists() {
             run_cmd("ip link set split0 master br100 2>/dev/null");
             run_cmd("ip link set split0 up 2>/dev/null");
+            ensure_bridge_hairpin("split0");
             // Drop stale VLAN memberships from a previous configuration.
             let (_, out) = run_cmd("bridge vlan show dev split0 2>/dev/null");
             for line in out.lines().skip(1) {

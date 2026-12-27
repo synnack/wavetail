@@ -771,6 +771,19 @@ fn mt76_raw_bssids_filters_per_bss() {
 }
 
 #[test]
+fn splitmac_tap_hairpins_client_to_client() {
+    // All split-MAC clients share split0; without hairpin the bridge drops
+    // frames whose ingress and egress port are both split0.
+    let ts = include_str!("../src/tunnel_state.rs");
+    assert!(ts.contains("fn ensure_bridge_hairpin"), "bridge hairpin helper missing");
+    assert!(ts.contains("ensure_bridge_hairpin(\"split0\")"), "split0 hairpin not applied in reconcile");
+    let dp = include_str!("../src/dataplane.rs");
+    assert!(dp.contains("ensure_bridge_hairpin(&tap_name)"), "split0 hairpin not applied by in-process dataplane");
+    let sup = include_str!("../src/dp_supervisor.rs");
+    assert!(sup.contains("ensure_bridge_hairpin(&name)"), "splitN hairpin not applied by supervisor");
+}
+
+#[test]
 fn controller_reconciles_per_vlan_tunnels_at_startup() {
     let main = include_str!("../src/bin/wifictl-controller.rs");
     assert!(main.contains("startup tunnel reconcile"), "controller must reconcile tunnels at startup");

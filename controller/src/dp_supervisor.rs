@@ -200,6 +200,7 @@ fn attach_split_taps(shards: usize) {
                 .args(["link", "set", &name, "up"])
                 .status();
         }
+        crate::tunnel_state::ensure_bridge_hairpin(&name);
         if let Some(vid) = vlan {
             // Remove stale VLAN memberships from a previous configuration.
             if let Ok(out) = Command::new("bridge")
