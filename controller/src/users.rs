@@ -834,25 +834,45 @@ pub struct ControllerRow {
     /// Management IPs: the recorded `local_ip` plus every distinct
     /// `local_endpoint:<id>` APs have reported (covers IPv4 and IPv6 forms).
     pub mgmt_ips: Vec<String>,
-    /// EVPN VTEP source IP (`local_ip`; the tunnels' outer source).
+    /// EVPN VTEP source IP (`local_ip`; the tunnels' outer source). Same
+    /// address as the management IP by construction.
     pub vtep_ip: Option<String>,
-    /// Overlay br100 IPv4 derived from the VTEP's last octet.
-    pub overlay_ip: Option<String>,
     /// Uplink/BFD health; None when never reported.
     pub uplink_healthy: Option<bool>,
     /// Distinct APs that have reported a tunnel source IP for this controller.
     pub aps_served: u64,
+    /// IPs assigned on br100.<vid> subinterfaces: gateway (shared) and this
+    /// controller's internal address, per routed interface.
+    pub routed_interfaces: Vec<RoutedInterfaceIp>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RoutedInterfaceIp {
+    pub vid: u16,
+    /// Gateway (network + 1) — shared by all controllers on the segment.
+    pub gateway_v4: Option<String>,
+    /// This controller's internal address (network + index + 2).
+    pub internal_v4: Option<String>,
+    /// Gateway (network + 1, anycast) — shared.
+    pub gateway_v6: Option<String>,
+    /// This controller's internal IPv6 address.
+    pub internal_v6: Option<String>,
 }
 
 /// Enumerate controllers and their addresses. The canonical controller list
 /// comes from `ha.controllers`; state keys `controller:<id>.{local_ip,uplink}`
-/// and `ap:<ap>.local_endpoint:<id>` supply addresses and health.
+/// and `ap:<ap>.local_endpoint:<id>` supply addresses and health. Routed-
+/// interface IPs are derived from `vlan:<vid>.config` exactly as
+/// tunnel_state assigns them (gateway = network+1 shared, internal =
+/// network + index + 2, index = position in ha.controllers).
 pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
     let snap = store.snapshot(at_ms);
     let mut ids: Vec<String> = Vec::new();
     let mut local_ip: HashMap<String, String> = HashMap::new();
     let mut uplink: HashMap<String, bool> = HashMap::new();
     let mut endpoints: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    // vlan id → (subnet_ipv4, subnet_ipv6) for routed interfaces.
+    let mut routed: HashMap<u16, (Option<String>, Option<String>)> = HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(cid) = client.strip_prefix("controller:") {
@@ -879,6 +899,18 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
                         }
                     }
                 }
+            } else if let Some(vid) = client.strip_prefix("vlan:") {
+                if field == "config" {
+                    if let Ok(vid) = vid.parse::<u16>() {
+                        if let Some(ri) = u.value.get("routed_interface").and_then(|v| v.as_object()) {
+                            let v4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(String::from);
+                            let v6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(String::from);
+                            if v4.is_some() || v6.is_some() {
+                                routed.insert(vid, (v4, v6));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -890,29 +922,71 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
     }
     ids.sort();
     ids.dedup();
+    // Internal offsets are index-based over the canonical list.
+    let mut index_of: HashMap<&str, u32> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        index_of.insert(id.as_str(), i as u32);
+    }
     let mut out = Vec::new();
-    for id in ids {
-        let vtep = local_ip.get(&id).cloned();
-        let mut mgmt: std::collections::BTreeSet<String> = endpoints.get(&id).cloned().unwrap_or_default();
+    for id in &ids {
+        let vtep = local_ip.get(id).cloned();
+        let mut mgmt: std::collections::BTreeSet<String> = endpoints.get(id).cloned().unwrap_or_default();
         if let Some(v) = &vtep {
             mgmt.insert(v.clone());
         }
-        let overlay_ip = vtep.as_deref().and_then(|ip| {
-            let octet = crate::tunnel_state::overlay_octet(ip, &id);
-            if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
-                let o = v4.octets();
-                Some(format!("{}.{}.{}.{}", o[0], o[1], o[2], octet))
-            } else {
-                None
-            }
-        });
+        let internal_off = (*index_of.get(id.as_str()).unwrap_or(&0)).saturating_add(2);
+        let mut rifs: Vec<RoutedInterfaceIp> = Vec::new();
+        let mut rids: Vec<u16> = routed.keys().copied().collect();
+        rids.sort();
+        for vid in rids {
+            let (v4, v6) = &routed[&vid];
+            let (gw4, int4) = v4
+                .as_deref()
+                .and_then(|s| {
+                    let (addr, prefix) = s.split_once('/')?;
+                    let net: std::net::Ipv4Addr = addr.parse().ok()?;
+                    let prefix: u8 = prefix.parse().ok()?;
+                    let base = u32::from(net);
+                    Some((
+                        std::net::Ipv4Addr::from(base + 1).to_string(),
+                        std::net::Ipv4Addr::from(base + internal_off as u32).to_string() + &format!("/{prefix}"),
+                    ))
+                })
+                .map(|(a, b)| (Some(a), Some(b)))
+                .unwrap_or((None, None));
+            let (gw6, int6) = v6
+                .as_deref()
+                .and_then(|s| {
+                    let (addr, prefix) = s.split_once('/')?;
+                    let net: std::net::Ipv6Addr = addr.parse().ok()?;
+                    let prefix: u8 = prefix.parse().ok()?;
+                    let seg = net.octets();
+                    let mut gw = seg;
+                    let mut int = seg;
+                    gw[15] = gw[15].saturating_add(1);
+                    int[15] = int[15].saturating_add(internal_off as u8);
+                    Some((
+                        std::net::Ipv6Addr::from(gw).to_string() + &format!("/{prefix}"),
+                        std::net::Ipv6Addr::from(int).to_string() + &format!("/{prefix}"),
+                    ))
+                })
+                .map(|(a, b)| (Some(a), Some(b)))
+                .unwrap_or((None, None));
+            rifs.push(RoutedInterfaceIp {
+                vid,
+                gateway_v4: gw4,
+                internal_v4: int4,
+                gateway_v6: gw6,
+                internal_v6: int6,
+            });
+        }
         out.push(ControllerRow {
             id: id.clone(),
             mgmt_ips: mgmt.into_iter().collect(),
             vtep_ip: vtep,
-            overlay_ip,
-            uplink_healthy: uplink.get(&id).copied(),
-            aps_served: endpoints.get(&id).map(|s| s.len()).unwrap_or(0) as u64,
+            uplink_healthy: uplink.get(id).copied(),
+            aps_served: endpoints.get(id).map(|s| s.len()).unwrap_or(0) as u64,
+            routed_interfaces: rifs,
         });
     }
     out
@@ -999,6 +1073,51 @@ pub fn aps_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn controllers_row_merges_mgmt_vtep_and_routed_ips() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let put = |client: &str, field: &str, v: serde_json::Value| {
+            store.set_local(
+                StateKey::UserField { client: client.into(), field: field.into() },
+                v,
+                None,
+            );
+        };
+        put("ha", "controllers", json!(["controller0", "controller1"]));
+        put("controller:controller0", "local_ip", json!("10.255.5.44"));
+        put("controller:controller1", "local_ip", json!("10.255.5.45"));
+        put("controller:controller0", "uplink", json!(false));
+        // APs report their per-controller tunnel source: controller1 seen
+        // from two APs via IPv6, controller0 from one.
+        put("ap:ap1", "local_endpoint:controller1", json!("fe80::45"));
+        put("ap:ap2", "local_endpoint:controller1", json!("fe80::45"));
+        put("ap:ap1", "local_endpoint:controller0", json!("10.255.5.44"));
+        // A routed interface on vlan 100: 10.0.100.0/24 and fd00:100::/64.
+        put("vlan:100", "config", json!({"vlan": 100, "routed_interface": {
+            "subnet_ipv4": "10.0.100.0/24", "subnet_ipv6": "fd00:100::/64"}}));
+        let rows = build_controllers(&store, now);
+        assert_eq!(rows.len(), 2);
+        let c0 = rows.iter().find(|r| r.id == "controller0").unwrap();
+        let c1 = rows.iter().find(|r| r.id == "controller1").unwrap();
+        // index 0 -> internal offset 2; index 1 -> 3.
+        assert_eq!(c0.routed_interfaces[0].gateway_v4.as_deref(), Some("10.0.100.1"));
+        assert_eq!(c0.routed_interfaces[0].internal_v4.as_deref(), Some("10.0.100.2/24"));
+        assert_eq!(c0.routed_interfaces[0].gateway_v6.as_deref(), Some("fd00:100::1/64"));
+        assert_eq!(c0.routed_interfaces[0].internal_v6.as_deref(), Some("fd00:100::2"));
+        assert_eq!(c1.routed_interfaces[0].internal_v4.as_deref(), Some("10.0.100.3/24"));
+        // mgmt IPs include both local_ip and AP-reported endpoints.
+        assert!(c0.mgmt_ips.contains(&"10.255.5.44".to_string()));
+        assert!(c0.mgmt_ips.contains(&"10.255.5.44".to_string()) && c0.mgmt_ips.len() == 1);
+        assert!(c1.mgmt_ips.contains(&"10.255.5.45".to_string()));
+        assert!(c1.mgmt_ips.contains(&"fe80::45".to_string()));
+        // AP counts: distinct endpoints per controller.
+        assert_eq!(c0.aps_served, 1);
+        assert_eq!(c1.aps_served, 2);
+        assert_eq!(c0.uplink_healthy, Some(false));
+        assert_eq!(c1.uplink_healthy, None);
+    }
 
     fn put(store: &StateStore, client: &str, field: &str, value: serde_json::Value) {
         store.set_local(
