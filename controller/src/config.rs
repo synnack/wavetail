@@ -2399,7 +2399,9 @@ impl ConfigManager {
             &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
             now_ms(),
         ).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        crate::managed_dhcp::fleet_warnings(&fleet, controllers.len().max(1))
+        let mut warnings = crate::managed_dhcp::fleet_warnings(&fleet, controllers.len().max(1));
+        warnings.extend(crate::fleet::mtu_warnings(&fleet));
+        warnings
     }
 
     fn write_file_atomic(&self, path: &Path, text: &str) -> Result<(), String> {

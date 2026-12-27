@@ -2268,6 +2268,55 @@ pub(crate) fn ap_transport(fleet: &FleetConfig, ap: &ApConfig) -> Result<(bool, 
     Ok((ipsec, wg))
 }
 
+/// Warn when a tunnel-mode AP is configured below the l2tun minimum MTU.
+/// l2tun bypasses IP output and does not fragment outer packets; raw
+/// split-MAC chunks are 1900 bytes before tunnel/encryption headers.
+pub fn mtu_warnings(fleet: &FleetConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    for ap in &fleet.aps {
+        let Ok((_, mtu, _)) = effective_ap_settings(fleet, ap) else { continue };
+        if mtu >= 1900 {
+            continue;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for band in 0..3 {
+            let mut list: &[String] = &[];
+            for group_name in &ap.groups {
+                let Some(group) = fleet.groups.get(group_name) else { continue };
+                let gl = match band {
+                    0 => &group.profiles_2g,
+                    1 => &group.profiles_5g,
+                    _ => &group.profiles_6g,
+                };
+                if !gl.is_empty() {
+                    list = gl;
+                }
+            }
+            let override_list = match band {
+                0 => &ap.profiles_2g,
+                1 => &ap.profiles_5g,
+                _ => &ap.profiles_6g,
+            };
+            if let Some(v) = override_list {
+                list = v;
+            }
+            names.extend(list.iter().map(String::as_str));
+        }
+        for name in names {
+            let Some(profile) = fleet.ssid_profiles.get(name) else { continue };
+            let mode = effective_profile_mode(fleet, profile);
+            if mode != "local-breakout" && !mode.is_empty() {
+                out.push(format!(
+                    "ap '{}': mtu {} with tunnel mode {} requires outer fragmentation/reassembly (performance impact); l2tun requires >=1900 and does not fragment outer packets",
+                    ap.name, mtu, mode
+                ));
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn effective_ap_settings(
     fleet: &FleetConfig,
     ap: &ApConfig,
@@ -2307,6 +2356,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             now,
         ).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         for warning in crate::managed_dhcp::fleet_warnings(fleet, controllers.len().max(1)) {
+            eprintln!("fleet warning: {warning}");
+        }
+        for warning in mtu_warnings(fleet) {
             eprintln!("fleet warning: {warning}");
         }
     }
@@ -3053,6 +3105,51 @@ ap "a3" {
         assert_eq!(ap_transport(&fleet, &fleet.aps[1]).unwrap(), (true, false));
         let text = crate::config::set_config_path(&text, "ap.a2.ap-wireguard", "true").unwrap();
         assert!(crate::config::validate_fleet(&parse_kdl(&text).unwrap()).is_err());
+    }
+
+    #[test]
+    fn mtu_warnings_cover_tunnel_mode_below_l2tun_minimum() {
+        let kdl = r#"site "lab" {
+}
+
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+        tunnel-mode "vxlan"
+    }
+}
+
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "2g" {
+            ssid "p"
+        }
+        radio "5g" {
+            ssid "p"
+        }
+        mtu 1500
+    }
+}
+
+ap "a1" {
+    ap-group "g"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let warnings = mtu_warnings(&fleet);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("1500"), "{warnings:?}");
+        assert!(warnings[0].contains("reassembly"), "{warnings:?}");
+        assert!(warnings[0].contains("1900"), "{warnings:?}");
+
+        let ok = parse_kdl(&kdl.replace("mtu 1500", "mtu 2030")).unwrap();
+        assert!(mtu_warnings(&ok).is_empty());
+        let local = parse_kdl(&kdl.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"local-breakout\"")).unwrap();
+        assert!(mtu_warnings(&local).is_empty());
     }
 
     #[test]

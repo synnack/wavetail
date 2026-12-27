@@ -232,7 +232,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     "ap_mtu_degraded",
                     ap.name.clone(),
                     format!(
-                        "AP {} path MTU to controller is {} (expected {})",
+                        "AP {} path MTU to controller is {} (expected {}); tunnel traffic requires outer fragmentation/reassembly (performance impact)",
                         ap.name, path, exp.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
                     ),
                     m.get("at_ms").and_then(|v| v.as_u64()),

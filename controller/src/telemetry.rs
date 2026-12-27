@@ -911,7 +911,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         if let Some(m) = &mtu_probe {
             if m.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false) {
                 status_reasons.push(format!(
-                    "Path MTU to controller is {} (expected {})",
+                    "Path MTU to controller is {} (expected {}); tunnel traffic requires outer fragmentation/reassembly (performance impact)",
                     m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0),
                     m.get("expected_mtu").and_then(|v| v.as_u64()).filter(|v| *v > 0).map(|v| v.to_string()).unwrap_or_else(|| "?".into())
                 ));
