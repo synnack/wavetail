@@ -182,6 +182,16 @@ pub fn valid_password_hash(encoded: &str) -> bool {
 
 /// Verify a bearer API key. Plaintext keys are compared in constant time
 /// without any KDF; legacy hashed API keys remain accepted.
+/// Generate a fresh random API key token (128-bit hex). Returned to the
+/// operator once by the CLI; stored plaintext in fleet.kdl by design.
+pub fn generate_api_key() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "API key RNG failure".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn verify_api_key_secret(secret: &str, key: &crate::fleet::ApiKeyConfig) -> bool {
     if !key.key.is_empty() {
         verify_slices_are_equal(secret.as_bytes(), key.key.as_bytes()).is_ok()
@@ -474,5 +484,19 @@ mod tests {
         }
         assert!(Role::parse("viewer").is_err());
         assert!(Role::parse("operator").is_err());
+    }
+}
+
+#[cfg(test)]
+mod api_key_generate_tests {
+    use super::*;
+
+    #[test]
+    fn generated_api_keys_are_hex_and_unique() {
+        let a = generate_api_key().unwrap();
+        let b = generate_api_key().unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

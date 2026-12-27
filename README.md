@@ -157,12 +157,11 @@ automatically on GitHub.
 - Planned APs with group/site inheritance, HT/VHT/HE/EHT mode support and
   editable plan review/commit flow.
 
-API keys and MCP:
+### API keys and MCP
 
 ```sh
-# on the controller (admin cert via CLI): create a key and commit it
-wifictl configure
-wifictl set api-key mcp key $(openssl rand -hex 16)   # stored plaintext in fleet.kdl
+# on the controller (admin cert via CLI): generate a key and commit it
+wifictl set api-key mcp key-generate                   # prints the token once; stored plaintext in fleet.kdl
 wifictl set api-key mcp role redacted-viewer           # default; or full-viewer / redacted-viewer+basic-operations / admin
 wifictl commit
 ```

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use serde::Deserialize;
 use std::error::Error;
 use std::io::{Read, Write};
@@ -128,7 +129,7 @@ const AP_PROPS: &[&str] = &[
     "azimuth", "elevation", "txpower", "antenna-gain", "uci", "radio", "ap-group",
 ];
 const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"];
-const API_KEY_PROPS: &[&str] = &["key", "role", "key-hash"];
+const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
@@ -875,7 +876,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "site" => "Site-wide settings",
                 "syslog" => "Remote syslog-TLS forwarding (enabled, host, port, ca, cert, key, facility)",
                 "ui-user" => "Browser UI user account (password-hash, role, disabled)",
-                "api-key" => "Bearer API key for automation/MCP (key plaintext, role)",
+                "api-key" => "Bearer API key for automation/MCP (key plaintext, key-generate, role)",
                 "ssid-profile" => "SSID/security/VLAN/tunnel profile",
                 "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
                 "vlan" => "VLAN VNI, controller ports and routed-interface configuration",
@@ -888,6 +889,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
         return match opt {
             "password" => "Set the UI user's password (Argon2id-hashed locally into password-hash)",
             "password-hash" => "Argon2id password hash (legacy pbkdf2-sha256 accepted)",
+            "key-generate" => "Generate a random API key token and print it once",
             "role" => "Role: redacted-viewer, full-viewer, redacted-viewer+basic-operations or admin",
             "disabled" => "Disable this UI user account",
             "enabled" => "Enable/disable this feature",
@@ -2156,6 +2158,14 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 let path = format!("api-key.{}.key", rest[1]);
                 api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": secret}))).await?;
                 return Ok(CommandOutput::plain("api key set\n"));
+            }
+            // `set api-key <name> key-generate` generates a random token
+            // locally and prints it once so it can be copied into the client.
+            if rest.len() == 3 && rest[0] == "api-key" && rest[2] == "key-generate" {
+                let secret = wifictl_core::auth::generate_api_key()?;
+                let path = format!("api-key.{}.key", rest[1]);
+                api_json(cfg, "POST", "/v1/config/set", Some(serde_json::json!({"path": path, "value": secret}))).await?;
+                return Ok(CommandOutput::plain(format!("api key {}: {secret}\n", rest[1])));
             }
             let (path, value) = set_path_and_value(&rest)
                 .ok_or("usage: set <path...> <value>")?;
@@ -3636,5 +3646,25 @@ vlans {
         .unwrap();
         assert!(out.contains("routed-interface") && out.contains("subnet-ipv4"), "{out}");
         assert!(!out.contains("vlan5") && !out.contains("vlan-id"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod api_key_generate_cli_tests {
+    use super::*;
+
+    #[test]
+    fn set_api_key_key_generate_is_accepted_by_path_resolution() {
+        let args: Vec<String> = ["set", "api-key", "mcp", "key-generate"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "api-key", "mcp", "key-generate"]);
+        let args: Vec<String> = ["set", "api-keys", "api-key", "mcp", "key-generate"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "api-key", "mcp", "key-generate"]);
+        let ctx = CompletionContext::default();
+        let (line, _) = complete_line("set api-key mcp key-g", &ctx);
+        assert_eq!(line, "set api-key mcp key-generate ");
     }
 }
