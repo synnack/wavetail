@@ -30,10 +30,19 @@ pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease", "dhcpv6_requests",
     "rs", "ra", "rs_count",
     "eap_auth_at", "auth_method", "auth_at_ms",
-    // First-address markers: without these a previous session's value
-    // survives a re-association and ipv4_ms is computed across sessions
-    // (seen live as a 17-day "first ipv4" duration).
     "first_ipv4", "first_ipv6",
+];
+
+/// Markers of a *complete* handshake per phase. On re-association a
+/// completed handshake is kept as "the last full handshake" (roams redo
+/// auth/DHCP-observe but not necessarily a fresh exchange), while a pending
+/// one (start without terminal marker) is discarded — it never described a
+/// real exchange.
+const HANDSHAKE_DONE_FIELDS: &[(&str, &str)] = &[
+    ("dhcpv4_start", "dhcpv4_ack"),
+    ("dhcpv6_start", "dhcpv6_reply"),
+    ("rs", "ra"),
+    ("eap_auth_at", "auth_at_ms"),
 ];
 
 /// Record the first timestamp for a per-session event. Existing values win so
@@ -75,15 +84,59 @@ pub(crate) fn bump_counter_until(store: &StateStore, mac: &str, field: &str, don
     bump_counter(store, mac, field);
 }
 
-/// Clear previous-association timing, counter and auth-method markers. The
-/// association timestamp itself is written by the caller after this reset.
+/// Re-association telemetry carry-over. A client can roam (new association)
+/// without dropping its DHCP lease or re-running RS, so timings are not
+/// simply cleared:
+///
+/// - `first_ipv4`/`first_ipv6` belong to the network session and always
+///   survive — they record when the client got its address, whatever AP it
+///   was on.
+/// - a *complete* handshake phase (start marker with its terminal marker:
+///   ack/reply/ra/auth) is kept as the last full handshake for that phase —
+///   the client genuinely completed it, just possibly before this assoc.
+/// - a *pending* phase (start without terminal marker, or a bare nak /
+///   no-lease marker, or a retry counter mid-flight) describes an exchange
+///   that never finished and is discarded, along with the assoc-anchored
+///   counters that would otherwise double-count.
+///
+/// The association timestamp itself is written by the caller after this.
 pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, now: u64) {
+    let keep: Vec<&str> = HANDSHAKE_DONE_FIELDS
+        .iter()
+        .filter_map(|(start, done)| {
+            let has_start = store
+                .get(&StateKey::UserField { client: mac.into(), field: (*start).into() }, now)
+                .is_some();
+            let has_done = store
+                .get(&StateKey::UserField { client: mac.into(), field: (*done).into() }, now)
+                .is_some();
+            (has_start && has_done).then_some(*done)
+        })
+        .chain(["first_ipv4", "first_ipv6"].iter().copied())
+        .collect();
     for field in SESSION_TIMING_FIELDS {
-        if *field == "assoc_at" {
+        if *field == "assoc_at" || keep.contains(&field) {
             continue;
         }
         store.set_local(
             StateKey::UserField { client: mac.to_string(), field: (*field).to_string() },
+            serde_json::Value::Null,
+            Some(now),
+        );
+    }
+    // Reopen the kept phases so a renewed exchange can move the markers:
+    // clear only the *start* marker of a kept phase, leaving the terminal
+    // marker in place would freeze the pair. Instead we snapshot nothing and
+    // let the next DHCPINIT/RS overwrite via record_first_ts — which only
+    // writes when absent. So explicitly null the start markers of kept
+    // phases now; if the client re-runs the exchange the pair updates, and
+    // if it does not, the terminal marker still says "completed at".
+    for (start, _) in HANDSHAKE_DONE_FIELDS {
+        if !keep.contains(start) {
+            continue;
+        }
+        store.set_local(
+            StateKey::UserField { client: mac.to_string(), field: (*start).to_string() },
             serde_json::Value::Null,
             Some(now),
         );
@@ -321,21 +374,34 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             (Some(s), Some(e)) if e >= s => Some(e - s),
             _ => None,
         };
-        let dhcpv4_start_ms = num_field("dhcpv4_start");
-        let dhcpv4_offer_ms = num_field("dhcpv4_offer");
-        let dhcpv4_ack_ms = num_field("dhcpv4_ack");
-        let dhcpv4_nak_ms = num_field("dhcpv4_nak");
-        let dhcpv4_requests = num_field("dhcpv4_requests");
-        let dhcpv6_start_ms = num_field("dhcpv6_start");
-        let dhcpv6_adv_ms = num_field("dhcpv6_adv");
-        let dhcpv6_reply_ms = num_field("dhcpv6_reply");
-        let dhcpv6_nolease_ms = num_field("dhcpv6_nolease");
-        let dhcpv6_requests = num_field("dhcpv6_requests");
-        let rs_ms = num_field("rs");
-        let ra_ms = num_field("ra");
-        let rs_count = num_field("rs_count");
         let auth_failures = num_field("auth_failures");
         let auth_at_ms = num_field("auth_at_ms");
+        // A completed handshake may predate the current association (kept
+        // across roams as the last full exchange). In that case the marker
+        // is its own anchor, so delays describe the exchange instead of a
+        // nonsense assoc-to-marker gap.
+        let anchored = |t: Option<u64>| -> Option<u64> {
+            match (t, assoc_ms) {
+                (Some(t), Some(a)) if t < a => Some(t),
+                (t, _) => t,
+            }
+        };
+        let dhcpv4_start_ms = anchored(num_field("dhcpv4_start"));
+        let dhcpv4_offer_ms = anchored(num_field("dhcpv4_offer"));
+        let dhcpv4_ack_ms = anchored(num_field("dhcpv4_ack"));
+        let dhcpv4_nak_ms = anchored(num_field("dhcpv4_nak"));
+        let dhcpv6_start_ms = anchored(num_field("dhcpv6_start"));
+        let dhcpv6_adv_ms = anchored(num_field("dhcpv6_adv"));
+        let dhcpv6_reply_ms = anchored(num_field("dhcpv6_reply"));
+        let dhcpv6_nolease_ms = anchored(num_field("dhcpv6_nolease"));
+        let rs_ms = anchored(num_field("rs"));
+        let ra_ms = anchored(num_field("ra"));
+        let auth_at_ms = anchored(auth_at_ms);
+        // Retry counters of completed handshakes were cleared at reset; the
+        // remaining counters describe the current assoc and stay assoc-based.
+        let dhcpv4_requests = num_field("dhcpv4_requests");
+        let dhcpv6_requests = num_field("dhcpv6_requests");
+        let rs_count = num_field("rs_count");
         let auth_latency_ms = delay(assoc_ms, auth_at_ms);
         let last_disconnect = f.get("last_disconnect");
         let last_disconnect_ms = last_disconnect
@@ -1077,6 +1143,78 @@ pub fn aps_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn putf(store: &StateStore, mac: &str, field: &str, v: serde_json::Value, now: u64) {
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: field.into() },
+            v,
+            Some(now.saturating_add(TIMING_TTL_MS)),
+        );
+    }
+
+    fn getf(store: &StateStore, mac: &str, field: &str, now: u64) -> Option<serde_json::Value> {
+        store.get(&StateKey::UserField { client: mac.into(), field: field.into() }, now)
+    }
+
+    #[test]
+    fn reassoc_keeps_completed_handshakes_and_first_addrs() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:77";
+        let t0 = crate::now_ms() - 60_000;
+        // Session 1: assoc, completed DHCPv4 + RS, pending dhcpv6 (no reply),
+        // an address, counters mid-flight.
+        putf(&store, mac, "assoc_at", json!(t0), t0);
+        putf(&store, mac, "dhcpv4_start", json!(t0 + 10), t0);
+        putf(&store, mac, "dhcpv4_ack", json!(t0 + 120), t0);
+        putf(&store, mac, "rs", json!(t0 + 30), t0);
+        putf(&store, mac, "ra", json!(t0 + 90), t0);
+        putf(&store, mac, "dhcpv6_start", json!(t0 + 40), t0);
+        putf(&store, mac, "dhcpv6_requests", json!(3), t0);
+        putf(&store, mac, "first_ipv4", json!(t0 + 120), t0);
+        putf(&store, mac, "first_ipv6", json!(t0 + 200), t0);
+        // Roam: new association without dropping the lease.
+        let t1 = t0 + 500;
+        reset_session_telemetry(&store, mac, t1);
+        putf(&store, mac, "assoc_at", json!(t1), t1);
+        // First-address markers survive — the lease and RA state did.
+        assert_eq!(getf(&store, mac, "first_ipv4", t1), Some(json!(t0 + 120)));
+        assert_eq!(getf(&store, mac, "first_ipv6", t1), Some(json!(t0 + 200)));
+        // Completed handshakes keep their terminal markers (the last full
+        // exchange), but reopen the start markers so a fresh exchange can
+        // update the pair.
+        assert_eq!(getf(&store, mac, "dhcpv4_ack", t1), Some(json!(t0 + 120)));
+        assert_eq!(getf(&store, mac, "dhcpv4_start", t1), None);
+        assert_eq!(getf(&store, mac, "ra", t1), Some(json!(t0 + 90)));
+        assert_eq!(getf(&store, mac, "rs", t1), None);
+        // The pending dhcpv6 exchange (start, no reply) and its in-flight
+        // counter are gone.
+        assert_eq!(getf(&store, mac, "dhcpv6_start", t1), None);
+        assert_eq!(getf(&store, mac, "dhcpv6_requests", t1), None);
+        // A fresh DHCPv4 exchange after the roam replaces the kept pair.
+        putf(&store, mac, "dhcpv4_start", json!(t1 + 5), t1);
+        putf(&store, mac, "dhcpv4_ack", json!(t1 + 125), t1);
+        let now2 = crate::now_ms();
+        assert_eq!(getf(&store, mac, "dhcpv4_start", now2), Some(json!(t1 + 5)));
+        assert_eq!(getf(&store, mac, "dhcpv4_ack", now2), Some(json!(t1 + 125)));
+    }
+
+    #[test]
+    fn row_anchors_completed_handshake_before_assoc() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:88";
+        // Assoc 10s ago; a DHCPv4 ack recorded 30s ago (kept from before the
+        // roam, plus a live ipv4 so the row is built).
+        putf(&store, mac, "assoc_at", json!(now - 10_000), now);
+        putf(&store, mac, "dhcpv4_ack", json!(now - 30_000), now);
+        putf(&store, mac, "ipv4", json!("10.0.100.9"), now);
+        let rows = build_users(&store, now);
+        let row = rows.iter().find(|r| r.mac == mac).unwrap();
+        // Anchored to the marker itself: the exchange took 0ms (start==ack
+        // anchor), not a nonsense 20ms-into-the-future gap.
+        assert_eq!(row.dhcpv4_ack_ms, Some(now - 30_000));
+        assert_eq!(row.dhcpv4_start_ms, None);
+    }
 
     #[test]
     fn controllers_row_merges_mgmt_vtep_and_routed_ips() {

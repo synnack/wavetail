@@ -1809,6 +1809,20 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     if let Some(tl) = user_detail_timeline(u) {
         out.push_str(&tl);
     }
+    // A handshake completed before this association (kept across roams)
+    // shows as its own line - it is the last full exchange, not this assoc's.
+    for (label, key) in [
+        ("last dhcpv4 ack", "dhcpv4_ack_ms"),
+        ("last dhcpv6 reply", "dhcpv6_reply_ms"),
+        ("last ra", "ra_ms"),
+        ("last auth", "auth_at_ms"),
+    ] {
+        if let (Some(t), Some(a)) = (n(key), n("assoc_ms")) {
+            if t < a {
+                line(label, fmt_ago(now, t), &mut out);
+            }
+        }
+    }
 
     // Durations the AP did not hand us timestamps for, plus counters.
     // Values that predate the association by more than a minute cannot be
