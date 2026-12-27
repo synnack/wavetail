@@ -469,6 +469,114 @@ fn managed_dhcp_answers_tunnel_client_without_wired_relay() {
 }
 
 #[test]
+fn dhcp_relay_exchanges_with_fake_external_server() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100);
+    store.set_local(
+        StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+        serde_json::json!({
+            "routed_interface": {
+                "dhcp": true,
+                "subnet_ipv4": "10.0.100.0/24",
+                "subnet_ipv6": null,
+                "ipv6_only_preferred": null,
+                "dhcp_relay": ["127.0.0.1"],
+                "router_advertisements": false,
+                "name_servers": ["10.0.0.53"]
+            }
+        }),
+        None,
+    );
+
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let server_port = server.local_addr().unwrap().port();
+    let server_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for (want_type, reply_type) in [(1u8, 2u8), (3u8, 5u8)] {
+            let (n, peer) = server.recv_from(&mut buf).expect("relay request");
+            let p = &buf[..n];
+            assert!(p.len() >= 244 && p[236..240] == [99, 130, 83, 99]);
+            assert_eq!(p[0], 1);
+            assert_eq!(p[3], 1, "relay hops incremented");
+            assert_eq!(&p[24..28], &[10, 0, 100, 2], "giaddr set to controller internal address");
+            let mut off = 240usize;
+            let mut msg_type = None;
+            let mut has_82 = false;
+            while off < p.len() {
+                let code = p[off];
+                if code == 255 { break; }
+                if code == 0 { off += 1; continue; }
+                let len = p[off + 1] as usize;
+                if code == 53 && len == 1 { msg_type = Some(p[off + 2]); }
+                if code == 82 { has_82 = true; }
+                off += 2 + len;
+            }
+            assert_eq!(msg_type, Some(want_type));
+            assert!(has_82, "option 82 preserved toward relay server");
+            let xid = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+            let mut chaddr = [0u8; 6];
+            chaddr.copy_from_slice(&p[28..34]);
+            let mut reply = vec![0u8; 244];
+            reply[0] = 2;
+            reply[1] = 1;
+            reply[2] = 6;
+            reply[4..8].copy_from_slice(&xid.to_be_bytes());
+            reply[16..20].copy_from_slice(&[10, 0, 100, 5]);
+            reply[24..28].copy_from_slice(&[10, 0, 100, 2]);
+            reply[28..34].copy_from_slice(&chaddr);
+            reply[236..240].copy_from_slice(&[99, 130, 83, 99]);
+            reply[240..244].copy_from_slice(&[53, 1, reply_type, 255]);
+            server.send_to(&reply, peer).unwrap();
+        }
+    });
+
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[], store.clone());
+    let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    relay_sock.set_nonblocking(true).unwrap();
+    {
+        let mut sh = sim.shared.lock().unwrap();
+        sh.relay_socket = Some(relay_sock.clone());
+        sh.relay_port = server_port;
+    }
+    {
+        let sh = sim.shared.clone();
+        let st = store.clone();
+        std::thread::spawn(move || crate::proxy_io::relay_receiver(relay_sock, sh, st));
+    }
+    let wait_reply = |sim: &mut Sim| -> Vec<(String, Vec<u8>)> {
+        for _ in 0..200 {
+            let caps = sim.clear();
+            if !caps.is_empty() { return caps; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for relayed DHCP reply");
+    };
+
+    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x77770001));
+    if caps.is_empty() { caps = wait_reply(&mut sim); }
+    let offer = one(&caps, "tun100");
+    let msg = crate::ha::parse_dhcpv4(&offer).expect("offer parses");
+    assert_eq!(msg.msg_type, Some(2));
+    assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
+    assert_eq!(&offer[0..6], &mac);
+
+    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x77770001));
+    if caps.is_empty() { caps = wait_reply(&mut sim); }
+    let ack = one(&caps, "tun100");
+    let msg = crate::ha::parse_dhcpv4(&ack).expect("ack parses");
+    assert_eq!(msg.msg_type, Some(5));
+    assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
+    server_thread.join().unwrap();
+}
+
+#[test]
 fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

@@ -391,6 +391,8 @@ pub(crate) struct ProxyShared {
     pub(crate) managed_dhcp: crate::managed_dhcp::ManagedDhcp,
     /// UDP socket for L3 DHCPv4 relay replies (bound to port 67).
     pub(crate) relay_socket: Option<Arc<std::net::UdpSocket>>,
+    /// Destination UDP port for DHCP relay servers (67 in production).
+    pub(crate) relay_port: u16,
 }
 
 impl ProxyShared {
@@ -406,6 +408,7 @@ impl ProxyShared {
             split_default_vlan: crate::dataplane::read_split_default_vlan(),
             managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
             relay_socket: None,
+            relay_port: 67,
         }
     }
     pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
@@ -420,6 +423,7 @@ impl ProxyShared {
             split_default_vlan: 0,
             managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
             relay_socket: None,
+            relay_port: 67,
         }
     }
     pub(crate) fn send_to_iface(&self, iface: &str, frame: &[u8]) {
@@ -1207,10 +1211,13 @@ pub(crate) fn handle_tunnel_frame(
                         crate::managed_dhcp::ManagedOutcome::NotManaged => {}
                         crate::managed_dhcp::ManagedOutcome::Consumed => return,
                         crate::managed_dhcp::ManagedOutcome::Relay { servers, payload } => {
-                            let sock = shared.lock().unwrap().relay_socket.clone();
+                            let (sock, port) = {
+                                let sh = shared.lock().unwrap();
+                                (sh.relay_socket.clone(), sh.relay_port)
+                            };
                             if let Some(sock) = sock {
                                 for server in servers {
-                                    let _ = sock.send_to(&payload, (server, 67));
+                                    let _ = sock.send_to(&payload, (server, port));
                                 }
                                 crate::metrics::proxy_dhcpv4_relayed();
                             }
@@ -1624,7 +1631,7 @@ fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
     }
 }
 
-fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<ProxyShared>>, store: Arc<StateStore>) {
+pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<ProxyShared>>, store: Arc<StateStore>) {
     let mut buf = vec![0u8; 4096];
     loop {
         match sock.recv_from(&mut buf) {
