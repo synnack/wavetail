@@ -478,6 +478,9 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
         ("GET", "/v1/state/aps") => {
             response("200 OK", &crate::users::aps_json(store, now_ms()))
         }
+        ("GET", "/v1/state/controllers") => {
+            response("200 OK", &crate::users::controllers_json(store, now_ms()))
+        }
         ("GET", "/v1/state/ops") => {
             response("200 OK", &crate::ops::ops_state_json(store, now_ms()))
         }

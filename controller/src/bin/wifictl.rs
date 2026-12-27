@@ -131,7 +131,7 @@ const API_KEY_PROPS: &[&str] = &["key", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "mdns"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns"];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
 const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
@@ -686,7 +686,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" | "cli" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, users, APs or mDNS database",
+        "show" => "Show active/candidate configuration, diff, users, APs, controllers or mDNS database",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -1013,6 +1013,51 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     out
 }
 
+/// Shared aligned-table renderer (space-padded columns, `│` separators).
+fn render_aligned(headers: &[String], rows: &[Vec<String>]) -> String {
+    let cols = headers.len();
+    let mut widths = vec![0usize; cols];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        let mut out = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" │ ");
+            }
+            out.push_str(c);
+            let pad = widths[i].saturating_sub(c.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+        out
+    };
+    let mut out = String::new();
+    out.push_str(&fmt_row(headers));
+    out.push('\n');
+    for i in 0..cols {
+        if i > 0 {
+            out.push_str("─┼─");
+        }
+        for _ in 0..widths[i] {
+            out.push('─');
+        }
+    }
+    out.push('\n');
+    for row in rows {
+        out.push_str(&fmt_row(row));
+        out.push('\n');
+    }
+    out
+}
+
 fn render_aps_table(aps: &[serde_json::Value]) -> String {
     let headers: Vec<String> = ["AP", "MODEL", "ENDPOINT", "2G", "5G", "6G", "TOTAL"]
         .into_iter()
@@ -1160,6 +1205,105 @@ async fn aps_table(cfg: &CliConfig, prefix: Option<&str>) -> Result<String, Box<
         });
     }
     Ok(render_aps_table(&aps))
+}
+
+async fn controllers_table(cfg: &CliConfig) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/controllers", None).await?;
+    let controllers: Vec<serde_json::Value> = v["controllers"].as_array().cloned().unwrap_or_default();
+    Ok(render_controllers_table(&controllers))
+}
+
+async fn controllers_detail(cfg: &CliConfig) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/controllers", None).await?;
+    let controllers: Vec<serde_json::Value> = v["controllers"].as_array().cloned().unwrap_or_default();
+    Ok(render_controllers_detail(&controllers))
+}
+
+fn render_controllers_table(controllers: &[serde_json::Value]) -> String {
+    let headers: Vec<String> = ["CONTROLLER", "MGMT IP", "OVERLAY IP (br100)", "EVPN VTEP", "UPLINK", "APS"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for c in controllers {
+        let s = |k: &str| c.get(k).and_then(|v| v.as_str()).map(String::from);
+        let mgmt = c
+            .get("mgmt_ips")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        let n = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        rows.push(vec![
+            s("id").unwrap_or_else(|| "-".into()),
+            mgmt,
+            s("overlay_ip").unwrap_or_else(|| "-".into()),
+            s("vtep_ip").unwrap_or_else(|| "-".into()),
+            match c.get("uplink_healthy") {
+                Some(serde_json::Value::Bool(true)) => "healthy".into(),
+                Some(serde_json::Value::Bool(false)) => "DOWN".into(),
+                _ => "unknown".into(),
+            },
+            n("aps_served").unwrap_or_else(|| "0".into()),
+        ]);
+    }
+    if rows.is_empty() {
+        return "(none)\n".into();
+    }
+    render_aligned(&headers, &rows)
+}
+
+fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
+    if controllers.is_empty() {
+        return "(none)\n".into();
+    }
+    let mut out = String::new();
+    for c in controllers {
+        let s = |k: &str| c.get(k).and_then(|v| v.as_str()).map(String::from);
+        out.push_str(&format!(
+            "{}\n",
+            s("id").unwrap_or_else(|| "-".into())
+        ));
+        let mgmt = c
+            .get("mgmt_ips")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!("  management IPs:   {}\n", mgmt));
+        out.push_str(&format!(
+            "  EVPN VTEP:        {}\n",
+            s("vtep_ip").unwrap_or_else(|| "-".into())
+        ));
+        out.push_str(&format!(
+            "  overlay (br100):  {}\n",
+            s("overlay_ip").unwrap_or_else(|| "-".into())
+        ));
+        out.push_str(&format!(
+            "  uplink:           {}\n",
+            match c.get("uplink_healthy") {
+                Some(serde_json::Value::Bool(true)) => "healthy",
+                Some(serde_json::Value::Bool(false)) => "DOWN",
+                _ => "unknown",
+            }
+        ));
+        out.push_str(&format!(
+            "  APs served:       {}\n",
+            c.get("aps_served").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 async fn users_table(
@@ -1543,13 +1687,20 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(aps_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
+                [a, t @ ..] if a == "controllers" => {
+                    match t {
+                        [] => Ok(CommandOutput::plain(controllers_table(cfg).await?)),
+                        [d] if d == "detail" => Ok(CommandOutput::plain(controllers_detail(cfg).await?)),
+                        _ => Err("usage: show controllers [detail]".into()),
+                    }
+                }
                 [a, tail @ ..] if a == "mdns" => {
                     if tail.len() > 1 {
                         return Err("usage: show mdns [filter]".into());
                     }
                     Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show mdns [filter]".into()),
+                _ => Err("usage: show configuration | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
             }
         }
         "configure" => {

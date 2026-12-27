@@ -702,7 +702,10 @@ fn local_present(out: &str, local: &str) -> bool {
         || out.ends_with(&format!("local [{local}]"))
 }
 
-fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
+/// The controller's overlay (br100) IPv4 last octet: same rule the tunnel
+/// dataplane uses, so the CLI can display the address without duplicating
+/// the derivation. Public for `show controllers`.
+pub fn overlay_octet(my_lan_ip: &str, controller_id: &str) -> u8 {
     if let Ok(v4) = my_lan_ip.parse::<Ipv4Addr>() {
         return v4.octets()[3];
     }

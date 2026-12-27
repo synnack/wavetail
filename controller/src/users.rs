@@ -829,6 +829,100 @@ pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serd
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ControllerRow {
+    pub id: String,
+    /// Management IPs: the recorded `local_ip` plus every distinct
+    /// `local_endpoint:<id>` APs have reported (covers IPv4 and IPv6 forms).
+    pub mgmt_ips: Vec<String>,
+    /// EVPN VTEP source IP (`local_ip`; the tunnels' outer source).
+    pub vtep_ip: Option<String>,
+    /// Overlay br100 IPv4 derived from the VTEP's last octet.
+    pub overlay_ip: Option<String>,
+    /// Uplink/BFD health; None when never reported.
+    pub uplink_healthy: Option<bool>,
+    /// Distinct APs that have reported a tunnel source IP for this controller.
+    pub aps_served: u64,
+}
+
+/// Enumerate controllers and their addresses. The canonical controller list
+/// comes from `ha.controllers`; state keys `controller:<id>.{local_ip,uplink}`
+/// and `ap:<ap>.local_endpoint:<id>` supply addresses and health.
+pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
+    let snap = store.snapshot(at_ms);
+    let mut ids: Vec<String> = Vec::new();
+    let mut local_ip: HashMap<String, String> = HashMap::new();
+    let mut uplink: HashMap<String, bool> = HashMap::new();
+    let mut endpoints: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if let Some(cid) = client.strip_prefix("controller:") {
+                if field == "local_ip" {
+                    if let Some(ip) = u.value.as_str() {
+                        local_ip.insert(cid.to_string(), ip.to_string());
+                    }
+                } else if field == "uplink" {
+                    if let Some(h) = u.value.as_bool() {
+                        uplink.insert(cid.to_string(), h);
+                    }
+                }
+            } else if field.starts_with("local_endpoint:") {
+                if let Some(ip) = u.value.as_str() {
+                    if let Some(cid) = field.strip_prefix("local_endpoint:") {
+                        endpoints.entry(cid.to_string()).or_default().insert(ip.to_string());
+                    }
+                }
+            } else if client == "ha" && field == "controllers" {
+                if let Some(list) = u.value.as_array() {
+                    for v in list {
+                        if let Some(id) = v.as_str() {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for cid in local_ip.keys() {
+        ids.push(cid.clone());
+    }
+    for cid in endpoints.keys() {
+        ids.push(cid.clone());
+    }
+    ids.sort();
+    ids.dedup();
+    let mut out = Vec::new();
+    for id in ids {
+        let vtep = local_ip.get(&id).cloned();
+        let mut mgmt: std::collections::BTreeSet<String> = endpoints.get(&id).cloned().unwrap_or_default();
+        if let Some(v) = &vtep {
+            mgmt.insert(v.clone());
+        }
+        let overlay_ip = vtep.as_deref().and_then(|ip| {
+            let octet = crate::tunnel_state::overlay_octet(ip, &id);
+            if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+                let o = v4.octets();
+                Some(format!("{}.{}.{}.{}", o[0], o[1], o[2], octet))
+            } else {
+                None
+            }
+        });
+        out.push(ControllerRow {
+            id: id.clone(),
+            mgmt_ips: mgmt.into_iter().collect(),
+            vtep_ip: vtep,
+            overlay_ip,
+            uplink_healthy: uplink.get(&id).copied(),
+            aps_served: endpoints.get(&id).map(|s| s.len()).unwrap_or(0) as u64,
+        });
+    }
+    out
+}
+
+pub fn controllers_json(store: &StateStore, at_ms: u64) -> serde_json::Value {
+    serde_json::json!({ "controllers": build_controllers(store, at_ms) })
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ApRow {
     pub name: String,
     pub model: Option<String>,
