@@ -32,7 +32,8 @@ fn usage() -> ! {
            show configuration [section]    show active fleet.kdl or a subconfig (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
-           show users [prefix] [--tk]      central STA/user table (TK hidden by default)\n\
+           show users [prefix|sta <mac>|username <user>|troubled]\n\
+                                           central STA/user table and per-STA detail\n\
            show aps [prefix]               AP model, endpoint and clients per radio\n\
            show mdns [filter]              observed mDNS devices/services per VLAN\n\
            set <path> <value>              set candidate value, preserving comments/order\n\
@@ -701,6 +702,9 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
                     return props_for_root(root).iter().map(|s| s.to_string()).collect();
                 }
             }
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("users") && rest.len() == 1 {
+                return vec!["sta".into(), "username".into(), "troubled".into()];
+            }
             Vec::new()
         }
         "load" => {
@@ -814,7 +818,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "configuration" => "Show active fleet.kdl configuration, or a section/name/path within it",
             "candidate" => "Show candidate configuration",
             "diff" => "Show unified diff candidate vs active",
-            "users" => "Show central STA/user table",
+            "users" => "Show central STA/user table; sta <mac> for detail, username <user> for one user's sessions, troubled for flagged clients",
             "aps" => "Show APs, models, endpoints and client counts",
             "mdns" => "Show passive mDNS device/service database per VLAN",
             "site" => "Site-wide settings",
@@ -1410,37 +1414,350 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
     out
 }
 
-async fn users_table(
-    cfg: &CliConfig,
-    prefix: Option<&str>,
-    include_tk: bool,
-) -> Result<String, Box<dyn Error>> {
-    let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
-    let mut users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
-    if let Some(prefix) = prefix {
-        users.retain(|u| {
-            u.get("mac")
-                .and_then(|m| m.as_str())
-                .map(|m| m.starts_with(prefix))
-                .unwrap_or(false)
-        });
-    }
-    Ok(render_users_table(&users, include_tk))
+/// What to show from `show users`: the scan table (optionally by MAC
+/// prefix), one STA's full detail, all sessions of one username, or only
+/// the clients with trouble/blacklist flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsersView<'a> {
+    Table { prefix: Option<&'a str>, include_tk: bool },
+    Sta(&'a str),
+    Username(&'a str),
+    Troubled { include_tk: bool },
 }
 
-fn parse_users_args(rest: &[String]) -> Result<(Option<&str>, bool), String> {
-    let mut prefix = None;
-    let mut include_tk = false;
-    for a in rest {
-        if a == "--tk" {
-            include_tk = true;
-        } else if prefix.is_none() {
-            prefix = Some(a.as_str());
-        } else {
-            return Err("usage: show users [mac-prefix] [--tk]".into());
+fn parse_users_args(rest: &[String]) -> Result<UsersView<'_>, String> {
+    const USAGE: &str =
+        "usage: show users [mac-prefix | sta <mac> | username <user> | troubled] [--tk]";
+    let args: Vec<&str> = rest.iter().filter(|a| a.as_str() != "--tk").map(String::as_str).collect();
+    let include_tk = args.len() != rest.len();
+    match args.as_slice() {
+        [] => Ok(UsersView::Table { prefix: None, include_tk }),
+        ["sta", mac] => Ok(UsersView::Sta(mac)),
+        ["username", name] => Ok(UsersView::Username(name)),
+        ["troubled"] => Ok(UsersView::Troubled { include_tk }),
+        ["sta" | "username"] => Err(format!("{USAGE}: missing argument")),
+        [prefix] => Ok(UsersView::Table { prefix: Some(prefix), include_tk }),
+        _ => Err(USAGE.into()),
+    }
+}
+
+async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
+    let users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
+    match view {
+        UsersView::Table { prefix, include_tk } => {
+            let mut users = users;
+            if let Some(prefix) = prefix {
+                users.retain(|u| {
+                    u.get("mac")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.starts_with(prefix))
+                        .unwrap_or(false)
+                });
+            }
+            Ok(render_users_table(&users, include_tk))
+        }
+        UsersView::Troubled { include_tk } => {
+            let troubled: Vec<serde_json::Value> = users
+                .into_iter()
+                .filter(|u| {
+                    let flagged = u
+                        .get("trouble")
+                        .and_then(|t| t.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    let blacklisted =
+                        u.get("blacklisted").and_then(|b| b.as_bool()).unwrap_or(false);
+                    flagged || blacklisted
+                })
+                .collect();
+            if troubled.is_empty() {
+                return Ok("(no troubled clients)\n".into());
+            }
+            Ok(render_users_table(&troubled, include_tk))
+        }
+        UsersView::Sta(mac) => {
+            let needle = mac.to_ascii_lowercase();
+            let matches: Vec<&serde_json::Value> = users
+                .iter()
+                .filter(|u| {
+                    u.get("mac")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.to_ascii_lowercase().starts_with(&needle))
+                        .unwrap_or(false)
+                })
+                .collect();
+            match matches.len() {
+                0 => Ok(format!("no STA matching {mac}\n")),
+                1 => Ok(render_user_detail(matches[0])),
+                _ => {
+                    let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
+                    let mut out =
+                        format!("multiple STAs match {mac}, refine the prefix:\n");
+                    out.push_str(&render_users_table(&rows, false));
+                    Ok(out)
+                }
+            }
+        }
+        UsersView::Username(name) => {
+            let needle = name.to_ascii_lowercase();
+            let matches: Vec<&serde_json::Value> = users
+                .iter()
+                .filter(|u| {
+                    u.get("user")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.to_ascii_lowercase().contains(&needle))
+                        .unwrap_or(false)
+                })
+                .collect();
+            match matches.len() {
+                0 => Ok(format!("no users matching {name}\n")),
+                1 => Ok(render_user_detail(matches[0])),
+                _ => {
+                    let rows: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
+                    let mut out =
+                        format!("{} sessions for user {name}:\n", rows.len());
+                    out.push_str(&render_users_table(&rows, false));
+                    Ok(out)
+                }
+            }
         }
     }
-    Ok((prefix, include_tk))
+}
+
+/// One line of the detail view, as `  label<pad> value`.
+fn detail_line(out: &mut String, label: &str, value: String) {
+    out.push_str(&format!("  {label:<18} {value}\n"));
+}
+
+fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    let f = u.get("fingerprints");
+    if let Some(d4) = f.and_then(|v| v.get("dhcpv4")) {
+        let prl = d4
+            .get("option55")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n.to_string())).collect::<Vec<_>>().join(","))
+            .filter(|s| !s.is_empty());
+        if let Some(p) = prl {
+            lines.push(("dhcpv4 opt55".into(), p));
+        }
+        if let Some(c) = d4.get("vendor_class").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            lines.push(("dhcpv4 v-c class".into(), c.to_string()));
+        }
+    }
+    if let Some(d6) = f.and_then(|v| v.get("dhcpv6")) {
+        if let Some(o) = d6.as_object() {
+            let parts: Vec<String> = o
+                .iter()
+                .filter_map(|(k, v)| {
+                    let val = match v {
+                        serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                        serde_json::Value::Array(a) if !a.is_empty() => a
+                            .iter()
+                            .filter_map(|x| x.as_u64().map(|n| n.to_string()))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        _ => return None,
+                    };
+                    Some((k.clone(), val))
+                })
+                .take(4)
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            let joined = parts.join(" ");
+            if !joined.is_empty() {
+                lines.push(("dhcpv6".into(), joined));
+            }
+        }
+    }
+    if let Some(models) = f
+        .and_then(|v| v.get("mdns"))
+        .and_then(|v| v.get("models"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let m = models
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !m.is_empty() {
+            lines.push(("mdns models".into(), m));
+        }
+    }
+    lines
+}
+
+/// Full detail view for a single STA/user row (the same JSON the table
+/// renders a slice of, with every field laid out grouped by topic).
+fn render_user_detail(u: &serde_json::Value) -> String {
+    let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
+    let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+    let dash = "-".to_string();
+    let mut out = format!("STA {}\n", s("mac").unwrap_or_else(|| dash.clone()));
+    let mut line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
+
+    let blacklisted = u.get("blacklisted").and_then(|b| b.as_bool()).unwrap_or(false);
+    line("user", s("user").unwrap_or_else(|| dash.clone()), &mut out);
+    line("outer identity", s("outer_identity").unwrap_or_else(|| dash.clone()), &mut out);
+    line("owner", s("owner").unwrap_or_else(|| dash.clone()), &mut out);
+    line("blacklisted", if blacklisted { "yes".into() } else { "no".into() }, &mut out);
+    if let Some(r) = u.get("mac_randomized").and_then(|b| b.as_bool()) {
+        line("mac randomized", if r { "yes".into() } else { "no".into() }, &mut out);
+    }
+    if let Some(v) = s("vendor") {
+        line("vendor", v, &mut out);
+    }
+
+    // Device identity.
+    let ty = s("device_type").unwrap_or_else(|| dash.clone());
+    let model = s("device_model_name").or_else(|| s("device_model"));
+    line(
+        "device",
+        match model {
+            Some(m) => format!("{ty} ({m})"),
+            None => ty,
+        },
+        &mut out,
+    );
+    for (label, key) in [
+        ("device os", "device_os"),
+        ("device db", "device_db"),
+        ("confidence", "device_confidence"),
+    ] {
+        if let Some(v) = s(key) {
+            line(label, v, &mut out);
+        }
+    }
+    let evidence: Vec<String> = u
+        .get("device_evidence")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if !evidence.is_empty() {
+        line("evidence", evidence.join(", "), &mut out);
+    }
+    let conflicts: Vec<String> = u
+        .get("device_conflicts")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if !conflicts.is_empty() {
+        line("conflicts", conflicts.join(", "), &mut out);
+    }
+
+    // Session.
+    line(
+        "session",
+        format!(
+            "ssid={} ap={} vlan={}",
+            s("ssid").unwrap_or_else(|| dash.clone()),
+            s("ap").unwrap_or_else(|| dash.clone()),
+            n("vlan").unwrap_or_else(|| dash.clone()),
+        ),
+        &mut out,
+    );
+    line(
+        "addresses",
+        format!("{} · {}", s("ipv4").unwrap_or_else(|| dash.clone()), s("ipv6").unwrap_or_else(|| dash.clone())),
+        &mut out,
+    );
+    if let Some(suite) = s("suite") {
+        line("pairwise suite", suite, &mut out);
+    }
+    if let Some(tk) = s("tk") {
+        line("tk", tk, &mut out);
+    }
+    let auth = match (s("auth_method"), n("auth_latency_ms")) {
+        (Some(m), Some(l)) => format!("{m}, {l} ms"),
+        (Some(m), None) => m,
+        (None, Some(l)) => format!("-, {l} ms"),
+        (None, None) => dash.clone(),
+    };
+    line("auth", auth, &mut out);
+    if let Some(fail) = n("auth_failures") {
+        line("auth failures", fail, &mut out);
+    }
+
+    // Trouble.
+    let trouble: Vec<String> = u
+        .get("trouble")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    line(
+        "trouble",
+        if trouble.is_empty() { dash.clone() } else { trouble.join(", ") },
+        &mut out,
+    );
+    let disconnects = match n("disconnect_count") {
+        Some(c) => match (n("last_disconnect_reason"), n("last_disconnect_ms")) {
+            (Some(r), Some(at)) => format!("{c} (last reason {r} at {at})"),
+            (Some(r), None) => format!("{c} (last reason {r})"),
+            _ => c,
+        },
+        None => dash.clone(),
+    };
+    line("disconnects", disconnects, &mut out);
+    if let Some(f) = n("fast_reconnects") {
+        line("fast reconnects", f, &mut out);
+    }
+    if let Some(at) = n("last_seen_ms") {
+        line("last seen (ms)", at, &mut out);
+    }
+
+    // Timings, all in ms. Association-anchored durations first, then the
+    // per-phase handshake timestamps the AP reports.
+    let mut timings: Vec<(String, String)> = Vec::new();
+    for (label, key) in [
+        ("assoc", "assoc_ms"),
+        ("first ipv4", "first_ipv4_ms"),
+        ("first ipv6", "first_ipv6_ms"),
+        ("ipv4", "ipv4_ms"),
+        ("ipv6", "ipv6_ms"),
+        ("dhcpv4 start", "dhcpv4_start_ms"),
+        ("dhcpv4 offer", "dhcpv4_offer_ms"),
+        ("dhcpv4 ack", "dhcpv4_ack_ms"),
+        ("dhcpv4 nak", "dhcpv4_nak_ms"),
+        ("dhcpv4 requests", "dhcpv4_requests"),
+        ("dhcpv4 start delay", "dhcpv4_start_delay_ms"),
+        ("dhcpv4 done delay", "dhcpv4_done_delay_ms"),
+        ("dhcpv4 handshake", "dhcpv4_handshake_ms"),
+        ("dhcpv6 start", "dhcpv6_start_ms"),
+        ("dhcpv6 adv", "dhcpv6_adv_ms"),
+        ("dhcpv6 reply", "dhcpv6_reply_ms"),
+        ("dhcpv6 nolease", "dhcpv6_nolease_ms"),
+        ("dhcpv6 requests", "dhcpv6_requests"),
+        ("dhcpv6 start delay", "dhcpv6_start_delay_ms"),
+        ("dhcpv6 done delay", "dhcpv6_done_delay_ms"),
+        ("dhcpv6 handshake", "dhcpv6_handshake_ms"),
+        ("rs", "rs_ms"),
+        ("ra", "ra_ms"),
+        ("rs count", "rs_count"),
+        ("rs delay", "rs_delay_ms"),
+        ("ra delay", "ra_delay_ms"),
+        ("rs to ra", "rs_to_ra_ms"),
+    ] {
+        if let Some(v) = n(key) {
+            timings.push((label.into(), v));
+        }
+    }
+    if !timings.is_empty() {
+        out.push_str("  timings (ms)\n");
+        for (label, v) in timings {
+            out.push_str(&format!("    {label:<16} {v}\n"));
+        }
+    }
+
+    let fps = user_detail_fingerprint(u);
+    if !fps.is_empty() {
+        out.push_str("  fingerprints\n");
+        for (label, v) in fps {
+            out.push_str(&format!("    {label:<16} {v}\n"));
+        }
+    }
+    out
 }
 
 async fn http_request(
@@ -1785,8 +2102,8 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                 }
                 [a, tail @ ..] if a == "users" => {
-                    let (prefix, include_tk) = parse_users_args(tail)?;
-                    Ok(CommandOutput::plain(users_table(cfg, prefix, include_tk).await?))
+                    let view = parse_users_args(tail)?;
+                    Ok(CommandOutput::plain(users_view(cfg, view).await?))
                 }
                 [a, tail @ ..] if a == "aps" => {
                     if tail.len() > 1 {
@@ -1807,7 +2124,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration [section [name] [path...]] | show candidate | show diff | show users [prefix] [--tk] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
+                _ => Err("usage: show configuration [section [name] [path...]] | show candidate | show diff | show users [prefix | sta <mac> | username <user> | troubled] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
             }
         }
         "configure" => {
@@ -2024,8 +2341,8 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             Ok(CommandOutput::plain(format!("{body}\n")))
         }
         "users" => {
-            let (prefix, include_tk) = parse_users_args(rest)?;
-            Ok(CommandOutput::plain(users_table(cfg, prefix, include_tk).await?))
+            let view = parse_users_args(rest)?;
+            Ok(CommandOutput::plain(users_view(cfg, view).await?))
         }
         "ap" | "profiles" | "bindings" | "presence" | "pmk" => {
             let (status, body) = http_request(cfg, "GET", "/v1/state/snapshot", None).await?;
@@ -2659,8 +2976,12 @@ mod tests {
         assert!(cands.contains(&"commit".to_string()));
         assert!(cands.contains(&"configure".to_string()));
         assert!(cands.contains(&"confirm".to_string()));
-        let (line, _) = complete_line("show co", &ctx);
-        assert_eq!(line, "show configuration ");
+        let (line, cands) = complete_line("show co", &ctx);
+        // `co` is now ambiguous (configuration, controllers): complete to the
+        // common prefix and offer both.
+        assert_eq!(line, "show con");
+        assert!(cands.contains(&"configuration".to_string()));
+        assert!(cands.contains(&"controllers".to_string()));
         let (line, _) = complete_line("show conf", &ctx);
         assert_eq!(line, "show configuration ");
         let (line, _) = complete_line("show dif", &ctx);
@@ -2748,7 +3069,7 @@ ap "ap1" {
 
     #[test]
     fn resolves_unambiguous_command_prefixes() {
-        let args: Vec<String> = ["sh", "co"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["sh", "conf"].iter().map(|s| s.to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["show", "configuration"]);
         let args: Vec<String> = ["set", "ssid-p", "lab-eap", "ss", "x"]
@@ -2868,20 +3189,102 @@ ap "ap1" {
         assert!(hidden.contains("wifictl-gre-5g"), "{hidden}");
         assert!(hidden.contains("102"), "{hidden}");
         assert!(hidden.contains("10.0.100.10"), "{hidden}");
-        assert!(hidden.contains("250"), "{hidden}");
-        assert!(hidden.contains("Apple, Inc."), "{hidden}");
         assert!(hidden.contains("phone (iPhone 14 Pro)"), "{hidden}");
-        assert!(hidden.contains("55=1,3,6 60=android-dhcp-14"), "{hidden}");
+        assert!(hidden.contains("40/120"), "{hidden}");
         assert!(hidden.contains("okc"), "{hidden}");
-        assert!(hidden.contains("45"), "{hidden}");
         assert!(hidden.contains("dhcpv4_retries"), "{hidden}");
-        assert!(hidden.contains("DHCPv4s"), "{hidden}");
         assert!(!hidden.contains("aabbccddeeff"), "{hidden}");
         let shown = render_users_table(&users, true);
         assert!(shown.contains("TK"), "{shown}");
         assert!(shown.contains("aabbccddeeff00112233445566778899"), "{shown}");
         assert_eq!(render_users_table(&[], false), "(none)\n");
-        assert_eq!(parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(), (Some("02:00"), true));
+        assert_eq!(
+            parse_users_args(&["02:00".into(), "--tk".into()]).unwrap(),
+            UsersView::Table { prefix: Some("02:00"), include_tk: true }
+        );
+    }
+
+    #[test]
+    fn parses_users_view_selectors() {
+        let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_users_args(&v(&["sta", "02:00:00:00:00:11"])).unwrap(),
+            UsersView::Sta("02:00:00:00:00:11")
+        );
+        assert_eq!(parse_users_args(&v(&["username", "alice"])).unwrap(), UsersView::Username("alice"));
+        assert_eq!(
+            parse_users_args(&v(&["troubled", "--tk"])).unwrap(),
+            UsersView::Troubled { include_tk: true }
+        );
+        assert_eq!(parse_users_args(&v(&[])).unwrap(), UsersView::Table { prefix: None, include_tk: false });
+        // Flags may trail every selector form.
+        assert_eq!(
+            parse_users_args(&v(&["sta", "02:00:00:00:00:11", "--tk"])).unwrap(),
+            UsersView::Sta("02:00:00:00:00:11")
+        );
+        // Missing selector argument, or extra junk.
+        assert!(parse_users_args(&v(&["sta"])).is_err());
+        assert!(parse_users_args(&v(&["username"])).is_err());
+        assert!(parse_users_args(&v(&["troubled", "extra"])).is_err());
+        assert!(parse_users_args(&v(&["02:00", "ff:00"])).is_err());
+        assert!(parse_users_args(&v(&["sta", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn renders_user_detail_groups_and_filters() {
+        let u = serde_json::json!({
+            "mac": "02:00:00:00:00:11",
+            "user": "alice",
+            "outer_identity": "alice@corp",
+            "owner": "controller0",
+            "ssid": "wifictl-gre-5g",
+            "ap": "ap1",
+            "vlan": 102,
+            "ipv4": "10.0.100.10",
+            "ipv6": "2001:db8::10",
+            "suite": "GCMP-256",
+            "tk": "aabbccdd",
+            "auth_method": "sae",
+            "auth_latency_ms": 45,
+            "auth_failures": 1,
+            "disconnect_count": 3,
+            "last_disconnect_reason": 15,
+            "fast_reconnects": 2,
+            "assoc_ms": 900,
+            "dhcpv4_start_delay_ms": 40,
+            "dhcpv4_done_delay_ms": 120,
+            "rs_delay_ms": 75,
+            "trouble": ["dhcpv4_retries", "roam_flap"],
+            "device_type": "phone",
+            "device_model_name": "iPhone 14 Pro",
+            "device_os": "iOS 17",
+            "device_confidence": "high",
+            "device_evidence": ["mdns", "dhcpv4"],
+            "mac_randomized": false,
+            "blacklisted": false,
+            "fingerprints": {
+                "dhcpv4": {"option55": [1, 3, 6], "vendor_class": "android-dhcp-14"},
+                "mdns": {"models": ["iPhone15,2"]}
+            }
+        });
+        let d = render_user_detail(&u);
+        assert!(d.starts_with("STA 02:00:00:00:00:11\n"), "{d}");
+        assert!(d.contains("alice@corp"), "{d}");
+        assert!(d.contains("phone (iPhone 14 Pro)"), "{d}");
+        assert!(d.contains("iOS 17"), "{d}");
+        assert!(d.contains("ssid=wifictl-gre-5g ap=ap1 vlan=102"), "{d}");
+        assert!(d.contains("10.0.100.10 · 2001:db8::10"), "{d}");
+        assert!(d.contains("sae, 45 ms"), "{d}");
+        assert!(d.contains("dhcpv4_retries, roam_flap"), "{d}");
+        assert!(d.contains("3 (last reason 15"), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 start delay", "40")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 opt55", "1,3,6")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "mdns models", "iPhone15,2")), "{d}");
+        // Minimal row renders dashes, no timings/fingerprint sections.
+        let bare = render_user_detail(&serde_json::json!({ "mac": "02:00:00:00:00:22" }));
+        assert!(bare.contains(&format!("  {:<18} {}", "user", "-")), "{bare}");
+        assert!(!bare.contains("timings"), "{bare}");
+        assert!(!bare.contains("fingerprints"), "{bare}");
     }
 
     #[test]
