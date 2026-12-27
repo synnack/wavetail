@@ -182,6 +182,41 @@ Point any MCP client at `https://<controller>/mcp` (port 443, public ACME certif
 - Rust unit/integration tests, host-compiled C packet tests, proxy integration
   tests and lab end-to-end scripts.
 
+## Standards and compliance
+
+Normative reference copies are kept in [`docs/spec`](docs/spec/README.md).
+The tables below record the implemented scope and the tests that exercise it;
+they are not a claim of full compliance with every requirement of each
+standard.
+
+### IEEE 802.11
+
+| Standard | Implemented scope | Verification |
+|---|---|---|
+| IEEE 802.11-2020 (base) | Raw 802.11 data plane, CCMP/GCMP, RSN IE handling, EAPOL 4-way handshake and key installation. | `controller/src/ptk.rs`, `controller/src/roaming_tests.rs`, `ap/sta-sim/tests/sta_sim_test.c` |
+| IEEE 802.11k-2008 (RRM) | Neighbor Report computation and `rrm_nr_set` push; client beacon-report sampling policy, beacon-report ingestion and localization. | `controller/src/neighbor.rs`, `controller/src/locate.rs`, `controller/src/api.rs`, `ap/agent/tests/beacon_policy_test.c`, `ap/agent/tests/beacon_obs_test.c`, `ap/agent/tests/locate_req_test.c` |
+| IEEE 802.11r-2008 (FT) | FT-PSK/FT-EAP/FT-SAE key hierarchy (PMK-R0/R1), mobility domain, neighbor pre-provisioning and OKC/PMKSA coordination. | `controller/src/ft.rs`, `controller/src/ft_keys.rs`, `controller/src/ptk.rs`, `controller/src/roaming_tests.rs`, `controller/src/bindings.rs` |
+| IEEE 802.11v-2011 (WNM/BTM) | BSS Transition Management requests with candidate neighbor list, 8 dB margin, no down-steer, cooldown/blacklist and agent deduplication. | `controller/src/api.rs`, `ap/agent/tests/beacon_obs_test.c` |
+| IEEE 802.11w-2009 (PMF) | Mandatory PMF for WPA3/SAE/OWE profiles with IGTK KDE in M3; WPA2 profiles currently keep `ieee80211w=0` for client compatibility. | `controller/src/encryption.rs`, `controller/src/ptk.rs`, `controller/src/bindings.rs`, `ap/sta-sim/tests/sta_sim_test.c` |
+
+Not claimed: 802.11ai/FILS, 802.11s mesh, 802.11be/MLO and 6 GHz/RNR
+operation.
+
+### Identity, RADIUS and IP services
+
+| Standard | Implemented scope | Verification |
+|---|---|---|
+| OpenID Connect Core 1.0, OpenID Connect Discovery 1.0, OAuth 2.0 (RFC 6749), JWS/JWK/JWA/JWT (RFC 7515/7517/7518/7519), PKCE (RFC 7636) | Authorization-code login with state/nonce binding and PKCE S256, discovery issuer validation, JWKS RSA/ECDSA signature verification, `iss`/`aud`/`azp`/`exp`/`iat`/`nbf`/`nonce`/`at_hash` validation, userinfo `sub` binding and configurable role claim; local break-glass accounts remain available. | `controller/src/oidc.rs`, `controller/src/ui_server.rs`, `controller/src/remote.rs`, `controller/src/auth.rs` |
+| RADIUS (RFC 2865/2866/2868/3579), EAP (RFC 3748), RadSec (RFC 6614) | UDP auth/accounting and RadSec proxying, Message-Authenticator handling, EAP-Message, MS-MPPE key handling and RFC 2868 `Tunnel-Private-Group-ID` dynamic VLAN assignment. | `controller/src/radius.rs`, `controller/src/radius_proxy.rs`, `controller/src/eap_relay.rs` |
+| DHCPv4 (RFC 2131/2132/2563/3046/8925) | Managed DHCPv4 server, relay with option 82, and IPv6-only-preferred option 108. | `controller/src/managed_dhcp.rs`, `controller/src/proxy_io.rs`, `controller/src/proxy_integration_tests.rs` |
+| DHCPv6 (RFC 8415) | Relay with Interface-ID option 18. | `controller/src/proxy_io.rs`, `controller/src/proxy_integration_tests.rs` |
+| IPv6 ND/SLAAC/RDNSS (RFC 4861/4862/6106) | Routed-interface IPv6 gateway, router advertisements with RDNSS, and proxy ND/RA relay. | `controller/src/tunnel_state.rs`, `controller/src/proxy_io.rs` |
+| Syslog (RFC 5424), BFD (RFC 5880), AES key wrap/CMAC/CCM (RFC 3394/4493/3610), IPsec GCM (RFC 4106) | Syslog-TLS formatting, AP BFD liveness, AES key wrap/CMAC/CCM and IPsec AES-GCM usage. | `controller/src/syslog.rs`, `controller/src/ptk.rs`, `ap/agent/src/agent.c`, `ap/sta-sim/tests/sta_sim_test.c` |
+
+RFC 5176 CoA/Disconnect code points are defined, but active CoA/Disconnect
+handling is still future work; reference copies for NAT64/DNS64/464XLAT and
+other referenced documents are also kept in `docs/spec`.
+
 ## Use cases
 
 - **Home, lab and small office:** one controller and one or more OpenWrt APs
