@@ -630,7 +630,11 @@ pub fn resolve_ap(
         let mu_mimo = ov.and_then(|o| o.mu_mimo).or_else(|| radio_cfg.and_then(|r| r.mu_mimo));
         let airtime_fairness = ov.and_then(|o| o.airtime_fairness).or_else(|| radio_cfg.and_then(|r| r.airtime_fairness));
         let beacon_interval = ov.and_then(|o| o.beacon_interval).or_else(|| radio_cfg.and_then(|r| r.beacon_interval));
-        let dtim_period = ov.and_then(|o| o.dtim_period).or_else(|| radio_cfg.and_then(|r| r.dtim_period));
+        let dtim_period = Some(
+            ov.and_then(|o| o.dtim_period)
+                .or_else(|| radio_cfg.and_then(|r| r.dtim_period))
+                .unwrap_or(5),
+        );
         if htmode.is_none() {
             if let Some(w) = channel_width {
                 htmode = htmode_for_width(band, w);
