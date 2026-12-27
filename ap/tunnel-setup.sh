@@ -318,9 +318,10 @@ configure_local_breakout_ports() {
     # only to the target client. Kernel bridge proxy flags are cleared so only
     # the agent answers ARP/ND. Wireless ports have generic unicast/broadcast/
     # multicast flooding off; the uplink port keeps unknown-unicast flooding on
-    # while the local-breakout proxy explicitly forwards wireless BUM traffic
-    # (DHCPv4/v6, mDNS, ARP/ND, other broadcast/multicast) once so option82,
-    # DHCPv6 Interface-ID and the mDNS whitelist can be applied.
+    # while the local-breakout proxy explicitly relays DHCPv4/v6, mDNS and
+    # ARP/ND. Generic wireless BUM is dropped, matching the other modes, so
+    # option82, DHCPv6 Interface-ID and the mDNS whitelist apply only to
+    # explicitly handled protocols.
     local have=0
     [ -r /etc/wifictl/bss.runtime ] || return 0
     while read -r ifname vid mode sec splitmac; do
@@ -369,10 +370,11 @@ configure_local_breakout_ports() {
             [ -w "$p/$f" ] && echo 0 > "$p/$f" 2>/dev/null || true
         done
         # With local breakout active the uplink keeps unknown-unicast flooding,
-        # while broadcast/multicast is forwarded explicitly by lb_proxy_agent
-        # (DHCPv4/v6, mDNS, unknown ARP/ND) so circuit/interface IDs and the
-        # mDNS whitelist apply. Locally-originated AP BUM traffic still floods
-        # because Linux br_flood ignores per-port BUM flags for skb->dev==br.
+        # while broadcast/multicast from wireless clients is dropped unless
+        # explicitly relayed by lb_proxy_agent (DHCPv4/v6, mDNS, ARP/ND) so
+        # circuit/interface IDs and the mDNS whitelist apply. Locally-originated
+        # AP traffic still floods because Linux br_flood ignores per-port BUM
+        # flags for skb->dev==br.
         for f in unicast_flood broadcast_flood multicast_flood; do
             [ -w "$p/$f" ] || continue
             if [ "$f" = "unicast_flood" ]; then

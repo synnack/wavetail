@@ -58,7 +58,6 @@ static int g_dhcp6_req_fd = -1;
 static int g_dhcp6_rep_fd = -1;
 static int g_mdns4_fd = -1;
 static int g_mdns6_fd = -1;
-static int g_bum_fd = -1;
 static int g_tx_fd = -1;
 static int g_uplink_ifindex;
 static int g_lb_vlan;
@@ -71,7 +70,6 @@ static struct uloop_fd g_dhcp6_req_ufd;
 static struct uloop_fd g_dhcp6_rep_ufd;
 static struct uloop_fd g_mdns4_ufd;
 static struct uloop_fd g_mdns6_ufd;
-static struct uloop_fd g_bum_ufd;
 
 extern void agent_fp_observe(const char *json);
 static bool ifindex_is_local(int ifindex);
@@ -952,17 +950,6 @@ static const struct sock_filter lb_mdns6_bpf[] = {
 	BPF_STMT(BPF_RET | BPF_K, 0),
 };
 
-/* Any L2 broadcast/multicast not handled by the specific sockets above
- * (ARP, ND, DHCP, mDNS) still needs to reach the wired uplink, because
- * local-breakout wireless ports and the uplink have BUM flooding disabled. */
-static const struct sock_filter lb_bum_bpf[] = {
-	BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0),
-	BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 1),
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 1),
-	BPF_STMT(BPF_RET | BPF_K, 0xffff),
-	BPF_STMT(BPF_RET | BPF_K, 0),
-};
-
 static const struct sock_filter lb_tx_bpf[] = {
 	BPF_STMT(BPF_RET | BPF_K, 0),
 };
@@ -1365,67 +1352,6 @@ static void close_lb_socket(int *fd, struct uloop_fd *ufd)
 	}
 }
 
-static bool lb_bum_handled(const uint8_t *b, size_t n)
-{
-	if (n < 14) return true;
-	size_t off = 14;
-	uint16_t et = (uint16_t)((b[12] << 8) | b[13]);
-	if (et == 0x8100)
-		return false; /* tagged frames are not handled by specific sockets */
-	if (et == 0x0806)
-		return true; /* ARP */
-	if (et == 0x0800) {
-		if (n < off + 20 || (b[off] >> 4) != 4 || b[off + 9] != 17)
-			return false;
-		size_t ihl = (size_t)(b[off] & 0x0f) * 4;
-		if (ihl < 20 || n < off + ihl + 8)
-			return false;
-		const uint8_t *udp = b + off + ihl;
-		uint16_t sp = (uint16_t)((udp[0] << 8) | udp[1]);
-		uint16_t dp = (uint16_t)((udp[2] << 8) | udp[3]);
-		return dp == 67 || sp == 5353 || dp == 5353;
-	}
-	if (et == 0x86dd) {
-		if (n < off + 40)
-			return true;
-		const uint8_t *ip6 = b + off;
-		uint8_t nh = ip6[6];
-		if (nh == 58 && n >= off + 40 + 1) {
-			uint8_t t = ip6[40];
-			if (t >= 133 && t <= 136)
-				return true; /* ND */
-		}
-		if (nh == 17 && n >= off + 40 + 8) {
-			const uint8_t *udp = ip6 + 40;
-			uint16_t sp = (uint16_t)((udp[0] << 8) | udp[1]);
-			uint16_t dp = (uint16_t)((udp[2] << 8) | udp[3]);
-			return dp == 547 || sp == 5353 || dp == 5353;
-		}
-	}
-	return false;
-}
-
-static void lb_bum_fd_cb(struct uloop_fd *u, unsigned int events)
-{
-	(void)events;
-	lb_fdb_ensure();
-	uint8_t buf[2048];
-	for (int i = 0; i < LB_RX_BATCH; i++) {
-		struct sockaddr_ll sll;
-		socklen_t slen = sizeof(sll);
-		ssize_t n = recvfrom(u->fd, buf, sizeof(buf), MSG_DONTWAIT,
-				     (struct sockaddr *)&sll, &slen);
-		if (n <= 0) break;
-		if (sll.sll_pkttype == PACKET_OUTGOING) continue;
-		if (n < 14) continue;
-		if (lb_bum_handled(buf, (size_t)n)) continue;
-		ensure_source_local(buf, (size_t)n);
-		if (!lb_mac_is_local_wifi(&g_lb_table, buf + 6))
-			continue; /* uplink/wired-originated: already reached LAN */
-		lb_send_tx(g_uplink_ifindex, buf, (size_t)n);
-	}
-}
-
 static void close_lb_sockets(void)
 {
 	close_lb_socket(&g_arp_fd, &g_arp_ufd);
@@ -1436,7 +1362,6 @@ static void close_lb_sockets(void)
 	close_lb_socket(&g_dhcp6_rep_fd, &g_dhcp6_rep_ufd);
 	close_lb_socket(&g_mdns4_fd, &g_mdns4_ufd);
 	close_lb_socket(&g_mdns6_fd, &g_mdns6_ufd);
-	close_lb_socket(&g_bum_fd, &g_bum_ufd);
 	if (g_tx_fd >= 0) { close(g_tx_fd); g_tx_fd = -1; }
 	g_sockets_open = false;
 }
@@ -1496,28 +1421,24 @@ static void open_lb_sockets(void)
 	bool m6 = open_one_lb_socket(&g_mdns6_fd, &g_mdns6_ufd, lb_mdns_fd_cb,
 				     ETH_P_IPV6, lb_mdns6_bpf,
 				     sizeof(lb_mdns6_bpf) / sizeof(lb_mdns6_bpf[0]));
-	bool bum = open_one_lb_socket(&g_bum_fd, &g_bum_ufd, lb_bum_fd_cb,
-				      0x0003, lb_bum_bpf,
-				      sizeof(lb_bum_bpf) / sizeof(lb_bum_bpf[0]));
 	if (g_tx_fd < 0)
 		g_tx_fd = open_lb_tx_socket();
 	g_sockets_open = (g_arp_fd >= 0 || g_nd_fd >= 0 || g_dhcp_fd >= 0 ||
 			  g_dhcp_req_fd >= 0 || g_dhcp6_req_fd >= 0 ||
-			  g_dhcp6_rep_fd >= 0 || g_mdns4_fd >= 0 || g_mdns6_fd >= 0 ||
-			  g_bum_fd >= 0);
+			  g_dhcp6_rep_fd >= 0 || g_mdns4_fd >= 0 || g_mdns6_fd >= 0);
 	fprintf(stderr,
-		"lb_proxy: local-breakout ifaces=%d br-lan=%d uplink=%d arp=%d nd=%d dhcp=%d dreq=%d d6=%d d6r=%d mdns=%d/%d bum=%d ok=%d/%d/%d/%d/%d/%d/%d/%d\n",
+		"lb_proxy: local-breakout ifaces=%d br-lan=%d uplink=%d arp=%d nd=%d dhcp=%d dreq=%d d6=%d d6r=%d mdns=%d/%d ok=%d/%d/%d/%d/%d/%d/%d\n",
 		g_lb_ifindex_count, g_br_ifindex, g_uplink_ifindex,
 		g_arp_fd, g_nd_fd, g_dhcp_fd, g_dhcp_req_fd, g_dhcp6_req_fd,
-		g_dhcp6_rep_fd, g_mdns4_fd, g_mdns6_fd, g_bum_fd,
-		a, n, d, dq, d6, d6r, m4 && m6, bum);
+		g_dhcp6_rep_fd, g_mdns4_fd, g_mdns6_fd,
+		a, n, d, dq, d6, d6r, m4 && m6);
 }
 
 static void ensure_lb_sockets(void)
 {
 	if (g_arp_fd >= 0 && g_nd_fd >= 0 && g_dhcp_fd >= 0 &&
 	    g_dhcp_req_fd >= 0 && g_dhcp6_req_fd >= 0 && g_dhcp6_rep_fd >= 0 &&
-	    g_mdns4_fd >= 0 && g_mdns6_fd >= 0 && g_bum_fd >= 0)
+	    g_mdns4_fd >= 0 && g_mdns6_fd >= 0)
 		return;
 	uint64_t now = lb_now_ms();
 	if (now - g_open_attempt_ms < 5000)
@@ -1547,14 +1468,11 @@ static void ensure_lb_sockets(void)
 	bool m6 = open_one_lb_socket(&g_mdns6_fd, &g_mdns6_ufd, lb_mdns_fd_cb,
 				     ETH_P_IPV6, lb_mdns6_bpf,
 				     sizeof(lb_mdns6_bpf) / sizeof(lb_mdns6_bpf[0]));
-	bool bum = open_one_lb_socket(&g_bum_fd, &g_bum_ufd, lb_bum_fd_cb,
-				      0x0003, lb_bum_bpf,
-				      sizeof(lb_bum_bpf) / sizeof(lb_bum_bpf[0]));
-	if (a || n || d || dq || d6 || d6r || m4 || m6 || bum) {
+	if (a || n || d || dq || d6 || d6r || m4 || m6) {
 		g_sockets_open = true;
-		fprintf(stderr, "lb_proxy: reopened arp=%d nd=%d dhcp=%d dreq=%d d6=%d d6r=%d mdns=%d/%d bum=%d\n",
+		fprintf(stderr, "lb_proxy: reopened arp=%d nd=%d dhcp=%d dreq=%d d6=%d d6r=%d mdns=%d/%d\n",
 			g_arp_fd, g_nd_fd, g_dhcp_fd, g_dhcp_req_fd, g_dhcp6_req_fd,
-			g_dhcp6_rep_fd, g_mdns4_fd, g_mdns6_fd, g_bum_fd);
+			g_dhcp6_rep_fd, g_mdns4_fd, g_mdns6_fd);
 	}
 }
 
@@ -1583,7 +1501,7 @@ void lb_proxy_tick(void)
 	} else {
 		if (g_arp_fd < 0 || g_nd_fd < 0 || g_dhcp_fd < 0 ||
 		    g_dhcp_req_fd < 0 || g_dhcp6_req_fd < 0 || g_dhcp6_rep_fd < 0 ||
-		    g_mdns4_fd < 0 || g_mdns6_fd < 0 || g_bum_fd < 0)
+		    g_mdns4_fd < 0 || g_mdns6_fd < 0)
 			ensure_lb_sockets();
 		lb_refresh_uplink_ifindex();
 		lb_refresh_identities();

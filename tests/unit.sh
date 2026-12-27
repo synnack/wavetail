@@ -9,6 +9,16 @@ trap 'rm -f "$lb_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
   ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
 "$lb_tmp"
+echo "== Local-breakout drops generic BUM =="
+if grep -Eq 'g_bum_fd|lb_bum_fd_cb|lb_bum_bpf|htons\(0x0003\)' \
+  ap/agent/src/lb_proxy_agent.c; then
+  echo "FAIL: generic BUM capture/forwarding path in lb_proxy_agent.c" >&2
+  exit 1
+fi
+if ! grep -q 'configure_local_breakout_ports' ap/tunnel-setup.sh; then
+  echo "FAIL: local-breakout bridge flood configuration missing" >&2
+  exit 1
+fi
 arp_tmp="/tmp/opencode/wifictl-arp-snoop-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \

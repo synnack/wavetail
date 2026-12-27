@@ -247,7 +247,7 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 
 | **Four data plane modes per SSID** (tunnel_mode in profile): |
 | Data plane modes per SSID (tunnel_mode in profile): |
-| `local-breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP-local proxy handles ARP/ND and explicit DHCP/mDNS/BUM relay to the wired LAN |
+| `local-breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP-local proxy handles ARP/ND and explicit DHCP/mDNS relay; generic wireless BUM is dropped |
 | `vxlan` — AP decrypts with hw crypto (CCMP, or GCMP where supported); plain (unencrypted) VXLAN to controller; ~7 μs/pkt; controller routes; ProxyARP/NDP on controller |
 | `ipsec+vxlan` — AP decrypts with hw crypto; plaintext VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (remote/untrusted underlay); controller routes; ProxyARP/NDP on controller |
 | `gre` — AP forwards raw encrypted 802.11 frames in GRE (no hw decrypt, no TK install on AP); controller derives PTK from PMK and decrypts; AP CPU ~2 μs; PN managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK); controller routes after decrypt; ProxyARP/NDP after decrypt; **enables GCMP/WPA3 on old MIPS APs that lack hw GCMP** — the AP just does GRE, the controller does AES-GCM in software |
@@ -785,9 +785,8 @@ controller or that it pushes keys to APs by itself.
     Do not use generic `multicast_to_unicast` for everything.
   - **DHCP must still work** (relay/proxy or hostapd/AP handling). mDNS is
     policy-filtered through the controller's per-device lookup-area whitelist;
-    passive mDNS inventory is kept for visibility. **SSDP is never proxied or
-    whitelisted**; tunneled/BUM-suppressed paths drop it, while local-breakout
-    plain bridging may still pass generic BUM (including SSDP) to the wired LAN.
+    passive mDNS inventory is kept for visibility. **SSDP is never proxied,
+    whitelisted, or flooded**; generic BUM is dropped on local breakout too.
   - **ProxyARP/ProxyNDP belongs in the EVPN/VXLAN gateway/controller, not on the
     AP.** The AP registers the client's IPv4/IPv6 binding in EVPN (Type-2 MAC/IP
     via ARP/ND/DHCP/control-plane learning); the EVPN gateway does ARP/ND
@@ -927,10 +926,9 @@ controller or that it pushes keys to APs by itself.
   `multicast_to_unicast`. Local-breakout APs relay RA/multicast NA and
   policy-filtered mDNS as unicast copies. mDNS policy is per-device
   lookup-area; passive inventory does not imply forwarding. **SSDP is never
-  proxied or whitelisted** (local-breakout generic BUM may still pass it to
-  the wired LAN). Do not rely on switch IGMP/MLD snooping. DHCP must still
-  work; ARP/ND is handled by EVPN gateway suppression with AP-registered
-  IP/IPv6 bindings, or by the AP-local proxy on local breakout.
+  proxied, whitelisted, or flooded.** Do not rely on switch IGMP/MLD snooping.
+  DHCP must still work; ARP/ND is handled by EVPN gateway suppression with
+  AP-registered IP/IPv6 bindings, or by the AP-local proxy on local breakout.
 - **IP inventory:** EVPN Type-2 MAC/IP routes + DHCP server/leases + ARP/ND
   tables + probing, plus passive mDNS inventory and DHCP/mDNS fingerprinting
   from proxy-observed traffic; best-effort, privacy-sensitive. No switch DHCP
@@ -1221,8 +1219,8 @@ Remaining to validate/decide:
   payload-preserving. Local-breakout APs explicitly relay RA/multicast NA and
   policy-filtered mDNS as per-client unicast copies. DHCP must still work
   (relay/proxy/hostapd handling). mDNS is policy-filtered through the
-  per-device lookup-area whitelist; SSDP is never proxied/whitelisted
-  (local-breakout generic BUM may still pass it to the wired LAN). ProxyARP/NDP
+  per-device lookup-area whitelist; SSDP is never proxied, whitelisted, or
+  flooded. ProxyARP/NDP
   is handled by the EVPN gateway with AP-registered IPv4/IPv6 bindings on
   tunneled paths, or by the AP-local proxy on local breakout. Old MIPS APs may
   lack eBPF/tc performance for BUM handling; unicast RA moves RA work to the
