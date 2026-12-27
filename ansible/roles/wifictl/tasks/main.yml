@@ -51,7 +51,7 @@
         '/Devices/csv/device.csv'
       git -C "$repo" checkout -q main
   args:
-    creates: /var/lib/wifictl/huginn-muninn/Combinations/json/dhcp_combinations.json
+    creates: /var/lib/wifictl/huginn-muninn/Devices/csv/device.csv
 
 - name: Install Huginn-Muninn daily update helper
   ansible.builtin.copy:
