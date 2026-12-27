@@ -74,7 +74,10 @@ ping_client() {
     run "$host" "ping -I '$source_ip' -c 2 -W 2 '$target_ip' >/dev/null 2>&1"
 }
 
+mode_index=0
 for mode in $MODES; do
+    mode_index=$((mode_index + 1))
+    iperf_port=$((IPERF_PORT + mode_index))
     echo "== Lab dataplane mode: $mode =="
     ssid_2g="$(mode_ssid "$mode" 2g)" || { fail "unknown mode: $mode"; continue; }
     ssid_5g="$(mode_ssid "$mode" 5g)" || { fail "unknown mode: $mode"; continue; }
@@ -137,12 +140,12 @@ for mode in $MODES; do
 
     # Reverse TCP transfer exercises controller encap -> AP l2tun decap
     # (GRO/GSO fraglist) over the real tunnel path.
-    run "$CTL0" "timeout 6 iperf3 -s -1 -p $IPERF_PORT >/dev/null 2>&1" &
+    run "$CTL0" "timeout 4 iperf3 -s -1 -p $iperf_port >/dev/null 2>&1" &
     srv0=$!
-    run "$CTL1" "timeout 6 iperf3 -s -1 -p $IPERF_PORT >/dev/null 2>&1" &
+    run "$CTL1" "timeout 4 iperf3 -s -1 -p $iperf_port >/dev/null 2>&1" &
     srv1=$!
     sleep 1
-    iperf_out="$(run "$STA0" "iperf3 -c '$sta0_5g_gw' -p $IPERF_PORT -t 2 -R --connect-timeout 3000 2>&1 || true")"
+    iperf_out="$(run "$STA0" "iperf3 -c '$sta0_5g_gw' -p $iperf_port -t 2 -R --connect-timeout 3000 2>&1 || true")"
     if printf '%s\n' "$iperf_out" | grep -q 'receiver'; then
         pass "$mode: reverse TCP tunnel transfer (l2tun decap GSO)"
     else
