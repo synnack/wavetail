@@ -27,8 +27,8 @@ Two parts:
   certificate): tools for config, live state, telemetry, logs, diff. A stdio
   bridge (`wifictl-mcp`) also exists.
 - **wifictl CLI**: full configuration workflow (Juniper-style candidate/
-  commit/rollback with git history), health, snapshot, users, bindings,
-  presence, PMK lookup.
+  commit/rollback with git history), health, snapshot, users, client
+  addresses, RADIUS accounting, PMK lookup.
 - **RADIUS/RadSec proxy**: UDP 1812/1813 + RadSec 2083 in front of local
   FreeRADIUS; shared-secret re-signing, Message-Authenticator handling,
   User-Password re-encryption, MS-MPPE key extraction, PMK/PMKID capture.

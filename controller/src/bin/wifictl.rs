@@ -21,7 +21,7 @@ struct CliConfig {
 const COMMANDS: &[&str] = &[
     "show", "configure", "set", "delete", "load", "commit", "confirm", "rollback", "discard", "git",
     "reload", "health", "snapshot", "get-field", "set-field", "get-pmk", "expire",
-    "disconnect", "binding-add", "kick", "reauth", "help", "exit",
+    "disconnect", "client-address-add", "kick", "reauth", "help", "exit",
 ];
 
 fn usage() -> ! {
@@ -37,8 +37,8 @@ fn usage() -> ! {
            show aps [<ap-name>]            list APs, or detailed status for one AP\n\
            show controllers [detail]       list controllers or detailed controller state\n\
            show mdns [<filter>]            observed mDNS devices/services per VLAN\n\
-           show bindings                   list all MAC/IP bindings\n\
-           show presence                   list live radius_session records\n\
+           show client-addresses           list client MAC/IPv4/IPv6 address mappings\n\
+           show radius-accounting          list live RADIUS accounting session records\n\
            show pmk [<client-prefix>]      list PMKs (optional client prefix)\n\
            set <path...> <value>           set candidate value, preserving comments/order\n\
            delete <path...>                delete candidate path, preserving comments/order\n\
@@ -56,7 +56,7 @@ fn usage() -> ! {
            get-pmk <client>                get current PMK for client\n\
            expire                          run TTL and stale-client expiry sweep\n\
            disconnect <ap-ip> <client-mac> [<port>] [<secret>]\n\
-           binding-add <ap-ip> <client-mac> <client-ip>\n\
+           client-address-add <ap-ip> <client-mac> <client-ip>\n\
            kick <mac>                      disconnect a client from all APs\n\
            reauth <mac>                    force a client to reauthenticate"
     );
@@ -131,7 +131,7 @@ const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", 
 const BLACKLIST_PROPS: &[&str] = &["reason"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns", "bindings", "presence", "pmk"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk"];
 const SHOW_CONFIG_SECTIONS: &[&str] = &[
     "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
     "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist",
@@ -683,7 +683,7 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["set-field", _] => vec![("<field>", "State field name"), ("<json-value>", "JSON value")],
         ["set-field", _, _] => vec![("<json-value>", "JSON value")],
         ["disconnect"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("[<port>]", "RADIUS port (default 3799)"), ("[<secret>]", "RADIUS shared secret")],
-        ["binding-add"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("<client-ip>", "Client IPv4/IPv6 address")],
+        ["client-address-add"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("<client-ip>", "Client IPv4/IPv6 address")],
         ["load", "override"] | ["load", "merge"] => vec![("<file>", "Configuration file path")],
         ["rollback"] => vec![("[<n>]", "Number of commits to roll back (default 1)")],
         ["set", "ui-user"] | ["delete", "ui-user"] => vec![("<username>", "UI username")],
@@ -811,7 +811,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 
 fn command_usage(cmd: &str) -> &'static str {
     match cmd {
-        "show" => "show configuration|candidate|diff|users|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|bindings|presence|pmk [<client-prefix>]",
+        "show" => "show configuration|candidate|diff|users|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|client-addresses|radius-accounting|pmk [<client-prefix>]",
         "configure" => "configure",
         "set" => "set <path...> <value>",
         "delete" => "delete <path...>",
@@ -829,7 +829,7 @@ fn command_usage(cmd: &str) -> &'static str {
         "get-pmk" => "get-pmk <client>",
         "expire" => "expire",
         "disconnect" => "disconnect <ap-ip> <client-mac> [<port>] [<secret>]",
-        "binding-add" => "binding-add <ap-ip> <client-mac> <client-ip>",
+        "client-address-add" => "client-address-add <ap-ip> <client-mac> <client-ip>",
         "kick" => "kick <mac>",
         "reauth" => "reauth <mac>",
         "help" => "help [<command...>]",
@@ -841,7 +841,7 @@ fn command_usage(cmd: &str) -> &'static str {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, users, APs, controllers, mDNS, bindings, presence or PMKs",
+        "show" => "Show active/candidate configuration, diff, users, APs, controllers, mDNS, client addresses, RADIUS accounting or PMKs",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -858,7 +858,7 @@ fn command_description(cmd: &str) -> &'static str {
         "get-pmk" => "Read the current PMK for a client",
         "expire" => "Run TTL and stale-client expiry sweep now",
         "disconnect" => "Send a RADIUS Disconnect-Request for a client",
-        "binding-add" => "Add a client MAC/IP/AP binding",
+        "client-address-add" => "Add a client MAC/IPv4/IPv6 address mapping",
         "kick" => "Disconnect a client from all APs",
         "reauth" => "Force a client to reauthenticate",
         "help" => "Show context help with available options and descriptions",
@@ -886,8 +886,8 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "username" => "All sessions of one username; a single match gets the detail view",
             "troubled" => "Only clients with trouble flags or on the operator blacklist",
             "mdns" => "Show passive mDNS device/service database per VLAN",
-            "bindings" => "List all client MAC/IP bindings",
-            "presence" => "List live RADIUS session records",
+            "client-addresses" => "List client MAC/IPv4/IPv6 address mappings",
+            "radius-accounting" => "List live RADIUS accounting session records",
             "pmk" => "List PMKs (optional client prefix)",
             "site" => "Site-wide settings",
             "syslog" => "Remote syslog-TLS forwarding",
@@ -1462,8 +1462,8 @@ async fn snapshot_rows(cfg: &CliConfig, kind: &str, prefix: Option<&str>) -> Res
         let client = key["client"].as_str().unwrap_or("");
         let field = key["field"].as_str().unwrap_or("");
         let matches = match kind {
-            "bindings" => field == "ipv4" || field == "ipv6",
-            "presence" => field == "radius_session",
+            "client-addresses" => field == "ipv4" || field == "ipv6",
+            "radius-accounting" => field == "radius_session",
             "pmk" => match prefix {
                 None => key_kind == "pmk",
                 Some(prefix) => key_kind == "pmk" && client.starts_with(prefix),
@@ -2429,11 +2429,11 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                [a] if a == "bindings" => {
-                    Ok(CommandOutput::plain(snapshot_rows(cfg, "bindings", None).await?))
+                [a] if a == "client-addresses" => {
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "client-addresses", None).await?))
                 }
-                [a] if a == "presence" => {
-                    Ok(CommandOutput::plain(snapshot_rows(cfg, "presence", None).await?))
+                [a] if a == "radius-accounting" => {
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "radius-accounting", None).await?))
                 }
                 [a, tail @ ..] if a == "pmk" => {
                     if tail.len() > 1 {
@@ -2441,7 +2441,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show users [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show bindings | show presence | show pmk [<client-prefix>]".into()),
+                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show users [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
             }
         }
         "configure" => {
@@ -2660,7 +2660,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 serde_json::json!({"code": resp.code, "result": result, "error_cause": error_cause})
             )))
         }
-        "binding-add" => {
+        "client-address-add" => {
             let ap_ip = rest.first().ok_or("missing ap-ip")?;
             let mac = rest.get(1).ok_or("missing client-mac")?;
             let ip = rest.get(2).ok_or("missing client-ip")?;
@@ -2672,7 +2672,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             }
             let (status, body) = http_request(cfg, "POST", "/v1/agent/binding", Some(payload)).await?;
             if !(200..300).contains(&status) {
-                return Err(format!("binding-add failed: HTTP {status}: {body}").into());
+                return Err(format!("client-address-add failed: HTTP {status}: {body}").into());
             }
             Ok(CommandOutput::plain(format!("{body}\n")))
         }
@@ -4101,21 +4101,42 @@ mod cli_cleanup_tests {
 
     #[test]
     fn aliases_are_removed_and_show_aps_is_canonical() {
-        for removed in ["ap", "profiles", "users", "bindings", "presence", "pmk", "cli", "quit"] {
+        for removed in [
+            "ap", "profiles", "users", "bindings", "presence", "pmk", "quit",
+            "binding-add", "client-addresses", "radius-accounting",
+        ] {
             let args: Vec<String> = [removed, "x"].iter().map(|s| s.to_string()).collect();
             assert!(resolve_command_tokens(&args).is_err(), "{removed} must not be a command");
         }
         for ok in [
             vec!["show", "aps", "ap1"],
-            vec!["show", "bindings"],
-            vec!["show", "presence"],
+            vec!["show", "client-addresses"],
+            vec!["show", "radius-accounting"],
             vec!["show", "pmk", "02:00"],
             vec!["kick", "02:00:00:00:00:01"],
             vec!["reauth", "02:00:00:00:00:01"],
+            vec!["client-address-add", "10.0.0.1", "02:00:00:00:00:01", "10.0.0.5"],
         ] {
             let args: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
             assert_eq!(resolve_command_tokens(&args).unwrap(), ok);
         }
+    }
+
+    #[test]
+    fn ux_help_never_uses_the_word_bindings() {
+        let ctx = CompletionContext::default();
+        for text in [
+            help_text("", &ctx),
+            help_text("show", &ctx),
+            help_text("show client-addresses", &ctx),
+            help_text("client-address-add", &ctx),
+        ] {
+            assert!(!text.to_lowercase().contains("binding"), "{text}");
+        }
+        assert!(help_text("", &ctx).contains("client-addresses"));
+        assert!(help_text("", &ctx).contains("radius-accounting"));
+        assert!(help_text("show", &ctx).contains("client-addresses"));
+        assert!(help_text("show", &ctx).contains("radius-accounting"));
     }
 
     #[test]
