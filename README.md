@@ -212,6 +212,12 @@ operation.
 | IPv6 ND/SLAAC/RDNSS (RFC 4861/4862/6106) | Routed-interface IPv6 gateway, router advertisements with RDNSS, and proxy ND/RA relay. | `controller/src/tunnel_state.rs`, `controller/src/proxy_io.rs` |
 | Syslog (RFC 5424), BFD (RFC 5880), AES key wrap/CMAC/CCM (RFC 3394/4493/3610), IPsec GCM (RFC 4106) | Syslog-TLS formatting, AP BFD liveness, AES key wrap/CMAC/CCM and IPsec AES-GCM usage. | `controller/src/syslog.rs`, `controller/src/ptk.rs`, `ap/agent/src/agent.c`, `ap/sta-sim/tests/sta_sim_test.c` |
 
+### Radio regulation
+
+| Standard | Implemented scope | Verification |
+|---|---|---|
+| ETSI EN 301 893 V2.2.1 (5 GHz WAS/RLAN) | Planner-side compliance: per-country 5 GHz channel availability and EIRP limits from `wireless-regdb` (including NL 5725–5875 MHz at 13 dBm EIRP / channels 149–165), width-aware ETSI DFS CAC handling (60 s general, 10 min for blocks overlapping 5600–5650 MHz), and capped TX power search. Full equipment/radio compliance (DFS radar detection, TPC and certification) still depends on AP hardware, hostapd and driver validation. | `controller/src/rf.rs` (`regulatory_eirp_limits_are_enforced`, `channel_plan_respects_country_and_channel_width`, `channel_plan_override_and_2g40_occupancy`), `controller/src/regdb/db.txt` |
+
 RFC 5176 CoA/Disconnect code points are defined, but active CoA/Disconnect
 handling is still future work; reference copies for NAT64/DNS64/464XLAT and
 other referenced documents are also kept in `docs/spec`.

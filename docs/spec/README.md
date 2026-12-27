@@ -9,6 +9,14 @@ to the controller, DHCP, IPv6, wireless, RADIUS and OIDC implementation.
   802.11k/r/v/w amendments; `802.11-2020-LICENSE.md` contains the license
   notice).
 
+## Radio regulation
+
+- `etsi-en-301-893-v2.2.1.pdf` — ETSI EN 301 893 V2.2.1, 5 GHz WAS/RLAN
+  harmonised standard for access to radio spectrum
+  (`https://www.etsi.org/deliver/etsi_en/301800_301899/301893/02.02.01_60/en_301893v020201p.pdf`)
+- Country channel/EIRP data is sourced from the upstream `wireless-regdb`
+  snapshot in `controller/src/regdb/` (`db.txt`, commit `da89bb8`).
+
 ## OpenID Connect and OAuth 2.0 / JOSE
 
 - `openid-connect-core-1_0.html` — OpenID Connect Core 1.0 incorporating
