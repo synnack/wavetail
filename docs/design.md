@@ -242,12 +242,12 @@ Required on every AP (old 16 MB models included, with lightweight implementation
 | Client auth/assoc/roam events, AP-local PMKSA/FT cache | AP -> controller; no heavy local DB. |
 | Telemetry aggregation: AP/channel/client RSSI/SNR/rates/retries/airtime, `iw survey`, logs | Tiny OpenWrt-native collector; local aggregation/batching; no full `/sys` scraping. |
 | Client beacon-report requests/collection, neighbor reports | hostapd `REQ_BEACON`/`BEACON-RESP-RX`, controller-pushed neighbor DB. |
-| BUM drop by default; RA-only multicast-to-unicast; zero RA throttling; DHCP still works | AP dataplane (eBPF/tc/nftables/hostapd/VPP depending model). |
-| IPv4/IPv6 binding registration into EVPN (Type-2 MAC/IP); EVPN gateway does ProxyARP/NDP | AP learns/registers bindings; old APs do not need AP-local proxy ARP/NDP. |
+| No broadcast/multicast on wireless/overlay paths; explicit unicast relays; zero RA throttling; DHCP still works | AP dataplane (eBPF/tc/nftables/hostapd/VPP depending model). |
+| IPv4/IPv6 binding registration into EVPN (Type-2 MAC/IP); EVPN gateway does ProxyARP/NDP | AP learns/registers bindings; local-breakout APs also run the AP-local ARP/ND proxy. |
 
 | **Four data plane modes per SSID** (tunnel_mode in profile): |
 | Data plane modes per SSID (tunnel_mode in profile): |
-| `local-breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP or upstream router handles ARP/ND |
+| `local-breakout` — AP bridges directly; no tunnel; encryption by AP hw (CCMP, or GCMP where supported); ~0 μs; AP-local proxy handles ARP/ND and explicit DHCP/mDNS/BUM relay to the wired LAN |
 | `vxlan` — AP decrypts with hw crypto (CCMP, or GCMP where supported); plain (unencrypted) VXLAN to controller; ~7 μs/pkt; controller routes; ProxyARP/NDP on controller |
 | `ipsec+vxlan` — AP decrypts with hw crypto; plaintext VXLAN inside IPsec transport to controller; ~55-105 μs/pkt on MIPS (remote/untrusted underlay); controller routes; ProxyARP/NDP on controller |
 | `gre` — AP forwards raw encrypted 802.11 frames in GRE (no hw decrypt, no TK install on AP); controller derives PTK from PMK and decrypts; AP CPU ~2 μs; PN managed by controller; Block Acks / RTS/CTS / PMF stay on AP (need TK); controller routes after decrypt; ProxyARP/NDP after decrypt; **enables GCMP/WPA3 on old MIPS APs that lack hw GCMP** — the AP just does GRE, the controller does AES-GCM in software |
@@ -460,10 +460,10 @@ acceptable for the single-controller mode.
 | Keys / config state | ClickHouse `ReplacingMergeTree` (local per controller) | State/key tables, anti-entropy merge; no DB replication |
 | Accounting/telemetry/logs | Vector **on controllers only** (OTLP/file -> ClickHouse) | VRL parsing for FreeRADIUS detail/AP metrics; no Vector/Beats on APs |
 | Analytics / user state | ClickHouse single node (user/session history; latest via ReplacingMergeTree); optional Redis for live current state | TTLs, rollups, queries; Redis TTL/no-quorum HA if used |
-| Web monitoring | Grafana + ClickHouse datasource | Minimal admin UI for profiles/upgrades |
+| Web monitoring | Grafana optional (not currently deployed by Ansible) + ClickHouse datasource | Minimal admin UI for profiles/upgrades |
 | EVPN/VXLAN | FRR + Linux VXLAN; optional VPP offload | Config generation; VPP integration spike |
 | Provisioning/upgrades | OpenWrt ImageBuilder, `sysupgrade`/`owut`, `uci`/`ubus` | Rollout planner/health gates |
-| Install/ops | Ansible, systemd, nftables, chrony, OpenSSL (no ACME/step-ca) | Roles/playbooks; certificate issuance/distribution over a secure channel |
+| Install/ops | Ansible, systemd, nftables, chrony, OpenSSL internal CA + certbot/ACME public HTTPS (no step-ca) | Roles/playbooks; certificate issuance/distribution over a secure channel |
 | VPP | VPP (optional) | Tuned profile; integration with FRR/control plane |
 
 No custom RADIUS/EAP stack, no custom OTLP/ClickHouse shipper, no custom
@@ -762,18 +762,19 @@ controller or that it pushes keys to APs by itself.
 > than BUM/ESI-LAG/DF forwarding. Where this section conflicts, the locked
 > design wins.
 
-- **BUM traffic is dropped by default.** Drop broadcast, unknown unicast, and
-  multicast at the AP and controller overlay; do not flood/replicate BUM across
-  VXLAN or the flat underlay. No generic multicast-to-unicast conversion.
-  - **Only RA gets the exception; controllers can send unicast RA per client.**
+- **There is no broadcast/multicast on wireless or overlay paths.** Drop
+  broadcast, unknown unicast, and multicast at the AP and controller overlay;
+  do not flood/replicate BUM across VXLAN or the flat underlay. Do not use
+  generic multicast-to-unicast conversion; deliver only explicit per-client
+  unicast relays/proxies where required.
+  - **Explicit unicast relays are the only path to wireless clients.**
     `disable_dgaf=1` on APs is allowed and breaks IPv6 multicast (including
     multicast RA); the controller/EVPN gateway compensates by sending a
     **unicast RA per known client, spoofed from the real router** (same source
-    L2/L3 and RA payload) using a **per-client timer**. APs need not convert
-    multicast RA; if they do, only RA is converted. Do not use generic
-    multicast-to-unicast for NS/NA, mDNS, SSDP, DHCP, or other multicast;
-    policy-filtered mDNS relay to wireless clients is an explicit opt-in
-    exception where local breakout has no BUM flooding.
+    L2/L3 and RA payload) using a **per-client timer**. Local-breakout APs relay
+    RA and multicast NA as per-client L2 unicast copies and relay
+    policy-filtered mDNS the same way. Do not convert arbitrary multicast
+    (NS/NA/SSDP/DHCP/other) to unicast.
   - **Only known unicast RA refreshes and unicast RA replies pass.** Unknown
     unicast/multicast RA is dropped; known unicast RA refreshes and unicast RA
     replies (e.g. reply to RS) are forwarded unchanged.
@@ -784,13 +785,16 @@ controller or that it pushes keys to APs by itself.
     Do not use generic `multicast_to_unicast` for everything.
   - **DHCP must still work** (relay/proxy or hostapd/AP handling). mDNS is
     policy-filtered through the controller's per-device lookup-area whitelist;
-    passive mDNS inventory is kept for visibility. **SSDP must never work.**
+    passive mDNS inventory is kept for visibility. **SSDP is never proxied or
+    whitelisted**; tunneled/BUM-suppressed paths drop it, while local-breakout
+    plain bridging may still pass generic BUM (including SSDP) to the wired LAN.
   - **ProxyARP/ProxyNDP belongs in the EVPN/VXLAN gateway/controller, not on the
     AP.** The AP registers the client's IPv4/IPv6 binding in EVPN (Type-2 MAC/IP
     via ARP/ND/DHCP/control-plane learning); the EVPN gateway does ARP/ND
     proxy/suppression so those broadcasts/multicasts do not need to reach the
-    AP. Avoid AP-local proxy ARP/NDP where possible; old MIPS APs only need to
-    register bindings, not answer ARP/ND.
+    AP. Local-breakout APs are the exception: they run an AP-local ARP/ND proxy
+    because there is no controller/gateway path. Old MIPS APs only need to
+    register bindings on tunneled paths.
   - No switch IGMP/MLD/DHCP snooping or BUM suppression is available on an
     unmanaged switch; AP/controller dataplane must enforce this itself
     (eBPF/tc/nftables, hostapd/AP dataplane, or VPP). Old MIPS APs may need a
@@ -918,13 +922,15 @@ controller or that it pushes keys to APs by itself.
   suppression with the AP registering IPv4/IPv6 bindings in EVPN; APs should
   not need to answer ARP/ND. Test binding registration/EVPN Type-2 and old MIPS
   CPU cost.
-- **Broadcast/multicast drop:** drop broadcast/multicast/unknown-unicast by
-  default. Do not use generic `multicast_to_unicast`; only RA gets that
-  exception. mDNS is policy-filtered through the per-device lookup-area
-  whitelist; passive inventory does not imply forwarding. **SSDP is never
-  allowed.** Do not rely on switch IGMP/MLD snooping. DHCP must still work;
-  ARP/ND is handled by EVPN gateway suppression with AP-registered IP/IPv6
-  bindings.
+- **No broadcast/multicast on wireless/overlay paths:** suppress BUM and use
+  explicit per-client unicast relays/proxies only; do not use generic
+  `multicast_to_unicast`. Local-breakout APs relay RA/multicast NA and
+  policy-filtered mDNS as unicast copies. mDNS policy is per-device
+  lookup-area; passive inventory does not imply forwarding. **SSDP is never
+  proxied or whitelisted** (local-breakout generic BUM may still pass it to
+  the wired LAN). Do not rely on switch IGMP/MLD snooping. DHCP must still
+  work; ARP/ND is handled by EVPN gateway suppression with AP-registered
+  IP/IPv6 bindings, or by the AP-local proxy on local breakout.
 - **IP inventory:** EVPN Type-2 MAC/IP routes + DHCP server/leases + ARP/ND
   tables + probing, plus passive mDNS inventory and DHCP/mDNS fingerprinting
   from proxy-observed traffic; best-effort, privacy-sensitive. No switch DHCP
@@ -1111,9 +1117,10 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
 
 ## 6. Security
 
-- **Use OpenSSL for certificates; no step-ca and no ACME.** Issue certificates
-  from an OpenSSL CA and distribute them over an already-secure channel
-  (provisioning image/console/Ansible over SSH). Support rotation/revocation and
+- **Use OpenSSL for internal certificates; no step-ca.** Issue mTLS/RADIUS
+  certificates from an OpenSSL CA and distribute them over an already-secure
+  channel (provisioning image/console/Ansible over SSH). Public controller HTTPS
+  uses ACME via the Ansible `certbot` role. Support rotation/revocation and
   one-time AP enrollment. mTLS for control, RadSec, OTLP, tunnel auth.
 - Isolate management/control and client traffic with host firewalls, mTLS, and
   the overlay; switch-based VLAN/port-security segmentation is optional, not
@@ -1127,11 +1134,13 @@ seen -> auth_started -> auth_ok/auth_fail -> assoc -> connected/authorized
 
 ## 7. Ansible / install outline
 
-Ansible configures controllers (no Docker). Planned roles:
+Ansible configures controllers and minimal AP bootstrap (no Docker). Current
+roles:
 
 - `base`: users, SSH, nftables, NTP, DNS, sysctl, journald, unattended upgrades.
-- `pki`: OpenSSL CA/cert issuance and rotation; distribute certs over a secure
-  channel. No step-ca/ACME.
+- `pki`: OpenSSL CA/cert issuance and rotation; distribute internal certs over
+  a secure channel. No step-ca.
+- `certbot`: public ACME certificates for controller HTTPS.
 - `clickhouse`: single node; schemas, TTLs, memory limits, backups.
 - `radius`: FreeRADIUS RadSec/proxy/detail; controller RADIUS proxy/key cache
   integration.
@@ -1139,10 +1148,12 @@ Ansible configures controllers (no Docker). Planned roles:
   deployed to APs.
 - `wifictl`: thin control plane/UI, ClickHouse state/key/config tables, systemd
   units, migrations.
-- `routing`: FRR EVPN/VXLAN, IPsec/WireGuard, optional VPP profile.
-- `monitor`: Grafana optional, health checks/alerts.
-- `backup`: config/analytics backups to off-host storage; PMKSA/current keys are
-  not backup-critical.
+- `evpn`: FRR EVPN/VXLAN controller routing.
+- `ipsec`: strongSwan IPsec configuration for controller/AP transport.
+- `ap`: minimal AP bootstrap, wired-network provisioning and package setup.
+
+Dedicated `monitor` and `backup` roles are not implemented; Grafana/monitoring
+and off-host backups remain optional/manual.
 
 Single-controller playbook is the default. The optional second-controller
 playbook adds active/active forwarding, BFD, and a best-effort key mirror/snapshot;
@@ -1184,8 +1195,8 @@ Remaining to validate/decide:
 4. VPP/EVPN integration path and whether 40 Gbps uses extra cores on the same
    VMs or dedicated data-plane VMs.
 5. Internal OIDC provider choice (lightweight) vs external OIDC.
-6. BUM drop/RA-only conversion implementation per AP model (eBPF/tc/VPP/hostapd)
-   and old MIPS feasibility/CPU cost.
+6. BUM suppression / explicit unicast relay implementation per AP model
+   (eBPF/tc/VPP/hostapd) and old MIPS feasibility/CPU cost.
 7. Conservative BTM thresholds/allowlists and shadow-mode evaluation.
 8. Upstream RADIUS/IdP variants to configure in FreeRADIUS; certificate
    distribution process for OpenSSL certs over secure channels.
@@ -1204,14 +1215,18 @@ Remaining to validate/decide:
   that reassembly/fragmentation is needed; jumbo makes it zero-CPU; otherwise
   outer fragmentation/reassembly costs CPU. Full 1500-byte client MTU is
   required for remote APs; hard acceptance test.
-- **BUM drop + RA:** `disable_dgaf=1` breaks IPv6 multicast; controller must
-  send per-client unicast RA spoofed from the real router on a per-client timer,
-  unthrottled and payload-preserving. DHCP must still work (relay/proxy/hostapd
-  handling). mDNS is policy-filtered through the per-device lookup-area
-  whitelist; SSDP never. ProxyARP/NDP is handled by the EVPN
-  gateway with AP-registered IPv4/IPv6 bindings, not AP-local proxy. Old MIPS
-  APs may lack eBPF/tc performance for BUM handling; unicast RA moves RA work to
-  the controller.
+- **BUM drop + RA:** there is no broadcast/multicast on wireless/overlay paths;
+  `disable_dgaf=1` breaks IPv6 multicast, so the controller sends per-client
+  unicast RA spoofed from the real router on a per-client timer, unthrottled and
+  payload-preserving. Local-breakout APs explicitly relay RA/multicast NA and
+  policy-filtered mDNS as per-client unicast copies. DHCP must still work
+  (relay/proxy/hostapd handling). mDNS is policy-filtered through the
+  per-device lookup-area whitelist; SSDP is never proxied/whitelisted
+  (local-breakout generic BUM may still pass it to the wired LAN). ProxyARP/NDP
+  is handled by the EVPN gateway with AP-registered IPv4/IPv6 bindings on
+  tunneled paths, or by the AP-local proxy on local breakout. Old MIPS APs may
+  lack eBPF/tc performance for BUM handling; unicast RA moves RA work to the
+  controller.
 - **IPsec throughput:** typical load is ~1 Mbps/client, so ~40 Gbps for 40k
   clients (some APs higher), not 240-400 Gbps; ~600 Mbps/AP (reference AP) and ~1 GbE
   practical/AP (triple-band) are worst-case per-AP targets. reference AP and future
