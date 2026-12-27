@@ -11,6 +11,7 @@ use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1553,10 +1554,35 @@ fn poll_needs_backoff(revents: i16) -> bool {
     revents != 0 && (revents & libc::POLLIN) == 0
 }
 
+/// Spawn a proxy worker for a bridge port, or refresh the PVID of an already
+/// running worker. A port can be bridged with the default PVID before
+/// reconcile/dataplane attaches its configured VLAN; the worker must follow
+/// the live PVID instead of keeping the startup value forever.
+fn sync_port_worker(
+    spawned: &mut HashMap<(String, i32), Arc<AtomicU16>>,
+    name: &str,
+    idx: i32,
+    vlan: u16,
+    is_wired: bool,
+) -> Option<Arc<AtomicU16>> {
+    if let Some(existing) = spawned.get(&(name.to_string(), idx)) {
+        if port_ready(vlan, is_wired) {
+            existing.store(vlan, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if !port_ready(vlan, is_wired) {
+        return None;
+    }
+    let port_vlan = Arc::new(AtomicU16::new(vlan));
+    spawned.insert((name.to_string(), idx), port_vlan.clone());
+    Some(port_vlan)
+}
+
 fn worker(
     iface: String,
     iface_index: i32,
-    port_vlan: u16,
+    port_vlan: Arc<AtomicU16>,
     is_wired: bool,
     engine: Arc<Mutex<ProxyEngine>>,
     shared: Arc<Mutex<ProxyShared>>,
@@ -1604,7 +1630,7 @@ fn worker(
             continue;
         }
         let frame = &buf[..n as usize];
-        let vlan = frame_vlan(frame, port_vlan);
+        let vlan = frame_vlan(frame, port_vlan.load(Ordering::Relaxed));
         let now = crate::now_ms();
         if is_wired {
             handle_wired_frame(vlan, frame, now, &engine, &shared);
@@ -1723,7 +1749,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         Err(e) => eprintln!("proxy: DHCP relay socket bind failed: {e}"),
     }
-    let mut spawned: HashSet<(String, i32)> = HashSet::new();
+    let mut spawned: HashMap<(String, i32), Arc<AtomicU16>> = HashMap::new();
     let mut solicited_vlans: HashSet<u16> = HashSet::new();
     let mut last_seq = u64::MAX;
     loop {
@@ -1749,19 +1775,17 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
-            if !port_ready(vlan, is_wired) {
-                continue;
-            }
             let Some(idx) = ifindex(&name) else { continue };
-            if !spawned.insert((name.clone(), idx)) {
+            let Some(port_vlan) = sync_port_worker(&mut spawned, &name, idx, vlan, is_wired)
+            else {
                 continue;
-            }
+            };
             let engine = engine.clone();
             let shared = shared.clone();
             let iface = name.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("proxy-{name}"))
-                .spawn(move || worker(iface, idx, vlan, is_wired, engine, shared));
+                .spawn(move || worker(iface, idx, port_vlan, is_wired, engine, shared));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -1824,6 +1848,23 @@ mod tests {
         assert!(!port_ready(0, false));
         assert!(port_ready(100, false));
         assert!(port_ready(0, true));
+    }
+
+    #[test]
+    fn proxy_worker_tracks_pvid_changes_without_respawn() {
+        let mut spawned: HashMap<(String, i32), Arc<AtomicU16>> = HashMap::new();
+        let first = sync_port_worker(&mut spawned, "split0", 7, 1, false)
+            .expect("initial worker spawn");
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert!(
+            sync_port_worker(&mut spawned, "split0", 7, 102, false).is_none(),
+            "existing worker must be reused"
+        );
+        assert_eq!(
+            first.load(Ordering::Relaxed),
+            102,
+            "existing worker must follow the live PVID"
+        );
     }
 
     #[test]
