@@ -251,8 +251,16 @@ pub(crate) fn downlink_recipients(
 ) -> Vec<([u8; 6], splitmac::ClientCrypto)> {
     if dst[0] & 0x01 != 0 {
         splitmac::list_clients_crypto(store, at_ms)
+            .into_iter()
+            .filter(|(mac, _)| {
+                splitmac::client_is_splitmac(store, &splitmac::mac_str(mac), at_ms)
+            })
+            .collect()
     } else {
         let mac = splitmac::mac_str(dst);
+        if !splitmac::client_is_splitmac(store, &mac, at_ms) {
+            return Vec::new();
+        }
         splitmac::load_client_crypto(store, &mac, at_ms)
             .map(|c| vec![(*dst, c)])
             .unwrap_or_default()
@@ -680,6 +688,9 @@ fn lookup_crypto(
         cache.remove(client);
     }
     let cmac = splitmac::mac_str(client);
+    if !splitmac::client_is_splitmac(store, &cmac, now) {
+        return None;
+    }
     let c = splitmac::load_client_crypto(store, &cmac, now)?;
     cache.insert(*client, c);
     Some(c)
@@ -692,7 +703,9 @@ pub(crate) fn sync_crypto_cache(
 ) {
     cache.clear();
     for (mac, c) in splitmac::list_clients_crypto(store, now) {
-        if now < c.expires_at_ms {
+        if now < c.expires_at_ms
+            && splitmac::client_is_splitmac(store, &splitmac::mac_str(&mac), now)
+        {
             cache.insert(mac, c);
         }
     }
@@ -1448,6 +1461,54 @@ mod tests {
         assert_eq!(open_uni[0].1.kind, splitmac::CryptoKind::Open);
         let unknown = [0x02u8, 0, 0, 0, 0, 0x99];
         assert!(downlink_recipients(&store, &unknown, now).is_empty());
+    }
+
+    #[test]
+    fn downlink_skips_hostapd_clients_with_separate_ap_pn_space() {
+        let store = StateStore::new("splitmac-filter");
+        let now = crate::now_ms();
+        let normal = [0x02u8, 0, 0, 0, 0, 0x61];
+        let split = [0x02u8, 0, 0, 0, 0, 0x62];
+        let aa = "6e:63:f8:51:d9:52";
+        for (mac, iface, splitmac, tk) in [
+            (normal, "w2v100", false, [0x11u8; 16]),
+            (split, "w2v102", true, [0x22u8; 16]),
+        ] {
+            let cmac = splitmac::mac_str(&mac);
+            store.set_local(
+                StateKey::UserField { client: cmac.clone(), field: "ap".into() },
+                serde_json::json!("ap1"),
+                Some(now + 60_000),
+            );
+            store.set_local(
+                StateKey::UserField { client: cmac.clone(), field: "iface".into() },
+                serde_json::json!(iface),
+                Some(now + 60_000),
+            );
+            store.set_local(
+                StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:{iface}"),
+                },
+                serde_json::json!({
+                    "ifname": iface,
+                    "ssid": "s",
+                    "key": "k",
+                    "encryption": "psk2",
+                    "splitmac": splitmac,
+                }),
+                Some(now + 60_000),
+            );
+            ptk::store_tk(&store, &cmac, aa, "s", true, &tk, &[0x33u8; 16], "ccmp");
+        }
+        let bcast = downlink_recipients(&store, &[0xff; 6], now);
+        assert_eq!(bcast.len(), 1, "only split-MAC clients use raw downlink: {bcast:?}");
+        assert_eq!(bcast[0].0, split);
+        assert!(downlink_recipients(&store, &normal, now).is_empty());
+        let mut cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
+        sync_crypto_cache(&store, &mut cache, now);
+        assert!(cache.contains_key(&split));
+        assert!(!cache.contains_key(&normal));
     }
 
     #[test]

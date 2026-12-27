@@ -232,6 +232,39 @@ fn parse_tk_update(v: &serde_json::Value, expires_at_ms: u64) -> Option<ClientCr
     Some(ClientCrypto::from_tk_entry(&entry, expires_at_ms))
 }
 
+/// Whether a client's associated BSS is split-MAC (controller-encrypted).
+/// Normal hostapd-authenticated BSSes keep their own hardware PN counters on
+/// the AP, so the controller must not also emit raw downlink frames for those
+/// clients: two independent PN spaces for one TK make the client drop one
+/// path as a replay. Unknown/legacy state without association or profile
+/// information is treated as split-MAC to preserve existing behavior.
+pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool {
+    let get_str = |field: &str| {
+        store
+            .get(
+                &StateKey::UserField { client: client.to_string(), field: field.into() },
+                at_ms,
+            )
+            .and_then(|v| v.as_str().map(String::from))
+    };
+    let (Some(iface), Some(ap)) = (get_str("iface"), get_str("ap")) else {
+        return true;
+    };
+    let mut saw_profile = false;
+    for (_field, value) in store.ap_user_fields(&ap, "profile:", at_ms) {
+        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface.as_str())
+            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface.as_str());
+        if !matches {
+            continue;
+        }
+        saw_profile = true;
+        if value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return true;
+        }
+    }
+    !saw_profile
+}
+
 /// Load one client's dataplane crypto entry from state. Used only on a cache
 /// miss/invalidation, never on the per-packet hot path.
 pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Option<ClientCrypto> {

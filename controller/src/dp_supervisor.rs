@@ -47,6 +47,9 @@ fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<Vec<CryptoEntry>> 
     let now = crate::now_ms();
     let mut out = vec![Vec::new(); shards];
     for (mac, c) in splitmac::list_clients_crypto(store, now) {
+        if !splitmac::client_is_splitmac(store, &splitmac::mac_str(&mac), now) {
+            continue;
+        }
         let s = shard_for_mac(&mac, shards);
         out[s].push(crypto_entry(&mac, &c));
     }
@@ -544,6 +547,49 @@ mod tests {
     use super::*;
     use crate::dp_protocol::shard_for_mac;
     use crate::StateKey;
+
+    #[test]
+    fn crypto_snapshot_skips_hostapd_clients() {
+        let store = StateStore::new("supervisor-filter");
+        let now = crate::now_ms();
+        let normal = [0x02u8, 0, 0, 0, 0, 0x71];
+        let split = [0x02u8, 0, 0, 0, 0, 0x72];
+        let aa = "6e:63:f8:51:d9:52";
+        for (mac, iface, splitmac, tk) in [
+            (normal, "w2v100", false, [0x44u8; 16]),
+            (split, "w2v102", true, [0x55u8; 16]),
+        ] {
+            let cmac = splitmac::mac_str(&mac);
+            store.set_local(
+                StateKey::UserField { client: cmac.clone(), field: "ap".into() },
+                serde_json::json!("ap1"),
+                Some(now + 60_000),
+            );
+            store.set_local(
+                StateKey::UserField { client: cmac.clone(), field: "iface".into() },
+                serde_json::json!(iface),
+                Some(now + 60_000),
+            );
+            store.set_local(
+                StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:{iface}"),
+                },
+                serde_json::json!({
+                    "ifname": iface,
+                    "ssid": "s",
+                    "key": "k",
+                    "encryption": "psk2",
+                    "splitmac": splitmac,
+                }),
+                Some(now + 60_000),
+            );
+            crate::ptk::store_tk(&store, &cmac, aa, "s", true, &tk, &[0x66u8; 16], "ccmp");
+        }
+        let snaps = crypto_snapshots(&store, 5);
+        let all: Vec<String> = snaps.into_iter().flatten().map(|e| e.mac).collect();
+        assert_eq!(all, vec![splitmac::mac_str(&split)]);
+    }
 
     #[test]
     fn crypto_snapshot_is_sharded_by_client_mac() {
