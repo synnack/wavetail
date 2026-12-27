@@ -99,6 +99,9 @@ pub(crate) struct ProfileInfo {
     pub ft: bool,
     pub okc: bool,
     pub controller_keyed: bool,
+    /// Effective mobility domain hex: explicit `mobility-domain` on the
+    /// profile if set, else the SSID-derived default.
+    pub md_hex: String,
 }
 
 fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
@@ -131,6 +134,13 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .get("controller_keyed")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
+        md_hex: v
+            .get("mobility_domain")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| mobility_domain_hex(
+                v.get("ssid").and_then(|x| x.as_str()).unwrap_or(""),
+            )),
     })
 }
 
@@ -408,13 +418,17 @@ pub fn ft_peer_config(
     if !profile.ft || !crate::encryption::supports_ft(&profile.encryption) {
         return None;
     }
-    let md = mobility_domain_hex(&profile.ssid);
+    let md = profile.md_hex.clone();
     let key = rrb_key_hex(&profile.ssid);
     if profile.controller_keyed {
         // Controller-keyed FT: all keyed APs of the SSID share one R0KH-ID
         // so the target can derive the same PMK-R0 from the controller-held
         // XXKey/PMKSA; no neighbor R0KH/R1KH lists are needed.
-        let shared_r0 = keyed_r0kh_id(&profile.ssid);
+        let shared_r0 = if profile.md_hex == mobility_domain_hex(&profile.ssid) {
+            keyed_r0kh_id(&profile.ssid)
+        } else {
+            format!("wifictl-{}", profile.md_hex)
+        };
         let ft_iface = if profile.tunnel_mode == "local-breakout" {
             "br-lan"
         } else {
@@ -451,7 +465,12 @@ pub fn ft_peer_config(
     for peer_ap in all_aps {
         let map = bss_map_for_ap(store, &peer_ap, at);
         for (peer_iface, peer_prof) in profiles_for_ap(store, &peer_ap, at) {
-            if !peer_prof.ft || peer_prof.controller_keyed || !same_profile(&profile, &peer_prof) {
+            if !peer_prof.ft || peer_prof.controller_keyed {
+                continue;
+            }
+            let same_md = peer_prof.md_hex == md;
+            let same_ssid = same_profile(&profile, &peer_prof);
+            if !same_md && !same_ssid {
                 continue;
             }
             let Some(bssid) = map.get(&peer_iface).copied() else {
@@ -461,13 +480,16 @@ pub fn ft_peer_config(
             if peer_ap == ap_cn && peer_iface == iface {
                 continue;
             }
-            // Every BSS in the mobility domain is a potential R0KH for pull.
+            // Every BSS in the mobility domain is a potential R0KH for pull
+            // (same SSID within our infra, or a neighboring org sharing the
+            // configured MDID — the RRB key is ours; theirs must match for
+            // their pulls to work, which the shared-MDID agreement implies).
             r0kh.push(format!(
                 "{bstr} {} {key}",
                 r0kh_id(&peer_ap, &peer_iface)
             ));
             // Push targets: floorplan neighbors plus other radios on this AP.
-            if neighbor_set.contains(peer_ap.as_str()) || peer_ap == ap_cn {
+            if same_ssid && (neighbor_set.contains(peer_ap.as_str()) || peer_ap == ap_cn) {
                 // hostapd defaults r1_key_holder to the BSS own address.
                 r1kh.push(format!("{bstr} {bstr} {key}"));
             }
