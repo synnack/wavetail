@@ -23,19 +23,50 @@ pub struct FleetConfig {
     pub aps: Vec<ApConfig>,
 }
 
-/// A VLAN-scoped forwarding domain and its tunnel settings. The VNI is an
-/// explicit EVPN/VXLAN fabric identifier, never derived from the VLAN ID.
+/// A controller physical interface attached to a VLAN in br100.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerPortBinding {
+    pub port: String,
+    pub tagged: bool,
+}
+
+/// Controller-side routed interface for a VLAN. Subnet .1 / ::1 is the
+/// virtual gateway; controller internal addresses start at .2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedInterfaceConfig {
+    pub subnet_ipv4: Option<String>,
+    pub subnet_ipv6: Option<String>,
+    /// None = auto (enabled when the matching subnet is configured).
+    pub dhcp: Option<bool>,
+    /// None = auto (enabled when the matching subnet is configured).
+    pub ra: Option<bool>,
+    /// Overrides site name-servers when present.
+    pub name_servers: Option<Vec<String>>,
+}
+
+impl RoutedInterfaceConfig {
+    pub fn dhcp_enabled(&self) -> bool {
+        self.dhcp.unwrap_or(self.subnet_ipv4.is_some())
+    }
+    pub fn ra_enabled(&self) -> bool {
+        self.ra.unwrap_or(self.subnet_ipv6.is_some())
+    }
+}
+
+/// A VLAN-scoped forwarding domain. The VNI is an explicit EVPN/VXLAN fabric
+/// identifier, never derived from the VLAN ID.
 #[derive(Debug, Clone)]
 pub struct VlanConfig {
-    pub tunnel_mode: String,
     pub vni: Option<u32>,
-    pub tagged: Option<bool>,
-    /// Optional controller physical interface attached to this VLAN in br100.
-    /// Untagged access port when `tagged` is false/unset, tagged trunk member
-    /// when true.
-    pub controller_port: Option<String>,
-    /// Optional controller/AP data subnet (e.g. "10.0.101.0/24").
-    pub subnet: Option<String>,
+    /// Controller physical port edges for this VLAN.
+    pub controller_ports: Vec<ControllerPortBinding>,
+    /// Optional controller routed interface.
+    pub routed_interface: Option<RoutedInterfaceConfig>,
+    /// Legacy global tunnel mode (AP-side tunnel mode is on the SSID profile).
+    pub tunnel_mode: Option<String>,
+    /// Legacy single controller port fields (migrated into controller_ports).
+    pub legacy_tagged: Option<bool>,
+    pub legacy_subnet: Option<String>,
 }
 
 #[derive(Debug)]
@@ -44,6 +75,8 @@ pub struct Site {
     pub country: Option<String>,
     /// Optional external/internal domain used by active DNS/internet probes.
     pub probe_domain: Option<String>,
+    /// Site-level DNS servers inherited by routed interfaces.
+    pub name_servers: Vec<String>,
 }
 
 /// Browser UI account stored in fleet.kdl (settable via wifictl). The
@@ -148,41 +181,31 @@ pub struct DynamicVlanPolicy {
 }
 
 pub fn effective_vlan_mode(vc: &VlanConfig) -> &str {
-    if vc.tunnel_mode.is_empty() {
-        "local-breakout"
-    } else {
-        vc.tunnel_mode.as_str()
+    match vc.tunnel_mode.as_deref() {
+        Some(m) if !m.is_empty() => m,
+        _ => "local-breakout",
     }
 }
 
-/// Declared `vlans {}` entries compatible with a profile's data path. For
-/// controller-keyed split-MAC profiles, local-breakout VLANs cannot be
-/// reached from the controller; for AP-authenticated profiles, split-MAC
-/// VLANs require controller-keyed EAP/4WH and are incompatible.
-pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, profile: &SsidProfileConfig) -> Vec<u16> {
-    let static_mode = profile
+pub fn effective_profile_mode(fleet: &FleetConfig, profile: &SsidProfileConfig) -> String {
+    if !profile.tunnel_mode.is_empty() {
+        return profile.tunnel_mode.clone();
+    }
+    profile
         .vlan
         .and_then(|vid| fleet.vlans.get(&vid.to_string()))
         .map(effective_vlan_mode)
-        .unwrap_or("local-breakout");
-    let controller_keyed = static_mode == "gre-raw-crypted";
-    let mut out = Vec::new();
-    for (vid, vc) in &fleet.vlans {
-        let Ok(id) = vid.parse::<u16>() else { continue };
-        let mode = effective_vlan_mode(vc);
-        let compatible = if controller_keyed {
-            mode != "local-breakout" || vc.controller_port.is_some()
-        } else {
-            // AP-authenticated local-breakout VLANs all share untagged br-lan,
-            // so allow only the profile's own fallback VLAN there; distinct
-            // local-breakout IDs would collapse into one broadcast domain.
-            mode != "gre-raw-crypted"
-                && (mode != "local-breakout" || profile.vlan == Some(id))
-        };
-        if compatible {
-            out.push(id);
-        }
-    }
+        .unwrap_or("local-breakout")
+        .to_string()
+}
+
+/// Declared `vlans {}` entries compatible with a profile's data path.
+pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, _profile: &SsidProfileConfig) -> Vec<u16> {
+    let mut out: Vec<u16> = fleet
+        .vlans
+        .keys()
+        .filter_map(|vid| vid.parse::<u16>().ok())
+        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -855,34 +878,30 @@ fn parse_radio_profile_node(node: &KdlNode) -> Result<(String, RadioProfileConfi
     }))
 }
 
+fn parse_bool_value(node: &KdlNode, v: &KdlValue) -> Result<bool, String> {
+    match v {
+        KdlValue::Bool(b) => Ok(*b),
+        KdlValue::String(s) => match s.as_str() {
+            "enable" | "enabled" | "true" => Ok(true),
+            "disable" | "disabled" | "false" => Ok(false),
+            _ => Err(format!("node '{}': invalid boolean '{s}' (use enable/disable)", node.name().value())),
+        },
+        _ => Err(format!("node '{}': expected enable/disable", node.name().value())),
+    }
+}
+
 fn node_field_bool(node: &KdlNode, names: &[&str]) -> Result<Option<bool>, String> {
     let Some(v) = node_field_value(node, names) else {
         return Ok(None);
     };
-    match v {
-        KdlValue::Bool(b) => Ok(Some(*b)),
-        KdlValue::String(s) => match s.as_str() {
-            "true" => Ok(Some(true)),
-            "false" => Ok(Some(false)),
-            _ => Err(format!("node '{}': invalid boolean '{s}'", node.name().value())),
-        },
-        _ => Err(format!("node '{}': expected boolean", node.name().value())),
-    }
+    parse_bool_value(node, v).map(Some)
 }
 
 fn node_arg_bool(node: &KdlNode, idx: usize) -> Result<Option<bool>, String> {
     let Some(v) = node.get(idx) else {
         return Ok(None);
     };
-    match v {
-        KdlValue::Bool(b) => Ok(Some(*b)),
-        KdlValue::String(s) => match s.as_str() {
-            "true" => Ok(Some(true)),
-            "false" => Ok(Some(false)),
-            _ => Err(format!("node '{}': invalid boolean '{s}'", node.name().value())),
-        },
-        _ => Err(format!("node '{}': expected boolean", node.name().value())),
-    }
+    parse_bool_value(node, v).map(Some)
 }
 
 fn node_arg_string(node: &KdlNode, idx: usize) -> Option<String> {
@@ -958,8 +977,8 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     let radius_secret = node_field_string(node, &["radius-secret"]).unwrap_or_default();
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| v as u16);
     let dynamic_vlan = node_field_bool(node, &["dynamic-vlan"])?.unwrap_or(false);
-    // FT and OKC are shipped on by default; explicit `ft #false` /
-    // `okc #false` remain as debugging overrides.
+    // FT and OKC are shipped on by default; explicit `ft disable` /
+    // `okc disable` remain as debugging overrides.
     let ft = node_field_bool(node, &["ft", "ieee80211r"])?.unwrap_or(true);
     let okc = node_field_bool(node, &["okc"])?.unwrap_or(true);
     let client_isolation = node_field_bool(node, &["client-isolation"])?.unwrap_or(false);
@@ -1007,19 +1026,87 @@ fn parse_profile_node(node: &KdlNode) -> Result<(String, SsidProfileConfig), Str
     ))
 }
 
+fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, String> {
+    let mut subnet_ipv4 = None;
+    let mut subnet_ipv6 = None;
+    let mut dhcp = None;
+    let mut ra = None;
+    let mut name_servers = Vec::new();
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "subnet-ipv4" => {
+                    subnet_ipv4 = Some(node_arg_string(child, 0).ok_or("routed-interface: subnet-ipv4 requires CIDR")?);
+                }
+                "subnet-ipv6" => {
+                    subnet_ipv6 = Some(node_arg_string(child, 0).ok_or("routed-interface: subnet-ipv6 requires CIDR")?);
+                }
+                "dhcp" => dhcp = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: dhcp requires enable/disable")?),
+                "ra" => ra = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: ra requires enable/disable")?),
+                "name-server" => {
+                    name_servers.push(node_arg_string(child, 0).ok_or("routed-interface: name-server requires an address")?);
+                }
+                other => return Err(format!("routed-interface: unknown child node '{other}'")),
+            }
+        }
+    }
+    Ok(RoutedInterfaceConfig {
+        subnet_ipv4,
+        subnet_ipv6,
+        dhcp,
+        ra,
+        name_servers: if name_servers.is_empty() { None } else { Some(name_servers) },
+    })
+}
+
 fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     let id = node_arg_u32(node, 0)?.ok_or("vlan missing id argument")?;
-    let tunnel_mode = canonical_tunnel_mode(
-        &node_field_string(node, &["tunnel-mode"]).unwrap_or_default(),
-    );
     let vni = node_field_u32(node, &["vni"])?;
-    let tagged = node_field_bool(node, &["tagged"])?;
-    let controller_port = node_field_string(node, &["controller-port", "controller_port"])
-        .filter(|p| !p.trim().is_empty());
-    let subnet = node_field_string(node, &["subnet"]);
+    let legacy_tunnel_mode = node_field_string(node, &["tunnel-mode"])
+        .map(|m| canonical_tunnel_mode(&m))
+        .filter(|m| !m.is_empty());
+    let legacy_tagged = node_field_bool(node, &["tagged"])?;
+    let legacy_subnet = node_field_string(node, &["subnet"]);
+    let mut controller_ports: Vec<ControllerPortBinding> = Vec::new();
+    let mut routed_interface: Option<RoutedInterfaceConfig> = None;
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "vni" | "tunnel-mode" | "tagged" | "subnet" => {}
+                "controller-port" => {
+                    let port = node_arg_string(child, 0)
+                        .ok_or("vlan: controller-port requires an interface name")?;
+                    let tagged = if let Some(word) = node_arg_string(child, 1) {
+                        match word.as_str() {
+                            "tagged" => true,
+                            "untagged" => false,
+                            other => return Err(format!("vlan '{id}': controller-port tagging must be tagged or untagged, got '{other}'")),
+                        }
+                    } else {
+                        legacy_tagged.unwrap_or(false)
+                    };
+                    controller_ports.push(ControllerPortBinding { port, tagged });
+                }
+                "routed-interface" => {
+                    if routed_interface.is_some() {
+                        return Err(format!("vlan '{id}': duplicate routed-interface"));
+                    }
+                    routed_interface = Some(parse_routed_interface(child)?);
+                }
+                other => return Err(format!("vlan '{id}': unknown child node '{other}'")),
+            }
+        }
+    }
     Ok((
         id.to_string(),
-        VlanConfig { tunnel_mode, vni, tagged, controller_port, subnet },
+        VlanConfig {
+            vni,
+            controller_ports,
+            routed_interface,
+            tunnel_mode: legacy_tunnel_mode,
+            legacy_tagged,
+            legacy_subnet,
+        },
     ))
 }
 
@@ -1349,15 +1436,21 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 }
                 let country = node_field_string(node, &["country"]);
                 let probe_domain = node_field_string(node, &["probe-domain"]);
+                let mut name_servers = Vec::new();
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
                         match child.name().value() {
                             "country" | "probe-domain" => {}
+                            "name-server" => {
+                                let ns = node_arg_string(child, 0)
+                                    .ok_or("site: name-server requires an address")?;
+                                name_servers.push(ns);
+                            }
                             other => return Err(format!("site: unknown child node '{other}'")),
                         }
                     }
                 }
-                sites.insert(name.clone(), Site { name, country, probe_domain });
+                sites.insert(name.clone(), Site { name, country, probe_domain, name_servers });
             }
             "syslog" => {
                 if syslog.is_some() { return Err("duplicate syslog node".into()); }
@@ -1629,7 +1722,7 @@ fn push_stmt_opt_i32(doc: &mut KdlDocument, name: &str, value: Option<i32>) {
 }
 
 fn push_stmt_bool(doc: &mut KdlDocument, name: &str, value: bool) {
-    push_stmt(doc, name, KdlValue::from(value));
+    push_stmt_str(doc, name, if value { "enable" } else { "disable" });
 }
 
 /// Render a FleetConfig to the KDL fleet configuration format.
@@ -1644,6 +1737,9 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         let mut sc = KdlDocument::new();
         push_stmt_opt_str(&mut sc, "country", &s.country);
         push_stmt_opt_str(&mut sc, "probe-domain", &s.probe_domain);
+        for ns in &s.name_servers {
+            push_stmt_str(&mut sc, "name-server", ns);
+        }
         if !sc.nodes().is_empty() { site.set_children(sc); }
         doc.nodes_mut().push(site);
     }
@@ -1760,15 +1856,34 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             let mut n = KdlNode::new("vlan");
             n.push(KdlEntry::new(KdlValue::from(id as i128)));
             let mut vc_children = KdlDocument::new();
-            if !vc.tunnel_mode.is_empty() {
-                push_stmt_str(&mut vc_children, "tunnel-mode", &vc.tunnel_mode);
-            }
             push_stmt_opt_u32(&mut vc_children, "vni", vc.vni);
-            if let Some(t) = vc.tagged {
-                push_stmt_bool(&mut vc_children, "tagged", t);
+            if let Some(mode) = &vc.tunnel_mode {
+                if !mode.is_empty() {
+                    push_stmt_str(&mut vc_children, "tunnel-mode", mode);
+                }
             }
-            push_stmt_opt_str(&mut vc_children, "controller-port", &vc.controller_port);
-            push_stmt_opt_str(&mut vc_children, "subnet", &vc.subnet);
+            for cp in &vc.controller_ports {
+                let mut cp_node = KdlNode::new("controller-port");
+                cp_node.push(KdlEntry::new(KdlValue::from(cp.port.as_str())));
+                cp_node.push(KdlEntry::new(KdlValue::from(if cp.tagged { "tagged" } else { "untagged" })));
+                vc_children.nodes_mut().push(cp_node);
+            }
+            if let Some(ri) = &vc.routed_interface {
+                let mut rn = KdlNode::new("routed-interface");
+                let mut rc = KdlDocument::new();
+                push_stmt_opt_str(&mut rc, "subnet-ipv4", &ri.subnet_ipv4);
+                push_stmt_opt_str(&mut rc, "subnet-ipv6", &ri.subnet_ipv6);
+                if let Some(v) = ri.dhcp { push_stmt_bool(&mut rc, "dhcp", v); }
+                if let Some(v) = ri.ra { push_stmt_bool(&mut rc, "ra", v); }
+                if let Some(ns) = &ri.name_servers {
+                    for s in ns { push_stmt_str(&mut rc, "name-server", s); }
+                }
+                rn.set_children(rc);
+                vc_children.nodes_mut().push(rn);
+            }
+            if let Some(subnet) = &vc.legacy_subnet {
+                push_stmt_str(&mut vc_children, "subnet", subnet);
+            }
             n.set_children(vc_children);
             children.nodes_mut().push(n);
         }
@@ -2131,20 +2246,52 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             serde_json::json!(site.probe_domain),
             None,
         );
+        store.set_local(
+            StateKey::UserField { client: format!("site:{name}"), field: "name_servers".into() },
+            serde_json::json!(site.name_servers),
+            None,
+        );
     }
     for (vid, vc) in &fleet.vlans {
         let _: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
-        let mode = if vc.tunnel_mode.is_empty() { "local-breakout".to_string() } else { vc.tunnel_mode.clone() };
+        let site_name_servers: Vec<String> = {
+            let mut sets: Vec<Vec<String>> = fleet.sites.values().map(|s| s.name_servers.clone()).collect();
+            sets.sort();
+            sets.dedup();
+            if sets.len() == 1 { sets.into_iter().next().unwrap_or_default() } else { Vec::new() }
+        };
+        let routed = vc.routed_interface.as_ref().map(|ri| {
+            let effective_ns = ri.name_servers.clone().unwrap_or_else(|| site_name_servers.clone());
+            serde_json::json!({
+                "subnet_ipv4": ri.subnet_ipv4,
+                "subnet_ipv6": ri.subnet_ipv6,
+                "dhcp": ri.dhcp_enabled(),
+                "ra": ri.ra_enabled(),
+                "name_servers": effective_ns,
+            })
+        });
+        let controller_ports: Vec<serde_json::Value> = vc.controller_ports.iter().map(|cp| {
+            serde_json::json!({"port": cp.port, "tagged": cp.tagged})
+        }).collect();
+        let mut vlan_state = serde_json::Map::new();
+        vlan_state.insert("vlan".into(), serde_json::json!(vid.parse::<u16>().unwrap_or(0)));
+        vlan_state.insert("vni".into(), serde_json::json!(vc.vni));
+        vlan_state.insert("controller_ports".into(), serde_json::json!(controller_ports));
+        vlan_state.insert("routed_interface".into(), serde_json::json!(routed));
+        // Rollout compatibility: old fleets may still carry the per-device
+        // br100.<vid> subnet and global tunnel mode/tag flag until migrated.
+        if let Some(subnet) = &vc.legacy_subnet {
+            vlan_state.insert("subnet".into(), serde_json::json!(subnet));
+        }
+        if let Some(tagged) = vc.legacy_tagged {
+            vlan_state.insert("tagged".into(), serde_json::json!(tagged));
+        }
+        if let Some(mode) = &vc.tunnel_mode {
+            vlan_state.insert("tunnel_mode".into(), serde_json::json!(mode));
+        }
         store.set_local(
             StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
-            serde_json::json!({
-                "vlan": vid.parse::<u16>().unwrap_or(0),
-                "tunnel_mode": mode,
-                "vni": vc.vni,
-                "tagged": vc.tagged.unwrap_or(false),
-                "controller_port": vc.controller_port,
-                "subnet": vc.subnet,
-            }),
+            serde_json::Value::Object(vlan_state),
             None,
         );
     }
@@ -2352,15 +2499,12 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             } else if is_transition {
                 p.insert("transition_role".into(), serde_json::json!("open"));
             }
-            let mut effective_mode = if profile_cfg.tunnel_mode.is_empty() { "local-breakout".to_string() } else { profile_cfg.tunnel_mode.clone() };
+            let effective_mode = effective_profile_mode(&fleet, profile_cfg);
             if let Some(vid) = profile_cfg.vlan {
                 let vc = fleet.vlans.get(&vid.to_string()).ok_or_else(|| format!("ap {}: ssid-profile '{}' references unknown vlan {vid}", resolved.name, binding.profile))?;
-                effective_mode = if vc.tunnel_mode.is_empty() { "local-breakout".to_string() } else { vc.tunnel_mode.clone() };
                 p.insert("vlan".into(), serde_json::json!(vid));
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
                 if let Some(vni) = vc.vni { p.insert("vni".into(), serde_json::json!(vni)); }
-                p.insert("tagged".into(), serde_json::json!(vc.tagged.unwrap_or(false)));
-                if let Some(subnet) = &vc.subnet { p.insert("subnet".into(), serde_json::json!(subnet)); }
                 p.insert("splitmac".into(), serde_json::json!(effective_mode == "gre-raw-crypted"));
             } else {
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
@@ -2529,7 +2673,7 @@ ap "test-ap" {
 
     #[test]
     fn syslog_config_parses_renders_and_validates() {
-        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n}\nsyslog {\n    enabled #true\n    host \"logs.example.net\"\n    port 6514\n    ca \"/etc/wifictl/pki/ca.crt\"\n    cert \"/etc/wifictl/pki/controller.crt\"\n    key \"/etc/wifictl/pki/controller.key\"\n    facility \"local0\"\n}");
+        let kdl = SAMPLE.replace("site \"lab\" {\n}", "site \"lab\" {\n}\nsyslog {\n    enabled enable\n    host \"logs.example.net\"\n    port 6514\n    ca \"/etc/wifictl/pki/ca.crt\"\n    cert \"/etc/wifictl/pki/controller.crt\"\n    key \"/etc/wifictl/pki/controller.key\"\n    facility \"local0\"\n}");
         let fleet = parse_kdl(&kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let sl = fleet.syslog.as_ref().unwrap();
@@ -2653,21 +2797,22 @@ ap "a" {
     }
 
     const MULTI_SAMPLE: &str = r#"site "lab" {
+    name-server "10.0.0.53"
 }
 
 vlans {
     vlan 5 {
-        tunnel-mode "local-breakout"
-        tagged #false
     }
     vlan 100 {
-        tunnel-mode "vxlan"
         vni 5000
-        subnet "10.0.100.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.100.0/24"
+        }
     }
     vlan 102 {
-        tunnel-mode "gre-raw-crypted"
-        subnet "10.0.102.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.102.0/24"
+        }
     }
 }
 
@@ -2683,12 +2828,14 @@ ssid-profiles {
         encryption "psk2"
         key "public-psk"
         vlan 102
+        tunnel-mode gre-raw-crypted
     }
     ssid-profile "vxlan-5g" {
         ssid "vxlan-5g"
         encryption "psk2"
         key "public-psk"
         vlan 100
+        tunnel-mode vxlan
     }
     ssid-profile "gre-5g" {
         ssid "gre-5g"
@@ -2697,7 +2844,8 @@ ssid-profiles {
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
         vlan 102
-        dynamic-vlan #true
+        tunnel-mode gre-raw-crypted
+        dynamic-vlan enable
     }
 }
 
@@ -2743,7 +2891,7 @@ ap-groups {
             ssid "p"
         }
         mtu 1650
-        ap-ipsec #true
+        ap-ipsec enable
         uci "system.led_blue.default" "0"
     }
 }
@@ -2755,7 +2903,7 @@ ap "a1" {
 ap "a2" {
     ap-group "g"
     mtu 9000
-    ap-ipsec #false
+    ap-ipsec disable
     uci "system.led_blue.default" "1"
 }
 "#;
@@ -2778,11 +2926,11 @@ ap "a2" {
         assert_eq!(a2["ap_ipsec"], false);
         assert_eq!(a2["uci"]["system.led_blue.default"], "1");
 
-        let both = kdl.replace("ap-ipsec #false", "ap-wireguard #true");
+        let both = kdl.replace("ap-ipsec disable", "ap-wireguard enable");
         let conflict = parse_kdl(&both).unwrap();
         assert!(crate::config::validate_fleet(&conflict).unwrap_err().contains("ap-wireguard"));
-        let text = kdl.replace("ap-ipsec #true", "ap-wireguard #true")
-            .replace("ap-ipsec #false", "ap-wireguard #false\n    ap-ipsec #true");
+        let text = kdl.replace("ap-ipsec enable", "ap-wireguard enable")
+            .replace("ap-ipsec disable", "ap-wireguard disable\n    ap-ipsec enable");
         let fleet = parse_kdl(&text).unwrap();
         let fleet = parse_kdl(&render_kdl(&fleet).unwrap()).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
@@ -2948,9 +3096,9 @@ radio-profiles {
         channel 36
         min-rate 12
         basic-rate 12
-        ofdma #true
-        mu-mimo #false
-        airtime-fairness #true
+        ofdma enable
+        mu-mimo disable
+        airtime-fairness enable
         beacon-interval 100
         dtim-period 3
     }
@@ -3002,7 +3150,7 @@ ap "a1" {
         assert_eq!(b.dtim_period, Some(3));
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("channel-width 80"), "{rendered}");
-        assert!(rendered.contains("airtime-fairness #true"), "{rendered}");
+        assert!(rendered.contains("airtime-fairness enable"), "{rendered}");
         assert!(rendered.contains("height 3.2"), "{rendered}");
         let store = Arc::new(StateStore::new("test"));
         seed_ap_info(&store);
@@ -3265,6 +3413,7 @@ ap "test-ap" {
         assert!(bad.is_err());
     }
 
+    #[test]
     fn beacon_policy_group_default_ap_override_resolve_render() {
         let kdl = r#"site "lab" {
     country "NL"
@@ -3281,7 +3430,7 @@ ap-groups {
         site "lab"
         beacon-snr-dbm -75
         beacon-report-interval 300
-        beacon-all-clients #true
+        beacon-all-clients enable
         radio "2g" {
             ssid "p"
         }
@@ -3322,7 +3471,7 @@ ap "test-ap" {
         assert!(rendered.contains("beacon-snr-dbm -75"), "{rendered}");
         assert!(rendered.contains("beacon-report-interval 300"), "{rendered}");
         assert!(rendered.contains("beacon-report-interval 120"), "{rendered}");
-        assert!(rendered.contains("beacon-all-clients #true"), "{rendered}");
+        assert!(rendered.contains("beacon-all-clients enable"), "{rendered}");
         let reparsed = parse_kdl(&rendered).unwrap();
         assert_eq!(reparsed.groups["g"].beacon_snr_dbm, Some(-75));
         assert_eq!(reparsed.groups["g"].beacon_report_interval_s, Some(300));
@@ -3533,8 +3682,8 @@ ap "a1" {
             .unwrap();
         assert_eq!(v100["vlan"], 100);
         assert_eq!(v100["vni"], 5000, "VNI must come from fleet.toml, not VLAN id");
-        assert_eq!(v100["tunnel_mode"], "vxlan");
-        assert_eq!(v100["subnet"], "10.0.100.0/24");
+        assert_eq!(v100["routed_interface"]["subnet_ipv4"], "10.0.100.0/24");
+        assert_eq!(v100["routed_interface"]["dhcp"], true);
 
         let gre5 = store
             .get(
@@ -3550,7 +3699,7 @@ ap "a1" {
         assert_eq!(gre5["tunnel_mode"], "gre-raw-crypted");
         assert_eq!(gre5["splitmac"], true);
         assert_eq!(gre5["dynamic_vlan"], true);
-        assert_eq!(gre5["dynamic_vlans"], serde_json::json!([100, 102]));
+        assert_eq!(gre5["dynamic_vlans"], serde_json::json!([5, 100, 102]));
         assert_eq!(gre5["ifname"], "w5v102");
         assert_eq!(gre5["device"], "radio1");
         assert_eq!(gre5["band"], "5g");
@@ -3568,7 +3717,7 @@ vlans {
     }
     vlan 105 {
         tunnel-mode "local-breakout"
-        tagged #false
+        tagged disable
         controller-port "eth1"
     }
 }
@@ -3580,7 +3729,7 @@ ssid-profiles {
         radius-server "10.0.0.44"
         radius-secret "s"
         vlan 102
-        dynamic-vlan #true
+        dynamic-vlan enable
     }
 }
 ap-groups {
@@ -3597,10 +3746,10 @@ ap "test-ap" {
 "#;
         let fleet = parse_kdl(kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
-        assert_eq!(fleet.vlans["105"].controller_port.as_deref(), Some("eth1"));
+        assert_eq!(fleet.vlans["105"].controller_ports, vec![ControllerPortBinding { port: "eth1".into(), tagged: false }]);
         let rendered = render_kdl(&fleet).unwrap();
-        assert!(rendered.contains("controller-port eth1"), "{rendered}");
-        assert_eq!(parse_kdl(&rendered).unwrap().vlans["105"].controller_port.as_deref(), Some("eth1"));
+        assert!(rendered.contains("controller-port eth1 untagged"), "{rendered}");
+        assert_eq!(parse_kdl(&rendered).unwrap().vlans["105"].controller_ports, fleet.vlans["105"].controller_ports);
         assert_eq!(
             crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
             vec![102, 105],
@@ -3615,8 +3764,7 @@ ap "test-ap" {
                 crate::now_ms(),
             )
             .unwrap();
-        assert_eq!(v105["controller_port"], "eth1");
-        assert_eq!(v105["tagged"], false);
+        assert_eq!(v105["controller_ports"], serde_json::json!([{"port":"eth1","tagged":false}]));
     }
 
     #[test]
@@ -3643,7 +3791,7 @@ ssid-profiles {
         radius-server "10.0.0.44"
         radius-secret "s"
         vlan 5
-        dynamic-vlan #true
+        dynamic-vlan enable
     }
 }
 ap-groups {
@@ -3662,7 +3810,7 @@ ap "test-ap" {
         crate::config::validate_fleet(&fleet).unwrap();
         assert_eq!(
             crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
-            vec![5, 100]
+            vec![5, 6, 100]
         );
     }
 
@@ -3694,7 +3842,7 @@ ssid-profiles {
         radius-server "10.0.0.44"
         radius-secret "s"
         vlan 102
-        dynamic-vlan #true
+        dynamic-vlan enable
     }
 }
 ap-groups {
@@ -3725,10 +3873,10 @@ ap "test-ap" {
             )
             .unwrap();
         assert_eq!(p["dynamic_vlan"], true);
-        assert_eq!(p["dynamic_vlans"], serde_json::json!([100, 102, 103]));
+        assert_eq!(p["dynamic_vlans"], serde_json::json!([5, 100, 102, 103]));
         assert_eq!(
             crate::fleet::dynamic_vlan_allowlist(&fleet, &fleet.ssid_profiles["dyn"]),
-            vec![100, 102, 103]
+            vec![5, 100, 102, 103]
         );
     }
 
@@ -3747,8 +3895,8 @@ ssid-profiles {
         ssid "no-ft-ssid"
         encryption "psk2"
         key "k"
-        ft #false
-        okc #false
+        ft disable
+        okc disable
     }
 }
 ap-groups {
@@ -3769,10 +3917,10 @@ ap "ap1" {
         assert!(!fleet.ssid_profiles["no-ft"].ft);
         assert!(!fleet.ssid_profiles["no-ft"].okc);
         let rendered = render_kdl(&fleet).unwrap();
-        assert!(!rendered.contains("ft #true"), "{rendered}");
-        assert!(!rendered.contains("okc #true"), "{rendered}");
-        assert!(rendered.contains("ft #false"), "{rendered}");
-        assert!(rendered.contains("okc #false"), "{rendered}");
+        assert!(!rendered.contains("ft enable"), "{rendered}");
+        assert!(!rendered.contains("okc enable"), "{rendered}");
+        assert!(rendered.contains("ft disable"), "{rendered}");
+        assert!(rendered.contains("okc disable"), "{rendered}");
         let store = Arc::new(StateStore::new("ft-fleet"));
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
@@ -3821,7 +3969,7 @@ ssid-profiles {
         encryption "psk2"
         key "k"
         vlan 5
-        client-isolation #true
+        client-isolation enable
     }
 }
 ap-groups {
@@ -3841,7 +3989,7 @@ ap "ap1" {
         assert!(!fleet.ssid_profiles["raw"].client_isolation);
         assert!(fleet.ssid_profiles["isolated"].client_isolation);
         let rendered = render_kdl(&fleet).unwrap();
-        assert!(rendered.contains("client-isolation #true"), "{rendered}");
+        assert!(rendered.contains("client-isolation enable"), "{rendered}");
         assert!(!rendered.contains("controller-keyed"), "{rendered}");
         let store = Arc::new(StateStore::new("raw-fleet"));
         store.set_local(
@@ -3881,7 +4029,7 @@ ap "ap1" {
 vlans {
     vlan 5 {
         tunnel-mode "local-breakout"
-        tagged #false
+        tagged disable
     }
     vlan 100 {
         tunnel-mode "vxlan"
@@ -4007,8 +4155,7 @@ ap "test-ap" {
             .iter()
             .map(|name| {
                 let p = fleet.ssid_profiles.get(name).unwrap();
-                let v = fleet.vlans.get(&p.vlan.unwrap().to_string()).unwrap();
-                v.tunnel_mode.clone()
+                crate::fleet::effective_profile_mode(&fleet, p)
             })
             .collect();
         for mode in ["local-breakout", "vxlan", "gre-decrypted", "gre-raw-crypted"] {
@@ -4202,14 +4349,14 @@ ssid-profiles {
 ap-groups {
     ap-group "default" {
         country "NL"
-        mdns-wireless-to-wired #true
+        mdns-wireless-to-wired enable
         radio "2g" {
             ssid "lab-psk"
         }
         radio "5g" {
             ssid "lab-psk"
-            mdns-wired-to-wireless #true
-            mdns-wireless-to-wireless #true
+            mdns-wired-to-wireless enable
+            mdns-wireless-to-wireless enable
         }
     }
 }

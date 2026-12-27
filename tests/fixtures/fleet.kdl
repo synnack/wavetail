@@ -1,19 +1,21 @@
 // wifictl fleet configuration — single source of truth
 //
-// VLANs are forwarding domains with per-VLAN tunnel settings. Each SSID
-// profile selects a default VLAN (profile.vlan); RADIUS dynamic VLAN may
-// override it later. The VXLAN VNI is explicit per VLAN (EVPN fabric id),
-// never derived from the VLAN id.
+// Global VLANs are forwarding domains carrying the VXLAN VNI, controller
+// physical port edges and optional controller routed-interface. Each SSID
+// profile selects a default VLAN (profile.vlan) and its AP-side tunnel mode;
+// RADIUS dynamic VLAN may override the VLAN later. The VXLAN VNI is explicit
+// per VLAN (EVPN fabric id), never derived from the VLAN id.
 //
-// Tunnel modes per VLAN:
+// Tunnel modes per SSID profile:
 //   "local-breakout" — AP bridges directly; no controller in data path
 //   "gre-raw-crypted" — AP forwards raw encrypted 802.11 frames in GRE (split-MAC)
 //   "gre-decrypted" — AP decrypts with hw CCMP; plaintext 802.3 frames in GRE
 //   "vxlan" — AP decrypts with hw CCMP; plaintext 802.3 frames in VXLAN
 //
-// ap-ipsec (per-AP) is a GLOBAL underlay flag, independent of VLAN mode.
+// ap-ipsec (per-AP) is a GLOBAL underlay flag, independent of tunnel mode.
 
 site "synnack-lab" {
+    name-server "10.0.0.53"
 }
 
 // --- Radio profiles: per-band PHY settings ---
@@ -28,29 +30,28 @@ radio-profiles {
     }
 }
 
-// --- VLANs: forwarding domains + per-VLAN tunnel settings ---
+// --- VLANs: forwarding domains + controller-side wiring/routing ---
 vlans {
     vlan 5 {
-        tunnel-mode "local-breakout"
-        tagged #false
     }
     vlan 100 {
-        tunnel-mode "vxlan"
         vni 100
-        subnet "10.0.100.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.100.0/24"
+        }
     }
     vlan 101 {
-        tunnel-mode "gre-decrypted"
-        subnet "10.0.101.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.101.0/24"
+        }
     }
     vlan 102 {
-        tunnel-mode "gre-raw-crypted"
-        subnet "10.0.102.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.102.0/24"
+        }
     }
     vlan 105 {
-        tunnel-mode "local-breakout"
-        tagged #false
-        controller-port "eth1"
+        controller-port eth1 untagged
     }
 }
 
@@ -61,6 +62,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "dev-vxlan-2g" {
@@ -68,6 +70,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 100
+        tunnel-mode vxlan
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-2g" {
@@ -75,6 +78,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 101
+        tunnel-mode gre-decrypted
         dtim-period 5
     }
     ssid-profile "dev-gre-2g" {
@@ -82,12 +86,14 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
     }
     ssid-profile "dev-eap-local-2g" {
         ssid "wifictl-eap-local-2g"
         encryption "wpa3-enterprise"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -96,6 +102,7 @@ ssid-profiles {
         ssid "wifictl-eap-gre-2g"
         encryption "wpa3-enterprise"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -104,6 +111,7 @@ ssid-profiles {
         ssid "wifictl-eap2-local-2g"
         encryption "wpa2-enterprise"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -112,6 +120,7 @@ ssid-profiles {
         ssid "wifictl-eap2-gre-2g"
         encryption "wpa2-enterprise"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -122,6 +131,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "dev-vxlan-5g" {
@@ -129,6 +139,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 100
+        tunnel-mode vxlan
         dtim-period 5
     }
     ssid-profile "dev-gre-plain-5g" {
@@ -136,6 +147,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 101
+        tunnel-mode gre-decrypted
         dtim-period 5
     }
     ssid-profile "dev-gre-5g" {
@@ -143,12 +155,14 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
     }
     ssid-profile "dev-eap-local-5g" {
         ssid "wifictl-eap-local-5g"
         encryption "wpa3-enterprise"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -157,6 +171,7 @@ ssid-profiles {
         ssid "wifictl-eap-gre-5g"
         encryption "wpa3-enterprise"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -165,6 +180,7 @@ ssid-profiles {
         ssid "wifictl-eap2-local-5g"
         encryption "wpa2-enterprise"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -173,6 +189,7 @@ ssid-profiles {
         ssid "wifictl-eap2-gre-5g"
         encryption "wpa2-enterprise"
         vlan 102
+        tunnel-mode gre-raw-crypted
         dtim-period 5
         radius-server "10.0.0.44"
         radius-secret "wifictl-ap-secret"
@@ -183,6 +200,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
     }
     ssid-profile "lab-psk-5g" {
@@ -190,6 +208,7 @@ ssid-profiles {
         encryption "wpa2-psk"
         key "wifictl-lab-test-key"
         vlan 5
+        tunnel-mode local-breakout
         dtim-period 5
     }
 }
@@ -236,7 +255,7 @@ ap-groups {
 
 ap "ap1" {
     mtu 2030
-    ap-ipsec #false
+    ap-ipsec disable
     ap-group "dev-multimode"
     // AP-specific extras (generic uci relay — hardware knobs live here)
     uci "system.led_blue.default" "0"
@@ -244,11 +263,11 @@ ap "ap1" {
 }
 
 ap "ap2" {
-    ap-ipsec #false
+    ap-ipsec disable
     ap-group "default"
 }
 
 ap "ap3" {
-    ap-ipsec #false
+    ap-ipsec disable
     ap-group "default"
 }

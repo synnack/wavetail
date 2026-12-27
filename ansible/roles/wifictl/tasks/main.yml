@@ -6,6 +6,25 @@
     update_cache: true
     cache_valid_time: 3600
 
+- name: Ensure controller DHCP and IPv6 RA packages are installed
+  ansible.builtin.apt:
+    name:
+      - isc-dhcp-server
+      - radvd
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure radvd config path exists for controller ReadWritePaths
+  ansible.builtin.file:
+    path: /etc/radvd.conf
+    state: touch
+    owner: root
+    group: root
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
+
 - name: Install Huginn-Muninn fingerprint data repository (sparse checkout)
   ansible.builtin.shell:
     cmd: |
@@ -183,7 +202,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
-      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d /etc/dhcp /etc/default /etc/radvd.conf
 
       [Install]
       WantedBy=multi-user.target

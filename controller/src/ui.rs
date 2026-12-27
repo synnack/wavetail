@@ -1588,9 +1588,9 @@ radio-profiles {
         txpower 20
         channel 36
         channel-width 80
-        ofdma #true
-        mu-mimo #true
-        airtime-fairness #true
+        ofdma enable
+        mu-mimo enable
+        airtime-fairness enable
         beacon-interval 100
         dtim-period 5
     }

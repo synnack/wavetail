@@ -764,10 +764,34 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                         vids.push(vid);
                     }
                 }
+                // AP-side tunnel mode is a property of the SSID binding, not
+                // the global VLAN declaration. The agent's vlans.runtime
+                // still consumes a flat tunnel_mode per VLAN, so synthesize
+                // it from the profile that uses the VLAN.
+                let profile_mode = p.get("tunnel_mode").and_then(|v| v.as_str());
                 for vid in vids {
                     let key = vid.to_string();
                     if let Some(vc) = all_vlans.get(&key) {
-                        used_vlans.insert(key, vc.clone());
+                        let mut entry = vc.clone();
+                        if let Some(obj) = entry.as_object_mut() {
+                            if let Some(mode) = profile_mode {
+                                obj.insert("tunnel_mode".into(), serde_json::json!(mode));
+                            } else if !obj.contains_key("tunnel_mode") {
+                                obj.insert("tunnel_mode".into(), serde_json::json!("local-breakout"));
+                            }
+                            // Keep the AP-side br100.<vid> L3 interface working
+                            // for routed IPv4 subnets (old `subnet` field).
+                            if !obj.contains_key("subnet") {
+                                if let Some(s4) = obj
+                                    .get("routed_interface")
+                                    .and_then(|ri| ri.get("subnet_ipv4"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    obj.insert("subnet".into(), serde_json::json!(s4));
+                                }
+                            }
+                        }
+                        used_vlans.insert(key, entry);
                     }
                 }
             }
@@ -3717,7 +3741,10 @@ ap "a1" {
         for vid in [100, 101, 102, 999] {
             store.set_local(
                 StateKey::UserField { client: format!("vlan:{vid}"), field: "config".into() },
-                serde_json::json!({"vlan":vid,"tunnel_mode":"vxlan","vni":vid}),
+                serde_json::json!({
+                    "vlan": vid, "vni": vid, "controller_ports": [],
+                    "routed_interface": {"subnet_ipv4": format!("10.0.{vid}.0/24"), "dhcp": true}
+                }),
                 None,
             );
         }
@@ -3728,6 +3755,10 @@ ap "a1" {
         assert!(body["vlans"].get("101").is_some(), "dynamic VLAN allowlist must provision VLAN 101");
         assert!(body["vlans"].get("102").is_some());
         assert!(body["vlans"].get("999").is_none(), "unused VLANs must not leak to AP");
+        assert_eq!(body["vlans"]["101"]["tunnel_mode"], "gre-raw-crypted",
+            "AP VLAN tunnel mode must come from the profile, not global vlans");
+        assert_eq!(body["vlans"]["101"]["vni"], 101);
+        assert_eq!(body["vlans"]["101"]["subnet"], "10.0.101.0/24");
         assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
     }
 

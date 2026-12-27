@@ -161,35 +161,43 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         }
         Ok(())
     };
+    for (name, site) in &fleet.sites {
+        for ns in &site.name_servers {
+            if ns.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("site '{name}': invalid name-server '{ns}'"));
+            }
+        }
+    }
     let allowed_modes = ["", "local-breakout", "vxlan", "gre-raw-crypted", "gre-decrypted", "ipsec", "ipsec+vxlan"];
     let mut port_untagged: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+    let mut port_vlan_seen: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+    let site_name_servers: Vec<Vec<String>> = fleet.sites.values().map(|s| s.name_servers.clone()).collect();
     for (vid, vc) in &fleet.vlans {
         let id: u16 = vid.parse().map_err(|_| format!("vlan '{vid}': invalid VLAN id"))?;
         if id == 0 || id > 4094 {
             return Err(format!("vlan '{vid}': VLAN id out of range"));
         }
-        if !allowed_modes.contains(&vc.tunnel_mode.as_str()) {
-            return Err(format!("vlan '{vid}': unknown tunnel_mode '{}'", vc.tunnel_mode));
+        if let Some(mode) = &vc.tunnel_mode {
+            if !allowed_modes.contains(&mode.as_str()) {
+                return Err(format!("vlan '{vid}': unknown tunnel_mode '{mode}'"));
+            }
         }
-        if vc.tunnel_mode == "vxlan" {
-            let Some(vni) = vc.vni else {
-                return Err(format!("vlan '{vid}': vxlan requires an explicit vni"));
-            };
+        if let Some(vni) = vc.vni {
             if vni == 0 || vni > 0xff_ffff {
                 return Err(format!("vlan '{vid}': vni {vni} out of range"));
             }
-        } else if vc.vni.is_some() {
-            return Err(format!("vlan '{vid}': vni is only valid for vxlan"));
         }
-        if let Some(subnet) = &vc.subnet {
+        if let Some(subnet) = &vc.legacy_subnet {
             let ok = subnet.split_once('/').map(|(a, p)| {
-                a.parse::<std::net::Ipv4Addr>().is_ok() && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
+                a.parse::<std::net::Ipv4Addr>().is_ok()
+                    && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
             }).unwrap_or(false);
             if !ok {
                 return Err(format!("vlan '{vid}': invalid subnet '{subnet}'"));
             }
         }
-        if let Some(port) = &vc.controller_port {
+        for cp in &vc.controller_ports {
+            let port = &cp.port;
             let valid_chars = !port.is_empty()
                 && port.len() < 16
                 && port.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
@@ -204,12 +212,74 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     "vlan '{vid}': invalid controller-port '{port}' (use a physical interface such as eth1)"
                 ));
             }
-            if !vc.tagged.unwrap_or(false) {
+            if !port_vlan_seen.insert((port.clone(), id)) {
+                return Err(format!("vlan '{vid}': duplicate controller-port '{port}' binding"));
+            }
+            if !cp.tagged {
                 if let Some(prev) = port_untagged.insert(port.clone(), id) {
                     return Err(format!(
                         "vlan '{vid}': controller-port '{port}' is already the untagged access port for vlan {prev}"
                     ));
                 }
+            }
+        }
+        if let Some(ri) = &vc.routed_interface {
+            if ri.dhcp == Some(true) && ri.subnet_ipv4.is_none() {
+                return Err(format!("vlan '{vid}': dhcp enable requires subnet-ipv4"));
+            }
+            if ri.ra == Some(true) && ri.subnet_ipv6.is_none() {
+                return Err(format!("vlan '{vid}': ra enable requires subnet-ipv6"));
+            }
+            if ri.subnet_ipv4.is_none() && ri.subnet_ipv6.is_none() {
+                return Err(format!("vlan '{vid}': routed-interface requires subnet-ipv4 and/or subnet-ipv6"));
+            }
+            if let Some(subnet) = &ri.subnet_ipv4 {
+                let ok = subnet.split_once('/').map(|(a, p)| {
+                    a.parse::<std::net::Ipv4Addr>().is_ok()
+                        && p.parse::<u8>().map(|n| (1..=32).contains(&n)).unwrap_or(false)
+                }).unwrap_or(false);
+                if !ok {
+                    return Err(format!("vlan '{vid}': invalid subnet-ipv4 '{subnet}'"));
+                }
+            }
+            if let Some(subnet) = &ri.subnet_ipv6 {
+                let ok = subnet.split_once('/').map(|(a, p)| {
+                    a.parse::<std::net::Ipv6Addr>().is_ok()
+                        && p.parse::<u8>().map(|n| n <= 128).unwrap_or(false)
+                }).unwrap_or(false);
+                if !ok {
+                    return Err(format!("vlan '{vid}': invalid subnet-ipv6 '{subnet}'"));
+                }
+            }
+            if let Some(ns_list) = &ri.name_servers {
+                for ns in ns_list {
+                    if ns.parse::<std::net::IpAddr>().is_err() {
+                        return Err(format!("vlan '{vid}': invalid name-server '{ns}'"));
+                    }
+                }
+            }
+            let effective_ns: Vec<String> = if let Some(ns) = &ri.name_servers {
+                ns.clone()
+            } else {
+                let mut sets = site_name_servers.clone();
+                sets.sort();
+                sets.dedup();
+                if sets.len() > 1 {
+                    return Err(format!(
+                        "vlan '{vid}': multiple sites define different name-servers; set name-server in routed-interface"
+                    ));
+                }
+                sets.into_iter().next().unwrap_or_default()
+            };
+            if ri.dhcp_enabled() && !effective_ns.iter().any(|s| s.parse::<std::net::Ipv4Addr>().is_ok()) {
+                return Err(format!(
+                    "vlan '{vid}': routed-interface DHCP requires an IPv4 name-server (site or routed-interface)"
+                ));
+            }
+            if ri.ra_enabled() && !effective_ns.iter().any(|s| s.parse::<std::net::Ipv6Addr>().is_ok()) {
+                return Err(format!(
+                    "vlan '{vid}': routed-interface RA/RDNSS requires an IPv6 name-server (site or routed-interface)"
+                ));
             }
         }
     }
@@ -362,6 +432,11 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             if !fleet.vlans.contains_key(&vid.to_string()) {
                 return Err(format!("ssid-profile '{name}': unknown vlan {vid}"));
             }
+            let vc = &fleet.vlans[&vid.to_string()];
+            let mode = crate::fleet::effective_profile_mode(fleet, profile);
+            if mode == "vxlan" && vc.vni.is_none() {
+                return Err(format!("ssid-profile '{name}': vxlan requires vlan {vid} to define vni"));
+            }
         }
         if profile.dynamic_vlan {
             if !crate::encryption::is_enterprise(&profile.encryption) {
@@ -379,10 +454,20 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                     "ssid-profile '{name}': dynamic-vlan requires a static fallback vlan"
                 ));
             }
-            if fleet::dynamic_vlan_allowlist(fleet, profile).is_empty() {
+            let allowed = fleet::dynamic_vlan_allowlist(fleet, profile);
+            if allowed.is_empty() {
                 return Err(format!(
-                    "ssid-profile '{name}': dynamic-vlan requires at least one declared vlan compatible with the profile tunnel mode"
+                    "ssid-profile '{name}': dynamic-vlan requires at least one declared vlan"
                 ));
+            }
+            if crate::fleet::effective_profile_mode(fleet, profile) == "vxlan" {
+                for id in &allowed {
+                    if fleet.vlans.get(&id.to_string()).and_then(|v| v.vni).is_none() {
+                        return Err(format!(
+                            "ssid-profile '{name}': vxlan dynamic-vlan requires vlan {id} to define vni"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -609,10 +694,10 @@ fn parse_kdl_path(path: &str) -> Result<Vec<String>, String> {
 
 fn parse_kdl_value(raw: &str) -> KdlValue {
     let s = raw.trim();
-    if s == "true" || s == "#true" {
+    if s == "true" || s == "#true" || s == "enable" {
         return KdlValue::Bool(true);
     }
-    if s == "false" || s == "#false" {
+    if s == "false" || s == "#false" || s == "disable" {
         return KdlValue::Bool(false);
     }
     if s == "#null" || s == "null" {
@@ -641,6 +726,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
+        "name-server", "subnet-ipv4", "subnet-ipv6",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
@@ -649,7 +735,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     ];
     let bool_props = [
         "tagged", "dynamic-vlan", "ft", "okc", "client-isolation", "ap-ipsec", "ap-wireguard", "ofdma", "mu-mimo", "airtime-fairness",
-        "disabled", "enabled",
+        "disabled", "enabled", "dhcp", "ra",
     ];
     if string_props.contains(&prop) {
         match value {
@@ -669,10 +755,10 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         }
     } else if bool_props.contains(&prop) {
         match value {
-            KdlValue::Bool(_) => Ok(value),
-            KdlValue::String(s) if s == "true" => Ok(KdlValue::Bool(true)),
-            KdlValue::String(s) if s == "false" => Ok(KdlValue::Bool(false)),
-            _ => Err(format!("property '{prop}': expected true/false")),
+            KdlValue::Bool(b) => Ok(KdlValue::String(if b { "enable".into() } else { "disable".into() })),
+            KdlValue::String(s) if matches!(s.as_str(), "enable" | "enabled" | "true") => Ok(KdlValue::String("enable".into())),
+            KdlValue::String(s) if matches!(s.as_str(), "disable" | "disabled" | "false") => Ok(KdlValue::String("disable".into())),
+            _ => Err(format!("property '{prop}': expected enable/disable")),
         }
     } else {
         Ok(value)
@@ -855,7 +941,23 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 }
                 "country" => set_kdl_property(site, "country", raw),
                 "probe-domain" => set_kdl_property(site, "probe-domain", raw),
-                other => Err(format!("usage: set site name|country|probe-domain <value> (unknown property '{other}')")),
+                "name-server" => {
+                    let addr = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if addr.parse::<std::net::IpAddr>().is_err() {
+                        return Err(format!("invalid name-server '{addr}'"));
+                    }
+                    let children = ensure_children(site);
+                    if !children.nodes().iter().any(|n| {
+                        n.name().value() == "name-server"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(addr.as_str())
+                    }) {
+                        let mut ns = new_kdl_node("name-server");
+                        ns.push(KdlEntry::new(KdlValue::from(addr.as_str())));
+                        push_kdl_child(children, ns);
+                    }
+                    Ok(())
+                }
+                other => Err(format!("usage: set site name|country|probe-domain|name-server <value> (unknown property '{other}')")),
             }
         }
         "ssid-profile" => {
@@ -918,6 +1020,65 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set vlan <id> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
+            if segs[2] == "routed-interface" {
+                if segs.len() != 4 {
+                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ra|name-server> <value>".into());
+                }
+                let children = ensure_children(node);
+                let ri = if let Some(existing) = children.nodes_mut().iter_mut()
+                    .find(|n| n.name().value() == "routed-interface") {
+                    existing
+                } else {
+                    let mut rn = new_kdl_node("routed-interface");
+                    rn.set_children(KdlDocument::new());
+                    push_kdl_child(children, rn);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                let prop = &segs[3];
+                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "ra", "name-server"].contains(&prop.as_str()) {
+                    return Err(format!("routed-interface: unknown property '{prop}'"));
+                }
+                if prop == "name-server" {
+                    let addr = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if addr.parse::<std::net::IpAddr>().is_err() {
+                        return Err(format!("invalid name-server '{addr}'"));
+                    }
+                    let rchildren = ensure_children(ri);
+                    if !rchildren.nodes().iter().any(|n| {
+                        n.name().value() == "name-server"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(addr.as_str())
+                    }) {
+                        let mut ns = new_kdl_node("name-server");
+                        ns.push(KdlEntry::new(KdlValue::from(addr.as_str())));
+                        push_kdl_child(rchildren, ns);
+                    }
+                    return Ok(());
+                }
+                return set_kdl_property(ri, prop, raw);
+            }
+            if segs[2] == "controller-port" {
+                if segs.len() != 4 {
+                    return Err("usage: set vlan <id> controller-port <ifname> <tagged|untagged>".into());
+                }
+                let port = &segs[3];
+                let tag = raw.trim();
+                if !matches!(tag, "tagged" | "untagged") {
+                    return Err("controller-port tagging must be tagged or untagged".into());
+                }
+                let children = ensure_children(node);
+                if let Some(cp) = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "controller-port"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(port.as_str())
+                }) {
+                    set_kdl_arg(cp, 1, KdlValue::from(tag));
+                } else {
+                    let mut cp = new_kdl_node("controller-port");
+                    cp.push(KdlEntry::new(KdlValue::from(port.as_str())));
+                    cp.push(KdlEntry::new(KdlValue::from(tag)));
+                    push_kdl_child(children, cp);
+                }
+                return Ok(());
+            }
             set_kdl_property(node, &segs[2], raw)
         }
         "ap-group" => {
@@ -1204,10 +1365,24 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
     };
     match first {
         "site" => {
-            if segs.len() != 2 {
-                return Err("usage: delete site <property>".into());
+            if segs.len() < 2 {
+                return Err("usage: delete site <property> [<value>]".into());
             }
             let site = doc.get_mut("site").ok_or("missing site node")?;
+            if segs[1] == "name-server" && segs.len() >= 3 {
+                let addr = segs[2..].join(".");
+                let addr = addr.trim_matches('"').trim_matches('\'');
+                let children = site.children_mut().as_mut().ok_or("no name-server entries")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == "name-server"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(addr))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("name-server '{addr}' not found"));
+                }
+                return Ok(());
+            }
             remove_kdl_property(site, &segs[1])
         }
         "syslog" => {
@@ -1294,6 +1469,48 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }
             let node = find_container_node_mut(doc, container, child, &segs[1])
                 .ok_or_else(|| format!("{first} '{}' not found", segs[1]))?;
+            if first == "vlan" && segs[2] == "routed-interface" {
+                if segs.len() == 3 {
+                    return remove_kdl_property(node, "routed-interface");
+                }
+                let children = node.children_mut().as_mut().ok_or("no routed-interface")?;
+                let ri = children.nodes_mut().iter_mut()
+                    .find(|n| n.name().value() == "routed-interface")
+                    .ok_or("no routed-interface")?;
+                if segs.len() >= 5 && segs[3] == "name-server" {
+                    let addr = segs[4..].join(".");
+                    let addr = addr.trim_matches('"').trim_matches('\'');
+                    let rchildren = ri.children_mut().as_mut().ok_or("no name-server entries")?;
+                    let before = rchildren.nodes().len();
+                    rchildren.nodes_mut().retain(|n| {
+                        !(n.name().value() == "name-server"
+                            && n.get(0).and_then(|v| v.as_string()) == Some(addr))
+                    });
+                    if rchildren.nodes().len() == before {
+                        return Err(format!("name-server '{addr}' not found"));
+                    }
+                    return Ok(());
+                }
+                if segs.len() != 4 {
+                    return Err("usage: delete vlan <id> routed-interface [<property>]".into());
+                }
+                return remove_kdl_property(ri, &segs[3]);
+            }
+            if first == "vlan" && segs[2] == "controller-port" {
+                if segs.len() != 4 {
+                    return Err("usage: delete vlan <id> controller-port <ifname>".into());
+                }
+                let children = node.children_mut().as_mut().ok_or("no controller-port entries")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == "controller-port"
+                        && n.get(0).and_then(|v| v.as_string()) == Some(segs[3].as_str()))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("controller-port '{}' not found", segs[3]));
+                }
+                return Ok(());
+            }
             if segs.len() >= 3 && segs[2] == "radio" {
                 if segs.len() < 4 {
                     return Err("usage: delete ap-group <name> radio <band>".into());
@@ -1518,7 +1735,7 @@ fn quote_set_token(s: &str) -> String {
 fn kdl_value_set_repr(v: &KdlValue) -> String {
     match v {
         KdlValue::String(s) => quote_set_token(s),
-        KdlValue::Bool(b) => b.to_string(),
+        KdlValue::Bool(b) => if *b { "enable".into() } else { "disable".into() },
         KdlValue::Integer(i) => i.to_string(),
         KdlValue::Null => "null".to_string(),
         other => other.to_string(),
@@ -2418,22 +2635,12 @@ ap "ap1" {
 
     #[test]
     fn validation_enforces_controller_port_safety() {
-        let base = |port: &str, tagged: bool| {
+        let base = |port: &str, tagging: &str| {
             format!(r#"site "lab" {{
 }}
 vlans {{
     vlan 105 {{
-        tunnel-mode "local-breakout"
-        tagged {}
-        controller-port "{port}"
-    }}
-}}
-ap-groups {{
-    ap-group "default" {{
-        country "NL"
-        radio "5g" {{
-            ssid "p"
-        }}
+        controller-port "{port}" {tagging}
     }}
 }}
 ssid-profiles {{
@@ -2444,38 +2651,96 @@ ssid-profiles {{
         vlan 105
     }}
 }}
+ap-groups {{
+    ap-group "default" {{
+        country "NL"
+        radio "5g" {{
+            ssid "p"
+        }}
+    }}
+}}
 ap "test-ap" {{
     ap-group "default"
 }}
-"#, if tagged { "#true" } else { "#false" })
+"#)
         };
-        parse_fleet_text(&base("eth1", false)).unwrap();
-        parse_fleet_text(&base("eth1", true)).unwrap();
+        parse_fleet_text(&base("eth1", "untagged")).unwrap();
+        parse_fleet_text(&base("eth1", "tagged")).unwrap();
         for bad in ["eth0", "lo", "br100", "br-lan", "vxlan105", "split0", "eth1;rm", "averylonginterfacename"] {
-            let err = parse_fleet_text(&base(bad, false)).unwrap_err();
+            let err = parse_fleet_text(&base(bad, "untagged")).unwrap_err();
             assert!(err.contains("invalid controller-port"), "{bad}: {err}");
         }
-        // Two untagged access VLANs cannot share one controller port.
         let conflict = r#"site "lab" {
 }
 vlans {
     vlan 105 {
-        tunnel-mode "local-breakout"
-        tagged #false
-        controller-port "eth1"
+        controller-port "eth1" untagged
     }
     vlan 106 {
-        tunnel-mode "local-breakout"
-        tagged #false
-        controller-port "eth1"
+        controller-port "eth1" untagged
     }
 }
 "#;
         let err = parse_fleet_text(conflict).unwrap_err();
         assert!(err.contains("already the untagged access port"), "{err}");
-        // Multiple tagged VLANs on one trunk port are allowed.
-        let trunk = conflict.replace("tagged #false", "tagged #true");
+        let trunk = conflict.replace("untagged", "tagged");
         parse_fleet_text(&trunk).unwrap();
+    }
+
+    #[test]
+    fn validation_enforces_routed_interface_policy() {
+        let base = |site_ns: &str, ri_extra: &str, subnet4: &str, subnet6: &str| {
+            format!(r#"site "lab" {{
+    {site_ns}
+}}
+vlans {{
+    vlan 100 {{
+        vni 5000
+        routed-interface {{
+            {subnet4}
+            {subnet6}
+            {ri_extra}
+        }}
+    }}
+}}
+ssid-profiles {{
+    ssid-profile "p" {{
+        ssid "s"
+        encryption "psk2"
+        key "k"
+        vlan 100
+        tunnel-mode vxlan
+    }}
+}}
+ap-groups {{
+    ap-group "g" {{
+        country "NL"
+        radio "5g" {{
+            ssid "p"
+        }}
+    }}
+}}
+ap "ap1" {{
+    ap-group "g"
+}}
+"#)
+        };
+        let ok = base("name-server \"10.0.0.53\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        // IPv4 DHCP needs IPv4 NS; IPv6 RA needs IPv6 NS.
+        let no_v6_ns = base("name-server \"10.0.0.53\"", "ra disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        parse_fleet_text(&no_v6_ns).unwrap();
+        assert!(parse_fleet_text(&ok).unwrap_err().contains("IPv6 name-server"));
+        let dual_ns = base("name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        let fleet = parse_fleet_text(&dual_ns).unwrap();
+        let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
+        assert!(ri.dhcp_enabled() && ri.ra_enabled());
+        let override_ns = base("name-server \"10.0.0.53\"", "name-server \"10.0.0.54\"\n            ra disable", "subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv6 \"2001:db8:100::/64\"");
+        parse_fleet_text(&override_ns).unwrap();
+        assert!(parse_fleet_text(&base("", "", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("IPv4 name-server"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp enable", "", "")).unwrap_err().contains("dhcp enable requires subnet-ipv4"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "ra enable", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("IPv6 name-server"));
+        assert!(parse_fleet_text(&base("name-server \"bad\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("invalid name-server"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "", "subnet-ipv4 \"not-a-subnet\"", "")).unwrap_err().contains("invalid subnet-ipv4"));
     }
 
     #[test]
@@ -2497,7 +2762,7 @@ ssid-profiles {{
         key "k"
         {radius}
         {vlan}
-        dynamic-vlan #true
+        dynamic-vlan enable
     }}
 }}
 ap-groups {{
@@ -2539,13 +2804,15 @@ ap "test-ap" {{
     #[test]
     fn validation_rejects_bad_vlan_and_multi_profile_config() {
         let multi = r#"site "lab" {
+    name-server "10.0.0.53"
 }
 
 vlans {
     vlan 100 {
-        tunnel-mode "vxlan"
         vni 5000
-        subnet "10.0.100.0/24"
+        routed-interface {
+            subnet-ipv4 "10.0.100.0/24"
+        }
     }
 }
 
@@ -2555,6 +2822,7 @@ ssid-profiles {
         encryption "psk2"
         key "public-psk"
         vlan 100
+        tunnel-mode vxlan
     }
 }
 
@@ -2574,19 +2842,15 @@ ap "ap1" {
         assert!(parse_fleet_text(multi).is_ok());
 
         let no_vni = multi.replace("        vni 5000\n", "");
-        assert!(parse_fleet_text(&no_vni).unwrap_err().contains("explicit vni"));
+        assert!(parse_fleet_text(&no_vni).unwrap_err().contains("define vni"));
         let zero_vni = multi.replace("vni 5000", "vni 0");
         assert!(parse_fleet_text(&zero_vni).unwrap_err().contains("out of range"));
-        let vni_on_gre = multi.replace("tunnel-mode \"vxlan\"", "tunnel-mode \"gre-raw-crypted\"");
-        assert!(parse_fleet_text(&vni_on_gre).unwrap_err().contains("only valid for vxlan"));
-        let bad_id = multi
-            .replace("vlan 100", "vlan 4095")
-            .replace("vlan 100", "vlan 4095");
+        let bad_id = multi.replace("vlan 100", "vlan 4095");
         assert!(parse_fleet_text(&bad_id).unwrap_err().contains("out of range"));
         let unknown_vlan = multi.replace("        vlan 100", "        vlan 999");
         assert!(parse_fleet_text(&unknown_vlan).unwrap_err().contains("unknown vlan"));
-        let bad_subnet = multi.replace("subnet \"10.0.100.0/24\"", "subnet \"not-a-subnet\"");
-        assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet"));
+        let bad_subnet = multi.replace("subnet-ipv4 \"10.0.100.0/24\"", "subnet-ipv4 \"not-a-subnet\"");
+        assert!(parse_fleet_text(&bad_subnet).unwrap_err().contains("invalid subnet-ipv4"));
         let missing_vlan = multi.replace("        vlan 100\n", "");
         assert!(parse_fleet_text(&missing_vlan).is_ok());
         let multi_no_vlan = multi
@@ -2611,7 +2875,7 @@ ap "ap1" {
 
     #[test]
     fn delete_syslog_node_and_property() {
-        let text = "syslog {\n    enabled #true\n    host \"h\"\n    facility \"local0\"\n}\n";
+        let text = "syslog {\n    enabled enable\n    host \"h\"\n    facility \"local0\"\n}\n";
         // Property delete keeps the node and the other keys.
         let no_host = delete_config_path(text, "syslog.host").unwrap();
         assert!(no_host.contains("syslog") && !no_host.contains("host "), "{no_host}");
@@ -2621,6 +2885,61 @@ ap "ap1" {
         assert!(!gone.contains("syslog"), "{gone}");
         // Deleting a missing node errors, not panics.
         assert!(delete_config_path("site \"s\" {\n}\n", "syslog").is_err());
+    }
+
+    #[test]
+    fn set_delete_routed_interface_name_servers_and_enable_disable() {
+        let base = r#"site "lab" {
+}
+vlans {
+    vlan 100 {
+        vni 5000
+    }
+}
+ssid-profiles {
+    ssid-profile "p" {
+        ssid "s"
+        encryption "psk2"
+        key "k"
+        vlan 100
+        tunnel-mode vxlan
+    }
+}
+ap-groups {
+    ap-group "g" {
+        country "NL"
+        radio "5g" {
+            ssid "p"
+        }
+    }
+}
+ap "ap1" {
+    ap-group "g"
+}
+"#;
+        let text = set_config_path(base, "site.name-server", "10.0.0.53").unwrap();
+        assert!(text.contains("name-server \"10.0.0.53\""), "{text}");
+        let text = set_config_path(&text, "vlan.100.routed-interface.subnet-ipv4", "10.0.100.0/24").unwrap();
+        let text = set_config_path(&text, "vlan.100.routed-interface.dhcp", "disable").unwrap();
+        let text = set_config_path(&text, "vlan.100.routed-interface.name-server", "2001:db8::53").unwrap();
+        let text = set_config_path(&text, "vlan.100.controller-port.eth1", "untagged").unwrap();
+        assert!(text.contains("dhcp disable"), "{text}");
+        assert!(!text.contains("#true") && !text.contains("#false"), "{text}");
+        let fleet = parse_fleet_text(&text).unwrap();
+        validate_fleet(&fleet).unwrap();
+        assert_eq!(fleet.sites["lab"].name_servers, vec!["10.0.0.53"]);
+        let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
+        assert_eq!(ri.subnet_ipv4.as_deref(), Some("10.0.100.0/24"));
+        assert_eq!(ri.dhcp, Some(false));
+        assert_eq!(ri.name_servers.as_deref(), Some(&["2001:db8::53".to_string()][..]));
+        assert_eq!(fleet.vlans["100"].controller_ports[0].port, "eth1");
+        assert!(!fleet.vlans["100"].controller_ports[0].tagged);
+        let deleted = delete_config_path(&text, "vlan.100.routed-interface.name-server.2001:db8::53").unwrap();
+        assert!(!deleted.contains("2001:db8::53"), "{deleted}");
+        let deleted = delete_config_path(&deleted, "vlan.100.controller-port.eth1").unwrap();
+        assert!(!deleted.contains("controller-port"), "{deleted}");
+        let deleted = delete_config_path(&deleted, "site.name-server.10.0.0.53").unwrap();
+        assert!(!deleted.contains("10.0.0.53"), "{deleted}");
     }
 
     #[test]

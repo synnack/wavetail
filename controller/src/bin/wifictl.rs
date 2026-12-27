@@ -110,7 +110,7 @@ fn split_args(line: &str) -> Vec<String> {
 }
 
 const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap"];
-const SITE_PROPS: &[&str] = &["name", "country", "probe-domain"];
+const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
     "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
@@ -119,7 +119,8 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
-const VLAN_PROPS: &[&str] = &["tunnel-mode", "vni", "tagged", "controller-port", "subnet"];
+const VLAN_PROPS: &[&str] = &["vni", "controller-port", "routed-interface"];
+const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "ra", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
@@ -142,7 +143,7 @@ const ENCRYPTION_MODES: &[&str] = &[
 ];
 const UI_ROLES: &[&str] = &["viewer", "operator", "admin"];
 const API_KEY_ROLES: &[&str] = &["viewer", "operator"];
-const BOOL_VALUES: &[&str] = &["true", "false"];
+const BOOL_VALUES: &[&str] = &["enable", "disable"];
 const CHANNEL_WIDTHS: &[&str] = &["20", "40", "80", "160", "320"];
 const HTMODES: &[&str] = &[
     "HT20", "HT40", "VHT20", "VHT40", "VHT80", "VHT160",
@@ -283,6 +284,14 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
         } else {
             out.extend(rest[2..].iter().cloned());
         }
+    } else if root == "vlan" && prop == "routed-interface" {
+        if let Some(child_tok) = rest.get(2) {
+            let child = unique_prefix(child_tok, ROUTED_INTERFACE_PROPS)?;
+            out.push(child.to_string());
+            out.extend(rest[3..].iter().cloned());
+        } else {
+            out.extend(rest[2..].iter().cloned());
+        }
     } else {
         out.extend(rest[2..].iter().cloned());
     }
@@ -368,7 +377,7 @@ fn is_bool_prop(prop: &str) -> bool {
         prop,
         "tagged" | "dynamic-vlan" | "ft" | "okc" | "client-isolation" |
         "ap-ipsec" | "ap-wireguard" | "ofdma" | "mu-mimo" | "airtime-fairness" |
-        "disabled" | "enabled"
+        "disabled" | "enabled" | "dhcp" | "ra"
     )
 }
 
@@ -416,8 +425,8 @@ fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
         "htmode" => "HT/VHT/HE/EHT mode and channel width",
         "min-rate" | "basic-rate" => "Rate in Mbps",
         _ if is_bool_prop(prop) => match opt {
-            "true" => "Enable",
-            "false" => "Disable",
+            "enable" => "Enable",
+            "disable" => "Disable",
             _ => "Boolean value",
         },
         _ => "Available value",
@@ -465,6 +474,10 @@ fn active_value_context(tokens: &[&str]) -> Option<(&'static str, String)> {
     let props = props_for_root(root);
     if rest.len() >= 3 && rest[2] != "radio" {
         let prop = unique_prefix(rest[2], props).ok()?;
+        if root == "vlan" && prop == "routed-interface" && rest.len() >= 4 {
+            let child = unique_prefix(rest[3], ROUTED_INTERFACE_PROPS).ok()?;
+            return Some((root, child.to_string()));
+        }
         return Some((root, prop.to_string()));
     }
     if (root == "ap-group" || root == "ap") && rest.len() >= 5 && rest[2] == "radio" {
@@ -555,6 +568,18 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
                 "radio-profile" => ctx.radio_profiles.clone(),
                 _ => Vec::new(),
             };
+        }
+        return Vec::new();
+    }
+    if root == "vlan" && prop == "routed-interface" {
+        if rest.len() == 3 {
+            return ROUTED_INTERFACE_PROPS.iter().map(|s| s.to_string()).collect();
+        }
+        if rest.len() == 4 {
+            let Ok(child) = unique_prefix(rest[3], ROUTED_INTERFACE_PROPS) else { return Vec::new(); };
+            if with_values {
+                return value_options_with_context(root, child, ctx);
+            }
         }
         return Vec::new();
     }
@@ -743,7 +768,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "api-key" => "Bearer API key for automation/MCP (key plaintext, role)",
                 "ssid-profile" => "SSID/security/VLAN/tunnel profile",
                 "radio-profile" => "Radio channel/width/power/rates/OFDMA/DTIM profile",
-                "vlan" => "VLAN forwarding/tunnel/VNI/subnet configuration",
+                "vlan" => "VLAN VNI, controller ports and routed-interface configuration",
                 "ap-group" => "Group defaults for APs/radios/SSID profiles",
                 "ap" => "Per-AP identity, placement, overrides and profiles",
                 _ => "Configuration root",
@@ -764,6 +789,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
             "probe-domain" => "Domain used for active DNS/internet probes",
+            "name-server" => "DNS resolver address inherited by routed interfaces",
             "ssid" => "SSID profile reference or SSID value",
             "encryption" => "Wireless encryption mode (wpa2-psk, wpa2-enterprise, wpa3-enterprise, wpa3-sae, open, enhanced-open, open+enhanced-open); open+enhanced-open doubles beacons per radio",
             "tunnel-mode" => "Tunnel mode (local-breakout, vxlan, gre-raw-crypted, gre-decrypted, ipsec)",
@@ -786,9 +812,14 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "airtime-fairness" => "Enable/disable airtime fairness",
             "beacon-interval" => "Beacon interval in TU (20..1000)",
             "vni" => "EVPN/VXLAN VNI",
-            "tagged" => "Tagged VLAN flag",
-            "controller-port" => "Controller physical port bridged to this VLAN (access port unless tagged #true)",
-            "subnet" => "VLAN subnet CIDR",
+            "tagged" => "Legacy tagged VLAN flag",
+            "controller-port" => "Controller physical port bridged to this VLAN: <ifname> tagged|untagged",
+            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, ra, name-server)",
+            "subnet-ipv4" => "Routed interface IPv4 subnet CIDR",
+            "subnet-ipv6" => "Routed interface IPv6 subnet CIDR",
+            "dhcp" => "Enable/disable DHCPv4 service on the routed interface",
+            "ra" => "Enable/disable IPv6 router advertisements (RDNSS) on the routed interface",
+            "subnet" => "Legacy per-device VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",
             "ap-wireguard" => "Enable/disable WireGuard transport for the AP (exclusive with ap-ipsec)",
             "mtu" => "Tunnel/underlay MTU",
@@ -2681,15 +2712,15 @@ ap "ap1" {
     #[test]
     fn tunnel_mode_completion_and_help_describe_modes() {
         let ctx = CompletionContext::default();
-        let (line, cands) = complete_line("set vlan 100 tunnel-mode ", &ctx);
-        assert_eq!(line, "set vlan 100 tunnel-mode ");
+        let (line, cands) = complete_line("set ssid-profile p tunnel-mode ", &ctx);
+        assert_eq!(line, "set ssid-profile p tunnel-mode ");
         for m in TUNNEL_MODES {
             assert!(cands.contains(&m.to_string()), "missing {m}: {cands:?}");
         }
-        let (line, cands) = complete_line("set vlan 100 tunnel-mode gre-r", &ctx);
-        assert_eq!(line, "set vlan 100 tunnel-mode gre-raw-crypted ");
+        let (line, cands) = complete_line("set ssid-profile p tunnel-mode gre-r", &ctx);
+        assert_eq!(line, "set ssid-profile p tunnel-mode gre-raw-crypted ");
         assert!(cands.is_empty());
-        let h = help_text("set vlan 100 tunnel-mode", &ctx);
+        let h = help_text("set ssid-profile p tunnel-mode", &ctx);
         assert!(h.contains("gre-raw-crypted") && h.contains("gre-decrypted"), "{h}");
         assert!(h.contains("vxlan") && h.contains("local-breakout"), "{h}");
         assert!(h.contains("all crypto on controllers"), "{h}");
@@ -2707,8 +2738,15 @@ ap "ap1" {
         let (line, cands) = complete_line("set api-key mcp role ", &ctx);
         assert_eq!(line, "set api-key mcp role ");
         assert_eq!(cands, vec!["viewer".to_string(), "operator".to_string()]);
-        let (line, _) = complete_line("set ssid-profile p ft t", &ctx);
-        assert_eq!(line, "set ssid-profile p ft true ");
+        let (line, _) = complete_line("set ssid-profile p ft e", &ctx);
+        assert_eq!(line, "set ssid-profile p ft enable ");
+        let (line, cands) = complete_line("set vlan 100 routed-interface ", &ctx);
+        assert_eq!(line, "set vlan 100 routed-interface ");
+        for p in ROUTED_INTERFACE_PROPS {
+            assert!(cands.contains(&p.to_string()), "missing {p}: {cands:?}");
+        }
+        let (line, _) = complete_line("set vlan 100 routed-interface dhcp d", &ctx);
+        assert_eq!(line, "set vlan 100 routed-interface dhcp disable ");
         let (line, _) = complete_line("set ssid-profile p encryption wpa", &ctx);
         assert_eq!(line, "set ssid-profile p encryption wpa");
         let h = help_text("set ssid-profile p encryption", &ctx);
@@ -2725,8 +2763,8 @@ ap "ap1" {
         assert!(h.contains("OWE") && h.contains("unencrypted"), "{h}");
         assert!(h.contains("Blind, anonymous encryption") && h.contains("everyone can spoof"), "{h}");
         assert!(h.contains("doubles the beacons per radio"), "{h}");
-        let h = help_text("set vlan 100 subnet", &ctx);
-        assert!(h.contains("Value for 'subnet'") && h.contains("VLAN subnet CIDR") && !h.contains("No further options"), "{h}");
+        let h = help_text("set vlan 100 routed-interface subnet-ipv4", &ctx);
+        assert!(h.contains("Value for 'subnet-ipv4'") && h.contains("IPv4 subnet CIDR") && !h.contains("No further options"), "{h}");
     }
 
     #[test]

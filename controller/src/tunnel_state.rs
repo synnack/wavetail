@@ -352,9 +352,7 @@ struct VlanDesired {
     id: u16,
     mode: TunnelMode,
     vni: Option<u32>,
-    subnet: Option<String>,
-    tagged: bool,
-    controller_port: Option<String>,
+    legacy_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +360,16 @@ struct ControllerPortDesired {
     port: String,
     vid: u16,
     tagged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutedInterfaceDesired {
+    vid: u16,
+    subnet_ipv4: Option<String>,
+    subnet_ipv6: Option<String>,
+    dhcp: bool,
+    ra: bool,
+    name_servers: Vec<String>,
 }
 
 fn safe_controller_port(port: &str) -> bool {
@@ -387,25 +395,21 @@ struct ApVlans {
 
 fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
     let snap = store.snapshot(0);
-    let mut aps: std::collections::HashMap<String, (bool, std::collections::HashSet<u16>)> = std::collections::HashMap::new();
+    let mut aps: std::collections::HashMap<String, (bool, std::collections::HashMap<u16, TunnelMode>)> =
+        std::collections::HashMap::new();
     let mut endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut own_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut legacy_local_endpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut vlans: std::collections::HashMap<u16, VlanDesired> = std::collections::HashMap::new();
+    let mut vlan_meta: std::collections::HashMap<u16, (Option<u32>, Option<String>)> = std::collections::HashMap::new();
     let own_local_field = format!("local_endpoint:{}", store.controller_id());
     for update in snap {
         if let crate::StateKey::UserField { client, field } = &update.key {
             if let Some(vid) = client.strip_prefix("vlan:") {
                 if field == "config" {
                     if let Ok(id) = vid.parse::<u16>() {
-                        let mode = update.value.get("tunnel_mode").and_then(|v| v.as_str()).and_then(TunnelMode::from_str).unwrap_or(TunnelMode::LocalBreakout);
                         let vni = update.value.get("vni").and_then(|v| v.as_u64()).map(|v| v as u32);
-                        let subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let controller_port = update.value.get("controller_port").and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| safe_controller_port(s));
-                        vlans.insert(id, VlanDesired { id, mode, vni, subnet, tagged, controller_port });
+                        let legacy_subnet = update.value.get("subnet").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        vlan_meta.insert(id, (vni, legacy_subnet));
                     }
                 }
             } else if field == "endpoint" {
@@ -422,9 +426,13 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                 }
             } else if field == "fleet" {
                 let ipsec = update.value.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ent = aps.entry(client.clone()).or_insert((false, std::collections::HashSet::new()));
+                let ent = aps.entry(client.clone()).or_insert_with(|| (false, std::collections::HashMap::new()));
                 ent.0 = ipsec;
             } else if field.starts_with("profile:") {
+                let mode = update.value.get("tunnel_mode")
+                    .and_then(|v| v.as_str())
+                    .and_then(TunnelMode::from_str)
+                    .unwrap_or(TunnelMode::LocalBreakout);
                 let mut vids: Vec<u16> = Vec::new();
                 if let Some(vid) = update.value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
                     vids.push(vid);
@@ -435,9 +443,9 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
                     }
                 }
                 if !vids.is_empty() {
-                    let ent = aps.entry(client.clone()).or_insert((false, std::collections::HashSet::new()));
+                    let ent = aps.entry(client.clone()).or_insert_with(|| (false, std::collections::HashMap::new()));
                     for vid in vids {
-                        ent.1.insert(vid);
+                        ent.1.entry(vid).or_insert(mode.clone());
                     }
                 }
             }
@@ -452,7 +460,10 @@ fn desired_state_vlans(store: &StateStore) -> Vec<ApVlans> {
             .or_else(|| legacy_local_endpoints.get(&client))
             .cloned()
             .unwrap_or_default();
-        let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|id| vlans.get(&id).cloned()).collect();
+        let mut list: Vec<VlanDesired> = vids.into_iter().filter_map(|(id, mode)| {
+            let (vni, legacy_subnet) = vlan_meta.get(&id)?;
+            Some(VlanDesired { id, mode, vni: *vni, legacy_subnet: legacy_subnet.clone() })
+        }).collect();
         list.sort_by_key(|v| v.id);
         if !list.is_empty() {
             out.push(ApVlans { name: client, endpoint, local_endpoint, ipsec, vlans: list });
@@ -470,14 +481,195 @@ fn desired_controller_ports(store: &StateStore) -> Vec<ControllerPortDesired> {
         let Some(vid_s) = client.strip_prefix("vlan:") else { continue };
         let Ok(vid) = vid_s.parse::<u16>() else { continue };
         if vid == 0 || vid > 4094 { continue; }
-        let Some(port) = update.value.get("controller_port").and_then(|v| v.as_str()) else { continue };
-        let port = port.trim();
-        if !safe_controller_port(port) { continue; }
-        let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
-        out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
+        if let Some(arr) = update.value.get("controller_ports").and_then(|v| v.as_array()) {
+            for cp in arr {
+                let Some(port) = cp.get("port").and_then(|v| v.as_str()) else { continue };
+                let port = port.trim();
+                if !safe_controller_port(port) { continue; }
+                let tagged = cp.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+                out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
+            }
+        } else if let Some(port) = update.value.get("controller_port").and_then(|v| v.as_str()) {
+            let port = port.trim();
+            if safe_controller_port(port) {
+                let tagged = update.value.get("tagged").and_then(|v| v.as_bool()).unwrap_or(false);
+                out.push(ControllerPortDesired { port: port.to_string(), vid, tagged });
+            }
+        }
     }
     out.sort_by(|a, b| a.port.cmp(&b.port).then(a.vid.cmp(&b.vid)));
     out.dedup();
+    out
+}
+
+fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> {
+    let mut out = Vec::new();
+    for update in store.snapshot(0) {
+        let crate::StateKey::UserField { client, field } = &update.key else { continue };
+        if field != "config" { continue; }
+        let Some(vid_s) = client.strip_prefix("vlan:") else { continue };
+        let Ok(vid) = vid_s.parse::<u16>() else { continue };
+        if vid == 0 || vid > 4094 { continue; }
+        let Some(ri) = update.value.get("routed_interface").and_then(|v| v.as_object()) else { continue };
+        let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let dhcp = ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ra = ri.get("ra").and_then(|v| v.as_bool()).unwrap_or(false);
+        let name_servers = ri.get("name_servers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        out.push(RoutedInterfaceDesired { vid, subnet_ipv4, subnet_ipv6, dhcp, ra, name_servers });
+    }
+    out.sort_by_key(|r| r.vid);
+    out
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
+    let (addr, prefix_s) = cidr.split_once('/')?;
+    let addr: Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix_s.parse().ok()?;
+    if prefix > 32 { return None; }
+    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+    Some((u32::from(addr) & mask, prefix))
+}
+
+fn parse_ipv6_cidr(cidr: &str) -> Option<(u128, u8)> {
+    let (addr, prefix_s) = cidr.split_once('/')?;
+    let addr: Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix_s.parse().ok()?;
+    if prefix > 128 { return None; }
+    let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
+    Some((u128::from(addr) & mask, prefix))
+}
+
+fn controller_index_and_count(store: &StateStore) -> (usize, usize) {
+    let controllers: Vec<String> = store.snapshot(0).into_iter().find_map(|u| {
+        if let crate::StateKey::UserField { client, field } = &u.key {
+            if client == "ha" && field == "controllers" {
+                return serde_json::from_value::<Vec<String>>(u.value).ok();
+            }
+        }
+        None
+    }).unwrap_or_default();
+    let n = controllers.len().max(1);
+    let idx = controllers.iter().position(|c| c == &store.controller_id()).unwrap_or(0);
+    (idx, n)
+}
+
+fn controller_internal_offset(index: usize) -> u32 {
+    (index as u32).saturating_add(2)
+}
+
+fn dhcp_reserved_end(controllers: usize) -> u32 {
+    (controllers as u32).saturating_add(2)
+}
+
+fn dhcp_pool_start(controllers: usize) -> u32 {
+    dhcp_reserved_end(controllers).saturating_add(1)
+}
+
+fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
+    format!(
+        "{} {} {} {} {} {}",
+        ri.vid,
+        ri.subnet_ipv4.as_deref().unwrap_or("-"),
+        ri.subnet_ipv6.as_deref().unwrap_or("-"),
+        if ri.dhcp { 1 } else { 0 },
+        if ri.ra { 1 } else { 0 },
+        if ri.name_servers.is_empty() { "-".to_string() } else { ri.name_servers.join(",") },
+    )
+}
+
+fn parse_routed_runtime(text: &str) -> std::collections::BTreeMap<u16, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let Some(vid_s) = line.split_whitespace().next() else { continue };
+        if let Ok(vid) = vid_s.parse::<u16>() {
+            map.insert(vid, line.to_string());
+        }
+    }
+    map
+}
+
+fn write_file_atomic_if_changed(path: &str, content: &str) -> bool {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return false;
+    }
+    write_file_atomic(path, content);
+    true
+}
+
+fn service_active(name: &str) -> bool {
+    run_cmd(&format!("systemctl is-active --quiet {name} 2>/dev/null")).0
+}
+
+fn reconcile_service(name: &str, should_run: bool, changed: bool, had_config: bool) {
+    if should_run {
+        if service_active(name) {
+            if changed {
+                run_cmd(&format!("systemctl restart {name} 2>/dev/null"));
+            }
+        } else {
+            run_cmd(&format!("systemctl start {name} 2>/dev/null"));
+        }
+    } else if (changed || had_config) && service_active(name) {
+        run_cmd(&format!("systemctl stop {name} 2>/dev/null"));
+    }
+}
+
+fn render_dhcpd_conf(interfaces: &[RoutedInterfaceDesired], controllers: usize) -> String {
+    let mut out = String::from("authoritative;\ndefault-lease-time 600;\nmax-lease-time 7200;\n");
+    let pool_start = dhcp_pool_start(controllers);
+    for ri in interfaces {
+        if !ri.dhcp { continue; }
+        let Some(subnet) = &ri.subnet_ipv4 else { continue };
+        let Some((network, prefix)) = parse_ipv4_cidr(subnet) else { continue };
+        if prefix < 2 || prefix > 30 { continue; }
+        let mask = !0u32 << (32 - prefix);
+        let broadcast = network | !mask;
+        let pool_start = network.saturating_add(pool_start);
+        let pool_end = broadcast.saturating_sub(1);
+        if pool_start >= pool_end { continue; }
+        let ns: Vec<String> = ri.name_servers.iter()
+            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+            .cloned().collect();
+        if ns.is_empty() { continue; }
+        let gateway = Ipv4Addr::from(network.saturating_add(1));
+        let netmask = Ipv4Addr::from(mask);
+        out.push_str(&format!(
+            "subnet {} netmask {} {{\n  range {} {};\n  option routers {};\n  option domain-name-servers {};\n}}\n",
+            Ipv4Addr::from(network),
+            netmask,
+            Ipv4Addr::from(pool_start),
+            Ipv4Addr::from(pool_end),
+            gateway,
+            ns.join(", "),
+        ));
+    }
+    out
+}
+
+fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
+    let mut out = String::new();
+    for ri in interfaces {
+        if !ri.ra { continue; }
+        let Some(subnet) = &ri.subnet_ipv6 else { continue };
+        let Some((network, prefix)) = parse_ipv6_cidr(subnet) else { continue };
+        let ns: Vec<String> = ri.name_servers.iter()
+            .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+            .cloned().collect();
+        if ns.is_empty() { continue; }
+        out.push_str(&format!(
+            "interface br100.{vid}\n{{\n  AdvSendAdvert on;\n  AdvRASolicitedUnicast on;\n  AdvManagedFlag off;\n  AdvOtherConfigFlag on;\n  prefix {}/{} {{\n    AdvOnLink on;\n    AdvAutonomous on;\n  }};\n  RDNSS {} {{\n    AdvRDNSSLifetime 3600;\n  }};\n}};\n",
+            Ipv6Addr::from(network),
+            prefix,
+            ns.join(" "),
+            vid = ri.vid,
+        ));
+    }
     out
 }
 
@@ -579,6 +771,9 @@ fn write_file_atomic(path: &str, content: &str) {
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        // ProtectSystem=strict may make the parent directory read-only while
+        // an existing target file is explicitly in ReadWritePaths.
+        let _ = std::fs::write(path, content.as_bytes());
     }
 }
 
@@ -622,6 +817,9 @@ fn parse_port_vlan_flags(
 
 fn reconcile_controller_ports(ports: &[ControllerPortDesired]) {
     let runtime = "/etc/wifictl/controller-ports.runtime";
+    if ports.is_empty() && !std::path::Path::new(runtime).exists() {
+        return;
+    }
     let mut desired: std::collections::BTreeMap<String, Vec<(u16, bool)>> =
         std::collections::BTreeMap::new();
     for p in ports {
@@ -697,11 +895,97 @@ fn reconcile_controller_ports(ports: &[ControllerPortDesired]) {
     write_file_atomic(runtime, &content);
 }
 
+fn reconcile_routed_interfaces(
+    store: &Arc<StateStore>,
+    routed: &[RoutedInterfaceDesired],
+) {
+    let runtime = "/etc/wifictl/routed.runtime";
+    let old_runtime = std::fs::read_to_string(runtime).unwrap_or_default();
+    let had_runtime = std::path::Path::new(runtime).exists();
+    if routed.is_empty() && !had_runtime {
+        return;
+    }
+    let (idx, controllers) = controller_index_and_count(store);
+    let internal_off = controller_internal_offset(idx);
+    let old_lines = parse_routed_runtime(&old_runtime);
+    let mut dhcp_ifaces: Vec<String> = Vec::new();
+    let mut ra_ifaces: Vec<String> = Vec::new();
+    for ri in routed {
+        let vif = format!("br100.{}", ri.vid);
+        if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
+            run_cmd(&format!("ip link add link br100 name {vif} type vlan id {}", ri.vid));
+        }
+        run_cmd(&format!("ip link set {vif} up"));
+        let line = routed_runtime_line(ri);
+        if old_lines.get(&ri.vid).map(|old| old != &line).unwrap_or(true) {
+            run_cmd(&format!("ip addr flush dev {vif}"));
+            run_cmd(&format!("ip -6 addr flush dev {vif}"));
+        }
+        if let Some(subnet) = &ri.subnet_ipv4 {
+            if let Some((network, prefix)) = parse_ipv4_cidr(subnet) {
+                let gateway = Ipv4Addr::from(network.saturating_add(1));
+                let internal = Ipv4Addr::from(network.saturating_add(internal_off));
+                run_cmd(&format!("ip addr replace {gateway}/{prefix} dev {vif}"));
+                run_cmd(&format!("ip addr replace {internal}/{prefix} dev {vif}"));
+                if ri.dhcp { dhcp_ifaces.push(vif.clone()); }
+            }
+        }
+        if let Some(subnet) = &ri.subnet_ipv6 {
+            if let Some((network, prefix)) = parse_ipv6_cidr(subnet) {
+                let gateway = Ipv6Addr::from(network.saturating_add(1));
+                let internal = Ipv6Addr::from(network.saturating_add(internal_off as u128));
+                // Anycast gateway address is shared by controllers on the
+                // same segment; skip DAD so it is usable on every controller.
+                run_cmd(&format!("ip -6 addr replace {gateway}/{prefix} dev {vif} nodad"));
+                run_cmd(&format!("ip -6 addr replace {internal}/{prefix} dev {vif}"));
+                if ri.ra { ra_ifaces.push(vif.clone()); }
+            }
+        }
+        run_cmd(&format!("bridge vlan add dev br100 vid {} self 2>/dev/null", ri.vid));
+    }
+    for old_vid in old_lines.keys() {
+        if !routed.iter().any(|r| r.vid == *old_vid) {
+            run_cmd(&format!("ip link del br100.{old_vid} 2>/dev/null"));
+        }
+    }
+    let new_runtime = routed
+        .iter()
+        .map(routed_runtime_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dhcp_conf = render_dhcpd_conf(routed, controllers);
+    let radvd_conf = render_radvd_conf(routed);
+    let interfaces = format!("INTERFACESv4=\"{}\"\nINTERFACESv6=\"\"\n", dhcp_ifaces.join(" "));
+    let _ = std::fs::create_dir_all("/etc/dhcp");
+    let dhcp_conf_changed = write_file_atomic_if_changed(
+        "/etc/dhcp/dhcpd.conf",
+        if routed.is_empty() { "# no routed IPv4 interfaces\n" } else { &dhcp_conf },
+    );
+    let interfaces_changed = write_file_atomic_if_changed("/etc/default/isc-dhcp-server", &interfaces);
+    let radvd_changed = write_file_atomic_if_changed(
+        "/etc/radvd.conf",
+        if radvd_conf.is_empty() { "# no routed IPv6 interfaces\n" } else { &radvd_conf },
+    );
+    let runtime_changed = new_runtime != old_runtime;
+    if runtime_changed {
+        if new_runtime.is_empty() {
+            let _ = std::fs::remove_file(runtime);
+        } else {
+            write_file_atomic(runtime, &new_runtime);
+        }
+    }
+    let dhcp_changed = runtime_changed || dhcp_conf_changed || interfaces_changed;
+    let ra_changed = runtime_changed || radvd_changed;
+    reconcile_service("isc-dhcp-server", !dhcp_ifaces.is_empty(), dhcp_changed, had_runtime);
+    reconcile_service("radvd", !ra_ifaces.is_empty(), ra_changed, had_runtime);
+}
+
 fn reconcile_vlans(
     store: &Arc<StateStore>,
     my_lan_ip: &str,
     aps: &[ApVlans],
     controller_ports: &[ControllerPortDesired],
+    routed_interfaces: &[RoutedInterfaceDesired],
 ) -> Result<(), String> {
     let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
     // Ensure VLAN-aware bridge exists.
@@ -718,6 +1002,7 @@ fn reconcile_vlans(
     // upstream DHCP/RA service there, and per-VLAN gateways live on
     // br100.<vid> subinterfaces. Only remove the default VLAN 1.
     run_cmd("bridge vlan del dev br100 vid 1 self 2>/dev/null");
+    reconcile_routed_interfaces(store, routed_interfaces);
 
     // Collect VLANs globally (same VLAN config across APs) and desired devices.
     let mut all_vlans: std::collections::BTreeMap<u16, VlanDesired> = std::collections::BTreeMap::new();
@@ -801,14 +1086,20 @@ fn reconcile_vlans(
             }
             TunnelMode::LocalBreakout => {}
         }
-        if let Some(subnet) = &v.subnet {
-            if let Some((ip, prefix)) = vlan_host_ip(subnet, last_octet) {
-                let vif = format!("br100.{vid}");
-                if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
-                    run_cmd(&format!("ip link add link br100 name {vif} type vlan id {vid}"));
+        // Rollout compatibility for old global `subnet`: per-device
+        // br100.<vid> address derived from the underlay last octet. New
+        // routed-interface entries own their subinterface addresses.
+        if !routed_interfaces.iter().any(|r| r.vid == *vid) {
+            if let Some(subnet) = &v.legacy_subnet {
+                if let Some((ip, prefix)) = vlan_host_ip(subnet, last_octet) {
+                    let vif = format!("br100.{vid}");
+                    if !std::path::Path::new(&format!("/sys/class/net/{vif}")).exists() {
+                        run_cmd(&format!("ip link add link br100 name {vif} type vlan id {vid}"));
+                    }
+                    run_cmd(&format!("ip link set {vif} up"));
+                    run_cmd(&format!("ip addr replace {ip}/{prefix} dev {vif}"));
+                    run_cmd(&format!("bridge vlan add dev br100 vid {vid} self 2>/dev/null"));
                 }
-                run_cmd(&format!("ip link set {vif} up"));
-                run_cmd(&format!("ip addr replace {ip}/{prefix} dev {vif}"));
             }
         }
     }
@@ -821,14 +1112,17 @@ fn reconcile_vlans(
     let split_vid = all_vlans.iter().find(|(_, v)| v.mode.is_splitmac()).map(|(id, _)| *id);
     let mut split_trunk: Vec<u16> = all_vlans
         .iter()
-        .filter(|(_, v)| {
-            !matches!(v.mode, TunnelMode::LocalBreakout) || v.controller_port.is_some()
-        })
+        .filter(|(_, v)| !matches!(v.mode, TunnelMode::LocalBreakout))
         .map(|(id, _)| *id)
         .collect();
     for p in controller_ports {
         if !split_trunk.contains(&p.vid) {
             split_trunk.push(p.vid);
+        }
+    }
+    for r in routed_interfaces {
+        if !split_trunk.contains(&r.vid) {
+            split_trunk.push(r.vid);
         }
     }
     split_trunk.sort_unstable();
@@ -891,9 +1185,14 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     ipsec?;
     let ap_vlans = desired_state_vlans(store);
     let controller_ports = desired_controller_ports(store);
-    if !ap_vlans.is_empty() || !controller_ports.is_empty() {
-        return reconcile_vlans(store, my_lan_ip, &ap_vlans, &controller_ports);
+    let routed_interfaces = desired_routed_interfaces(store);
+    if !ap_vlans.is_empty() || !controller_ports.is_empty() || !routed_interfaces.is_empty() {
+        return reconcile_vlans(store, my_lan_ip, &ap_vlans, &controller_ports, &routed_interfaces);
     }
+    // Desired controller-side edges are gone: detach stale ports and
+    // routed-interface services before the legacy single-mode path.
+    reconcile_controller_ports(&[]);
+    reconcile_routed_interfaces(store, &[]);
     let desired = desired_state(store);
 
     // Distinct modes across APs (devices are per-mode, not per-AP)
@@ -1317,6 +1616,103 @@ mod tests {
         let aps = desired_state_vlans(&store);
         assert_eq!(aps.len(), 1);
         assert_eq!(aps[0].local_endpoint, "10.0.0.44");
+    }
+
+    #[test]
+    fn desired_routed_interfaces_parses_new_vlan_state() {
+        let store = crate::StateStore::new("test");
+        store.set_local(
+            crate::StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+            serde_json::json!({
+                "vlan": 100,
+                "vni": 5000,
+                "controller_ports": [],
+                "routed_interface": {
+                    "subnet_ipv4": "10.0.100.0/24",
+                    "subnet_ipv6": "2001:db8:100::/64",
+                    "dhcp": true,
+                    "ra": true,
+                    "name_servers": ["10.0.0.53", "2001:db8::53"]
+                }
+            }),
+            None,
+        );
+        let routed = desired_routed_interfaces(&store);
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].vid, 100);
+        assert_eq!(routed[0].subnet_ipv4.as_deref(), Some("10.0.100.0/24"));
+        assert_eq!(routed[0].subnet_ipv6.as_deref(), Some("2001:db8:100::/64"));
+        assert!(routed[0].dhcp && routed[0].ra);
+        assert_eq!(routed[0].name_servers, vec!["10.0.0.53", "2001:db8::53"]);
+    }
+
+    #[test]
+    fn routed_interface_renders_dhcp_and_ra_without_dhcpv6() {
+        let ri = RoutedInterfaceDesired {
+            vid: 100,
+            subnet_ipv4: Some("10.0.100.0/24".into()),
+            subnet_ipv6: Some("2001:db8:100::/64".into()),
+            dhcp: true,
+            ra: true,
+            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
+        };
+        let dhcp = render_dhcpd_conf(&[ri.clone()], 2);
+        assert!(dhcp.contains("subnet 10.0.100.0 netmask 255.255.255.0"), "{dhcp}");
+        assert!(dhcp.contains("range 10.0.100.5 10.0.100.254"), "{dhcp}");
+        assert!(dhcp.contains("option routers 10.0.100.1"), "{dhcp}");
+        assert!(dhcp.contains("option domain-name-servers 10.0.0.53"), "{dhcp}");
+        assert!(!dhcp.contains("2001:db8::53"), "{dhcp}");
+        let ra = render_radvd_conf(&[ri]);
+        assert!(ra.contains("interface br100.100"), "{ra}");
+        assert!(ra.contains("AdvRASolicitedUnicast on;"), "{ra}");
+        assert!(ra.contains("RDNSS 2001:db8::53"), "{ra}");
+        assert!(ra.contains("prefix 2001:db8:100::/64"), "{ra}");
+        assert!(!ra.contains("DHCPv6") && !ra.contains("AdvManagedFlag on"), "{ra}");
+        // Explicit disable suppresses the corresponding service stanza.
+        let disabled = RoutedInterfaceDesired {
+            vid: 101,
+            subnet_ipv4: Some("10.0.101.0/24".into()),
+            subnet_ipv6: Some("2001:db8:101::/64".into()),
+            dhcp: false,
+            ra: false,
+            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
+        };
+        assert!(!render_dhcpd_conf(&[disabled.clone()], 2).contains("10.0.101"));
+        assert!(render_radvd_conf(&[disabled]).trim().is_empty());
+    }
+
+    #[test]
+    fn routed_interface_address_plan_reserves_gateway_and_controllers() {
+        assert_eq!(controller_internal_offset(0), 2);
+        assert_eq!(controller_internal_offset(1), 3);
+        assert_eq!(dhcp_reserved_end(2), 4);
+        assert_eq!(dhcp_pool_start(2), 5);
+        assert_eq!(dhcp_pool_start(1), 4);
+        let line = routed_runtime_line(&RoutedInterfaceDesired {
+            vid: 100,
+            subnet_ipv4: Some("10.0.100.0/24".into()),
+            subnet_ipv6: Some("2001:db8:100::/64".into()),
+            dhcp: true,
+            ra: true,
+            name_servers: vec!["10.0.0.53".into()],
+        });
+        let parsed = parse_routed_runtime(&line);
+        assert_eq!(parsed.get(&100).map(String::as_str), Some(line.as_str()));
+    }
+
+    #[test]
+    fn routed_interface_reconcile_contract_and_packages() {
+        let ts = include_str!("../src/tunnel_state.rs");
+        assert!(ts.contains("reconcile_routed_interfaces"), "routed-interface reconcile missing");
+        assert!(ts.contains("AdvRASolicitedUnicast on;"), "RA solicited unicast required");
+        assert!(ts.contains("RDNSS"), "RDNSS required");
+        assert!(ts.contains("/etc/dhcp/dhcpd.conf") && ts.contains("/etc/default/isc-dhcp-server"));
+        assert!(ts.contains("/etc/radvd.conf"));
+        let role = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
+        assert!(role.contains("isc-dhcp-server") && role.contains("radvd"),
+            "controller role must install DHCP and RA packages");
+        assert!(role.contains("/etc/dhcp") && role.contains("/etc/radvd.conf"),
+            "controller unit must allow writing DHCP/RA config");
     }
 
     #[test]
