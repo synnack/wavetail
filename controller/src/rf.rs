@@ -2088,6 +2088,7 @@ struct RegRule {
     end_mhz: f64,
     max_bw_mhz: f64,
     max_eirp_dbm: f64,
+    dfs: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2103,7 +2104,8 @@ struct RegDb {
 fn parse_reg_rule(line: &str) -> Option<RegRule> {
     let inner = line.strip_prefix('(')?;
     let (band, rest) = inner.split_once("), (")?;
-    let (power, _flags) = rest.split_once(')')?;
+    let (power, flags) = rest.split_once(')')?;
+    let dfs = flags.split(',').any(|f| f.trim().eq_ignore_ascii_case("DFS"));
     let parts: Vec<&str> = band.split_whitespace().collect();
     if parts.len() != 5 || parts[1] != "-" || parts[3] != "@" {
         return None;
@@ -2118,7 +2120,7 @@ fn parse_reg_rule(line: &str) -> Option<RegRule> {
     } else {
         p.parse::<f64>().ok()?.floor()
     };
-    Some(RegRule { start_mhz, end_mhz, max_bw_mhz, max_eirp_dbm })
+    Some(RegRule { start_mhz, end_mhz, max_bw_mhz, max_eirp_dbm, dfs })
 }
 
 fn parse_regdb(text: &str) -> RegDb {
@@ -2196,6 +2198,14 @@ pub fn max_eirp_dbm(band: &str, ch: u32, width: u32, country: Option<&str>) -> O
     let (low, high) = channel_occupancy_mhz(band, ch, width, country)?;
     let center = (low + high) / 2.0;
     reg_rule_for_center(country, center, width).map(|r| r.max_eirp_dbm)
+}
+
+fn channel_is_dfs(band: &str, ch: u32, width: u32, country: Option<&str>) -> bool {
+    let Some((low, high)) = channel_occupancy_mhz(band, ch, width, country) else {
+        return false;
+    };
+    let center = (low + high) / 2.0;
+    reg_rule_for_center(country, center, width).map(|r| r.dfs).unwrap_or(false)
 }
 
 fn regulatory_region(country: Option<&str>) -> &'static str {
@@ -2672,6 +2682,15 @@ fn channel_pair_penalty(
 }
 
 const CHANNEL_CHANGE_PREFERENCE: f64 = 0.25;
+const DFS_CHANNEL_PENALTY: f64 = 50.0;
+
+fn channel_regulatory_penalty(ap: &ApRfInput, ch: u32, width: u32) -> f64 {
+    if channel_is_dfs(&ap.band, ch, width, ap.country.as_deref()) {
+        DFS_CHANNEL_PENALTY
+    } else {
+        0.0
+    }
+}
 
 fn assign_channels_for_band(
     band_aps: &[usize],
@@ -2709,6 +2728,7 @@ fn assign_channels_for_band(
             let (hist_penalty, _, _) = channel_history_penalty(
                 history, ap, host_positions, &ap.band, ch, width, ap.country.as_deref());
             score += hist_penalty;
+            score += channel_regulatory_penalty(ap, ch, width);
             if prefer_current && before_plan[idx].channel == Some(ch) {
                 score -= CHANNEL_CHANGE_PREFERENCE;
             }
@@ -2736,6 +2756,7 @@ fn channel_assignment_total_score(
         let (hist_penalty, _, _) = channel_history_penalty(
             history, ap, host_positions, &ap.band, ch, channel_width_mhz(ap), ap.country.as_deref());
         total += hist_penalty;
+        total += channel_regulatory_penalty(ap, ch, channel_width_mhz(ap));
         if before_plan[idx].channel != Some(ch) {
             total += CHANNEL_CHANGE_PREFERENCE;
         }
@@ -3038,6 +3059,46 @@ mod tests {
             let r = wall_response(&profs["low_e_glazing"], &mats, f);
             assert!(r.reflectance > 0.5 && r.attenuation_db > 5.0, "low-e response implausible at {f}: {r:?}");
         }
+    }
+
+    #[test]
+    fn non_dfs_channels_are_preferred() {
+        let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
+        let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
+        let fp = Floorplan { floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
+            width_m: 40.0, height_m: 20.0, image_svg: None, scale_m_per_unit: 1.0,
+            scale_source: "explicit".into(), scale_confidence: 1.0, walls: vec![],
+            ap_placements: vec![], default_wall_profile: None, default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0, z_m: Some(0.0) };
+        let mk = |name: &str, x: f64, ch: Option<u32>| ApRfInput {
+            ap: name.into(), floor: "1".into(), x, y: 10.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
+            antenna_gain_dbi: 3.0, band: "5g".into(), channel: ch,
+            htmode: Some("HE80".into()), country: Some("NL".into()),
+            allowed_channels: vec![],
+        };
+        let three = vec![mk("a1", 10.0, None), mk("a2", 14.0, None), mk("a3", 18.0, None)];
+        let plan = plan_channels_and_power(&[fp.clone()], &profs, &mats, &three, 4.0, -67.0).unwrap();
+        let channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| {
+            plan.changes.iter().find(|c| c.ap == *a && c.band == "5g").map(|c| c.recommended_channel).unwrap()
+        }).collect();
+        assert!(channels.contains(&36), "non-DFS 36 must be used: {channels:?}");
+        assert!(channels.contains(&149), "non-DFS 149 must be used: {channels:?}");
+        assert!(channels.iter().filter(|ch| channel_is_dfs("5g", **ch, 80, Some("NL"))).count() <= 1,
+            "at most one DFS channel with 3 APs: {channels:?}");
+        assert!(channel_is_dfs("5g", 52, 80, Some("NL")));
+        assert!(!channel_is_dfs("5g", 36, 80, Some("NL")));
+        assert!(!channel_is_dfs("5g", 149, 80, Some("NL")));
+
+        // Existing all-DFS assignment should be moved to use non-DFS blocks.
+        let dfs_current = vec![mk("a1", 10.0, Some(52)), mk("a2", 14.0, Some(100)), mk("a3", 18.0, Some(132))];
+        let plan2 = plan_channels_and_power(&[fp], &profs, &mats, &dfs_current, 4.0, -67.0).unwrap();
+        let channels2: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| {
+            plan2.changes.iter().find(|c| c.ap == *a && c.band == "5g").map(|c| c.recommended_channel)
+                .unwrap_or_else(|| dfs_current.iter().find(|ap| ap.ap == *a).unwrap().channel.unwrap())
+        }).collect();
+        assert!(channels2.contains(&36), "{channels2:?}");
+        assert!(channels2.contains(&149), "{channels2:?}");
     }
 
     #[test]
