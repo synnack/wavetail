@@ -2522,12 +2522,18 @@ fn assign_channels_for_band(
     host_positions: &HashMap<String, (String, f64, f64, f64)>,
     override_channels: Option<&HashMap<String, Vec<u32>>>,
     prefer_current: bool,
+    forced_first: Option<u32>,
 ) -> Vec<Option<u32>> {
     let mut assigned = vec![None; band_aps.len()];
     for pos in 0..band_aps.len() {
         let idx = band_aps[pos];
         let ap = &sim_aps[idx];
-        let channels = channels_for_ap(ap, override_channels);
+        let mut channels = channels_for_ap(ap, override_channels);
+        if pos == 0 {
+            if let Some(fc) = forced_first {
+                channels = vec![fc];
+            }
+        }
         if channels.is_empty() { continue; }
         let width = channel_width_mhz(ap);
         let mut best_ch = channels[0];
@@ -2645,19 +2651,36 @@ pub fn plan_channels_and_power_with_override(
         // Run once without current-channel preference (to avoid getting stuck
         // on a suboptimal channel) and once with a mild preference to keep the
         // existing channel, then pick the lower total score.
-        let no_pref = assign_channels_for_band(
-            &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
-            override_channels, false);
-        let with_pref = assign_channels_for_band(
-            &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
-            override_channels, true);
-        let no_pref_score = channel_assignment_total_score(
-            &no_pref, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
-        let with_pref_score = channel_assignment_total_score(
-            &with_pref, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
-        let chosen = if with_pref_score <= no_pref_score { with_pref } else { no_pref };
-        for (i, &idx) in band_aps.iter().enumerate() {
-            sim_aps[idx].channel = chosen[i];
+        // Multi-start over the first AP's candidate channels avoids greedy
+        // traps when history or current channels make channel 5 look best for
+        // the first AP (subsequent APs then all join it). For large candidate
+        // sets only the unconstrained starts are used.
+        let first_channels = channels_for_ap(&sim_aps[band_aps[0]], override_channels);
+        let mut best_assignment: Option<Vec<Option<u32>>> = None;
+        let mut best_score = f64::INFINITY;
+        let mut consider = |prefer_current: bool, forced_first: Option<u32>| {
+            let assigned = assign_channels_for_band(
+                &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions,
+                override_channels, prefer_current, forced_first);
+            let score = channel_assignment_total_score(
+                &assigned, &band_aps, &sim_aps, &before_plan, &floor_z, &history, &host_positions);
+            if score < best_score {
+                best_score = score;
+                best_assignment = Some(assigned);
+            }
+        };
+        consider(false, None);
+        consider(true, None);
+        if first_channels.len() <= 8 {
+            for &fc in &first_channels {
+                consider(false, Some(fc));
+                consider(true, Some(fc));
+            }
+        }
+        if let Some(chosen) = best_assignment {
+            for (i, &idx) in band_aps.iter().enumerate() {
+                sim_aps[idx].channel = chosen[i];
+            }
         }
         // Coordinate-descent TX power search: raise to fill blind spots, lower
         // to reduce overlap while keeping coverage above threshold.
@@ -3048,6 +3071,27 @@ mod tests {
             let ov = channel_overlap_mhz("2g", stuck_channels[i], 40, Some("NL"), stuck_channels[j], 40, Some("NL"));
             assert!(ov == 0.0 || (ov - 40.0).abs() < 0.1,
                 "stuck plan has partial 20 MHz overlap: {stuck_channels:?}");
+        }
+
+        // Even when history makes channel 5 look best for the first AP, the
+        // multi-start must escape the all-5 local optimum and use 1+9.
+        let obs = vec![
+            ChannelObservation { host: String::new(), band: "2g".into(), channel: 1, frequency_mhz: 2412,
+                noise_dbm: Some(-60.0), not_ours_util_pct: Some(50.0), noise_samples: 100, airtime_samples: 100 },
+            ChannelObservation { host: String::new(), band: "2g".into(), channel: 9, frequency_mhz: 2452,
+                noise_dbm: Some(-60.0), not_ours_util_pct: Some(50.0), noise_samples: 100, airtime_samples: 100 },
+        ];
+        let mut history_stuck = three.clone();
+        for ap in &mut history_stuck { ap.channel = Some(5); }
+        let plan_history = plan_channels_and_power_with_override(
+            &[fp.clone()], &profs, &mats, &history_stuck, 4.0, -67.0, None, &obs, 7).unwrap();
+        let history_channels: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| ch(&plan_history, a)).collect();
+        assert!(history_channels.contains(&1) && history_channels.contains(&9), "{history_channels:?}");
+        assert!(!history_channels.contains(&5), "{history_channels:?}");
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let ov = channel_overlap_mhz("2g", history_channels[i], 40, Some("NL"), history_channels[j], 40, Some("NL"));
+            assert!(ov == 0.0 || (ov - 40.0).abs() < 0.1,
+                "history plan has partial 20 MHz overlap: {history_channels:?}");
         }
 
         // An already-optimal assignment should be preserved (mild preference
