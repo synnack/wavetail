@@ -34,7 +34,6 @@ automatically on GitHub.
 ![RF planning in action](docs/img/rf-planning.gif)
 
 
-
 # Key Architecture & Features
 
 - High-Speed Rust Dataplane: Processes raw 802.11 data frames directly on central controllers for maximum throughput and low latency.
@@ -45,6 +44,10 @@ automatically on GitHub.
 - Zero-Broadcast Edge Bridging: Eliminate broadcast storms over the air and across tunnels. Wavetail handles Proxy ARP, Proxy NDP, Proxy DHCP, and per-client unicast Router Advertisements (RA)—cloning the upstream RA with dedicated per-client timers. This allows simple Layer 2/Layer 3 VM bridging on the controller without exposing complex EVPN configurations to external networks.
 - OpenWrt Native: Lightweight agent integration built specifically to unlock enterprise-grade capabilities on OpenWrt hardware.
 
+# Supported hardware
+- Any OpenWrt AP is supported (though defaults are HE20, H80, older need extra config)
+- MediaTek-based (mt76) is required for the highest security mode: full crypto on the controllers, APs don't get any keys.
+- ath9k (11n), ath10k (11ac) and ath12k (11be) tests pending
 
 ## Supported features (more technical)
 
