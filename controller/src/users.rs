@@ -191,11 +191,11 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>, bool, bool)>> = HashMap::new();
     let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
     // Last activity per client: a refreshed last_seen value where present,
-    // else the newest write to any of its entries. Rows older than
-    // ACTIVE_WINDOW_MS are dropped so the table only shows active
-    // associations (the withdrawer removes the state entirely after the
-    // same window).
-    let mut last_activity: HashMap<String, u64> = HashMap::new();
+    // else the newest write to any of its association entries. Accounting
+    // refreshes must not keep a gone client visible (same rule as the
+    // withdrawer). Rows older than ACTIVE_WINDOW_MS are dropped so the table
+    // only shows active associations.
+    let mut activities: HashMap<String, crate::ClientActivity> = HashMap::new();
     for u in &snap {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(ap) = client.strip_prefix("ap:") {
@@ -225,12 +225,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             if !is_mac(client) {
                 continue;
             }
-            let mut act = u.version.timestamp_ms;
-            if field == "last_seen" {
-                if let Some(v) = u.value.as_u64() { act = act.max(v); }
-            }
-            let slot = last_activity.entry(client.clone()).or_insert(0);
-            if act > *slot { *slot = act; }
+            activities
+                .entry(client.clone())
+                .or_default()
+                .record(field, &u.value, u.version.timestamp_ms);
             fields
                 .entry(client.clone())
                 .or_default()
@@ -239,7 +237,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     }
     let mut rows = Vec::new();
     for (mac, f) in fields {
-        let activity = last_activity.get(&mac).copied().unwrap_or(0);
+        let activity = activities.get(&mac).map(|a| a.activity_ms()).unwrap_or(0);
         if at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
             continue;
         }

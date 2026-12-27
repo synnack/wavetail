@@ -1108,10 +1108,11 @@ pub fn open_acct_session(
 pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
     let Some(cfg) = configured() else { return 0 };
     let mut sent = 0;
+    let snap = store.snapshot(now);
     // keyed BSS MAC -> (ap_cn, ssid-resolving ifname)
     let keyed: HashMap<String, (String, String)> = {
         let mut m = HashMap::new();
-        for u in store.snapshot(now) {
+        for u in &snap {
             let StateKey::UserField { client, field } = &u.key else {
                 continue;
             };
@@ -1129,6 +1130,19 @@ pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
         }
         m
     };
+    // Association activity per client, ignoring accounting-only refreshes so
+    // a stale TK cannot keep a gone client's RADIUS session alive forever.
+    let mut activities: HashMap<String, crate::ClientActivity> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if crate::is_client_mac(client) {
+                activities
+                    .entry(client.to_ascii_lowercase())
+                    .or_default()
+                    .record(field, &u.value, u.version.timestamp_ms);
+            }
+        }
+    }
     // Live keyed TKs: client -> (bssid, baseline from acct record).
     struct Live {
         mac: [u8; 6],
@@ -1137,7 +1151,7 @@ pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
         open: Option<serde_json::Value>,
     }
     let mut live: HashMap<String, Live> = HashMap::new();
-    for u in store.snapshot(now) {
+    for u in &snap {
         let StateKey::UserField { client, field } = &u.key else {
             continue;
         };
@@ -1145,6 +1159,13 @@ pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
             continue;
         }
         if !u.value.get("kck_verified").and_then(|b| b.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let activity = activities
+            .get(&client.to_ascii_lowercase())
+            .map(|a| a.activity_ms())
+            .unwrap_or(0);
+        if now.saturating_sub(activity) > crate::CLIENT_STALE_MS {
             continue;
         }
         let Some(aa) = u.value.get("aa").and_then(|a| a.as_str()) else {
@@ -1209,7 +1230,7 @@ pub fn accounting_tick(store: &StateStore, now: u64) -> usize {
         }
     }
     // Dead sessions: Stop with Idle Timeout (16), preserving final octets.
-    for u in store.snapshot(now) {
+    for u in &snap {
         let StateKey::UserField { client, field } = &u.key else {
             continue;
         };

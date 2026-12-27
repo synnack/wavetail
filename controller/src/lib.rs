@@ -118,9 +118,68 @@ pub fn now_ms_coarse() -> u64 {
 /// the same window to keep the client table limited to active associations.
 pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
 
-fn is_client_mac(s: &str) -> bool {
+pub(crate) fn is_client_mac(s: &str) -> bool {
     s.split(':').count() == 6
         && s.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok())
+}
+
+/// Per-client association activity. RADIUS accounting records (`acct` and
+/// `radius_session`) are written by the controller's accounting sweep while a
+/// keyed session is open; they must not keep an otherwise-gone client alive
+/// past the association idle window. If a client has only accounting state,
+/// `radius_session` (proxied AP accounting) still counts, but a client with an
+/// `acct` record is keyed and its association is tracked by the other fields.
+#[derive(Default)]
+pub(crate) struct ClientActivity {
+    all: u64,
+    non_acct: u64,
+    has_non_acct: bool,
+    has_acct: bool,
+    radius: u64,
+}
+
+impl ClientActivity {
+    pub(crate) fn record(&mut self, field: &str, value: &serde_json::Value, version_ts: u64) {
+        match field {
+            "acct" => {
+                self.has_acct = true;
+                return;
+            }
+            "radius_session" => {
+                self.radius = self.radius.max(version_ts);
+                self.all = self.all.max(version_ts);
+                return;
+            }
+            _ => {}
+        }
+        let mut act = version_ts;
+        if field == "last_seen" {
+            if let Some(v) = value.as_u64() {
+                act = act.max(v);
+            }
+        }
+        self.all = self.all.max(act);
+        self.non_acct = self.non_acct.max(act);
+        self.has_non_acct = true;
+    }
+
+    pub(crate) fn record_pmk(&mut self, version_ts: u64) {
+        self.all = self.all.max(version_ts);
+        self.non_acct = self.non_acct.max(version_ts);
+        self.has_non_acct = true;
+    }
+
+    pub(crate) fn activity_ms(&self) -> u64 {
+        if self.has_non_acct {
+            self.non_acct
+        } else if self.has_acct {
+            // A keyed session with only accounting records left: no
+            // association activity, so let stale withdrawal finish it.
+            0
+        } else {
+            self.all.max(self.radius)
+        }
+    }
 }
 
 fn client_relevant_key(key: &StateKey) -> bool {
@@ -500,45 +559,140 @@ impl StateStore {
 
     /// Withdraw all state for client MACs whose last activity is older than
     /// `stale_ms`. Activity is the newest write to any of the client's
-    /// entries: a refreshed `last_seen` value where present, else the entry
-    /// version timestamp. Removes the client's `UserField` entries (bindings,
-    /// TK, identity, sessions — everything) *and* its PMKs, so both
-    /// controllers converge on the same decision from synced versions.
+    /// association entries: a refreshed `last_seen` value where present, else
+    /// the entry version timestamp. RADIUS accounting refreshes (`acct`,
+    /// `radius_session`) do not extend the window. Removes the client's
+    /// `UserField` entries (bindings, TK, identity, sessions — everything),
+    /// its PMKs, its `eapol:` handshake state and the AP-scoped `pmksa:`
+    /// entries targeting it. Orphaned AP PMKSA/EAPOL entries and GTKs for
+    /// BSSIDs no longer present on any AP are pruned as well.
     /// Returns the number of keys removed.
     pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
-        let mut last_activity: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut activities: std::collections::HashMap<String, ClientActivity> = std::collections::HashMap::new();
         for e in self.map.iter() {
-            let client = match e.key() {
+            match e.key() {
                 StateKey::UserField { client, field } if is_client_mac(client) => {
-                    let mut act = e.version.timestamp_ms;
-                    if field == "last_seen" {
-                        if let Some(v) = e.value.as_u64() { act = act.max(v); }
-                    }
-                    (client, act)
+                    activities
+                        .entry(client.to_ascii_lowercase())
+                        .or_default()
+                        .record(field, &e.value, e.version.timestamp_ms);
                 }
-                StateKey::Pmk { client, .. } if is_client_mac(client) => (client, e.version.timestamp_ms),
-                _ => continue,
-            };
-            let slot = last_activity.entry(client.0.to_ascii_lowercase()).or_insert(0);
-            if client.1 > *slot { *slot = client.1; }
+                StateKey::Pmk { client, .. } if is_client_mac(client) => {
+                    activities
+                        .entry(client.to_ascii_lowercase())
+                        .or_default()
+                        .record_pmk(e.version.timestamp_ms);
+                }
+                _ => {}
+            }
         }
-        let stale: std::collections::HashSet<String> = last_activity
-            .into_iter()
-            .filter(|(_, act)| at_ms.saturating_sub(*act) > stale_ms)
-            .map(|(k, _)| k)
+        let known: std::collections::HashSet<String> = activities.keys().cloned().collect();
+        let stale: std::collections::HashSet<String> = activities
+            .iter()
+            .filter(|(_, act)| at_ms.saturating_sub(act.activity_ms()) > stale_ms)
+            .map(|(k, _)| k.clone())
             .collect();
-        if stale.is_empty() { return 0; }
+
+        // Preserve an open accounting session until the accounting sweep
+        // sends its Stop; otherwise the RADIUS session would never close.
+        let mut open_acct: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for e in self.map.iter() {
+            if let StateKey::UserField { client, field } = e.key() {
+                if field == "acct"
+                    && is_client_mac(client)
+                    && stale.contains(&client.to_ascii_lowercase())
+                    && e.value.get("open").and_then(|b| b.as_bool()).unwrap_or(false)
+                {
+                    open_acct.insert(client.to_ascii_lowercase());
+                }
+            }
+        }
+
+        // BSSIDs still present on an AP; GTKs for any other BSSID are stale.
+        let mut live_bssids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for e in self.map.iter() {
+            if let Some(exp) = e.expires_at_ms {
+                if exp <= at_ms {
+                    continue;
+                }
+            }
+            if let StateKey::UserField { client, field } = e.key() {
+                if client.starts_with("ap:") && matches!(field.as_str(), "bss_map" | "keyed_bss") {
+                    if let Some(obj) = e.value.as_object() {
+                        for v in obj.values() {
+                            if let Some(mac) = v.as_str() {
+                                live_bssids.insert(mac.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let keys: Vec<StateKey> = self
             .map
             .iter()
             .filter_map(|e| {
-                let c = match e.key() {
-                    StateKey::UserField { client, .. } | StateKey::Pmk { client, .. } => client,
-                };
-                if is_client_mac(c) && stale.contains(&c.to_ascii_lowercase()) {
-                    Some(e.key().clone())
-                } else {
-                    None
+                let k = e.key();
+                match k {
+                    StateKey::UserField { client, field } => {
+                        let lc = client.to_ascii_lowercase();
+                        if is_client_mac(client) {
+                            if stale.contains(&lc) {
+                                if field == "acct" && open_acct.contains(&lc) {
+                                    return None;
+                                }
+                                return Some(k.clone());
+                            }
+                            return None;
+                        }
+                        if let Some(mac) = client.strip_prefix("eapol:") {
+                            if is_client_mac(mac) {
+                                let lm = mac.to_ascii_lowercase();
+                                if stale.contains(&lm)
+                                    || (!known.contains(&lm)
+                                        && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms)
+                                {
+                                    return Some(k.clone());
+                                }
+                            }
+                            return None;
+                        }
+                        if client.starts_with("ap:") {
+                            if let Some(rest) = field.strip_prefix("pmksa:") {
+                                if rest.len() > 17 && rest.as_bytes().get(17) == Some(&b':') {
+                                    let mac = &rest[..17];
+                                    if is_client_mac(mac) {
+                                        let lm = mac.to_ascii_lowercase();
+                                        if stale.contains(&lm)
+                                            || (!known.contains(&lm)
+                                                && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms)
+                                        {
+                                            return Some(k.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            return None;
+                        }
+                        if let Some(bssid) = client.strip_prefix("gtk:") {
+                            if is_client_mac(bssid)
+                                && !live_bssids.contains(&bssid.to_ascii_lowercase())
+                                && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms
+                            {
+                                return Some(k.clone());
+                            }
+                        }
+                        None
+                    }
+                    StateKey::Pmk { client, .. } if is_client_mac(client) => {
+                        if stale.contains(&client.to_ascii_lowercase()) {
+                            Some(k.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    StateKey::Pmk { .. } => None,
                 }
             })
             .collect();
@@ -729,6 +883,18 @@ mod state_tests {
             key: StateKey::Pmk { client: mac_old.into(), pmkid: String::new() },
             value: json!({"pmk": "00"}), version: Version { timestamp_ms: now - 30 * 60 * 1000, controller_id: "a".into(), seq: 1 }, expires_at_ms: None,
         });
+        // AP-scoped PMKSA and EAPOL handshake state for the old client.
+        set(&s, "ap:ap1", &format!("pmksa:{mac_old}:w5"), json!({"mac": mac_old}), now - 30 * 60 * 1000);
+        set(&s, &format!("eapol:{mac_old}"), "m1", json!({"at_ms": 0}), now - 30 * 60 * 1000);
+        // Orphan AP PMKSA (no client state at all) and stale GTK for a BSSID
+        // no longer present on any AP.
+        let mac_gone = "02:00:00:00:00:99";
+        let bss_orphan = "02:00:00:00:00:a1";
+        let bss_live = "02:00:00:00:00:a2";
+        set(&s, "ap:ap1", &format!("pmksa:{mac_gone}:w5"), json!({"mac": mac_gone}), now - 20 * 60 * 1000);
+        set(&s, &format!("gtk:{bss_orphan}"), "gtk", json!({"gtk": "aa"}), now - 20 * 60 * 1000);
+        set(&s, &format!("gtk:{bss_live}"), "gtk", json!({"gtk": "bb"}), now - 20 * 60 * 1000);
+        set(&s, "ap:ap1", "bss_map", json!({"w5": bss_live}), now);
         // Fresh client: nothing of it may be touched.
         set(&s, mac_new, "ap", json!("ap1"), now);
         // Non-MAC clients (APs, controllers) must never be withdrawn.
@@ -740,18 +906,58 @@ mod state_tests {
 
         let removed = s.expire_stale_clients(now, crate::CLIENT_STALE_MS);
 
-        assert_eq!(removed, 6, "old client's six entries must go: {removed}");
+        assert_eq!(removed, 10, "old client state plus orphaned PMKSA/EAPOL/GTK must go: {removed}");
         for field in ["ap", "last_seen", "tk", "identity", "radius_session"] {
             let k = StateKey::UserField { client: mac_old.into(), field: field.into() };
             assert_eq!(s.get(&k, now), None, "{field} must be withdrawn");
         }
         assert_eq!(s.get(&StateKey::Pmk { client: mac_old.into(), pmkid: String::new() }, now), None);
+        assert_eq!(s.get(&StateKey::UserField { client: "ap:ap1".into(), field: format!("pmksa:{mac_old}:w5") }, now), None);
+        assert_eq!(s.get(&StateKey::UserField { client: format!("eapol:{mac_old}"), field: "m1".into() }, now), None);
+        assert_eq!(s.get(&StateKey::UserField { client: "ap:ap1".into(), field: format!("pmksa:{mac_gone}:w5") }, now), None);
+        assert_eq!(s.get(&StateKey::UserField { client: format!("gtk:{bss_orphan}"), field: "gtk".into() }, now), None);
+        assert!(s.get(&StateKey::UserField { client: format!("gtk:{bss_live}"), field: "gtk".into() }, now).is_some(),
+            "GTK for a BSS still present on an AP must survive");
         assert!(s.get(&StateKey::UserField { client: mac_new.into(), field: "ap".into() }, now).is_some());
         assert_eq!(s.get(&ap_key, now).as_ref().and_then(|v| v.as_str()), Some("10.0.0.1"), "AP state must survive");
         // The withdrawn client's rows vanish from the user table.
         let rows = crate::users::build_users(&s, now);
         assert!(rows.iter().all(|u| u.mac != mac_old));
         assert!(rows.iter().any(|u| u.mac == mac_new));
+    }
+
+    #[test]
+    fn accounting_refreshes_do_not_keep_stale_client_alive() {
+        let s = StateStore::new("a");
+        let now = now_ms();
+        let mac = "02:00:00:00:00:07";
+        let set = |store: &StateStore, field: &str, v: serde_json::Value, ts: u64| {
+            store.apply_remote(StateUpdate {
+                key: StateKey::UserField { client: mac.into(), field: field.into() },
+                value: v,
+                version: Version { timestamp_ms: ts, controller_id: "a".into(), seq: 1 },
+                expires_at_ms: None,
+            });
+        };
+        set(&s, "tk", json!({"tk": "aa", "kck_verified": true}), now - 20 * 60 * 1000);
+        set(&s, "identity", json!({"radius_user": "alice"}), now - 20 * 60 * 1000);
+        // Controller accounting keeps refreshing these for the still-open
+        // session, but the association has been idle past the window.
+        set(&s, "acct", json!({"open": true, "session_id": "s1"}), now);
+        set(&s, "radius_session", json!({"status": "Start"}), now);
+
+        assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 3);
+        assert_eq!(s.get(&StateKey::UserField { client: mac.into(), field: "tk".into() }, now), None);
+        assert_eq!(s.get(&StateKey::UserField { client: mac.into(), field: "radius_session".into() }, now), None);
+        // The open accounting record is kept so the sweep can send Stop.
+        assert!(s.get(&StateKey::UserField { client: mac.into(), field: "acct".into() }, now).is_some());
+        assert!(crate::users::build_users(&s, now).iter().all(|u| u.mac != mac),
+            "accounting-only state must not resurrect a ghost user row");
+
+        // Once Stop has been recorded, the accounting record is withdrawn too.
+        set(&s, "acct", json!({"open": false, "session_id": "s1"}), now + 1);
+        assert_eq!(s.expire_stale_clients(now + 1, crate::CLIENT_STALE_MS), 1);
+        assert_eq!(s.get(&StateKey::UserField { client: mac.into(), field: "acct".into() }, now + 1), None);
     }
 
     #[test]

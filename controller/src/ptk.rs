@@ -4478,6 +4478,7 @@ mod eap_relay_tests {
         );
         assert!(stop.get(crate::radius::ATTR_ACCT_SESSION_TIME).is_some());
         assert!(stop.get(crate::radius::ATTR_ACCT_INPUT_OCTETS).is_some());
+        drop(acct_log);
 
         // 6. Retransmit: client resends the identical EAP-Response →
         //    byte-identical RADIUS replay (server dedupes).
@@ -4521,6 +4522,49 @@ mod eap_relay_tests {
                 crate::now_ms()
             )
             .is_none(), "no M1 state without accept");
+
+        // 8. Stale association with a still-valid TK: the controller's own
+        //    accounting refresh must not keep the client live; tick sends Stop.
+        let stale_s = "02:00:00:00:00:77";
+        let old_ts = now - crate::CLIENT_STALE_MS - 60_000;
+        store.apply_remote(crate::StateUpdate {
+            key: StateKey::UserField { client: stale_s.into(), field: "tk".into() },
+            value: serde_json::json!({
+                "tk": "11".repeat(16), "kek": "22".repeat(16),
+                "aa": bssid_s, "ssid": "wifictl-eap-keyed",
+                "kck_verified": true, "suite": "ccmp", "at_ms": old_ts,
+            }),
+            version: crate::Version { timestamp_ms: old_ts, controller_id: "c".into(), seq: 1 },
+            expires_at_ms: Some(now + 24 * 3600 * 1000),
+        });
+        store.apply_remote(crate::StateUpdate {
+            key: StateKey::UserField { client: stale_s.into(), field: "acct".into() },
+            value: serde_json::json!({
+                "session_id": "stale-session", "ap": cn, "bssid": bssid_s,
+                "ssid": "wifictl-eap-keyed", "started_ms": old_ts,
+                "base_in": 0, "base_out": 0, "last_ms": old_ts,
+                "in_octets": 0, "out_octets": 0, "open": true,
+            }),
+            version: crate::Version { timestamp_ms: now, controller_id: "c".into(), seq: 2 },
+            expires_at_ms: Some(now + 48 * 3600 * 1000),
+        });
+        let before = mock.acct_log.lock().unwrap().len();
+        let sent = crate::eap_relay::accounting_tick(&store, now);
+        assert!(sent >= 1, "stale client with open session must get Stop");
+        let log = mock.acct_log.lock().unwrap();
+        let stop = log[before..].iter().find_map(|raw| {
+            let pkt = Packet::parse(raw).ok()?;
+            if pkt.get_string(crate::radius::ATTR_CALLING_STATION_ID).as_deref() == Some(stale_s) {
+                Some(pkt)
+            } else {
+                None
+            }
+        }).expect("Stop packet for stale client");
+        assert_eq!(
+            stop.get(crate::radius::ATTR_ACCT_STATUS_TYPE)
+                .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+            Some(2), "must be Accounting-Request Stop, not Interim"
+        );
     }
 
     #[test]
