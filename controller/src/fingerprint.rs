@@ -58,10 +58,10 @@ impl OuiDb {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() { continue; }
-            let fields: Vec<&str> = line.split(',').map(|f| f.trim().trim_matches('"')).collect();
+            let fields = split_csv_fields(line);
             if fields.len() < 3 { continue; }
             if fields[0].eq_ignore_ascii_case("registry") { continue; }
-            let Some((bits, val)) = prefix_from_token(fields[1]) else { continue };
+            let Some((bits, val)) = prefix_from_token(&fields[1]) else { continue };
             let vendor = fields[2].trim();
             if vendor.is_empty() { continue; }
             db.entries.entry((bits, val)).or_insert_with(|| vendor.to_string());
@@ -70,6 +70,10 @@ impl OuiDb {
     }
 
     pub fn lookup(&self, mac: [u8; 6]) -> Option<String> {
+        // Locally administered (randomized/virtual) MACs do not carry an
+        // IEEE-assigned OUI prefix, so looking them up can only produce a
+        // bogus vendor.
+        if mac[0] & 0x02 != 0 { return None; }
         let v = mac_u64(mac);
         for bits in [36u8, 28, 24] {
             let key = (bits, v >> (48 - bits));
@@ -87,6 +91,39 @@ fn prefix_from_token(tok: &str) -> Option<(u8, u64)> {
     if clean.len() < 6 || clean.len() > 9 { return None; }
     let bits = (clean.len() * 4) as u8;
     Some((bits, u64::from_str_radix(&clean, 16).ok()?))
+}
+
+/// Split one CSV record, honoring quoted fields and doubled quotes. The IEEE
+/// OUI files contain vendor names with commas, so a plain `split(',')`
+/// truncates names like `"DATA ELECTRONIC DEVICES, INC"`.
+fn split_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            fields.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
 }
 
 static OUI_DB: OnceLock<OuiDb> = OnceLock::new();
@@ -108,7 +145,7 @@ fn load_oui_db() -> &'static OuiDb {
         for path in paths {
             let meta = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
             let files: Vec<std::path::PathBuf> = if meta.is_dir() {
-                ["oui.txt", "oui.csv", "mam.csv", "mas.csv"]
+                ["oui.txt", "oui.csv", "mam.csv", "mas.csv", "iab.csv", "oui36.csv"]
                     .iter()
                     .map(|f| std::path::Path::new(&path).join(f))
                     .filter(|p| p.exists())
@@ -720,13 +757,29 @@ fn dhcpv6type_matches(name: &str, msg_type: Option<u8>) -> bool {
     want == mt
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SatoriMatch {
+    idx: usize,
+    score: u32,
+    vendor_rank: u8,
+    ambiguous: bool,
+}
+
+fn satori_entries_differ(a: &SatoriEntry, b: &SatoriEntry) -> bool {
+    a.name != b.name
+        || a.os_name != b.os_name
+        || a.os_class != b.os_class
+        || a.device_type != b.device_type
+        || a.device_vendor != b.device_vendor
+}
+
 fn match_satori_dhcp(
     db: &HuginnDb,
     option55: &[u8],
     option_order: &[u8],
     vendor_class: Option<&str>,
     msg_type: Option<u8>,
-) -> Option<(usize, u32)> {
+) -> Option<SatoriMatch> {
     let mut candidates: Vec<usize> = Vec::new();
     if !option55.is_empty() {
         if let Some(v) = db.dhcp_by_opt55.get(option55) { candidates.extend(v); }
@@ -734,57 +787,75 @@ fn match_satori_dhcp(
     if !option_order.is_empty() {
         if let Some(v) = db.dhcp_by_options.get(option_order) { candidates.extend(v); }
     }
-    if let Some(vc) = vendor_class.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-        if let Some(v) = db.dhcp_vendor_exact.get(&vc) { candidates.extend(v); }
+    let vc_norm = vendor_class
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(vc) = &vc_norm {
+        if let Some(v) = db.dhcp_vendor_exact.get(vc) { candidates.extend(v); }
         for (pat, i) in &db.dhcp_vendor_partial {
             if vc.contains(pat) { candidates.push(*i); }
         }
     }
     candidates.sort_unstable();
     candidates.dedup();
-    let mut best: Option<(usize, u32)> = None;
+    let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
     for idx in candidates {
         let entry = &db.dhcp[idx];
         let mut score = 0u32;
-        let mut matched = false;
+        let mut matched_tests = 0u32;
+        let mut specificity = 0u32;
+        let mut vendor_rank = 0u8;
+        let mut vendor_tests = 0u32;
+        let mut vendor_matched = false;
         for t in &entry.tests {
             if t.ipttl.is_some() { continue; }
             if !t.dhcptype.is_empty() && !dhcptype_matches(&t.dhcptype, msg_type) { continue; }
+            let partial = t.matchtype.eq_ignore_ascii_case("partial");
             let mut ok = false;
             if let Some(fp) = t.dhcpoption55.as_deref().and_then(parse_opt_u8) {
                 if !option55.is_empty() {
-                    ok = if t.matchtype.eq_ignore_ascii_case("partial") {
-                        option55.starts_with(&fp)
-                    } else {
-                        option55 == fp.as_slice()
-                    };
+                    ok = if partial { option55.starts_with(&fp) } else { option55 == fp.as_slice() };
+                    if ok { specificity = specificity.saturating_add(if partial { 1 } else { 2 }); }
                 }
             } else if let Some(opts) = t.dhcpoptions.as_deref().and_then(parse_opt_u8) {
                 ok = !option_order.is_empty() && option_order == opts.as_slice();
+                if ok { specificity = specificity.saturating_add(1); }
             } else if let Some(vcpat) = t.dhcpvendorcode.as_deref() {
-                if let Some(vc) = vendor_class {
-                    let vcl = vc.trim().to_ascii_lowercase();
+                vendor_tests = vendor_tests.saturating_add(1);
+                if let Some(vc) = &vc_norm {
                     let pat = vcpat.trim().to_ascii_lowercase();
                     if !pat.is_empty() {
-                        ok = if t.matchtype.eq_ignore_ascii_case("partial") {
-                            vcl.contains(&pat)
-                        } else {
-                            vcl == pat
-                        };
+                        ok = if partial { vc.contains(&pat) } else { *vc == pat };
+                        if ok {
+                            vendor_matched = true;
+                            vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
+                            specificity = specificity.saturating_add(if partial { 3 } else { 4 });
+                        }
                     }
                 }
             }
             if ok {
-                matched = true;
+                matched_tests = matched_tests.saturating_add(1);
                 score = score.saturating_add(t.weight.parse::<u32>().unwrap_or(0));
             }
         }
-        if matched && score > 0 {
-            let better = match best { None => true, Some((_, bs)) => score > bs };
-            if better { best = Some((idx, score)); }
+        if matched_tests == 0 || score == 0 { continue; }
+        let vendor_conflict = vc_norm.is_some() && vendor_tests > 0 && !vendor_matched;
+        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_tests, specificity);
+        let cand = SatoriMatch { idx, score, vendor_rank, ambiguous: false };
+        match &mut best {
+            None => best = Some((cand, rank)),
+            Some((bm, brank)) => {
+                if rank > *brank {
+                    *bm = cand;
+                    *brank = rank;
+                } else if rank == *brank && satori_entries_differ(&db.dhcp[bm.idx], entry) {
+                    bm.ambiguous = true;
+                }
+            }
         }
     }
-    best
+    best.map(|(m, _)| m)
 }
 
 fn match_satori_dhcpv6(
@@ -793,7 +864,7 @@ fn match_satori_dhcpv6(
     option_order: &[u16],
     vendor_code: Option<&str>,
     msg_type: Option<u8>,
-) -> Option<(usize, u32)> {
+) -> Option<SatoriMatch> {
     let mut candidates: Vec<usize> = Vec::new();
     if !oro.is_empty() {
         if let Some(v) = db.dhcpv6_by_oro.get(oro) { candidates.extend(v); }
@@ -801,50 +872,72 @@ fn match_satori_dhcpv6(
     if !option_order.is_empty() {
         if let Some(v) = db.dhcpv6_by_options.get(option_order) { candidates.extend(v); }
     }
-    if let Some(vc) = vendor_code.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-        if let Some(v) = db.dhcpv6_vendor_exact.get(&vc) { candidates.extend(v); }
+    let vc_norm = vendor_code
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(vc) = &vc_norm {
+        if let Some(v) = db.dhcpv6_vendor_exact.get(vc) { candidates.extend(v); }
         for (pat, i) in &db.dhcpv6_vendor_partial {
             if vc.contains(pat) { candidates.push(*i); }
         }
     }
     candidates.sort_unstable();
     candidates.dedup();
-    let mut best: Option<(usize, u32)> = None;
+    let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
     for idx in candidates {
         let entry = &db.dhcpv6[idx];
         let mut score = 0u32;
-        let mut matched = false;
+        let mut matched_tests = 0u32;
+        let mut specificity = 0u32;
+        let mut vendor_rank = 0u8;
+        let mut vendor_tests = 0u32;
+        let mut vendor_matched = false;
         for t in &entry.tests {
             if !t.dhcpv6type.is_empty() && !dhcpv6type_matches(&t.dhcpv6type, msg_type) { continue; }
+            let partial = t.matchtype.eq_ignore_ascii_case("partial");
             let mut ok = false;
             if let Some(fp) = t.dhcpv6optionrequest.as_deref().and_then(parse_opt_u16) {
                 ok = !oro.is_empty() && oro == fp.as_slice();
+                if ok { specificity = specificity.saturating_add(2); }
             } else if let Some(opts) = t.dhcpv6options.as_deref().and_then(parse_opt_u16) {
                 ok = !option_order.is_empty() && option_order == opts.as_slice();
+                if ok { specificity = specificity.saturating_add(1); }
             } else if let Some(vcpat) = t.dhcpv6vendorcode.as_deref() {
-                if let Some(vc) = vendor_code {
-                    let vcl = vc.trim().to_ascii_lowercase();
+                vendor_tests = vendor_tests.saturating_add(1);
+                if let Some(vc) = &vc_norm {
                     let pat = vcpat.trim().to_ascii_lowercase();
                     if !pat.is_empty() {
-                        ok = if t.matchtype.eq_ignore_ascii_case("partial") {
-                            vcl.contains(&pat)
-                        } else {
-                            vcl == pat
-                        };
+                        ok = if partial { vc.contains(&pat) } else { *vc == pat };
+                        if ok {
+                            vendor_matched = true;
+                            vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
+                            specificity = specificity.saturating_add(if partial { 3 } else { 4 });
+                        }
                     }
                 }
             }
             if ok {
-                matched = true;
+                matched_tests = matched_tests.saturating_add(1);
                 score = score.saturating_add(t.weight.parse::<u32>().unwrap_or(0));
             }
         }
-        if matched && score > 0 {
-            let better = match best { None => true, Some((_, bs)) => score > bs };
-            if better { best = Some((idx, score)); }
+        if matched_tests == 0 || score == 0 { continue; }
+        let vendor_conflict = vc_norm.is_some() && vendor_tests > 0 && !vendor_matched;
+        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_tests, specificity);
+        let cand = SatoriMatch { idx, score, vendor_rank, ambiguous: false };
+        match &mut best {
+            None => best = Some((cand, rank)),
+            Some((bm, brank)) => {
+                if rank > *brank {
+                    *bm = cand;
+                    *brank = rank;
+                } else if rank == *brank && satori_entries_differ(&db.dhcpv6[bm.idx], entry) {
+                    bm.ambiguous = true;
+                }
+            }
         }
     }
-    best
+    best.map(|(m, _)| m)
 }
 
 fn classify_type_text(s: &str) -> Option<&'static str> {
@@ -1104,30 +1197,36 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             evidence.push(format!("dhcpv4:option_order={}", list.join(",")));
         }
         let mut huginn_typed = false;
-        if let Some((idx, score)) = match_satori_dhcp(db, &option55, &option_order, vendor_class, msg_type) {
-            let entry = &db.dhcp[idx];
-            let name = entry.name.clone();
-            evidence.push(format!("huginn:{name}"));
-            let os = if !entry.os_name.is_empty() {
-                Some(entry.os_name.clone())
-            } else if !entry.os_class.is_empty() {
-                Some(entry.os_class.clone())
-            } else {
-                None
-            };
-            let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
-            if let Some(t) = satori_type(entry) {
-                let conf = if score >= 10 { 3 } else if score >= 5 { 2 } else { 1 };
-                push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
-                huginn_typed = true;
-            }
-            if out.device_db.is_none() { out.device_db = Some(name.clone()); }
-            if out.device_os.is_none() { out.device_os = os; }
-            if out.device_vendor.is_none() { out.device_vendor = vend; }
-            if let Some(combos) = db.combos.get(&option55) {
-                if let Some(c) = combos.iter().find(|c| c.satori_name.eq_ignore_ascii_case(&name)) {
-                    if out.device_vendor.is_none() && !c.device_vendor.is_empty() {
-                        out.device_vendor = Some(c.device_vendor.clone());
+        if let Some(m) = match_satori_dhcp(db, &option55, &option_order, vendor_class, msg_type) {
+            // Without a vendor-code match, a tie between several Satori
+            // entries is usually a generic option55 fingerprint shared by
+            // many devices (e.g. udhcp/Kindle/cameras). Do not claim a
+            // specific model/OS from an arbitrary database-order winner.
+            if !m.ambiguous || m.vendor_rank > 0 {
+                let entry = &db.dhcp[m.idx];
+                let name = entry.name.clone();
+                evidence.push(format!("huginn:{name}"));
+                let os = if !entry.os_name.is_empty() {
+                    Some(entry.os_name.clone())
+                } else if !entry.os_class.is_empty() {
+                    Some(entry.os_class.clone())
+                } else {
+                    None
+                };
+                let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
+                if let Some(t) = satori_type(entry) {
+                    let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
+                    push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
+                    huginn_typed = true;
+                }
+                if out.device_db.is_none() { out.device_db = Some(name.clone()); }
+                if out.device_os.is_none() { out.device_os = os; }
+                if out.device_vendor.is_none() { out.device_vendor = vend; }
+                if let Some(combos) = db.combos.get(&option55) {
+                    if let Some(c) = combos.iter().find(|c| c.satori_name.eq_ignore_ascii_case(&name)) {
+                        if out.device_vendor.is_none() && !c.device_vendor.is_empty() {
+                            out.device_vendor = Some(c.device_vendor.clone());
+                        }
                     }
                 }
             }
@@ -1135,9 +1234,13 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
         if !huginn_typed && !option55.is_empty() {
             if let Some(combos) = db.combos.get(&option55) {
                 let mut seen_types: HashSet<&'static str> = HashSet::new();
+                let mut names: HashSet<&str> = HashSet::new();
+                let mut vendors: HashSet<&str> = HashSet::new();
                 for c in combos {
                     if let Some(t) = classify_type_text(&c.device_type) {
                         seen_types.insert(t);
+                        if !c.satori_name.is_empty() { names.insert(c.satori_name.as_str()); }
+                        if !c.device_vendor.is_empty() { vendors.insert(c.device_vendor.as_str()); }
                     }
                 }
                 let conf = if seen_types.len() == 1 { 2 } else { 1 };
@@ -1147,15 +1250,15 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                         if emitted.insert(t) {
                             let ev = format!("huginn-combo:{}", c.satori_name);
                             evidence.push(ev.clone());
-                            if out.device_db.is_none() && !c.satori_name.is_empty() {
-                                out.device_db = Some(c.satori_name.clone());
-                            }
-                            if out.device_vendor.is_none() && !c.device_vendor.is_empty() {
-                                out.device_vendor = Some(c.device_vendor.clone());
-                            }
                             push_hit(&mut hits, t, conf, ev, None, Some(c.satori_name.clone()));
                         }
                     }
+                }
+                if out.device_db.is_none() && names.len() == 1 {
+                    out.device_db = names.iter().next().map(|s| (*s).to_string());
+                }
+                if out.device_vendor.is_none() && vendors.len() == 1 {
+                    out.device_vendor = vendors.iter().next().map(|s| (*s).to_string());
                 }
             }
         }
@@ -1223,25 +1326,27 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                 }
             }
         }
-        if let Some((idx, score)) = match_satori_dhcpv6(db, &oro, &option_order, vendor_data, msg_type) {
-            let entry = &db.dhcpv6[idx];
-            let name = entry.name.clone();
-            evidence.push(format!("huginn:{name}"));
-            let os = if !entry.os_name.is_empty() {
-                Some(entry.os_name.clone())
-            } else if !entry.os_class.is_empty() {
-                Some(entry.os_class.clone())
-            } else {
-                None
-            };
-            if let Some(t) = satori_type(entry) {
-                let conf = if score >= 10 { 3 } else if score >= 5 { 2 } else { 1 };
-                push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
-            }
-            if out.device_db.is_none() { out.device_db = Some(name); }
-            if out.device_os.is_none() { out.device_os = os; }
-            if out.device_vendor.is_none() && !entry.device_vendor.is_empty() {
-                out.device_vendor = Some(entry.device_vendor.clone());
+        if let Some(m) = match_satori_dhcpv6(db, &oro, &option_order, vendor_data, msg_type) {
+            if !m.ambiguous || m.vendor_rank > 0 {
+                let entry = &db.dhcpv6[m.idx];
+                let name = entry.name.clone();
+                evidence.push(format!("huginn:{name}"));
+                let os = if !entry.os_name.is_empty() {
+                    Some(entry.os_name.clone())
+                } else if !entry.os_class.is_empty() {
+                    Some(entry.os_class.clone())
+                } else {
+                    None
+                };
+                if let Some(t) = satori_type(entry) {
+                    let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
+                    push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
+                }
+                if out.device_db.is_none() { out.device_db = Some(name); }
+                if out.device_os.is_none() { out.device_os = os; }
+                if out.device_vendor.is_none() && !entry.device_vendor.is_empty() {
+                    out.device_vendor = Some(entry.device_vendor.clone());
+                }
             }
         }
     }
@@ -1291,9 +1396,16 @@ mod tests {
         let db = OuiDb::parse_text(txt);
         assert_eq!(db.lookup([0x00, 0x1a, 0x2b, 0x11, 0x22, 0x33]).as_deref(), Some("Apple, Inc."));
         assert_eq!(db.lookup([0x00, 0x1a, 0x2c, 0, 0, 1]).as_deref(), Some("Other"));
-        let csv = "Registry,Assignment,Organization Name\nMA-M,001A2B3,Some Vendor\n";
+        let csv = "Registry,Assignment,Organization Name,Organization Address\n\
+                   MA-M,001A2B3,Some Vendor,Somewhere\n\
+                   MA-L,001A2C,\"Data Devices, Inc.\",\"1 Main St, City\"\n\
+                   MA-S,001A2B3C4,Long Prefix Vendor,Somewhere\n";
         let db = OuiDb::parse_csv(csv);
         assert_eq!(db.lookup([0x00, 0x1a, 0x2b, 0x30, 0, 1]).as_deref(), Some("Some Vendor"));
+        assert_eq!(db.lookup([0x00, 0x1a, 0x2c, 0, 0, 1]).as_deref(), Some("Data Devices, Inc."));
+        assert_eq!(db.lookup([0x00, 0x1a, 0x2b, 0x3c, 0x40, 0x01]).as_deref(), Some("Long Prefix Vendor"));
+        let local = OuiDb::parse_text("02-1A-2B   (hex)\tLocal Vendor\n");
+        assert_eq!(local.lookup([0x02, 0x1a, 0x2b, 0x11, 0x22, 0x33]), None);
     }
 
     #[test]
@@ -1436,6 +1548,73 @@ mod tests {
         assert_eq!(c.device_type.as_deref(), Some("computer"));
         assert_eq!(c.device_os.as_deref(), Some("Windows 7"));
         assert!(c.evidence.iter().any(|e| e.contains("dhcpv6-enterprise=Microsoft")), "{:?}", c.evidence);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udhcp_vendor_code_prefers_generic_linux_over_kindle_option55() {
+        let dir = std::env::temp_dir().join(format!("wifictl-huginn-udhcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("Satori_Fingerprints/json/dhcp.json", r#"[
+            {"name":"Kindle Firmware 5.10.x","os_name":"Linux 2.6","os_class":"Linux","device_type":"eBook Reader","device_vendor":"Amazon","tests":[
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpoptions":"53,61,60,57,55,255"},
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpoption55":"1,3,6,12,15,28,42"},
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpvendorcode":"udhcp 1.17.1"}
+            ]},
+            {"name":"Kindle Firmware 5.12.x","os_name":"","os_class":"Linux","device_type":"eBook Reader","device_vendor":"Amazon","tests":[
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpoptions":"53,61,57,55,60,255"},
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpoption55":"1,3,6,12,15,28,42"},
+                {"weight":"5","matchtype":"exact","dhcptype":"Discover","dhcpvendorcode":"udhcp 1.28.3"}
+            ]},
+            {"name":"Linux","os_name":"","os_class":"Linux","device_type":"","device_vendor":"","tests":[
+                {"weight":"5","matchtype":"partial","dhcptype":"Request","dhcpvendorcode":"udhcp"},
+                {"weight":"5","matchtype":"partial","dhcptype":"Discover","dhcpvendorcode":"udhcp"}
+            ]}
+        ]"#);
+        let db = HuginnDb::load_dir(&dir);
+
+        let mut f = HashMap::new();
+        f.insert("mac_randomized".into(), json!(true));
+        f.insert("dhcp_fingerprint".into(), json!({
+            "msg_type": 1,
+            "option55": [1, 3, 6, 12, 15, 28, 42],
+            "option_order": [53, 57, 55, 60, 61, 255],
+            "vendor_class": "udhcp 1.37.0"
+        }));
+        let c = classify_with_db(&f, &db);
+        assert_eq!(c.device_type.as_deref(), Some("computer"));
+        assert_eq!(c.device_os.as_deref(), Some("Linux"));
+        assert_eq!(c.device_db.as_deref(), Some("Linux"));
+        assert_eq!(c.device_vendor, None);
+        assert!(c.conflicts.is_empty(), "{:?}", c.conflicts);
+        assert!(!c.evidence.iter().any(|e| e.contains("Kindle")), "{:?}", c.evidence);
+
+        // A matching exact vendor code still identifies the Kindle model.
+        f.insert("dhcp_fingerprint".into(), json!({
+            "msg_type": 1,
+            "option55": [1, 3, 6, 12, 15, 28, 42],
+            "option_order": [53, 61, 60, 57, 55, 255],
+            "vendor_class": "udhcp 1.17.1"
+        }));
+        let c = classify_with_db(&f, &db);
+        assert_eq!(c.device_type.as_deref(), Some("tablet"));
+        assert_eq!(c.device_os.as_deref(), Some("Linux 2.6"));
+        assert_eq!(c.device_db.as_deref(), Some("Kindle Firmware 5.10.x"));
+        assert_eq!(c.device_vendor.as_deref(), Some("Amazon"));
+
+        // Without a vendor class, tied entries must not pick one by DB order.
+        f.insert("dhcp_fingerprint".into(), json!({
+            "msg_type": 1,
+            "option55": [1, 3, 6, 12, 15, 28, 42]
+        }));
+        let c = classify_with_db(&f, &db);
+        assert_eq!(c.device_db, None);
+        assert_eq!(c.device_os, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
