@@ -40,6 +40,7 @@ automatically on GitHub.
 - High-Speed Rust Dataplane: Processes raw 802.11 data frames directly on central controllers for maximum throughput and low latency.
 - Dual-Controller Redundancy: Every Access Point maintains active connections to two controllers simultaneously for seamless failover and high availability.
 - Flexible Traffic Forwarding: Supports both local breakout at the AP and centralized tunneling back to the controllers.
+- L2 and L3 Client Services: Controllers bridge client VLANs over EVPN/VXLAN/GRE and can also terminate them as routed interfaces with IPv4/IPv6 gateways, shared anycast gateway MAC/IP across the controller pair, managed DHCPv4 server or external DHCPv4 relay, DHCPv6 relay, and IPv6 router advertisements/RDNSS.
 - BGP EVPN/VXLAN Core: Controllers interconnect via EVPN/VXLAN using FRR, keeping the core scalable and synchronized.
 - Zero-Broadcast Edge Bridging: Eliminate broadcast storms over the air and across tunnels. Wavetail handles Proxy ARP, Proxy NDP, Proxy DHCP, and per-client unicast Router Advertisements (RA)—cloning the upstream RA with dedicated per-client timers. This allows simple Layer 2/Layer 3 VM bridging on the controller without exposing complex EVPN configurations to external networks.
 - OpenWrt Native: Lightweight agent integration built specifically to unlock enterprise-grade capabilities on OpenWrt hardware.
@@ -62,6 +63,13 @@ automatically on GitHub.
   capture and AP-facing key delivery.
 - EVPN/FRR Type-2 MAC/IP binding registry with BFD, VXLAN/GRE overlays and
   binding expiry when an AP stops reporting.
+- Per-VLAN L3 routed interfaces (`br100.<vid>`) with IPv4 and IPv6 gateway
+  addresses, shared anycast gateway MAC/IP across the controller pair,
+  connected-subnet/inter-VLAN forwarding, managed DHCPv4 server with
+  replicated leases, external DHCPv4 relay, DHCPv6 relay/Interface-ID,
+  IPv6 router advertisements with RDNSS, and RFC 8925 IPv6-only-preferred
+  (option 108). Controller forwarding is enabled for IPv4 and IPv6 while
+  preserving RA acceptance on the underlay.
 - Declarative KDL fleet configuration with sites, per-site regulatory country,
   AP groups, areas, radio profiles, SSID profiles, VLANs, per-AP radio overrides,
   planned (unprovisioned) APs and configuration history.
@@ -217,11 +225,12 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   802.11u behaviour we rely on — DGAF-style multicast restriction so clients
   do not drown in neighbour-network chatter — is already handled by the AP
   data plane (BUM suppression) and the agent/controller RA and DHCP proxies.
-- **Router functions:** the controller does not create uplink/WAN interfaces
-  and is not the L3 gateway for client subnets — no inter-VLAN routing;
-  default gateways and routing stay with the existing wired router. AP uplink
-  interfaces are likewise not provisioned; bootstrap assumes the wired side
-  already reaches the controllers.
+- **WAN/uplink router functions:** the controller does not create uplink/WAN
+  interfaces, PPPoE/NAT, or default-route policy; those stay with the existing
+  wired router. Per-VLAN L3 routed interfaces, DHCPv4 server/relay, DHCPv6
+  relay and IPv6 RAs are supported on the controller. AP uplink interfaces are
+  likewise not provisioned; bootstrap assumes the wired side already reaches
+  the controllers.
 - **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection
   and dedicated spectrum monitoring add little at the target scale, and
   serving APs do not perform continuous off-channel scans. Probe/telemetry

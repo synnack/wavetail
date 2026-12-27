@@ -320,6 +320,9 @@ fn controller_underlay_mtu_comes_from_inventory() {
     );
     assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
     assert!(base.contains("wifictl-underlay.service"), "base role must persist MTU/RPS across boots");
+    assert!(base.contains("net.ipv4.ip_forward = 1"), "base role must enable IPv4 forwarding for L3 routed interfaces");
+    assert!(base.contains("net.ipv6.conf.all.forwarding = 1"), "base role must enable IPv6 forwarding for L3 routed interfaces");
+    assert!(base.contains("net.ipv6.conf.all.accept_ra = 2"), "IPv6 forwarding must preserve RA acceptance on the underlay");
 }
 
 #[test]
