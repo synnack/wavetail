@@ -906,8 +906,7 @@ fn parse_https_hostport(api_url: &str) -> Result<(&str, u16), String> {
 
 fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
     let mut headers: Vec<String> = vec![
-        "STA", "USER", "VENDOR", "DEVICE", "DHCP", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "IPv4ms", "IPv6ms",
-        "DHCPv4s", "DHCPv4c", "DHCPv6s", "DHCPv6c", "RSms", "AUTH", "AUTHms", "DISC", "TROUBLE",
+        "STA", "USER", "DEVICE", "OUTER-ID", "SSID", "VLAN", "IPv4", "IPv6", "AP", "OWNER", "DHCPv4 s/c", "RSms", "AUTH", "TROUBLE",
     ]
     .into_iter()
     .map(String::from)
@@ -922,25 +921,11 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
         let mut row = vec![
             s("mac").unwrap_or_default(),
             s("user").unwrap_or_else(|| "-".into()),
-            s("vendor").unwrap_or_else(|| "-".into()),
             {
                 let ty = s("device_type").unwrap_or_else(|| "-".into());
                 match s("device_model_name").or_else(|| s("device_model")) {
                     Some(m) => format!("{ty} ({m})"),
                     None => ty,
-                }
-            },
-            {
-                let d4 = u.get("fingerprints").and_then(|v| v.get("dhcpv4"));
-                let prl = d4.and_then(|v| v.get("option55")).and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n.to_string())).collect::<Vec<_>>().join(","))
-                    .filter(|s| !s.is_empty());
-                let vci = d4.and_then(|v| v.get("vendor_class")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                match (prl, vci) {
-                    (Some(p), Some(c)) => format!("55={p} 60={c}"),
-                    (Some(p), None) => format!("55={p}"),
-                    (None, Some(c)) => format!("60={c}"),
-                    (None, None) => "-".into(),
                 }
             },
             s("outer_identity").unwrap_or_else(|| "-".into()),
@@ -950,21 +935,24 @@ fn render_users_table(users: &[serde_json::Value], include_tk: bool) -> String {
             s("ipv6").unwrap_or_else(|| "-".into()),
             s("ap").unwrap_or_else(|| "-".into()),
             s("owner").unwrap_or_else(|| "-".into()),
-            n("ipv4_ms").unwrap_or_else(|| "-".into()),
-            n("ipv6_ms").unwrap_or_else(|| "-".into()),
-            n("dhcpv4_start_delay_ms").unwrap_or_else(|| "-".into()),
-            n("dhcpv4_done_delay_ms").unwrap_or_else(|| "-".into()),
-            n("dhcpv6_start_delay_ms").unwrap_or_else(|| "-".into()),
-            n("dhcpv6_done_delay_ms").unwrap_or_else(|| "-".into()),
+            match (
+                n("dhcpv4_start_delay_ms"),
+                n("dhcpv4_done_delay_ms"),
+            ) {
+                (Some(a), Some(b)) => format!("{a}/{b}"),
+                (Some(a), None) => a,
+                (None, Some(b)) => format!("?/{b}"),
+                _ => "-".into(),
+            },
             n("rs_delay_ms").unwrap_or_else(|| "-".into()),
             s("auth_method").unwrap_or_else(|| "-".into()),
-            n("auth_latency_ms").unwrap_or_else(|| "-".into()),
-            n("last_disconnect_reason").unwrap_or_else(|| "-".into()),
-            u.get("trouble")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "-".into()),
+            {
+                let reasons = u.get("trouble")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default();
+                if reasons.is_empty() { "-".into() } else { reasons }
+            },
         ];
         if include_tk {
             row.push(s("tk").unwrap_or_else(|| "-".into()));

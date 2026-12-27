@@ -1090,7 +1090,7 @@ mod tests {
         put("controller:controller1", "local_ip", json!("10.255.5.45"));
         put("controller:controller0", "uplink", json!(false));
         // APs report their per-controller tunnel source: controller1 seen
-        // from two APs via IPv6, controller0 from one.
+        // from two APs via the same IPv6 (dedup to one), controller0 from one.
         put("ap:ap1", "local_endpoint:controller1", json!("fe80::45"));
         put("ap:ap2", "local_endpoint:controller1", json!("fe80::45"));
         put("ap:ap1", "local_endpoint:controller0", json!("10.255.5.44"));
@@ -1105,16 +1105,16 @@ mod tests {
         assert_eq!(c0.routed_interfaces[0].gateway_v4.as_deref(), Some("10.0.100.1"));
         assert_eq!(c0.routed_interfaces[0].internal_v4.as_deref(), Some("10.0.100.2/24"));
         assert_eq!(c0.routed_interfaces[0].gateway_v6.as_deref(), Some("fd00:100::1/64"));
-        assert_eq!(c0.routed_interfaces[0].internal_v6.as_deref(), Some("fd00:100::2"));
+        assert_eq!(c0.routed_interfaces[0].internal_v6.as_deref(), Some("fd00:100::2/64"));
         assert_eq!(c1.routed_interfaces[0].internal_v4.as_deref(), Some("10.0.100.3/24"));
         // mgmt IPs include both local_ip and AP-reported endpoints.
         assert!(c0.mgmt_ips.contains(&"10.255.5.44".to_string()));
         assert!(c0.mgmt_ips.contains(&"10.255.5.44".to_string()) && c0.mgmt_ips.len() == 1);
         assert!(c1.mgmt_ips.contains(&"10.255.5.45".to_string()));
         assert!(c1.mgmt_ips.contains(&"fe80::45".to_string()));
-        // AP counts: distinct endpoints per controller.
+        // AP counts: distinct endpoint IPs per controller.
         assert_eq!(c0.aps_served, 1);
-        assert_eq!(c1.aps_served, 2);
+        assert_eq!(c1.aps_served, 1);
         assert_eq!(c0.uplink_healthy, Some(false));
         assert_eq!(c1.uplink_healthy, None);
     }
