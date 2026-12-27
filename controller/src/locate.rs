@@ -163,7 +163,7 @@ pub fn laterate(
         x -= (bb * gx - ab * gy) / det;
         y -= (aa * gy - ab * gx) / det;
     }
-    // Residual RMS → certainty radius; with 2 anchors the solution is
+    // Residual RMS → base certainty radius; with 2 anchors the solution is
     // weakly constrained along the connector axis, so widen it.
     let rms = (pts
         .iter()
@@ -175,6 +175,38 @@ pub fn laterate(
         / pts.len() as f64)
         .sqrt();
     let mut radius = if pts.len() == 2 { 6.0 } else { 2.5 } + 2.0 * rms;
+
+    // Geometry/GDOP term: range uncertainty grows with distance under
+    // log-normal shadowing, and poor anchor geometry (e.g. co-located APs)
+    // makes the position covariance large even when residuals look small.
+    // Use the major axis of the 1-sigma position covariance as a lower bound
+    // on the certainty radius so clustered anchors honestly widen the ring.
+    let rel_sigma = std::f64::consts::LN_10 / 10.0 * SHADOWING_DB / PATH_LOSS_EXPONENT;
+    let (mut hxx, mut hxy, mut hyy) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for p in &pts {
+        let dx = x - p.0;
+        let dy = y - p.1;
+        let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let sigma = (p.2 * rel_sigma).max(1.0);
+        let w = 1.0 / (sigma * sigma);
+        let jx = dx / d;
+        let jy = dy / d;
+        hxx += jx * jx * w;
+        hxy += jx * jy * w;
+        hyy += jy * jy * w;
+    }
+    let det = hxx * hyy - hxy * hxy;
+    let geom_sigma = if det.abs() < 1e-12 {
+        40.0
+    } else {
+        let cxx = hyy / det;
+        let cyy = hxx / det;
+        let cxy = -hxy / det;
+        let tr = cxx + cyy;
+        let disc = ((cxx - cyy) * 0.5).powi(2) + cxy * cxy;
+        (tr * 0.5 + disc.sqrt()).max(0.0).sqrt()
+    };
+    radius = radius.max(geom_sigma);
     if !radius.is_finite() {
         radius = 15.0;
     }
@@ -314,6 +346,18 @@ mod tests {
         assert!(fix.radius_m < 12.0, "radius {}", fix.radius_m);
         assert_eq!(fix.floor, "1");
         assert_eq!(fix.anchors.len(), 3);
+    }
+
+    #[test]
+    fn clustered_anchors_widen_certainty_radius() {
+        // APs right next to each other: similar ranges and a near-singular
+        // geometry, so the ring must grow despite small residuals.
+        let mut a = HashMap::new();
+        a.insert("aa:aa:aa:aa:aa:01".into(), ("1".into(), 0.0, 0.0, 23.0));
+        a.insert("aa:aa:aa:aa:aa:02".into(), ("1".into(), 1.0, 0.0, 23.0));
+        a.insert("aa:aa:aa:aa:aa:03".into(), ("1".into(), 0.0, 1.0, 23.0));
+        let fix = laterate(&obs_for(&a, 10.0, 10.0), &a).expect("fix");
+        assert!(fix.radius_m >= 20.0, "clustered anchors must widen radius: {}", fix.radius_m);
     }
 
     #[test]
