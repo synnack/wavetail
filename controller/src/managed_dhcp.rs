@@ -90,7 +90,7 @@ pub fn fleet_warnings(fleet: &crate::fleet::FleetConfig, controllers: usize) -> 
     let mut out = Vec::new();
     for (vid, vc) in &fleet.vlans {
         let Some(ri) = &vc.routed_interface else { continue };
-        if ri.dhcp_mode() != crate::fleet::DhcpMode::Managed || !ri.dhcp_enabled() { continue; }
+        if !ri.dhcp_enabled() { continue; }
         let Some(subnet) = &ri.subnet_ipv4 else { continue };
         for w in partition_warnings(subnet, controllers) {
             out.push(format!("vlan {vid}: {w}"));
@@ -204,9 +204,6 @@ fn load_vlan_config(store: &StateStore, vlan: u16, now: u64) -> Option<ManagedVl
         now,
     )?;
     let ri = value.get("routed_interface")?.as_object()?;
-    if ri.get("dhcp_mode").and_then(|v| v.as_str()) != Some("managed") {
-        return None;
-    }
     if !ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false) {
         return None;
     }
@@ -628,8 +625,8 @@ impl ManagedDhcp {
         }
         if req.msg_type != 1 && req.msg_type != 3 && req.msg_type != 8 { return ManagedOutcome::Consumed; }
 
-        // IPv6-only managed routed interface: answer DHCPv4 only with RFC 8925
-        // option 108, without committing an IPv4 lease.
+        // IPv6-only routed interface: answer DHCPv4 with RFC 8925 option 108
+        // and no IPv4 lease. This is the exact case option 108 is designed for.
         if cfg.subnet_ipv4.is_none() {
             let Some(secs) = cfg.ipv6_only_preferred else { return ManagedOutcome::Consumed; };
             if !req.prl.contains(&108) { return ManagedOutcome::Consumed; }
@@ -639,7 +636,6 @@ impl ManagedDhcp {
                 &req, msg_type, 0, 0, server_id, &cfg, server_mac, None, Some(secs),
             ));
         }
-
         let subnet = cfg.subnet_ipv4.unwrap();
         let server_id = cfg.gateway().unwrap();
         if let Some(sid) = req.server_id {
@@ -778,7 +774,6 @@ mod tests {
             json!({
                 "routed_interface": {
                     "dhcp": true,
-                    "dhcp_mode": "managed",
                     "subnet_ipv4": subnet4,
                     "subnet_ipv6": subnet6,
                     "ipv6_only_preferred": v6only,
@@ -858,7 +853,6 @@ mod tests {
 vlans {
     vlan 100 {
         routed-interface {
-            dhcp-mode managed
             subnet-ipv4 "10.0.100.0/24"
         }
     }
@@ -878,9 +872,9 @@ vlans {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("dhcp_snapshot") && lib.contains("dhcp_entries"), "lease state must have a dedicated replicated index");
         let ts = include_str!("tunnel_state.rs");
-        assert!(ts.contains("option v6-only-preferred"), "external DHCP must support RFC 8925 option");
+        assert!(!ts.contains("/etc/dhcp/dhcpd.conf") && !ts.contains("render_dhcpd_conf"), "routed mode must not run an external DHCP server");
         let cfg = include_str!("config.rs");
-        assert!(cfg.contains("dhcp-mode") && cfg.contains("ipv6-only-preferred"));
+        assert!(cfg.contains("ipv6-only-preferred") && !cfg.contains("dhcp-mode"));
     }
 
     #[test]
@@ -960,6 +954,23 @@ vlans {
     }
 
     #[test]
+    fn rfc8925_option_108_for_ipv6_only_interface() {
+        let store = Arc::new(StateStore::new("controller0"));
+        seed_vlan(&store, None, Some("2001:db8:100::/64"), Some(1800));
+        let mac = [0x02, 0, 0, 0, 0, 2];
+        let mut managed = ManagedDhcp::new();
+        let disc = request_frame(1, mac, 0x3333, None, None, &[108]);
+        let reply = match managed.handle_request(&store, 100, &disc, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
+            ManagedOutcome::Reply(r) => r,
+            other => panic!("expected ipv6-only option 108 offer, got {other:?}"),
+        };
+        let offer = crate::ha::parse_dhcpv4(&reply).unwrap();
+        assert_eq!(offer.msg_type, Some(2));
+        assert_eq!(offer.yiaddr, [0, 0, 0, 0]);
+        assert_eq!(reply_option(&reply, 108), Some(1800u32.to_be_bytes().to_vec()));
+    }
+
+    #[test]
     fn leases_replicate_to_peer_controllers() {
         let store0 = Arc::new(StateStore::new("controller0"));
         seed_vlan(&store0, Some("10.0.100.0/24"), None, None);
@@ -1000,7 +1011,7 @@ vlans {
     }
 
     #[test]
-    fn rfc8925_option_108_for_ipv6_only_and_ipv6_mostly() {
+    fn rfc8925_option_108_for_ipv6_mostly() {
         let store = Arc::new(StateStore::new("controller0"));
         seed_vlan(&store, Some("10.0.100.0/24"), Some("2001:db8:100::/64"), Some(1800));
         let mac = [0x02, 0, 0, 0, 0, 2];
@@ -1025,16 +1036,5 @@ vlans {
         assert_eq!(reply_yiaddr(&reply4), Ipv4Addr::new(10, 0, 100, 5));
         assert!(reply_option(&reply4, 108).is_none());
 
-        // IPv6-only routed interface answers DHCPv4 solely to signal option 108.
-        let store6 = Arc::new(StateStore::new("controller0"));
-        seed_vlan(&store6, None, Some("2001:db8:100::/64"), Some(1800));
-        let mut managed6 = ManagedDhcp::new();
-        let disc6 = request_frame(1, mac, 0x3333, None, None, &[108]);
-        let reply6 = match managed6.handle_request(&store6, 100, &disc6, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
-            ManagedOutcome::Reply(r) => r,
-            other => panic!("expected ipv6-only option 108 offer, got {other:?}"),
-        };
-        assert_eq!(reply_yiaddr(&reply6), Ipv4Addr::new(0, 0, 0, 0));
-        assert_eq!(reply_option(&reply6, 108), Some(1800u32.to_be_bytes().to_vec()));
     }
 }

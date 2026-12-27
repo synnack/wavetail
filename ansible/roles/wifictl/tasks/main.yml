@@ -6,14 +6,20 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: Ensure controller DHCP and IPv6 RA packages are installed
+- name: Ensure controller IPv6 router advertisement package is installed
   ansible.builtin.apt:
     name:
-      - isc-dhcp-server
       - radvd
     state: present
     update_cache: true
     cache_valid_time: 3600
+
+- name: Remove legacy external DHCP server from controllers
+  ansible.builtin.apt:
+    name:
+      - isc-dhcp-server
+    state: absent
+    purge: true
 
 - name: Ensure radvd config path exists for controller ReadWritePaths
   ansible.builtin.file:
@@ -202,7 +208,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
-      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d /etc/dhcp /etc/default /etc/radvd.conf
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d /etc/radvd.conf
 
       [Install]
       WantedBy=multi-user.target

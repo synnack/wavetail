@@ -224,14 +224,16 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
         if let Some(ri) = &vc.routed_interface {
-            if ri.dhcp == Some(true)
-                && ri.subnet_ipv4.is_none()
-                && !(ri.dhcp_mode() == crate::fleet::DhcpMode::Managed && ri.subnet_ipv6.is_some())
-            {
-                return Err(format!("vlan '{vid}': dhcp enable requires subnet-ipv4 or managed mode with subnet-ipv6"));
+            if ri.dhcp == Some(true) && ri.subnet_ipv4.is_none() && ri.subnet_ipv6.is_none() {
+                return Err(format!("vlan '{vid}': dhcp enable requires subnet-ipv4 or subnet-ipv6"));
             }
-            if ri.ipv6_only_preferred.is_some() && ri.subnet_ipv6.is_none() {
-                return Err(format!("vlan '{vid}': ipv6-only-preferred requires subnet-ipv6"));
+            if ri.ipv6_only_preferred.is_some() {
+                if ri.subnet_ipv6.is_none() {
+                    return Err(format!("vlan '{vid}': ipv6-only-preferred requires subnet-ipv6"));
+                }
+                if !ri.dhcp_enabled() {
+                    return Err(format!("vlan '{vid}': ipv6-only-preferred requires dhcp enable"));
+                }
             }
             if ri.router_advertisements == Some(true) && ri.subnet_ipv6.is_none() {
                 return Err(format!("vlan '{vid}': router-advertisements enable requires subnet-ipv6"));
@@ -735,7 +737,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
     let string_props = [
         "name", "site", "country", "ssid", "encryption", "tunnel-mode", "htmode", "key",
         "radius-server", "radius-secret", "floor", "position", "subnet", "controller-port",
-        "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-mode",
+        "name-server", "subnet-ipv4", "subnet-ipv6",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
     ];
     let int_props = [
@@ -1032,7 +1034,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "vlans", "vlan", &segs[1], true)?;
             if segs[2] == "routed-interface" {
                 if segs.len() != 4 {
-                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|dhcp-mode|ipv6-only-preferred|router-advertisements|name-server> <value>".into());
+                    return Err("usage: set vlan <id> routed-interface <subnet-ipv4|subnet-ipv6|dhcp|ipv6-only-preferred|router-advertisements|name-server> <value>".into());
                 }
                 let children = ensure_children(node);
                 let ri = if let Some(existing) = children.nodes_mut().iter_mut()
@@ -1045,7 +1047,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     children.nodes_mut().last_mut().unwrap()
                 };
                 let prop = &segs[3];
-                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "dhcp-mode", "ipv6-only-preferred", "router-advertisements", "name-server"].contains(&prop.as_str()) {
+                if !["subnet-ipv4", "subnet-ipv6", "dhcp", "ipv6-only-preferred", "router-advertisements", "name-server"].contains(&prop.as_str()) {
                     return Err(format!("routed-interface: unknown property '{prop}'"));
                 }
                 if prop == "name-server" {
@@ -2762,21 +2764,28 @@ ap "ap1" {{
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "router-advertisements enable", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("IPv6 name-server"));
         assert!(parse_fleet_text(&base("name-server \"bad\"", "", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("invalid name-server"));
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "", "subnet-ipv4 \"not-a-subnet\"", "")).unwrap_err().contains("invalid subnet-ipv4"));
-        // Managed IPv6-only routed interface may answer DHCPv4 only with RFC 8925 option 108.
-        let managed_v6_only = base(
+        // RFC 8925 option 108 is the IPv6-only-preferred DHCPv4 option: it
+        // is valid on an IPv6-only routed interface as well as IPv6-mostly.
+        let v6_only = base(
             "name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"",
-            "dhcp-mode managed\n            ipv6-only-preferred 1800",
+            "ipv6-only-preferred 1800",
             "",
             "subnet-ipv6 \"2001:db8:100::/64\"",
         );
-        let fleet = parse_fleet_text(&managed_v6_only).unwrap();
+        let fleet = parse_fleet_text(&v6_only).unwrap();
         let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
-        assert_eq!(ri.dhcp_mode(), crate::fleet::DhcpMode::Managed);
         assert!(ri.dhcp_enabled());
         assert_eq!(ri.v6_only_preferred_seconds(), Some(1800));
-        assert!(parse_fleet_text(&base("", "dhcp-mode bogus", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("unknown dhcp-mode"));
+        let v6_mostly = base(
+            "name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"",
+            "ipv6-only-preferred 1800",
+            "subnet-ipv4 \"10.0.100.0/24\"",
+            "subnet-ipv6 \"2001:db8:100::/64\"",
+        );
+        parse_fleet_text(&v6_mostly).unwrap();
         assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "ipv6-only-preferred 1800", "subnet-ipv4 \"10.0.100.0/24\"", "")).unwrap_err().contains("ipv6-only-preferred requires subnet-ipv6"));
-        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"\n    name-server \"2001:db8::53\"", "dhcp enable", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("dhcp enable requires subnet-ipv4"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp disable\n            ipv6-only-preferred 1800", "", "subnet-ipv6 \"2001:db8:100::/64\"")).unwrap_err().contains("ipv6-only-preferred requires dhcp enable"));
+        assert!(parse_fleet_text(&base("name-server \"10.0.0.53\"", "dhcp enable", "", "")).unwrap_err().contains("dhcp enable requires subnet-ipv4 or subnet-ipv6"));
     }
 
     #[test]
@@ -2956,10 +2965,8 @@ ap "ap1" {
         let text = set_config_path(base, "site.name-server", "10.0.0.53").unwrap();
         assert!(text.contains("name-server \"10.0.0.53\""), "{text}");
         let text = set_config_path(&text, "vlan.100.routed-interface.subnet-ipv4", "10.0.100.0/24").unwrap();
-        let text = set_config_path(&text, "vlan.100.routed-interface.dhcp", "disable").unwrap();
-        let text = set_config_path(&text, "vlan.100.routed-interface.dhcp-mode", "managed").unwrap();
         let text = set_config_path(&text, "vlan.100.routed-interface.subnet-ipv6", "2001:db8:100::/64").unwrap();
-        let text = set_config_path(&text, "vlan.100.routed-interface.ipv6-only-preferred", "1800").unwrap();
+        let text = set_config_path(&text, "vlan.100.routed-interface.dhcp", "disable").unwrap();
         let text = set_config_path(&text, "vlan.100.routed-interface.name-server", "2001:db8::53").unwrap();
         let text = set_config_path(&text, "vlan.100.controller-port.eth1", "untagged").unwrap();
         assert!(text.contains("dhcp disable"), "{text}");
@@ -2970,8 +2977,6 @@ ap "ap1" {
         let ri = fleet.vlans["100"].routed_interface.as_ref().unwrap();
         assert_eq!(ri.subnet_ipv4.as_deref(), Some("10.0.100.0/24"));
         assert_eq!(ri.dhcp, Some(false));
-        assert_eq!(ri.dhcp_mode(), crate::fleet::DhcpMode::Managed);
-        assert_eq!(ri.ipv6_only_preferred, Some(1800));
         assert_eq!(ri.name_servers.as_deref(), Some(&["2001:db8::53".to_string()][..]));
         assert_eq!(fleet.vlans["100"].controller_ports[0].port, "eth1");
         assert!(!fleet.vlans["100"].controller_ports[0].tagged);

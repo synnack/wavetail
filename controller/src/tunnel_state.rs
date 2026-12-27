@@ -386,8 +386,6 @@ struct RoutedInterfaceDesired {
     subnet_ipv4: Option<String>,
     subnet_ipv6: Option<String>,
     dhcp: bool,
-    dhcp_mode: String,
-    ipv6_only_preferred: Option<u32>,
     router_advertisements: bool,
     name_servers: Vec<String>,
 }
@@ -534,8 +532,6 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
         let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
         let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
         let dhcp = ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false);
-        let dhcp_mode = ri.get("dhcp_mode").and_then(|v| v.as_str()).unwrap_or("external").to_string();
-        let ipv6_only_preferred = ri.get("ipv6_only_preferred").and_then(|v| v.as_u64()).map(|v| v as u32);
         let router_advertisements = ri.get("router_advertisements")
             .or_else(|| ri.get("ra"))
             .and_then(|v| v.as_bool()).unwrap_or(false);
@@ -544,8 +540,7 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
         out.push(RoutedInterfaceDesired {
-            vid, subnet_ipv4, subnet_ipv6, dhcp, dhcp_mode, ipv6_only_preferred,
-            router_advertisements, name_servers,
+            vid, subnet_ipv4, subnet_ipv6, dhcp, router_advertisements, name_servers,
         });
     }
     out.sort_by_key(|r| r.vid);
@@ -588,24 +583,14 @@ fn controller_internal_offset(index: usize) -> u32 {
     (index as u32).saturating_add(2)
 }
 
-fn dhcp_reserved_end(controllers: usize) -> u32 {
-    (controllers as u32).saturating_add(2)
-}
-
-fn dhcp_pool_start(controllers: usize) -> u32 {
-    dhcp_reserved_end(controllers).saturating_add(1)
-}
-
 fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
     format!(
-        "{} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {}",
         ri.vid,
         ri.subnet_ipv4.as_deref().unwrap_or("-"),
         ri.subnet_ipv6.as_deref().unwrap_or("-"),
         if ri.dhcp { 1 } else { 0 },
         if ri.router_advertisements { 1 } else { 0 },
-        ri.dhcp_mode,
-        ri.ipv6_only_preferred.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
         if ri.name_servers.is_empty() { "-".to_string() } else { ri.name_servers.join(",") },
     )
 }
@@ -647,42 +632,6 @@ fn reconcile_service(name: &str, should_run: bool, changed: bool, had_config: bo
     } else if (changed || had_config) && service_active(name) {
         run_cmd(&format!("systemctl stop {name} 2>/dev/null"));
     }
-}
-
-fn render_dhcpd_conf(interfaces: &[RoutedInterfaceDesired], controllers: usize) -> String {
-    let mut out = String::from("authoritative;\ndefault-lease-time 600;\nmax-lease-time 7200;\n");
-    let pool_start = dhcp_pool_start(controllers);
-    for ri in interfaces {
-        if !ri.dhcp || ri.dhcp_mode == "managed" { continue; }
-        let Some(subnet) = &ri.subnet_ipv4 else { continue };
-        let Some((network, prefix)) = parse_ipv4_cidr(subnet) else { continue };
-        if prefix < 2 || prefix > 30 { continue; }
-        let mask = !0u32 << (32 - prefix);
-        let broadcast = network | !mask;
-        let pool_start = network.saturating_add(pool_start);
-        let pool_end = broadcast.saturating_sub(1);
-        if pool_start >= pool_end { continue; }
-        let ns: Vec<String> = ri.name_servers.iter()
-            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
-            .cloned().collect();
-        if ns.is_empty() { continue; }
-        let gateway = Ipv4Addr::from(network.saturating_add(1));
-        let netmask = Ipv4Addr::from(mask);
-        let v6_only = ri.ipv6_only_preferred
-            .map(|secs| format!("  option v6-only-preferred {secs};\n"))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "subnet {} netmask {} {{\n  range {} {};\n  option routers {};\n  option domain-name-servers {};\n{}}}\n",
-            Ipv4Addr::from(network),
-            netmask,
-            Ipv4Addr::from(pool_start),
-            Ipv4Addr::from(pool_end),
-            gateway,
-            ns.join(", "),
-            v6_only,
-        ));
-    }
-    out
 }
 
 fn render_radvd_conf(interfaces: &[RoutedInterfaceDesired]) -> String {
@@ -938,10 +887,9 @@ fn reconcile_routed_interfaces(
     if routed.is_empty() && !had_runtime {
         return;
     }
-    let (idx, controllers) = controller_index_and_count(store);
+    let (idx, _controllers) = controller_index_and_count(store);
     let internal_off = controller_internal_offset(idx);
     let old_lines = parse_routed_runtime(&old_runtime);
-    let mut dhcp_ifaces: Vec<String> = Vec::new();
     let mut ra_ifaces: Vec<String> = Vec::new();
     for ri in routed {
         let vif = format!("br100.{}", ri.vid);
@@ -960,7 +908,6 @@ fn reconcile_routed_interfaces(
                 let internal = Ipv4Addr::from(network.saturating_add(internal_off));
                 run_cmd(&format!("ip addr replace {gateway}/{prefix} dev {vif}"));
                 run_cmd(&format!("ip addr replace {internal}/{prefix} dev {vif}"));
-                if ri.dhcp && ri.dhcp_mode != "managed" { dhcp_ifaces.push(vif.clone()); }
             }
         }
         if let Some(subnet) = &ri.subnet_ipv6 {
@@ -986,15 +933,7 @@ fn reconcile_routed_interfaces(
         .map(routed_runtime_line)
         .collect::<Vec<_>>()
         .join("\n");
-    let dhcp_conf = render_dhcpd_conf(routed, controllers);
     let radvd_conf = render_radvd_conf(routed);
-    let interfaces = format!("INTERFACESv4=\"{}\"\nINTERFACESv6=\"\"\n", dhcp_ifaces.join(" "));
-    let _ = std::fs::create_dir_all("/etc/dhcp");
-    let dhcp_conf_changed = write_file_atomic_if_changed(
-        "/etc/dhcp/dhcpd.conf",
-        if routed.is_empty() { "# no routed IPv4 interfaces\n" } else { &dhcp_conf },
-    );
-    let interfaces_changed = write_file_atomic_if_changed("/etc/default/isc-dhcp-server", &interfaces);
     let radvd_changed = write_file_atomic_if_changed(
         "/etc/radvd.conf",
         if radvd_conf.is_empty() { "# no routed IPv6 interfaces\n" } else { &radvd_conf },
@@ -1007,9 +946,7 @@ fn reconcile_routed_interfaces(
             write_file_atomic(runtime, &new_runtime);
         }
     }
-    let dhcp_changed = runtime_changed || dhcp_conf_changed || interfaces_changed;
     let ra_changed = runtime_changed || radvd_changed;
-    reconcile_service("isc-dhcp-server", !dhcp_ifaces.is_empty(), dhcp_changed, had_runtime);
     reconcile_service("radvd", !ra_ifaces.is_empty(), ra_changed, had_runtime);
 }
 
@@ -1681,85 +1618,41 @@ mod tests {
     }
 
     #[test]
-    fn routed_interface_renders_dhcp_and_ra_without_dhcpv6() {
+    fn routed_interface_renders_router_advertisements_without_dhcpv6() {
         let ri = RoutedInterfaceDesired {
             vid: 100,
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
-            dhcp_mode: "external".into(),
-            ipv6_only_preferred: None,
             router_advertisements: true,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
-        let dhcp = render_dhcpd_conf(&[ri.clone()], 2);
-        assert!(dhcp.contains("subnet 10.0.100.0 netmask 255.255.255.0"), "{dhcp}");
-        assert!(dhcp.contains("range 10.0.100.5 10.0.100.254"), "{dhcp}");
-        assert!(dhcp.contains("option routers 10.0.100.1"), "{dhcp}");
-        assert!(dhcp.contains("option domain-name-servers 10.0.0.53"), "{dhcp}");
-        assert!(!dhcp.contains("2001:db8::53"), "{dhcp}");
         let ra = render_radvd_conf(&[ri]);
         assert!(ra.contains("interface br100.100"), "{ra}");
         assert!(ra.contains("AdvRASolicitedUnicast on;"), "{ra}");
         assert!(ra.contains("RDNSS 2001:db8::53"), "{ra}");
         assert!(ra.contains("prefix 2001:db8:100::/64"), "{ra}");
         assert!(!ra.contains("DHCPv6") && !ra.contains("AdvManagedFlag on"), "{ra}");
-        // Explicit disable suppresses the corresponding service stanza.
         let disabled = RoutedInterfaceDesired {
             vid: 101,
             subnet_ipv4: Some("10.0.101.0/24".into()),
             subnet_ipv6: Some("2001:db8:101::/64".into()),
             dhcp: false,
-            dhcp_mode: "external".into(),
-            ipv6_only_preferred: None,
             router_advertisements: false,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
-        assert!(!render_dhcpd_conf(&[disabled.clone()], 2).contains("10.0.101"));
         assert!(render_radvd_conf(&[disabled]).trim().is_empty());
-    }
-
-    #[test]
-    fn routed_interface_managed_mode_skips_external_dhcp_and_renders_option_108() {
-        let managed = RoutedInterfaceDesired {
-            vid: 100,
-            subnet_ipv4: Some("10.0.100.0/24".into()),
-            subnet_ipv6: Some("2001:db8:100::/64".into()),
-            dhcp: true,
-            dhcp_mode: "managed".into(),
-            ipv6_only_preferred: Some(1800),
-            router_advertisements: true,
-            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
-        };
-        assert!(!render_dhcpd_conf(&[managed], 2).contains("10.0.100"));
-        let external = RoutedInterfaceDesired {
-            vid: 101,
-            subnet_ipv4: Some("10.0.101.0/24".into()),
-            subnet_ipv6: Some("2001:db8:101::/64".into()),
-            dhcp: true,
-            dhcp_mode: "external".into(),
-            ipv6_only_preferred: Some(1800),
-            router_advertisements: true,
-            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
-        };
-        let conf = render_dhcpd_conf(&[external], 2);
-        assert!(conf.contains("option v6-only-preferred 1800;"), "{conf}");
     }
 
     #[test]
     fn routed_interface_address_plan_reserves_gateway_and_controllers() {
         assert_eq!(controller_internal_offset(0), 2);
         assert_eq!(controller_internal_offset(1), 3);
-        assert_eq!(dhcp_reserved_end(2), 4);
-        assert_eq!(dhcp_pool_start(2), 5);
-        assert_eq!(dhcp_pool_start(1), 4);
         let line = routed_runtime_line(&RoutedInterfaceDesired {
             vid: 100,
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
-            dhcp_mode: "external".into(),
-            ipv6_only_preferred: None,
             router_advertisements: true,
             name_servers: vec!["10.0.0.53".into()],
         });
@@ -1773,13 +1666,11 @@ mod tests {
         assert!(ts.contains("reconcile_routed_interfaces"), "routed-interface reconcile missing");
         assert!(ts.contains("AdvRASolicitedUnicast on;"), "RA solicited unicast required");
         assert!(ts.contains("RDNSS"), "RDNSS required");
-        assert!(ts.contains("/etc/dhcp/dhcpd.conf") && ts.contains("/etc/default/isc-dhcp-server"));
         assert!(ts.contains("/etc/radvd.conf"));
         let role = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
-        assert!(role.contains("isc-dhcp-server") && role.contains("radvd"),
-            "controller role must install DHCP and RA packages");
-        assert!(role.contains("/etc/dhcp") && role.contains("/etc/radvd.conf"),
-            "controller unit must allow writing DHCP/RA config");
+        assert!(role.contains("radvd"), "controller role must install the RA daemon");
+        assert!(role.contains("/etc/radvd.conf"),
+            "controller unit must allow writing RA config");
     }
 
     #[test]

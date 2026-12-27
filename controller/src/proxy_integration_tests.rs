@@ -443,7 +443,6 @@ fn managed_dhcp_answers_tunnel_client_without_wired_relay() {
         serde_json::json!({
             "routed_interface": {
                 "dhcp": true,
-                "dhcp_mode": "managed",
                 "subnet_ipv4": "10.0.100.0/24",
                 "subnet_ipv6": null,
                 "ipv6_only_preferred": null,
