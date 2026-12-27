@@ -916,11 +916,30 @@ pub async fn route_ui(
                     });
                     if req_age.is_some_and(|a| (35_000..=120_000).contains(&a)) {
                         if let Some((floor, p)) = crate::ui::ap_placements_snapshot(store, now).get(&ap) {
+                            let band = store
+                                .get(
+                                    &StateKey::UserField { client: canonical.clone(), field: "band".into() },
+                                    now,
+                                )
+                                .and_then(|v| v.as_str().map(String::from));
+                            let pl_1m = match band.as_deref() {
+                                Some("5g") => 46.0,
+                                Some("6g") => 48.0,
+                                _ => 40.0,
+                            };
+                            let eirp = p.tx_power_dbm.unwrap_or(20.0)
+                                + p.antenna_gain_dbi.unwrap_or(3.0);
+                            let radius_m = match crate::telemetry::latest_station_signal(&canonical).await {
+                                Some(rssi) => crate::locate::rssi_range_m(rssi, eirp, pl_1m)
+                                    .map(crate::locate::rssi_outer_radius_m)
+                                    .unwrap_or(20.0),
+                                None => 20.0,
+                            };
                             fix = Some(crate::locate::Fix {
                                 floor: floor.clone(),
                                 x: p.x,
                                 y: p.y,
-                                radius_m: 20.0,
+                                radius_m,
                                 anchors: vec![ap.clone()],
                             });
                             coarse = true;

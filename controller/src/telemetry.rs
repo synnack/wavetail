@@ -2059,6 +2059,37 @@ pub fn estimate_goodput(
     }
 }
 
+/// Latest serving-AP RSSI for a client from the telemetry backend, if any.
+/// Prefers the averaged metric; used only for coarse locate range estimates.
+pub async fn latest_station_signal(mac: &str) -> Option<f64> {
+    let url = clickhouse_url()?;
+    let m = ch_escape(mac);
+    let query = format!(
+        "SELECT metric, value FROM wifictl.otlp_metrics \
+         WHERE ts >= now() - INTERVAL 300 SECOND \
+           AND labels['station'] = '{m}' \
+           AND metric IN ('wlan_station_signal_avg_dbm','wlan_station_signal_dbm') \
+         ORDER BY ts DESC LIMIT 8 FORMAT JSONEachRow"
+    );
+    let text = crate::persist::clickhouse_post(&url, &query).await.ok()?;
+    let mut avg = None;
+    let mut raw = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let metric = v.get("metric").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(value) = as_f64(&v, "value") else { continue };
+        if metric == "wlan_station_signal_avg_dbm" && avg.is_none() {
+            avg = Some(value);
+        } else if metric == "wlan_station_signal_dbm" && raw.is_none() {
+            raw = Some(value);
+        }
+        if avg.is_some() { break; }
+    }
+    avg.or(raw)
+}
+
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);

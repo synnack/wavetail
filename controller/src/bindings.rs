@@ -1539,3 +1539,25 @@ fn controller_vlan_port_configuration_contract() {
     assert!(ts.contains("ip link set {port} master br100"),
         "controller port must join br100, not br-lan");
 }
+
+#[test]
+fn agent_11k_rrm_neighbor_and_beacon_report_wiring_is_present() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "ieee80211k='1'",
+        "bss_transition='1'",
+        "rrm_nr_set",
+        "neighbor_report",
+        "!strcmp(key, \"loc_req\")",
+        "!strcmp(key, \"neighbors\")",
+        "find_client(mac, false)",
+        "client_state *cs = find_client(mac, false)",
+    ] {
+        assert!(agent.contains(marker), "agent 11k/neighbor wiring missing: {marker}");
+    }
+    let neighbor = include_str!("../src/neighbor.rs");
+    assert!(neighbor.contains("pub fn desired_neighbors_json"));
+    assert!(neighbor.contains("\"neighbor_report\": report"));
+    let api = include_str!("../src/api.rs");
+    assert!(api.contains("neighbor::desired_neighbors_json"));
+}

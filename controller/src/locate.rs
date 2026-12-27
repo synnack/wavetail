@@ -21,8 +21,33 @@ const PATH_LOSS_EXPONENT: f64 = 3.0;
 /// only in the certainty radius, never in the ranking of anchors.
 const PL_1M_DB: f64 = 40.0;
 
+/// Log-normal shadowing spread used for coarse RSSI range uncertainty (dB).
+const SHADOWING_DB: f64 = 6.0;
+
 pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
     rcpi.min(220) as f64 / 2.0 - 110.0
+}
+
+/// Estimate distance from an RSSI reading with the same log-distance model
+/// used by lateration. `pl_1m_db` is the 1 m path loss for the band
+/// (~40 dB at 2.4 GHz, ~46 dB at 5 GHz, ~48 dB at 6 GHz).
+pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> {
+    let loss = eirp_dbm - rssi_dbm;
+    if !(loss.is_finite() && loss > 0.0) {
+        return None;
+    }
+    Some(
+        10f64
+            .powf((loss - pl_1m_db) / (10.0 * PATH_LOSS_EXPONENT))
+            .clamp(0.5, 150.0),
+    )
+}
+
+/// Outer radius covering the ±shadowing range around an RSSI distance
+/// estimate, floored at 2 m and capped at 40 m like the lateration fix.
+pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
+    let factor = 10f64.powf(SHADOWING_DB / (10.0 * PATH_LOSS_EXPONENT));
+    (distance_m * factor).clamp(2.0, 40.0)
 }
 
 /// One anchor observation: reporter BSS + the client's RCPI for it.
@@ -334,5 +359,29 @@ mod tests {
         assert_eq!(obs[0].rcpi, 120);
         // far future: expired
         assert!(client_observations(&store, "02:00:00:00:00:01", now + 700_000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn rssi_range_matches_log_distance_model() {
+        // EIRP 23 dBm, RSSI -47 dBm, 2.4 GHz PL(1m)=40 dB: loss 70 dB.
+        let d = rssi_range_m(-47.0, 23.0, 40.0).unwrap();
+        assert!((d - 10.0).abs() < 0.01, "{d}");
+        // Strong signal close to the AP clamps to the minimum range.
+        let d = rssi_range_m(-15.0, 23.0, 40.0).unwrap();
+        assert!((0.5..1.0).contains(&d), "{d}");
+        assert!(rssi_range_m(30.0, 23.0, 40.0).is_none());
+    }
+
+    #[test]
+    fn rssi_outer_radius_has_floor_and_cap() {
+        assert_eq!(rssi_outer_radius_m(0.5), 2.0);
+        let r = rssi_outer_radius_m(10.0);
+        assert!((15.0..16.0).contains(&r), "{r}");
+        assert_eq!(rssi_outer_radius_m(100.0), 40.0);
     }
 }

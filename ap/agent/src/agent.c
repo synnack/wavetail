@@ -77,6 +77,7 @@ static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
 static void policy_on_iface_reconf(void);
+static void ensure_policy_ifaces(void);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
@@ -772,14 +773,6 @@ static void lookup_cb(struct ubus_context *ctx, struct ubus_object_data *obj, vo
 	snprintf(e->name, sizeof(e->name), "%s", name);
 }
 
-static const char *find_iface_by_obj(uint32_t obj_id)
-{
-	for (int i = 0; i < g_iface_count; i++)
-		if (g_ifaces[i].id == obj_id)
-			return g_ifaces[i].name;
-	return NULL;
-}
-
 static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		     struct ubus_request_data *req, const char *method,
 		     struct blob_attr *msg)
@@ -800,6 +793,11 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
 		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
+		if (ifname && addr) {
+			struct client_state *cs = find_client(addr, false);
+			if (cs)
+				snprintf(cs->iface, sizeof(cs->iface), "%s", ifname);
+		}
 		if (ifname && addr &&
 		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
 			/* Port-authorized transition: report immediately (bypass the
@@ -880,7 +878,14 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		 /* Measured-BSS observation for visibility/localization: the
 		  * report's bssid is the BSS the client HEARD (not ours). */
 		if (tb[BR_BSSID] && tb[BR_RCPI]) {
-			const char *rep_if = find_iface_by_obj(req ? req->object : 0);
+			/* ubus notifications identify the subscriber object, not the
+			 * sender, so resolve the reporting BSS via the client's cached
+			 * serving iface (fallback: first hostapd iface; the controller
+			 * keys observations by client). */
+			const char *rep_if = NULL;
+			struct client_state *cs = find_client(mac, false);
+			if (cs && cs->iface[0])
+				rep_if = cs->iface;
 			if (rep_if)
 				queue_beacon_obs(rep_if, mac,
 						 blobmsg_get_string(tb[BR_BSSID]),
@@ -998,16 +1003,17 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		post_assoc(cc->iface, mac,
 			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false,
 			   false, false, false, 0);
-		if (!client_rrm_capable(c[C_RRM]))
+		bool rrm = client_rrm_capable(c[C_RRM]);
+		struct client_state *st = find_client(mac, rrm);
+		if (st) {
+			st->last_seen = now;
+			snprintf(st->iface, sizeof(st->iface), "%s", cc->iface);
+		}
+		if (!rrm || !st)
 			continue;
 		int32_t signal = c[C_SIGNAL] ? (int32_t)blobmsg_get_u32(c[C_SIGNAL]) : 0;
 		if (!g_cfg.all_clients && (!c[C_SIGNAL] || signal > g_cfg.low_snr_threshold_dbm))
 			continue;
-		struct client_state *st = find_client(mac, true);
-		if (!st)
-			continue;
-		st->last_seen = now;
-		snprintf(st->iface, sizeof(st->iface), "%s", cc->iface);
 		if (st->pending && now >= st->pending_until) {
 			st->pending = false;
 			st->strikes++;
@@ -2079,6 +2085,15 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
 			old_iface[i], ssid, old_iface[i], uci_enc,
 			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
+		if (system(cmd) != 0)
+			goto rollback;
+		/* Managed BSSes advertise 802.11k RRM and 802.11v BSS transition
+		 * support so clients expose their RM capabilities and neighbor /
+		 * beacon reports work. */
+		snprintf(cmd, sizeof(cmd),
+			"uci set wireless.%s.ieee80211k='1' && "
+			"uci set wireless.%s.bss_transition='1'",
+			old_iface[i], old_iface[i]);
 		if (system(cmd) != 0)
 			goto rollback;
 		if (pairwise) {
@@ -4105,6 +4120,15 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
 		}
+		/* Advertise 802.11k RRM and 802.11v BSS transition on every
+		 * managed BSS so clients send RM capabilities and neighbor /
+		 * beacon reports work. */
+		snprintf(cmd, sizeof(cmd),
+			"uci set wireless.%s.ieee80211k='1' && "
+			"uci set wireless.%s.bss_transition='1'",
+			sec, sec);
+		if (system(cmd) != 0)
+			fprintf(stderr, "multi profile %s rrm apply failed\n", sec);
 		if (owe_transition_ifname && *owe_transition_ifname &&
 		    safe_ifaces(owe_transition_ifname)) {
 			snprintf(cmd, sizeof(cmd),
@@ -4517,8 +4541,16 @@ static uint64_t desired_profile_hash(const char *body)
 		return fnv1a(body);
 	}
 	json_object_object_foreach(root, key, val) {
+		/* Volatile per-poll sections: applied on every poll without
+		 * reconfiguring wifi (a wifi reconf disconnects all clients). */
 		if (!strcmp(key, "authorize") || !strcmp(key, "pmksa") ||
 		    !strcmp(key, "blacklist") || !strcmp(key, "client_actions") ||
+		    !strcmp(key, "neighbors") || !strcmp(key, "btm") ||
+		    !strcmp(key, "loc_req") || !strcmp(key, "controller_uplinks") ||
+		    !strcmp(key, "probe_vlans") || !strcmp(key, "probe_domain") ||
+		    !strcmp(key, "beacon_snr_dbm") ||
+		    !strcmp(key, "beacon_interval_s") ||
+		    !strcmp(key, "beacon_all_clients") ||
 		    !strcmp(key, "mdns_whitelist_active") || !strcmp(key, "mdns_devices"))
 			continue;
 		json_object_object_add(copy, key, json_object_get(val));
@@ -4549,7 +4581,7 @@ static void apply_desired_beacon_policy(json_object *root)
  * layout). Per-iface content hashes keep the common no-change poll a
  * no-op. */
 
-static struct { char ifname[32]; uint64_t hash; } g_neighbor_db_applied[MAX_IFACES];
+static struct { char ifname[64]; uint64_t hash; uint32_t obj_id; } g_neighbor_db_applied[MAX_IFACES];
 static int g_neighbor_db_applied_n;
 
 static bool ssid_ubus_safe(const char *s)
@@ -4572,11 +4604,23 @@ static void apply_desired_neighbors(json_object *root)
 	    !json_object_object_get_ex(root, "neighbors", &neighbors) ||
 	    json_object_get_type(neighbors) != json_type_object)
 		return;
+	ensure_policy_ifaces();
 	bool keep[MAX_IFACES] = {0};
 	json_object_object_foreach(neighbors, ifname, arr) {
 		if (!safe_ft_token(ifname) ||
 		    json_object_get_type(arr) != json_type_array)
 			continue;
+		uint32_t obj_id = 0;
+		bool have_iface = false;
+		for (int gi = 0; gi < g_iface_count; gi++) {
+			if (!strcmp(g_ifaces[gi].name, ifname)) {
+				obj_id = g_ifaces[gi].id;
+				have_iface = true;
+				break;
+			}
+		}
+		if (!have_iface)
+			continue; /* hostapd object not discovered yet; retry */
 		const char *js = json_object_to_json_string(arr);
 		uint64_t h = js ? fnv1a(js) : 0;
 		int slot = -1;
@@ -4586,7 +4630,8 @@ static void apply_desired_neighbors(json_object *root)
 				break;
 			}
 		}
-		if (slot >= 0 && g_neighbor_db_applied[slot].hash == h) {
+		if (slot >= 0 && g_neighbor_db_applied[slot].hash == h &&
+		    g_neighbor_db_applied[slot].obj_id == obj_id) {
 			keep[slot] = true;
 			continue;
 		}
@@ -4627,15 +4672,20 @@ static void apply_desired_neighbors(json_object *root)
 		snprintf(cmd, sizeof(cmd),
 			 "ubus call hostapd.%s rrm_nr_set '%s' 2>/dev/null",
 			 ifname, list);
-		if (system(cmd) == 0) {
+		int rc = system(cmd);
+		if (rc == 0) {
 			if (slot < 0 && g_neighbor_db_applied_n < MAX_IFACES)
 				slot = g_neighbor_db_applied_n++;
 			if (slot >= 0) {
 				snprintf(g_neighbor_db_applied[slot].ifname,
 					 sizeof(g_neighbor_db_applied[slot].ifname), "%s", ifname);
 				g_neighbor_db_applied[slot].hash = h;
+				g_neighbor_db_applied[slot].obj_id = obj_id;
 			}
 			fprintf(stderr, "neighbor db %s: %d entries\n", ifname, count);
+		} else {
+			fprintf(stderr, "neighbor db %s: rrm_nr_set failed rc=%d\n",
+				ifname, rc);
 		}
 	}
 	/* Ifaces that vanished from desired keep their last DB until the
@@ -4932,6 +4982,7 @@ static void policy_on_iface_reconf(void)
 {
 	g_policy_ifaces_stale = true;
 	g_blacklist_force_reapply = true;
+	g_neighbor_db_applied_n = 0;
 }
 
 static void ensure_policy_ifaces(void)
@@ -5571,6 +5622,10 @@ static void poll_desired(void)
 				snprintf(mode, sizeof(mode), "%s", rank_names[r]);
 			}
 		}
+		/* wifi reconf / profile apply can recreate hostapd BSS objects and
+		 * clear their neighbor DBs; force a fresh rrm_nr_set next poll. */
+		if (rc == 0)
+			g_neighbor_db_applied_n = 0;
 		// Generic extra UCI settings from desired state
 		json_object *uarr = NULL;
 		if (json_object_object_get_ex(root, "uci", &uarr) &&
@@ -5603,8 +5658,11 @@ static void poll_desired(void)
 				fprintf(stderr, "tunnel setup failed for %s; will retry\n", mode);
 			}
 		}
-		/* wifi reconf restarted hostapd and dropped its RAM ban list. */
+		/* wifi reconf restarted hostapd and dropped its RAM ban list and
+		 * neighbor DBs; reapply both once the new BSS objects are up. */
 		run_blacklist(root);
+		ensure_policy_ifaces();
+		apply_desired_neighbors(root);
 		json_object_put(root);
 		if (rc == 0 && tunnel_ok) {
 			g_last_profile_hash = hash;

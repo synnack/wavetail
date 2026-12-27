@@ -811,7 +811,7 @@ pub(crate) async fn route(store: &StateStore, method: &str, path: &str, body: &[
                 .iter()
                 .map(|f| (f.floor.clone(), crate::rf::floor_number(f)))
                 .collect();
-            let neighbors = crate::neighbor::desired_neighbors(store, cn, &neighbor_positions, &floor_z, at);
+            let neighbors = crate::neighbor::desired_neighbors_json(store, cn, &neighbor_positions, &floor_z, at);
             // 11v BTM steering: clients on this AP that hear a same-SSID
             // neighbor better than any local BSS while the local signal is
             // weak (RCPI units; dBm = rcpi/2 - 110). Decisions use beacon

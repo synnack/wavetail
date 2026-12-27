@@ -273,6 +273,39 @@ pub fn desired_neighbors(
     out
 }
 
+/// Desired neighbor-report map as sent to the AP: the same entries as
+/// [`desired_neighbors`], with the prebuilt Neighbor Report element hex that
+/// hostapd's `rrm_nr_set` expects.
+pub fn desired_neighbors_json(
+    store: &StateStore,
+    ap: &str,
+    positions: &HashMap<String, (String, f64, f64)>,
+    floor_z: &HashMap<String, f64>,
+    at: u64,
+) -> HashMap<String, Vec<serde_json::Value>> {
+    desired_neighbors(store, ap, positions, floor_z, at)
+        .into_iter()
+        .map(|(iface, list)| {
+            let entries = list
+                .into_iter()
+                .map(|e| {
+                    let report = neighbor_report_hex(&e);
+                    serde_json::json!({
+                        "bssid": e.bssid,
+                        "ssid": e.ssid,
+                        "op_class": e.op_class,
+                        "channel": e.channel,
+                        "mode": e.mode,
+                        "htmode": e.htmode,
+                        "neighbor_report": report,
+                    })
+                })
+                .collect();
+            (iface, entries)
+        })
+        .collect()
+}
+
 /// htmode suffix → NR chan-width enum (hostapd `enum nr_chan_width`).
 fn nr_chan_width(htmode: &str) -> u8 {
     if htmode.contains("160") {
@@ -554,5 +587,40 @@ mod tests {
         assert_eq!(bac[12], 9);
         let iac = u32::from_le_bytes([bac[6], bac[7], bac[8], bac[9]]);
         assert_eq!(iac & 0x1000, 0x1000);
+    }
+}
+
+#[cfg(test)]
+mod desired_json_tests {
+    use super::*;
+
+    #[test]
+    fn desired_neighbors_json_carries_hostapd_report_hex() {
+        let store = StateStore::new("t");
+        set_ap_bss(&store, "a", &[BssEntry {
+            iface: "wlan0".into(),
+            bssid: "02:00:00:00:00:01".into(),
+            ssid: "net".into(),
+            op_class: 128,
+            channel: 36,
+        }]);
+        set_ap_bss(&store, "b", &[BssEntry {
+            iface: "wlan1".into(),
+            bssid: "02:00:00:00:00:02".into(),
+            ssid: "net".into(),
+            op_class: 128,
+            channel: 100,
+        }]);
+        let mut pos = HashMap::new();
+        pos.insert("a".into(), ("0".into(), 0.0, 0.0));
+        pos.insert("b".into(), ("0".into(), 1.0, 0.0));
+        let z = HashMap::new();
+        let j = desired_neighbors_json(&store, "a", &pos, &z, crate::now_ms());
+        let list = j.get("wlan0").expect("neighbor list");
+        assert_eq!(list.len(), 1);
+        let report = list[0]["neighbor_report"].as_str().expect("report hex");
+        assert!(report.len() >= 26 && report.len() % 2 == 0, "{report}");
+        assert!(report.starts_with("020000000002"), "{report}");
+        assert_eq!(list[0]["bssid"], "02:00:00:00:00:02");
     }
 }
