@@ -34,6 +34,7 @@
 #include <net/rtnetlink.h>
 #include <net/net_namespace.h>
 #include <net/checksum.h>
+#include <net/gso.h>
 #include <net/gre.h>
 #include <linux/in.h>
 #include <linux/rculist.h>
@@ -410,13 +411,92 @@ static struct net_device *l2tun_find_dev(u8 mode, u32 key, u32 vni)
 	return found;
 }
 
-static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb)
+static int l2tun_clear_encap(struct sk_buff *skb)
+{
+	if (skb_is_gso(skb)) {
+		if (skb_unclone(skb, GFP_ATOMIC))
+			return -ENOMEM;
+		skb_shinfo(skb)->gso_type &=
+			~(NETIF_F_GSO_ENCAP_ALL >> NETIF_F_GSO_SHIFT);
+	}
+	skb->encapsulation = 0;
+	return 0;
+}
+
+static void l2tun_deliver_skb(struct net_device *dev, struct sk_buff *skb)
+{
+	skb->dev = dev;
+	skb->protocol = eth_type_trans(skb, dev);
+	skb_reset_network_header(skb);
+	skb_postpull_rcsum(skb, eth_hdr(skb), ETH_HLEN);
+	netif_receive_skb(skb);
+}
+
+static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
+			  unsigned int frag_pull)
 {
 	struct net_device *dev = priv->dev;
 	struct net_device *inject;
 	unsigned long flags;
 
+	/* UDP GRO on the outer VXLAN socket can aggregate several complete
+	 * tunnel packets into a frag_list. The head skb has its outer headers
+	 * already pulled, while each frag still starts at the VXLAN header.
+	 * Split them back into individual inner Ethernet frames before
+	 * forwarding. GRE GRO uses a TCP frag_list instead and is handled by
+	 * skb_gso_segment() below. */
+	if (skb_is_gso(skb) &&
+	    (skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST) &&
+	    skb_shinfo(skb)->frag_list && frag_pull) {
+		struct sk_buff *frag = skb_shinfo(skb)->frag_list;
+		unsigned int frag_total = 0;
+
+		skb_shinfo(skb)->frag_list = NULL;
+		while (frag) {
+			struct sk_buff *next = frag->next;
+
+			frag->next = NULL;
+			frag_total += frag->len;
+			frag->encapsulation = 0;
+			frag->ip_summed = CHECKSUM_NONE;
+			frag->csum = 0;
+			frag->csum_level = 0;
+			if (!pskb_may_pull(frag, frag_pull + ETH_HLEN)) {
+				kfree_skb(frag);
+				frag = next;
+				continue;
+			}
+			skb_pull(frag, frag_pull);
+			if (frag->len < ETH_HLEN) {
+				kfree_skb(frag);
+				frag = next;
+				continue;
+			}
+			l2tun_deliver(priv, frag, 0);
+			frag = next;
+		}
+		skb->data_len -= frag_total;
+		skb->len -= frag_total;
+		skb_shinfo(skb)->gso_size = 0;
+		skb_shinfo(skb)->gso_segs = 0;
+		skb_shinfo(skb)->gso_type = 0;
+		skb->encapsulation = 0;
+		skb->ip_summed = CHECKSUM_NONE;
+		skb->csum = 0;
+		skb->csum_level = 0;
+		if (skb->len < ETH_HLEN) {
+			kfree_skb(skb);
+			return;
+		}
+		l2tun_deliver(priv, skb, 0);
+		return;
+	}
+
 	if (skb->len < ETH_HLEN) {
+		kfree_skb(skb);
+		return;
+	}
+	if (l2tun_clear_encap(skb)) {
 		kfree_skb(skb);
 		return;
 	}
@@ -431,6 +511,16 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb)
 	skb_scrub_packet(skb, false);
 
 	if (inject) {
+		if (skb_is_gso(skb)) {
+			if (skb_linearize(skb)) {
+				dev_put(inject);
+				kfree_skb(skb);
+				return;
+			}
+			skb_shinfo(skb)->gso_size = 0;
+			skb_shinfo(skb)->gso_segs = 0;
+			skb_shinfo(skb)->gso_type = 0;
+		}
 		skb->dev = inject;
 		skb->protocol = ((struct ethhdr *)skb->data)->h_proto;
 		skb->ip_summed = CHECKSUM_NONE;
@@ -439,11 +529,43 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb)
 		skb_set_network_header(skb, ETH_HLEN);
 		dev_queue_xmit(skb);
 		dev_put(inject);
-	} else {
-		skb->dev = dev;
-		skb->protocol = eth_type_trans(skb, dev);
-		netif_receive_skb(skb);
+		return;
 	}
+
+	/* Incoming VXLAN/GRE GRO can coalesce several inner TCP segments into
+	 * one GSO skb. Bridge/Wi-Fi forwarding cannot transmit that as a single
+	 * oversized Ethernet frame, so segment it back to MSS-sized frames. */
+	if (skb_is_gso(skb)) {
+		struct sk_buff *segs, *next;
+
+		skb->dev = dev;
+		skb_reset_mac_header(skb);
+		skb_set_network_header(skb, ETH_HLEN);
+		skb_reset_mac_len(skb);
+		skb->protocol = ((struct ethhdr *)skb->data)->h_proto;
+		segs = skb_gso_segment(skb, 0);
+		if (!IS_ERR_OR_NULL(segs)) {
+			consume_skb(skb);
+			for (; segs; segs = next) {
+				next = segs->next;
+				segs->next = NULL;
+				l2tun_deliver_skb(dev, segs);
+			}
+			return;
+		}
+		pr_info_ratelimited("l2tun: gso segment failed len=%u gso_size=%u gso_type=%x proto=%x err=%ld\n",
+				    skb->len, skb_shinfo(skb)->gso_size,
+				    skb_shinfo(skb)->gso_type, ntohs(skb->protocol),
+				    IS_ERR(segs) ? PTR_ERR(segs) : 0);
+		if (skb_linearize(skb)) {
+			kfree_skb(skb);
+			return;
+		}
+		skb_shinfo(skb)->gso_size = 0;
+		skb_shinfo(skb)->gso_segs = 0;
+		skb_shinfo(skb)->gso_type = 0;
+	}
+	l2tun_deliver_skb(dev, skb);
 }
 
 static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
@@ -478,7 +600,7 @@ static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
 			return NF_ACCEPT;
 		}
 		skb_pull(skb, l3_len + ghlen);
-		l2tun_deliver(netdev_priv(dev), skb);
+		l2tun_deliver(netdev_priv(dev), skb, 0);
 		dev_put(dev);
 		return NF_STOLEN;
 	}
@@ -507,7 +629,7 @@ static unsigned int l2tun_decap_l3(struct sk_buff *skb, int l3_len, u8 proto)
 			return NF_ACCEPT;
 		}
 		skb_pull(skb, l3_len + sizeof(*uh) + 8);
-		l2tun_deliver(netdev_priv(dev), skb);
+		l2tun_deliver(netdev_priv(dev), skb, 8);
 		dev_put(dev);
 		return NF_STOLEN;
 	}
