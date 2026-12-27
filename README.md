@@ -260,26 +260,16 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   are not yet implemented end-to-end.
 - **Captive portal and advanced client policy:** guest/captive portals, PPSK,
   dynamic role assignment, ACLs, QoS and per-client rate limits.
-- **WAN/uplink router functions:** the controller does not create uplink/WAN
-  interfaces, PPPoE/NAT, or default-route policy; those stay with the existing
-  wired router. Per-VLAN L3 routed interfaces, DHCPv4 server/relay, DHCPv6
-  relay and IPv6 RAs are supported on the controller. AP uplink interfaces are
-  likewise not provisioned; bootstrap assumes the wired side already reaches
-  the controllers.
 - **WIDS/WIPS and spectrum analysis:** not planned; rogue/evil-twin detection
   and dedicated spectrum monitoring add little at the target scale, and
   serving APs do not perform continuous off-channel scans. Probe/telemetry
   visibility covers the operational basics.
 - **Closed-loop TX-power tuning:** the RF planner produces reviewed plans;
-  autonomous, event-driven live TX-power tuning is not implemented.
+  autonomous, event-driven live TX-power tuning is not implemented, like when
+  an AP dies or upgrades, the neighbors increase TX power to cover the gaps.
 - **On-demand packet capture:** temporary, targeted capture for incident
   debugging is a to-do; continuous traffic mirroring is not planned.
-- **Traffic visibility:** DPI/application classification is intentionally out
-  of scope, as are NetFlow/IPFIX and SNMP export — flow accounting belongs to
-  the wired infrastructure that carries the traffic.
-- **Northbound automation API:** a complete external API, webhooks and
-  third-party integrations beyond the current admin API/CLI.
-- **Zero-touch provisioning and upgrades:** automated AP replacement/ZTP,
+- **Easier provisioning and upgrades:** automated AP replacement/ZTP,
   hitless single-AP upgrades and fleet-scale image rollout workflows; initial
   OpenWrt conversion and recovery remain manual/serial/TFTP work.
 - **Scale-out data plane:** VPP/DPDK or dedicated data-plane VMs for 40-80 Gbps
@@ -297,6 +287,8 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   (multi-site planning, pooled long-term retention, fleet-wide orchestration)
   is a possible future project — not designed, and deliberately kept out of
   the controller itself.
+- **Northbound automation API:** a complete external API, webhooks and
+  third-party integrations beyond the current admin API/CLI.
 - **Long-term external retention:** on-box ClickHouse retention is bounded by
   design; longer-term/archival retention is delegated to the existing
   syslog-TLS forwarder and the Prometheus `/metrics` endpoint feeding external
