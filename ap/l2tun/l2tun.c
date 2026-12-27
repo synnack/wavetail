@@ -32,6 +32,8 @@
 #include <linux/device.h>
 #include <linux/string.h>
 #include <linux/spinlock.h>
+#include <linux/slab.h>
+#include <linux/jiffies.h>
 #include <net/rtnetlink.h>
 #include <net/net_namespace.h>
 #include <net/checksum.h>
@@ -50,6 +52,11 @@
 #define L2TUN_MODE_VXLAN 2
 #define L2TUN_GRE_PROTO  htons(ETH_P_TEB)
 #define L2TUN_GRE_KEY    htons(0x2000)
+#define L2TUN_RAW_ETH_P  htons(0x88B5)
+#define L2TUN_RAW_HDR_LEN 10
+#define L2TUN_RAW_MAX_FRAME 16384
+#define L2TUN_RAW_SLOTS 16
+#define L2TUN_RAW_TIMEOUT (2 * HZ)
 
 enum l2tun_protection { L2TUN_PLAIN, L2TUN_IPSEC, L2TUN_WG };
 static const char *const protection_names[] = { "none", "ipsec", "wireguard" };
@@ -67,6 +74,16 @@ struct l2tun_peer {
 	u32 vni;
 };
 
+struct l2tun_raw_reasm {
+	u16 id;
+	u16 total;
+	u8 *data;
+	u8 *got;
+	unsigned int received;
+	unsigned long last;
+	bool used;
+};
+
 struct l2tun_priv {
 	spinlock_t lock;
 	struct net_device *dev;
@@ -75,6 +92,7 @@ struct l2tun_priv {
 	struct net_device *inject;
 	enum l2tun_protection protection;
 	struct l2tun_peer peer[2];
+	struct l2tun_raw_reasm reasm[L2TUN_RAW_SLOTS];
 	struct list_head list;
 };
 
@@ -576,6 +594,179 @@ static void l2tun_deliver_skb(struct net_device *dev, struct sk_buff *skb)
 	netif_receive_skb(skb);
 }
 
+static void l2tun_reasm_reset_locked(struct l2tun_raw_reasm *r)
+{
+	kfree(r->data);
+	kfree(r->got);
+	r->data = NULL;
+	r->got = NULL;
+	r->id = 0;
+	r->total = 0;
+	r->received = 0;
+	r->last = 0;
+	r->used = false;
+}
+
+static void l2tun_reasm_clear(struct l2tun_priv *priv)
+{
+	int i;
+
+	spin_lock_bh(&priv->lock);
+	for (i = 0; i < L2TUN_RAW_SLOTS; i++)
+		l2tun_reasm_reset_locked(&priv->reasm[i]);
+	spin_unlock_bh(&priv->lock);
+}
+
+static bool l2tun_raw_chunked(struct sk_buff *skb)
+{
+	struct ethhdr *eth;
+	const u8 *p;
+	u16 off, total;
+	unsigned int chunk_len;
+
+	if (unlikely(skb->len < ETH_HLEN + L2TUN_RAW_HDR_LEN ||
+		     !pskb_may_pull(skb, ETH_HLEN + L2TUN_RAW_HDR_LEN)))
+		return false;
+	eth = (struct ethhdr *)skb->data;
+	if (unlikely(eth->h_proto != L2TUN_RAW_ETH_P))
+		return false;
+	p = skb->data + ETH_HLEN;
+	if (likely(p[0] != 0x57 || p[1] != 0x43))
+		return false;
+	off = get_unaligned_be16(p + 6);
+	total = get_unaligned_be16(p + 8);
+	chunk_len = skb->len - ETH_HLEN - L2TUN_RAW_HDR_LEN;
+	return total && total <= L2TUN_RAW_MAX_FRAME &&
+	       off + chunk_len <= total && chunk_len;
+}
+
+/* Consume one downlink raw-split chunk. Returns a complete Ethernet frame
+ * once all bytes are present, otherwise NULL (chunk consumed). */
+static struct sk_buff *l2tun_reasm_push(struct l2tun_priv *priv,
+					struct sk_buff *skb,
+					struct net_device *inject)
+{
+	struct l2tun_raw_reasm *slot = NULL, *oldest = NULL;
+	struct ethhdr *eth;
+	const u8 *p;
+	u8 eth_copy[ETH_HLEN];
+	u16 id, off, total;
+	unsigned int chunk_len, need_got;
+	int i, copy_len;
+
+	if (!pskb_may_pull(skb, ETH_HLEN + L2TUN_RAW_HDR_LEN))
+		goto drop;
+	eth = (struct ethhdr *)skb->data;
+	memcpy(eth_copy, eth, ETH_HLEN);
+	p = skb->data + ETH_HLEN;
+	if (p[0] != 0x57 || p[1] != 0x43 || eth->h_proto != L2TUN_RAW_ETH_P)
+		goto drop;
+	id = get_unaligned_be16(p + 2);
+	off = get_unaligned_be16(p + 6);
+	total = get_unaligned_be16(p + 8);
+	chunk_len = skb->len - ETH_HLEN - L2TUN_RAW_HDR_LEN;
+	if (!total || total > L2TUN_RAW_MAX_FRAME || off + chunk_len > total ||
+	    !chunk_len)
+		goto drop;
+	need_got = (total + 7) / 8;
+	spin_lock_bh(&priv->lock);
+	for (i = 0; i < L2TUN_RAW_SLOTS; i++) {
+		struct l2tun_raw_reasm *r = &priv->reasm[i];
+
+		if (r->used && time_after(jiffies, r->last + L2TUN_RAW_TIMEOUT))
+			l2tun_reasm_reset_locked(r);
+		if (!r->used)
+			continue;
+		if (!oldest || time_after(oldest->last, r->last))
+			oldest = r;
+		if (r->id == id && r->total == total) {
+			slot = r;
+			if (off == 0) {
+				memset(r->got, 0, need_got);
+				r->received = 0;
+			}
+			break;
+		}
+	}
+	if (!slot) {
+		for (i = 0; i < L2TUN_RAW_SLOTS; i++) {
+			if (!priv->reasm[i].used) {
+				slot = &priv->reasm[i];
+				break;
+			}
+		}
+		if (!slot)
+			slot = oldest;
+		if (!slot)
+			goto unlock_drop;
+		if (slot->used)
+			l2tun_reasm_reset_locked(slot);
+		slot->data = kzalloc(total, GFP_ATOMIC);
+		slot->got = kzalloc(need_got, GFP_ATOMIC);
+		if (!slot->data || !slot->got) {
+			l2tun_reasm_reset_locked(slot);
+			goto unlock_drop;
+		}
+		slot->id = id;
+		slot->total = total;
+		slot->used = true;
+	}
+	if (slot->got) {
+		copy_len = skb_copy_bits(skb, ETH_HLEN + L2TUN_RAW_HDR_LEN,
+					 slot->data + off, chunk_len);
+		if (copy_len)
+			goto unlock_drop;
+		for (i = 0; i < (int)chunk_len; i++) {
+			unsigned int pos = off + i;
+			u8 bit = 1u << (pos & 7);
+
+			if (!(slot->got[pos >> 3] & bit)) {
+				slot->got[pos >> 3] |= bit;
+				slot->received++;
+			}
+		}
+		slot->last = jiffies;
+	}
+	if (slot->received == slot->total) {
+		u8 *data = slot->data;
+		u8 *got = slot->got;
+		u16 full_len = slot->total;
+		struct sk_buff *out;
+
+		slot->used = false;
+		slot->data = NULL;
+		slot->got = NULL;
+		slot->id = 0;
+		slot->total = 0;
+		slot->received = 0;
+		slot->last = 0;
+		spin_unlock_bh(&priv->lock);
+		out = netdev_alloc_skb(inject, ETH_HLEN + full_len + NET_IP_ALIGN);
+		if (out) {
+			u8 *dst = skb_put(out, ETH_HLEN + full_len);
+
+			memcpy(dst, eth_copy, ETH_HLEN);
+			memcpy(dst + ETH_HLEN, data, full_len);
+			out->dev = inject;
+			out->protocol = ((struct ethhdr *)dst)->h_proto;
+			skb_reset_mac_header(out);
+			skb_reset_network_header(out);
+		}
+		kfree(data);
+		kfree(got);
+		dev_kfree_skb_any(skb);
+		return out;
+	}
+	spin_unlock_bh(&priv->lock);
+	dev_kfree_skb_any(skb);
+	return NULL;
+unlock_drop:
+	spin_unlock_bh(&priv->lock);
+drop:
+	dev_kfree_skb_any(skb);
+	return NULL;
+}
+
 static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
 			  unsigned int frag_pull)
 {
@@ -666,6 +857,13 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
 	skb_scrub_packet(skb, false);
 
 	if (inject) {
+		if (unlikely(l2tun_raw_chunked(skb))) {
+			skb = l2tun_reasm_push(priv, skb, inject);
+			if (!skb) {
+				dev_put(inject);
+				return;
+			}
+		}
 		if (skb_is_gso(skb)) {
 			if (skb_linearize(skb)) {
 				dev_put(inject);
@@ -1150,6 +1348,7 @@ static int l2tun_newlink(struct net *src_net, struct net_device *dev,
 	priv->dev = dev;
 	spin_lock_init(&priv->lock);
 	INIT_LIST_HEAD(&priv->list);
+	memset(priv->reasm, 0, sizeof(priv->reasm));
 	ret = register_netdevice(dev);
 	if (ret)
 		return ret;
@@ -1176,6 +1375,7 @@ static void l2tun_dellink(struct net_device *dev, struct list_head *head)
 	mutex_unlock(&l2tun_devs_lock);
 	synchronize_rcu();
 	l2tun_clear_decap_locked(dev);
+	l2tun_reasm_clear(priv);
 	spin_lock_irqsave(&priv->lock, flags);
 	lower = priv->lower;
 	inject = priv->inject;

@@ -282,11 +282,16 @@ fn mt76_splitmac_chunks_large_raw_frames() {
     // A-MSDUs can exceed the mt7981 underlay maxmtu (2030); the AP RX hook
     // must chunk them over 0x88B5 instead of relying on IP fragmentation.
     let patch = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
-    // 1900 + 10-byte chunk header + 14-byte inner Ethernet + 20 IP + 4 GRE
-    // (+ ESP headroom) fits the mt7981 eth0 maxmtu of 2030.
-    assert!(patch.contains("WIFICTL_FRAG_SIZE\t1900"), "chunk size must be 1900");
+    assert!(patch.contains("WIFICTL_FRAG_SIZE_MAX\t1900"), "chunk size cap missing");
+    assert!(patch.contains("wifictl_frag_size"), "runtime chunk size parameter missing");
     assert!(patch.contains("WIFICTL_FRAG_HDR_LEN"), "chunk header missing");
     assert!(patch.contains("wifictl_frag_id"), "fragment id missing");
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    assert!(script.contains("raw_chunk_size()") && script.contains("wifictl_frag_size"),
+            "tunnel-setup must program the dynamic raw chunk size");
+    let l2tun = include_str!("../../ap/l2tun/l2tun.c");
+    assert!(l2tun.contains("l2tun_reasm_push") && l2tun.contains("L2TUN_RAW_SLOTS"),
+            "AP l2tun must reassemble controller downlink chunks");
 }
 
 #[test]

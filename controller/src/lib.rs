@@ -334,7 +334,14 @@ impl StateStore {
             if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
-            } else if matches!(&update.key, StateKey::UserField { field, .. } if field == "open_bss" || field == "vlan") {
+            } else if matches!(&update.key, StateKey::UserField { field, .. }
+                if field == "open_bss" || field == "vlan" || field == "raw_chunk_size")
+            {
+                self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            } else if matches!(&update.key, StateKey::UserField { client, field }
+                if client.starts_with("ap:")
+                    && (field == "fleet" || field == "endpoint" || field.starts_with("profile:")))
+            {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
             if client_relevant_key(&update.key) {

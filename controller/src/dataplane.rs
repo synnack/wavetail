@@ -400,12 +400,11 @@ pub(crate) fn log_err(shared: &Shared, msg: std::fmt::Arguments<'_>) {
     }
 }
 
-/// Maximum plaintext size for a downlink A-MSDU MPDU. The raw MPDU adds a
-/// 26-byte 802.11 header, 8-byte CCMP/GCMP header and 8/16-byte MIC, and the
-/// AP's underlay MTU (2030 on MT7981) must fit the gretap IP packet without
-/// fragmentation: 20 IP + 4 GRE + 14 Ethernet + 1900 raw <= 2030.
-const MAX_DOWNLINK_RAW: usize = 1900;
+/// Maximum plaintext size for a downlink A-MSDU MPDU. Larger raw MPDUs are
+/// split into WC chunks sized to the AP's underlay MTU and reassembled by the
+/// AP before raw 802.11 injection.
 pub(crate) const MAX_AMSDU_PLAIN: usize = 1800;
+static RAW_FRAG_ID: AtomicU16 = AtomicU16::new(1);
 
 pub(crate) fn amsdu_subframe_plain_len(eth: &[u8]) -> usize {
     if eth.len() < 14 {
@@ -555,14 +554,52 @@ fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
     });
 }
 
+#[inline]
+fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
+    shared: &Shared,
+    client: &[u8; 6],
+    aa: &[u8; 6],
+    raw: &[u8],
+    chunk_size: usize,
+    send: &mut F,
+) {
+    let chunk_size = chunk_size.clamp(1, splitmac::MAX_RAW_CHUNK);
+    if raw.len() <= chunk_size || raw.len() > splitmac::MAX_RAW_FRAME {
+        send_wire_for_client_with(shared, client, aa, raw, send);
+        return;
+    }
+    let id = RAW_FRAG_ID.fetch_add(1, Ordering::Relaxed);
+    let total = raw.len() as u16;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let end = (pos + chunk_size).min(raw.len());
+        let chunk = &raw[pos..end];
+        let mut wire = Vec::with_capacity(14 + splitmac::FRAG_HDR_LEN + chunk.len());
+        wire.extend_from_slice(&[0xff; 6]);
+        wire.extend_from_slice(aa);
+        wire.extend_from_slice(&WIFICTL_ETH_P.to_be_bytes());
+        wire.extend_from_slice(&splitmac::FRAG_MAGIC);
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.push(if end == raw.len() { 0 } else { 1 });
+        wire.push(0);
+        wire.extend_from_slice(&(pos as u16).to_be_bytes());
+        wire.extend_from_slice(&total.to_be_bytes());
+        wire.extend_from_slice(chunk);
+        send_prepared_wire_for_client_with(shared, client, &wire, send);
+        pos = end;
+    }
+}
+
+#[inline]
 fn send_wire_for_client(
     shared: &Shared,
     tx_fd: RawFd,
     client: &[u8; 6],
     aa: &[u8; 6],
     raw: &[u8],
+    chunk_size: usize,
 ) {
-    send_wire_for_client_with(shared, client, aa, raw, &mut |idx, wire| {
+    send_raw_chunks_for_client_with(shared, client, aa, raw, chunk_size, &mut |idx, wire| {
         send_wire(tx_fd, idx, wire)
     });
 }
@@ -591,7 +628,21 @@ pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
         ) {
             Ok(()) => {
                 octets_add(client, false, eth.len());
-                send_prepared_wire_for_client_with(shared, client, &wire, send)
+                let raw = &wire[14..];
+                if raw.len() <= crypto.raw_chunk_size as usize
+                    || raw.len() > splitmac::MAX_RAW_FRAME
+                {
+                    send_prepared_wire_for_client_with(shared, client, &wire, send)
+                } else {
+                    send_raw_chunks_for_client_with(
+                        shared,
+                        client,
+                        &crypto.aa,
+                        raw,
+                        crypto.raw_chunk_size as usize,
+                        send,
+                    )
+                }
             }
             Err(e) => log_err(shared, format_args!("downlink encrypt failed: {e}")),
         }
@@ -632,8 +683,10 @@ fn send_downlink_amsdu(
     let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
     let refs: Vec<&[u8]> = eths.iter().map(|e| e.as_slice()).collect();
     match splitmac::encrypt_downlink_amsdu_for_crypto(crypto, &refs, pn, sc, 0) {
-        Ok(raw) if raw.len() <= MAX_DOWNLINK_RAW => {
-            send_wire_for_client(shared, tx_fd, client, &crypto.aa, &raw)
+        Ok(raw) if raw.len() <= splitmac::MAX_RAW_FRAME => {
+            send_wire_for_client(
+                shared, tx_fd, client, &crypto.aa, &raw, crypto.raw_chunk_size as usize,
+            )
         }
         Ok(_) => {
             for eth in eths {
@@ -1426,6 +1479,51 @@ mod tests {
         let (_, pn_b) = b.next(splitmac::CryptoKind::Ccmp, &[0xaa; 16], 2_000);
         assert_eq!(pn_b, (2_000u64 << 8) + 1);
         assert!(pn_b > pn_a);
+    }
+
+    #[test]
+    fn downlink_large_raw_frames_are_chunked_for_ap_reassembly() {
+        let store = Arc::new(StateStore::new("chunk-downlink"));
+        let mut active = FastMap::default();
+        active.insert("gre-test".to_string(), 1);
+        let shared = Shared {
+            store,
+            client_ifaces: RwLock::new(FastMap::default()),
+            active_ifaces: Arc::new(RwLock::new(active)),
+            iface_gen: AtomicU64::new(0),
+            log_count: AtomicU64::new(0),
+            split_default_vlan: AtomicU16::new(102),
+        };
+        let client = [0x02u8, 0, 0, 0, 0, 0x51];
+        let now = crate::now_ms_coarse();
+        let tk = splitmac::TkEntry {
+            tk: [0x33; 16],
+            aa: [0x66; 6],
+            suite: "ccmp".into(),
+            tk_hex: String::new(),
+        };
+        let mut crypto = splitmac::ClientCrypto::from_tk_entry(&tk, now + 60_000);
+        crypto.raw_chunk_size = 64;
+        let eth = vec![0x44u8; 300];
+        let mut tx_state: FastMap<[u8; 6], ClientTx> = FastMap::default();
+        let mut wires = Vec::new();
+        send_downlink_single_with(
+            &shared,
+            &mut tx_state,
+            &client,
+            &crypto,
+            &eth,
+            now,
+            &mut |_idx, wire| wires.push(wire.to_vec()),
+        );
+        assert!(wires.len() > 1, "large raw MPDU must be chunked");
+        let mut reasm = splitmac::ChunkReassembler::new();
+        let mut full = None;
+        for wire in &wires {
+            assert_eq!(&wire[12..14], &splitmac::WIFICTL_ETH_P.to_be_bytes());
+            full = reasm.push(&wire[14..], now).unwrap();
+        }
+        assert!(full.unwrap().len() > 300);
     }
 
     #[test]

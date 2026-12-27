@@ -70,6 +70,11 @@ fn apply_crypto_snapshot(shared: &Shared, entries: &[CryptoEntry], known: &mut H
         } else {
             expire_key(&shared.store, &client, "vlan");
         }
+        shared.store.replace_local(
+            StateKey::UserField { client: client.clone(), field: "raw_chunk_size".into() },
+            serde_json::json!(e.raw_chunk_size),
+            Some(e.expires_at_ms),
+        );
         match e.kind.as_str() {
             "open" => {
                 expire_key(&shared.store, &client, "tk");
@@ -100,6 +105,7 @@ fn apply_crypto_snapshot(shared: &Shared, entries: &[CryptoEntry], known: &mut H
             expire_key(&shared.store, &client, "tk");
             expire_key(&shared.store, &client, "open_bss");
             expire_key(&shared.store, &client, "vlan");
+            expire_key(&shared.store, &client, "raw_chunk_size");
         }
     }
     *known = new_clients;
@@ -449,6 +455,7 @@ mod tests {
                 tk: "11".repeat(16),
                 aa: aa.clone(),
                 vlan: 0,
+                raw_chunk_size: 1900,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,
@@ -466,6 +473,7 @@ mod tests {
                 tk: String::new(),
                 aa: aa.clone(),
                 vlan: 0,
+                raw_chunk_size: 1900,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,

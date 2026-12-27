@@ -445,6 +445,29 @@ restore_brlan_mtu() {
 # /lib/modules until release, so they cannot autoload — tunnel-setup is the
 # reconcile point that wants them, so it loads them explicitly. Failure is
 # non-fatal: the caller falls back to the stock gretap/vxlan path.
+raw_chunk_size() {
+    local mtu="${2:-}" base prot chunk
+    [ -n "$mtu" ] || mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null) || mtu=2030
+    case "$mtu" in ''|*[!0-9]*) mtu=2030 ;; esac
+    case "${1:-}" in *:*) base=72 ;; *) base=52 ;; esac
+    prot=0
+    case "${PROTECTION:-none}" in
+        ipsec) prot=40 ;;
+        wireguard) if [ "$base" = 72 ]; then prot=80; else prot=60; fi ;;
+    esac
+    chunk=$((mtu - base - prot))
+    [ "$chunk" -gt 1900 ] && chunk=1900
+    [ "$chunk" -lt 256 ] && chunk=256
+    echo "$chunk"
+}
+
+set_mt76_frag_size() {
+    local chunk
+    [ -w /sys/module/mt76/parameters/wifictl_frag_size ] || return 0
+    chunk=$(raw_chunk_size "$1") || return 0
+    echo "$chunk" > /sys/module/mt76/parameters/wifictl_frag_size 2>/dev/null || true
+}
+
 l2tun_available() {
     [ -d /sys/module/l2tun ] || grep -q '^l2tun ' /proc/modules 2>/dev/null
 }
@@ -717,6 +740,8 @@ case "$1" in
             echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
             echo none > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+        [ -w /sys/module/mt76/parameters/wifictl_frag_size ] && \
+            echo 1900 > /sys/module/mt76/parameters/wifictl_frag_size 2>/dev/null || true
         failed=0
         for d in /sys/class/net/vxlan* /sys/class/net/gre[0-9]* /sys/class/net/l2tun*; do
             [ -e "$d" ] || continue
@@ -830,6 +855,7 @@ case "$1" in
                             echo none > /sys/module/mt7915e/parameters/wifictl_tunnel_iface 2>/dev/null || true
                         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
                             echo "l2tun${vid}" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+                        set_mt76_frag_size "$UNDERLAY_IP"
                     else
                         [ "$PROTECTION" = none ] || exit 1
                         ip link show "$dev" >/dev/null 2>&1 || \
@@ -845,6 +871,7 @@ case "$1" in
                         fi
                         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
                             echo "$dev" > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+                        set_mt76_frag_size "$UNDERLAY_IP"
                     fi
                     bridge vlan add dev br100 vid "$vid" self 2>/dev/null || true
                     if ip link show wifictl0 >/dev/null 2>&1; then
@@ -993,6 +1020,7 @@ case "$1" in
         fi
         [ -w /sys/module/mt76/parameters/wifictl_uplink_iface ] && \
             echo gre100 > /sys/module/mt76/parameters/wifictl_uplink_iface 2>/dev/null || true
+        set_mt76_frag_size "$UNDERLAY_IP"
         # Remove vxlan if present (mode switch)
         ip link del vxlan100 2>/dev/null
         disable_unknown_unicast_flood

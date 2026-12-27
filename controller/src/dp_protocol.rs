@@ -61,8 +61,12 @@ pub struct CryptoEntry {
     /// Effective per-client VLAN (0 = default split-MAC PVID).
     #[serde(default)]
     pub vlan: u16,
+    #[serde(default = "default_raw_chunk_size")]
+    pub raw_chunk_size: u16,
     pub expires_at_ms: u64,
 }
+
+fn default_raw_chunk_size() -> u16 { crate::splitmac::MAX_RAW_CHUNK as u16 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t")]

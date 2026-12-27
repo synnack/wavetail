@@ -5,8 +5,16 @@ sh -n ap/tunnel-setup.sh
 tmp=$(mktemp -d /tmp/opencode/wifictl-transport-test.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 sed -n '/^ipsec_config() {/,/^}/p' ap/tunnel-setup.sh > "$tmp/render"
+sed -n '/^raw_chunk_size() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
 . "$tmp/render"
 secrets=$tmp/secrets
+PROTECTION=none
+[ "$(raw_chunk_size 192.0.2.1 1492)" = 1440 ]
+PROTECTION=ipsec
+[ "$(raw_chunk_size 192.0.2.1 1492)" = 1400 ]
+PROTECTION=wireguard
+[ "$(raw_chunk_size 2001:db8::1 1492)" = 1340 ]
+PROTECTION=none
 detect_underlay_ip() {
     case "$1" in
         *:*) echo 2001:db8::1 ;;

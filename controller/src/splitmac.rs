@@ -16,6 +16,49 @@ pub const WIFICTL_ETH_P: u16 = 0x88B5;
 /// 8-byte header so each tunnel packet fits the AP underlay MTU.
 pub const FRAG_MAGIC: [u8; 2] = [0x57, 0x43]; // "WC"
 pub const FRAG_HDR_LEN: usize = 10;
+pub const MAX_RAW_CHUNK: usize = 1900;
+pub const MAX_RAW_FRAME: usize = 16384;
+
+/// Maximum raw 802.11 payload per 0x88B5 frame so the l2tun GRE packet fits
+/// the configured underlay MTU, including GRE/Ethernet/chunk headers and
+/// transport protection overhead. This formula must match tunnel-setup.sh.
+pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
+    let base = if outer_v6 { 40 + 8 + 14 + 10 } else { 20 + 8 + 14 + 10 };
+    let protection = if wireguard {
+        if outer_v6 { 80 } else { 60 }
+    } else if ipsec {
+        40
+    } else {
+        0
+    };
+    (mtu.saturating_sub(base + protection) as usize).clamp(256, MAX_RAW_CHUNK)
+}
+
+/// Split a raw 802.11 MPDU into WC-header chunks. Frames that fit pass through.
+pub fn chunk_raw_80211(raw: &[u8], chunk_size: usize, id: u16) -> Vec<Vec<u8>> {
+    let chunk_size = chunk_size.clamp(1, MAX_RAW_CHUNK);
+    if raw.len() <= chunk_size || raw.len() > MAX_RAW_FRAME {
+        return vec![raw.to_vec()];
+    }
+    let total = raw.len() as u16;
+    let mut out = Vec::with_capacity((raw.len() + chunk_size - 1) / chunk_size);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let end = (pos + chunk_size).min(raw.len());
+        let chunk = &raw[pos..end];
+        let mut frame = Vec::with_capacity(FRAG_HDR_LEN + chunk.len());
+        frame.extend_from_slice(&FRAG_MAGIC);
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.push(if end == raw.len() { 0 } else { 1 });
+        frame.push(0);
+        frame.extend_from_slice(&(pos as u16).to_be_bytes());
+        frame.extend_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(chunk);
+        out.push(frame);
+        pos = end;
+    }
+    out
+}
 
 pub fn is_chunked(payload: &[u8]) -> bool {
     payload.len() >= FRAG_HDR_LEN && payload[0..2] == FRAG_MAGIC
@@ -181,6 +224,8 @@ pub struct ClientCrypto {
     /// 0 means unknown (dataplane falls back to the split-MAC default PVID).
     pub vlan: u16,
     pub expires_at_ms: u64,
+    /// Maximum raw 802.11 chunk size for this client's AP underlay MTU.
+    pub raw_chunk_size: u16,
 }
 
 impl ClientCrypto {
@@ -195,6 +240,7 @@ impl ClientCrypto {
             aa: entry.aa,
             vlan: 0,
             expires_at_ms,
+            raw_chunk_size: MAX_RAW_CHUNK as u16,
         }
     }
 
@@ -205,6 +251,7 @@ impl ClientCrypto {
             aa: bssid,
             vlan: 0,
             expires_at_ms,
+            raw_chunk_size: MAX_RAW_CHUNK as u16,
         }
     }
 
@@ -265,9 +312,46 @@ pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool 
     !saw_profile
 }
 
+fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
+    // Worker shards mirror this field from the supervisor's crypto snapshot.
+    if let Some(v) = store
+        .get(
+            &StateKey::UserField { client: client.to_string(), field: "raw_chunk_size".into() },
+            at_ms,
+        )
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
+    {
+        return v.min(MAX_RAW_CHUNK as u64) as u16;
+    }
+    let Some(ap) = store
+        .get(
+            &StateKey::UserField { client: client.to_string(), field: "ap".into() },
+            at_ms,
+        )
+        .and_then(|v| v.as_str().map(str::to_owned))
+    else {
+        return MAX_RAW_CHUNK as u16;
+    };
+    let ap_key = format!("ap:{ap}");
+    let fleet = store
+        .get(&StateKey::UserField { client: ap_key.clone(), field: "fleet".into() }, at_ms)
+        .unwrap_or(serde_json::Value::Null);
+    let mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(2030) as u32;
+    let ipsec = fleet.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
+    let wireguard = fleet.get("ap_wireguard").and_then(|v| v.as_bool()).unwrap_or(false);
+    let outer_v6 = store
+        .get(&StateKey::UserField { client: ap_key, field: "endpoint".into() }, at_ms)
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()))
+        .map(|a| a.is_ipv6())
+        .unwrap_or(false);
+    raw_chunk_size(mtu, ipsec, wireguard, outer_v6) as u16
+}
+
 /// Load one client's dataplane crypto entry from state. Used only on a cache
 /// miss/invalidation, never on the per-packet hot path.
 pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Option<ClientCrypto> {
+    let raw_chunk_size = raw_chunk_for_client(store, client, at_ms);
     let vlan = store
         .get(
             &StateKey::UserField { client: client.to_string(), field: "vlan".into() },
@@ -281,6 +365,7 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
     if let Some(u) = store.get_update(&tk_key, at_ms) {
         if let Some(mut c) = parse_tk_update(&u.value, u.expires_at_ms.unwrap_or(u64::MAX)) {
             c.vlan = vlan;
+            c.raw_chunk_size = raw_chunk_size;
             return Some(c);
         }
     }
@@ -290,6 +375,7 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
         if let Some(open) = parse_open_value(&u.value) {
             let mut c = ClientCrypto::open(open.bssid, u.expires_at_ms.unwrap_or(u64::MAX));
             c.vlan = vlan;
+            c.raw_chunk_size = raw_chunk_size;
             return Some(c);
         }
     }
@@ -337,6 +423,7 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
         if let Some(v) = vlans.get(mac) {
             c.vlan = *v;
         }
+        c.raw_chunk_size = raw_chunk_for_client(store, &mac_str(mac), at_ms);
     }
     out.into_iter().collect()
 }
@@ -1105,6 +1192,54 @@ mod tests {
         assert_eq!(&frames[0][12..14], &[0x08, 0x00]);
         assert_eq!(&frames[0][14..], b"one");
         assert_eq!(&frames[1][14..], b"two");
+    }
+
+    #[test]
+    fn dynamic_chunk_size_covers_remote_underlay_and_reassembles() {
+        assert_eq!(raw_chunk_size(1492, false, false, false), 1440);
+        assert_eq!(raw_chunk_size(1492, false, false, true), 1420);
+        assert_eq!(raw_chunk_size(1492, true, false, false), 1400);
+        assert_eq!(raw_chunk_size(1492, false, true, false), 1380);
+        assert_eq!(raw_chunk_size(1492, false, true, true), 1340);
+        assert_eq!(raw_chunk_size(2030, false, false, false), 1900);
+
+        let inline = vec![0x88u8; 1900];
+        assert_eq!(chunk_raw_80211(&inline, 1900, 1), vec![inline.clone()]);
+        let full: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let chunks = chunk_raw_80211(&full, 1340, 77);
+        assert_eq!(chunks.len(), 4);
+        let mut r = ChunkReassembler::new();
+        let mut done = None;
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert!(is_chunked(chunk));
+            done = r.push(chunk, i as u64 + 1).unwrap();
+        }
+        assert_eq!(done.unwrap(), full);
+    }
+
+    #[test]
+    fn client_crypto_uses_ap_underlay_chunk_size() {
+        let store = StateStore::new("chunk-client");
+        let client = "02:00:00:00:00:21";
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: client.into(), field: "ap".into() },
+            serde_json::json!("ap1"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("192.0.2.1"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"mtu": 1492, "ap_ipsec": false, "ap_wireguard": false}),
+            None,
+        );
+        crate::ptk::store_tk(&store, client, "6e:63:f8:51:d9:52", "s", true, &[1; 16], &[2; 16], "ccmp");
+        let c = load_client_crypto(&store, client, now).unwrap();
+        assert_eq!(c.raw_chunk_size, 1440);
     }
 
     #[test]

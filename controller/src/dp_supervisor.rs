@@ -39,6 +39,7 @@ fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
         tk: crate::dp_protocol::hex_encode(&c.tk),
         aa: splitmac::mac_str(&c.aa),
         vlan: c.vlan,
+        raw_chunk_size: c.raw_chunk_size,
         expires_at_ms: c.expires_at_ms,
     }
 }
