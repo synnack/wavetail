@@ -84,8 +84,9 @@ Two parts:
   recovery remain manual/serial/TFTP; the `provision-ap` playbook step is
   documented but not built.
 - **On-demand packet capture**: not built.
-- **Captive portal / PPSK / dynamic VLAN / per-client rate limits**: not
-  built.
+- **Captive portal / PPSK / dynamic roles / per-client rate limits**: not
+  built. RADIUS dynamic VLAN assignment (`Tunnel-Private-Group-ID`) is
+  implemented for enterprise SSIDs with a declared VLAN allowlist.
 - **Closed-loop TX-power tuning**: planner produces reviewed plans only.
 - **6 GHz / Wi-Fi 6E/7**: no AP target selected; nothing validated.
 - **Safe client-forwarding path via the registry port**: registry is

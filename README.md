@@ -88,6 +88,10 @@ automatically on GitHub.
   health and event reporting over mTLS.
 - Per-profile forwarding modes: local breakout, plain GRE, split-MAC GRE and
   VXLAN, including per-VLAN tunnel devices and controller/AP overlay routing.
+- Dynamic VLAN assignment from RADIUS RFC 2868 `Tunnel-Private-Group-ID`:
+  enterprise-only, restricted to the declared `vlans {}` allowlist, with
+  AP-authenticated hostapd dynamic VLANs and controller-keyed per-client VLAN
+  steering in the split-MAC dataplane. Dynamic roles/ACLs remain future work.
 - Controller-keyed BSS support: the controller terminates the 4-way handshake
   and key delivery, with patched hostapd/mt76 support for keyed BSSes.
 - Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
@@ -200,7 +204,7 @@ shipped. Third-party notices are collected in the `NOTICE` file.
   Response, MLO/EHT link management and validated 6 GHz regulatory behaviour
   are not yet implemented end-to-end.
 - **Captive portal and advanced client policy:** guest/captive portals, PPSK,
-  dynamic VLAN/role assignment, ACLs, QoS and per-client rate limits.
+  dynamic role assignment, ACLs, QoS and per-client rate limits.
   Hotspot 2.0 / Passpoint (ANQP,
   interworking) is out of scope; the one
   802.11u behaviour we rely on — DGAF-style multicast restriction so clients
