@@ -111,6 +111,18 @@ eq(fmtVlan(null, {}), "-");
 eq(fmtVlan("none", {}), "none");
 console.log("fmtVlan tests OK");
 '
+echo "== UI locate note formatter =="
+node -e '
+const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
+const m = src.match(/function locateNoteText\(fix\)[\s\S]*?\n\}/);
+if (!m) throw new Error("locateNoteText missing");
+eval(m[0]);
+const eq = (a,b) => { if (a!==b) throw new Error(a+" != "+b); };
+eq(locateNoteText(null), "");
+eq(locateNoteText({mac:"02:00:00:00:00:01", floor:"1", radius_m:2.34}), "Located client 02:00:00:00:00:01 on floor 1 (±2.3 m)");
+if (!src.includes("locateFocusFloor")) throw new Error("locateFocusFloor routing missing");
+console.log("locateNoteText tests OK");
+'
 echo "== UI chart gap-splitting (pathWithGaps) =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

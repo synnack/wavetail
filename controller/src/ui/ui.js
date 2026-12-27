@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null, vlanNames = {};
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
 let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
+let locateFocusFloor = null;
 let activeStaBlacklisted = false;
 let csrfToken = '', currentUser = null;
 
@@ -148,6 +149,7 @@ async function applyRoute() {
   if (tab === 'floorplan') {
     const want = currentHashFloor();
     if (want) currentFloor = want; // restored before loadFloorData picks
+    else if (locateFocusFloor) { currentFloor = locateFocusFloor; locateFocusFloor = null; }
   }
   showTab(tab);
   if (tab === 'clients') $('sta-detail').classList.add('hidden');
@@ -242,6 +244,17 @@ function fmtVlan(v, names) {
   if (key === 'none') return key;
   const n = (names || vlanNames || {})[key];
   return n ? n + ' (' + key + ')' : key;
+}
+
+function locateNoteText(fix) {
+  if (!fix) return '';
+  return 'Located client ' + (fix.mac || 'client') + ' on floor ' + fix.floor +
+    ' (±' + Number(fix.radius_m || 0).toFixed(1) + ' m)';
+}
+
+function updateLocateNote() {
+  const el = $('fp-locate-note');
+  if (el) el.textContent = locateNoteText(locateFix);
 }
 
 function donut(el, data) {
@@ -1623,6 +1636,7 @@ function refreshRfApOptions() {
   if (current && names.includes(current)) sel.value = current;
 }
 function drawFloor(fp) {
+  updateLocateNote();
   const c = $('fp-canvas'), ctx = c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
   drawFloor.current = fp || null;
@@ -2077,6 +2091,9 @@ async function unblacklistMac(mac) {
 }
 async function locateSta() {
   if (!activeSta) return;
+  locateFix = null;
+  locateFocusFloor = null;
+  updateLocateNote();
   try {
     await api('/v1/ui/locate/' + encodeURIComponent(activeSta), {method:'POST', body:'{}'});
     status('locating ' + activeSta + ' — beacon-table request sent, waiting for reports…');
@@ -2089,9 +2106,12 @@ async function locateStaPoll() {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
     if (r.fix && r.fix.floor) {
       locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m };
+      locateFocusFloor = r.fix.floor;
+      updateLocateNote();
       status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m — open Floorplan to see it');
       const fp = floors.find(f=>f.floor===r.fix.floor);
       if (fp && currentFloor === r.fix.floor) drawFloor(fp);
+      else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }
     } else {
       status('locating… ' + (r.observed || 0) + ' recent beacon observations');
       setTimeout(locateStaPoll, 3000);
