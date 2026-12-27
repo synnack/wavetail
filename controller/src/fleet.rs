@@ -60,8 +60,8 @@ pub struct RoutedInterfaceConfig {
     pub subnet_ipv6: Option<String>,
     /// None = auto (enabled when the matching subnet is configured).
     pub dhcp: Option<bool>,
-    /// External relays DHCP to the wired network; managed serves leases from
-    /// the controller itself.
+    /// External proxies DHCP to a server on the wired segment; managed serves
+    /// leases from the controller itself.
     pub dhcp_mode: Option<DhcpMode>,
     /// RFC 8925 IPv6-Only Preferred option value in seconds.
     pub ipv6_only_preferred: Option<u32>,

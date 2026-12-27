@@ -400,7 +400,7 @@ fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
 fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
     match prop {
         "dhcp-mode" => match opt {
-            "external" => "Relay DHCP to the wired network",
+            "external" => "Forward DHCP to an external server on the wired segment",
             "managed" => "Serve DHCP leases from the controller state",
             _ => "DHCP mode",
         },
@@ -824,7 +824,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "subnet-ipv4" => "Routed interface IPv4 subnet CIDR",
             "subnet-ipv6" => "Routed interface IPv6 subnet CIDR",
             "dhcp" => "Enable/disable DHCPv4 service on the routed interface",
-            "dhcp-mode" => "DHCP mode: external relay or managed controller leases",
+            "dhcp-mode" => "DHCP mode: external wired-segment proxy or managed controller leases",
             "ipv6-only-preferred" => "RFC 8925 IPv6-Only Preferred option seconds",
             "router-advertisements" => "Enable/disable IPv6 router advertisements with DNS/RDNSS on the routed interface",
             "subnet" => "Legacy per-device VLAN subnet CIDR",
