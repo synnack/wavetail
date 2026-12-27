@@ -432,6 +432,44 @@ fn fake_router_dhcpv4_proxy_success_and_failures() {
 }
 
 #[test]
+fn managed_dhcp_answers_tunnel_client_without_wired_relay() {
+    let store = Arc::new(StateStore::new("controller0"));
+    set_store_base(&store, &["controller0", "controller1"]);
+    set_pair(&store, "ap1", &["controller0", "controller1"]);
+    let mac = mac_bytes("02:00:00:00:00:01");
+    set_client(&store, "02:00:00:00:00:01", "ap1", 100);
+    store.set_local(
+        StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+        serde_json::json!({
+            "routed_interface": {
+                "dhcp": true,
+                "dhcp_mode": "managed",
+                "subnet_ipv4": "10.0.100.0/24",
+                "subnet_ipv6": null,
+                "ipv6_only_preferred": null,
+                "router_advertisements": false,
+                "name_servers": ["10.0.0.53"]
+            }
+        }),
+        None,
+    );
+    let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
+    let discover = dhcpv4_frame(1, 1, mac, 0x51515151);
+    let caps = sim.client("tun100", 100, &discover);
+    let reply = one(&caps, "tun100");
+    assert!(caps.iter().all(|(iface, _)| iface == "tun100"), "managed DHCP must not relay to wired: {caps:?}");
+    assert_eq!(&reply[0..6], &mac);
+    let msg = crate::ha::parse_dhcpv4(&reply).expect("managed reply parses");
+    assert_eq!(msg.msg_type, Some(2));
+    assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
+    let stored = store.get(
+        &StateKey::UserField { client: "dhcp4:100".into(), field: "10.0.100.5".into() },
+        sim.now,
+    ).expect("managed offer recorded in replicated state");
+    assert_eq!(stored["mac"], "02:00:00:00:00:01");
+}
+
+#[test]
 fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

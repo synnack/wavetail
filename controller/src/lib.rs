@@ -30,6 +30,7 @@ pub mod issues;
 
 pub mod locate;
 pub mod mcp;
+pub mod managed_dhcp;
 pub mod mdns;
 pub mod metrics;
 pub mod neighbor;
@@ -174,6 +175,8 @@ pub struct StateStore {
     /// Index of AP-scoped fields (profiles/bss maps/PMKSA lists) so key
     /// lookups on the roaming fast path do not scan all client state.
     ap_entries: DashMap<StateKey, StoredValue>,
+    /// Index of managed DHCPv4 leases (client "dhcp4:<vlan>").
+    dhcp_entries: DashMap<StateKey, StoredValue>,
     /// Index of PMK records for client-only fallback lookup at fleet scale.
     pmk_entries: DashMap<StateKey, StoredValue>,
 }
@@ -192,6 +195,7 @@ impl StateStore {
             crypto_mutation_seq: AtomicU64::new(0),
             client_entries: DashMap::new(),
             ap_entries: DashMap::new(),
+            dhcp_entries: DashMap::new(),
             pmk_entries: DashMap::new(),
         }
     }
@@ -288,6 +292,16 @@ impl StateStore {
             if let StateKey::UserField { client, .. } = &update.key {
                 if client.starts_with("ap:") {
                     self.ap_entries.insert(
+                        update.key.clone(),
+                        StoredValue {
+                            value: update.value.clone(),
+                            version: update.version.clone(),
+                            expires_at_ms: update.expires_at_ms,
+                        },
+                    );
+                }
+                if client.starts_with("dhcp4:") {
+                    self.dhcp_entries.insert(
                         update.key.clone(),
                         StoredValue {
                             value: update.value.clone(),
@@ -446,6 +460,23 @@ impl StateStore {
         out
     }
 
+    /// Snapshot managed DHCPv4 lease records only.
+    pub fn dhcp_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
+        let mut out = Vec::new();
+        for entry in self.dhcp_entries.iter() {
+            if let Some(exp) = entry.expires_at_ms {
+                if exp <= at_ms { continue; }
+            }
+            out.push(StateUpdate {
+                key: entry.key().clone(),
+                value: entry.value.clone(),
+                version: entry.version.clone(),
+                expires_at_ms: entry.expires_at_ms,
+            });
+        }
+        out
+    }
+
     /// Return and remove expired entries. Called periodically by the controller.
     pub fn expire(&self, at_ms: u64) -> usize {
         let keys: Vec<StateKey> = self
@@ -457,6 +488,7 @@ impl StateStore {
         for k in &keys {
             self.map.remove(k);
             self.ap_entries.remove(k);
+            self.dhcp_entries.remove(k);
             self.pmk_entries.remove(k);
             if client_relevant_key(k) {
                 self.client_entries.remove(k);

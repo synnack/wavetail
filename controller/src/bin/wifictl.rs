@@ -120,7 +120,7 @@ const RADIO_PROFILE_PROPS: &[&str] = &[
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
 ];
 const VLAN_PROPS: &[&str] = &["vni", "controller-port", "routed-interface"];
-const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "router-advertisements", "name-server"];
+const ROUTED_INTERFACE_PROPS: &[&str] = &["subnet-ipv4", "subnet-ipv6", "dhcp", "dhcp-mode", "ipv6-only-preferred", "router-advertisements", "name-server"];
 const GROUP_PROPS: &[&str] = &["site", "country", "ap-ipsec", "ap-wireguard", "mtu", "uci", "radio"];
 const AP_PROPS: &[&str] = &[
     "site", "country", "ap-ipsec", "ap-wireguard", "mtu", "floor", "position", "height", "facing",
@@ -384,6 +384,7 @@ fn is_bool_prop(prop: &str) -> bool {
 fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
     match prop {
         "tunnel-mode" => TUNNEL_MODES.to_vec(),
+        "dhcp-mode" => vec!["external", "managed"],
         "encryption" => ENCRYPTION_MODES.to_vec(),
         "role" => {
             if root == "api-key" { API_KEY_ROLES.to_vec() } else { UI_ROLES.to_vec() }
@@ -398,6 +399,11 @@ fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
 
 fn value_description(_root: &str, prop: &str, opt: &str) -> &'static str {
     match prop {
+        "dhcp-mode" => match opt {
+            "external" => "Relay DHCP to the wired network",
+            "managed" => "Serve DHCP leases from the controller state",
+            _ => "DHCP mode",
+        },
         "tunnel-mode" => match opt {
             "gre-raw-crypted" => "Raw 802.11 frames encrypted by the client; all crypto on controllers, APs need not be trusted",
             "gre-decrypted" => "GRE tunnel; plaintext unless ap-ipsec or ap-wireguard is enabled",
@@ -814,10 +820,12 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "vni" => "EVPN/VXLAN VNI",
             "tagged" => "Legacy tagged VLAN flag",
             "controller-port" => "Controller physical port bridged to this VLAN: <ifname> tagged|untagged",
-            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, router-advertisements, name-server)",
+            "routed-interface" => "Controller routed interface (subnet-ipv4, subnet-ipv6, dhcp, dhcp-mode, ipv6-only-preferred, router-advertisements, name-server)",
             "subnet-ipv4" => "Routed interface IPv4 subnet CIDR",
             "subnet-ipv6" => "Routed interface IPv6 subnet CIDR",
             "dhcp" => "Enable/disable DHCPv4 service on the routed interface",
+            "dhcp-mode" => "DHCP mode: external relay or managed controller leases",
+            "ipv6-only-preferred" => "RFC 8925 IPv6-Only Preferred option seconds",
             "router-advertisements" => "Enable/disable IPv6 router advertisements with DNS/RDNSS on the routed interface",
             "subnet" => "Legacy per-device VLAN subnet CIDR",
             "ap-ipsec" => "Enable/disable IPsec transport for the AP",
@@ -2747,6 +2755,11 @@ ap "ap1" {
         }
         let (line, _) = complete_line("set vlan 100 routed-interface dhcp d", &ctx);
         assert_eq!(line, "set vlan 100 routed-interface dhcp disable ");
+        let (line, cands) = complete_line("set vlan 100 routed-interface dhcp-mode ", &ctx);
+        assert_eq!(line, "set vlan 100 routed-interface dhcp-mode ");
+        assert_eq!(cands, vec!["external".to_string(), "managed".to_string()]);
+        let (line, _) = complete_line("set vlan 100 routed-interface dhcp-mode m", &ctx);
+        assert_eq!(line, "set vlan 100 routed-interface dhcp-mode managed ");
         let (line, _) = complete_line("set ssid-profile p encryption wpa", &ctx);
         assert_eq!(line, "set ssid-profile p encryption wpa");
         let h = help_text("set ssid-profile p encryption", &ctx);

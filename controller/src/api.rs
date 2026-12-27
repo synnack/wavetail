@@ -2199,7 +2199,10 @@ async fn route_config(
             };
             if req.check_only {
                 match cfg.check_candidate() {
-                    Ok(_) => response("200 OK", &serde_json::json!({"ok": true, "check": "passed"})),
+                    Ok(_) => {
+                        let warnings = cfg.candidate_warnings();
+                        response("200 OK", &serde_json::json!({"ok": true, "check": "passed", "warnings": warnings}))
+                    }
                     Err(e) => error_response("400 Bad Request", e),
                 }
             } else {

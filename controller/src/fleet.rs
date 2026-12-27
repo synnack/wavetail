@@ -30,6 +30,28 @@ pub struct ControllerPortBinding {
     pub tagged: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DhcpMode {
+    External,
+    Managed,
+}
+
+impl DhcpMode {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "external" => Some(Self::External),
+            "managed" => Some(Self::Managed),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Managed => "managed",
+        }
+    }
+}
+
 /// Controller-side routed interface for a VLAN. Subnet .1 / ::1 is the
 /// virtual gateway; controller internal addresses start at .2.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +60,11 @@ pub struct RoutedInterfaceConfig {
     pub subnet_ipv6: Option<String>,
     /// None = auto (enabled when the matching subnet is configured).
     pub dhcp: Option<bool>,
+    /// External relays DHCP to the wired network; managed serves leases from
+    /// the controller itself.
+    pub dhcp_mode: Option<DhcpMode>,
+    /// RFC 8925 IPv6-Only Preferred option value in seconds.
+    pub ipv6_only_preferred: Option<u32>,
     /// None = auto (enabled when the matching subnet is configured).
     pub router_advertisements: Option<bool>,
     /// Overrides site name-servers when present.
@@ -45,11 +72,30 @@ pub struct RoutedInterfaceConfig {
 }
 
 impl RoutedInterfaceConfig {
+    pub fn dhcp_mode(&self) -> DhcpMode {
+        self.dhcp_mode.unwrap_or(DhcpMode::External)
+    }
     pub fn dhcp_enabled(&self) -> bool {
-        self.dhcp.unwrap_or(self.subnet_ipv4.is_some())
+        self.dhcp.unwrap_or(
+            self.subnet_ipv4.is_some()
+                || (self.dhcp_mode() == DhcpMode::Managed && self.subnet_ipv6.is_some()),
+        )
     }
     pub fn router_advertisements_enabled(&self) -> bool {
         self.router_advertisements.unwrap_or(self.subnet_ipv6.is_some())
+    }
+    pub fn v6_only_preferred_seconds(&self) -> Option<u32> {
+        if let Some(secs) = self.ipv6_only_preferred {
+            return Some(secs);
+        }
+        if self.dhcp_mode() == DhcpMode::Managed
+            && self.subnet_ipv4.is_none()
+            && self.subnet_ipv6.is_some()
+        {
+            Some(1800)
+        } else {
+            None
+        }
     }
 }
 
@@ -1034,6 +1080,8 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
     let mut subnet_ipv4 = None;
     let mut subnet_ipv6 = None;
     let mut dhcp = None;
+    let mut dhcp_mode = None;
+    let mut ipv6_only_preferred = None;
     let mut router_advertisements = None;
     let mut name_servers = Vec::new();
     if let Some(children) = node.children() {
@@ -1046,6 +1094,13 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
                     subnet_ipv6 = Some(node_arg_string(child, 0).ok_or("routed-interface: subnet-ipv6 requires CIDR")?);
                 }
                 "dhcp" => dhcp = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: dhcp requires enable/disable")?),
+                "dhcp-mode" => {
+                    let mode = node_arg_string(child, 0).ok_or("routed-interface: dhcp-mode requires external or managed")?;
+                    dhcp_mode = Some(DhcpMode::from_str(&mode).ok_or_else(|| format!("routed-interface: unknown dhcp-mode '{mode}' (expected external or managed)"))?);
+                }
+                "ipv6-only-preferred" => {
+                    ipv6_only_preferred = Some(node_arg_u32(child, 0)?.ok_or("routed-interface: ipv6-only-preferred requires seconds")?);
+                }
                 "router-advertisements" | "ra" => router_advertisements = Some(node_arg_bool(child, 0)?.ok_or("routed-interface: router-advertisements requires enable/disable")?),
                 "name-server" => {
                     name_servers.push(node_arg_string(child, 0).ok_or("routed-interface: name-server requires an address")?);
@@ -1058,6 +1113,8 @@ fn parse_routed_interface(node: &KdlNode) -> Result<RoutedInterfaceConfig, Strin
         subnet_ipv4,
         subnet_ipv6,
         dhcp,
+        dhcp_mode,
+        ipv6_only_preferred,
         router_advertisements,
         name_servers: if name_servers.is_empty() { None } else { Some(name_servers) },
     })
@@ -1878,6 +1935,12 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
                 push_stmt_opt_str(&mut rc, "subnet-ipv4", &ri.subnet_ipv4);
                 push_stmt_opt_str(&mut rc, "subnet-ipv6", &ri.subnet_ipv6);
                 if let Some(v) = ri.dhcp { push_stmt_bool(&mut rc, "dhcp", v); }
+                if let Some(mode) = ri.dhcp_mode {
+                    push_stmt_str(&mut rc, "dhcp-mode", mode.as_str());
+                }
+                if let Some(secs) = ri.ipv6_only_preferred {
+                    push_stmt(&mut rc, "ipv6-only-preferred", KdlValue::from(secs as i128));
+                }
                 if let Some(v) = ri.router_advertisements { push_stmt_bool(&mut rc, "router-advertisements", v); }
                 if let Some(ns) = &ri.name_servers {
                     for s in ns { push_stmt_str(&mut rc, "name-server", s); }
@@ -2217,6 +2280,17 @@ fn effective_ap_settings(
 /// not touch the canonical active-config record; callers (config manager) own
 /// that. Hardware facts still come from `ap_info` in the store.
 pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, String> {
+    {
+        let now = crate::now_ms();
+        let controllers: Vec<String> = store.get(
+            &StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            now,
+        ).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        for warning in crate::managed_dhcp::fleet_warnings(fleet, controllers.len().max(1)) {
+            eprintln!("fleet warning: {warning}");
+        }
+    }
+
     // Compute deterministic AP -> controller-pair assignment when the
     // controller topology is known. Each AP gets at most two tunnels,
     // balanced across up to 10 controllers.
@@ -2270,6 +2344,8 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 "subnet_ipv4": ri.subnet_ipv4,
                 "subnet_ipv6": ri.subnet_ipv6,
                 "dhcp": ri.dhcp_enabled(),
+                "dhcp_mode": ri.dhcp_mode().as_str(),
+                "ipv6_only_preferred": ri.v6_only_preferred_seconds(),
                 "router_advertisements": ri.router_advertisements_enabled(),
                 "name_servers": effective_ns,
             })
@@ -3688,6 +3764,7 @@ ap "a1" {
         assert_eq!(v100["vni"], 5000, "VNI must come from fleet.toml, not VLAN id");
         assert_eq!(v100["routed_interface"]["subnet_ipv4"], "10.0.100.0/24");
         assert_eq!(v100["routed_interface"]["dhcp"], true);
+        assert_eq!(v100["routed_interface"]["dhcp_mode"], "external");
 
         let gre5 = store
             .get(

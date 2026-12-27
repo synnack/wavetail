@@ -386,6 +386,8 @@ struct RoutedInterfaceDesired {
     subnet_ipv4: Option<String>,
     subnet_ipv6: Option<String>,
     dhcp: bool,
+    dhcp_mode: String,
+    ipv6_only_preferred: Option<u32>,
     router_advertisements: bool,
     name_servers: Vec<String>,
 }
@@ -532,6 +534,8 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
         let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
         let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
         let dhcp = ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false);
+        let dhcp_mode = ri.get("dhcp_mode").and_then(|v| v.as_str()).unwrap_or("external").to_string();
+        let ipv6_only_preferred = ri.get("ipv6_only_preferred").and_then(|v| v.as_u64()).map(|v| v as u32);
         let router_advertisements = ri.get("router_advertisements")
             .or_else(|| ri.get("ra"))
             .and_then(|v| v.as_bool()).unwrap_or(false);
@@ -539,7 +543,10 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
-        out.push(RoutedInterfaceDesired { vid, subnet_ipv4, subnet_ipv6, dhcp, router_advertisements, name_servers });
+        out.push(RoutedInterfaceDesired {
+            vid, subnet_ipv4, subnet_ipv6, dhcp, dhcp_mode, ipv6_only_preferred,
+            router_advertisements, name_servers,
+        });
     }
     out.sort_by_key(|r| r.vid);
     out
@@ -591,12 +598,14 @@ fn dhcp_pool_start(controllers: usize) -> u32 {
 
 fn routed_runtime_line(ri: &RoutedInterfaceDesired) -> String {
     format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {}",
         ri.vid,
         ri.subnet_ipv4.as_deref().unwrap_or("-"),
         ri.subnet_ipv6.as_deref().unwrap_or("-"),
         if ri.dhcp { 1 } else { 0 },
         if ri.router_advertisements { 1 } else { 0 },
+        ri.dhcp_mode,
+        ri.ipv6_only_preferred.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
         if ri.name_servers.is_empty() { "-".to_string() } else { ri.name_servers.join(",") },
     )
 }
@@ -644,7 +653,7 @@ fn render_dhcpd_conf(interfaces: &[RoutedInterfaceDesired], controllers: usize) 
     let mut out = String::from("authoritative;\ndefault-lease-time 600;\nmax-lease-time 7200;\n");
     let pool_start = dhcp_pool_start(controllers);
     for ri in interfaces {
-        if !ri.dhcp { continue; }
+        if !ri.dhcp || ri.dhcp_mode == "managed" { continue; }
         let Some(subnet) = &ri.subnet_ipv4 else { continue };
         let Some((network, prefix)) = parse_ipv4_cidr(subnet) else { continue };
         if prefix < 2 || prefix > 30 { continue; }
@@ -659,14 +668,18 @@ fn render_dhcpd_conf(interfaces: &[RoutedInterfaceDesired], controllers: usize) 
         if ns.is_empty() { continue; }
         let gateway = Ipv4Addr::from(network.saturating_add(1));
         let netmask = Ipv4Addr::from(mask);
+        let v6_only = ri.ipv6_only_preferred
+            .map(|secs| format!("  option v6-only-preferred {secs};\n"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "subnet {} netmask {} {{\n  range {} {};\n  option routers {};\n  option domain-name-servers {};\n}}\n",
+            "subnet {} netmask {} {{\n  range {} {};\n  option routers {};\n  option domain-name-servers {};\n{}}}\n",
             Ipv4Addr::from(network),
             netmask,
             Ipv4Addr::from(pool_start),
             Ipv4Addr::from(pool_end),
             gateway,
             ns.join(", "),
+            v6_only,
         ));
     }
     out
@@ -947,7 +960,7 @@ fn reconcile_routed_interfaces(
                 let internal = Ipv4Addr::from(network.saturating_add(internal_off));
                 run_cmd(&format!("ip addr replace {gateway}/{prefix} dev {vif}"));
                 run_cmd(&format!("ip addr replace {internal}/{prefix} dev {vif}"));
-                if ri.dhcp { dhcp_ifaces.push(vif.clone()); }
+                if ri.dhcp && ri.dhcp_mode != "managed" { dhcp_ifaces.push(vif.clone()); }
             }
         }
         if let Some(subnet) = &ri.subnet_ipv6 {
@@ -1674,6 +1687,8 @@ mod tests {
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
+            dhcp_mode: "external".into(),
+            ipv6_only_preferred: None,
             router_advertisements: true,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
@@ -1695,11 +1710,40 @@ mod tests {
             subnet_ipv4: Some("10.0.101.0/24".into()),
             subnet_ipv6: Some("2001:db8:101::/64".into()),
             dhcp: false,
+            dhcp_mode: "external".into(),
+            ipv6_only_preferred: None,
             router_advertisements: false,
             name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
         };
         assert!(!render_dhcpd_conf(&[disabled.clone()], 2).contains("10.0.101"));
         assert!(render_radvd_conf(&[disabled]).trim().is_empty());
+    }
+
+    #[test]
+    fn routed_interface_managed_mode_skips_external_dhcp_and_renders_option_108() {
+        let managed = RoutedInterfaceDesired {
+            vid: 100,
+            subnet_ipv4: Some("10.0.100.0/24".into()),
+            subnet_ipv6: Some("2001:db8:100::/64".into()),
+            dhcp: true,
+            dhcp_mode: "managed".into(),
+            ipv6_only_preferred: Some(1800),
+            router_advertisements: true,
+            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
+        };
+        assert!(!render_dhcpd_conf(&[managed], 2).contains("10.0.100"));
+        let external = RoutedInterfaceDesired {
+            vid: 101,
+            subnet_ipv4: Some("10.0.101.0/24".into()),
+            subnet_ipv6: Some("2001:db8:101::/64".into()),
+            dhcp: true,
+            dhcp_mode: "external".into(),
+            ipv6_only_preferred: Some(1800),
+            router_advertisements: true,
+            name_servers: vec!["10.0.0.53".into(), "2001:db8::53".into()],
+        };
+        let conf = render_dhcpd_conf(&[external], 2);
+        assert!(conf.contains("option v6-only-preferred 1800;"), "{conf}");
     }
 
     #[test]
@@ -1714,6 +1758,8 @@ mod tests {
             subnet_ipv4: Some("10.0.100.0/24".into()),
             subnet_ipv6: Some("2001:db8:100::/64".into()),
             dhcp: true,
+            dhcp_mode: "external".into(),
+            ipv6_only_preferred: None,
             router_advertisements: true,
             name_servers: vec!["10.0.0.53".into()],
         });

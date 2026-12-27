@@ -387,6 +387,8 @@ pub(crate) struct ProxyShared {
     pub(crate) store: Option<Arc<StateStore>>,
     /// Untagged PVID of the split-MAC TAP; 0 disables VLAN tagging (legacy).
     pub(crate) split_default_vlan: u16,
+    /// Managed DHCPv4 lease state for routed interfaces.
+    pub(crate) managed_dhcp: crate::managed_dhcp::ManagedDhcp,
 }
 
 impl ProxyShared {
@@ -400,6 +402,7 @@ impl ProxyShared {
             captured: None,
             store,
             split_default_vlan: crate::dataplane::read_split_default_vlan(),
+            managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
         }
     }
     pub(crate) fn new_sim(wired_by_vlan: HashMap<u16, String>) -> Self {
@@ -412,6 +415,7 @@ impl ProxyShared {
             captured: Some(Mutex::new(Vec::new())),
             store: None,
             split_default_vlan: 0,
+            managed_dhcp: crate::managed_dhcp::ManagedDhcp::new(),
         }
     }
     pub(crate) fn send_to_iface(&self, iface: &str, frame: &[u8]) {
@@ -1187,6 +1191,50 @@ pub(crate) fn handle_tunnel_frame(
                         relay_frame = insert_dhcpv4_option82(&clean, &circuit, &bssid);
                     }
                 }
+                let managed_store = shared.lock().unwrap().store.clone();
+                if let Some(store) = managed_store {
+                    let outcome = {
+                        let mut sh = shared.lock().unwrap();
+                        sh.managed_dhcp.handle_request(&store, vlan, &clean, iface_mac(iface), now)
+                    };
+                    match outcome {
+                        crate::managed_dhcp::ManagedOutcome::NotManaged => {}
+                        crate::managed_dhcp::ManagedOutcome::Consumed => return,
+                        crate::managed_dhcp::ManagedOutcome::Reply(reply) => {
+                            if let Some(rmsg) = ha::parse_dhcpv4(&reply) {
+                                let mac_s = format!(
+                                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                    rmsg.client_mac[0], rmsg.client_mac[1], rmsg.client_mac[2],
+                                    rmsg.client_mac[3], rmsg.client_mac[4], rmsg.client_mac[5]
+                                );
+                                let reply_store = shared.lock().unwrap().store.clone();
+                                if let Some(store) = reply_store {
+                                    match rmsg.msg_type {
+                                        Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
+                                        Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
+                                        Some(5) => {
+                                            crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
+                                            if rmsg.yiaddr != [0, 0, 0, 0] {
+                                                let ip = std::net::Ipv4Addr::new(
+                                                    rmsg.yiaddr[0], rmsg.yiaddr[1], rmsg.yiaddr[2], rmsg.yiaddr[3],
+                                                );
+                                                let expires = Some(now.saturating_add(3_600_000));
+                                                crate::bindings::record_client_addr(
+                                                    &store, &mac_s, "ipv4", &ip.to_string(), expires,
+                                                );
+                                                crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            shared.lock().unwrap().send_to_client_iface(iface, vlan, &reply);
+                            crate::metrics::proxy_dhcpv4_relayed();
+                            return;
+                        }
+                    }
+                }
                 let wired = shared.lock().unwrap().wired_by_vlan.get(&vlan).cloned();
                 if let Some(wired) = wired {
                     {
@@ -1596,6 +1644,11 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
             engine.lock().unwrap().sync_from_store(&store);
             last_seq = seq;
             emit_ownership_announcements(&engine, &shared);
+        }
+        {
+            let now = crate::now_ms();
+            let mut sh = shared.lock().unwrap();
+            sh.managed_dhcp.sync_periodic(&store, now);
         }
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {
