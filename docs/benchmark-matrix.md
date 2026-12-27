@@ -52,3 +52,31 @@ local-breakout: clients on VLAN 5 via DHCP, target controller-A underlay; tunnel
 - 2G DOWN is radio-limited (~35–55 Mbit/s) in all modes.
 - These runs had flow offloading disabled (firewall removed on the AP: flow_offloading=0,
   flow_offloading_hw=0).
+
+## l2tun fast path (u6plus-01 ↔ controller0)
+
+Same platform and method: four DHCP STAs (cudy-00/cudy-01 on 2g/5g), all four
+simultaneously, iperf3 `-t 10 -O 2 -P 4` per STA, UP = STA→controller0, DOWN =
+controller0→STA (`-R`), rates in Mbit/s (`sum_received`). Target controller0;
+IPsec off (plain underlay); `wifictl-controller` on controller0/controller1 and
+`l2tun.ko` from this tree.
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| local-breakout (reference) | 174 | 266 | 161 | 237 | **838** | 92.7 | 343 | 49.8 | 339 | **824.5** |
+| vxlan | 128.9 | 183.0 | 92.0 | 209.9 | **613.8** | 64.3 | 194.3 | 43.5 | 188.1 | **490.2** |
+| greplain (gre-decrypted) | 115.5 | 221.5 | 117.0 | 165.5 | **619.4** | 73.3 | 226.6 | 47.6 | 184.0 | **531.5** |
+| gre (gre-raw-crypted / split-MAC) | 139.8 | 300.6 | 136.9 | 226.7 | **804.0** | 105.6 | 325.4 | 53.2 | 334.3 | **818.4** |
+
+- These l2tun rows are IPsec off (plain VXLAN/GRE). The ESP rows above show the
+  IPsec cost; the fast path removes stock bridge/vxlan/gretap overhead but does
+  not change ESP crypto cost.
+- `gre` split-MAC is the controller-keyed raw path (controller owns PTK/CCMP,
+  AP injects raw 802.11); `greplain` and `vxlan` use AP hostapd/mac80211 crypto.
+- Measured after fixing: l2tun decap splits outer UDP GRO fraglist (VXLAN) and
+  segments inner TCP/GRE GSO without delivering oversized frames; controller
+  raw downlink only targets split-MAC BSS clients (normal hostapd clients have
+  their own AP PN space, so sending controller-encrypted copies caused CCMP PN
+  replay drops).
+- 2G DOWN remains radio-limited; run-to-run variance on this shared lab radio
+  was ~10–20%, especially on 2G.
