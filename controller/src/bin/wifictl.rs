@@ -1649,19 +1649,24 @@ fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
             }
         }
     }
-    if let Some(models) = f
-        .and_then(|v| v.get("mdns"))
-        .and_then(|v| v.get("models"))
-        .and_then(|v| v.as_array())
-        .filter(|a| !a.is_empty())
-    {
-        let m = models
-            .iter()
-            .filter_map(|x| x.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if !m.is_empty() {
-            lines.push(("mdns models".into(), m));
+    if let Some(mdns) = f.and_then(|v| v.get("mdns")) {
+        for (label, key) in [
+            ("mdns models", "models"),
+            ("mdns instances", "instances"),
+            ("mdns services", "services"),
+            ("mdns hostnames", "hostnames"),
+            ("mdns txt", "txt"),
+        ] {
+            if let Some(arr) = mdns.get(key).and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                let joined = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !joined.is_empty() {
+                    lines.push((label.into(), joined));
+                }
+            }
         }
     }
     lines
@@ -3402,7 +3407,13 @@ ap "ap1" {
             "blacklisted": false,
             "fingerprints": {
                 "dhcpv4": {"option55": [1, 3, 6], "vendor_class": "android-dhcp-14"},
-                "mdns": {"models": ["iPhone15,2"]}
+                "mdns": {
+                    "models": ["iPhone15,2"],
+                    "instances": ["Alice iPhone"],
+                    "services": ["_companion-link._tcp"],
+                    "hostnames": ["alice.local"],
+                    "txt": ["model=iPhone15,2"]
+                }
             }
         });
         let d = render_user_detail(&u, 10_000);
@@ -3430,6 +3441,10 @@ ap "ap1" {
         assert!(d.contains("rs to ra"), "{d}");
         assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 opt55", "1,3,6")), "{d}");
         assert!(d.contains(&format!("    {:<16} {}", "mdns models", "iPhone15,2")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "mdns instances", "Alice iPhone")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "mdns services", "_companion-link._tcp")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "mdns hostnames", "alice.local")), "{d}");
+        assert!(d.contains(&format!("    {:<16} {}", "mdns txt", "model=iPhone15,2")), "{d}");
         // Minimal row renders dashes, no timings/fingerprint/timeline
         // sections and no vendor lines.
         let bare = render_user_detail(&serde_json::json!({ "mac": "02:00:00:00:00:22" }), 10_000);

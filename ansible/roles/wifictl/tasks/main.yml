@@ -43,10 +43,12 @@
       git -C "$repo" sparse-checkout init --no-cone
       git -C "$repo" sparse-checkout set \
         '/Combinations/json/dhcp_combinations.json' \
+        '/Combinations/satori_device_map.json' \
         '/Satori_Fingerprints/json/dhcp.json' \
         '/Satori_Fingerprints/json/dhcpv6.json' \
         '/AppleDB/json/devices.json' \
-        '/DHCPv6_Enterprise/json/dhcp6_enterprise.json'
+        '/DHCPv6_Enterprise/json/dhcp6_enterprise.json' \
+        '/Devices/csv/device.csv'
       git -C "$repo" checkout -q main
   args:
     creates: /var/lib/wifictl/huginn-muninn/Combinations/json/dhcp_combinations.json

@@ -1420,6 +1420,10 @@ pub(crate) fn handle_wired_frame(
             let mut src_mac = [0u8; 6];
             src_mac.copy_from_slice(&clean[6..12]);
             if let Some(store) = shared.lock().unwrap().store.clone() {
+                let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+                crate::fingerprint::record_mac(&store, src_mac);
+                crate::fingerprint::record_mdns(&store, &mac_s, &clean);
                 crate::mdns::record_frame(&store, vlan, &clean, None, None, now);
             }
             let services = crate::mdns::services_in_frame(&clean);

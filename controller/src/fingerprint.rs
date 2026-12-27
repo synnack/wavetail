@@ -357,6 +357,13 @@ fn is_hostname(name: &str) -> bool {
     lower.ends_with(".local") && !lower.split('.').any(|l| l.starts_with('_'))
 }
 
+fn mdns_instance(name: &str) -> Option<String> {
+    if !name.contains("._") { return None; }
+    let first = name.split('.').next()?.trim();
+    if first.is_empty() || first.starts_with('_') { return None; }
+    Some(first.to_string())
+}
+
 fn merge_array_field(obj: &mut Map<String, Value>, key: &str, vals: &[String], cap: usize) {
     let mut out: Vec<String> = obj
         .get(key)
@@ -383,6 +390,7 @@ pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
     let mut off = 12usize;
     let mut services: Vec<String> = Vec::new();
     let mut hostnames: Vec<String> = Vec::new();
+    let mut instances: Vec<String> = Vec::new();
     let mut models: Vec<String> = Vec::new();
     let mut txt_values: Vec<String> = Vec::new();
     for _ in 0..qd {
@@ -406,6 +414,7 @@ pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
             12 => {
                 if let Some((target, _)) = read_dns_name(payload, off) {
                     if let Some(s) = canonical_service(&target) { services.push(s); }
+                    if let Some(inst) = mdns_instance(&target) { instances.push(inst); }
                     if is_hostname(&target) { hostnames.push(target); }
                 }
                 if let Some(s) = canonical_service(&name) { services.push(s); }
@@ -414,8 +423,10 @@ pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
                 if let Some((target, _)) = read_dns_name(payload, off + 6) {
                     if is_hostname(&target) { hostnames.push(target); }
                 }
+                if let Some(inst) = mdns_instance(&name) { instances.push(inst); }
             }
             16 => {
+                if let Some(inst) = mdns_instance(&name) { instances.push(inst); }
                 let mut p = 0usize;
                 while p < rdata.len() {
                     let l = rdata[p] as usize;
@@ -441,13 +452,16 @@ pub fn record_mdns(store: &StateStore, mac: &str, frame: &[u8]) {
         }
         off += rdlen;
     }
-    if services.is_empty() && hostnames.is_empty() && models.is_empty() && txt_values.is_empty() {
+    if services.is_empty() && hostnames.is_empty() && instances.is_empty()
+        && models.is_empty() && txt_values.is_empty()
+    {
         return;
     }
     let now = now_ms();
     let mut obj = load_obj(store, mac, "mdns_fingerprint", now);
     merge_array_field(&mut obj, "services", &services, 16);
     merge_array_field(&mut obj, "hostnames", &hostnames, 4);
+    merge_array_field(&mut obj, "instances", &instances, 4);
     merge_array_field(&mut obj, "models", &models, 4);
     merge_array_field(&mut obj, "txt", &txt_values, 8);
     store_obj(store, mac, "mdns_fingerprint", obj);
@@ -529,6 +543,19 @@ struct ComboEntry {
     device_vendor: String,
     #[serde(default)]
     dhcp_option55: String,
+    #[serde(default)]
+    device_id: Option<u32>,
+    #[serde(default)]
+    device_match: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeviceProfile {
+    name: String,
+    parent_id: Option<u32>,
+    mobile: bool,
+    tablet: bool,
+    simplified_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -568,6 +595,55 @@ pub struct HuginnDb {
     combos: HashMap<Vec<u8>, Vec<ComboEntry>>,
     apple: HashMap<String, AppleDevice>,
     enterprises: HashMap<u32, String>,
+    devices: HashMap<u32, DeviceProfile>,
+    device_names: Vec<(String, u32)>,
+    satori_device_map: HashMap<String, u32>,
+}
+
+fn norm_name(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn load_devices_csv(text: &str) -> HashMap<u32, DeviceProfile> {
+    let mut devices = HashMap::new();
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else { return devices };
+    let cols = split_csv_fields(header);
+    let find = |name: &str| cols.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let Some(id_i) = find("id") else { return devices };
+    let Some(name_i) = find("name") else { return devices };
+    let parent_i = find("parent_id");
+    let mobile_i = find("mobile");
+    let tablet_i = find("tablet");
+    let simp_i = find("simplified_name");
+    for line in lines {
+        if line.trim().is_empty() { continue; }
+        let f = split_csv_fields(line);
+        let Some(id) = f.get(id_i).and_then(|s| s.trim().parse::<u32>().ok()) else { continue };
+        let Some(name) = f.get(name_i).map(|s| s.trim().to_string()) else { continue };
+        if name.is_empty() { continue; }
+        let parent_id = parent_i
+            .and_then(|i| f.get(i))
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let flag = |i: Option<usize>| -> bool {
+            i.and_then(|i| f.get(i))
+                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        };
+        let simplified_name = simp_i
+            .and_then(|i| f.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| norm_name(&name));
+        devices.insert(id, DeviceProfile {
+            name,
+            parent_id,
+            mobile: flag(mobile_i),
+            tablet: flag(tablet_i),
+            simplified_name,
+        });
+    }
+    devices
 }
 
 fn parse_opt_u8(s: &str) -> Option<Vec<u8>> {
@@ -710,8 +786,165 @@ impl HuginnDb {
                 }
             }
         }
+        if let Some(text) = read("Devices/csv/device.csv") {
+            db.devices = load_devices_csv(&text);
+            db.device_names = db.devices.iter()
+                .map(|(id, p)| (p.simplified_name.clone(), *id))
+                .filter(|(n, _)| !n.is_empty())
+                .collect();
+            db.device_names.sort();
+        }
+        if let Some(text) = read("Combinations/satori_device_map.json") {
+            if let Ok(v) = serde_json::from_str::<HashMap<String, u32>>(&text) {
+                db.satori_device_map = v;
+            }
+        }
         db.build_indexes();
         db
+    }
+}
+
+impl HuginnDb {
+    fn device_chain(&self, id: u32) -> Vec<&DeviceProfile> {
+        let mut out = Vec::new();
+        let mut cur = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(id) = cur {
+            if !seen.insert(id) || out.len() >= 32 { break; }
+            let Some(p) = self.devices.get(&id) else { break };
+            out.push(p);
+            cur = p.parent_id;
+        }
+        out
+    }
+
+    fn os_profile_name(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        ["linux", "windows", "mac os", "macos", "ios", "android", "openwrt", "freebsd",
+         "openbsd", "netbsd", "solaris", "sunos", "haiku", "tizen", "chrome os", "busybox"]
+            .iter().any(|k| n.contains(k))
+    }
+
+    fn profile_os(&self, id: u32) -> Option<String> {
+        let chain = self.device_chain(id);
+        let root = chain.iter().rposition(|p| Self::os_profile_name(&p.name))?;
+        let chosen = if root > 0 { chain[root - 1] } else { chain[root] };
+        Some(chosen.name.clone())
+    }
+
+    fn profile_type(&self, id: u32) -> Option<&'static str> {
+        let chain = self.device_chain(id);
+        if chain.iter().any(|p| p.tablet) { return Some("tablet"); }
+        if chain.iter().any(|p| p.mobile) { return Some("phone"); }
+        for p in &chain {
+            if let Some(t) = classify_type_text(&p.name) { return Some(t); }
+        }
+        self.profile_os(id).and_then(|os| classify_type_text(&os))
+    }
+
+    fn prefix_device_ids(&self, token: &str, limit: usize) -> Vec<u32> {
+        let start = self.device_names.partition_point(|(n, _)| n.as_str() < token);
+        let mut ids = Vec::new();
+        for (n, id) in &self.device_names[start..] {
+            if !n.starts_with(token) { break; }
+            ids.push(*id);
+            if ids.len() >= limit { break; }
+        }
+        ids
+    }
+
+    fn resolve_entry_device(&self, entry: &SatoriEntry, option55: &[u8]) -> Option<u32> {
+        let mut scored: HashMap<u32, u32> = HashMap::new();
+        if let Some(id) = self.satori_device_map.get(&entry.name) {
+            if self.devices.contains_key(id) {
+                *scored.entry(*id).or_default() += 3;
+            }
+        }
+        if let Some(combos) = self.combos.get(option55) {
+            for c in combos {
+                if c.satori_name.eq_ignore_ascii_case(&entry.name) {
+                    if let Some(id) = c.device_id {
+                        if self.devices.contains_key(&id) {
+                            let boost = match c.device_match.as_deref() {
+                                Some("exact-name") => 3,
+                                Some("os-name") => 2,
+                                _ => 1,
+                            };
+                            *scored.entry(id).or_default() += boost;
+                        }
+                    }
+                }
+            }
+        }
+        let tokens = entry_tokens(entry);
+        for (tok, weight) in &tokens {
+            for id in self.prefix_device_ids(tok, 32) {
+                *scored.entry(id).or_default() += *weight;
+                if self.devices.get(&id).map(|p| {
+                    p.simplified_name == *tok || p.simplified_name == format!("{}os", tok)
+                }).unwrap_or(false) {
+                    *scored.entry(id).or_default() += *weight;
+                }
+            }
+        }
+        let mut best: Option<(u32, (u32, u8, u32))> = None;
+        for (id, mut score) in scored {
+            if !self.devices.contains_key(&id) { continue; }
+            let chain = self.device_chain(id);
+            for (tok, weight) in &tokens {
+                if chain.iter().any(|p| norm_name(&p.name).contains(tok)) {
+                    score = score.saturating_add(*weight);
+                }
+            }
+            let os_bonus = u8::from(self.profile_os(id).is_some());
+            let rank = (score, os_bonus, chain.len() as u32);
+            if best.map(|(_, br)| rank > br).unwrap_or(true) {
+                best = Some((id, rank));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    fn resolve_dhcp_peers(
+        &self,
+        pattern: &str,
+        option55: &[u8],
+        option_order: &[u8],
+        msg_type: Option<u8>,
+    ) -> Vec<usize> {
+        let mut peers = Vec::new();
+        for (idx, entry) in self.dhcp.iter().enumerate() {
+            let mut vendor_hit = false;
+            let mut has_opt_test = false;
+            let mut opt_match = false;
+            for t in &entry.tests {
+                if t.ipttl.is_some() { continue; }
+                if !t.dhcptype.is_empty() && !dhcptype_matches(&t.dhcptype, msg_type) { continue; }
+                if let Some(vcpat) = t.dhcpvendorcode.as_deref() {
+                    if vcpat.trim().to_ascii_lowercase().contains(pattern) {
+                        vendor_hit = true;
+                    }
+                }
+                let partial = t.matchtype.eq_ignore_ascii_case("partial");
+                if let Some(fp) = t.dhcpoption55.as_deref().and_then(parse_opt_u8) {
+                    has_opt_test = true;
+                    if !option55.is_empty()
+                        && (if partial { option55.starts_with(&fp) } else { option55 == fp.as_slice() })
+                    {
+                        opt_match = true;
+                    }
+                } else if let Some(opts) = t.dhcpoptions.as_deref().and_then(parse_opt_u8) {
+                    has_opt_test = true;
+                    if !option_order.is_empty() && option_order == opts.as_slice() {
+                        opt_match = true;
+                    }
+                }
+            }
+            if vendor_hit && (!has_opt_test || opt_match) {
+                peers.push(idx);
+            }
+        }
+        peers
     }
 }
 
@@ -757,11 +990,12 @@ fn dhcpv6type_matches(name: &str, msg_type: Option<u8>) -> bool {
     want == mt
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SatoriMatch {
     idx: usize,
     score: u32,
     vendor_rank: u8,
+    vendor_partial_pattern: Option<String>,
     ambiguous: bool,
 }
 
@@ -801,48 +1035,63 @@ fn match_satori_dhcp(
     let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
     for idx in candidates {
         let entry = &db.dhcp[idx];
-        let mut score = 0u32;
-        let mut matched_tests = 0u32;
-        let mut specificity = 0u32;
+        let mut opt55_score = 0u32;
+        let mut opt55_spec = 0u32;
+        let mut opts_score = 0u32;
+        let mut opts_spec = 0u32;
+        let mut vendor_score = 0u32;
+        let mut vendor_spec = 0u32;
         let mut vendor_rank = 0u8;
         let mut vendor_tests = 0u32;
         let mut vendor_matched = false;
+        let mut vendor_partial_pattern: Option<String> = None;
         for t in &entry.tests {
             if t.ipttl.is_some() { continue; }
             if !t.dhcptype.is_empty() && !dhcptype_matches(&t.dhcptype, msg_type) { continue; }
             let partial = t.matchtype.eq_ignore_ascii_case("partial");
-            let mut ok = false;
+            let weight = t.weight.parse::<u32>().unwrap_or(0);
             if let Some(fp) = t.dhcpoption55.as_deref().and_then(parse_opt_u8) {
-                if !option55.is_empty() {
-                    ok = if partial { option55.starts_with(&fp) } else { option55 == fp.as_slice() };
-                    if ok { specificity = specificity.saturating_add(if partial { 1 } else { 2 }); }
+                if !option55.is_empty()
+                    && (if partial { option55.starts_with(&fp) } else { option55 == fp.as_slice() })
+                {
+                    opt55_score = opt55_score.max(weight);
+                    opt55_spec = opt55_spec.max(if partial { 1 } else { 2 });
                 }
             } else if let Some(opts) = t.dhcpoptions.as_deref().and_then(parse_opt_u8) {
-                ok = !option_order.is_empty() && option_order == opts.as_slice();
-                if ok { specificity = specificity.saturating_add(1); }
+                if !option_order.is_empty() && option_order == opts.as_slice() {
+                    opts_score = opts_score.max(weight);
+                    opts_spec = opts_spec.max(1);
+                }
             } else if let Some(vcpat) = t.dhcpvendorcode.as_deref() {
                 vendor_tests = vendor_tests.saturating_add(1);
                 if let Some(vc) = &vc_norm {
                     let pat = vcpat.trim().to_ascii_lowercase();
                     if !pat.is_empty() {
-                        ok = if partial { vc.contains(&pat) } else { *vc == pat };
+                        let ok = if partial { vc.contains(&pat) } else { *vc == pat };
                         if ok {
                             vendor_matched = true;
+                            vendor_score = vendor_score.max(weight);
                             vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
-                            specificity = specificity.saturating_add(if partial { 3 } else { 4 });
+                            vendor_spec = vendor_spec.max(if partial { 3 } else { 4 });
+                            if partial && vendor_partial_pattern.as_ref()
+                                .map(|p| pat.len() > p.len()).unwrap_or(true)
+                            {
+                                vendor_partial_pattern = Some(pat);
+                            }
                         }
                     }
                 }
             }
-            if ok {
-                matched_tests = matched_tests.saturating_add(1);
-                score = score.saturating_add(t.weight.parse::<u32>().unwrap_or(0));
-            }
         }
-        if matched_tests == 0 || score == 0 { continue; }
+        let score = opt55_score.saturating_add(opts_score).saturating_add(vendor_score);
+        let specificity = opt55_spec.saturating_add(opts_spec).saturating_add(vendor_spec);
+        let matched_categories = u32::from(opt55_score > 0)
+            .saturating_add(u32::from(opts_score > 0))
+            .saturating_add(u32::from(vendor_score > 0));
+        if matched_categories == 0 || score == 0 { continue; }
         let vendor_conflict = vc_norm.is_some() && vendor_tests > 0 && !vendor_matched;
-        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_tests, specificity);
-        let cand = SatoriMatch { idx, score, vendor_rank, ambiguous: false };
+        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_categories, specificity);
+        let cand = SatoriMatch { idx, score, vendor_rank, vendor_partial_pattern, ambiguous: false };
         match &mut best {
             None => best = Some((cand, rank)),
             Some((bm, brank)) => {
@@ -886,45 +1135,60 @@ fn match_satori_dhcpv6(
     let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
     for idx in candidates {
         let entry = &db.dhcpv6[idx];
-        let mut score = 0u32;
-        let mut matched_tests = 0u32;
-        let mut specificity = 0u32;
+        let mut oro_score = 0u32;
+        let mut oro_spec = 0u32;
+        let mut opts_score = 0u32;
+        let mut opts_spec = 0u32;
+        let mut vendor_score = 0u32;
+        let mut vendor_spec = 0u32;
         let mut vendor_rank = 0u8;
         let mut vendor_tests = 0u32;
         let mut vendor_matched = false;
+        let mut vendor_partial_pattern: Option<String> = None;
         for t in &entry.tests {
             if !t.dhcpv6type.is_empty() && !dhcpv6type_matches(&t.dhcpv6type, msg_type) { continue; }
             let partial = t.matchtype.eq_ignore_ascii_case("partial");
-            let mut ok = false;
+            let weight = t.weight.parse::<u32>().unwrap_or(0);
             if let Some(fp) = t.dhcpv6optionrequest.as_deref().and_then(parse_opt_u16) {
-                ok = !oro.is_empty() && oro == fp.as_slice();
-                if ok { specificity = specificity.saturating_add(2); }
+                if !oro.is_empty() && oro == fp.as_slice() {
+                    oro_score = oro_score.max(weight);
+                    oro_spec = oro_spec.max(2);
+                }
             } else if let Some(opts) = t.dhcpv6options.as_deref().and_then(parse_opt_u16) {
-                ok = !option_order.is_empty() && option_order == opts.as_slice();
-                if ok { specificity = specificity.saturating_add(1); }
+                if !option_order.is_empty() && option_order == opts.as_slice() {
+                    opts_score = opts_score.max(weight);
+                    opts_spec = opts_spec.max(1);
+                }
             } else if let Some(vcpat) = t.dhcpv6vendorcode.as_deref() {
                 vendor_tests = vendor_tests.saturating_add(1);
                 if let Some(vc) = &vc_norm {
                     let pat = vcpat.trim().to_ascii_lowercase();
                     if !pat.is_empty() {
-                        ok = if partial { vc.contains(&pat) } else { *vc == pat };
+                        let ok = if partial { vc.contains(&pat) } else { *vc == pat };
                         if ok {
                             vendor_matched = true;
+                            vendor_score = vendor_score.max(weight);
                             vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
-                            specificity = specificity.saturating_add(if partial { 3 } else { 4 });
+                            vendor_spec = vendor_spec.max(if partial { 3 } else { 4 });
+                            if partial && vendor_partial_pattern.as_ref()
+                                .map(|p| pat.len() > p.len()).unwrap_or(true)
+                            {
+                                vendor_partial_pattern = Some(pat);
+                            }
                         }
                     }
                 }
             }
-            if ok {
-                matched_tests = matched_tests.saturating_add(1);
-                score = score.saturating_add(t.weight.parse::<u32>().unwrap_or(0));
-            }
         }
-        if matched_tests == 0 || score == 0 { continue; }
+        let score = oro_score.saturating_add(opts_score).saturating_add(vendor_score);
+        let specificity = oro_spec.saturating_add(opts_spec).saturating_add(vendor_spec);
+        let matched_categories = u32::from(oro_score > 0)
+            .saturating_add(u32::from(opts_score > 0))
+            .saturating_add(u32::from(vendor_score > 0));
+        if matched_categories == 0 || score == 0 { continue; }
         let vendor_conflict = vc_norm.is_some() && vendor_tests > 0 && !vendor_matched;
-        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_tests, specificity);
-        let cand = SatoriMatch { idx, score, vendor_rank, ambiguous: false };
+        let rank = (vendor_rank, u8::from(!vendor_conflict), score, matched_categories, specificity);
+        let cand = SatoriMatch { idx, score, vendor_rank, vendor_partial_pattern, ambiguous: false };
         match &mut best {
             None => best = Some((cand, rank)),
             Some((bm, brank)) => {
@@ -938,6 +1202,115 @@ fn match_satori_dhcpv6(
         }
     }
     best.map(|(m, _)| m)
+}
+
+fn entry_tokens(entry: &SatoriEntry) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut add = |s: &str, weight: u32| {
+        for tok in s.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.len() < 4 { continue; }
+            if let Some(existing) = out.iter_mut().find(|(t, _)| t == tok) {
+                existing.1 = existing.1.max(weight);
+            } else {
+                out.push((tok.to_string(), weight));
+            }
+        }
+    };
+    add(&entry.name, 3);
+    add(&entry.device_type, 2);
+    add(&entry.device_vendor, 2);
+    add(&entry.os_name, 1);
+    add(&entry.os_class, 1);
+    out
+}
+
+fn os_family(label: &str) -> Option<&'static str> {
+    let l = label.to_ascii_lowercase();
+    if l.contains("linux") || l.contains("openwrt") || l.contains("busybox") {
+        Some("linux")
+    } else if l.contains("windows") {
+        Some("windows")
+    } else if l.contains("mac os") || l.contains("macos") {
+        Some("macos")
+    } else if l.contains("ios") || l.contains("iphone") || l.contains("ipad") {
+        Some("ios")
+    } else if l.contains("android") {
+        Some("android")
+    } else if l.contains("bsd") || l.contains("unix") {
+        Some("unix")
+    } else {
+        None
+    }
+}
+
+struct Consensus {
+    os: String,
+    ty: &'static str,
+    vendor: Option<String>,
+    conflicts: Vec<(&'static str, String)>,
+    evidence: Vec<String>,
+}
+
+fn satori_consensus(db: &HuginnDb, peers: &[usize], option55: &[u8]) -> Option<Consensus> {
+    if peers.len() < 2 { return None; }
+    let mut labels: Vec<String> = Vec::new();
+    let mut types: Vec<(String, Option<&'static str>)> = Vec::new();
+    let mut evidence = Vec::new();
+    let mut vendors: Vec<String> = Vec::new();
+    for &idx in peers {
+        let entry = &db.dhcp.get(idx)?;
+        evidence.push(format!("huginn:{}", entry.name));
+        if !entry.device_vendor.is_empty() {
+            vendors.push(entry.device_vendor.clone());
+        }
+        let pid = db.resolve_entry_device(entry, option55);
+        let prof_os = pid.and_then(|id| db.profile_os(id));
+        let os = prof_os.or_else(|| {
+            if !entry.os_name.is_empty() { Some(entry.os_name.clone()) }
+            else if !entry.os_class.is_empty() { Some(entry.os_class.clone()) }
+            else { None }
+        });
+        if let Some(o) = os { labels.push(o); }
+        let ty = if pid.and_then(|id| db.profile_os(id)).is_some() {
+            pid.and_then(|id| db.profile_type(id)).or_else(|| satori_type(entry))
+        } else {
+            satori_type(entry).or_else(|| pid.and_then(|id| db.profile_type(id)))
+        };
+        types.push((entry.name.clone(), ty));
+    }
+    let known: Vec<&str> = labels.iter().filter_map(|l| os_family(l)).collect();
+    let os = if !known.is_empty() && known.iter().all(|f| *f == known[0]) {
+        let fam = known[0];
+        if fam == "linux" {
+            if labels.iter().any(|l| l.to_ascii_lowercase().contains("embedded linux")) {
+                "Embedded Linux".to_string()
+            } else if labels.iter().any(|l| l.to_ascii_lowercase().contains("openwrt")) {
+                "OpenWrt".to_string()
+            } else {
+                labels.iter().min_by_key(|l| l.len()).cloned().unwrap_or_else(|| "Linux".into())
+            }
+        } else {
+            labels.first().cloned().unwrap_or_else(|| fam.to_string())
+        }
+    } else {
+        return None;
+    };
+    let ty = classify_type_text(&os)?;
+    let mut conflicts: Vec<(&'static str, String)> = Vec::new();
+    for (name, t) in &types {
+        if let Some(t) = t {
+            if *t != ty && !conflicts.iter().any(|(ct, _)| ct == t) {
+                conflicts.push((*t, name.clone()));
+            }
+        }
+    }
+    let vendor = if vendors.len() == peers.len() {
+        let first = &vendors[0];
+        if vendors.iter().all(|v| v == first) { Some(first.clone()) } else { None }
+    } else {
+        None
+    };
+    Some(Consensus { os, ty, vendor, conflicts, evidence })
 }
 
 fn classify_type_text(s: &str) -> Option<&'static str> {
@@ -956,7 +1329,7 @@ fn classify_type_text(s: &str) -> Option<&'static str> {
     if v.contains("speaker") || v.contains("audio") || v.contains("homepod") || v.contains("airpods") { return Some("speaker"); }
     if v.contains("watch") || v.contains("wearable") { return Some("wearable"); }
     if v.contains("ups") || v.contains("sensor") || v.contains("miscellaneous") || v.contains("key lock box") || v.contains("iot") || v.contains("dsp") { return Some("iot"); }
-    if v.contains("workstation") || v.contains("thin client") || v.contains("desktop") || v.contains("laptop") || v.contains("computer") || v.contains("windows") || v.contains("linux") || v.contains("mac os") || v.contains("bsd") || v.contains("solaris") || v.contains("chrome") || v.contains("tizen") || v.contains("haiku") || v.contains("os/2") { return Some("computer"); }
+    if v.contains("workstation") || v.contains("thin client") || v.contains("desktop") || v.contains("laptop") || v.contains("computer") || v.contains("windows") || v.contains("linux") || v.contains("openwrt") || v.contains("busybox") || v.contains("mac os") || v.contains("bsd") || v.contains("solaris") || v.contains("chrome") || v.contains("tizen") || v.contains("haiku") || v.contains("os/2") { return Some("computer"); }
     None
 }
 
@@ -1072,16 +1445,6 @@ fn host_type(host: &str) -> Option<&'static str> {
     None
 }
 
-fn vendor_class_os(vc: &str) -> Option<&'static str> {
-    let v = vc.to_ascii_lowercase();
-    if v.contains("udhcp") || v.contains("busybox") {
-        // udhcp/udhcpc is BusyBox's DHCP client. It is a strong embedded-Linux
-        // signal, but not a kernel/OS fingerprint by itself.
-        return Some("Embedded Linux (BusyBox)");
-    }
-    None
-}
-
 fn vendor_class_type(vc: &str) -> Option<&'static str> {
     let v = vc.to_ascii_lowercase();
     if v.contains("android") { return Some("phone"); }
@@ -1154,6 +1517,14 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                 }
             }
         }
+        if let Some(instances) = m.get("instances").and_then(|v| v.as_array()) {
+            for inst in instances.iter().filter_map(|x| x.as_str()) {
+                evidence.push(format!("mdns:instance={inst}"));
+                if let Some(t) = vendor_class_type(inst).or_else(|| host_type(inst)) {
+                    push_hit(&mut hits, t, 2, format!("mdns:instance={inst}"), None, None);
+                }
+            }
+        }
         if let Some(hosts) = m.get("hostnames").and_then(|v| v.as_array()) {
             for h in hosts.iter().filter_map(|x| x.as_str()) {
                 evidence.push(format!("mdns:hostname={h}"));
@@ -1182,12 +1553,11 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             .unwrap_or_default();
         let msg_type = d4.get("msg_type").and_then(|v| v.as_u64()).and_then(|n| u8::try_from(n).ok());
         let vendor_class = d4.get("vendor_class").and_then(|v| v.as_str());
-        let vendor_os = vendor_class.and_then(vendor_class_os);
         if let Some(vc) = vendor_class {
             if !vc.is_empty() {
                 evidence.push(format!("dhcpv4:vendor_class={vc}"));
                 if let Some(t) = vendor_class_type(vc) {
-                    push_hit(&mut hits, t, 2, format!("dhcpv4:vendor_class={vc}"), vendor_os.map(String::from), None);
+                    push_hit(&mut hits, t, 2, format!("dhcpv4:vendor_class={vc}"), None, None);
                 }
             }
         }
@@ -1208,43 +1578,59 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             evidence.push(format!("dhcpv4:option_order={}", list.join(",")));
         }
         let mut huginn_typed = false;
+        let mut huginn_ambiguous = false;
         if let Some(m) = match_satori_dhcp(db, &option55, &option_order, vendor_class, msg_type) {
             // Without a vendor-code match, a tie between several Satori
             // entries is usually a generic option55 fingerprint shared by
             // many devices (e.g. udhcp/Kindle/cameras). Do not claim a
             // specific model/OS from an arbitrary database-order winner.
             if !m.ambiguous || m.vendor_rank > 0 {
-                let entry = &db.dhcp[m.idx];
-                let name = entry.name.clone();
-                evidence.push(format!("huginn:{name}"));
-                let mut os = if !entry.os_name.is_empty() {
-                    Some(entry.os_name.clone())
-                } else if !entry.os_class.is_empty() {
-                    Some(entry.os_class.clone())
-                } else {
-                    None
-                };
-                if entry.os_name.is_empty() && entry.os_class.eq_ignore_ascii_case("Linux") {
-                    if let Some(vos) = vendor_os {
-                        os = Some(vos.to_string());
-                    }
-                }
-                let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
-                if let Some(t) = satori_type(entry) {
-                    let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
-                    push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
+                let consensus = m.vendor_partial_pattern.as_deref().and_then(|pat| {
+                    let peers = db.resolve_dhcp_peers(pat, &option55, &option_order, msg_type);
+                    satori_consensus(db, &peers, &option55)
+                });
+                if let Some(c) = consensus {
+                    evidence.extend(c.evidence);
+                    evidence.push(format!("huginn-device:{}", c.os));
+                    push_hit(&mut hits, c.ty, 2, format!("huginn-device:{}", c.os), Some(c.os.clone()), Some(c.os.clone()));
                     huginn_typed = true;
-                }
-                if out.device_db.is_none() { out.device_db = Some(name.clone()); }
-                if out.device_os.is_none() { out.device_os = os; }
-                if out.device_vendor.is_none() { out.device_vendor = vend; }
-                if let Some(combos) = db.combos.get(&option55) {
-                    if let Some(c) = combos.iter().find(|c| c.satori_name.eq_ignore_ascii_case(&name)) {
-                        if out.device_vendor.is_none() && !c.device_vendor.is_empty() {
-                            out.device_vendor = Some(c.device_vendor.clone());
+                    if out.device_db.is_none() { out.device_db = Some(c.os.clone()); }
+                    if out.device_os.is_none() { out.device_os = Some(c.os.clone()); }
+                    if out.device_vendor.is_none() { out.device_vendor = c.vendor; }
+                    for (ty, name) in c.conflicts {
+                        push_hit(&mut hits, ty, 2, format!("huginn:{name}"), None, Some(name));
+                    }
+                } else {
+                    let entry = &db.dhcp[m.idx];
+                    let name = entry.name.clone();
+                    evidence.push(format!("huginn:{name}"));
+                    let pid = db.resolve_entry_device(entry, &option55);
+                    let prof_os = pid.and_then(|id| db.profile_os(id));
+                    let prof_ty = pid.and_then(|id| db.profile_type(id));
+                    let os = prof_os.or_else(|| {
+                        if !entry.os_name.is_empty() { Some(entry.os_name.clone()) }
+                        else if !entry.os_class.is_empty() { Some(entry.os_class.clone()) }
+                        else { None }
+                    });
+                    let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
+                    if let Some(t) = satori_type(entry).or(prof_ty) {
+                        let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
+                        push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
+                        huginn_typed = true;
+                    }
+                    if out.device_db.is_none() { out.device_db = Some(name.clone()); }
+                    if out.device_os.is_none() { out.device_os = os; }
+                    if out.device_vendor.is_none() { out.device_vendor = vend; }
+                    if let Some(combos) = db.combos.get(&option55) {
+                        if let Some(c) = combos.iter().find(|c| c.satori_name.eq_ignore_ascii_case(&name)) {
+                            if out.device_vendor.is_none() && !c.device_vendor.is_empty() {
+                                out.device_vendor = Some(c.device_vendor.clone());
+                            }
                         }
                     }
                 }
+            } else {
+                huginn_ambiguous = true;
             }
         }
         if !huginn_typed && !option55.is_empty() {
@@ -1266,14 +1652,15 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                         if emitted.insert(t) {
                             let ev = format!("huginn-combo:{}", c.satori_name);
                             evidence.push(ev.clone());
-                            push_hit(&mut hits, t, conf, ev, None, Some(c.satori_name.clone()));
+                            let db_hit = if huginn_ambiguous { None } else { Some(c.satori_name.clone()) };
+                            push_hit(&mut hits, t, conf, ev, None, db_hit);
                         }
                     }
                 }
-                if out.device_db.is_none() && names.len() == 1 {
+                if !huginn_ambiguous && out.device_db.is_none() && names.len() == 1 {
                     out.device_db = names.iter().next().map(|s| (*s).to_string());
                 }
-                if out.device_vendor.is_none() && vendors.len() == 1 {
+                if !huginn_ambiguous && out.device_vendor.is_none() && vendors.len() == 1 {
                     out.device_vendor = vendors.iter().next().map(|s| (*s).to_string());
                 }
             }
@@ -1347,14 +1734,15 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                 let entry = &db.dhcpv6[m.idx];
                 let name = entry.name.clone();
                 evidence.push(format!("huginn:{name}"));
-                let os = if !entry.os_name.is_empty() {
-                    Some(entry.os_name.clone())
-                } else if !entry.os_class.is_empty() {
-                    Some(entry.os_class.clone())
-                } else {
-                    None
-                };
-                if let Some(t) = satori_type(entry) {
+                let pid = db.resolve_entry_device(entry, &[]);
+                let prof_os = pid.and_then(|id| db.profile_os(id));
+                let prof_ty = pid.and_then(|id| db.profile_type(id));
+                let os = prof_os.or_else(|| {
+                    if !entry.os_name.is_empty() { Some(entry.os_name.clone()) }
+                    else if !entry.os_class.is_empty() { Some(entry.os_class.clone()) }
+                    else { None }
+                });
+                if let Some(t) = satori_type(entry).or(prof_ty) {
                     let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
                     push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
                 }
@@ -1470,6 +1858,12 @@ mod tests {
         p.insert("dhcp_fingerprint".into(), json!({"vendor_class": "Canon iR-ADV"}));
         let c = classify_from_state(&p);
         assert_eq!(c.device_type.as_deref(), Some("printer"));
+
+        let mut mdns = HashMap::new();
+        mdns.insert("mdns_fingerprint".into(), json!({"instances": ["Kyocera ECOSYS M5521cdn"]}));
+        let c = classify_from_state(&mdns);
+        assert_eq!(c.device_type.as_deref(), Some("printer"));
+        assert!(c.evidence.iter().any(|e| e.contains("mdns:instance=Kyocera")), "{:?}", c.evidence);
     }
 
     #[test]
@@ -1590,8 +1984,27 @@ mod tests {
             {"name":"Linux","os_name":"","os_class":"Linux","device_type":"","device_vendor":"","tests":[
                 {"weight":"5","matchtype":"partial","dhcptype":"Request","dhcpvendorcode":"udhcp"},
                 {"weight":"5","matchtype":"partial","dhcptype":"Discover","dhcpvendorcode":"udhcp"}
+            ]},
+            {"name":"BusyBox Client","os_name":"BusyBox","os_class":"Unix","device_type":"IP Network Camera","device_vendor":"Open Source Lab","tests":[
+                {"weight":"5","matchtype":"exact","dhcptype":"Any","dhcpvendorcode":"udhcp 1.11.2"},
+                {"weight":"5","matchtype":"exact","dhcptype":"Any","dhcpvendorcode":"udhcp 1.28.3"}
             ]}
         ]"#);
+        write("Combinations/json/dhcp_combinations.json", r#"[
+            {"dhcp_fingerprint_id":419,"device_id":9419,"device_match":"april-map","satori_name":"Kindle Firmware 5.10.x","device_type":"eBook Reader","device_vendor":"Amazon","dhcp_option55":"1,3,6,12,15,28,42"}
+        ]"#);
+        write("Combinations/satori_device_map.json", r#"{
+            "Kindle Firmware 5.10.x": 9419,
+            "Kindle Firmware 5.12.x": 9419,
+            "OpenWRT Chaos Calmer 15.x": 76371
+        }"#);
+        write("Devices/csv/device.csv", "id,name,mobile,tablet,parent_id,simplified_name\n\
+            5,Linux OS,0,0,16879,linuxos\n\
+            16879,Operating System,,,,operatingsystem\n\
+            75475,Embedded Linux,,,5,embeddedlinux\n\
+            76371,BusyBox/OpenWrt,,,75475,busyboxopenwrt\n\
+            9419,Amazon Kindle,1,,11,amazonkindle\n\
+            11,\"Phone, Tablet or Wearable\",1,0,,phonetabletorwearable\n");
         let db = HuginnDb::load_dir(&dir);
 
         let mut f = HashMap::new();
@@ -1604,11 +2017,11 @@ mod tests {
         }));
         let c = classify_with_db(&f, &db);
         assert_eq!(c.device_type.as_deref(), Some("computer"));
-        assert_eq!(c.device_os.as_deref(), Some("Embedded Linux (BusyBox)"));
-        assert_eq!(c.device_db.as_deref(), Some("Linux"));
+        assert_eq!(c.device_os.as_deref(), Some("Embedded Linux"));
+        assert_eq!(c.device_db.as_deref(), Some("Embedded Linux"));
         assert_eq!(c.device_vendor, None);
-        assert!(c.conflicts.is_empty(), "{:?}", c.conflicts);
-        assert!(!c.evidence.iter().any(|e| e.contains("Kindle")), "{:?}", c.evidence);
+        assert!(c.evidence.iter().any(|e| e == "huginn-device:Embedded Linux"), "{:?}", c.evidence);
+        assert!(c.conflicts.iter().any(|s| s.contains("Kindle")), "{:?}", c.conflicts);
 
         // A matching exact vendor code still identifies the Kindle model.
         f.insert("dhcp_fingerprint".into(), json!({

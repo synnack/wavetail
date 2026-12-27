@@ -1216,6 +1216,12 @@ fn mdns_device_service_whitelist_is_area_scoped() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0]["services"][0]["service"], "_ipp._tcp");
     assert_eq!(devices[0]["services"][0]["instances"][0], "Kyocera ECOSYS M5521cdn");
+    let fp = store.get(
+        &StateKey::UserField { client: dev_s.into(), field: "mdns_fingerprint".into() },
+        crate::now_ms(),
+    ).expect("wired mDNS fingerprint recorded");
+    assert!(fp["services"].as_array().unwrap().iter().any(|s| s == "_ipp._tcp"), "{fp}");
+    assert!(fp["instances"].as_array().unwrap().iter().any(|s| s == "Kyocera ECOSYS M5521cdn"), "{fp}");
 
     // A service not on the device whitelist is not relayed.
     let http = mdns_dns_frame(dev_mac, "_http._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"));
