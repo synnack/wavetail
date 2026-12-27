@@ -705,6 +705,9 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("users") && rest.len() == 1 {
                 return vec!["sta".into(), "username".into(), "troubled".into()];
             }
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("controllers") && rest.len() == 1 {
+                return vec!["detail".into()];
+            }
             Vec::new()
         }
         "load" => {
@@ -820,6 +823,11 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "diff" => "Show unified diff candidate vs active",
             "users" => "Show central STA/user table; sta <mac> for detail, username <user> for one user's sessions, troubled for flagged clients",
             "aps" => "Show APs, models, endpoints and client counts",
+            "controllers" => "Show controllers, mgmt/VTEP IPs and uplink health",
+            "detail" => "Add routed-interface and per-controller IP detail",
+            "sta" => "Full detail for one STA: device, session, auth, trouble, timings, fingerprints",
+            "username" => "All sessions of one username; a single match gets the detail view",
+            "troubled" => "Only clients with trouble flags or on the operator blacklist",
             "mdns" => "Show passive mDNS device/service database per VLAN",
             "site" => "Site-wide settings",
             "syslog" => "Remote syslog-TLS forwarding",
@@ -3448,15 +3456,33 @@ ap "ap1" {
 
     #[test]
     fn help_is_contextual() {
-        assert!(help_text("show", &CompletionContext::default()).contains("configuration"));
-        assert!(help_text("commit", &CompletionContext::default()).contains("confirmed"));
-        assert!(help_text("", &CompletionContext::default()).contains("Commands"));
-        let h = help_text("set ui-user admin ", &CompletionContext::default());
+        let ctx = CompletionContext::default();
+        assert!(help_text("show", &ctx).contains("configuration"));
+        assert!(help_text("commit", &ctx).contains("confirmed"));
+        assert!(help_text("", &ctx).contains("Commands"));
+        let h = help_text("set ui-user admin ", &ctx);
         assert!(h.contains("password") && h.contains("role") && h.contains("hashed locally"), "{h}");
-        let h = help_text("set ", &CompletionContext::default());
+        let h = help_text("set ", &ctx);
         assert!(h.contains("ui-user") && h.contains("Browser UI user account"), "{h}");
-        let h = help_text("", &CompletionContext::default());
+        let h = help_text("", &ctx);
         assert!(h.contains("Interactive configure mode") && h.contains("Show active/candidate"), "{h}");
+        // Every `show` option has a real description, not the generic
+        // "Available option" fallback.
+        for sub in SHOW_SUBS {
+            let h = help_text("show", &ctx);
+            assert!(h.contains(sub), "{sub} missing from `? show`: {h}");
+        }
+        let h = help_text("show", &ctx);
+        assert!(!h.contains("Available option"), "generic fallback leaked into `? show`: {h}");
+        // New users selectors and controllers detail are described.
+        let h = help_text("show users", &ctx);
+        assert!(h.contains("sta") && h.contains("username") && h.contains("troubled"), "{h}");
+        assert!(h.contains("Full detail for one STA"), "{h}");
+        assert!(!h.contains("Available option"), "{h}");
+        let h = help_text("show controllers", &ctx);
+        assert!(h.contains("detail") && h.contains("routed-interface"), "{h}");
+        let h = help_text("show configuration", &ctx);
+        assert!(!h.contains("Available option"), "{h}");
     }
 
     #[test]
