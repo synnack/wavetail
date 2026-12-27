@@ -262,6 +262,36 @@ fn icmpv6_type(frame: &[u8]) -> Option<u8> {
 }
 
 
+/// Parse `bridge vlan show dev PORT` for the port's PVID. Continuation
+/// lines for multi-VLAN ports omit the port name (e.g. split0 trunk with
+/// `102 PVID Egress Untagged`), so track the current port block.
+fn parse_port_pvid(text: &str, port: &str) -> Option<u16> {
+    let mut in_port = false;
+    for line in text.lines().skip(1) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let indented = line.as_bytes().first().map(|b| *b == b' ' || *b == b'\t').unwrap_or(false);
+        if toks[0] == port {
+            in_port = true;
+        } else if !indented {
+            in_port = false;
+        }
+        if !in_port {
+            continue;
+        }
+        if let Some(pi) = toks.iter().position(|t| *t == "PVID") {
+            if pi > 0 {
+                if let Ok(v) = toks[pi - 1].parse::<u16>() {
+                    return Some(v & 0x0fff);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn bridge_port_vlan(port: &str) -> u16 {
     let out = std::process::Command::new("bridge")
         .args(["vlan", "show", "dev", port])
@@ -269,15 +299,7 @@ fn bridge_port_vlan(port: &str) -> u16 {
         .ok();
     let Some(out) = out else { return 0 };
     let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines().skip(1) {
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        if toks.len() >= 3 && toks[0] == port && toks[2] == "PVID" {
-            if let Ok(v) = toks[1].parse::<u16>() {
-                return v & 0x0fff;
-            }
-        }
-    }
-    0
+    parse_port_pvid(&text, port).unwrap_or(0)
 }
 
 fn is_wired_port(name: &str) -> bool {
@@ -762,13 +784,18 @@ fn client_relay_info(store: &StateStore, mac_s: &str, now: u64) -> Option<(Strin
     Some((parts.join("/"), bssid))
 }
 
-/// Recompute IPv4 total length / UDP length / UDP checksum after the DHCP
-/// payload of an (un-VLAN-tagged) Ethernet frame changed by `delta` bytes.
+/// Recompute IPv4 total length / header checksum, UDP length and UDP
+/// checksum after the DHCP payload of an (un-VLAN-tagged) Ethernet frame
+/// changed by `delta` bytes.
 fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     let ihl = ((frame[14] & 0x0f) as usize) * 4;
     let u = 14 + ihl;
     let total = (u16::from_be_bytes([frame[16], frame[17]]) as i32 + delta) as u16;
     frame[16..18].copy_from_slice(&total.to_be_bytes());
+    frame[14 + 10] = 0;
+    frame[14 + 11] = 0;
+    let hcsum = ipv4_header_checksum(&frame[14..14 + ihl]);
+    frame[14 + 10..14 + 12].copy_from_slice(&hcsum.to_be_bytes());
     let ulen = (u16::from_be_bytes([frame[u + 4], frame[u + 5]]) as i32 + delta) as u16;
     frame[u + 4..u + 6].copy_from_slice(&ulen.to_be_bytes());
     let src: [u8; 4] = frame[14 + 12..14 + 16].try_into().unwrap();
@@ -777,6 +804,22 @@ fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     frame[u + 7] = 0;
     let csum = udp4_checksum(src, dst, &frame[u..]);
     frame[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
+}
+
+fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < hdr.len() {
+        sum += u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < hdr.len() {
+        sum += (hdr[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 /// IPv4 pseudo-header UDP checksum (v4 analogue of udp6_checksum).
@@ -1871,6 +1914,26 @@ mod tests {
     }
 
     #[test]
+    fn bridge_vlan_parser_reads_pvid_on_continuation_line() {
+        // split0 is a trunk port; its PVID appears on a continuation line.
+        let split = "\
+port              vlan-id
+split0            100
+                  101
+                  102 PVID Egress Untagged
+";
+        assert_eq!(parse_port_pvid(split, "split0"), Some(102));
+        let single = "\
+port              vlan-id
+veth100_br        100 PVID Egress Untagged
+veth102_br        102 PVID Egress Untagged
+";
+        assert_eq!(parse_port_pvid(single, "veth102_br"), Some(102));
+        assert_eq!(parse_port_pvid(single, "veth100_br"), Some(100));
+        assert_eq!(parse_port_pvid(single, "split0"), None);
+    }
+
+    #[test]
     fn dhcpv4_request_gets_option82_with_ap_band_ssid_and_bssid() {
         let mac = [0x02, 0, 0, 0, 0, 0x21];
         let req = dhcpv4_request_frame(mac);
@@ -1919,6 +1982,11 @@ mod tests {
             udp4_checksum(src, dst, &udp),
             "recomputed UDP checksum is valid"
         );
+        let mut iphdr = out[14..14 + ihl].to_vec();
+        let stored_ip = u16::from_be_bytes([iphdr[10], iphdr[11]]);
+        iphdr[10] = 0;
+        iphdr[11] = 0;
+        assert_eq!(stored_ip, ipv4_header_checksum(&iphdr), "IPv4 header checksum valid");
     }
 
     #[test]
@@ -1976,6 +2044,11 @@ mod tests {
             u16::from_be_bytes([out[14 + ihl + 6], out[14 + ihl + 7]]),
             udp4_checksum(src, dst, &udp)
         );
+        let mut iphdr = out[14..14 + ihl].to_vec();
+        let stored_ip = u16::from_be_bytes([iphdr[10], iphdr[11]]);
+        iphdr[10] = 0;
+        iphdr[11] = 0;
+        assert_eq!(stored_ip, ipv4_header_checksum(&iphdr), "IPv4 header checksum valid after strip");
     }
 
     fn dhcpv6_solicit_frame(client_ll: [u8; 16]) -> Vec<u8> {
