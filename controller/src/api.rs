@@ -461,6 +461,15 @@ async fn route_inner(
             }
         }
     }
+    if method == "GET" {
+        if let Some(name) = path.strip_prefix("/v1/state/aps/") {
+            if name.is_empty() || name.len() > 128 || name.contains('/') {
+                return error_response("400 Bad Request", "invalid ap");
+            }
+            let detail = crate::telemetry::ap_detail(store, name, now_ms(), 3600).await;
+            return response("200 OK", &serde_json::to_value(detail).unwrap_or_default());
+        }
+    }
     match (method, path) {
         ("POST", "/v1/floorplan/import") => {
             if !is_admin {
@@ -523,8 +532,13 @@ async fn route_inner(
             response("200 OK", &serde_json::to_value(update).unwrap_or_default())
         }
         ("POST", "/v1/state/expire") => {
-            let expired = store.expire(now_ms());
-            response("200 OK", &serde_json::json!({"expired": expired}))
+            let now = now_ms();
+            let expired = store.expire(now);
+            let stale_clients = store.expire_stale_clients(now, crate::CLIENT_STALE_MS);
+            response("200 OK", &serde_json::json!({
+                "expired": expired,
+                "stale_clients": stale_clients,
+            }))
         }
         ("POST", "/v1/ha/uplink") => {
             if !is_admin {
@@ -4543,5 +4557,50 @@ mod blacklist_config_api_tests {
         assert!(!mgr.active_text().unwrap().contains("02:00:00:00:00:73"), "{}", mgr.active_text().unwrap());
         assert!(!crate::users::is_client_blacklisted(&store, mac, now_ms()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+
+#[cfg(test)]
+mod state_ap_expire_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_ap_detail_and_full_expire_sweep() {
+        let store = StateStore::new("controller0");
+        let now = now_ms();
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "endpoint".into() },
+            serde_json::json!("10.0.0.43"), None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            serde_json::json!({"model":"Test AP","radios":[{"phy":"phy0","band":"2g"}]}), None,
+        );
+        let resp = route(&store, "GET", "/v1/state/aps/ap1", b"", true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        let i = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp[i + 4..]).unwrap();
+        assert_eq!(body["name"], "ap1");
+        assert_eq!(body["found"], true);
+        assert_eq!(body["model"], "Test AP");
+
+        let stale = "02:00:00:00:00:55";
+        // Backdate the version timestamp so the stale-client sweep withdraws it.
+        store.apply_remote(crate::StateUpdate {
+            key: StateKey::UserField { client: stale.into(), field: "ap".into() },
+            value: serde_json::json!("ap1"),
+            version: crate::Version {
+                timestamp_ms: now.saturating_sub(crate::CLIENT_STALE_MS + 60_000),
+                controller_id: "t".into(), seq: 1,
+            },
+            expires_at_ms: None,
+        });
+        let resp = route(&store, "POST", "/v1/state/expire", b"{}", true, Some("controller0"), None).await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        let i = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&resp[i + 4..]).unwrap();
+        assert_eq!(body["stale_clients"], 1);
+        assert!(store.get(&StateKey::UserField { client: stale.into(), field: "ap".into() }, now_ms()).is_none());
     }
 }

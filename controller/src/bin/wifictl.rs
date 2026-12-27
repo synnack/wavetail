@@ -21,8 +21,7 @@ struct CliConfig {
 const COMMANDS: &[&str] = &[
     "show", "configure", "set", "delete", "load", "commit", "confirm", "rollback", "discard", "git",
     "reload", "health", "snapshot", "get-field", "set-field", "get-pmk", "expire",
-    "disconnect", "binding-add", "ap", "bindings", "users", "presence", "profiles",
-    "pmk", "kick", "reauth", "help", "exit", "quit",
+    "disconnect", "binding-add", "kick", "reauth", "help", "exit",
 ];
 
 fn usage() -> ! {
@@ -30,43 +29,39 @@ fn usage() -> ! {
         "usage: wifictl [--config PATH] <command>\n\
          commands:\n\
            configure                       interactive CLI (tab/? completion)\n\
-           show configuration [section]    show active fleet.kdl or a subconfig (secrets unredacted)\n\
+           show configuration [<section>]  show active fleet.kdl or a subconfig (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
-           show users [prefix|sta <mac>|username <user>|troubled]\n\
+           show users [<prefix>|sta <mac>|username <user>|troubled]\n\
                                            central STA/user table and per-STA detail\n\
-           show aps [prefix]               AP model, endpoint and clients per radio\n\
-           show mdns [filter]              observed mDNS devices/services per VLAN\n\
-           set <path> <value>              set candidate value, preserving comments/order\n\
-           delete <path>                   delete candidate path, preserving comments/order\n\
-           load override <file>            replace candidate from file\n\
-           load merge <file>               merge file into candidate\n\
-           commit [check] [comment TEXT] [confirmed MINUTES]\n\
+           show aps [<ap-name>]            list APs, or detailed status for one AP\n\
+           show controllers [detail]       list controllers or detailed controller state\n\
+           show mdns [<filter>]            observed mDNS devices/services per VLAN\n\
+           show bindings                   list all MAC/IP bindings\n\
+           show presence                   list live radius_session records\n\
+           show pmk [<client-prefix>]      list PMKs (optional client prefix)\n\
+           set <path...> <value>           set candidate value, preserving comments/order\n\
+           delete <path...>                delete candidate path, preserving comments/order\n\
+           load override|merge <file>      replace/merge candidate from file\n\
+           commit [check] [comment <text>] [confirmed <minutes>]\n\
            confirm                         confirm a commit confirmed\n\
-           rollback [N]                    load previous config into candidate\n\
+           rollback [<n>]                  load previous config into candidate\n\
            discard                         discard candidate\n\
-           git log|history|push|pull       inspect/push/pull config git history\n\
+           git status|log|history|push|pull inspect/push/pull config git history\n\
            reload                          import local fleet.kdl + reconcile\n\
            health\n\
            snapshot\n\
            get-field <client> <field>\n\
-           set-field <client> <field> <json-value> [ttl-ms]\n\
-           get-pmk <client>              get current PMK for client\n\
-           expire\n\
-           disconnect <ap-ip> <client-mac> [port] [secret]\n\
+           set-field <client> <field> <json-value> [<ttl-ms>]\n\
+           get-pmk <client>                get current PMK for client\n\
+           expire                          run TTL and stale-client expiry sweep\n\
+           disconnect <ap-ip> <client-mac> [<port>] [<secret>]\n\
            binding-add <ap-ip> <client-mac> <client-ip>\n\
            kick <mac>                      disconnect a client from all APs\n\
-           reauth <mac>                    force a client to reauthenticate\n\
-           ap [name]                       list AP profiles (optional name filter)\n\
-           bindings                        list all MAC/IP bindings\n\
-           users [mac-prefix]              list wireless clients (user table)\n\
-           presence                        list live radius_session records\n\
-           profiles                        list AP profiles (alias for ap)\n\
-           pmk [client-prefix]             list PMKs (optional client prefix)"
+           reauth <mac>                    force a client to reauthenticate"
     );
     std::process::exit(2);
 }
-
 fn split_args(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -136,7 +131,7 @@ const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", 
 const BLACKLIST_PROPS: &[&str] = &["reason"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns", "bindings", "presence", "pmk"];
 const SHOW_CONFIG_SECTIONS: &[&str] = &[
     "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
     "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist",
@@ -672,6 +667,37 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     Vec::new()
 }
 
+fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
+    match tokens {
+        ["show", "aps"] => vec![("<ap-name>", "AP name for detailed status and clients")],
+        ["show", "users", "sta"] => vec![("<mac>", "Client MAC address or prefix")],
+        ["show", "users", "username"] => vec![("<user>", "RADIUS username")],
+        ["show", "pmk"] => vec![("[<client-prefix>]", "Optional client MAC prefix")],
+        ["show", "mdns"] => vec![("[<filter>]", "Optional service/device filter")],
+        ["show", "configuration", _] => vec![("<name>", "Configuration item name")],
+        ["kick"] | ["reauth"] => vec![("<mac>", "Client MAC address")],
+        ["get-pmk"] => vec![("<client>", "Client MAC address")],
+        ["get-field"] => vec![("<client>", "Client MAC address"), ("<field>", "State field name")],
+        ["get-field", _] => vec![("<field>", "State field name")],
+        ["set-field"] => vec![("<client>", "Client MAC address"), ("<field>", "State field name"), ("<json-value>", "JSON value")],
+        ["set-field", _] => vec![("<field>", "State field name"), ("<json-value>", "JSON value")],
+        ["set-field", _, _] => vec![("<json-value>", "JSON value")],
+        ["disconnect"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("[<port>]", "RADIUS port (default 3799)"), ("[<secret>]", "RADIUS shared secret")],
+        ["binding-add"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("<client-ip>", "Client IPv4/IPv6 address")],
+        ["load", "override"] | ["load", "merge"] => vec![("<file>", "Configuration file path")],
+        ["rollback"] => vec![("[<n>]", "Number of commits to roll back (default 1)")],
+        ["set", "ui-user"] | ["delete", "ui-user"] => vec![("<username>", "UI username")],
+        ["set", "api-key"] | ["delete", "api-key"] => vec![("<name>", "API key name")],
+        ["set", "vlan"] | ["delete", "vlan"] => vec![("<vlan-name|id>", "VLAN name or numeric id")],
+        ["set", "blacklist"] | ["delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
+        ["set", "ap"] | ["delete", "ap"] => vec![("<ap-name>", "AP name")],
+        ["set", "ssid-profile"] | ["delete", "ssid-profile"] => vec![("<profile>", "SSID profile name")],
+        ["set", "radio-profile"] | ["delete", "radio-profile"] => vec![("<profile>", "Radio profile name")],
+        ["set", "ap-group"] | ["delete", "ap-group"] => vec![("<ap-group>", "AP group name")],
+        _ => Vec::new(),
+    }
+}
+
 fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
     if let Some(pipe_pos) = tokens.iter().rposition(|t| *t == "|") {
         let stage = &tokens[pipe_pos + 1..];
@@ -715,6 +741,9 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("users") && rest.len() == 1 {
                 return vec!["sta".into(), "username".into(), "troubled".into()];
             }
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("aps") && rest.len() == 1 {
+                return ctx.aps.clone();
+            }
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("controllers") && rest.len() == 1 {
                 return vec!["detail".into()];
             }
@@ -742,13 +771,6 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             COMMIT_OPTS.iter().map(|s| s.to_string()).collect()
         }
         "set" | "delete" => path_completion(rest, ctx, cmd == "set"),
-        "ap" => {
-            if rest.is_empty() {
-                ctx.aps.clone()
-            } else {
-                Vec::new()
-            }
-        }
         _ => Vec::new(),
     }
 }
@@ -787,10 +809,39 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
     (line.to_string(), Vec::new())
 }
 
+fn command_usage(cmd: &str) -> &'static str {
+    match cmd {
+        "show" => "show configuration|candidate|diff|users|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|bindings|presence|pmk [<client-prefix>]",
+        "configure" => "configure",
+        "set" => "set <path...> <value>",
+        "delete" => "delete <path...>",
+        "load" => "load override|merge <file>",
+        "commit" => "commit [check] [comment <text>] [confirmed <minutes>]",
+        "confirm" => "confirm",
+        "rollback" => "rollback [<n>]",
+        "discard" => "discard",
+        "git" => "git status|log|history|push|pull",
+        "reload" => "reload",
+        "health" => "health",
+        "snapshot" => "snapshot",
+        "get-field" => "get-field <client> <field>",
+        "set-field" => "set-field <client> <field> <json-value> [<ttl-ms>]",
+        "get-pmk" => "get-pmk <client>",
+        "expire" => "expire",
+        "disconnect" => "disconnect <ap-ip> <client-mac> [<port>] [<secret>]",
+        "binding-add" => "binding-add <ap-ip> <client-mac> <client-ip>",
+        "kick" => "kick <mac>",
+        "reauth" => "reauth <mac>",
+        "help" => "help [<command...>]",
+        "exit" => "exit",
+        _ => "",
+    }
+}
+
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
-        "configure" | "cli" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration (optionally a section), diff, users, APs, controllers or mDNS database",
+        "configure" => "Interactive configure mode with tab completion and ? help",
+        "show" => "Show active/candidate configuration, diff, users, APs, controllers, mDNS, bindings, presence or PMKs",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -805,22 +856,16 @@ fn command_description(cmd: &str) -> &'static str {
         "get-field" => "Read a state field for a client",
         "set-field" => "Set a state field for a client (optional TTL)",
         "get-pmk" => "Read the current PMK for a client",
-        "expire" => "Run the state expiry sweep",
+        "expire" => "Run TTL and stale-client expiry sweep now",
         "disconnect" => "Send a RADIUS Disconnect-Request for a client",
         "binding-add" => "Add a client MAC/IP/AP binding",
         "kick" => "Disconnect a client from all APs",
         "reauth" => "Force a client to reauthenticate",
-        "ap" | "profiles" => "List resolved AP profiles (optional name prefix)",
-        "bindings" => "List all client MAC/IP bindings",
-        "users" => "List wireless clients (optional MAC prefix)",
-        "presence" => "List live RADIUS session records",
-        "pmk" => "List PMKs (optional client prefix)",
-        "help" | "?" => "Show context help with available options and descriptions",
-        "exit" | "quit" => "Leave interactive configure mode",
+        "help" => "Show context help with available options and descriptions",
+        "exit" => "Leave interactive configure mode",
         _ => "Available option",
     }
 }
-
 fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     if let Some((root, prop)) = active_value_context(tokens) {
         if value_options_for(root, &prop).iter().any(|v| *v == opt) {
@@ -834,13 +879,16 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "candidate" => "Show candidate configuration",
             "diff" => "Show unified diff candidate vs active",
             "users" => "Show central STA/user table; sta <mac> for detail, username <user> for one user's sessions, troubled for flagged clients",
-            "aps" => "Show APs, models, endpoints and client counts",
+            "aps" => "Show APs, or detailed status/clients for one AP: show aps <ap-name>",
             "controllers" => "Show controllers, mgmt/VTEP IPs and uplink health",
             "detail" => "Add routed-interface and per-controller IP detail",
             "sta" => "Full detail for one STA: device, session, auth, trouble, timings, fingerprints",
             "username" => "All sessions of one username; a single match gets the detail view",
             "troubled" => "Only clients with trouble flags or on the operator blacklist",
             "mdns" => "Show passive mDNS device/service database per VLAN",
+            "bindings" => "List all client MAC/IP bindings",
+            "presence" => "List live RADIUS session records",
+            "pmk" => "List PMKs (optional client prefix)",
             "site" => "Site-wide settings",
             "syslog" => "Remote syslog-TLS forwarding",
             "areas" | "area" => "Named coverage areas",
@@ -979,7 +1027,7 @@ fn help_text(line: &str, ctx: &CompletionContext) -> String {
     if tokens.is_empty() {
         out.push_str("Commands:\n");
         for cmd in COMMANDS {
-            out.push_str(&format!("  {:<18} {}\n", cmd, command_description(cmd)));
+            out.push_str(&format!("  {:<58} {}\n", command_usage(cmd), command_description(cmd)));
         }
         out.push_str("Use TAB to complete, ? for context help. Unambiguous prefixes are accepted.\n");
         return out;
@@ -991,7 +1039,15 @@ fn help_text(line: &str, ctx: &CompletionContext) -> String {
                 option_description(&tokens, &prop)));
             out.push_str("Enter a value.\n");
         } else {
-            out.push_str("No further options. Try 'help' or '?' at the start.\n");
+            let placeholders = placeholder_options(&tokens);
+            if placeholders.is_empty() {
+                out.push_str("No further options. Try 'help' or '?' at the start.\n");
+            } else {
+                out.push_str(&format!("Arguments for '{}':\n", tokens.join(" ")));
+                for (name, desc) in placeholders {
+                    out.push_str(&format!("  {:<18} {}\n", name, desc));
+                }
+            }
         }
         return out;
     }
@@ -1223,6 +1279,77 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
     out
 }
 
+fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
+    if !v.get("found").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return format!("no AP matching {requested}\n");
+    }
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let name = s("name").unwrap_or_else(|| requested.to_string());
+    let mut out = format!("AP {name}\n");
+    detail_line(&mut out, "status", s("status").unwrap_or_else(|| "-".into()));
+    let reasons: Vec<String> = v
+        .get("status_reasons")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if !reasons.is_empty() {
+        detail_line(&mut out, "reasons", reasons.join("; "));
+    }
+    detail_line(&mut out, "model", s("model").unwrap_or_else(|| "-".into()));
+    detail_line(&mut out, "endpoint", s("endpoint").unwrap_or_else(|| "-".into()));
+    detail_line(&mut out, "local endpoint", s("local_endpoint").unwrap_or_else(|| "-".into()));
+    if let Some(pair) = v.get("pair") {
+        if !pair.is_null() {
+            detail_line(&mut out, "controller pair", pair.to_string());
+        }
+    }
+    if let Some(bfd) = v.get("bfd").and_then(|x| x.as_object()) {
+        if !bfd.is_empty() {
+            let states: Vec<String> = bfd
+                .iter()
+                .map(|(cid, up)| format!("{cid}={}", if up.as_bool().unwrap_or(false) { "up" } else { "down" }))
+                .collect();
+            detail_line(&mut out, "BFD", states.join(", "));
+        }
+    }
+    detail_line(
+        &mut out,
+        "clients",
+        v.get("clients_count").and_then(|x| x.as_u64()).unwrap_or(0).to_string(),
+    );
+    if let Some(err) = s("telemetry_error") {
+        detail_line(&mut out, "telemetry error", err);
+    }
+    let interfaces = v.get("interfaces").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if !interfaces.is_empty() {
+        out.push_str("  interfaces\n");
+        for i in interfaces {
+            let dev = i.get("device").and_then(|x| x.as_str()).unwrap_or("-");
+            let band = i.get("band").and_then(|x| x.as_str()).unwrap_or("-");
+            let channel = i.get("channel").and_then(|x| x.as_i64()).map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+            let airtime = i.get("airtime_utilization").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let noise = i.get("noise_dbm").and_then(|x| x.as_f64()).map(|n| format!("{n:.1} dBm")).unwrap_or_else(|| "-".into());
+            out.push_str(&format!(
+                "    {dev}: band={band} channel={channel} airtime={:.1}% noise={noise}\n",
+                airtime * 100.0
+            ));
+        }
+    }
+    let clients = v.get("clients").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if !clients.is_empty() {
+        out.push_str("  associated clients\n");
+        for c in clients {
+            let mac = c.get("mac").and_then(|x| x.as_str()).unwrap_or("-");
+            let user = c.get("user").and_then(|x| x.as_str()).unwrap_or("-");
+            let ssid = c.get("ssid").and_then(|x| x.as_str()).unwrap_or("-");
+            let band = c.get("band").and_then(|x| x.as_str()).unwrap_or("-");
+            let signal = c.get("signal_dbm").and_then(|x| x.as_f64()).map(|s| format!("{s:.1} dBm")).unwrap_or_else(|| "-".into());
+            out.push_str(&format!("    {mac} user={user} ssid={ssid} band={band} signal={signal}\n"));
+        }
+    }
+    out
+}
+
 fn fmt_mdns_age(last_ms: u64, now_ms: u64) -> String {
     let age = now_ms.saturating_sub(last_ms) / 1000;
     if age < 1 { "now".into() }
@@ -1314,6 +1441,44 @@ async fn aps_table(cfg: &CliConfig, prefix: Option<&str>) -> Result<String, Box<
         });
     }
     Ok(render_aps_table(&aps))
+}
+
+async fn aps_view(cfg: &CliConfig, name: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let Some(name) = name else {
+        return aps_table(cfg, None).await;
+    };
+    let path = format!("/v1/state/aps/{name}");
+    let v = api_json(cfg, "GET", &path, None).await?;
+    Ok(render_ap_detail(&v, name))
+}
+
+async fn snapshot_rows(cfg: &CliConfig, kind: &str, prefix: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let v = api_json(cfg, "GET", "/v1/state/snapshot", None).await?;
+    let updates = v["updates"].as_array().cloned().unwrap_or_default();
+    let mut rows: Vec<String> = Vec::new();
+    for u in &updates {
+        let key = &u["key"];
+        let key_kind = key["kind"].as_str().unwrap_or("");
+        let client = key["client"].as_str().unwrap_or("");
+        let field = key["field"].as_str().unwrap_or("");
+        let matches = match kind {
+            "bindings" => field == "ipv4" || field == "ipv6",
+            "presence" => field == "radius_session",
+            "pmk" => match prefix {
+                None => key_kind == "pmk",
+                Some(prefix) => key_kind == "pmk" && client.starts_with(prefix),
+            },
+            _ => false,
+        };
+        if matches {
+            rows.push(serde_json::to_string_pretty(u).unwrap_or_default());
+        }
+    }
+    if rows.is_empty() {
+        Ok("(none)\n".into())
+    } else {
+        Ok(format!("{}\n", rows.join("\n")))
+    }
 }
 
 async fn controllers_table(cfg: &CliConfig) -> Result<String, Box<dyn Error>> {
@@ -2247,9 +2412,9 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 }
                 [a, tail @ ..] if a == "aps" => {
                     if tail.len() > 1 {
-                        return Err("usage: show aps [name-prefix]".into());
+                        return Err("usage: show aps [<ap-name>]".into());
                     }
-                    Ok(CommandOutput::plain(aps_table(cfg, tail.first().map(|s| s.as_str())).await?))
+                    Ok(CommandOutput::plain(aps_view(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
                 [a, t @ ..] if a == "controllers" => {
                     match t {
@@ -2260,11 +2425,23 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 }
                 [a, tail @ ..] if a == "mdns" => {
                     if tail.len() > 1 {
-                        return Err("usage: show mdns [filter]".into());
+                        return Err("usage: show mdns [<filter>]".into());
                     }
                     Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration [section [name] [path...]] | show candidate | show diff | show users [prefix | sta <mac> | username <user> | troubled] | show aps [prefix] | show controllers [detail] | show mdns [filter]".into()),
+                [a] if a == "bindings" => {
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "bindings", None).await?))
+                }
+                [a] if a == "presence" => {
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "presence", None).await?))
+                }
+                [a, tail @ ..] if a == "pmk" => {
+                    if tail.len() > 1 {
+                        return Err("usage: show pmk [<client-prefix>]".into());
+                    }
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(|s| s.as_str())).await?))
+                }
+                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show users [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show bindings | show presence | show pmk [<client-prefix>]".into()),
             }
         }
         "configure" => {
@@ -2498,52 +2675,6 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 return Err(format!("binding-add failed: HTTP {status}: {body}").into());
             }
             Ok(CommandOutput::plain(format!("{body}\n")))
-        }
-        "users" => {
-            let view = parse_users_args(rest)?;
-            Ok(CommandOutput::plain(users_view(cfg, view).await?))
-        }
-        "ap" | "profiles" | "bindings" | "presence" | "pmk" => {
-            let (status, body) = http_request(cfg, "GET", "/v1/state/snapshot", None).await?;
-            if !(200..300).contains(&status) {
-                return Err(format!("snapshot failed: HTTP {status}: {body}").into());
-            }
-            let v: serde_json::Value = serde_json::from_str(&body)?;
-            let updates = v["updates"].as_array().cloned().unwrap_or_default();
-            let mut rows: Vec<String> = Vec::new();
-            for u in &updates {
-                let key = &u["key"];
-                let kind = key["kind"].as_str().unwrap_or("");
-                let client = key["client"].as_str().unwrap_or("");
-                let field = key["field"].as_str().unwrap_or("");
-                let matches = match cmd {
-                    "ap" | "profiles" => {
-                        if !client.starts_with("ap:") {
-                            false
-                        } else {
-                            match rest.first() {
-                                None => field == "profile" || field == "ap_info",
-                                Some(name) => client == &format!("ap:{name}"),
-                            }
-                        }
-                    }
-                    "bindings" => field == "ipv4" || field == "ipv6",
-                    "presence" => field == "radius_session",
-                    "pmk" => match rest.first() {
-                        None => kind == "pmk",
-                        Some(prefix) => kind == "pmk" && client.starts_with(prefix.as_str()),
-                    },
-                    _ => false,
-                };
-                if matches {
-                    rows.push(serde_json::to_string_pretty(u).unwrap_or_default());
-                }
-            }
-            if rows.is_empty() {
-                Ok(CommandOutput::plain("(none)\n"))
-            } else {
-                Ok(CommandOutput::plain(format!("{}\n", rows.join("\n"))))
-            }
         }
         "kick" | "reauth" => {
             let mac = rest.first().ok_or_else(|| format!("usage: {cmd} <mac>"))?;
@@ -3074,7 +3205,7 @@ async fn fetch_completion_context(cfg: &CliConfig) -> CompletionContext {
 }
 
 async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
-    println!("wifictl interactive configure mode. TAB completes, ? shows help, exit/quit leaves.");
+    println!("wifictl interactive configure mode. TAB completes, ? shows help, exit leaves.");
     let mut history: Vec<String> = Vec::new();
     loop {
         let ctx = fetch_completion_context(cfg).await;
@@ -3086,7 +3217,7 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "exit" || trimmed == "quit" {
+        if trimmed == "exit" {
             break;
         }
         history.push(trimmed.to_string());
@@ -3118,8 +3249,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args.is_empty() {
         usage();
     }
+    if args[0] == "?" {
+        args[0] = "help".to_string();
+    }
     let cfg: CliConfig = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
-    if args[0] == "configure" || args[0] == "cli" {
+    if args[0] == "configure" {
         return interactive(&cfg).await;
     }
     match dispatch(&cfg, &args).await {
@@ -3743,6 +3877,14 @@ ap "ap1" {
         assert!(h.contains("detail") && h.contains("routed-interface"), "{h}");
         let h = help_text("show configuration", &ctx);
         assert!(!h.contains("Available option"), "{h}");
+        // Variable arguments are shown as placeholders when no static values exist.
+        assert!(help_text("show aps", &ctx).contains("<ap-name>"));
+        assert!(help_text("kick", &ctx).contains("<mac>"));
+        assert!(help_text("reauth", &ctx).contains("<mac>"));
+        assert!(help_text("set blacklist", &ctx).contains("<mac>"));
+        assert!(help_text("show users sta", &ctx).contains("<mac>"));
+        let root = help_text("", &ctx);
+        assert!(root.contains("<ap-name>") && root.contains("<mac>"), "{root}");
     }
 
     #[test]
@@ -3949,5 +4091,60 @@ mod blacklist_cli_tests {
         let args: Vec<String> = ["show", "configuration", "blacklist"]
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(resolve_command_tokens(&args).unwrap(), args);
+    }
+}
+
+
+#[cfg(test)]
+mod cli_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_are_removed_and_show_aps_is_canonical() {
+        for removed in ["ap", "profiles", "users", "bindings", "presence", "pmk", "cli", "quit"] {
+            let args: Vec<String> = [removed, "x"].iter().map(|s| s.to_string()).collect();
+            assert!(resolve_command_tokens(&args).is_err(), "{removed} must not be a command");
+        }
+        for ok in [
+            vec!["show", "aps", "ap1"],
+            vec!["show", "bindings"],
+            vec!["show", "presence"],
+            vec!["show", "pmk", "02:00"],
+            vec!["kick", "02:00:00:00:00:01"],
+            vec!["reauth", "02:00:00:00:00:01"],
+        ] {
+            let args: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+            assert_eq!(resolve_command_tokens(&args).unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn renders_ap_detail_and_reports_missing_ap() {
+        let v = serde_json::json!({
+            "name": "ap1",
+            "found": true,
+            "status": "warning",
+            "status_reasons": ["BFD session to controller1 is down"],
+            "model": "Test AP",
+            "endpoint": "10.0.0.43",
+            "clients_count": 1,
+            "clients": [{
+                "mac": "02:00:00:00:00:01",
+                "user": "alice",
+                "ssid": "lab",
+                "band": "5g",
+                "signal_dbm": -55.0
+            }],
+            "bfd": {"controller0": true, "controller1": false}
+        });
+        let out = render_ap_detail(&v, "ap1");
+        assert!(out.starts_with("AP ap1\n"), "{out}");
+        assert!(out.contains("warning"), "{out}");
+        assert!(out.contains("controller1 is down"), "{out}");
+        assert!(out.contains("Test AP"), "{out}");
+        assert!(out.contains("controller1=down"), "{out}");
+        assert!(out.contains("02:00:00:00:00:01"), "{out}");
+        assert!(out.contains("signal=-55.0 dBm"), "{out}");
+        assert_eq!(render_ap_detail(&serde_json::json!({"found": false}), "nope"), "no AP matching nope\n");
     }
 }
