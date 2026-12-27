@@ -771,11 +771,72 @@ fn mt76_raw_bssids_filters_per_bss() {
 }
 
 #[test]
+fn ensure_bridge_hairpin_configures_bridge_port() {
+    use std::process::Command;
+    if std::env::var("WIFICTL_HAIRPIN_NETNS_INNER").ok().as_deref() == Some("1") {
+        let run = |args: &[&str]| {
+            let status = Command::new(args[0])
+                .args(&args[1..])
+                .status()
+                .expect("run netns setup command");
+            assert!(status.success(), "command failed: {args:?}");
+        };
+        run(&["ip", "link", "add", "br100", "type", "bridge"]);
+        run(&["ip", "link", "add", "split0", "type", "veth", "peer", "name", "hub0"]);
+        run(&["ip", "link", "set", "split0", "master", "br100"]);
+        run(&["ip", "link", "set", "split0", "up"]);
+        run(&["ip", "link", "set", "hub0", "up"]);
+        run(&["ip", "link", "set", "br100", "up"]);
+        crate::tunnel_state::ensure_bridge_hairpin("split0");
+        let out = Command::new("bridge")
+            .args(["-d", "link", "show", "dev", "split0"])
+            .output()
+            .expect("bridge link show");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("hairpin on"), "hairpin not enabled: {text}");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test executable");
+    let status = Command::new("unshare")
+        .args([
+            "-Urn",
+            "env",
+            "WIFICTL_HAIRPIN_NETNS_INNER=1",
+            exe.to_str().expect("test executable path"),
+            "--exact",
+            "bindings::ensure_bridge_hairpin_configures_bridge_port",
+            "--nocapture",
+        ])
+        .status()
+        .expect("run nested netns test");
+    assert!(status.success(), "nested netns hairpin test failed");
+}
+
+#[test]
+fn plain_tunnel_wifi_ports_hairpin_client_to_client() {
+    let script = include_str!("../../ap/tunnel-setup.sh");
+    let helper = script
+        .split("enable_wifi_bridge_hairpin()")
+        .nth(1)
+        .expect("wifi bridge hairpin helper missing")
+        .split('}')
+        .next()
+        .unwrap_or("");
+    assert!(helper.contains("hairpin_mode"), "wifi bridge hairpin sysfs write missing");
+    assert!(
+        script.contains("    enable_wifi_bridge_hairpin\n"),
+        "wifi bridge hairpin helper is not called by tunnel-setup"
+    );
+}
+
+#[test]
 fn splitmac_tap_hairpins_client_to_client() {
     // All split-MAC clients share split0; without hairpin the bridge drops
     // frames whose ingress and egress port are both split0.
     let ts = include_str!("../src/tunnel_state.rs");
     assert!(ts.contains("fn ensure_bridge_hairpin"), "bridge hairpin helper missing");
+    assert!(ts.contains("hairpin_mode"), "bridge hairpin sysfs attribute missing");
+    assert!(ts.contains("\"hairpin\", \"on\""), "bridge hairpin fallback command missing");
     assert!(ts.contains("ensure_bridge_hairpin(\"split0\")"), "split0 hairpin not applied in reconcile");
     let dp = include_str!("../src/dataplane.rs");
     assert!(dp.contains("ensure_bridge_hairpin(&tap_name)"), "split0 hairpin not applied by in-process dataplane");

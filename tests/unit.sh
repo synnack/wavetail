@@ -82,6 +82,8 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$cp_tmp" \
   ap/agent/tests/client_policy_test.c
 "$cp_tmp"
+echo "== Client-to-client bridge hairpin ping =="
+sh tests/client-to-client-hairpin.sh
 echo "== UI band/channel formatter =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

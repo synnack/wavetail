@@ -397,6 +397,18 @@ disable_tunnel_learning() {
     done
 }
 
+enable_wifi_bridge_hairpin() {
+    # Multiple clients on one BSS share a single wireless bridge port. Plain
+    # tunnel modes (vxlan/gre-decrypted) bridge that port directly in br100;
+    # intra-BSS client-to-client traffic must hairpin back out the same port.
+    for w in /sys/class/net/w[0-9]v* /sys/class/net/w[0-9]d* /sys/class/net/phy[0-9]*-ap; do
+        [ -e "$w" ] || continue
+        name=$(basename "$w")
+        [ -e "/sys/class/net/br100/brif/$name" ] || continue
+        [ -w "$w/brport/hairpin_mode" ] && echo 1 > "$w/brport/hairpin_mode" 2>/dev/null || true
+    done
+}
+
 disable_unknown_unicast_flood() {
     # No generic BUM flooding toward wireless ports on br100: broadcast,
     # unknown unicast, and multicast must be explicitly proxied/relayed.
@@ -411,6 +423,7 @@ disable_unknown_unicast_flood() {
             [ -w "$w/brport/$f" ] && echo 0 > "$w/brport/$f" 2>/dev/null || true
         done
     done
+    enable_wifi_bridge_hairpin
 }
 
 set_rps_cpu1() {
