@@ -1980,7 +1980,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
             TimelineEvent::Point(label, t) => {
                 let p = pos(t);
                 let marker = if t < 1000 { "●" } else { "▶" };
-                let bar = format!("{}{marker}", "─".repeat(p));
+                let bar = format!("{}{marker}", " ".repeat(p));
                 let late = if t < 1000 { "" } else if t <= CONNECT_WINDOW_MS { " (>=1s)" } else { " (late)" };
                 let when = if t <= CONNECT_WINDOW_MS { format!("{t}ms") } else { fmt_dur(t) };
                 (label, bar, when, late)
@@ -1990,13 +1990,13 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
                 let ep = pos(end);
                 let end_marker = if end < 1000 { "●" } else { "▶" };
                 let bar = if start >= 1000 {
-                    format!("{}●─{}", "─".repeat(BAR - 3), end_marker)
+                    format!("{}●─{}", " ".repeat(BAR - 3), end_marker)
                 } else if ep > sp {
                     format!("{}{}{}{}", " ".repeat(sp), "●", "─".repeat(ep - sp - 1), end_marker)
                 } else if sp <= BAR - 3 {
                     format!("{}{}─{}", " ".repeat(sp), "●", end_marker)
                 } else {
-                    format!("{}●─{}", "─".repeat(BAR - 3), end_marker)
+                    format!("{}●─{}", " ".repeat(BAR - 3), end_marker)
                 };
                 let late = if end < 1000 { "" } else if end <= CONNECT_WINDOW_MS { " (>=1s)" } else { " (late)" };
                 let when = format!("{start}-{end}ms ({})", fmt_dur(end - start));
