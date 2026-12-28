@@ -143,7 +143,9 @@ async function logout() {
   currentUser = null; csrfToken = '';
   showLogin('Signed out');
 }
-const TABS = ['overview','clients','mdns','floorplan','rf','ap'];
+const TABS = ['overview','clients','discovery','floorplan','rf','ap'];
+// Old bookmarks may still point at #/mdns — redirect to #/discovery.
+if (location.hash === '#/mdns') location.hash = '#/discovery';
 function currentHashFloor() {
   const segs = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   return segs[0] === 'floorplan' && segs[1] ? decodeURIComponent(segs[1]) : null;
@@ -179,7 +181,7 @@ async function applyRoute() {
   if (tab === 'clients') $('sta-detail').classList.add('hidden');
   if (tab === 'overview') loadOverview();
   else if (tab === 'clients') initClientsTab();
-  else if (tab === 'mdns') loadMdnsInventory();
+  else if (tab === 'discovery') loadMdnsInventory();
   else if (tab === 'floorplan' || tab === 'rf') loadFloorData();
 }
 window.addEventListener('hashchange', applyRoute);
