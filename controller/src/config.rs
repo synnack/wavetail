@@ -541,18 +541,100 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
                 return Err(format!("ssid-profile '{name}': vxlan requires vlan {vid} to define vni"));
             }
         }
-        if profile.dynamic_vlan {
-            if !crate::encryption::is_enterprise(&profile.encryption) {
+        let mut ppsk_names = HashSet::new();
+        let mut ppsk_macs = HashSet::new();
+        let mut ppsk_keys = HashSet::new();
+        let mut ppsk_vlan = false;
+        for ppsk in &profile.private_psks {
+            if !crate::encryption::is_psk(&profile.encryption)
+                && !crate::encryption::is_sae(&profile.encryption)
+            {
                 return Err(format!(
-                    "ssid-profile '{name}': dynamic-vlan requires an enterprise (802.1X/RADIUS) encryption mode"
+                    "ssid-profile '{name}': private-psk requires wpa2-psk or wpa3-sae encryption"
                 ));
             }
-            if profile.radius_server.trim().is_empty() || profile.radius_secret.is_empty() {
+            if !ppsk_names.insert(ppsk.name.clone()) {
+                return Err(format!(
+                    "ssid-profile '{name}': duplicate private-psk '{}'", ppsk.name
+                ));
+            }
+            if let Some(mac) = &ppsk.mac {
+                let parsed = crate::ha::parse_mac(mac).map_err(|_| {
+                    format!(
+                        "ssid-profile '{name}': private-psk '{}': invalid mac '{mac}'", ppsk.name
+                    )
+                })?;
+                if parsed == [0u8; 6] || parsed == [0xffu8; 6] {
+                    return Err(format!(
+                        "ssid-profile '{name}': private-psk '{}': mac must not be a wildcard address",
+                        ppsk.name
+                    ));
+                }
+                if !ppsk_macs.insert(mac.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "ssid-profile '{name}': duplicate private-psk MAC '{mac}'"
+                    ));
+                }
+            }
+            if ppsk.key.len() < 8 || ppsk.key.len() > 63 {
+                return Err(format!(
+                    "ssid-profile '{name}': private-psk '{}': key must be 8..63 characters",
+                    ppsk.name
+                ));
+            }
+            if ppsk.key.chars().any(|c| c == '|' || c.is_control()) {
+                return Err(format!(
+                    "ssid-profile '{name}': private-psk '{}': key contains invalid characters",
+                    ppsk.name
+                ));
+            }
+            if !ppsk_keys.insert(ppsk.key.clone()) {
+                return Err(format!(
+                    "ssid-profile '{name}': duplicate private-psk key for '{}'", ppsk.name
+                ));
+            }
+            if !profile.key.is_empty() && ppsk.key == profile.key {
+                return Err(format!(
+                    "ssid-profile '{name}': private-psk '{}': key must differ from the fallback key",
+                    ppsk.name
+                ));
+            }
+            if let Some(role) = &ppsk.client_role {
+                if !fleet.client_roles.contains_key(role) {
+                    return Err(format!(
+                        "ssid-profile '{name}': private-psk '{}': unknown client-role '{role}'",
+                        ppsk.name
+                    ));
+                }
+            }
+            if let Some(vid) = crate::fleet::effective_private_psk_vlan(fleet, ppsk) {
+                if !fleet.vlans.values().any(|vc| vc.vlan_id == vid) {
+                    return Err(format!(
+                        "ssid-profile '{name}': private-psk '{}': unknown vlan {vid}",
+                        ppsk.name
+                    ));
+                }
+                ppsk_vlan = true;
+            }
+        }
+        if profile.dynamic_vlan || ppsk_vlan {
+            let is_enterprise = crate::encryption::is_enterprise(&profile.encryption);
+            let is_psk_sae = crate::encryption::is_psk(&profile.encryption)
+                || crate::encryption::is_sae(&profile.encryption);
+            if !is_enterprise && !is_psk_sae {
+                return Err(format!(
+                    "ssid-profile '{name}': dynamic-vlan requires an enterprise, wpa2-psk or wpa3-sae encryption mode"
+                ));
+            }
+            if profile.dynamic_vlan
+                && is_enterprise
+                && (profile.radius_server.trim().is_empty() || profile.radius_secret.is_empty())
+            {
                 return Err(format!(
                     "ssid-profile '{name}': dynamic-vlan requires radius-server and radius-secret"
                 ));
             }
-            if profile.vlan.is_none() {
+            if profile.dynamic_vlan && profile.vlan.is_none() {
                 return Err(format!(
                     "ssid-profile '{name}': dynamic-vlan requires a static fallback vlan"
                 ));
@@ -894,7 +976,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
-        "base-acl", "protocol", "action",
+        "base-acl", "protocol", "action", "mac", "client-role",
     ];
     let int_props = [
         "dtim-period", "vlan-id", "vni", "mtu", "bss-index", "txpower", "channel",
@@ -1266,6 +1348,29 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1], false)?;
+            if segs[2] == "private-psk" {
+                if segs.len() != 5 {
+                    return Err("usage: set ssid-profile <name> private-psk <ppsk> <mac|key|vlan|client-role> <value>".into());
+                }
+                let ppsk_name = &segs[3];
+                let field = &segs[4];
+                if !matches!(field.as_str(), "mac" | "key" | "vlan" | "client-role") {
+                    return Err(format!("private-psk: unknown property '{field}'"));
+                }
+                let children = ensure_children(node);
+                let ppsk = if let Some(existing) = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "private-psk"
+                        && kdl_node_ident(n).as_deref() == Some(ppsk_name.as_str())
+                }) {
+                    existing
+                } else {
+                    let mut pn = new_kdl_node("private-psk");
+                    pn.push(KdlEntry::new(KdlValue::from(ppsk_name.as_str())));
+                    push_kdl_child(children, pn);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                return set_kdl_property(ppsk, field, raw);
+            }
             if segs.len() != 3 {
                 return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
@@ -1869,6 +1974,29 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }
             let node = find_container_node_mut(doc, container, child, &ident)
                 .ok_or_else(|| format!("{first} '{}' not found", ident))?;
+            if first == "ssid-profile" && segs.len() >= 4 && segs[2] == "private-psk" {
+                let ppsk_name = &segs[3];
+                let children = node.children_mut().as_mut().ok_or("no ssid-profile children")?;
+                if segs.len() == 4 {
+                    let before = children.nodes().len();
+                    children.nodes_mut().retain(|n| {
+                        !(n.name().value() == "private-psk"
+                            && kdl_node_ident(n).as_deref() == Some(ppsk_name.as_str()))
+                    });
+                    if children.nodes().len() == before {
+                        return Err(format!("private-psk '{ppsk_name}' not found"));
+                    }
+                    return Ok(());
+                }
+                if segs.len() != 5 {
+                    return Err("usage: delete ssid-profile <name> private-psk <ppsk> [<property>]".into());
+                }
+                let ppsk = children.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "private-psk"
+                        && kdl_node_ident(n).as_deref() == Some(ppsk_name.as_str())
+                }).ok_or_else(|| format!("private-psk '{ppsk_name}' not found"))?;
+                return remove_kdl_property(ppsk, &segs[4]);
+            }
             if first == "vlan" && segs[2] == "routed-interface" {
                 if segs.len() == 3 {
                     return remove_kdl_property(node, "routed-interface");
@@ -2401,7 +2529,22 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                         let parent = vec!["ssid-profile".to_string(), ident];
                         if let Some(cs) = child.children() {
                             for c in cs.nodes() {
-                                emit_set_leaf(&mut out, &parent, c)?;
+                                if c.name().value() == "private-psk" {
+                                    let Some(ppsk_ident) = kdl_node_ident(c) else { continue };
+                                    let ppsk_parent = vec![
+                                        "ssid-profile".to_string(),
+                                        parent[1].clone(),
+                                        "private-psk".into(),
+                                        ppsk_ident,
+                                    ];
+                                    if let Some(pc) = c.children() {
+                                        for f in pc.nodes() {
+                                            emit_set_leaf(&mut out, &ppsk_parent, f)?;
+                                        }
+                                    }
+                                } else {
+                                    emit_set_leaf(&mut out, &parent, c)?;
+                                }
                             }
                         }
                     }
@@ -3729,10 +3872,18 @@ ap "test-ap" {{
             "",
         );
         parse_fleet_text(&ok).unwrap();
-        // Non-enterprise encryption.
+        // PSK dynamic-vlan is allowed (no RADIUS requirement for PSK/SAE);
+        // only non-enterprise/non-psk/sae modes are rejected.
         let psk = base("wpa2-psk", "radius-server \"10.0.0.44\"\n        radius-secret \"s\"", "vlan 100", "");
-        assert!(parse_fleet_text(&psk).unwrap_err().contains("enterprise"));
-        // Missing RADIUS server/secret.
+        parse_fleet_text(&psk).unwrap();
+        let sae = base("wpa3-sae", "radius-server \"10.0.0.44\"\n        radius-secret \"s\"", "vlan 100", "");
+        parse_fleet_text(&sae).unwrap();
+        // Unknown cipher sets are rejected outright before the dynamic-vlan
+        // policy check runs.
+        let other = base("wpa1", "radius-server \"10.0.0.44\"\n        radius-secret \"s\"", "vlan 100", "");
+        let err = parse_fleet_text(&other).unwrap_err();
+        assert!(err.contains("unknown encryption"), "{err}");
+        // Enterprise dynamic-vlan still requires RADIUS server/secret.
         let noradius = base("wpa2-enterprise", "", "vlan 100", "");
         assert!(parse_fleet_text(&noradius).unwrap_err().contains("radius-server"));
         // Missing static fallback vlan.
@@ -4495,5 +4646,37 @@ mod client_role_config_tests {
         assert!(bad.contains("prefix"), "{bad}");
         let port_bad = set_config_path(&t6, "client-role.managed.acl.rule.allow-winrm.destination-port", "65537").unwrap_err();
         assert!(port_bad.contains("out of range"), "{port_bad}");
+    }
+}
+
+#[cfg(test)]
+mod private_psk_config_tests {
+    use super::*;
+
+    #[test]
+    fn private_psk_paths_set_delete_render_and_validate() {
+        let base = "site \"lab\" {\n    country \"NL\"\n}\nvlans {\n    vlan \"guest\" {\n        vlan-id 105\n    }\n}\nclient-role \"iot\" {\n    base-acl \"outbound-only\"\n}\nssid-profiles {\n    ssid-profile \"corp\" {\n        ssid \"Corp\"\n        encryption \"wpa2-psk\"\n        key \"fallback-pass\"\n        vlan \"guest\"\n    }\n}\n";
+        let t1 = set_config_path(base, "ssid-profile.corp.private-psk.alice.key", "alice-unique").unwrap();
+        let t2 = set_config_path(&t1, "ssid-profile.corp.private-psk.alice.mac", "AA:BB:CC:DD:EE:FF").unwrap();
+        let t3 = set_config_path(&t2, "ssid-profile.corp.private-psk.alice.vlan", "guest").unwrap();
+        let t4 = set_config_path(&t3, "ssid-profile.corp.private-psk.alice.client-role", "iot").unwrap();
+        let fleet = fleet::parse_kdl(&t4).unwrap();
+        validate_fleet(&fleet).unwrap();
+        let ppsk = &fleet.ssid_profiles["corp"].private_psks[0];
+        assert_eq!(ppsk.name, "alice");
+        assert_eq!(ppsk.key, "alice-unique");
+        assert_eq!(ppsk.mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(ppsk.vlan, Some(105));
+        assert_eq!(ppsk.client_role.as_deref(), Some("iot"));
+        let cmds = render_set_commands(&t4).unwrap();
+        assert!(cmds.contains("set ssid-profile corp private-psk alice key alice-unique"), "{cmds}");
+        assert!(cmds.contains("set ssid-profile corp private-psk alice vlan guest"), "{cmds}");
+        assert!(cmds.contains("set ssid-profile corp private-psk alice client-role iot"), "{cmds}");
+        let dropped_field = delete_config_path(&t4, "ssid-profile.corp.private-psk.alice.mac").unwrap();
+        assert!(!dropped_field.contains("aa:bb:cc:dd:ee:ff"), "{dropped_field}");
+        let deleted = delete_config_path(&t4, "ssid-profile.corp.private-psk.alice").unwrap();
+        assert!(!deleted.contains("private-psk"), "{deleted}");
+        let bad_field = set_config_path(base, "ssid-profile.corp.private-psk.alice.bogus", "x").unwrap_err();
+        assert!(bad_field.contains("unknown property"), "{bad_field}");
     }
 }

@@ -1,7 +1,7 @@
 use crate::{StateKey, StateStore};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Single source of truth for the WiFi fleet.
@@ -190,6 +190,19 @@ pub struct SsidProfileConfig {
     /// also exchanged, so roams across organizations use FT instead of
     /// full auth.
     pub mobility_domain: Option<String>,
+    /// Per-client or named private PSKs for WPA2-PSK / WPA3-SAE profiles.
+    pub private_psks: Vec<PrivatePskConfig>,
+}
+
+/// A private PSK entry: optional MAC binding, passphrase, and optional
+/// VLAN/client-role policy selected when the entry is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivatePskConfig {
+    pub name: String,
+    pub mac: Option<String>,
+    pub key: String,
+    pub vlan: Option<u16>,
+    pub client_role: Option<String>,
 }
 
 /// Dynamic VLAN policy resolved from a profile: whether RADIUS may assign a
@@ -229,6 +242,100 @@ pub fn dynamic_vlan_allowlist(fleet: &FleetConfig, _profile: &SsidProfileConfig)
     out
 }
 
+/// Effective VLAN for a private PSK: a client-role VLAN overrides the
+/// entry's own VLAN, mirroring RADIUS Filter-Id handling.
+pub fn effective_private_psk_vlan(fleet: &FleetConfig, ppsk: &PrivatePskConfig) -> Option<u16> {
+    ppsk.client_role
+        .as_ref()
+        .and_then(|role| fleet.client_roles.get(role))
+        .and_then(|role| role.vlan)
+        .or(ppsk.vlan)
+}
+
+/// Decode the private_psks array from a profile state JSON value.
+pub fn profile_private_psks(value: &serde_json::Value) -> Vec<PrivatePskConfig> {
+    let Some(arr) = value.get("private_psks").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| {
+            let name = e.get("name").and_then(|v| v.as_str())?.to_string();
+            let key = e.get("key").and_then(|v| v.as_str())?.to_string();
+            let mac = e.get("mac").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+            let vlan = e.get("vlan").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok());
+            let client_role = e.get("client_role").and_then(|v| v.as_str()).map(String::from);
+            Some(PrivatePskConfig { name, mac, key, vlan, client_role })
+        })
+        .collect()
+}
+
+/// Match a profile state entry against an agent-reported Linux interface
+/// name, including the `phyN-apM` → `default_radioN` fallback.
+fn profile_matches_iface(value: &serde_json::Value, iface: &str) -> bool {
+    if value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+        || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
+    {
+        return true;
+    }
+    iface
+        .strip_prefix("phy")
+        .and_then(|rest| rest.split('-').next())
+        .map(|n| format!("default_radio{n}"))
+        .map(|want| value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()))
+        .unwrap_or(false)
+}
+
+/// Private PSKs configured for the AP profile bound to `iface`.
+pub fn private_psks_for_iface(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    at: u64,
+) -> Vec<PrivatePskConfig> {
+    let ap_key = format!("ap:{ap_cn}");
+    for u in store.snapshot(at) {
+        if let StateKey::UserField { client, field } = &u.key {
+            if client != &ap_key || !field.starts_with("profile:") {
+                continue;
+            }
+            if profile_matches_iface(&u.value, iface) {
+                return profile_private_psks(&u.value);
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn private_psk_for_mac<'a>(
+    psks: &'a [PrivatePskConfig],
+    mac: &str,
+) -> Option<&'a PrivatePskConfig> {
+    let want = mac.to_ascii_lowercase();
+    psks.iter().find(|p| p.mac.as_deref() == Some(want.as_str()))
+}
+
+/// PPSK entries that may authenticate `mac`: its MAC-bound entry (if any)
+/// plus every unbound entry.
+pub fn eligible_private_psks<'a>(
+    psks: &'a [PrivatePskConfig],
+    mac: &str,
+) -> Vec<&'a PrivatePskConfig> {
+    let want = mac.to_ascii_lowercase();
+    psks.iter()
+        .filter(|p| match &p.mac {
+            Some(m) => m.eq_ignore_ascii_case(&want),
+            None => true,
+        })
+        .collect()
+}
+
+pub fn private_psk_by_name<'a>(
+    psks: &'a [PrivatePskConfig],
+    name: &str,
+) -> Option<&'a PrivatePskConfig> {
+    psks.iter().find(|p| p.name == name)
+}
+
 pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanPolicy> {
     let obj = v.as_object()?;
     let dynamic_vlan = obj.get("dynamic_vlan").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -258,9 +365,7 @@ pub fn dynamic_vlan_policy_for_profile(
     at: u64,
 ) -> Option<DynamicVlanPolicy> {
     for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
-        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
-            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface);
-        if matches {
+        if profile_matches_iface(&value, iface) {
             return profile_dynamic_vlan_policy(&value);
         }
     }
@@ -698,8 +803,8 @@ pub fn resolve_ap(
                 bindings.push(Binding {
                     iface,
                     profile: profile_name.clone(),
-                    device: None,
-                    ifname: None,
+                    device: Some(uci_device.clone()),
+                    ifname: Some(format!("{phy}-ap0")),
                     band: Some(band.clone()),
                     bss_index: None,
                     htmode: htmode.clone(),
@@ -1009,6 +1114,70 @@ fn canonical_tunnel_mode(mode: &str) -> String {
     }
 }
 
+fn parse_private_psk_node(
+    node: &KdlNode,
+    profile: &str,
+    vlans: &HashMap<String, VlanConfig>,
+) -> Result<PrivatePskConfig, String> {
+    let name = node_arg_string(node, 0)
+        .ok_or_else(|| format!("ssid-profile '{profile}': private-psk missing name"))?;
+    if name.is_empty()
+        || name.len() > 24
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "ssid-profile '{profile}': private-psk name '{name}' must be 1..24 chars of letters, digits, '_', '-', '.'"
+        ));
+    }
+    let mac = match node_field_string(node, &["mac"]) {
+        Some(raw) => {
+            let parsed = crate::ha::parse_mac(&raw)
+                .map_err(|e| format!("ssid-profile '{profile}': private-psk '{name}': {e}"))?;
+            if parsed == [0u8; 6] || parsed == [0xffu8; 6] {
+                return Err(format!(
+                    "ssid-profile '{profile}': private-psk '{name}': mac must not be a wildcard address"
+                ));
+            }
+            Some(format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5]
+            ))
+        }
+        None => None,
+    };
+    let key = node_field_string(node, &["key"])
+        .ok_or_else(|| format!("ssid-profile '{profile}': private-psk '{name}': key required"))?;
+    let vlan = match node_field_string(node, &["vlan"]) {
+        None => None,
+        Some(raw) => {
+            let raw = raw.trim();
+            if let Some(vc) = vlans.get(raw) {
+                Some(vc.vlan_id)
+            } else if let Ok(id) = raw.parse::<u16>() {
+                Some(id)
+            } else {
+                return Err(format!(
+                    "ssid-profile '{profile}': private-psk '{name}': unknown vlan '{raw}'"
+                ));
+            }
+        }
+    };
+    let client_role = node_field_string(node, &["client-role"]).filter(|s| !s.trim().is_empty());
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "mac" | "key" | "vlan" | "client-role" => {}
+                other => {
+                    return Err(format!(
+                        "ssid-profile '{profile}': private-psk '{name}': unknown child node '{other}'"
+                    ))
+                }
+            }
+        }
+    }
+    Ok(PrivatePskConfig { name, mac, key, vlan, client_role })
+}
+
 fn parse_profile_node(
     node: &KdlNode,
     vlans: &HashMap<String, VlanConfig>,
@@ -1056,6 +1225,9 @@ fn parse_profile_node(
             ));
         }
     }
+    let mut private_psks = Vec::new();
+    let mut ppsk_names = HashSet::new();
+    let mut ppsk_macs = HashSet::new();
     if let Some(children) = node.children() {
         for child in children.nodes() {
             match child.name().value() {
@@ -1063,6 +1235,22 @@ fn parse_profile_node(
                 | "radius-server" | "radius-secret" | "vlan" | "dynamic-vlan"
                 | "ft" | "ieee80211r" | "okc" | "client-isolation"
                 | "mobility-domain" => {}
+                "private-psk" => {
+                    let ppsk = parse_private_psk_node(child, &name, vlans)?;
+                    if !ppsk_names.insert(ppsk.name.clone()) {
+                        return Err(format!(
+                            "ssid-profile '{name}': duplicate private-psk '{}'", ppsk.name
+                        ));
+                    }
+                    if let Some(mac) = &ppsk.mac {
+                        if !ppsk_macs.insert(mac.clone()) {
+                            return Err(format!(
+                                "ssid-profile '{name}': duplicate private-psk MAC '{mac}'"
+                            ));
+                        }
+                    }
+                    private_psks.push(ppsk);
+                }
                 other => {
                     return Err(format!(
                         "ssid-profile '{name}': unknown child node '{other}'"
@@ -1087,6 +1275,7 @@ fn parse_profile_node(
             okc,
             client_isolation,
             mobility_domain,
+            private_psks,
         },
     ))
 }
@@ -2255,6 +2444,32 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             if p.client_isolation {
                 push_stmt_bool(&mut pc, "client-isolation", true);
             }
+            for ppsk in &p.private_psks {
+                let mut pn = KdlNode::new("private-psk");
+                pn.push(KdlEntry::new(KdlValue::from(ppsk.name.as_str())));
+                let mut pkc = KdlDocument::new();
+                if let Some(mac) = &ppsk.mac {
+                    push_stmt_str(&mut pkc, "mac", mac);
+                }
+                push_stmt_str(&mut pkc, "key", &ppsk.key);
+                if let Some(vid) = ppsk.vlan {
+                    if let Some(name) = fleet
+                        .vlans
+                        .iter()
+                        .find(|(_, vc)| vc.vlan_id == vid)
+                        .map(|(name, _)| name)
+                    {
+                        push_stmt_str(&mut pkc, "vlan", name);
+                    } else {
+                        push_stmt_opt_u32(&mut pkc, "vlan", Some(vid as u32));
+                    }
+                }
+                if let Some(role) = &ppsk.client_role {
+                    push_stmt_str(&mut pkc, "client-role", role);
+                }
+                pn.set_children(pkc);
+                pc.nodes_mut().push(pn);
+            }
             n.set_children(pc);
             children.nodes_mut().push(n);
         }
@@ -2915,12 +3130,38 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             } else {
                 p.insert("tunnel_mode".into(), serde_json::json!(effective_mode));
             }
-            if profile_cfg.dynamic_vlan {
+            let ppsk_vlan = profile_cfg
+                .private_psks
+                .iter()
+                .any(|p| effective_private_psk_vlan(&fleet, p).is_some());
+            if profile_cfg.dynamic_vlan || ppsk_vlan {
                 p.insert("dynamic_vlan".into(), serde_json::json!(true));
                 let allowed = dynamic_vlan_allowlist(&fleet, profile_cfg);
                 if !allowed.is_empty() {
                     p.insert("dynamic_vlans".into(), serde_json::json!(allowed));
                 }
+            }
+            if !profile_cfg.private_psks.is_empty() {
+                let arr: Vec<serde_json::Value> = profile_cfg
+                    .private_psks
+                    .iter()
+                    .map(|ppsk| {
+                        let mut o = serde_json::Map::new();
+                        o.insert("name".into(), serde_json::json!(ppsk.name));
+                        if let Some(mac) = &ppsk.mac {
+                            o.insert("mac".into(), serde_json::json!(mac));
+                        }
+                        o.insert("key".into(), serde_json::json!(ppsk.key));
+                        if let Some(vid) = effective_private_psk_vlan(&fleet, ppsk) {
+                            o.insert("vlan".into(), serde_json::json!(vid));
+                        }
+                        if let Some(role) = &ppsk.client_role {
+                            o.insert("client_role".into(), serde_json::json!(role));
+                        }
+                        serde_json::Value::Object(o)
+                    })
+                    .collect();
+                p.insert("private_psks".into(), serde_json::json!(arr));
             }
             if profile_cfg.client_isolation {
                 p.insert("client_isolation".into(), serde_json::json!(true));
@@ -5290,5 +5531,202 @@ client-role "site-local" {
             let err = crate::config::validate_fleet(&fleet).unwrap_err();
             assert!(!err.is_empty(), "{needle}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod private_psk_config_tests {
+    use super::*;
+
+    const KDL: &str = r#"site "lab" {
+    country "NL"
+}
+vlans {
+    vlan "guest" {
+        vlan-id 105
+    }
+    vlan "iot" {
+        vlan-id 106
+    }
+}
+client-role "iot-role" {
+    base-acl "outbound-only"
+    vlan 106
+}
+ssid-profiles {
+    ssid-profile "corp" {
+        ssid "Corp"
+        encryption "wpa2-psk"
+        key "shared-fallback-psk"
+        vlan "guest"
+        private-psk "alice-laptop" {
+            mac "aa:bb:cc:dd:ee:ff"
+            key "alice-unique-psk"
+            vlan "guest"
+            client-role "iot-role"
+        }
+        private-psk "named-guest" {
+            key "guest-unique-psk"
+        }
+    }
+}
+ap-groups {
+    ap-group "default" {
+        site "lab"
+        radio "2g" {
+            ssid "corp"
+        }
+    }
+}
+ap "test-ap" {
+    site "lab"
+    ap-group "default"
+}
+"#;
+
+    fn seed_ap_info(store: &Arc<StateStore>) {
+        store.set_local(
+            StateKey::UserField { client: "ap:test-ap".into(), field: "ap_info".into() },
+            serde_json::json!({
+                "model": "Test Model",
+                "board": "test,board",
+                "arch": "aarch64",
+                "mem_kb": 239540,
+                "radios": [{"phy": "phy0", "driver": "mt798x-wmac", "band": "2g"}],
+                "mgmt_ip": "10.0.0.1"
+            }),
+            None,
+        );
+    }
+
+    #[test]
+    fn private_psks_parse_render_validate_and_publish() {
+        let fleet = parse_kdl(KDL).unwrap();
+        let profile = &fleet.ssid_profiles["corp"];
+        assert_eq!(profile.private_psks.len(), 2);
+        let alice = &profile.private_psks[0];
+        assert_eq!(alice.name, "alice-laptop");
+        assert_eq!(alice.mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(alice.key, "alice-unique-psk");
+        assert_eq!(alice.vlan, Some(105));
+        assert_eq!(alice.client_role.as_deref(), Some("iot-role"));
+        let unbound = &profile.private_psks[1];
+        assert_eq!(unbound.name, "named-guest");
+        assert_eq!(unbound.mac, None);
+        assert_eq!(effective_private_psk_vlan(&fleet, alice), Some(106));
+
+        crate::config::validate_fleet(&fleet).unwrap();
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("private-psk alice-laptop"), "{rendered}");
+        assert!(rendered.contains("alice-unique-psk"), "{rendered}");
+        assert!(rendered.contains("private-psk named-guest"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.ssid_profiles["corp"].private_psks, profile.private_psks);
+
+        let store = Arc::new(StateStore::new("ppsk-apply"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let p = store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "profile:wifictl_2g_105".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(p["dynamic_vlan"], true);
+        assert_eq!(p["dynamic_vlans"], serde_json::json!([105, 106]));
+        let psks = profile_private_psks(&p);
+        assert_eq!(psks.len(), 2);
+        assert_eq!(psks[0].vlan, Some(106), "role VLAN must override the PPSK VLAN");
+        assert_eq!(psks[1].mac, None);
+        assert!(private_psk_for_mac(&psks, "AA:BB:CC:DD:EE:FF").is_some());
+        assert_eq!(eligible_private_psks(&psks, "aa:bb:cc:dd:ee:ff").len(), 2);
+        assert_eq!(eligible_private_psks(&psks, "02:00:00:00:00:99").len(), 1);
+        assert_eq!(private_psk_by_name(&psks, "named-guest").unwrap().key, "guest-unique-psk");
+    }
+
+    #[test]
+    fn ppsk_vlan_without_static_fallback_publishes_default_radio_with_ifname() {
+        let kdl = r#"site "lab" {
+    country "NL"
+}
+vlans {
+    vlan "guest" {
+        vlan-id 105
+    }
+}
+ssid-profiles {
+    ssid-profile "corp" {
+        ssid "Corp"
+        encryption "wpa2-psk"
+        key "fallback-pass"
+        private-psk "named-guest" {
+            key "guest-unique-psk"
+            vlan "guest"
+        }
+    }
+}
+ap-groups {
+    ap-group "default" {
+        site "lab"
+        radio "2g" {
+            ssid "corp"
+        }
+    }
+}
+ap "test-ap" {
+    site "lab"
+    ap-group "default"
+}
+"#;
+        let fleet = parse_kdl(kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let store = Arc::new(StateStore::new("ppsk-no-fallback"));
+        seed_ap_info(&store);
+        apply_fleet(&fleet, &store).unwrap();
+        let p = store
+            .get(
+                &StateKey::UserField { client: "ap:test-ap".into(), field: "profile:default_radio0".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(p["ifname"], "phy0-ap0");
+        assert_eq!(p["device"], "radio0");
+        assert_eq!(p["dynamic_vlan"], true);
+        assert_eq!(p["dynamic_vlans"], serde_json::json!([105]));
+        let psks = profile_private_psks(&p);
+        assert_eq!(psks.len(), 1);
+        assert_eq!(psks[0].vlan, Some(105));
+    }
+
+    #[test]
+    fn invalid_private_psks_are_rejected() {
+        for (needle, replacement) in [
+            ("key \"alice-unique-psk\"", "key \"short\""),
+            ("encryption \"wpa2-psk\"", "encryption \"open\""),
+            ("client-role \"iot-role\"", "client-role \"missing-role\""),
+            ("mac \"aa:bb:cc:dd:ee:ff\"", "mac \"not-a-mac\""),
+            ("mac \"aa:bb:cc:dd:ee:ff\"", "mac \"00:00:00:00:00:00\""),
+            ("vlan \"guest\"", "vlan \"missing-vlan\""),
+        ] {
+            let bad = KDL.replacen(needle, replacement, 1);
+            let err = match parse_kdl(&bad) {
+                Ok(fleet) => crate::config::validate_fleet(&fleet).unwrap_err(),
+                Err(e) => e,
+            };
+            assert!(!err.is_empty(), "{needle}: {err}");
+        }
+        let dup_name = KDL.replace("private-psk \"named-guest\"", "private-psk \"alice-laptop\"");
+        assert!(parse_kdl(&dup_name).unwrap_err().contains("duplicate private-psk"));
+        let dup_mac = KDL.replace(
+            "private-psk \"named-guest\" {\n            key \"guest-unique-psk\"",
+            "private-psk \"named-guest\" {\n            mac \"aa:bb:cc:dd:ee:ff\"\n            key \"guest-unique-psk\"",
+        );
+        assert!(parse_kdl(&dup_mac).unwrap_err().contains("duplicate private-psk MAC"));
+        let dup_key = KDL.replace("key \"guest-unique-psk\"", "key \"alice-unique-psk\"");
+        let fleet = parse_kdl(&dup_key).unwrap();
+        assert!(crate::config::validate_fleet(&fleet).unwrap_err().contains("duplicate private-psk key"));
+        let fallback_key = KDL.replace("key \"guest-unique-psk\"", "key \"shared-fallback-psk\"");
+        let fleet = parse_kdl(&fallback_key).unwrap();
+        assert!(crate::config::validate_fleet(&fleet).unwrap_err().contains("differ from the fallback key"));
     }
 }

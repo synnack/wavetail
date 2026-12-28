@@ -113,7 +113,9 @@ const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
     "radius-secret", "vlan", "dynamic-vlan", "ft", "okc", "client-isolation",
+    "private-psk",
 ];
+const PRIVATE_PSK_PROPS: &[&str] = &["mac", "key", "vlan", "client-role"];
 const RADIO_PROFILE_PROPS: &[&str] = &[
     "htmode", "txpower", "channel", "min-rate", "basic-rate", "channel-width",
     "ofdma", "mu-mimo", "airtime-fairness", "beacon-interval", "dtim-period",
@@ -598,6 +600,10 @@ fn active_value_context(tokens: &[&str]) -> Option<(&'static str, String)> {
         }
         return None;
     }
+    if root == "ssid-profile" && rest.len() >= 5 && rest[2] == "private-psk" {
+        let prop = unique_prefix(rest[4], PRIVATE_PSK_PROPS).ok()?;
+        return Some((root, prop.to_string()));
+    }
     let props = props_for_root(root);
     if rest.len() >= 3 && rest[2] != "radio" {
         let prop = unique_prefix(rest[2], props).ok()?;
@@ -620,6 +626,9 @@ fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -
     }
     if root == "ssid-profile" && prop == "vlan" {
         return ctx.vlans.clone();
+    }
+    if root == "ssid-profile" && prop == "client-role" {
+        return ctx.client_roles.clone();
     }
     value_options_for(root, prop).iter().map(|s| s.to_string()).collect()
 }
@@ -728,6 +737,21 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
             let Ok(child) = unique_prefix(rest[3], ROUTED_INTERFACE_PROPS) else { return Vec::new(); };
             if with_values {
                 return value_options_with_context(root, child, ctx);
+            }
+        }
+        return Vec::new();
+    }
+    if root == "ssid-profile" && prop == "private-psk" {
+        if rest.len() == 3 {
+            return vec!["<ppsk-name>".to_string()];
+        }
+        if rest.len() == 4 {
+            return PRIVATE_PSK_PROPS.iter().map(|s| s.to_string()).collect();
+        }
+        if rest.len() == 5 {
+            let Ok(field) = unique_prefix(rest[4], PRIVATE_PSK_PROPS) else { return Vec::new(); };
+            if with_values {
+                return value_options_with_context(root, field, ctx);
             }
         }
         return Vec::new();
@@ -1033,6 +1057,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
             "reason" => "Reason for a blacklist entry",
+            "private-psk" => "Named private PSK entry (optional MAC, VLAN, client-role)",
             "base-acl" => "Base client ACL (outbound-only, none)",
             "source-prefix" => "Source CIDR prefix match for a client-role rule",
             "destination-prefix" => "Destination CIDR prefix match for a client-role rule",
@@ -4277,5 +4302,27 @@ mod client_role_cli_tests {
         assert_eq!(line, "set client-role managed acl rule winrm protocol ");
         let h = help_text("set client-role", &CompletionContext::default());
         assert!(h.contains("<role-name>"), "{h}");
+    }
+}
+
+#[cfg(test)]
+mod private_psk_cli_tests {
+    use super::*;
+
+    #[test]
+    fn private_psk_paths_complete() {
+        let ctx = CompletionContext::from_text(
+            "site \"lab\" {\n    country \"NL\"\n}\nvlans {\n    vlan \"guest\" {\n        vlan-id 105\n    }\n}\nclient-role \"iot\" {\n    base-acl outbound-only\n}\nssid-profiles {\n    ssid-profile \"corp\" {\n        ssid \"Corp\"\n        encryption \"wpa2-psk\"\n        key \"fallback-pass\"\n    }\n}\n",
+        );
+        let (_, cands) = complete_line("set ssid-profile corp private-psk alice ", &ctx);
+        for want in ["mac", "key", "vlan", "client-role"] {
+            assert!(cands.contains(&want.to_string()), "{want} missing: {cands:?}");
+        }
+        let (line, _) = complete_line("set ssid-profile corp private-psk alice cl", &ctx);
+        assert_eq!(line, "set ssid-profile corp private-psk alice client-role ");
+        let (line, _) = complete_line("set ssid-profile corp private-psk alice client-role ", &ctx);
+        assert_eq!(line, "set ssid-profile corp private-psk alice client-role iot ");
+        let (line, _) = complete_line("set ssid-profile corp private-psk alice vlan ", &ctx);
+        assert_eq!(line, "set ssid-profile corp private-psk alice vlan guest ");
     }
 }

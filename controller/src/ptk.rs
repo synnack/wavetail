@@ -5468,29 +5468,47 @@ pub fn handle_eapol(
         // SSID + PMK lookup: select the profile bound to the radio whose
         // monitor reported this frame (phy1-ap0 → default_radio1), else the
         // RADIUS-captured PMK keyed by (client, ssid).
-        let ssid_and_psk = find_ap_profile(store, ap_cn, iface, now);
-
-        let pmk: [u8; 32] = if let Some((ssid, psk, enc)) = &ssid_and_psk {
-            // PSK profiles must derive the PMK from their own passphrase;
-            // never reuse a stale RADIUS PMK captured for another SSID on
-            // the same client MAC. EAP/SAE/OWE profiles use the captured or
-            // agent-reported PMK.
-            if crate::encryption::is_psk(enc) {
-                pmk_from_psk(psk, ssid)
-            } else if crate::encryption::is_sae(enc) || crate::encryption::is_owe(enc) {
-                match lookup_radius_pmk(store, &client, ssid, now) {
-                    Some(pmk) => pmk,
-                    None => return Err("no PMK reported for client".into()),
-                }
-            } else {
-                match lookup_radius_pmk(store, &client, ssid, now) {
-                    Some(pmk) => pmk,
-                    None => pmk_from_psk(psk, ssid),
-                }
-            }
-        } else {
+        let profile_details = find_ap_profile_details(store, ap_cn, iface, now);
+        let profile_psks = profile_details
+            .as_ref()
+            .map(|(_, _, _, p)| p.clone())
+            .unwrap_or_default();
+        let ssid_and_psk = profile_details
+            .as_ref()
+            .map(|(s, k, e, _)| (s.clone(), k.clone(), e.clone()));
+        let Some((ssid_p, psk_p, enc_p, _)) = profile_details.as_ref() else {
             return Err("no profile for this AP; cannot resolve PMK".into());
         };
+        let enc = enc_p.clone();
+        // Candidate PMKs: for WPA2-PSK every eligible private PSK plus the
+        // shared fallback key; the M2 MIC picks the one the client used.
+        let mut candidates: Vec<([u8; 32], Option<crate::fleet::PrivatePskConfig>)> = Vec::new();
+        if crate::encryption::is_psk(&enc) {
+            for p in crate::fleet::eligible_private_psks(&profile_psks, &client) {
+                let pmk = pmk_from_psk(&p.key, ssid_p);
+                if !candidates.iter().any(|(x, _)| x == &pmk) {
+                    candidates.push((pmk, Some(p.clone())));
+                }
+            }
+            if !psk_p.is_empty() {
+                let pmk = pmk_from_psk(psk_p, ssid_p);
+                if !candidates.iter().any(|(x, _)| x == &pmk) {
+                    candidates.push((pmk, None));
+                }
+            }
+            if candidates.is_empty() {
+                candidates.push((pmk_from_psk(psk_p, ssid_p), None));
+            }
+        } else if crate::encryption::is_sae(&enc) || crate::encryption::is_owe(&enc) {
+            match lookup_radius_pmk(store, &client, ssid_p, now) {
+                Some(pmk) => candidates.push((pmk, None)),
+                None => return Err("no PMK reported for client".into()),
+            }
+        } else {
+            let pmk = lookup_radius_pmk(store, &client, ssid_p, now)
+                .unwrap_or_else(|| pmk_from_psk(psk_p, ssid_p));
+            candidates.push((pmk, None));
+        }
 
         // SNonce from M2; ANonce from the recorded M1.
         let anonce_hex = store
@@ -5506,10 +5524,6 @@ pub fn handle_eapol(
 
         // Verify the KCK MIC against M2 — this proves the derived PTK matches
         // the client's, since the client computed the MIC with its own KCK.
-        let enc = ssid_and_psk
-            .as_ref()
-            .map(|(_, _, e)| e.clone())
-            .unwrap_or_default();
         let ver = ek.key_info & 7;
         // 802.11r: if the client selected an FT AKM, derive PMK-R0/R1 and the
         // FT PTK instead of the normal PMK-to-PTK expansion. This applies to
@@ -5520,108 +5534,161 @@ pub fn handle_eapol(
             md: [u8; 2],
             pmk_r1_name: [u8; 16],
         }
-        let mut ft_ctx: Option<FtCtx> = None;
         let profile = iface.and_then(|i| crate::ft::profile_for(store, ap_cn, i, now));
         let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or(false)
             || crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
                 .map(|p| p.ft)
                 .unwrap_or(false);
-        let mut ft_ptk: Option<[u8; 64]> = None;
-        if ft_profile {
-            if let Some(kd) = eapol_key_data(frame) {
-                if let Some(rsn_elem) = crate::ft_keys::find_ie(kd, 48) {
-                    if let Some(rsn) = crate::ft_keys::parse_rsn_ie(rsn_elem) {
-                        if let Some(ft_sel) = rsn
-                            .akms
-                            .iter()
-                            .copied()
-                            .find(|&a| crate::ft_keys::is_ft_akm_selector(a))
-                        {
-                            let (ssid, psk, _) = ssid_and_psk.as_ref().unwrap();
-                            let xxkey: Vec<u8> = if ft_sel == crate::ft_keys::AKM_FT_PSK {
-                                pmk_from_psk(psk, ssid).to_vec()
-                            } else if ft_sel == crate::ft_keys::AKM_FT_SAE {
-                                crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
-                                    .unwrap_or_else(|| pmk.to_vec())
-                            } else {
-                                crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
-                                    .unwrap_or_else(|| pmk.to_vec())
-                            };
-                            let keyed = profile.as_ref().map(|p| p.controller_keyed).unwrap_or(false)
-                                || bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
-                            let r0kh_id: Vec<u8> = if keyed {
-                                crate::ft::keyed_r0kh_id(ssid).into_bytes()
-                            } else {
-                                let iface_s = iface.unwrap_or("");
-                                let cfg = crate::ft::ft_peer_config(store, ap_cn, iface_s, now);
-                                cfg.and_then(|c| c.get("r0kh_id").and_then(|v| v.as_str()).map(String::from))
-                                    .unwrap_or_else(|| crate::ft::r0kh_id(ap_cn, iface_s))
-                                    .into_bytes()
-                            };
-                            let md = crate::ft::mobility_domain(ssid);
-                            let bssid_mac = bssid_mac(&bssid);
-                            if let Some((pmk_r0, pmk_r0_name)) =
-                                crate::ft_keys::derive_pmk_r0(&xxkey, ssid, &md, &r0kh_id, &src)
+        let mut matched: Option<(
+            [u8; 32],
+            Option<crate::fleet::PrivatePskConfig>,
+            [u8; 64],
+            Option<FtCtx>,
+        )> = None;
+        let mut ft_mismatch = false;
+        for (cand_pmk, cand_psk) in candidates {
+            let mut ft_ctx: Option<FtCtx> = None;
+            let mut ft_ptk: Option<[u8; 64]> = None;
+            if ft_profile {
+                if let Some(kd) = eapol_key_data(frame) {
+                    if let Some(rsn_elem) = crate::ft_keys::find_ie(kd, 48) {
+                        if let Some(rsn) = crate::ft_keys::parse_rsn_ie(rsn_elem) {
+                            if let Some(ft_sel) = rsn
+                                .akms
+                                .iter()
+                                .copied()
+                                .find(|&a| crate::ft_keys::is_ft_akm_selector(a))
                             {
-                                let (pmk_r1, pmk_r1_name) =
-                                    crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, &src);
-                                if !rsn.pmkids.iter().any(|p| p == &pmk_r1_name) {
-                                    crate::users::bump_counter(store, &client, "auth_failures");
-                                    return Ok(report(false, "ft pmkr1name mismatch"));
+                                let (ssid, psk, _) = ssid_and_psk.as_ref().unwrap();
+                                let xxkey: Vec<u8> = if ft_sel == crate::ft_keys::AKM_FT_PSK {
+                                    cand_pmk.to_vec()
+                                } else if ft_sel == crate::ft_keys::AKM_FT_SAE {
+                                    crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
+                                        .unwrap_or_else(|| cand_pmk.to_vec())
+                                } else {
+                                    crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
+                                        .unwrap_or_else(|| cand_pmk.to_vec())
+                                };
+                                let keyed = profile.as_ref().map(|p| p.controller_keyed).unwrap_or(false)
+                                    || bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
+                                let r0kh_id: Vec<u8> = if keyed {
+                                    crate::ft::keyed_r0kh_id(ssid).into_bytes()
+                                } else {
+                                    let iface_s = iface.unwrap_or("");
+                                    let cfg = crate::ft::ft_peer_config(store, ap_cn, iface_s, now);
+                                    cfg.and_then(|c| c.get("r0kh_id").and_then(|v| v.as_str()).map(String::from))
+                                        .unwrap_or_else(|| crate::ft::r0kh_id(ap_cn, iface_s))
+                                        .into_bytes()
+                                };
+                                let md = crate::ft::mobility_domain(ssid);
+                                let bssid_mac = bssid_mac(&bssid);
+                                if let Some((pmk_r0, pmk_r0_name)) =
+                                    crate::ft_keys::derive_pmk_r0(&xxkey, ssid, &md, &r0kh_id, &src)
+                                {
+                                    let (pmk_r1, pmk_r1_name) =
+                                        crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, &src);
+                                    if !rsn.pmkids.iter().any(|p| p == &pmk_r1_name) {
+                                        ft_mismatch = true;
+                                        continue;
+                                    }
+                                    let ptk = crate::ft_keys::derive_ft_ptk(
+                                        &pmk_r1, &snonce, &anonce, &bssid_mac, &src,
+                                    );
+                                    ft_ptk = Some(ptk);
+                                    ft_ctx = Some(FtCtx { r0kh_id, md, pmk_r1_name });
                                 }
-                                let ptk = crate::ft_keys::derive_ft_ptk(
-                                    &pmk_r1, &snonce, &anonce, &bssid_mac, &src,
-                                );
-                                ft_ptk = Some(ptk);
-                                ft_ctx = Some(FtCtx { r0kh_id, md, pmk_r1_name });
                             }
                         }
                     }
                 }
             }
+            // Key descriptor version 3 (AES-128-CMAC / KDF-SHA256) is used by
+            // WPA3 and WPA2-SHA256 AKMs; WPA2 enterprise uses version 2
+            // (HMAC-SHA1). Version 0 (AKM-defined) is used by SAE/FT-SAE
+            // (AES-CMAC MIC) and OWE (HMAC-SHA256 MIC). Prefer the per-frame
+            // descriptor version over the profile string so mixed WPA2/WPA3
+            // BSSes work for both clients.
+            let is_sae_profile = crate::encryption::is_sae(&enc);
+            let is_owe_profile = crate::encryption::is_owe(&enc);
+            let sae_akm = is_sae_profile || ft_ctx.is_some();
+            let sha256_akm = ver == 3
+                || is_sae_profile
+                || is_owe_profile
+                || (ver == 0 && sae_akm)
+                || (ver != 2 && (crate::encryption::is_wpa3(&enc) || enc.to_ascii_lowercase().contains("sha256")));
+            let ptk = if let Some(ptk) = ft_ptk {
+                ptk
+            } else if sha256_akm {
+                derive_ptk_sha256(&cand_pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+            } else {
+                derive_ptk(&cand_pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+            };
+            let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+            let mic_verified = if is_owe_profile && ver == 0 {
+                verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+            } else if ver == 3 || (ver == 0 && (is_sae_profile || ft_ctx.is_some())) {
+                verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
+            } else if sha256_akm {
+                verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
+            } else {
+                verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic)
+            };
+            if mic_verified {
+                matched = Some((cand_pmk, cand_psk, ptk, ft_ctx));
+                break;
+            }
         }
-        // Key descriptor version 3 (AES-128-CMAC / KDF-SHA256) is used by
-        // WPA3 and WPA2-SHA256 AKMs; WPA2 enterprise uses version 2
-        // (HMAC-SHA1). Version 0 (AKM-defined) is used by SAE/FT-SAE
-        // (AES-CMAC MIC) and OWE (HMAC-SHA256 MIC). Prefer the per-frame
-        // descriptor version over the profile string so mixed WPA2/WPA3
-        // BSSes work for both clients.
-        let is_sae_profile = crate::encryption::is_sae(&enc);
-        let is_owe_profile = crate::encryption::is_owe(&enc);
-        let sae_akm = is_sae_profile || ft_ctx.is_some();
-        let sha256_akm = ver == 3
-            || is_sae_profile
-            || is_owe_profile
-            || (ver == 0 && sae_akm)
-            || (ver != 2 && (crate::encryption::is_wpa3(&enc) || enc.to_ascii_lowercase().contains("sha256")));
-        let ptk = if let Some(ptk) = ft_ptk {
-            ptk
-        } else if sha256_akm {
-            derive_ptk_sha256(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
-        } else {
-            derive_ptk(&pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
-        };
-        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let mic_verified = if is_owe_profile && ver == 0 {
-            verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
-        } else if ver == 3 || (ver == 0 && (is_sae_profile || ft_ctx.is_some())) {
-            verify_mic_cmac(&kck, &ek.frame_mic_zeroed, &ek.mic)
-        } else if sha256_akm {
-            verify_mic_sha256(&kck, &ek.frame_mic_zeroed, &ek.mic)
-        } else {
-            verify_mic(&kck, &ek.frame_mic_zeroed, &ek.mic)
-        };
-        if !mic_verified {
+        let Some((pmk, matched_psk, ptk, ft_ctx)) = matched else {
             crate::users::bump_counter(store, &client, "auth_failures");
-            return Ok(report(false, "kck mic mismatch (wrong pmk or nonces)"));
-        }
-        // Classify how this handshake was authorized, for the authorize log
-        // and user state: FT/11r, cached-PMKSA OKC, a full RADIUS/EAP run,
-        // or a plain 4-way handshake (PSK/SAE/OWE).
+            return Ok(report(
+                false,
+                if ft_mismatch {
+                    "ft pmkr1name mismatch"
+                } else {
+                    "kck mic mismatch (wrong pmk or nonces)"
+                },
+            ));
+        };
+        // Apply the matched private PSK's role/VLAN policy (WPA2-PSK: chosen
+        // by M2 MIC; SAE: named by hostapd in the association report).
         let is_psk_prof = crate::encryption::is_psk(&enc);
         let is_sae_prof = crate::encryption::is_sae(&enc);
         let is_owe_prof = crate::encryption::is_owe(&enc);
         let is_enterprise_prof = crate::encryption::is_enterprise(&enc);
+        if let Some(psk) = &matched_psk {
+            crate::users::apply_private_psk(store, ap_cn, iface, &client, psk, now);
+        } else if is_psk_prof {
+            if !profile_psks.is_empty() {
+                let policy = iface.and_then(|i| {
+                    crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, i, now)
+                });
+                crate::users::clear_client_role(store, &client);
+                crate::users::clear_private_psk(store, &client);
+                crate::users::apply_radius_vlan(store, &client, policy.as_ref(), None, now);
+            }
+        } else if is_sae_prof || is_owe_prof {
+            let stored_name = store
+                .get(
+                    &StateKey::UserField { client: client.clone(), field: "psk_name".into() },
+                    now,
+                )
+                .and_then(|v| v.as_str().map(String::from));
+            if let Some(name) = stored_name {
+                if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, &name) {
+                    let mac_ok = psk
+                        .mac
+                        .as_ref()
+                        .map(|m| m.eq_ignore_ascii_case(&client))
+                        .unwrap_or(true);
+                    if mac_ok {
+                        crate::users::apply_private_psk(store, ap_cn, iface, &client, psk, now);
+                    }
+                }
+            }
+        }
+        // Classify how this handshake was authorized, for the authorize log
+        // and user state: FT/11r, cached-PMKSA OKC, a full RADIUS/EAP run,
+        // or a plain 4-way handshake (PSK/SAE/OWE).
         let assoc_akm = store
             .get(
                 &StateKey::UserField { client: client.clone(), field: "assoc_akm".into() },
@@ -5675,6 +5742,7 @@ pub fn handle_eapol(
             "4wh"
         };
         let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
         let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
         let ssid = ssid_and_psk.as_ref().map(|(s, _, _)| s.clone()).unwrap_or_default();
         let suite = eapol_pairwise_suite(frame).unwrap_or_else(|| {
@@ -5999,6 +6067,17 @@ pub fn find_ap_profile(
     iface: Option<&str>,
     at_ms: u64,
 ) -> Option<(String, String, String)> {
+    find_ap_profile_details(store, ap_cn, iface, at_ms)
+        .map(|(ssid, key, enc, _)| (ssid, key, enc))
+}
+
+/// Like `find_ap_profile`, but also returns the profile's private PSKs.
+pub fn find_ap_profile_details(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: Option<&str>,
+    at_ms: u64,
+) -> Option<(String, String, String, Vec<crate::fleet::PrivatePskConfig>)> {
     let want = iface.and_then(|i| {
         i.strip_prefix("phy")
             .and_then(|rest| rest.split('-').next())
@@ -6025,7 +6104,8 @@ pub fn find_ap_profile(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let entry = (ssid, key, enc);
+            let psks = crate::fleet::profile_private_psks(&u.value);
+            let entry = (ssid, key, enc, psks);
             if let Some(iface) = iface {
                 if u.value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
                     || u.value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
@@ -7090,4 +7170,155 @@ mod ft_controller_tests {
         assert_eq!(info.akms, vec![5, 3, 1]);
     }
 
+}
+
+#[cfg(test)]
+mod private_psk_keyed_tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+
+    const AP: &str = "ap1";
+    const IFACE: &str = "phy0-ap0";
+    const SSID: &str = "ppsk-ssid";
+    const BSSID: [u8; 6] = [0x02, 0, 0, 0, 0, 0x22];
+
+    fn rsn_ie() -> Vec<u8> {
+        vec![
+            0x30, 20, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+        ]
+    }
+
+    fn setup() -> StateStore {
+        let s = StateStore::new("ppsk-keyed-test");
+        s.set_local(
+            StateKey::UserField { client: format!("ap:{AP}"), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": IFACE,
+                "ssid": SSID,
+                "encryption": "wpa2-psk",
+                "key": "fallback-pass",
+                "vlan": 105,
+                "dynamic_vlan": true,
+                "dynamic_vlans": [105, 106],
+                "controller_keyed": true,
+                "private_psks": [
+                    {"name": "alice", "mac": "02:00:00:00:00:01", "key": "alice-pass",
+                     "vlan": 105, "client_role": "iot"},
+                    {"name": "named", "key": "named-pass", "vlan": 106}
+                ],
+            }),
+            None,
+        );
+        s.set_local(
+            StateKey::UserField { client: format!("ap:{AP}"), field: "keyed_bss".into() },
+            serde_json::json!({ IFACE: mac_str(&BSSID) }),
+            None,
+        );
+        s
+    }
+
+    fn trigger_m1(store: &StateStore, client: &[u8; 6]) {
+        let _ = handle_assoc_keyed(store, AP, client, IFACE, crate::now_ms()).expect("M1");
+    }
+
+    fn m2_with_key(store: &StateStore, client: &[u8; 6], key: &str) -> Vec<u8> {
+        let client_s = mac_str(client);
+        let now = crate::now_ms();
+        let anonce_hex = store
+            .get(
+                &StateKey::UserField { client: format!("eapol:{client_s}"), field: "m1".into() },
+                now,
+            )
+            .and_then(|v| v.get("anonce").and_then(|a| a.as_str()).map(String::from))
+            .expect("anonce");
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.chars().collect::<Vec<_>>().chunks(2).enumerate() {
+            let s: String = ch.iter().collect();
+            anonce[i] = u8::from_str_radix(&s, 16).unwrap();
+        }
+        let pmk = pmk_from_psk(key, SSID);
+        let snonce = [7u8; 32];
+        let ptk = derive_ptk(&pmk, &BSSID, client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let m2 = build_eapol_key(
+            0x0008 | 0x0100 | 2,
+            16,
+            1,
+            &snonce,
+            &rsn_ie(),
+            Some(&kck),
+            &BSSID,
+            client,
+        );
+        m2[14..].to_vec()
+    }
+
+    #[test]
+    fn keyed_wpa2_psk_selects_mac_bound_unbound_and_fallback_keys() {
+        let store = setup();
+        let alice = [0x02, 0, 0, 0, 0, 1];
+        trigger_m1(&store, &alice);
+        let m2 = m2_with_key(&store, &alice, "alice-pass");
+        let r = handle_eapol(&store, AP, &alice, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        let at = crate::now_ms();
+        assert_eq!(
+            store
+                .get(&StateKey::UserField { client: mac_str(&alice), field: "psk_name".into() }, at)
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("alice".into())
+        );
+        assert_eq!(crate::users::client_role_for(&store, &mac_str(&alice), at).as_deref(), Some("iot"));
+        assert_eq!(crate::users::radius_vlan_for(&store, &mac_str(&alice), at), Some(105));
+
+        // Unbound named PPSK works for any MAC and carries its own VLAN.
+        let other = [0x02, 0, 0, 0, 0, 2];
+        trigger_m1(&store, &other);
+        let m2 = m2_with_key(&store, &other, "named-pass");
+        let r = handle_eapol(&store, AP, &other, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        assert_eq!(
+            store
+                .get(&StateKey::UserField { client: mac_str(&other), field: "psk_name".into() }, at)
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("named".into())
+        );
+        assert_eq!(crate::users::radius_vlan_for(&store, &mac_str(&other), at), Some(106));
+
+        // Shared fallback key still works and leaves no PPSK name/role.
+        let fallback = [0x02, 0, 0, 0, 0, 3];
+        trigger_m1(&store, &fallback);
+        let m2 = m2_with_key(&store, &fallback, "fallback-pass");
+        let r = handle_eapol(&store, AP, &fallback, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
+        assert!(store
+            .get(&StateKey::UserField { client: mac_str(&fallback), field: "psk_name".into() }, at)
+            .map(|v| v.is_null())
+            .unwrap_or(true));
+        assert_eq!(crate::users::radius_vlan_for(&store, &mac_str(&fallback), at), None);
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac_str(&fallback), field: "vlan".into() }, at),
+            Some(serde_json::json!(105))
+        );
+    }
+
+    #[test]
+    fn keyed_wpa2_psk_rejects_wrong_key() {
+        let store = setup();
+        let client = [0x02, 0, 0, 0, 0, 9];
+        trigger_m1(&store, &client);
+        let m2 = m2_with_key(&store, &client, "wrong-pass");
+        let r = handle_eapol(&store, AP, &client, &BSSID, &m2, Some(IFACE)).unwrap();
+        assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)", "{r}");
+        let failures = store
+            .get(
+                &StateKey::UserField { client: mac_str(&client), field: "auth_failures".into() },
+                crate::now_ms(),
+            )
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        assert!(failures >= 1);
+    }
 }

@@ -718,6 +718,38 @@ pub(crate) fn clear_client_role(store: &StateStore, mac: &str) {
     );
 }
 
+/// Apply the role/VLAN policy of a matched private PSK, mirroring RADIUS
+/// Filter-Id/Tunnel-Password handling. The matched name is kept for display
+/// and for later SAE handshakes that only carry the agent-reported name.
+pub(crate) fn apply_private_psk(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: Option<&str>,
+    mac: &str,
+    psk: &crate::fleet::PrivatePskConfig,
+    at_ms: u64,
+) {
+    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    let policy = iface.and_then(|i| {
+        crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, i, at_ms)
+    });
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "psk_name".into() },
+        serde_json::json!(psk.name),
+        ttl,
+    );
+    apply_client_role(store, mac, psk.client_role.as_deref(), at_ms);
+    apply_radius_vlan(store, mac, policy.as_ref(), psk.vlan, at_ms);
+}
+
+pub(crate) fn clear_private_psk(store: &StateStore, mac: &str) {
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "psk_name".into() },
+        serde_json::Value::Null,
+        None,
+    );
+}
+
 /// Record the RADIUS-assigned dynamic VLAN as the client's effective VLAN.
 /// A configured client-role VLAN overrides the RADIUS/profile VLAN. With no
 /// override the profile's static fallback VLAN is restored.
@@ -783,6 +815,11 @@ pub(crate) fn clear_radius_vlan(store: &StateStore, mac: &str) {
         serde_json::Value::Null,
         None,
     );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "psk_name".into() },
+        serde_json::Value::Null,
+        None,
+    );
 }
 
 pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u64) {
@@ -799,6 +836,11 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
     );
     store.set_local(
         StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "psk_name".into() },
         serde_json::Value::Null,
         None,
     );

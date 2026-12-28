@@ -1,8 +1,39 @@
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
-index e37579e..ee5701b 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -2339,6 +2339,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
+@@ -2067,6 +2067,23 @@
+ 			goto fail;
+ 	}
+ 
++	pos2 = os_strstr(val, "|wifictl_name=");
++	if (pos2) {
++		const char *nend;
++		size_t nlen;
++
++		if (!end)
++			end = pos2;
++		pos2 += 14;
++		nend = os_strchr(pos2, '|');
++		nlen = nend ? (size_t) (nend - pos2) : os_strlen(pos2);
++		pw->wifictl_name = os_malloc(nlen + 1);
++		if (!pw->wifictl_name)
++			goto fail;
++		os_memcpy(pw->wifictl_name, pos2, nlen);
++		pw->wifictl_name[nlen] = '\0';
++	}
++
+ 	if (!end) {
+ 		pw->password = os_strdup(val);
+ 		if (!pw->password)
+@@ -2098,6 +2115,7 @@
+ fail:
+ 	str_clear_free(pw->password);
+ 	os_free(pw->identifier);
++	os_free(pw->wifictl_name);
+ #ifdef CONFIG_SAE_PK
+ 	sae_deinit_pk(pw->pk);
+ #endif /* CONFIG_SAE_PK */
+@@ -2339,6 +2357,8 @@
  		bss->start_disabled = atoi(pos);
  	} else if (os_strcmp(buf, "ap_isolate") == 0) {
  		bss->isolate = atoi(pos);
@@ -12,10 +43,17 @@ index e37579e..ee5701b 100644
  		bss->ap_max_inactivity = atoi(pos);
  	} else if (os_strcmp(buf, "skip_inactivity_poll") == 0) {
 diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
-index af0d785..c514a8a 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -352,6 +352,11 @@ struct hostapd_bss_config {
+@@ -254,6 +254,7 @@
+ 	struct sae_password_entry *next;
+ 	char *password;
+ 	char *identifier;
++	char *wifictl_name;
+ 	u8 peer_addr[ETH_ALEN];
+ 	int vlan_id;
+ 	struct sae_pt *pt;
+@@ -352,6 +353,11 @@
  	int num_deny_mac;
  	int wds_sta;
  	int isolate;
@@ -27,11 +65,21 @@ index af0d785..c514a8a 100644
  	int start_disabled;
  
  	int auth_algs; /* bitfield of allowed IEEE 802.11 authentication
+diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -785,6 +785,7 @@
+ 		pw = pw->next;
+ 		str_clear_free(tmp->password);
+ 		os_free(tmp->identifier);
++		os_free(tmp->wifictl_name);
+ #ifdef CONFIG_SAE
+ 		sae_deinit_pt(tmp->pt);
+ #endif /* CONFIG_SAE */
 diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
-index ca1210c..34485cb 100644
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
-@@ -568,7 +568,15 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
+@@ -568,7 +568,15 @@
  	ap_copy_sta_supp_op_classes(sta, elems.supp_op_classes,
  				    elems.supp_op_classes_len);
  
@@ -49,10 +97,9 @@ index ca1210c..34485cb 100644
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
-index f2f0c29..75a64e5 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4168,6 +4168,11 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4168,6 +4168,11 @@
  		accounting_sta_start(hapd, sta);
  	}
  
@@ -64,7 +111,7 @@ index f2f0c29..75a64e5 100644
  	/* Start IEEE 802.1X authentication process for new stations */
  	ieee802_1x_new_station(hapd, sta);
  	if (reassoc) {
-@@ -4183,6 +4188,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4183,6 +4188,7 @@
  		 * based on the port authorized event. */
  		wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);
  	}
@@ -73,7 +120,6 @@ index f2f0c29..75a64e5 100644
  	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
  		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
-index 8197fd5..7ac8860 100644
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
 @@ -13,6 +13,10 @@
@@ -87,7 +133,7 @@ index 8197fd5..7ac8860 100644
  #include "neighbor_db.h"
  #include "wps_hostapd.h"
  #include "sta_info.h"
-@@ -1643,9 +1647,337 @@ hostapd_bss_get_sta_ies(struct ubus_context *ctx, struct ubus_object *obj,
+@@ -1643,9 +1647,369 @@
  #endif
  
  
@@ -310,6 +356,7 @@ index 8197fd5..7ac8860 100644
 +	u8 addr[ETH_ALEN];
 +	int ft = 0, sae = 0;
 +	u32 akm = 0;
++	const char *psk_name = NULL;
 +
 +	blobmsg_parse(wifictl_sta_info_policy, 1, tb, blob_data(msg),
 +		      blob_len(msg));
@@ -323,13 +370,44 @@ index 8197fd5..7ac8860 100644
 +		ft = wpa_key_mgmt_ft(akm) ? 1 : 0;
 +	}
 +#ifdef CONFIG_SAE
-+	if (sta->sae)
++	if (sta->sae) {
++		struct sae_password_entry *pw;
++		const void *used_pw = NULL;
++
 +		sae = 1;
++		if (sta->sae->tmp)
++			used_pw = sta->sae->tmp->used_pw;
++		if (used_pw) {
++			for (pw = hapd->conf->sae_passwords; pw; pw = pw->next) {
++				if ((const void *) pw != used_pw)
++					continue;
++				if (pw->wifictl_name && pw->wifictl_name[0])
++					psk_name = pw->wifictl_name;
++				else if (pw->identifier && pw->identifier[0])
++					psk_name = pw->identifier;
++				break;
++			}
++		}
++	}
 +#endif /* CONFIG_SAE */
++	if (!psk_name && sta->wpa_sm && sta->wpa_sm->PTK_valid &&
++	    sta->wpa_sm->pmk_len >= PMK_LEN) {
++		struct hostapd_wpa_psk *psk;
++
++		for (psk = hapd->conf->ssid.wpa_psk; psk; psk = psk->next) {
++			if (psk->keyid[0] &&
++			    os_memcmp(psk->psk, sta->wpa_sm->PMK, PMK_LEN) == 0) {
++				psk_name = psk->keyid;
++				break;
++			}
++		}
++	}
 +	blob_buf_init(&b, 0);
 +	blobmsg_add_u8(&b, "ft", ft);
 +	blobmsg_add_u8(&b, "sae", sae);
 +	blobmsg_add_u32(&b, "akm", akm);
++	if (psk_name)
++		blobmsg_add_string(&b, "psk_name", psk_name);
 +	ubus_send_reply(ctx, req, b.head);
 +	return 0;
 +}
@@ -426,10 +504,9 @@ index 8197fd5..7ac8860 100644
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
-index d5400a9..8f16ac9 100644
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c
-@@ -3284,6 +3284,40 @@ static int wpa_ft_process_auth_req(struct wpa_state_machine *sm,
+@@ -3284,6 +3284,40 @@
  		goto pmk_r1_derived;
  	}
  

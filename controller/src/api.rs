@@ -75,6 +75,9 @@ struct ClientAssocRequest {
     /// Hostapd WPA_KEY_MGMT_* bitmask for the client's selected AKM.
     #[serde(default)]
     akm: Option<u32>,
+    /// Matched private-PSK name reported by hostapd (WPA2-PSK/SAE).
+    #[serde(default)]
+    psk_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1664,6 +1667,45 @@ async fn route_inner(
                             );
                         }
                         None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
+                    }
+                }
+            }
+            // Private PSK policy: hostapd names the matched PPSK (SAE and
+            // non-keyed WPA2-PSK); the controller applies its role/VLAN like
+            // RADIUS Filter-Id/Tunnel-Password. Keyed WPA2-PSK is resolved
+            // during M2 MIC verification instead.
+            let profile_psks = req
+                .iface
+                .as_deref()
+                .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
+                .unwrap_or_default();
+            if !profile_psks.is_empty() && req.new_assoc {
+                crate::users::clear_client_role(store, &req.mac);
+                crate::users::clear_private_psk(store, &req.mac);
+                crate::users::apply_radius_vlan(
+                    store,
+                    &req.mac,
+                    profile_policy.as_ref(),
+                    None,
+                    assoc_now,
+                );
+            }
+            if let Some(name) = req.psk_name.as_deref() {
+                if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, name) {
+                    let mac_ok = psk
+                        .mac
+                        .as_ref()
+                        .map(|m| m.eq_ignore_ascii_case(&req.mac))
+                        .unwrap_or(true);
+                    if mac_ok {
+                        crate::users::apply_private_psk(
+                            store,
+                            cn,
+                            req.iface.as_deref(),
+                            &req.mac,
+                            psk,
+                            assoc_now,
+                        );
                     }
                 }
             }
@@ -4610,5 +4652,78 @@ mod state_ap_expire_tests {
         let body: serde_json::Value = serde_json::from_slice(&resp[i + 4..]).unwrap();
         assert_eq!(body["stale_clients"], 1);
         assert!(store.get(&StateKey::UserField { client: stale.into(), field: "ap".into() }, now_ms()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod private_psk_api_tests {
+    use super::*;
+    use crate::{StateKey, StateStore};
+
+    #[tokio::test]
+    async fn assoc_report_applies_matched_private_psk_policy() {
+        let store = StateStore::new("ppsk-api");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "Corp",
+                "encryption": "wpa2-psk",
+                "key": "fallback-pass",
+                "vlan": 105,
+                "dynamic_vlan": true,
+                "dynamic_vlans": [105, 106],
+                "private_psks": [
+                    {"name": "alice", "mac": "02:00:00:00:00:01", "key": "alice-pass",
+                     "vlan": 105, "client_role": "iot"}
+                ],
+            }),
+            None,
+        );
+        let role = crate::fleet::ClientRoleConfig {
+            base_acl: crate::acl::ACL_OUTBOUND_ONLY.into(),
+            vlan: Some(106),
+            rules: vec![],
+        };
+        store.set_local(
+            StateKey::UserField { client: "client-role:iot".into(), field: "config".into() },
+            serde_json::to_value(&role).unwrap(),
+            None,
+        );
+        let mac = "02:00:00:00:00:01";
+        let body = serde_json::json!({
+            "mac": mac, "vlan": 105, "band": "2g", "iface": "phy0-ap0",
+            "authorized": true, "new_assoc": true, "psk_name": "alice",
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
+        let at = crate::now_ms();
+        assert_eq!(
+            store
+                .get(&StateKey::UserField { client: mac.into(), field: "psk_name".into() }, at)
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("alice".into())
+        );
+        assert_eq!(crate::users::client_role_for(&store, mac, at).as_deref(), Some("iot"));
+        assert_eq!(crate::users::radius_vlan_for(&store, mac, at), Some(106));
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "vlan".into() }, at),
+            Some(serde_json::json!(106))
+        );
+
+        // A new association without a matched PPSK clears the stale role/VLAN.
+        let body = serde_json::json!({
+            "mac": mac, "vlan": 105, "band": "2g", "iface": "phy0-ap0",
+            "authorized": true, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap1"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        assert!(crate::users::client_role_for(&store, mac, at).is_none());
+        assert_eq!(crate::users::radius_vlan_for(&store, mac, at), None);
+        assert_eq!(
+            store.get(&StateKey::UserField { client: mac.into(), field: "vlan".into() }, at),
+            Some(serde_json::json!(105))
+        );
     }
 }

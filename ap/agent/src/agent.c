@@ -61,12 +61,14 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		       bool force, bool new_assoc, bool ft, unsigned akm);
 static void assoc_schedule_post(const char *ifname, const char *mac);
 static const char *json_get_string(json_object *obj, const char *key);
+static bool json_get_bool_or(json_object *obj, const char *key, bool def);
 static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t tklen,
 			  char *suite, size_t suitelen, char *aa, size_t aalen);
 static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 			  const char *suite, const char *aa, bool ft);
 static bool sta_uses_ft(const char *iface, const char *mac);
-static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm);
+static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm,
+			 char *psk_name, size_t psk_name_len);
 static bool sta_authorized_ubus(const char *iface, const char *mac);
 static void report_sta_pmk(const char *iface, const char *mac);
 static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
@@ -221,7 +223,7 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 		bool ft = false;
 		unsigned akm = 0;
 		if (ifname_is_keyed(ifname)) {
-			(void)sta_key_info(ifname, mac, &ft, &akm);
+			(void)sta_key_info(ifname, mac, &ft, &akm, NULL, 0);
 			char tk[33], suite[8], aa[18];
 			if (query_sta_key(ifname, mac, tk, sizeof(tk), suite,
 					  sizeof(suite), aa, sizeof(aa))) {
@@ -1885,10 +1887,10 @@ static char *https_request(const char *url, const char *method, const char *path
 
 static bool safe_ifaces(const char *s)
 {
-	if (!s || !*s) return false;
+	if (!s || !*s || strlen(s) > 256) return false;
 	for (const char *p = s; *p; p++) {
 		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-		      (*p >= '0' && *p <= '9') || *p == '_' || *p == ','))
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == ','))
 			return false;
 	}
 	return true;
@@ -1902,6 +1904,148 @@ static bool safe_value(const char *s)
 			return false;
 	}
 	return true;
+}
+
+static bool safe_ppsk_name(const char *s)
+{
+	size_t n;
+	if (!s || !(n = strlen(s)) || n > 24)
+		return false;
+	for (const char *p = s; *p; p++) {
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.'))
+			return false;
+	}
+	return true;
+}
+
+static bool safe_mac_addr(const char *s)
+{
+	if (!s || strlen(s) != 17)
+		return false;
+	for (int i = 0; i < 6; i++) {
+		if (!isxdigit((unsigned char)s[i * 3]) ||
+		    !isxdigit((unsigned char)s[i * 3 + 1]))
+			return false;
+		if (i < 5 && s[i * 3 + 2] != ':')
+			return false;
+	}
+	if (!strcasecmp(s, "00:00:00:00:00:00") ||
+	    !strcasecmp(s, "ff:ff:ff:ff:ff:ff"))
+		return false;
+	return true;
+}
+
+static bool safe_ppsk_key(const char *s)
+{
+	size_t n;
+	if (!s || (n = strlen(s)) < 8 || n > 63)
+		return false;
+	for (const char *p = s; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c == '|' || c == '\n' || c == '\r' || c < 0x20)
+			return false;
+	}
+	return true;
+}
+
+/// Atomically write the per-BSS private-PSK file (wpa_psk_file or
+/// sae_password_file). Returns true when at least one valid entry was
+/// written; otherwise removes the file and returns false.
+static bool write_private_psk_file(const char *sec, const char *kind,
+				   json_object *arr, bool sae,
+				   bool controller_keyed, char *out_path,
+				   size_t out_cap)
+{
+	char path[160], tmp[200];
+	if (snprintf(path, sizeof(path), "/etc/wifictl/%s-%s.conf", kind, sec) >= (int)sizeof(path))
+		return false;
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+		return false;
+	if (out_path && out_cap)
+		snprintf(out_path, out_cap, "%s", path);
+	unlink(tmp);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (fd >= 0 && !f)
+		close(fd);
+	if (!f) {
+		unlink(tmp);
+		return false;
+	}
+	size_t n = arr ? json_object_array_length(arr) : 0;
+	int written = 0;
+	for (size_t i = 0; i < n; i++) {
+		json_object *e = json_object_array_get_idx(arr, i);
+		if (!e || json_object_get_type(e) != json_type_object)
+			continue;
+		json_object *no = NULL, *mo = NULL, *ko = NULL, *vo = NULL;
+		if (!json_object_object_get_ex(e, "name", &no) || !no ||
+		    json_object_get_type(no) != json_type_string)
+			continue;
+		if (!json_object_object_get_ex(e, "key", &ko) || !ko ||
+		    json_object_get_type(ko) != json_type_string)
+			continue;
+		const char *name = json_object_get_string(no);
+		const char *key = json_object_get_string(ko);
+		const char *mac = NULL;
+		if (json_object_object_get_ex(e, "mac", &mo) && mo) {
+			if (json_object_get_type(mo) != json_type_string)
+				continue;
+			mac = json_object_get_string(mo);
+		}
+		if (!safe_ppsk_name(name) || !safe_ppsk_key(key))
+			continue;
+		if (mac && !safe_mac_addr(mac))
+			continue;
+		int vlan = 0;
+		if (json_object_object_get_ex(e, "vlan", &vo) && vo) {
+			if (json_object_get_type(vo) != json_type_int)
+				continue;
+			vlan = json_object_get_int(vo);
+		}
+		if (vlan < 0 || vlan > 4094)
+			vlan = 0;
+		if (sae) {
+			if (fprintf(f, "%s", key) < 0)
+				break;
+			if (mac && fprintf(f, "|mac=%s", mac) < 0)
+				break;
+			if (!controller_keyed && vlan > 0 &&
+			    fprintf(f, "|vlanid=%d", vlan) < 0)
+				break;
+			if (fprintf(f, "|wifictl_name=%s\n", name) < 0)
+				break;
+		} else {
+			if (fprintf(f, "keyid=%s", name) < 0)
+				break;
+			if (!controller_keyed && vlan > 0 &&
+			    fprintf(f, " vlanid=%d", vlan) < 0)
+				break;
+			if (fprintf(f, " %s %s\n",
+				    mac ? mac : "00:00:00:00:00:00", key) < 0)
+				break;
+		}
+		written++;
+	}
+	bool ok = !ferror(f);
+	if (fclose(f) != 0)
+		ok = false;
+	if (ok && written > 0) {
+		if (rename(tmp, path) != 0) {
+			unlink(tmp);
+			ok = false;
+		}
+	} else {
+		unlink(tmp);
+		if (ok && written == 0)
+			unlink(path);
+	}
+	if (!ok) {
+		fprintf(stderr, "multi profile %s private psk file write failed\n", sec);
+		return false;
+	}
+	return written > 0;
 }
 
 static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
@@ -2003,6 +2147,11 @@ static bool enc_is_sae(const char *enc)
 	return enc && strstr(enc, "sae") != NULL;
 }
 
+static bool enc_is_psk(const char *enc)
+{
+	return enc && (!strcmp(enc, "wpa2-psk") || !strcmp(enc, "psk2"));
+}
+
 static bool enc_is_wpa3(const char *enc)
 {
 	return enc && strstr(enc, "wpa3") != NULL;
@@ -2028,7 +2177,8 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			 const char *auth_secret, const char *acct_server,
 			 const char *acct_port, const char *acct_secret,
 			 const char *dae_client, const char *dae_port,
-			 const char *dae_secret, const char *country, bool enabled)
+			 const char *dae_secret, const char *country, bool enabled,
+			 json_object *pf)
 {
 	if (!safe_ifaces(ifaces) || !safe_value(ssid) || !safe_value(encryption) || !safe_value(key))
 		return -1;
@@ -2043,6 +2193,8 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	char copy[256];
 	snprintf(copy, sizeof(copy), "%s", ifaces);
 	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32], old_owe_groups[32][16];
+	char old_psk_file[32][160], old_sae_file[32][160], old_sae_track[32][16];
+	bool old_psk_bak[32], old_sae_bak[32];
 	int count = 0;
 	int requested = 0;
 	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
@@ -2059,12 +2211,17 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		}
 		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
 		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = old_pairwise[count][0] = old_owe_groups[count][0] = 0;
+		old_psk_file[count][0] = old_sae_file[count][0] = old_sae_track[count][0] = 0;
+		old_psk_bak[count] = old_sae_bak[count] = false;
 		uci_get(tok, "ssid", old_ssid[count], sizeof(old_ssid[count]));
 		uci_get(tok, "encryption", old_enc[count], sizeof(old_enc[count]));
 		uci_get(tok, "key", old_key[count], sizeof(old_key[count]));
 		uci_get(tok, "disabled", old_disabled[count], sizeof(old_disabled[count]));
 		uci_get(tok, "wpa_pairwise", old_pairwise[count], sizeof(old_pairwise[count]));
 		uci_get(tok, "owe_groups", old_owe_groups[count], sizeof(old_owe_groups[count]));
+		uci_get(tok, "wpa_psk_file", old_psk_file[count], sizeof(old_psk_file[count]));
+		uci_get(tok, "sae_password_file", old_sae_file[count], sizeof(old_sae_file[count]));
+		uci_get(tok, "sae_track_password", old_sae_track[count], sizeof(old_sae_track[count]));
 		count++;
 	}
 	if (!count) {
@@ -2115,6 +2272,53 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		}
 		if (system(cmd) != 0)
 			goto rollback;
+		json_object *pp_arr = NULL;
+		bool have_pp = pf && json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
+			       pp_arr && json_object_get_type(pp_arr) == json_type_array;
+		bool controller_keyed = pf && json_get_bool_or(pf, "controller_keyed", false);
+		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
+		snprintf(psk_path, sizeof(psk_path), "/etc/wifictl/psk-%s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wifictl/sae-%s.conf", old_iface[i]);
+		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
+		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
+		unlink(psk_bak);
+		unlink(sae_bak);
+		old_psk_bak[i] = rename(psk_path, psk_bak) == 0;
+		old_sae_bak[i] = rename(sae_path, sae_bak) == 0;
+		bool have_psk_file = false, have_sae_file = false;
+		if (have_pp && enc_is_psk(encryption)) {
+			have_psk_file = write_private_psk_file(old_iface[i], "psk", pp_arr, false,
+							       controller_keyed, psk_path,
+							       sizeof(psk_path));
+		}
+		if (have_pp && enc_is_sae(encryption)) {
+			have_sae_file = write_private_psk_file(old_iface[i], "sae", pp_arr, true,
+							       controller_keyed, sae_path,
+							       sizeof(sae_path));
+		}
+		if (!have_psk_file)
+			unlink(psk_path);
+		if (!have_sae_file)
+			unlink(sae_path);
+		snprintf(cmd, sizeof(cmd),
+			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
+			"uci -q delete wireless.%s.$opt; done", old_iface[i]);
+		if (system(cmd) != 0)
+			goto rollback;
+		if (have_psk_file) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_psk_file='%s'", old_iface[i], psk_path);
+			if (system(cmd) != 0)
+				goto rollback;
+		}
+		if (have_sae_file) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.sae_password_file='%s' && "
+				"uci set wireless.%s.sae_track_password='64'",
+				old_iface[i], sae_path, old_iface[i]);
+			if (system(cmd) != 0)
+				goto rollback;
+		}
 		if (auth_server && *auth_server) {
 			snprintf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_server='%s' && uci set wireless.%s.auth_port='%s' && "
@@ -2159,6 +2363,13 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		goto rollback;
 	if (system("uci commit wireless && wifi reconf") != 0)
 		goto rollback;
+	for (int i = 0; i < count; i++) {
+		char bak[200];
+		snprintf(bak, sizeof(bak), "/etc/wifictl/psk-%s.conf.rollback", old_iface[i]);
+		unlink(bak);
+		snprintf(bak, sizeof(bak), "/etc/wifictl/sae-%s.conf.rollback", old_iface[i]);
+		unlink(bak);
+	}
 	policy_on_iface_reconf();
 	fprintf(stderr, "profile applied to %s ssid=%s encryption=%s enabled=%d\n",
 		ifaces, ssid, encryption, enabled);
@@ -2191,6 +2402,45 @@ rollback:
 				"uci -q delete wireless.%s.owe_groups", old_iface[i]);
 		}
 		(void)system(cmd);
+		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
+		snprintf(psk_path, sizeof(psk_path), "/etc/wifictl/psk-%s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wifictl/sae-%s.conf", old_iface[i]);
+		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
+		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
+		if (old_psk_bak[i]) {
+			if (rename(psk_bak, psk_path) != 0)
+				unlink(psk_bak);
+		} else {
+			unlink(psk_path);
+		}
+		if (old_sae_bak[i]) {
+			if (rename(sae_bak, sae_path) != 0)
+				unlink(sae_bak);
+		} else {
+			unlink(sae_path);
+		}
+		snprintf(cmd, sizeof(cmd),
+			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
+			"uci -q delete wireless.%s.$opt; done", old_iface[i]);
+		(void)system(cmd);
+		if (old_psk_file[i][0]) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_psk_file='%s'",
+				old_iface[i], old_psk_file[i]);
+			(void)system(cmd);
+		}
+		if (old_sae_file[i][0]) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.sae_password_file='%s'",
+				old_iface[i], old_sae_file[i]);
+			(void)system(cmd);
+		}
+		if (old_sae_track[i][0]) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.sae_track_password='%s'",
+				old_iface[i], old_sae_track[i]);
+			(void)system(cmd);
+		}
 		/* Roll back RADIUS/DAS by clearing what may have been set */
 		if (auth_server && *auth_server)
 			(void)system("true"); /* old values already captured above via uci_get; re-read not needed since apply failed before commit */
@@ -2449,13 +2699,16 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 	}
 }
 
-static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm)
+static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm,
+			 char *psk_name, size_t psk_name_len)
 {
 	char buf[512];
 	if (ft)
 		*ft = false;
 	if (akm)
 		*akm = 0;
+	if (psk_name && psk_name_len)
+		psk_name[0] = 0;
 	if (!ubus_call_json(iface, "wifictl_sta_info", mac, buf, sizeof(buf)))
 		return false;
 	json_object *root = json_tokener_parse(buf);
@@ -2466,6 +2719,12 @@ static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned 
 		*ft = json_object_get_boolean(o) != 0;
 	if (akm && json_object_object_get_ex(root, "akm", &o) && o)
 		*akm = (unsigned)json_object_get_int64(o);
+	if (psk_name && psk_name_len &&
+	    json_object_object_get_ex(root, "psk_name", &o) && o) {
+		const char *name = json_object_get_string(o);
+		if (name && safe_ft_token(name))
+			snprintf(psk_name, psk_name_len, "%s", name);
+	}
 	json_object_put(root);
 	return true;
 }
@@ -2473,7 +2732,7 @@ static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned 
 static bool sta_uses_ft(const char *iface, const char *mac)
 {
 	bool ft = false;
-	(void)sta_key_info(iface, mac, &ft, NULL);
+	(void)sta_key_info(iface, mac, &ft, NULL, NULL, 0);
 	return ft;
 }
 
@@ -2602,11 +2861,16 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		else
 			snprintf(ft_field, sizeof(ft_field), ",\"ft\":%s", ft ? "true" : "false");
 	}
-	char body[512];
+	char psk_name[32] = "";
+	(void)sta_key_info(ifname, mac, NULL, NULL, psk_name, sizeof(psk_name));
+	char psk_field[64] = "";
+	if (psk_name[0])
+		snprintf(psk_field, sizeof(psk_field), ",\"psk_name\":\"%s\"", psk_name);
+	char body[600];
 	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s}",
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s}",
 			 mac, vlan, band, ifname, authorized ? "true" : "false",
-			 new_assoc ? ",\"new_assoc\":true" : "", ft_field);
+			 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field);
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
@@ -4105,6 +4369,54 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 					}
 				}
 			}
+		}
+		/* Private PSKs: WPA2-PSK uses hostapd wpa_psk_file, WPA3-SAE
+		 * uses sae_password_file. Files are written atomically and only
+		 * reference paths on the persistent /etc/wifictl mount so a
+		 * wifi reconf always reads the same entries. */
+		json_object *pp_arr = NULL;
+		bool have_pp = json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
+			       pp_arr && json_object_get_type(pp_arr) == json_type_array;
+		char psk_path[160], sae_path[160];
+		psk_path[0] = 0;
+		sae_path[0] = 0;
+		bool have_psk_file = false, have_sae_file = false;
+		if (have_pp && enc_is_psk(enc)) {
+			have_psk_file = write_private_psk_file(sec, "psk", pp_arr, false,
+							       controller_keyed, psk_path,
+							       sizeof(psk_path));
+		}
+		if (have_pp && enc_is_sae(enc)) {
+			have_sae_file = write_private_psk_file(sec, "sae", pp_arr, true,
+							       controller_keyed, sae_path,
+							       sizeof(sae_path));
+		}
+		char stale_psk[160], stale_sae[160];
+		if (!have_psk_file) {
+			snprintf(stale_psk, sizeof(stale_psk), "/etc/wifictl/psk-%s.conf", sec);
+			unlink(stale_psk);
+		}
+		if (!have_sae_file) {
+			snprintf(stale_sae, sizeof(stale_sae), "/etc/wifictl/sae-%s.conf", sec);
+			unlink(stale_sae);
+		}
+		snprintf(cmd, sizeof(cmd),
+			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
+			"uci -q delete wireless.%s.$opt; done", sec);
+		(void)system(cmd);
+		if (have_psk_file) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.wpa_psk_file='%s'", sec, psk_path);
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s wpa_psk_file apply failed\n", sec);
+		}
+		if (have_sae_file) {
+			snprintf(cmd, sizeof(cmd),
+				"uci set wireless.%s.sae_password_file='%s' && "
+				"uci set wireless.%s.sae_track_password='64'",
+				sec, sae_path, sec);
+			if (system(cmd) != 0)
+				fprintf(stderr, "multi profile %s sae_password_file apply failed\n", sec);
 		}
 		bool enabled = json_get_bool_or(pf, "enabled", true);
 		const char *uci_enc = uci_encryption_for(enc);
@@ -5637,7 +5949,7 @@ static void poll_desired(void)
 						       auth_server, auth_port, auth_secret,
 						       acct_server, acct_port, acct_secret,
 						       dae_client, dae_port, dae_secret,
-						       country, enabled);
+						       country, enabled, pf);
 				apply_radio_opts(ifaces ? ifaces : "", pf);
 				if (one != 0)
 					rc = one;
@@ -5673,7 +5985,7 @@ static void poll_desired(void)
 					   encryption ? encryption : "wpa2-psk", key ? key : "",
 					   NULL, NULL, NULL,
 					   NULL, NULL, NULL,
-					   NULL, NULL, NULL, country, enabled);
+					   NULL, NULL, NULL, country, enabled, profile);
 			const char *tm = canonical_tunnel_mode(json_get_string(profile, "tunnel_mode"));
 			if (tm && *tm) {
 				int r = -1;

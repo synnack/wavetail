@@ -663,8 +663,9 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(patch.contains("wifictl_authorize"), "hostapd ubus authorize method missing");
     assert!(patch.contains("ap_sta_set_authorized(hapd, sta, 1)"),
             "authorize must use the same call wpa_auth uses post-handshake");
-    assert!(patch.contains("hostapd_new_assoc_sta") &&
-            patch.contains("if (!hapd->conf->wifictl_controller_keyed)"),
+    assert!(patch.contains("if (!hapd->conf->wifictl_controller_keyed) {") &&
+            patch.contains("ieee802_1x_new_station(hapd, sta);") &&
+            patch.contains("wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);"),
             "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
     // Both downlink entry points (netdev TX and gretap rx_handler) must strip
     // the Ethernet header before xmit_frame parses the 802.11 header.
@@ -1262,7 +1263,7 @@ fn controller_keyed_ft_and_okc_are_wired() {
         "run_pmksa", "PMKSA_ADD", "wifictl_pmksa_del", "g_pmksa_applied",
         "query_sta_key", "post_keyed_tk", "report_sta_pmk",
         "wifictl_sta_info", "wifictl_sta_pmk", "g_sae_ifnames",
-        "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm)",
+        "auth_cache='1'", "ft_field", "sta_key_info(ifname, mac, &ft, &akm, NULL, 0)",
         "desired_profile_hash", "fetch_pmksa_on_demand", "wifictl_pmksa_add",
         "ifname_is_pmksa", "g_pmksa_ifnames", "g_ondemand_pmksa",
         "ondemand_pmksa_forget", "authorize %s on %s method=%s",
@@ -1578,4 +1579,31 @@ fn client_role_acl_nft_is_wired_to_agent_and_desired_state() {
     assert!(agent.contains("nft -f /etc/wifictl/acl.nft"), "AP agent must load the nft ruleset");
     assert!(agent.contains("nft delete table bridge wifictl_acl"), "AP agent must remove the ACL table when empty");
     assert!(agent.contains("!strcmp(key, \"acl_nft\")"), "acl_nft must be volatile in desired profile hash");
+}
+
+#[test]
+fn private_psk_agent_hostapd_and_controller_contract() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    for marker in [
+        "write_private_psk_file",
+        "keyid=%s",
+        "|wifictl_name=%s",
+        "wpa_psk_file",
+        "sae_password_file",
+        "sae_track_password='64'",
+        "private_psks",
+        "psk_name",
+        "O_EXCL",
+        "00:00:00:00:00:00",
+    ] {
+        assert!(agent.contains(marker), "agent private PSK wiring missing: {marker}");
+    }
+    let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
+    for marker in ["wifictl_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords"] {
+        assert!(patch.contains(marker), "hostapd PPSK patch marker missing: {marker}");
+    }
+    let api = include_str!("api.rs");
+    assert!(api.contains("psk_name"), "controller association report must accept psk_name");
+    let ptk = include_str!("ptk.rs");
+    assert!(ptk.contains("eligible_private_psks"), "controller M2 must test eligible PPSKs");
 }
