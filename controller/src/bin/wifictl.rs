@@ -411,6 +411,10 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
 
 fn set_path_and_value(rest: &[String]) -> Option<(String, String)> {
     if rest.len() < 2 { return None; }
+    // `set area <name>` creates a bare area node; it has no value token.
+    if rest.len() == 2 && rest[0] == "area" {
+        return Some((format!("area.{}", rest[1]), String::new()));
+    }
     if rest.len() >= 6
         && rest[0] == "ap-group"
         && rest[2] == "radio"
@@ -3657,6 +3661,24 @@ ap "ap1" {
         let v: Vec<String> = ["ap-group", "default", "country", "NL"]
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(set_path_and_value(&v).unwrap(), ("ap-group.default.country".into(), "NL".into()));
+    }
+
+    #[test]
+    fn set_path_supports_bare_area_creation_and_description() {
+        let args: Vec<String> = ["set", "area", "track_1"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, vec!["set", "area", "track_1"]);
+        let rest = &resolved[1..];
+        assert_eq!(set_path_and_value(rest).unwrap(), ("area.track_1".into(), String::new()));
+
+        let args: Vec<String> = ["set", "area", "track_1", "description", "Track 1"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(
+            set_path_and_value(&resolved[1..]).unwrap(),
+            ("area.track_1.description".into(), "Track 1".into()),
+        );
     }
 
     #[test]
