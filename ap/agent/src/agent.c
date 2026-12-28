@@ -2856,10 +2856,11 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		if (resp) {
 			/* The controller may piggyback authorize actions on
 			 * the association response (keyed BSSes: the agent
-			 * sets the port-authorized bit on its behalf). */
+			 * sets the port-authorized bit on its behalf). Post to
+			 * both controllers so the active/active owner generates
+			 * the M1 that matches the L2-hashed raw M2 path. */
 			run_authorize(resp);
 			free(resp);
-			return;
 		}
 	}
 }

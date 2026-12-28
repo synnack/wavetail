@@ -593,6 +593,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
     assert!(src.contains("post_bfd_state"), "BFD state must be reported to controller");
     assert!(src.contains("post_assoc"), "AP association must be reported for DHCP ownership");
+    assert!(src.contains("Post to\n\t\t\t * both controllers"),
+            "AP association must reach both controllers for active/active owner M1");
     assert!(src.contains("/v1/agent/client"), "client association endpoint missing");
     assert!(src.contains("/v1/agent/bfd"), "BFD health endpoint missing");
     assert!(src.contains("bfd_open(AF_INET6)"), "IPv6 BFD socket missing");

@@ -1600,6 +1600,18 @@ async fn route_inner(
             } else if let (Some(iface), Ok(client_mac)) =
                 (&req.iface, crate::ha::parse_mac(&req.mac))
             {
+                // In active/active, the AP posts association to both
+                // controllers but raw M2 is L2-hashed to the client's owner.
+                // Only the owner generates M1 so the ANonce state lives on
+                // the same controller that verifies M2.
+                let i_am_owner = owner
+                    .as_deref()
+                    .map(|o| o == store.controller_id())
+                    .unwrap_or(true);
+                if !i_am_owner {
+                    // Still record any M1/assoc-independent state above; the
+                    // owner controller injects M1 and authorizes the port.
+                } else {
                 let now = now_ms();
                 let bssid = crate::ptk::keyed_bssid_for(&store, cn, iface, now);
                 let is_keyed = bssid.is_some();
@@ -1690,6 +1702,7 @@ async fn route_inner(
                         }
                         None => eprintln!("keyed: {} on {iface} ({cn}): no M1 (not keyed/no profile)", req.mac),
                     }
+                }
                 }
             }
             // Private PSK policy: hostapd names the matched PPSK for
@@ -3905,6 +3918,42 @@ ap "a1" {
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
         assert_eq!(json["m1_sent"], false);
+    }
+
+    #[tokio::test]
+    async fn keyed_m1_only_generated_by_client_owner_controller() {
+        let store = StateStore::new("controller1");
+        let keyed = br#"[{"ifname":"phy0-ap0","mac":"02:00:00:00:00:aa"}]"#;
+        let resp = route(&store, "POST", "/v1/agent/keyed", keyed, false, Some("ap2"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "phy0-ap0",
+                               "ssid": "wifictl-keyed", "encryption": "psk2", "key": "hunter2"}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        // 02:00:00:00:00:01 hashes to controller0; this controller must not
+        // generate an M1 that would race the owner's ANonce.
+        let body = br#"{"mac":"02:00:00:00:00:01","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], false, "non-owner must not inject M1: {json}");
+        assert!(store.get(
+            &StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
+            crate::now_ms(),
+        ).is_none());
+        // 02:00:00:00:00:02 hashes to controller1, the local owner.
+        let body = br#"{"mac":"02:00:00:00:00:02","vlan":100,"band":"2g","iface":"phy0-ap0","new_assoc":true}"#;
+        let resp = route(&store, "POST", "/v1/agent/client", body, false, Some("ap2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(json["m1_sent"], true, "owner must inject M1: {json}");
     }
 
     #[tokio::test]
