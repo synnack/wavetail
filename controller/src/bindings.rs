@@ -1710,6 +1710,16 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
             "keyed M2 must push authorize over the agent bus, not wait for desired poll");
     assert!(makefile.contains("agent_bus.c") && build_pkg.contains("agent_bus.c"),
             "agent_bus.c must be linked into the agent");
+    let harness = include_str!("../../ap/agent/tests/agent_bus_e2e.c");
+    let e2e = include_str!("../src/agent_bus_tests.rs");
+    assert!(harness.contains("--storm") && harness.contains("/v1/agent/eap") &&
+            harness.contains("agent_bus_request") &&
+            e2e.contains("/v1/agent/auth") && e2e.contains("/v1/agent/eap"),
+            "C agent bus end-to-end harness/tests must cover EAP and SAE auth");
+    let unit = include_str!("../../tests/unit.sh");
+    assert!(unit.contains("WIFICTL_AGENT_BUS_HARNESS") &&
+            unit.contains("c_agent_bus_e2e_eap_storm_768_full_reauths"),
+            "unit.sh must build/run the C agent bus end-to-end tests");
     let ctl_tmpl = include_str!("../../ansible/roles/wifictl/templates/controller.toml.j2");
     let ap_tmpl = include_str!("../../ansible/roles/ap/templates/agent.conf.j2");
     assert!(ctl_tmpl.contains("bus_listen = \"[::]:7446\""),

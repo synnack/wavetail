@@ -94,6 +94,18 @@ trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp"' EXIT
 cc -Wall -Wextra -Werror -Iap/agent/src -o "$cp_tmp" \
   ap/agent/tests/client_policy_test.c
 "$cp_tmp"
+echo "== Agent bus C client e2e harness =="
+bus_tmp="/tmp/opencode/wifictl-agent-bus-e2e-test.$$"
+trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp" "$bus_tmp"' EXIT
+if [ -n "$sdkhost" ]; then
+  cc -O2 -Wall -Wextra -Werror -Iap/agent/src -I"$sdkhost/include" -o "$bus_tmp" \
+    ap/agent/tests/agent_bus_e2e.c ap/agent/src/agent_bus.c \
+    "$sdkhost/lib/libjson-c.a" "$sdkhost/lib/libubox.a" \
+    "$sdkhost/lib/libssl.a" "$sdkhost/lib/libcrypto.a" -ldl -lpthread -lm
+  export WIFICTL_AGENT_BUS_HARNESS="$bus_tmp"
+else
+  echo "WARN: no OpenWrt SDK host libs; C agent bus e2e tests will try on-demand build"
+fi
 echo "== Client-to-client bridge hairpin ping =="
 sh tests/client-to-client-hairpin.sh
 echo "== UI band/channel formatter =="
@@ -180,6 +192,11 @@ cargo test --manifest-path controller/Cargo.toml
 echo "== Crypto line-rate cycle budget (release) =="
 cargo test --release --manifest-path controller/Cargo.toml \
   2_4ghz_line_rate -- --nocapture
+echo "== Agent bus end-to-end storm targets (release) =="
+cargo test --release --manifest-path controller/Cargo.toml --lib \
+  reauth_storm_1024_clients_6_rounds -- --nocapture
+cargo test --release --manifest-path controller/Cargo.toml --lib \
+  c_agent_bus_e2e_eap_storm_768_full_reauths -- --nocapture
 if [ "${1:-}" = "--with-clickhouse" ]; then
   ch="${2:?usage: $0 --with-clickhouse http://host:port}"
   echo "== ClickHouse persist roundtrip =="

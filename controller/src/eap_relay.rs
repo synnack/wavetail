@@ -1324,7 +1324,7 @@ pub fn spawn_accounting(store: Arc<StateStore>) {
 }
 
 #[cfg(test)]
-mod eap_relay_tests {
+pub(crate) mod eap_relay_tests {
     use super::*;
     use crate::radius::{sign_response_authenticator, ATTR_MESSAGE_AUTHENTICATOR};
     use hmac::Mac as _;
@@ -1756,7 +1756,7 @@ mod eap_relay_tests {
     /// Mock FreeRADIUS: EAP-Request/Identity Challenge, then an Access-Accept
     /// carrying an MSK. Asserts the relay's requests authenticate and carry
     /// the accumulated EAP conversation + State.
-    fn spawn_mock_radius() -> (std::thread::JoinHandle<()>, SocketAddr) {
+    pub(crate) fn spawn_mock_radius() -> (std::thread::JoinHandle<()>, SocketAddr) {
         spawn_mock_radius_rounds(2)
     }
 
@@ -2082,7 +2082,7 @@ mod eap_relay_tests {
     /// neither id nor port identifies a session. `delay_us` models real
     /// upstream latency; the reader pool keeps mock throughput above the
     /// storm's request rate so the test measures the relay, not the mock.
-    fn spawn_concurrent_radius(
+    pub(crate) fn spawn_concurrent_radius(
         sessions: usize,
         rounds_per_session: usize,
         delay_us: u64,

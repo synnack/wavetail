@@ -295,4 +295,361 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             other => panic!("expected Response, got {other:?}"),
         }
     }
+
+
+    // ---- End-to-end tests through the real C agent bus client ----
+
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    }
+
+    fn find_sdk_host() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("WIFICTL_SDK_HOST") {
+            let p = std::path::PathBuf::from(p);
+            if p.join("include/libubox/uloop.h").exists() { return Some(p); }
+        }
+        let base = std::path::Path::new("/tmp/opencode");
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for e in rd.flatten() {
+                let p = e.path().join("staging_dir/host");
+                if p.join("include/libubox/uloop.h").exists() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    fn agent_bus_harness() -> Option<std::path::PathBuf> {
+        static HARNESS: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        HARNESS.get_or_init(|| {
+            if let Ok(p) = std::env::var("WIFICTL_AGENT_BUS_HARNESS") {
+                let p = std::path::PathBuf::from(p);
+                if p.exists() { return Some(p); }
+            }
+            let host = find_sdk_host()?;
+            let root = repo_root();
+            let out = std::path::Path::new("/tmp/opencode")
+                .join(format!("wifictl-agent-bus-harness-{}", std::process::id()));
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+            let st = std::process::Command::new(cc)
+                .args([
+                    "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-I", root.join("ap/agent/src").to_str()?,
+                    "-I", host.join("include").to_str()?,
+                    "-o", out.to_str()?,
+                    root.join("ap/agent/tests/agent_bus_e2e.c").to_str()?,
+                    root.join("ap/agent/src/agent_bus.c").to_str()?,
+                    host.join("lib/libjson-c.a").to_str()?,
+                    host.join("lib/libubox.a").to_str()?,
+                    host.join("lib/libssl.a").to_str()?,
+                    host.join("lib/libcrypto.a").to_str()?,
+                    "-ldl", "-lpthread", "-lm",
+                ])
+                .status()
+                .ok()?;
+            if !st.success() {
+                return None;
+            }
+            Some(out)
+        }).clone()
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::path::Path::new("/tmp/opencode")
+            .join(format!("wifictl-bus-e2e-{}-{}-{}", std::process::id(), n, nanos));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn openssl(args: &[&str]) {
+        let st = std::process::Command::new("openssl").args(args).status().unwrap();
+        assert!(st.success(), "openssl {:?} failed", args);
+    }
+
+    struct TestCerts {
+        ca: std::path::PathBuf,
+        srv_crt: std::path::PathBuf,
+        srv_key: std::path::PathBuf,
+        cli_crt: std::path::PathBuf,
+        cli_key: std::path::PathBuf,
+        _dir: std::path::PathBuf,
+    }
+
+    fn make_certs() -> TestCerts {
+        let dir = temp_dir();
+        let ca_key = dir.join("ca.key");
+        let ca = dir.join("ca.crt");
+        let srv_key = dir.join("srv.key");
+        let srv_csr = dir.join("srv.csr");
+        let srv_crt = dir.join("srv.crt");
+        let cli_key = dir.join("cli.key");
+        let cli_csr = dir.join("cli.csr");
+        let cli_crt = dir.join("cli.crt");
+        let ext = dir.join("ext.cnf");
+        std::fs::write(&ext, "subjectAltName=IP:127.0.0.1,DNS:localhost\n").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().to_string();
+        openssl(&["genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:prime256v1","-out",&s(&ca_key)]);
+        openssl(&["req","-x509","-new","-key",&s(&ca_key),"-subj","/CN=test-ca","-days","30","-out",&s(&ca),"-addext","basicConstraints=critical,CA:TRUE"]);
+        openssl(&["genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:prime256v1","-out",&s(&srv_key)]);
+        openssl(&["req","-new","-key",&s(&srv_key),"-subj","/CN=localhost","-out",&s(&srv_csr)]);
+        openssl(&["x509","-req","-in",&s(&srv_csr),"-CA",&s(&ca),"-CAkey",&s(&ca_key),"-set_serial","0x1234","-days","30","-sha256","-extfile",&s(&ext),"-out",&s(&srv_crt)]);
+        openssl(&["genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:prime256v1","-out",&s(&cli_key)]);
+        openssl(&["req","-new","-key",&s(&cli_key),"-subj","/CN=ap1","-out",&s(&cli_csr)]);
+        openssl(&["x509","-req","-in",&s(&cli_csr),"-CA",&s(&ca),"-CAkey",&s(&ca_key),"-set_serial","0x5678","-days","30","-sha256","-out",&s(&cli_crt)]);
+        TestCerts { ca, srv_crt, srv_key, cli_crt, cli_key, _dir: dir }
+    }
+
+    async fn start_bus_server(store: Arc<StateStore>, certs: &TestCerts) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::transport::api_server_config(&certs.srv_crt, &certs.srv_key, &certs.ca).unwrap(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let acceptor = acceptor.clone();
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let cn = tls.get_ref().1.peer_certificates()
+                        .and_then(|c| c.first())
+                        .and_then(|c| crate::api::cert_cn(c.as_ref()))
+                        .unwrap_or_default();
+                    crate::agent_bus::serve_session(tls, store, cn, false).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn run_harness_single(harness: &std::path::Path, port: u16, certs: &TestCerts,
+                                path: &str, body: &str) -> (String, String) {
+        let harness = harness.to_path_buf();
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let path = path.to_string();
+        let body = body.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(harness)
+                .args([&port.to_string(), &cert, &key, &ca, &path, &body, "5000"])
+                .output()
+                .unwrap()
+        }).await.unwrap();
+        assert!(out.status.success(), "harness failed status={:?} stdout={} stderr={}",
+                out.status, String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let status = text.lines().find_map(|l| l.strip_prefix("STATUS "))
+            .unwrap_or("").to_string();
+        let body = text.lines().find_map(|l| l.strip_prefix("BODY "))
+            .unwrap_or("").to_string();
+        (status, body)
+    }
+
+    async fn run_harness_storm(harness: &std::path::Path, port: u16, certs: &TestCerts,
+                               clients: usize, rounds: usize, timeout_ms: u64)
+        -> (std::process::ExitStatus, String, String)
+    {
+        let harness = harness.to_path_buf();
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(harness)
+                .args(["--storm", &port.to_string(), &cert, &key, &ca,
+                       &clients.to_string(), &rounds.to_string(), &timeout_ms.to_string()])
+                .output()
+                .unwrap()
+        }).await.unwrap();
+        (out.status, String::from_utf8_lossy(&out.stdout).to_string(),
+         String::from_utf8_lossy(&out.stderr).to_string())
+    }
+
+    fn setup_eap_store(store: &StateStore) {
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": "02:aa:bb:00:00:10"}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+    }
+
+    fn eap_body(client: [u8; 6], bssid: [u8; 6], eap: &[u8]) -> String {
+        let mut raw = vec![0u8; 24 + 8 + 4 + eap.len()];
+        raw[0] = 0x08;
+        raw[1] = 0x01;
+        raw[4..10].copy_from_slice(&bssid);
+        raw[10..16].copy_from_slice(&client);
+        raw[16..22].copy_from_slice(&bssid);
+        raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw[32] = 2;
+        raw[33] = 0;
+        raw[34] = (eap.len() >> 8) as u8;
+        raw[35] = (eap.len() & 0xff) as u8;
+        raw[36..].copy_from_slice(eap);
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        serde_json::json!({
+            "src": format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                           client[0], client[1], client[2], client[3], client[4], client[5]),
+            "dst": format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                           bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]),
+            "iface": "w2v5",
+            "frame": hex,
+        }).to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_full_eap_radius_conversation() {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        setup_eap_store(&store);
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let (mock, mock_addr) = crate::eap_relay::eap_relay_tests::spawn_mock_radius();
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(b"relay-test-secret".to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(5),
+        });
+        let client = [0x02u8, 0xaa, 0xbb, 0, 0, 1];
+        let bssid = [0x02u8, 0xaa, 0xbb, 0, 0, 0x10];
+        let ident = eap_body(client, bssid, &[2, 1, 0, 11, 1, b'w', b'a', b'l', b't', b'e', b'r']);
+        let (st1, b1) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/eap", &ident).await;
+        assert_eq!(st1, "200 OK");
+        let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        assert!(v1["frames"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{v1}");
+        let md5 = eap_body(client, bssid, &[2, 2, 0, 10, 4, 16, 1, 2, 3, 4]);
+        let (st2, b2) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/eap", &md5).await;
+        assert_eq!(st2, "200 OK");
+        let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        assert_eq!(v2["frames"].as_array().unwrap().len(), 2, "{v2}");
+        mock.join().unwrap();
+        assert!(store.get(
+            &crate::StateKey::Pmk { client: "02:aa:bb:00:00:01".into(), pmkid: "wifictl-eap".into() },
+            crate::now_ms(),
+        ).is_some(), "PMK captured via C agent -> bus -> controller -> RADIUS");
+        crate::eap_relay::test_reset();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_sae_auth_and_ppsk() {
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": "02:00:00:00:00:82"}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "phy0-ap0",
+                "ssid": "ppsk-sae", "encryption": "wpa3-sae", "key": "fallback-pass",
+                "controller_keyed": true,
+                "private_psks": [{"name":"alice","mac":"02:00:00:00:00:71","key":"alice-pass"}],
+            }),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let ap = [0x02u8, 0, 0, 0, 0, 0x82];
+        let client = [0x02u8, 0, 0, 0, 0, 0x71];
+        let mut c = crate::sae::TestSaeClient::new(ap, client, "ppsk-sae", b"alice-pass", true);
+        let auth_body = |frame: &[u8]| {
+            let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::json!({"mac":"02:00:00:00:00:71","iface":"phy0-ap0","frame":hex}).to_string()
+        };
+        let (st1, b1) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/auth",
+                                          &auth_body(&c.commit_frame())).await;
+        assert_eq!(st1, "200 OK");
+        let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        let f1: Vec<u8> = (0..v1["frame"].as_str().unwrap().len()/2)
+            .map(|i| u8::from_str_radix(&v1["frame"].as_str().unwrap()[i*2..i*2+2], 16).unwrap())
+            .collect();
+        c.absorb_server_commit(&f1).unwrap();
+        let (st2, b2) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/auth",
+                                          &auth_body(&c.confirm_frame(1))).await;
+        assert_eq!(st2, "200 OK");
+        let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        let f2: Vec<u8> = (0..v2["frame"].as_str().unwrap().len()/2)
+            .map(|i| u8::from_str_radix(&v2["frame"].as_str().unwrap()[i*2..i*2+2], 16).unwrap())
+            .collect();
+        assert!(c.verify_server_confirm(&f2, 1), "SAE confirm verified");
+        assert!(store.get(
+            &crate::StateKey::Pmk { client: "02:00:00:00:00:71".into(), pmkid: "ppsk-sae".into() },
+            crate::now_ms(),
+        ).is_some(), "SAE PMK stored");
+        assert_eq!(crate::users::client_role_for(&store, "02:00:00:00:00:71", crate::now_ms()).as_deref(), None);
+        assert_eq!(crate::users::radius_vlan_for(&store, "02:00:00:00:00:71", crate::now_ms()), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_storm_768_full_reauths() {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        const CLIENTS: usize = 768;
+        const ROUNDS: usize = 6;
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        setup_eap_store(&store);
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let (mock, mock_addr, _peak, stop) =
+            crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS, ROUNDS, 500);
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(b"relay-test-secret".to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let (status, stdout, stderr) = run_harness_storm(&harness, addr.port(), &certs,
+                                                         CLIENTS, ROUNDS, 10_000).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().unwrap();
+        assert!(status.success(), "storm harness failed: {status:?} stderr={stderr}");
+        let done = stdout.lines().find_map(|l| l.strip_prefix("DONE ")).expect("DONE line");
+        assert!(done.contains(&format!("completed={CLIENTS}")), "{done}");
+        let elapsed_ms: u64 = done.split("elapsed_ms=").nth(1).unwrap().trim().parse().unwrap();
+        let limit = if cfg!(debug_assertions) { 5000 } else { 1000 };
+        assert!(elapsed_ms < limit,
+            "768 full reauths took {elapsed_ms} ms; target < {limit} ms ({done})");
+        for i in 0..CLIENTS {
+            let mac = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            assert!(store.get(
+                &crate::StateKey::Pmk { client: mac.clone(), pmkid: "wifictl-eap".into() },
+                crate::now_ms(),
+            ).is_some(), "missing PMK for {mac}");
+        }
+        crate::eap_relay::test_reset();
+    }
+
 }

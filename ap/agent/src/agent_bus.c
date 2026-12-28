@@ -358,22 +358,26 @@ static void bus_start_handshake(struct bus_conn *c)
 	SSL_set_fd(c->ssl, c->fd);
 	SSL_set_mode(c->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE |
 			      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-	if (SSL_set_tlsext_host_name(c->ssl, c->host) != 1) {
-		bus_close(c, "sni failed");
-		return;
-	}
 	struct in_addr v4;
 	struct in6_addr v6;
 	if (inet_pton(AF_INET, c->host, &v4) == 1 ||
 	    inet_pton(AF_INET6, c->host, &v6) == 1) {
+		/* SNI is optional for IP literals; OpenSSL may reject it. */
+		(void)SSL_set_tlsext_host_name(c->ssl, c->host);
 		X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
 		if (X509_VERIFY_PARAM_set1_ip_asc(param, c->host) != 1) {
 			bus_close(c, "ip verify setup failed");
 			return;
 		}
-	} else if (SSL_set1_host(c->ssl, c->host) != 1) {
-		bus_close(c, "host verify setup failed");
-		return;
+	} else {
+		if (SSL_set_tlsext_host_name(c->ssl, c->host) != 1) {
+			bus_close(c, "sni failed");
+			return;
+		}
+		if (SSL_set1_host(c->ssl, c->host) != 1) {
+			bus_close(c, "host verify setup failed");
+			return;
+		}
 	}
 	c->state = BUS_HANDSHAKE;
 	c->state_at_ms = bus_now_ms();
@@ -886,8 +890,10 @@ static void bus_cert_cn(const char *cert_path, char *out, size_t outlen)
 	if (name) {
 		char cn[256];
 		int n = X509_NAME_get_text_by_NID(name, NID_commonName, cn, sizeof(cn));
-		if (n > 0 && (size_t)n < outlen)
-			snprintf(out, outlen, "%s", cn);
+		if (n > 0 && (size_t)n < outlen) {
+			memcpy(out, cn, (size_t)n);
+			out[n] = 0;
+		}
 	}
 	X509_free(x);
 }
