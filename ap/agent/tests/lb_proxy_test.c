@@ -393,7 +393,7 @@ int main(void)
 	assert(!memcmp(tha, wired_mac, 6));
 	assert(!memcmp(tpa, wired_ip, 4));
 
-	/* Unknown target, AP local IP, non-local target, probe: no reply. */
+	/* Unknown target, AP local IP, non-local target: no reply. */
 	assert(build_arp_req(buf, wired_mac, wired_ip, unknown_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 	lb_learn_v4(&t, ap_ip, client_mac, now);
@@ -404,7 +404,14 @@ int main(void)
 	assert(build_arp_req(buf, wired_mac, wired_ip, unknown_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 	uint8_t zero_ip[4] = {0,0,0,0};
+	lb_learn_v4(&t, client_ip, client_mac, now);
+	/* Another host's ARP probe for the client's address is answered. */
 	assert(build_arp_req(buf, wired_mac, zero_ip, client_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 1);
+	assert(!memcmp(out, wired_mac, 6));
+	assert(!memcmp(out + 6, client_mac, 6));
+	/* The client's own ARP probe must not loop back to itself. */
+	assert(build_arp_req(buf, client_mac, zero_ip, client_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 
 	/* DHCP ACK learns IPv4; OFFER does not. */

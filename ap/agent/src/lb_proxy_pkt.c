@@ -10,9 +10,16 @@
 #include <string.h>
 
 #define ETH_HLEN 14
+#define ETH_ADDR_LEN 6
 #define ARP_HLEN 28
+#define IPV4_ADDR_LEN 4
 #define IPV6_HLEN 40
+#define IPV6_ADDR_LEN 16
 #define ICMP6_NA_LEN 32
+
+static const uint8_t LB_IPV6_ALL_NODES_MULTICAST[IPV6_ADDR_LEN] = {
+	0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+};
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -798,20 +805,19 @@ int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	if (memcmp(sha, buf + 6, 6))
 		return 0; /* ARP SHA must match Ethernet source */
 	/* Learn sender bindings from both requests and replies. */
-	if (!all_zero(spa, 4))
+	if (!all_zero(spa, IPV4_ADDR_LEN))
 		lb_learn_v4(t, spa, sha, now);
 	if (op != 1) /* only answer ARP requests */
 		return 0;
-	if (all_zero(spa, 4)) /* ARP probe */
-		return 0;
-	if (!lb_ipv4_valid_unicast(spa))
+	bool probe = all_zero(spa, IPV4_ADDR_LEN);
+	if (!probe && !lb_ipv4_valid_unicast(spa))
 		return 0;
 	if (!lb_ipv4_valid_unicast(tpa) || lb_ip_is_local(t, AF_INET, tpa))
 		return 0;
 	const struct lb_binding *b = lb_lookup_v4(t, tpa, now);
 	if (!b || !lb_mac_is_local_wifi(t, b->mac))
 		return 0;
-	if (!memcmp(b->mac, sha, 6))
+	if (!memcmp(b->mac, sha, ETH_ADDR_LEN))
 		return 0; /* client resolving/probing its own address */
 	if (!lb_mac_valid_unicast(sha))
 		return 0;
@@ -845,7 +851,7 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	if (type != 135) /* NS */
 		return 0;
 
-	bool unspecified = all_zero(src6, 16);
+	bool unspecified = all_zero(src6, IPV6_ADDR_LEN);
 	if (has_lladdr) {
 		if (!unspecified)
 			lb_learn_v6(t, src6, eth_src, now);
@@ -863,10 +869,9 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 		return 0;
 	if (!lb_mac_valid_unicast(eth_src))
 		return 0;
-	if (!memcmp(b->mac, eth_src, 6))
+	if (!memcmp(b->mac, eth_src, ETH_ADDR_LEN))
 		return 0; /* self NS/DAD must not loop back */
-	const uint8_t all_nodes[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-	const uint8_t *na_dst = unspecified ? all_nodes : src6;
+	const uint8_t *na_dst = unspecified ? LB_IPV6_ALL_NODES_MULTICAST : src6;
 	size_t n = lb_build_na(out, outlen, eth_src, b->mac, target6, na_dst, target6);
 	if (!n)
 		return 0;

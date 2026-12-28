@@ -9,11 +9,40 @@
 
 use crate::ha::{
     self, build_arp_reply, build_nd_na, dhcpv6_client_mac, parse_arp_request, parse_dhcpv4,
-    parse_dhcpv6, parse_nd_ns, parse_ra_frame, RaCache, RaCacheEntry, RaRelayScheduler,
-    UpstreamDecision,
+    parse_dhcpv6, parse_nd_ns, parse_ra_frame, NdNeighborSolicitation, RaCache, RaCacheEntry,
+    RaRelayScheduler, UpstreamDecision,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
+
+const ETHERNET_ADDR_LEN: usize = 6;
+const ETHERNET_SRC_MAC_START: usize = 6;
+const ETHERNET_SRC_MAC_END: usize = ETHERNET_SRC_MAC_START + ETHERNET_ADDR_LEN;
+const IPV6_ADDR_LEN: usize = 16;
+const IPV6_UNSPECIFIED: [u8; IPV6_ADDR_LEN] = [0; IPV6_ADDR_LEN];
+const IPV6_ALL_NODES_MULTICAST: [u8; IPV6_ADDR_LEN] = [
+    0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+];
+
+fn nd_requester_mac(frame: &[u8], ns: &NdNeighborSolicitation) -> Option<[u8; ETHERNET_ADDR_LEN]> {
+    ns.src_mac.or_else(|| {
+        frame
+            .get(ETHERNET_SRC_MAC_START..ETHERNET_SRC_MAC_END)
+            .and_then(|bytes| bytes.try_into().ok())
+    })
+}
+
+fn nd_reply_destination(ns: &NdNeighborSolicitation) -> [u8; IPV6_ADDR_LEN] {
+    if ns.src_ipv6 == IPV6_UNSPECIFIED {
+        IPV6_ALL_NODES_MULTICAST
+    } else {
+        ns.src_ipv6
+    }
+}
+
+fn is_self_request(requester_mac: &[u8; ETHERNET_ADDR_LEN], owner_mac: &[u8; ETHERNET_ADDR_LEN]) -> bool {
+    requester_mac == owner_mac
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientBinding {
@@ -509,12 +538,7 @@ impl ProxyEngine {
         let req = parse_arp_request(frame)?;
         let target = IpAddr::from(req.target_ip);
         let client = self.client_for_ip(target)?;
-        if !self.should_proxy_client(client) {
-            return None;
-        }
-        // A client probing/resolving its own address must not receive a
-        // ProxyARP reply that loops back to itself.
-        if req.sender_mac == client.mac {
+        if !self.should_proxy_client(client) || is_self_request(&req.sender_mac, &client.mac) {
             return None;
         }
         // Preserve the target's real MAC in the reply.
@@ -525,25 +549,14 @@ impl ProxyEngine {
     /// unicast ProxyNA preserving the target's real MAC/IPv6.
     pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let ns = parse_nd_ns(frame)?;
-        let requester_mac = ns.src_mac.unwrap_or_else(|| {
-            let mut m = [0u8; 6];
-            m.copy_from_slice(&frame[6..12]);
-            m
-        });
+        let requester_mac = nd_requester_mac(frame, &ns)?;
         let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
-        // DAD NS uses source ::; its NA destination is all-nodes multicast.
-        let all_nodes = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let dst_ipv6 = if ns.src_ipv6 == [0u8; 16] { all_nodes } else { ns.src_ipv6 };
+        let reply_dst = nd_reply_destination(&ns);
         if let Some(client) = self.client_for_ip(target) {
-            if !self.should_proxy_client(client) {
+            if !self.should_proxy_client(client) || is_self_request(&requester_mac, &client.mac) {
                 return None;
             }
-            // Do not proxy a client's own NS (including DAD probes) back to
-            // itself; that looks like a duplicate address to the client.
-            if requester_mac == client.mac {
-                return None;
-            }
-            return Some(build_nd_na(&ns.target_ipv6, client.mac, &dst_ipv6, requester_mac));
+            return Some(build_nd_na(&ns.target_ipv6, client.mac, &reply_dst, requester_mac));
         }
         // Proxy ND for the genuine upstream router's cached link-local
         // address so clients can resolve their default router without
@@ -553,10 +566,10 @@ impl ProxyEngine {
         }
         let now = crate::now_ms();
         let router = self.ra_cache.router_by_ipv6(&ns.target_ipv6, now)?;
-        if requester_mac == router.router_mac {
+        if is_self_request(&requester_mac, &router.router_mac) {
             return None;
         }
-        Some(build_nd_na(&ns.target_ipv6, router.router_mac, &dst_ipv6, requester_mac))
+        Some(build_nd_na(&ns.target_ipv6, router.router_mac, &reply_dst, requester_mac))
     }
 
     /// Snoop a genuine RA from the upstream side; returns the cached entry
