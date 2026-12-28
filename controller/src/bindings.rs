@@ -1780,3 +1780,21 @@ fn controller_deploys_restart_serially_with_a_gap() {
             body.contains("groups['controllers'] | length"),
             "controller restarts must wait at least 35 seconds between controllers");
 }
+
+#[test]
+fn agent_client_poll_is_a_30s_full_sweep_not_a_500ms_auth_timer() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    let poll_start = agent.find("static void poll_clients(void)").expect("poll_clients");
+    let poll_rest = &agent[poll_start..];
+    let poll_end = poll_rest.find("static void client_poll_tick").expect("client_poll_tick");
+    let poll_body = &poll_rest[..poll_end];
+    assert!(poll_body.contains("for (int i = 0; i < g_iface_count; i++)"),
+            "client poll must sweep every hostapd BSS in one cycle");
+    assert!(!poll_body.contains("poll_sched_next"),
+            "client poll must not be driven by the 500ms policy tick");
+    let tick_rest = &poll_rest[poll_end..];
+    let tick_end = tick_rest.find("static void policy_tick").expect("policy_tick");
+    let client_tick = &tick_rest[..tick_end];
+    assert!(client_tick.contains("uloop_timeout_set(timer, 30000)"),
+            "client poll must run every 30 seconds");
+}

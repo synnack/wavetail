@@ -51,7 +51,6 @@
 #include "locate_req.h"
 #include "steer.h"
 #include "iface_cache.h"
-#include "poll_sched.h"
 #include "bfd_timer.h"
 #include "bfd_pkt.h"
 #include "ops_probe.h"
@@ -6472,45 +6471,45 @@ static void policy_tick(struct uloop_timeout *timer);
 
 static void poll_clients(void)
 {
-	static struct poll_sched sched;
 	if (!g_ubus || !g_cfg.beacon_policy_enabled)
 		return;
-	if (poll_sched_refresh(&sched, now_ms())) {
-		struct lookup_ctx lc = {0};
-		if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
-			return;
-		/* The lookup callback only knows id+name (it memsets the rest).
-		 * Merge by name so the cached BSS identity (bssid/ssid/
-		 * op_class/channel — read by the inventory report, the steer
-		 * path and the controller's channel fill) survives the 30s
-		 * refresh instead of being wiped and re-filled one iface per
-		 * 500ms tick. */
-		iface_cache_merge(g_ifaces, &g_iface_count, lc.ifaces, lc.count);
-		prune_clients(time(NULL));
-	}
-	int i = poll_sched_next(&sched, g_iface_count);
-	if (i < 0)
+	struct lookup_ctx lc = {0};
+	if (ubus_lookup(g_ubus, NULL, lookup_cb, &lc) < 0)
 		return;
-	struct status_ctx sc = {0};
-	ubus_invoke(g_ubus, g_ifaces[i].id, "get_status", NULL, status_cb, &sc, 150);
-	struct clients_ctx cc = {
-		.iface = g_ifaces[i].name,
-		.bssid = sc.bssid,
-		.ssid = sc.ssid,
-		.op_class = sc.op_class,
-		.channel = sc.channel,
-	};
-	/* Cache the BSS identity for the inventory report (11k neighbors). */
-	snprintf(g_ifaces[i].bssid, sizeof(g_ifaces[i].bssid), "%s", sc.bssid);
-	snprintf(g_ifaces[i].ssid, sizeof(g_ifaces[i].ssid), "%s", sc.ssid);
-	g_ifaces[i].op_class = sc.op_class;
-	g_ifaces[i].channel = sc.channel;
-	ubus_invoke(g_ubus, g_ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 150);
+	/* The lookup callback only knows id+name (it memsets the rest).
+	 * Merge by name so the cached BSS identity (bssid/ssid/
+	 * op_class/channel — read by the inventory report, the steer
+	 * path and the controller's channel fill) survives the 30s
+	 * refresh. */
+	iface_cache_merge(g_ifaces, &g_iface_count, lc.ifaces, lc.count);
+	prune_clients(time(NULL));
+	for (int i = 0; i < g_iface_count; i++) {
+		struct status_ctx sc = {0};
+		ubus_invoke(g_ubus, g_ifaces[i].id, "get_status", NULL, status_cb, &sc, 150);
+		struct clients_ctx cc = {
+			.iface = g_ifaces[i].name,
+			.bssid = sc.bssid,
+			.ssid = sc.ssid,
+			.op_class = sc.op_class,
+			.channel = sc.channel,
+		};
+		/* Cache the BSS identity for the inventory report (11k neighbors). */
+		snprintf(g_ifaces[i].bssid, sizeof(g_ifaces[i].bssid), "%s", sc.bssid);
+		snprintf(g_ifaces[i].ssid, sizeof(g_ifaces[i].ssid), "%s", sc.ssid);
+		g_ifaces[i].op_class = sc.op_class;
+		g_ifaces[i].channel = sc.channel;
+		ubus_invoke(g_ubus, g_ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 150);
+	}
+}
+
+static void client_poll_tick(struct uloop_timeout *timer)
+{
+	poll_clients();
+	uloop_timeout_set(timer, 30000);
 }
 
 static void policy_tick(struct uloop_timeout *timer)
 {
-	poll_clients();
 	flush_beacon_obs();
 	flush_fp_events();
 	uloop_timeout_set(timer, 500);
@@ -6830,6 +6829,9 @@ int main(int argc, char **argv)
 	static struct uloop_timeout timer;
 	timer.cb = policy_tick;
 	uloop_timeout_set(&timer, 5000);
+	static struct uloop_timeout client_poll_timer;
+	client_poll_timer.cb = client_poll_tick;
+	uloop_timeout_set(&client_poll_timer, 5000);
 	static struct uloop_timeout ops_timer;
 	ops_timer.cb = ops_post_cb;
 	uloop_timeout_set(&ops_timer, 1000);
