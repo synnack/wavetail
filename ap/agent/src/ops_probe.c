@@ -86,15 +86,11 @@ static int iface_index(const char *iface)
 
 static void attach_udp_bpf(int fd)
 {
-	struct sock_filter code[] = {
-		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 0, 3),
-		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 23),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 1),
-		BPF_STMT(BPF_RET | BPF_K, 0xffff),
-		BPF_STMT(BPF_RET | BPF_K, 0),
-	};
-	struct sock_fprog prog = { .len = (unsigned short)(sizeof(code) / sizeof(code[0])), .filter = code };
+	struct sock_filter code[16];
+	int n = probe_build_dhcp_reply_bpf(code, sizeof(code) / sizeof(code[0]));
+	if (n <= 0)
+		return;
+	struct sock_fprog prog = { .len = (unsigned short)n, .filter = code };
 	(void)setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog));
 }
 
@@ -132,11 +128,19 @@ static int dhcp_probe_iface(const char *iface, int vlan, uint8_t offered[4],
 	}
 	uint8_t buf[1600];
 	int ok = 0;
-	for (int tries = 0; tries < 12 && !ok; tries++) {
+	const long timeout_ms = 1440;
+	while (!ok) {
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		long elapsed = probe_elapsed_ms(&t0, &t1);
+		if (elapsed >= timeout_ms)
+			break;
+		long left = timeout_ms - elapsed;
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		if (poll(&pfd, 1, 120) <= 0) continue;
+		if (poll(&pfd, 1, left < 120 ? (int)left : 120) <= 0)
+			continue;
 		ssize_t n = recv(fd, buf, sizeof(buf), 0);
-		if (n <= 0) continue;
+		if (n <= 0)
+			continue;
 		if (probe_parse_dhcp_reply(buf, (size_t)n, xid, mac, 0,
 					   offered, server, dns, dns_count)) {
 			/* Determine msg type separately: accept any server reply. */

@@ -1,6 +1,36 @@
 #include "probe_pkt.h"
 #include <string.h>
 
+long probe_elapsed_ms(const struct timespec *start, const struct timespec *now)
+{
+	long ms = (now->tv_sec - start->tv_sec) * 1000L +
+		  (now->tv_nsec - start->tv_nsec) / 1000000L;
+	return ms > 0 ? ms : 0;
+}
+
+int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap)
+{
+	static const struct sock_filter code[] = {
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 0, 9),
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 23),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 7),
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 14),
+		BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
+		BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 2),
+		BPF_STMT(BPF_MISC | BPF_TAX, 0),
+		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 16),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 68, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, 0xffff),
+		BPF_STMT(BPF_RET | BPF_K, 0),
+	};
+	const size_t n = sizeof(code) / sizeof(code[0]);
+	if (!out || cap < n)
+		return -1;
+	memcpy(out, code, sizeof(code));
+	return (int)n;
+}
+
 uint16_t probe_csum16(const void *data, size_t len, uint32_t init)
 {
 	const uint8_t *p = data;

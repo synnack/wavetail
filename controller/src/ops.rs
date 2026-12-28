@@ -277,7 +277,8 @@ pub fn parse_dns_response(buf: &[u8], want_id: u16) -> Option<Vec<IpAddr>> {
     if id != want_id { return None; }
     let flags = u16::from_be_bytes([buf[2], buf[3]]);
     if flags & 0x8000 == 0 { return None; }
-    if flags & 0x000f != 0 { return None; }
+    let rcode = flags & 0x000f;
+    if rcode != 0 && rcode != 3 { return None; } /* NOERROR or NXDOMAIN */
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     let mut off = 12usize;
@@ -328,6 +329,9 @@ pub fn record_vlan_probe(
         .get(&key, now)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    if probe == "dhcp" {
+        obj.remove("dns");
+    }
     let mut res = serde_json::Map::new();
     res.insert("ok".into(), serde_json::json!(ok));
     res.insert("at_ms".into(), serde_json::json!(now));
@@ -921,6 +925,32 @@ mod tests {
         resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9]);
         let addrs = parse_dns_response(&resp, 0x4242).unwrap();
         assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))]);
+        // NXDOMAIN is a valid DNS response (e.g. PTR for a gateway without PTR).
+        let mut nx = vec![0x42, 0x42, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0];
+        nx.extend_from_slice(&q[12..]);
+        assert_eq!(parse_dns_response(&nx, 0x4242), Some(Vec::new()));
+        // Server failure is not a valid probe response.
+        let mut servfail = nx.clone();
+        servfail[3] = 0x82;
+        assert!(parse_dns_response(&servfail, 0x4242).is_none());
+    }
+
+    #[test]
+    fn failed_dhcp_probe_clears_stale_dns_result() {
+        let s = StateStore::new("ops");
+        let now = now_ms();
+        record_vlan_probe(&s, 101, "dns", "controller", false, None,
+            Some("dhcp server ptr: bad dns response"), serde_json::Value::Null);
+        assert!(s.get(&StateKey::UserField {
+            client: "vlan:101".into(), field: "probe".into(),
+        }, now).unwrap().get("dns").is_some());
+        record_vlan_probe(&s, 101, "dhcp", "controller", false, Some(3000),
+            Some("dhcp timeout"), serde_json::Value::Null);
+        let probe = s.get(&StateKey::UserField {
+            client: "vlan:101".into(), field: "probe".into(),
+        }, now).unwrap();
+        assert!(probe.get("dns").is_none(), "stale DNS result must be cleared: {probe}");
+        assert_eq!(probe["dhcp"]["ok"], false);
     }
 
     #[test]

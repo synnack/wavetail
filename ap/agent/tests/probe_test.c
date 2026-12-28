@@ -4,6 +4,44 @@
 #include <string.h>
 #include "probe_pkt.h"
 
+static uint32_t eval_bpf(const struct sock_filter *insns, int count,
+			 const uint8_t *frame, size_t len)
+{
+	uint32_t a = 0, x = 0;
+	for (int pc = 0; pc < count; ) {
+		const struct sock_filter *i = &insns[pc];
+		uint32_t load = 0;
+		size_t off = i->k;
+		switch (i->code) {
+		case BPF_LD | BPF_H | BPF_ABS:
+			if (off + 2 <= len)
+				load = ((uint32_t)frame[off] << 8) | frame[off + 1];
+			a = load; pc++; break;
+		case BPF_LD | BPF_B | BPF_ABS:
+			if (off < len) a = frame[off];
+			pc++; break;
+		case BPF_LD | BPF_H | BPF_IND:
+			off = x + i->k;
+			if (off + 2 <= len)
+				load = ((uint32_t)frame[off] << 8) | frame[off + 1];
+			a = load; pc++; break;
+		case BPF_ALU | BPF_AND | BPF_K:
+			a &= i->k; pc++; break;
+		case BPF_ALU | BPF_LSH | BPF_K:
+			a <<= i->k; pc++; break;
+		case BPF_MISC | BPF_TAX:
+			x = a; pc++; break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+			pc += 1 + (a == i->k ? i->jt : i->jf); break;
+		case BPF_RET | BPF_K:
+			return i->k;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
 int main(void)
 {
 	uint8_t mac[6] = { 0x02, 0x57, 0x49, 0x46, 0, 5 };
@@ -41,6 +79,7 @@ int main(void)
 	assert(offered[0] == 10 && offered[3] == 50);
 	assert(server[0] == 10 && server[3] == 1);
 	assert(dns_count == 1 && dns[0][3] == 2);
+	size_t offer_len = (size_t)n;
 
 	uint8_t q[128];
 	n = probe_build_dns_a(q, sizeof(q), 0x4242, "host.test");
@@ -61,6 +100,25 @@ int main(void)
 	uint8_t out[4];
 	assert(probe_parse_dns_a(resp, roff, 0x4242, out) == 1);
 	assert(out[0] == 192 && out[3] == 9);
+
+	/* DHCP probe filter accepts server replies (UDP dport 68) only. */
+	struct sock_filter code[16];
+	int nc = probe_build_dhcp_reply_bpf(code, 16);
+	assert(nc > 0);
+	assert(eval_bpf(code, nc, offer, offer_len) == 0xffff);
+	assert(eval_bpf(code, nc, frame, offer_len) == 0);
+	uint8_t bad[400];
+	memcpy(bad, offer, offer_len);
+	bad[14 + 20 + 2] = 69;
+	assert(eval_bpf(code, nc, bad, offer_len) == 0);
+	memcpy(bad, offer, offer_len);
+	bad[14 + 9] = 6;
+	assert(eval_bpf(code, nc, bad, offer_len) == 0);
+
+	struct timespec t_a = { .tv_sec = 1, .tv_nsec = 500000000 };
+	struct timespec t_b = { .tv_sec = 2, .tv_nsec = 250000000 };
+	assert(probe_elapsed_ms(&t_a, &t_b) == 750);
+	assert(probe_elapsed_ms(&t_b, &t_a) == 0);
 	printf("probe packet tests OK\n");
 	return 0;
 }
