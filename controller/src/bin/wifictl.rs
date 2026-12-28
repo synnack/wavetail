@@ -1849,15 +1849,22 @@ fn fmt_ago(now_ms: u64, t_ms: u64) -> String {
     format!("{} ago", fmt_dur(now_ms.saturating_sub(t_ms)))
 }
 
-/// Filter legacy controllers' unbounded observations in both detail sections.
+/// Filter legacy controllers' unbounded observations for the setup timings.
 fn join_offset(u: &serde_json::Value, field: &str) -> Option<u64> {
     let assoc = u.get("assoc_ms")?.as_u64()?;
     u.get(field)?.as_u64()?.checked_sub(assoc).filter(|&t| t <= CONNECT_WINDOW_MS)
 }
 
+/// Raw association-relative offset for drawing the timeline. Late legacy
+/// observations still get a row (marked late) instead of hiding the graph.
+fn timeline_offset(u: &serde_json::Value, field: &str) -> Option<u64> {
+    let assoc = u.get("assoc_ms")?.as_u64()?;
+    u.get(field)?.as_u64()?.checked_sub(assoc)
+}
+
 /// Keep the first second readable even when a phase takes several retries.
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
-    let offset = |key: &str| join_offset(u, key);
+    let offset = |key: &str| timeline_offset(u, key);
     let mut events = vec![("assoc", 0)];
     for (label, key, start) in [
         ("auth", "auth_at_ms", None),
@@ -1876,7 +1883,13 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         ("first ipv6", "first_ipv6_ms", None),
     ] {
         let Some(t) = offset(key) else { continue };
-        if start.is_none_or(|s| offset(s).is_some_and(|v| v <= t)) {
+        let started = start.and_then(|s| offset(s));
+        if started.is_none_or(|s| s <= t) {
+            let label = if start == Some("rs_ms") && started.is_none() {
+                "ra (no rs)"
+            } else {
+                label
+            };
             events.push((label, t));
         }
     }
@@ -1891,7 +1904,13 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     for (label, t) in events {
         let pos = (t.min(1000) * 40 / 1000) as usize;
         let tick = if t < 1000 { "┼" } else { "▶" };
-        let late = if t < 1000 { "" } else { " (>=1s)" };
+        let late = if t < 1000 {
+            ""
+        } else if t <= CONNECT_WINDOW_MS {
+            " (>=1s)"
+        } else {
+            " (late)"
+        };
         out.push_str(&format!("    {label:<15} {}{tick} {t}ms{late}\n", "─".repeat(pos)));
     }
     Some(out)
@@ -3802,7 +3821,7 @@ ap "ap1" {
         let tl = user_detail_timeline(&u).unwrap();
         let milestones: Vec<_> = tl.lines().skip(1)
             .map(|l| l.trim().split("  ").next().unwrap()).collect();
-        assert_eq!(milestones, ["assoc", "auth", "authorized", "rs", "dhcpv4 start", "ra", "dhcpv4 ack"]);
+        assert_eq!(milestones, ["assoc", "auth", "authorized", "rs", "dhcpv6 reply", "dhcpv4 start", "ra", "dhcpv4 ack"]);
         assert!(tl.contains("┼ 999ms\n"), "{tl}");
         assert!(tl.contains("▶ 1001ms (>=1s)"), "{tl}");
     }
@@ -3818,10 +3837,13 @@ ap "ap1" {
             "ra_ms": assoc + 131_766, "ra_delay_ms": 131_766,
         });
         let d = render_user_detail(&u, assoc + 1_200_000);
-        assert!(d.contains("no auth, DHCP or RS timing observed"), "{d}");
-        assert!(!d.contains("timeline") && !d.contains("timings"), "{d}");
+        assert!(d.contains("timeline (since association"), "{d}");
+        assert!(d.contains("131766ms (late)") && d.contains("911384ms (late)"), "{d}");
+        assert!(!d.contains("no auth, DHCP or RS timing observed"), "{d}");
+        assert!(!d.contains("timings"), "{d}");
         let unsolicited = serde_json::json!({"assoc_ms": assoc, "ra_ms": assoc + 200});
-        assert!(user_detail_timeline(&unsolicited).is_none());
+        let tl = user_detail_timeline(&unsolicited).expect("late/unsolicited observations still draw");
+        assert!(tl.contains("ra (no rs)") && tl.contains("200ms"), "{tl}");
         // The real association was later. The same DHCP observations now
         // show both the delay before the request and a short exchange.
         let join = serde_json::json!({
@@ -3839,7 +3861,8 @@ ap "ap1" {
         });
         let d = render_user_detail(&incomplete, assoc + 40_000);
         assert!(d.contains("first ipv6") && d.contains("991ms"), "{d}");
-        assert!(!d.contains("dhcpv4 ack") && !d.contains("dhcpv4 handshake"), "{d}");
+        assert!(d.contains("dhcpv4 ack") && d.contains("31000ms (late)"), "{d}");
+        assert!(!d.contains("dhcpv4 handshake"), "{d}");
         assert!(d.contains("initial timing unavailable"), "{d}");
     }
 
