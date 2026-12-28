@@ -231,26 +231,27 @@
           </div>
         </div>
         <div class="fp-step-panel hidden" data-fp-step="areas">
-          <h3>Area boundary</h3>
-          <label>area <select id="fp-area-polygon-select"></select></label>
+          <h3>Area</h3>
+          <p class="muted m0">Pick an existing area or define a new one, then draw or drag its boundary and assign the APs inside it.</p>
           <div class="row mt8">
-            <button id="fp-area-polygon-btn" data-action="draw-area-polygon">Draw boundary (click points, double-click to close)</button>
-            <button data-action="save-area-polygon">Save boundary</button>
-            <button data-action="clear-area-polygon">Discard draft</button>
-            <button data-action="assign-area-polygon">Assign APs inside boundary</button>
+            <label>existing area <select id="fp-area-polygon-select" data-change="fp-area-select"></select></label>
+            <button data-action="new-area">New area</button>
+            <button class="danger" data-action="delete-area">Delete area</button>
           </div>
           <div class="row mt8">
-            <button id="fp-drag-btn" data-action="toggle-drag">Drag area vertices</button>
-          </div>
-          <div class="fp-section">
-            <h3>Area definitions</h3>
-            <label>area name <input id="fp-area-name" class="w120" placeholder="lobby"></label>
+            <label>name <input id="fp-area-name" class="w120" placeholder="lobby"></label>
             <label>description <input id="fp-area-desc" class="w160" placeholder="front desk"></label>
             <button data-action="save-area">Save area</button>
+          </div>
+          <div class="fp-section">
+            <h3>Boundary &amp; membership</h3>
             <div class="row mt8">
-              <label>remove <select id="fp-area-del"></select></label>
-              <button data-action="delete-area">Delete area</button>
+              <button id="fp-area-polygon-btn" data-action="draw-area-polygon">Draw boundary (click points, double-click to close)</button>
+              <button data-action="save-area-polygon">Save boundary</button>
+              <button data-action="clear-area-polygon">Discard draft</button>
+              <button data-action="assign-area-polygon">Assign APs inside boundary</button>
             </div>
+            <p class="muted mt8 m0">Drag any boundary vertex directly on the plan to reshape it.</p>
           </div>
         </div>
         <div class="fp-step-panel hidden" data-fp-step="aps">

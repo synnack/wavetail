@@ -646,15 +646,20 @@ mod tests {
         assert!(html.contains("id=\"fp-probe-btn\""), "ui.html missing probe control");
         assert!(html.contains("id=\"fp-clear-sim-btn\"") && html.contains("clear-simulation"),
             "ui.html missing clear-simulation control");
-        assert!(html.contains("id=\"fp-drag-btn\"") && html.contains("toggle-drag"),
-            "ui.html missing drag-points control");
+        assert!(!html.contains("toggle-drag") && !js.contains("toggleDrag"),
+            "floorplan drag-and-drop must be always on, not a toggle mode");
         assert!(html.contains("data-fp-step=\"walls\"") && html.contains("Model walls")
             && html.contains("data-fp-step=\"areas\"") && html.contains("Define areas")
             && html.contains("data-fp-step=\"aps\"") && html.contains("Place access points"),
             "floorplan edit mode must be split into Model walls / Define areas / Place access points");
         assert!(js.contains("function setFpStep(") && js.contains("function updateFpStepUi(")
             && js.contains("focusFpStep("), "floorplan step switching behavior missing");
-        for marker in ["toggleDrag", "clearSimulation", "dragTarget", "mousedown"] {
+        assert!(js.contains("wallEndpointAtCanvasPoint") && js.contains("kind: 'wall_endpoint'"),
+            "wall endpoint drag behavior missing");
+        assert!(html.contains("id=\"fp-area-polygon-select\" data-change=\"fp-area-select\"")
+            && !html.contains("id=\"fp-area-del\""),
+            "area editor must merge area selection/definition with boundary editing");
+        for marker in ["clearSimulation", "dragTarget", "mousedown", "mousemove", "mouseup"] {
             assert!(js.contains(marker), "ui.js missing drag/clear-sim behavior: {marker}");
         }
         assert!(html.contains("width=\"2000\" height=\"1375\""), "floorplan canvas must use the large read-only canvas");
