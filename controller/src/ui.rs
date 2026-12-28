@@ -1879,6 +1879,26 @@ async fn route_ui_mode(
             Ok(diff) => json_resp("200 OK", &serde_json::json!({"diff": diff})),
             Err(e) => err_resp("400 Bad Request", e),
         },
+        // Staged candidate edits for UI flows (whitelist rows, area pickers):
+        // same paths the CLI uses, resolved against the candidate.
+        ("POST", ["config", "set"]) => {
+            #[derive(Deserialize)]
+            struct SetPathReq { path: String, #[serde(default)] value: String }
+            let req: SetPathReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            match backend.set_path(&req.path, &req.value).await {
+                Ok(()) => json_resp("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
+        ("POST", ["config", "delete"]) => {
+            #[derive(Deserialize)]
+            struct DeletePathReq { path: String }
+            let req: DeletePathReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
+            match backend.delete_path(&req.path).await {
+                Ok(()) => json_resp("200 OK", &serde_json::json!({"ok": true})),
+                Err(e) => err_resp("400 Bad Request", e),
+            }
+        }
         ("POST", ["config", "commit"]) => {
             #[derive(Deserialize)]
             struct CommitReq { #[serde(default)] confirm: bool, #[serde(default)] comment: Option<String>, #[serde(default)] actor: Option<String> }

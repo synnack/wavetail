@@ -109,7 +109,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist", "client-role"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist", "client-role", "area", "mdns-device"];
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -133,6 +133,8 @@ const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"
 const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const BLACKLIST_PROPS: &[&str] = &["reason"];
+const AREA_PROPS: &[&str] = &["description"];
+const MDNS_DEVICE_PROPS: &[&str] = &["mac", "lookup-area", "service"];
 const CLIENT_ROLE_PROPS: &[&str] = &["base-acl", "vlan", "acl"];
 const CLIENT_ROLE_RULE_PROPS: &[&str] = &["source-prefix", "destination-prefix", "protocol", "source-port", "destination-port", "action"];
 const BASE_ACLS: &[&str] = &["outbound-only", "none", "default-deny"];
@@ -314,6 +316,8 @@ fn props_for_root(root: &str) -> &'static [&'static str] {
         "ap" => AP_PROPS,
         "blacklist" => BLACKLIST_PROPS,
         "client-role" => CLIENT_ROLE_PROPS,
+        "area" => AREA_PROPS,
+        "mdns-device" => MDNS_DEVICE_PROPS,
         _ => &[],
     }
 }

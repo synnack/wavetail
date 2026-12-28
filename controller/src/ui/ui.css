@@ -73,6 +73,14 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .login-wrap button { width:100%; padding:8px; margin-top:12px; }
 .login-error { color:var(--bad); font-size:12px; min-height:16px; margin-top:8px; }
 .pending-panel { position:fixed; top:64px; right:16px; width:min(680px, 90vw); max-height:70vh; overflow:auto; background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; box-shadow:0 8px 28px rgba(16,24,40,.18); z-index:200; }
+.modal-backdrop { position:fixed; inset:0; background:rgba(16,24,40,.45); z-index:300; display:flex; align-items:center; justify-content:center; }
+.modal-box { background:#fff; border-radius:8px; padding:20px; width:min(560px, 92vw); max-height:80vh; overflow:auto; box-shadow:0 8px 28px rgba(16,24,40,.22); }
+.modal-box h2 { margin:0 0 8px; color:#102a43; }
+.modal-box h3 { margin:14px 0 6px; color:#102a43; font-size:14px; }
+.mdns-area-picker { border:1px solid var(--line); border-radius:6px; padding:8px; }
+.mdns-area-row { display:flex; align-items:center; gap:8px; padding:4px 2px; }
+.mdns-row-picker { min-width:120px; max-height:110px; overflow:auto; display:block; }
+.mdns-dialog-buttons { display:flex; gap:10px; margin-top:16px; }
 .pending-panel h2 { margin:0; color:#102a43; }
 .pending-panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .pending-panel pre { max-height:340px; overflow:auto; font-size:12px; }

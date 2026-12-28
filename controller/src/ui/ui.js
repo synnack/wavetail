@@ -676,6 +676,13 @@ function initClientsTab() {
 let mdnsCache = null;
 
 async function loadMdnsInventory() {
+  // Areas come from the fleet config (via /v1/ui/areas), independent of the
+  // floorplan tab's loadFloorData — this tab must work standalone.
+  try {
+    const ar = await api('/v1/ui/areas');
+    areas = (ar.areas || []).map(a => ({ name: a.name, description: a.description || null }));
+    areas.sort((x, y) => x.name.localeCompare(y.name));
+  } catch(e) { /* keep previous */ }
   const note = $('mdns-note');
   const area = $('mdns-area-filter') ? $('mdns-area-filter').value : '';
   const svc = $('mdns-service-filter') ? $('mdns-service-filter').value.trim() : '';
@@ -701,27 +708,85 @@ async function mdnsToggleApprove(el) {
   const name = el.dataset.name;
   const approved = el.dataset.approved === '1';
   const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
-  if (!areas.length) {
-    status('no areas declared — create an area first', 'bad');
+  if (approved) {
+    // Removal is a single, easily reversible action — no confirmation.
+    try {
+      await api('/v1/ui/config/delete', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name})});
+      status('removed ' + mac + ' from whitelist (candidate)');
+      await refreshPendingBadge();
+      await loadMdnsInventory();
+    } catch(e) { status(e.message, 'bad'); }
+    return;
+  }
+  // Whitelisting leaks the device across areas: require explicit consent.
+  openMdnsWhitelistDialog(mac, name, dev);
+}
+
+function openMdnsWhitelistDialog(mac, name, dev) {
+  // Build the dialog: area checkboxes (all pre-checked) + services summary.
+  const backdrop = mk('div', { class: 'modal-backdrop', id: 'mdns-dialog-backdrop' });
+  const box = mk('div', { class: 'modal-box' });
+  box.appendChild(mk('h2', null, 'Whitelist ' + mac));
+  box.appendChild(mk('p', { class: 'muted' },
+    'Clients in every checked area will be able to look this device up. ' +
+    'A wired device observed on one VLAN is usually wanted everywhere, but ' +
+    'this exposes it across the entire campus — uncheck what should not see it.'));
+  const servicesText = (dev ? mdnsServiceList(dev) : []).join(', ') || '(no services announced yet)';
+  box.appendChild(mk('p', null, mk('b', null, 'Services: '), servicesText));
+
+  const areaBox = mk('div', { class: 'mdns-area-picker' });
+  for (const a of areas) {
+    const label = mk('label', { class: 'mdns-area-row' });
+    const cb = mk('input', { type: 'checkbox', 'data-area': a.name, checked: '' });
+    cb.checked = true;
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(a.name + (a.description ? ' — ' + a.description : '')));
+    areaBox.appendChild(label);
+  }
+  box.appendChild(mk('h3', null, 'Lookup areas'));
+  box.appendChild(areaBox);
+
+  const err = mk('div', { class: 'login-error' });
+  box.appendChild(err);
+
+  const btnRow = mk('div', { class: 'mdns-dialog-buttons' });
+  btnRow.appendChild(mk('button', {
+    class: 'primary',
+    'data-action': 'mdns-whitelist-confirm',
+    'data-mac': mac, 'data-name': name,
+  }, 'Whitelist'));
+  btnRow.appendChild(mk('button', { 'data-action': 'mdns-dialog-cancel' }, 'Cancel'));
+  box.appendChild(btnRow);
+
+  backdrop.appendChild(box);
+  backdrop.addEventListener('click', ev => { if (ev.target === backdrop) backdrop.remove(); });
+  document.body.appendChild(backdrop);
+}
+
+async function mdnsWhitelistConfirm(btn) {
+  const mac = btn.dataset.mac, name = btn.dataset.name;
+  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
+  const picked = [...document.querySelectorAll('#mdns-dialog-backdrop input[type=checkbox][data-area]:checked')]
+    .map(cb => cb.dataset.area);
+  const errEl = document.querySelector('#mdns-dialog-backdrop .login-error');
+  if (!picked.length) { errEl.textContent = 'Pick at least one area.'; return; }
+  if (!dev || !dev.services || !dev.services.length) {
+    errEl.textContent = 'This device has announced no services yet — nothing to allow. Whitelist it later once it announces.';
     return;
   }
   try {
-    if (approved) {
-      await api('/v1/ui/config/delete', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name})});
-      status('removed ' + mac + ' from whitelist (candidate)');
-    } else {
-      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
-      for (const a of areas) {
-        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a.name})});
-      }
-      for (const s of (dev ? dev.services : [])) {
-        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
-      }
-      status('whitelisted ' + mac + ' in all areas (candidate)');
+    await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
+    for (const a of picked) {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a})});
     }
+    for (const s of dev.services) {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
+    }
+    document.getElementById('mdns-dialog-backdrop')?.remove();
+    status('whitelisted ' + mac + ' in ' + picked.join(', ') + ' (candidate)');
     await refreshPendingBadge();
     await loadMdnsInventory();
-  } catch(e) { status(e.message, 'bad'); }
+  } catch(e) { errEl.textContent = e.message; }
 }
 
 function mdnsServiceList(dev) {
@@ -745,16 +810,34 @@ function drawMdnsInventory(d) {
   const rows = devices.map(dev => {
     const approved = dev.approved;
     const badge = mk('span', { class: approved ? 'ok' : 'bad' }, approved ? 'approved' : 'unapproved');
+    const devName = dev.name || mdnsDeviceName(dev);
     const toggle = mk('button', {
       'data-action': 'mdns-toggle-approve',
       'data-mac': dev.mac,
-      'data-name': dev.name || mdnsDeviceName(dev),
+      'data-name': devName,
       'data-approved': approved ? '1' : '0',
-      title: approved ? 'Remove the whitelist entry' : 'Whitelist: lookups allowed in ALL declared areas (restrict via CLI)',
+      title: approved ? 'Remove the whitelist entry' : 'Whitelist: pick lookup areas in the dialog',
     }, approved ? 'Remove' : 'Whitelist');
-    const lookup = (dev.lookup_areas || []).join(', ') || '-';
+    // Editable lookup-area picker: one checkbox list per row, applied on
+    // change. Disabled while unapproved (nothing to restrict yet).
+    const areaPicker = mk('div', { class: 'mdns-area-picker mdns-row-picker' });
+    for (const a of areas) {
+      const label = mk('label', { class: 'mdns-area-row' });
+      const cb = mk('input', {
+        type: 'checkbox',
+        'data-area': a.name,
+        'data-mac': dev.mac,
+        'data-name': devName,
+        'data-action': 'mdns-area-toggle',
+      });
+      if ((dev.lookup_areas || []).includes(a.name)) cb.checked = true;
+      if (!approved) cb.disabled = true;
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(a.name));
+      areaBox_appendRow(areaPicker, label);
+    }
     return [
-      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, lookup, toggle,
+      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, areaPicker, toggle,
       mdnsServiceList(dev).join(', ') || '-',
       dev.last_seen_ms ? new Date(dev.last_seen_ms).toISOString() : '-',
     ];
@@ -764,6 +847,25 @@ function drawMdnsInventory(d) {
     rows,
     null,
     { sortable: true, defaultSort: 0, maxRows: ROW_CAP });
+}
+
+function areaBox_appendRow(picker, label) { picker.appendChild(label); }
+
+// Toggle one lookup area for one device: add or remove it in the candidate
+// fleet config. The device entry must exist (whitelist first).
+async function mdnsAreaToggle(cb) {
+  const mac = cb.dataset.mac, name = cb.dataset.name, area = cb.dataset.area;
+  const on = cb.checked;
+  try {
+    if (on) {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: area})});
+    } else {
+      await api('/v1/ui/config/delete', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area.' + area})});
+    }
+    status((on ? 'added ' : 'removed ') + area + ' for ' + mac + ' (candidate)');
+    await refreshPendingBadge();
+    await loadMdnsInventory();
+  } catch(e) { status(e.message, 'bad'); }
 }
 
 // Deterministic device name for the whitelist key: derived from the MAC so
@@ -1017,6 +1119,16 @@ async function loadFloorData() {
     const [fl, wp, mat, ap] = await Promise.all([api('/v1/ui/floorplans'), api('/v1/ui/wall-profiles'), api('/v1/ui/materials'), api('/v1/ui/rf/aps')]);
     floors = fl.floorplans || []; profiles = wp.profiles || []; materials = mat.materials || [];
     apInputs = ap.aps || []; fleetAps = ap.fleet_aps || []; plannedAps = ap.planned_aps || []; plannedGroups = ap.groups || []; areas = ap.areas || [];
+    // Merge the standalone areas list (name/description only) into the same
+    // shape the floorplan tab uses, so pickers work before any AP is assigned.
+    try {
+      const ar = await api('/v1/ui/areas');
+      const known = new Map(areas.map(a => [a.name, a]));
+      for (const a of (ar.areas || [])) {
+        if (!known.has(a.name)) known.set(a.name, { name: a.name, description: a.description || null });
+      }
+      areas = [...known.values()].sort((x, y) => x.name.localeCompare(y.name));
+    } catch(e) { /* non-fatal: floorplan-driven areas still work */ }
     renderAreaControls();
     renderFloorList();
     const groupSel = $('fp-plan-group');
@@ -2657,6 +2769,9 @@ document.addEventListener('click', ev => {
     case 'refresh-blacklist': loadBlacklist(); break;
     case 'mdns-refresh': loadMdnsInventory(); break;
     case 'mdns-toggle-approve': mdnsToggleApprove(el); break;
+    case 'mdns-area-toggle': mdnsAreaToggle(el); break;
+    case 'mdns-whitelist-confirm': mdnsWhitelistConfirm(el); break;
+    case 'mdns-dialog-cancel': document.getElementById('mdns-dialog-backdrop')?.remove(); break;
     case 'unblacklist-mac': unblacklistMac(el.dataset.mac); break;
     case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
     case 'clients-refresh': loadClientsView(); break;
