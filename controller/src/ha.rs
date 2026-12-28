@@ -264,15 +264,26 @@ pub fn parse_ra_frame(frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEnt
         return None;
     }
     let ip = &frame[14..];
-    if ip[0] >> 4 != 6 || ip[6] != 58 {
+    if ip[0] >> 4 != 6 || ip[6] != 58 || ip[7] != 255 {
         return None;
     }
     let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
     if payload_len < 16 || ip.len() < 40 + payload_len {
         return None;
     }
+    let src_ipv6: [u8; 16] = ip[8..24].try_into().ok()?;
+    if src_ipv6[0] != 0xfe || (src_ipv6[1] & 0xc0) != 0x80 {
+        return None; // RFC 4861: Router Advertisement source must be link-local
+    }
+    let dst_ipv6: [u8; 16] = ip[24..40].try_into().ok()?;
     let icmp = &ip[40..40 + payload_len];
     if icmp[0] != 134 || icmp[1] != 0 {
+        return None;
+    }
+    if icmpv6_checksum(&src_ipv6, &dst_ipv6, icmp) != 0 {
+        return None;
+    }
+    if !nd_options_valid(icmp, 16) {
         return None;
     }
     let router_lifetime_s = u16::from_be_bytes([icmp[6], icmp[7]]);
@@ -394,7 +405,7 @@ pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
     out
 }
 
-fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
+pub(crate) fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in [src.as_slice(), dst.as_slice()].iter() {
         for w in chunk.chunks_exact(2) {
@@ -417,6 +428,17 @@ fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+fn nd_options_valid(payload: &[u8], start: usize) -> bool {
+    let mut off = start;
+    while off < payload.len() {
+        if off + 2 > payload.len() { return false; }
+        let units = payload[off + 1] as usize;
+        if units == 0 || off + units * 8 > payload.len() { return false; }
+        off += units * 8;
+    }
+    off == payload.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,16 +466,27 @@ pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
     }
     let mut src_ipv6 = [0u8; 16];
     src_ipv6.copy_from_slice(&ip[8..24]);
+    // RFC 4861: NS source is either the sender's address or unspecified (DAD).
+    if src_ipv6 != [0u8; 16] && !(src_ipv6[0] == 0xfe && (src_ipv6[1] & 0xc0) == 0x80) {
+        return None;
+    }
+    let dst_ipv6: [u8; 16] = ip[24..40].try_into().ok()?;
+    if icmpv6_checksum(&src_ipv6, &dst_ipv6, icmp) != 0 {
+        return None;
+    }
+    if !nd_options_valid(icmp, 24) {
+        return None;
+    }
     let mut target_ipv6 = [0u8; 16];
     target_ipv6.copy_from_slice(&icmp[8..24]);
+    if target_ipv6[0] == 0xff {
+        return None; // target must be unicast
+    }
     let mut src_mac = None;
     let mut off = 24;
     while off + 2 <= icmp.len() {
         let typ = icmp[off];
         let units = icmp[off + 1] as usize;
-        if units == 0 || off + units * 8 > icmp.len() {
-            break;
-        }
         if typ == 1 && units >= 1 {
             let mut m = [0u8; 6];
             m.copy_from_slice(&icmp[off + 2..off + 8]);
@@ -920,6 +953,17 @@ mod tests {
         assert!(!should_deliver_l2([0x33, 0x33, 0, 0, 0, 1], &known));
     }
 
+    fn finish_icmpv6(f: &mut [u8]) {
+        let ip = &mut f[14..];
+        let src: [u8; 16] = ip[8..24].try_into().unwrap();
+        let dst: [u8; 16] = ip[24..40].try_into().unwrap();
+        let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+        let icmp = &mut ip[40..40 + len];
+        icmp[2] = 0; icmp[3] = 0;
+        let csum = icmpv6_checksum(&src, &dst, icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    }
+
     fn make_ra(router_lifetime: u16) -> Vec<u8> {
         let mut f = vec![0u8; 14 + 40 + 16];
         f[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xaa]); // dst (all-nodes-ish)
@@ -938,6 +982,7 @@ mod tests {
         icmp[4] = 64;
         icmp[6..8].copy_from_slice(&router_lifetime.to_be_bytes());
         icmp[15] = 0x42;
+        finish_icmpv6(&mut f);
         f
     }
 
@@ -1005,6 +1050,7 @@ mod tests {
         ns.extend_from_slice(&target);
         ns.extend_from_slice(&[1, 1]);
         ns.extend_from_slice(&req_mac);
+        finish_icmpv6(&mut ns);
         let parsed = parse_nd_ns(&ns).unwrap();
         assert_eq!(parsed.target_ipv6, target);
         assert_eq!(parsed.src_mac, Some(req_mac));
@@ -1021,6 +1067,64 @@ mod tests {
         zero[3] = 0;
         let csum = icmpv6_checksum(&target, &requester, &zero);
         assert_eq!(csum, u16::from_be_bytes([ip[42], ip[43]]));
+    }
+
+    #[test]
+    fn ra_and_ns_validation_rejects_forged_frames() {
+        let good = make_ra(1800);
+        assert!(parse_ra_frame(&good, 100, 1000).is_some());
+        let mut bad = good.clone();
+        bad[14 + 7] = 64; // wrong hop limit
+        assert!(parse_ra_frame(&bad, 100, 1000).is_none());
+        let mut bad = good.clone();
+        bad[14 + 8] = 0x20; // non-link-local source
+        finish_icmpv6(&mut bad);
+        assert!(parse_ra_frame(&bad, 100, 1000).is_none());
+        let mut bad = good.clone();
+        bad[14 + 42] ^= 0xff; // corrupt ICMPv6 checksum
+        assert!(parse_ra_frame(&bad, 100, 1000).is_none());
+        let mut bad = good.clone();
+        bad.extend_from_slice(&[1, 0]); // zero-length option
+        let len = u16::from_be_bytes([bad[14 + 4], bad[14 + 5]]) + 2;
+        bad[14 + 4..14 + 6].copy_from_slice(&len.to_be_bytes());
+        finish_icmpv6(&mut bad);
+        assert!(parse_ra_frame(&bad, 100, 1000).is_none());
+
+        let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let requester = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let req_mac = [0x02, 0, 0, 0, 0, 1];
+        let mut ns = Vec::new();
+        ns.extend_from_slice(&[0x33, 0x33, 0xff, 0, 0, 0x99]);
+        ns.extend_from_slice(&req_mac);
+        ns.extend_from_slice(&0x86ddu16.to_be_bytes());
+        ns.extend_from_slice(&[0x60, 0, 0, 0]);
+        ns.extend_from_slice(&32u16.to_be_bytes());
+        ns.push(58); ns.push(255);
+        ns.extend_from_slice(&requester);
+        ns.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0, 0x99]);
+        ns.push(135); ns.push(0);
+        ns.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        ns.extend_from_slice(&target);
+        ns.extend_from_slice(&[1, 1]);
+        ns.extend_from_slice(&req_mac);
+        finish_icmpv6(&mut ns);
+        assert!(parse_nd_ns(&ns).is_some());
+        let mut bad = ns.clone();
+        bad[14 + 7] = 1;
+        assert!(parse_nd_ns(&bad).is_none());
+        let mut bad = ns.clone();
+        bad[14 + 42] ^= 0xff;
+        assert!(parse_nd_ns(&bad).is_none());
+        let mut bad = ns.clone();
+        bad[14 + 40 + 8..14 + 40 + 24].copy_from_slice(&[0xff; 16]);
+        finish_icmpv6(&mut bad);
+        assert!(parse_nd_ns(&bad).is_none());
+        let mut bad = ns.clone();
+        bad.extend_from_slice(&[1, 0]);
+        let len = u16::from_be_bytes([bad[14 + 4], bad[14 + 5]]) + 2;
+        bad[14 + 4..14 + 6].copy_from_slice(&len.to_be_bytes());
+        finish_icmpv6(&mut bad);
+        assert!(parse_nd_ns(&bad).is_none());
     }
 
     #[test]
@@ -1240,6 +1344,7 @@ mod tests {
         let f100 = make_ra(1800);
         let mut f102 = f100.clone();
         f102[14 + 40 + 15] ^= 0x5a;
+        finish_icmpv6(&mut f102);
         let mut cache = RaCache::default();
         cache.update(parse_ra_frame(&f100, 100, 1000).unwrap());
         cache.update(parse_ra_frame(&f102, 102, 1000).unwrap());
@@ -1287,6 +1392,7 @@ mod tests {
         let mut f2 = f1.clone();
         f2[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xcc]);
         f2[14 + 8 + 15] = 0x43;
+        finish_icmpv6(&mut f2);
         let e1 = parse_ra_frame(&f1, 100, 1000).unwrap();
         let e2 = parse_ra_frame(&f2, 100, 1000).unwrap();
         cache.update(e1);

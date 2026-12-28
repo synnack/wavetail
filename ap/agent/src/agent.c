@@ -51,6 +51,7 @@
 #include "iface_cache.h"
 #include "poll_sched.h"
 #include "bfd_timer.h"
+#include "bfd_pkt.h"
 #include "ops_probe.h"
 static volatile int g_bindings_dirty;
 static void controller_host_from_url(const char *url, char *out, size_t outlen);
@@ -1082,10 +1083,6 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 
 /* Minimal RFC 5880 async BFD responder for AP <-> controller liveness. */
 #define BFD_MAX_SESSIONS 8
-#define BFD_STATE_ADMIN_DOWN 0
-#define BFD_STATE_DOWN 1
-#define BFD_STATE_INIT 2
-#define BFD_STATE_UP 3
 
 struct bfd_session {
 	struct sockaddr_storage peer;
@@ -1129,16 +1126,6 @@ static bool controller_uplink_healthy(const char *ip)
 			return g_ctrl_health[i].healthy;
 	}
 	return true;
-}
-
-static uint32_t get_be32(const uint8_t *p)
-{
-	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static void put_be32(uint8_t *p, uint32_t v)
-{
-	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 }
 
 static const char *bfd_state_name(uint8_t st)
@@ -1198,16 +1185,8 @@ static void bfd_set_peer_port(struct sockaddr_storage *peer)
 static void bfd_send(struct bfd_session *s, bool final)
 {
 	uint8_t pkt[24];
-	memset(pkt, 0, sizeof(pkt));
-	pkt[0] = 1 << 5; /* version 1, diag 0 */
-	pkt[1] = (s->local_state << 6) | (final ? 0x10 : 0);
-	pkt[2] = 3;
-	pkt[3] = sizeof(pkt);
-	put_be32(&pkt[4], s->local_disc);
-	put_be32(&pkt[8], s->remote_disc);
-	put_be32(&pkt[12], BFD_TX_USEC);
-	put_be32(&pkt[16], BFD_TX_USEC);
-	put_be32(&pkt[20], 0);
+	bfd_pkt_encode(pkt, s->local_state, final, s->local_disc, s->remote_disc,
+		       3, BFD_TX_USEC, BFD_TX_USEC);
 	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
 	if (fd >= 0)
 		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);
@@ -1351,21 +1330,13 @@ static void bfd_recv_fd(int fd)
 				break;
 			break;
 		}
-		if (n < 24)
+		struct bfd_pkt bp;
+		if (!bfd_pkt_decode(pkt, (size_t)n, &bp))
 			continue;
-		if ((pkt[0] >> 5) != 1)
-			continue;
-		uint8_t len = pkt[3];
-		if (len < 24 || len > n)
-			continue;
-		if (pkt[2] == 0 || pkt[1] & 0x01) /* detect mult 0 or multipoint */
-			continue;
-		uint32_t my_disc = get_be32(&pkt[4]);
-		uint32_t your_disc = get_be32(&pkt[8]);
-		if (my_disc == 0)
-			continue;
-		uint8_t remote_state = (pkt[1] >> 6) & 3;
-		bool poll = pkt[1] & 0x20;
+		uint32_t my_disc = bp.my_disc;
+		uint32_t your_disc = bp.your_disc;
+		uint8_t remote_state = bp.state;
+		bool poll = bp.poll;
 		struct bfd_session *s = NULL;
 		for (int i = 0; i < g_bfd_count; i++) {
 			if (bfd_same_peer(&g_bfd[i].peer, &src)) {
@@ -1397,25 +1368,12 @@ static void bfd_recv_fd(int fd)
 			continue;
 		s->remote_disc = my_disc;
 		s->remote_state = remote_state;
-		s->detect_mult = pkt[2];
-		s->remote_tx_usec = get_be32(&pkt[12]);
-		s->remote_rx_usec = get_be32(&pkt[16]);
+		s->detect_mult = bp.detect_mult;
+		s->remote_tx_usec = bp.desired_tx_usec;
+		s->remote_rx_usec = bp.required_rx_usec;
 		s->last_rx_ms = now_ms();
 		uint8_t old_state = s->local_state;
-		if (remote_state == BFD_STATE_ADMIN_DOWN) {
-			bfd_set_state(s, BFD_STATE_DOWN);
-		} else if (s->local_state == BFD_STATE_DOWN) {
-			if (remote_state == BFD_STATE_DOWN)
-				bfd_set_state(s, BFD_STATE_INIT);
-			else
-				bfd_set_state(s, BFD_STATE_UP);
-		} else if (s->local_state == BFD_STATE_INIT) {
-			if (remote_state == BFD_STATE_INIT || remote_state == BFD_STATE_UP)
-				bfd_set_state(s, BFD_STATE_UP);
-		} else if (s->local_state == BFD_STATE_UP) {
-			if (remote_state == BFD_STATE_DOWN)
-				bfd_set_state(s, BFD_STATE_DOWN);
-		}
+		bfd_set_state(s, bfd_state_transition(s->local_state, remote_state));
 		if (poll || old_state != s->local_state)
 			bfd_send(s, poll);
 	}
@@ -1427,8 +1385,7 @@ static void bfd_tick(void)
 	bfd_recompute_peers();
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
-		uint32_t max_tx_usec = s->remote_tx_usec > 500000 ? s->remote_tx_usec : 500000;
-		uint32_t detect_ms = bfd_detect_ms(s->detect_mult, max_tx_usec);
+		uint32_t detect_ms = bfd_detect_ms(s->detect_mult, s->remote_tx_usec);
 		if (s->local_state != BFD_STATE_DOWN && s->last_rx_ms &&
 		    now - s->last_rx_ms > detect_ms) {
 			s->remote_disc = 0;
@@ -6258,16 +6215,8 @@ static void bfd_shutdown_exec(struct uloop_timeout *t)
 static void bfd_send_admin_down(struct bfd_session *s)
 {
 	uint8_t pkt[24];
-	memset(pkt, 0, sizeof(pkt));
-	pkt[0] = 1 << 5;
-	pkt[1] = (BFD_STATE_ADMIN_DOWN << 6) | 0x10;
-	pkt[2] = 0; /* detect mult 0 = we are leaving */
-	pkt[3] = sizeof(pkt);
-	put_be32(&pkt[4], s->local_disc);
-	put_be32(&pkt[8], s->remote_disc);
-	put_be32(&pkt[12], 0);
-	put_be32(&pkt[16], 0);
-	put_be32(&pkt[20], 0);
+	bfd_pkt_encode(pkt, BFD_STATE_ADMIN_DOWN, true, s->local_disc, s->remote_disc,
+		       3, 0, 0);
 	int fd = s->family == AF_INET6 ? g_bfd_fd6 : g_bfd_fd4;
 	if (fd >= 0)
 		sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&s->peer, s->peerlen);

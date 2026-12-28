@@ -1150,6 +1150,82 @@ vlans {
     }
 
     #[test]
+    fn dhcp_inform_decline_nak_and_relay_limits() {
+        let store = Arc::new(StateStore::new("controller0"));
+        seed_vlan(&store, Some("10.0.100.0/24"), None, None);
+        let mac = [0x02, 0, 0, 0, 0, 0x21];
+        let mut managed = ManagedDhcp::new();
+        // DHCPINFORM: ACK with yiaddr=0, ciaddr preserved, config options present.
+        let mut inform = request_frame(8, mac, 0x7001, None, None, &[1, 3, 6]);
+        inform[42 + 12..42 + 16].copy_from_slice(&[10, 0, 100, 5]);
+        let reply = match managed.handle_request(&store, 100, &inform, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
+            ManagedOutcome::Reply(r) => r, other => panic!("expected inform ACK, got {other:?}"),
+        };
+        let msg = crate::ha::parse_dhcpv4(&reply).unwrap();
+        assert_eq!(msg.msg_type, Some(5));
+        assert_eq!(msg.yiaddr, [0, 0, 0, 0]);
+        assert_eq!(msg.ciaddr, [10, 0, 100, 5]);
+        assert!(reply_option(&reply, 1).is_some());
+        assert!(reply_option(&reply, 3).is_some());
+        assert!(reply_option(&reply, 6).is_some());
+
+        // Allocate a lease, then DHCPDECLINE it and verify it is released.
+        let disc = request_frame(1, mac, 0x7002, None, None, &[1, 3, 6]);
+        let offer = match managed.handle_request(&store, 100, &disc, [0x02, 0, 0, 0, 0, 0xfe], 2_000) {
+            ManagedOutcome::Reply(r) => r, other => panic!("expected offer, got {other:?}"),
+        };
+        let ip = reply_yiaddr(&offer);
+        let req = request_frame(3, mac, 0x7002, Some(u32::from(ip)), Some(u32::from(Ipv4Addr::new(10, 0, 100, 1))), &[1, 3, 6]);
+        assert!(matches!(managed.handle_request(&store, 100, &req, [0x02, 0, 0, 0, 0, 0xfe], 3_000), ManagedOutcome::Reply(_)));
+        let key = StateKey::UserField { client: "dhcp4:100".into(), field: ip.to_string() };
+        assert!(store.get(&key, 3_000).is_some());
+        let decline = request_frame(4, mac, 0x7003, Some(u32::from(ip)), None, &[]);
+        assert!(matches!(managed.handle_request(&store, 100, &decline, [0x02, 0, 0, 0, 0, 0xfe], 4_000), ManagedOutcome::Consumed));
+        assert!(store.get(&key, 4_000).is_none(), "DECLINE must release lease");
+
+        // Requesting an address outside the pool yields DHCPNAK.
+        let bad = request_frame(3, mac, 0x7004, Some(u32::from(Ipv4Addr::new(10, 0, 100, 1))), None, &[1, 3, 6]);
+        let nak = match managed.handle_request(&store, 100, &bad, [0x02, 0, 0, 0, 0, 0xfe], 5_000) {
+            ManagedOutcome::Reply(r) => r, other => panic!("expected NAK, got {other:?}"),
+        };
+        assert_eq!(crate::ha::parse_dhcpv4(&nak).unwrap().msg_type, Some(6));
+        // Wrong server identifier is ignored.
+        let wrong = request_frame(3, mac, 0x7005, None, Some(u32::from(Ipv4Addr::new(10, 0, 100, 99))), &[1, 3, 6]);
+        assert!(matches!(managed.handle_request(&store, 100, &wrong, [0x02, 0, 0, 0, 0, 0xfe], 6_000), ManagedOutcome::Consumed));
+
+        // Relay hop limit: 16 is dropped, 15 becomes 16.
+        let store2 = Arc::new(StateStore::new("controller0"));
+        store2.set_local(
+            StateKey::UserField { client: "vlan:100".into(), field: "config".into() },
+            json!({"routed_interface": {"dhcp": true, "subnet_ipv4": "10.0.100.0/24",
+                "dhcp_relay": ["10.0.0.10"], "router_advertisements": false}}),
+            None,
+        );
+        let mut managed2 = ManagedDhcp::new();
+        let mut frame = request_frame(1, mac, 0x7010, None, None, &[]);
+        frame[42 + 3] = 16;
+        assert!(matches!(managed2.handle_request(&store2, 100, &frame, [0x02, 0, 0, 0, 0, 0xfe], 1_000), ManagedOutcome::Consumed));
+        frame[42 + 3] = 15;
+        let (servers, payload) = match managed2.handle_request(&store2, 100, &frame, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
+            ManagedOutcome::Relay { servers, payload } => (servers, payload), other => panic!("expected relay, got {other:?}"),
+        };
+        assert_eq!(servers, vec![Ipv4Addr::new(10, 0, 0, 10)]);
+        assert_eq!(payload[3], 16);
+        // Mismatched giaddr and expired pending relay are rejected.
+        let mut reply = vec![0u8; 244];
+        reply[0] = 2; reply[1] = 1; reply[2] = 6;
+        reply[4..8].copy_from_slice(&0x7010u32.to_be_bytes());
+        reply[16..20].copy_from_slice(&[10, 0, 100, 5]);
+        reply[24..28].copy_from_slice(&[10, 0, 100, 3]); // wrong giaddr
+        reply[28..34].copy_from_slice(&mac);
+        reply[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        reply[240..244].copy_from_slice(&[53, 1, 5, 255]);
+        assert!(managed2.handle_relay_reply(&store2, &reply, Ipv4Addr::new(10, 0, 0, 10), 2_000).is_none());
+        reply[24..28].copy_from_slice(&[10, 0, 100, 2]);
+        assert!(managed2.handle_relay_reply(&store2, &reply, Ipv4Addr::new(10, 0, 0, 10), 61_001).is_none());
+    }
+
+    #[test]
     fn rfc8925_option_108_for_ipv6_only_interface() {
         let store = Arc::new(StateStore::new("controller0"));
         seed_vlan(&store, None, Some("2001:db8:100::/64"), Some(1800));

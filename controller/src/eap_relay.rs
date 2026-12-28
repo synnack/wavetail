@@ -764,7 +764,15 @@ pub fn handle_eap_response(
             );
             crate::users::bump_counter(store, &client_s, "auth_failures");
             eprintln!("eap-relay: {client_s} rejected by upstream");
-            Vec::new()
+            let mut eap_out = Vec::new();
+            for a in resp.get_all(ATTR_EAP_MESSAGE) {
+                eap_out.extend_from_slice(a);
+            }
+            if eap_out.is_empty() {
+                let id = if eap.len() >= 2 { eap[1] } else { 1 };
+                eap_out = vec![4, id, 0, 4]; // EAP-Failure
+            }
+            vec![eapol_frame(&client, &bssid, &eap_out)]
         }
         _ => Vec::new(),
     }
@@ -1878,6 +1886,38 @@ mod eap_relay_tests {
         assert_eq!(pmk_hex.len(), 64); // 32-byte MSK-derived PMK
         // Session closed on Accept
         assert!(test_sessions().lock().unwrap().get(&CLIENT).is_none());
+        let _ = cfg;
+    }
+
+    #[test]
+    fn access_reject_relays_eap_failure() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let req = Packet::parse(&buf[..n]).expect("relay req");
+            let mut rej = Packet {
+                code: ACCESS_REJECT,
+                id: req.id,
+                authenticator: [0; 16],
+                attrs: Vec::new(),
+            };
+            rej.add(ATTR_EAP_MESSAGE, vec![4, 1, 0, 4]); // EAP-Failure
+            set_message_authenticator(&mut rej, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut rej, &req.authenticator, SECRET);
+            srv.send_to(&rej.encode(), peer).unwrap();
+        });
+        let cfg = install_cfg(addr);
+        let store = store();
+        let eap = eap_identity_resp(1, "walter");
+        let out = submit(&store, "ap2", "w2v5", CLIENT, BSSID, eap);
+        h.join().unwrap();
+        assert_eq!(out.len(), 1, "Access-Reject must emit EAPoL EAP-Failure");
+        assert_eq!(&out[0][24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        assert_eq!(out[0][33], 0); // EAPoL type EAP
+        assert_eq!(out[0][36], 4); // EAP-Failure
         let _ = cfg;
     }
 

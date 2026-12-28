@@ -94,6 +94,11 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 eprintln!("radius: bad Message-Authenticator from AP");
                 return None;
             }
+            if packet.has_eap_message() && packet.message_authenticator_attr().is_none() {
+                crate::metrics::radius_bad_auth();
+                eprintln!("radius: EAP Access-Request missing Message-Authenticator");
+                return None;
+            }
             let calling = packet.get_string(ATTR_CALLING_STATION_ID);
             let calling_mac = calling
                 .as_deref()
@@ -885,6 +890,34 @@ mod tests {
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);
         assert!(verify_response_authenticator(&resp, &req.authenticator, b"ap-secret"));
     }
+
+    #[tokio::test]
+    async fn eap_request_without_message_authenticator_is_dropped() {
+        let _eap_lock = crate::eap_relay::test_lock();
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let store = Arc::new(StateStore::new("test-missing-ma"));
+        let p = proxy(dead, dead, store);
+        let mut req = make_request(11, b"ap-secret");
+        req.attrs.retain(|a| a.typ != crate::radius::ATTR_MESSAGE_AUTHENTICATOR);
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn accounting_bad_authenticator_is_dropped() {
+        let _eap_lock = crate::eap_relay::test_lock();
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let store = Arc::new(StateStore::new("test-acct-bad-auth"));
+        let p = proxy(dead, dead, store);
+        let mut req = Packet {
+            code: ACCOUNTING_REQUEST,
+            id: 12,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        req.add(ATTR_USER_NAME, b"alice".to_vec());
+        crate::radius::sign_request_authenticator(&mut req, b"wrong-secret");
+        assert!(handle_packet(&p, &req.encode()).await.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1015,6 +1048,89 @@ mod radsec_tests {
 
         srv.abort();
         mock_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn radsec_multiple_frames_and_truncated_frame() {
+        let tmp = std::env::temp_dir().join(format!("radsec-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (ca, cert, key) = gen_certs(&tmp);
+        let mock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..2 {
+                let (n, src) = mock.recv_from(&mut buf).await.unwrap();
+                let req = Packet::parse(&buf[..n]).unwrap();
+                let mut resp = Packet {
+                    code: ACCESS_ACCEPT, id: req.id, authenticator: [0; 16], attrs: Vec::new(),
+                };
+                set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream");
+                sign_response_authenticator(&mut resp, &req.authenticator, b"upstream");
+                mock.send_to(&resp.encode(), src).await.unwrap();
+            }
+        });
+        let store = Arc::new(StateStore::new("radsec-multi"));
+        let proxy = RadiusProxy {
+            upstream: mock_addr, acct_upstream: mock_addr,
+            ap_secret: Arc::new(b"ap".to_vec()),
+            upstream_secret: Arc::new(b"upstream".to_vec()),
+            store, timeout: Duration::from_secs(2),
+        };
+        let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_radsec_conn(stream, acceptor, proxy).await;
+        });
+        let connector = TlsConnector::from(crate::transport::client_config(&cert, &key, &ca).unwrap());
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        for id in [50u8, 51u8] {
+            let mut req = Packet {
+                code: ACCESS_REQUEST, id, authenticator: [id; 16], attrs: Vec::new(),
+            };
+            req.add(ATTR_USER_NAME, b"alice".to_vec());
+            set_message_authenticator(&mut req, None, b"ap");
+            tls.write_all(&req.encode()).await.unwrap();
+            let mut hdr = [0u8; 4];
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+            let mut pkt = vec![0u8; len];
+            pkt[..4].copy_from_slice(&hdr);
+            if len > 4 { tls.read_exact(&mut pkt[4..]).await.unwrap(); }
+            let resp = Packet::parse(&pkt).unwrap();
+            assert_eq!(resp.id, id);
+            assert_eq!(resp.code, ACCESS_ACCEPT);
+        }
+        srv.abort();
+        mock_task.await.unwrap();
+
+        // Truncated frame: server must return promptly without panicking.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(crate::transport::server_config(&cert, &key, &ca).unwrap());
+        let store = Arc::new(StateStore::new("radsec-trunc"));
+        let proxy = RadiusProxy {
+            upstream: "127.0.0.1:9".parse().unwrap(), acct_upstream: "127.0.0.1:9".parse().unwrap(),
+            ap_secret: Arc::new(b"ap".to_vec()), upstream_secret: Arc::new(b"up".to_vec()),
+            store, timeout: Duration::from_millis(200),
+        };
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_radsec_conn(stream, acceptor, proxy).await;
+        });
+        let connector = TlsConnector::from(crate::transport::client_config(&cert, &key, &ca).unwrap());
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        tls.write_all(&[1, 1, 0, 10]).await.unwrap();
+        tls.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

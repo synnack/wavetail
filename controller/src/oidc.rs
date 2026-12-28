@@ -1071,6 +1071,14 @@ mod tests {
         wrong_use.use_ = Some("enc".into());
         let bad_jwks = Jwks { keys: vec![wrong_use] };
         assert!(verify_id_token(&token, &cfg, &bad_jwks, "nonce-1", "access-1").is_err());
+        let mut wrong_ops = rsa_jwk(&kp, "k1");
+        wrong_ops.key_ops = Some(vec!["sign".into()]);
+        let bad_jwks = Jwks { keys: vec![wrong_ops] };
+        assert!(verify_id_token(&token, &cfg, &bad_jwks, "nonce-1", "access-1").is_err());
+        let mut bad_n = rsa_jwk(&kp, "k1");
+        bad_n.n = Some("!!!not-base64!!!".into());
+        let bad_jwks = Jwks { keys: vec![bad_n] };
+        assert!(verify_id_token(&token, &cfg, &bad_jwks, "nonce-1", "access-1").is_err());
     }
 
     #[test]

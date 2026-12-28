@@ -2355,18 +2355,50 @@ fn reg_rule_for_center(country: Option<&str>, center_mhz: f64, width: u32) -> Op
     best
 }
 
+fn reg_limit_for_span(country: Option<&str>, low: f64, high: f64, width: u32) -> Option<(f64, bool)> {
+    let center = (low + high) / 2.0;
+    if let Some(r) = reg_rule_for_center(country, center, width) {
+        return Some((r.max_eirp_dbm, r.dfs));
+    }
+    let rules = &country_reg(country).rules;
+    // Wide channels may span adjacent regdb rules (e.g. ETSI 160 MHz
+    // 36-64 across 5150-5250 and 5250-5350). Cover the occupied span with
+    // rules whose max bandwidth is at least half the channel width, taking
+    // the strictest EIRP limit and DFS flag.
+    if width < 80 { return None; }
+    let half = width as f64 / 2.0;
+    let mut segs: Vec<(f64, f64)> = Vec::new();
+    let mut eirp = f64::INFINITY;
+    let mut dfs = false;
+    for rule in rules {
+        let lo = low.max(rule.start_mhz);
+        let hi = high.min(rule.end_mhz);
+        if hi > lo && rule.max_bw_mhz + 0.5 >= half {
+            segs.push((lo, hi));
+            eirp = eirp.min(rule.max_eirp_dbm);
+            dfs |= rule.dfs;
+        }
+    }
+    if segs.is_empty() { return None; }
+    segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut covered = low;
+    for (lo, hi) in segs {
+        if lo > covered + 0.5 { return None; }
+        if hi > covered { covered = hi; }
+    }
+    if covered + 0.5 >= high { Some((eirp, dfs)) } else { None }
+}
+
 pub fn max_eirp_dbm(band: &str, ch: u32, width: u32, country: Option<&str>) -> Option<f64> {
     let (low, high) = channel_occupancy_mhz(band, ch, width, country)?;
-    let center = (low + high) / 2.0;
-    reg_rule_for_center(country, center, width).map(|r| r.max_eirp_dbm)
+    reg_limit_for_span(country, low, high, width).map(|(eirp, _)| eirp)
 }
 
 fn channel_is_dfs(band: &str, ch: u32, width: u32, country: Option<&str>) -> bool {
     let Some((low, high)) = channel_occupancy_mhz(band, ch, width, country) else {
         return false;
     };
-    let center = (low + high) / 2.0;
-    reg_rule_for_center(country, center, width).map(|r| r.dfs).unwrap_or(false)
+    reg_limit_for_span(country, low, high, width).map(|(_, dfs)| dfs).unwrap_or(false)
 }
 
 fn regulatory_region(country: Option<&str>) -> &'static str {
@@ -3377,6 +3409,25 @@ mod tests {
             &[lower, upper], &profs, &mats, &floor_z, &lower_ap, &upper_ap);
         assert!(solid_loss >= hole_loss + 29.9,
             "floor slab must attenuate cross-floor AP pair: solid {solid_loss:.1} hole {hole_loss:.1}");
+    }
+
+    #[test]
+    fn etsi_160mhz_cac_and_antenna_gain_power_cap() {
+        let ap160 = ApRfInput {
+            ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
+            azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0,
+            antenna_gain_dbi: 3.0, antenna_profile: None, band: "5g".into(), channel: None,
+            htmode: Some("HE160".into()), country: Some("NL".into()), allowed_channels: vec![],
+        };
+        // 100-128 (160 MHz) overlaps 5600-5650, so it needs 10-minute CAC
+        // and is excluded from the default candidate set; 36-64 remains.
+        assert_eq!(channels_for_ap(&ap160, None), vec![36]);
+        let explicit = ApRfInput { allowed_channels: vec![100, 116], ..ap160.clone() };
+        assert_eq!(channels_for_ap(&explicit, None), vec![100]);
+        let high_gain = ApRfInput { htmode: Some("HE80".into()), allowed_channels: vec![149], antenna_gain_dbi: 10.0, ..ap160.clone() };
+        assert_eq!(max_tx_power_dbm(&high_gain, 149), Some(3.0));
+        let too_much_gain = ApRfInput { htmode: Some("HE80".into()), allowed_channels: vec![149], antenna_gain_dbi: 20.0, ..ap160 };
+        assert_eq!(max_tx_power_dbm(&too_much_gain, 149), Some(0.0));
     }
 
     #[test]

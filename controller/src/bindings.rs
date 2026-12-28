@@ -431,13 +431,16 @@ fn agent_shutdown_sends_bfd_admindown_and_clears_l2tun_peers() {
     assert!(src.contains("sigaction(SIGINT"), "SIGINT handler missing");
     assert!(src.contains("bfd_send_admin_down(&g_bfd[i])"), "AdminDown fan-out missing");
     assert!(src.contains("l2tun_peers_admin_down();"), "l2tun peer clear missing");
-    // AdminDown packet: Final bit (0x10) + state AdminDown (0<<6), detect
-    // mult 0 — receivers treat it as intentional departure, not failure.
+    // AdminDown packet: Final bit + state AdminDown via the shared packet
+    // encoder (detect multiplier remains nonzero per RFC 5880).
     let admin = src.rfind("static void bfd_send_admin_down").expect("fn present");
-    let body = &src[admin..admin + 800];
-    assert!(body.contains("(BFD_STATE_ADMIN_DOWN << 6) | 0x10"), "Final+AdminDown flags missing");
-    assert!(body.contains("pkt[2] = 0;"), "detect mult must be 0 for AdminDown");
+    let body = &src[admin..admin + 500];
+    assert!(body.contains("bfd_pkt_encode(pkt, BFD_STATE_ADMIN_DOWN, true"),
+            "Final+AdminDown encoder call missing");
     assert!(src.contains("uloop_end();"), "shutdown must exit the uloop loop");
+    let timer = include_str!("../../ap/agent/src/bfd_timer.h");
+    assert!(timer.contains("#define BFD_TX_USEC 500000u"), "BFD timer must be fast (500ms)");
+    assert!(!timer.contains("40000u"), "old 40s detect floor must be gone");
 }
 
     #[test]

@@ -942,6 +942,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_malformed_packets() {
+        assert!(Packet::parse(&[]).is_err());
+        assert!(Packet::parse(&[1u8; 19]).is_err());
+        let mut p = vec![1u8; 20];
+        p[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert!(Packet::parse(&p).is_ok());
+        let mut bad_len = p.clone();
+        bad_len[2..4].copy_from_slice(&21u16.to_be_bytes());
+        assert!(Packet::parse(&bad_len).is_err());
+        let mut trunc_attr = p.clone();
+        trunc_attr[2..4].copy_from_slice(&21u16.to_be_bytes());
+        trunc_attr.push(1);
+        assert!(Packet::parse(&trunc_attr).is_err());
+        let mut short_attr = p.clone();
+        short_attr[2..4].copy_from_slice(&22u16.to_be_bytes());
+        short_attr.extend_from_slice(&[1, 1]);
+        assert!(Packet::parse(&short_attr).is_err());
+        let mut overlong = vec![0u8; 4097];
+        overlong[2..4].copy_from_slice(&4097u16.to_be_bytes());
+        assert!(Packet::parse(&overlong).is_err());
+    }
+
+    #[test]
     fn packet_roundtrip_and_message_authenticator() {
         let mut p = sample_request();
         p.add(ATTR_EAP_MESSAGE, vec![2, 1, 0, 5, 1]);

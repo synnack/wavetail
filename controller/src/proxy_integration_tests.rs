@@ -200,6 +200,17 @@ fn dhcpv6_frame(
     f
 }
 
+fn finish_icmpv6(f: &mut [u8]) {
+    let ip = &mut f[14..];
+    let src: [u8; 16] = ip[8..24].try_into().unwrap();
+    let dst: [u8; 16] = ip[24..40].try_into().unwrap();
+    let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let icmp = &mut ip[40..40 + len];
+    icmp[2] = 0; icmp[3] = 0;
+    let csum = crate::ha::icmpv6_checksum(&src, &dst, icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+}
+
 fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
     let mut icmp = vec![0u8; 24];
     icmp[0] = 134;
@@ -219,6 +230,7 @@ fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
     f.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     f.extend_from_slice(&icmp);
+    finish_icmpv6(&mut f);
     f
 }
 
@@ -332,6 +344,7 @@ fn ns_frame(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
     f.extend_from_slice(&target);
     f.extend_from_slice(&[1, 1]);
     f.extend_from_slice(&src_mac);
+    finish_icmpv6(&mut f);
     f
 }
 
@@ -919,6 +932,7 @@ fn fake_router_relays_all_cached_real_routers_exactly() {
     let mut ra2 = ra1.clone();
     ra2[6..12].copy_from_slice(&r2_mac);
     ra2[14 + 8 + 15] = 0x02; // second router link-local source
+    finish_icmpv6(&mut ra2);
     assert!(sim.router(100, &ra1).is_empty());
     assert!(sim.router(100, &ra2).is_empty());
     let rs = rs_frame(mac, client_ll(1));

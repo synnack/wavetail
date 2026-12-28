@@ -4512,7 +4512,9 @@ mod eap_relay_tests {
         let raw = eapol_80211(&[0x02u8, 0, 0, 0, 0, 5], &bssid, &eap_identity_resp(1, "rejectme"));
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap);
-        assert!(out.is_empty(), "reject produces no frames");
+        assert_eq!(out.len(), 1, "reject produces EAP-Failure");
+        assert_eq!(out[0][33], 0); // EAPoL type EAP
+        assert_eq!(out[0][36], 4); // EAP-Failure
         assert!(store
             .get(&StateKey::UserField { client: xs.into(), field: "tk".into() }, crate::now_ms())
             .is_none(), "no TK without accept");
@@ -6504,6 +6506,59 @@ mod enterprise_eap_tests {
     fn mixed_wpa2_wpa3_bss_selects_kdf_from_descriptor_version() {
         // Mixed eap-eap2 profile: a WPA2 client uses descriptor v2/SHA1.
         run_handshake("wpa3-mixed", 2, 4, 1, "ccmp");
+    }
+
+    #[test]
+    fn duplicate_and_stale_eapol_m2_handling() {
+        let pmk = [0x33u8; 32];
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let store = setup_store("wpa2", "wifictl-eap-gre-5g", &pmk);
+        // Truncated/non-EAPOL-Key input is rejected.
+        assert!(handle_eapol(&store, "ap1", &BSSID, &CLIENT, &[0u8; 10], Some("w5v102_1")).is_err());
+        assert!(parse_gtk_kde(&[0xdd, 5, 0, 0]).is_none());
+        let m1 = eapol_key(0x0088 | 2, &anonce, &[]);
+        assert_eq!(handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1, Some("w5v102_1")).unwrap()["ok"], true);
+        let ptk = derive_ptk(&pmk, &BSSID, &CLIENT, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let mut m2 = eapol_key(0x0108 | 2, &snonce, &rsn_ie(4, 1));
+        let mic = hmac_sha1_16(&kck, &m2);
+        m2[81..97].copy_from_slice(&mic);
+        let r2 = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2, Some("w5v102_1")).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        let tk1 = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap().tk;
+        // Duplicate M2 is harmless and keeps the same TK.
+        let r2b = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2, Some("w5v102_1")).unwrap();
+        assert_eq!(r2b["ok"], true, "{r2b}");
+        let tk2 = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap().tk;
+        assert_eq!(tk1, tk2);
+        // New M1 rotates ANonce; replaying the old M2 must fail MIC verification.
+        let m1b = eapol_key(0x0088 | 2, &[0x44u8; 32], &[]);
+        assert_eq!(handle_eapol(&store, "ap1", &BSSID, &CLIENT, &m1b, Some("w5v102_1")).unwrap()["ok"], true);
+        let stale = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2, Some("w5v102_1")).unwrap();
+        assert_eq!(stale["ok"], false, "{stale}");
+        assert_eq!(stale["detail"], "kck mic mismatch (wrong pmk or nonces)");
+    }
+
+    #[test]
+    fn malformed_ccmp_and_gcmp_frames_are_rejected() {
+        let tk = [0x11u8; 16];
+        assert!(ccmp_decrypt(&tk, &[]).is_err());
+        assert!(ccmp_decrypt(&tk, &[0u8; 20]).is_err());
+        let mut out = vec![0u8; 8];
+        assert!(gcmp_decrypt_pn_into(&tk, &[0u8; 10], &mut out).is_err());
+        let frame = build_downlink_frame_gcmp(
+            &tk, 1, &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x52],
+            &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9],
+            &[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02],
+            &[0x82, 0xaf, 0xca, 0xe4, 0x19, 0xd9],
+            b"\x08\x00hello",
+        );
+        let mut out = vec![0u8; frame.len()];
+        assert!(gcmp_decrypt_pn_into(&tk, &frame, &mut out).is_ok());
+        let mut bad = frame.clone();
+        bad[26 + 8] ^= 1;
+        assert!(gcmp_decrypt_pn_into(&tk, &bad, &mut out).is_err());
     }
 
     #[test]

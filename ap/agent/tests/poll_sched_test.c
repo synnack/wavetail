@@ -19,9 +19,9 @@ int main(void)
 	CHECK(poll_sched_refresh(&s, 31001));
 	CHECK(poll_sched_next(&s, 3) == 0);
 	CHECK(poll_sched_next(&s, 0) == -1);
-	CHECK(bfd_detect_ms(3, 500000) == BFD_MIN_DETECT_MS);
-	CHECK(bfd_detect_ms(4, BFD_TX_USEC) == 40000);
-	CHECK(bfd_detect_ms(0, 1000000) == BFD_MIN_DETECT_MS);
+	CHECK(bfd_detect_ms(3, 500000) == 1500);
+	CHECK(bfd_detect_ms(4, BFD_TX_USEC) == 2000);
+	CHECK(bfd_detect_ms(0, 1000000) == 3000);
 	puts("poll_sched tests OK");
 	return 0;
 }

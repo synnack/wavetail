@@ -625,6 +625,17 @@ mod tests {
         req
     }
 
+    fn finish_icmpv6(f: &mut [u8]) {
+        let ip = &mut f[14..];
+        let src: [u8; 16] = ip[8..24].try_into().unwrap();
+        let dst: [u8; 16] = ip[24..40].try_into().unwrap();
+        let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+        let icmp = &mut ip[40..40 + len];
+        icmp[2] = 0; icmp[3] = 0;
+        let csum = crate::ha::icmpv6_checksum(&src, &dst, icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    }
+
     fn make_ra(router_lifetime: u16) -> Vec<u8> {
         let mut f = vec![0u8; 14 + 40 + 16];
         f[0..6].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
@@ -641,6 +652,7 @@ mod tests {
         icmp[0] = 134;
         icmp[4] = 64;
         icmp[6..8].copy_from_slice(&router_lifetime.to_be_bytes());
+        finish_icmpv6(&mut f);
         f
     }
 
@@ -661,6 +673,7 @@ mod tests {
         f.extend_from_slice(&target);
         f.extend_from_slice(&[1, 1]);
         f.extend_from_slice(&src_mac);
+        finish_icmpv6(&mut f);
         f
     }
 

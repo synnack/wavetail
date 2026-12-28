@@ -2181,6 +2181,33 @@ veth102_br        102 PVID Egress Untagged
     }
 
     #[test]
+    fn dhcp_relay_options_preserve_existing_and_reject_malformed() {
+        let mac = [0x02, 0, 0, 0, 0, 0x31];
+        let frame = dhcpv4_request_frame(mac);
+        // Existing option 82: must not add a second.
+        let with82 = insert_dhcpv4_option82(&frame, "ap1/5g/ssid", "aa:bb:cc:dd:ee:ff").unwrap();
+        assert!(insert_dhcpv4_option82(&with82, "ap1/5g/ssid", "aa:bb:cc:dd:ee:ff").is_none());
+        // Truncated option length is refused.
+        let mut malformed = frame.clone();
+        let bootp_off = 14 + 20 + 8;
+        let end = malformed.len() - 1;
+        malformed[bootp_off + 240] = 53;
+        malformed[bootp_off + 241] = 200;
+        let _ = end;
+        assert!(insert_dhcpv4_option82(&malformed, "ap1/5g/ssid", "aa:bb:cc:dd:ee:ff").is_none());
+        // DHCPv6 existing Interface-ID is not duplicated; malformed option TLVs rejected.
+        let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let v6 = dhcpv6_solicit_frame(ll);
+        let tagged = insert_dhcpv6_interface_id(&v6, "ap1/5g/ssid").unwrap();
+        assert!(insert_dhcpv6_interface_id(&tagged, "ap1/5g/ssid").is_none());
+        let mut bad6 = v6.clone();
+        let opt_off = 14 + 40 + 8 + 4;
+        bad6[opt_off..opt_off + 2].copy_from_slice(&1u16.to_be_bytes());
+        bad6[opt_off + 2..opt_off + 4].copy_from_slice(&500u16.to_be_bytes());
+        assert!(insert_dhcpv6_interface_id(&bad6, "ap1/5g/ssid").is_none());
+    }
+
+    #[test]
     fn dhcpv4_request_without_ap_state_is_forwarded_untouched() {
         let mac = [0x02, 0, 0, 0, 0, 0x99];
         let req = dhcpv4_request_frame(mac);

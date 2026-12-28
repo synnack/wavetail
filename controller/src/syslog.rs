@@ -59,12 +59,27 @@ pub fn facility_code(name: &str) -> u8 {
     }
 }
 
+fn rfc5424_header_field(s: &str) -> String {
+    if s.is_empty() {
+        return "-".into();
+    }
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .collect()
+}
+
 pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
+    let ts_us = ts_us.max(0);
     let secs = ts_us / 1_000_000;
-    let micros = (ts_us % 1_000_000).abs();
+    let micros = ts_us % 1_000_000;
     let ts = format!("{secs}.{micros:06}Z");
     let pri = facility_code(facility) * 8 + severity.min(7);
-    format!("<{pri}>1 {ts} {} {} - - - {}", hostname.replace(' ', "_"), app.replace(' ', "_"), msg.replace(['\r', '\n'], " "))
+    format!(
+        "<{pri}>1 {ts} {} {} - - - {}",
+        rfc5424_header_field(hostname),
+        rfc5424_header_field(app),
+        msg.replace(['\r', '\n'], " "),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,11 +129,61 @@ mod tests {
     }
 
     #[test]
+    fn format_rfc5424_nilvalues_and_control_characters() {
+        let s = format_rfc5424(0, "", "", "local0", 6, "hello café");
+        assert!(s.starts_with("<134>1 0.000000Z - - - - - hello café"), "{s}");
+        let s = format_rfc5424(1_700_000_000_000_000, "bad host\x01", "app\x7f", "local0", 6, "ok");
+        assert!(s.contains(" bad_host_ app_ - - - ok"), "{s}");
+        let s = format_rfc5424(-5, "h", "a", "local0", 6, "m");
+        assert!(s.starts_with("<134>1 0.000000Z h a"), "{s}");
+    }
+
+    #[test]
     fn parses_journal_json() {
         let line = r#"{"__REALTIME_TIMESTAMP":"1700000000123456","_HOSTNAME":"ctl0","SYSLOG_IDENTIFIER":"wifictl-controller","PRIORITY":"3","MESSAGE":"BFD down"}"#;
         let s = journal_to_syslog(line, "fallback", "local0");
         assert!(s.starts_with("<131>1 1700000000.123456Z ctl0 wifictl-controller - - - BFD down"));
         assert!(journal_to_syslog("plain text", "ctl0", "local0").contains("plain text"));
+    }
+
+    #[tokio::test]
+    async fn tls_forwarder_rejects_wrong_hostname() {
+        let dir = std::env::temp_dir().join(format!("wifictl-syslog-wronghost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.crt");
+        let ca_key = dir.join("ca.key");
+        let cert = dir.join("server.crt");
+        let key = dir.join("server.key");
+        let csr = dir.join("server.csr");
+        let ext = dir.join("server.ext");
+        std::fs::write(&ext, "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().to_string();
+        for cmd in [
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&ca_key)),
+            format!("openssl req -x509 -new -key {} -subj /CN=wifictl-test-ca -days 1 -out {} -addext basicConstraints=critical,CA:TRUE", s(&ca_key), s(&ca)),
+            format!("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out {}", s(&key)),
+            format!("openssl req -new -key {} -subj /CN=localhost -out {}", s(&key), s(&csr)),
+            format!("openssl x509 -req -in {} -CA {} -CAkey {} -set_serial 0x42 -days 1 -sha256 -extfile {} -out {}", s(&csr), s(&ca), s(&ca_key), s(&ext), s(&cert)),
+        ] {
+            let mut it = cmd.split_whitespace();
+            let prog = it.next().unwrap();
+            let mut c = std::process::Command::new(prog);
+            for a in it { c.arg(a); }
+            assert!(c.status().unwrap().success(), "{cmd}");
+        }
+        let server_cfg = crate::transport::ui_server_config(&cert, &key).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await;
+        });
+        let err = connect_tls("127.0.0.1", port, Some(&ca), None, None).await;
+        assert!(err.is_err(), "hostname mismatch must fail TLS verification: {err:?}");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -3,17 +3,17 @@
 
 #include <stdint.h>
 
-/* The agent's HTTPS control-plane calls are synchronous and can hold the
- * single uloop thread for a couple of seconds on a busy AP.  Advertise a
- * relaxed BFD interval and keep a floor on our own detection timer so a
- * control-plane stall does not tear down a healthy AP-controller session. */
-#define BFD_TX_USEC 10000000u
-#define BFD_MIN_DETECT_MS 40000u
+/* BFD runs in its own thread now, so use a fast single-hop async interval
+ * compatible with FRR bfdd (500 ms, multiplier 3/4).  Keep a small floor for
+ * timer jitter, not the old uloop-stall 40 s floor. */
+#define BFD_TX_USEC 500000u
+#define BFD_MIN_DETECT_MS 500u
 
 static inline uint32_t bfd_detect_ms(uint8_t detect_mult, uint32_t remote_tx_usec)
 {
+	uint32_t tx_usec = remote_tx_usec > BFD_TX_USEC ? remote_tx_usec : BFD_TX_USEC;
 	uint64_t ms = (uint64_t)(detect_mult ? detect_mult : 3) *
-		      (uint64_t)(remote_tx_usec / 1000);
+		      (uint64_t)(tx_usec / 1000);
 	if (ms < BFD_MIN_DETECT_MS)
 		ms = BFD_MIN_DETECT_MS;
 	if (ms > 60000)

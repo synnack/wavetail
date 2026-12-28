@@ -65,13 +65,20 @@ pub fn set_ap_bss(store: &StateStore, ap: &str, bsses: &[BssEntry]) {
     );
 }
 
+fn valid_bssid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn parse_bss_map(v: &serde_json::Value) -> Vec<BssEntry> {
     let Some(obj) = v.as_object() else { return Vec::new() };
     obj.iter()
         .filter_map(|(iface, e)| {
+            let bssid = e.get("bssid").and_then(|v| v.as_str())?.to_string();
+            if !valid_bssid(&bssid) { return None; }
             Some(BssEntry {
                 iface: iface.clone(),
-                bssid: e.get("bssid").and_then(|v| v.as_str())?.to_string(),
+                bssid,
                 ssid: e.get("ssid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 op_class: e.get("op_class").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                 channel: e.get("channel").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -383,6 +390,7 @@ fn phy_type_and_info(mode: &str, chan: u8) -> (u8, u32) {
 /// channel + phy type, plus the Wide Bandwidth Channel subelement (id 6)
 /// for >=80 MHz, exactly like `hostapd_neighbor_set_own_report()`.
 pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
+    if !valid_bssid(&e.bssid) { return String::new(); }
     let mut mac = [0u8; 6];
     let parts = e.bssid.split(':');
     for (i, p) in parts.take(6).enumerate() {
@@ -529,6 +537,27 @@ mod tests {
         assert_eq!(htmode_width_mhz("HE"), None);
         assert_eq!(htmode_width_mhz(""), None);
         assert_eq!(htmode_width_mhz("HE40+"), Some(40));
+    }
+
+    #[test]
+    fn malformed_bss_inventory_is_rejected() {
+        let store = StateStore::new("bad-bss");
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "bss".into() },
+            serde_json::json!({
+                "wlan0": {"bssid": "not-a-mac", "ssid": "x", "op_class": 128, "channel": 36},
+                "wlan1": {"bssid": "02:00:00:00:00:01", "ssid": "x", "op_class": 128, "channel": 36}
+            }),
+            None,
+        );
+        let bss = ap_bss(&store, "ap1", crate::now_ms());
+        assert_eq!(bss.len(), 1);
+        assert_eq!(bss[0].bssid, "02:00:00:00:00:01");
+        let e = NeighborEntry {
+            bssid: "not-a-mac".into(), ssid: "x".into(), op_class: 128, channel: 36,
+            mode: "ax".into(), htmode: "HE80".into(),
+        };
+        assert!(neighbor_report_hex(&e).is_empty());
     }
 
     #[test]
