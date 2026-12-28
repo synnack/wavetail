@@ -65,8 +65,13 @@ static void single_cb(void *ctx, bool ok, const char *status,
 /* ---- storm mode ---- */
 static int g_clients, g_rounds, g_completed;
 static int g_failed;
-static const char *g_iface = "w2v5";
 static const char bssid[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10};
+static const char *storm_ifaces[3] = {"w2v5", "w5v5", "w6v5"};
+static const unsigned char storm_bssids[3][6] = {
+	{0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10},
+	{0x02, 0xaa, 0xbb, 0x00, 0x00, 0x11},
+	{0x02, 0xaa, 0xbb, 0x00, 0x00, 0x12},
+};
 
 struct storm_ctx {
 	int idx;
@@ -140,11 +145,13 @@ static void storm_cb(void *vctx, bool ok, const char *status,
 
 static void storm_send(int idx, int round)
 {
+	const char *siface = storm_ifaces[idx % 3];
+	const unsigned char *sbssid = storm_bssids[idx % 3];
 	if (round == 0) {
 		char body[300];
 		int blen = snprintf(body, sizeof(body),
 			"{\"mac\":\"02:02:bb:00:%02x:%02x\",\"vlan\":100,\"band\":\"2g\",\"iface\":\"%s\",\"authorized\":false,\"new_assoc\":true}",
-			(idx >> 8) & 0xff, idx & 0xff, g_iface);
+			(idx >> 8) & 0xff, idx & 0xff, siface);
 		if (blen <= 0 || blen >= (int)sizeof(body)) {
 			g_failed++;
 			uloop_end();
@@ -171,11 +178,11 @@ static void storm_send(int idx, int round)
 	mpdu[n++] = 0x08; /* data */
 	mpdu[n++] = 0x01; /* ToDS */
 	n += 2; /* duration */
-	for (int i = 0; i < 6; i++) mpdu[n++] = bssid[i]; /* addr1 = BSSID */
+	for (int i = 0; i < 6; i++) mpdu[n++] = sbssid[i]; /* addr1 = BSSID */
 	mpdu[n++] = 0x02; mpdu[n++] = 0x02; mpdu[n++] = 0xbb;
 	mpdu[n++] = 0x00; mpdu[n++] = (unsigned char)((idx >> 8) & 0xff);
 	mpdu[n++] = (unsigned char)(idx & 0xff);
-	for (int i = 0; i < 6; i++) mpdu[n++] = bssid[i]; /* addr3 */
+	for (int i = 0; i < 6; i++) mpdu[n++] = sbssid[i]; /* addr3 */
 	n += 2; /* seq */
 	static const unsigned char llc[8] = {0xaa,0xaa,0x03,0,0,0,0x88,0x8e};
 	memcpy(mpdu + n, llc, 8); n += 8;
@@ -209,8 +216,8 @@ static void storm_send(int idx, int round)
 	int blen = snprintf(body, sizeof(body),
 		"{\"src\":\"02:02:bb:00:%02x:%02x\",\"dst\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"iface\":\"%s\",\"frame\":\"%s\"}",
 		(idx >> 8) & 0xff, idx & 0xff,
-		bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5],
-		g_iface, frame_hex);
+		sbssid[0], sbssid[1], sbssid[2], sbssid[3], sbssid[4], sbssid[5],
+		siface, frame_hex);
 	if (blen <= 0 || blen >= (int)sizeof(body)) {
 		g_failed++;
 		uloop_end();

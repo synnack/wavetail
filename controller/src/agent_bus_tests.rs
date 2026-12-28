@@ -467,6 +467,37 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         addr
     }
 
+    async fn start_bus_server_tracked(
+        store: Arc<StateStore>,
+        certs: &TestCerts,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::transport::api_server_config(&certs.srv_crt, &certs.srv_key, &certs.ca).unwrap(),
+        );
+        let handles: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handles_srv = handles.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let acceptor = acceptor.clone();
+                let store = store.clone();
+                let h = tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let cn = tls.get_ref().1.peer_certificates()
+                        .and_then(|c| c.first())
+                        .and_then(|c| crate::api::cert_cn(c.as_ref()))
+                        .unwrap_or_default();
+                    crate::agent_bus::serve_session(tls, store, cn, false).await;
+                });
+                handles_srv.lock().unwrap().push(h);
+            }
+        });
+        (addr, handles)
+    }
+
     async fn run_harness_single(harness: &std::path::Path, port: u16, certs: &TestCerts,
                                 path: &str, body: &str) -> (String, String) {
         let harness = harness.to_path_buf();
@@ -523,6 +554,34 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                                "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
             None,
         );
+    }
+
+    fn setup_eap_store_radios(store: &StateStore) {
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({
+                "w2v5": "02:aa:bb:00:00:10",
+                "w5v5": "02:aa:bb:00:00:11",
+                "w6v5": "02:aa:bb:00:00:12",
+            }),
+            None,
+        );
+        for (idx, iface) in ["w2v5", "w5v5", "w6v5"].iter().enumerate() {
+            store.set_local(
+                crate::StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:default_radio{idx}"),
+                },
+                serde_json::json!({
+                    "ifaces": format!("default_radio{idx}"),
+                    "ifname": iface,
+                    "ssid": "wifictl-eap",
+                    "encryption": "wpa2",
+                    "key": "",
+                }),
+                None,
+            );
+        }
     }
 
     fn eap_body(client: [u8; 6], bssid: [u8; 6], eap: &[u8]) -> String {
@@ -657,7 +716,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         const ROUNDS: usize = 6;
         let certs = make_certs();
         let store = Arc::new(StateStore::new("controller0"));
-        setup_eap_store(&store);
+        setup_eap_store_radios(&store);
         let addr = start_bus_server(store.clone(), &certs).await;
         let (mock, mock_addr, _peak, stop) =
             crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS, ROUNDS, 500);
@@ -679,13 +738,23 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let limit = if cfg!(debug_assertions) { 5000 } else { 1000 };
         assert!(elapsed_ms < limit,
             "768 full reauths took {elapsed_ms} ms; target < {limit} ms ({done})");
+        let ifaces = ["w2v5", "w5v5", "w6v5"];
+        let mut per_radio = [0usize; 3];
         for i in 0..CLIENTS {
             let mac = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
             assert!(store.get(
                 &crate::StateKey::Pmk { client: mac.clone(), pmkid: "wifictl-eap".into() },
                 crate::now_ms(),
             ).is_some(), "missing PMK for {mac}");
+            let want_iface = ifaces[i % 3];
+            let got_iface = store.get(
+                &crate::StateKey::UserField { client: mac, field: "iface".into() },
+                crate::now_ms(),
+            ).and_then(|v| v.as_str().map(String::from));
+            assert_eq!(got_iface.as_deref(), Some(want_iface), "client {i} radio");
+            per_radio[i % 3] += 1;
         }
+        assert_eq!(per_radio, [256, 256, 256], "768 full reauths must be 256 per radio");
         crate::eap_relay::test_reset();
     }
 
@@ -706,7 +775,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         const ROUNDS: usize = 6;
         let certs = make_certs();
         let store = Arc::new(StateStore::new("controller0"));
-        setup_eap_store(&store);
+        setup_eap_store_radios(&store);
         set_store_base(&store, &["controller0"]);
         set_pair(&store, "ap1", &["controller0"]);
         let addr = start_bus_server(store.clone(), &certs).await;
@@ -1642,5 +1711,52 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let line = h.read_line();
         assert!(line.starts_with("PUSH /v1/agent/authorize "), "{line}");
         assert!(line.contains(r#""authorize":[{"mac":"02:00:00:00:00:01","method":"4wh"}]"#), "{line}");
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_dual_controller_failover() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store0 = Arc::new(StateStore::new("controller0"));
+        let store1 = Arc::new(StateStore::new("controller1"));
+        for s in [&store0, &store1] {
+            s.set_local(
+                crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        let (addr0, handles0) = start_bus_server_tracked(store0.clone(), &certs).await;
+        let (addr1, _handles1) = start_bus_server_tracked(store1.clone(), &certs).await;
+        let mut h = StdioHarness::spawn_dual(&harness, addr0.port(), addr1.port(), &certs);
+        assert_eq!(h.read_line(), "READY");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::agent_bus::agent_by_cn_for("controller0", "ap1").is_none()
+            || crate::agent_bus::agent_by_cn_for("controller1", "ap1").is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "agents not registered");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Drop controller0's connection. controller1 must keep working while
+        // the agent reconnects to controller0.
+        let h0 = handles0.lock().unwrap()[0].abort_handle();
+        h0.abort();
+        crate::agent_bus::push_to_agents(&store1, "/v1/agent/authorize", b"{\"controller\":1}");
+        let line1 = h.read_line();
+        assert!(line1.contains("\"controller\":1"), "controller1 unaffected: {line1}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while handles0.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "controller0 did not accept reconnect");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        crate::agent_bus::push_to_agents(&store0, "/v1/agent/authorize", b"{\"controller\":0}");
+        let line0 = h.read_line();
+        assert!(line0.contains("\"controller\":0"), "controller0 push after reconnect: {line0}");
     }
 }
