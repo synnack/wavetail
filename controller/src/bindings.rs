@@ -1601,12 +1601,46 @@ fn private_psk_agent_hostapd_and_controller_contract() {
     ] {
         assert!(agent.contains(marker), "agent private PSK wiring missing: {marker}");
     }
+    for marker in [
+        "queue_wifictl_auth",
+        "hostapd_auth_tx_ubus",
+        "wifictl_auth_tx",
+        "auth_drain_timer",
+        "/v1/agent/auth",
+        "const char *effective_key = key;",
+        "const char *uci_key = key;",
+        "controller_keyed && (enc_is_psk(enc) || enc_is_sae(enc))",
+        "!controller_keyed && enc_is_psk(enc)",
+        "!controller_keyed && enc_is_sae(enc)",
+    ] {
+        assert!(agent.contains(marker), "agent controller-keyed PPSK marker missing: {marker}");
+    }
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
-    for marker in ["wifictl_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords"] {
+    for marker in [
+        "wifictl_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords",
+        "wifictl_auth_tx", "wifictl-auth", "hostapd_ubus_notify_wifictl_auth",
+        "WLAN_FC_STYPE_AUTH", "!hapd->conf->wifictl_controller_keyed",
+        "!bss->wifictl_controller_keyed",
+    ] {
         assert!(patch.contains(marker), "hostapd PPSK patch marker missing: {marker}");
     }
     let api = include_str!("api.rs");
     assert!(api.contains("psk_name"), "controller association report must accept psk_name");
+    for marker in [
+        "/v1/agent/auth",
+        "crate::sae::handle_auth_frame",
+        "obj.insert(\"key\".into()",
+        "obj.remove(\"private_psks\")",
+    ] {
+        assert!(api.contains(marker), "controller keyless PPSK/SAE wiring missing: {marker}");
+    }
+    let sae = include_str!("sae.rs");
+    for marker in [
+        "derive_pwe_hunt", "derive_pwe_h2e", "confirm_hmac",
+        "handle_auth_frame", "SAE_MAX_SESSIONS", "prune_sessions",
+    ] {
+        assert!(sae.contains(marker), "controller SAE marker missing: {marker}");
+    }
     let ptk = include_str!("ptk.rs");
     assert!(ptk.contains("eligible_private_psks"), "controller M2 must test eligible PPSKs");
 }

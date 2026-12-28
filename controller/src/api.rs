@@ -81,6 +81,13 @@ struct ClientAssocRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AuthFrameReport {
+    mac: String,
+    iface: String,
+    frame: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct DisconnectReport {
     mac: String,
     #[serde(default)]
@@ -737,6 +744,21 @@ async fn route_inner(
                         let mut v = update.value.clone();
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert("ifaces".into(), serde_json::json!(iface));
+                            let keyed = obj
+                                .get("controller_keyed")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let enc = obj
+                                .get("encryption")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            if keyed && (crate::encryption::is_psk(enc) || crate::encryption::is_sae(enc)) {
+                                // The controller owns all PSK/SAE key material
+                                // for split-MAC BSSes; the AP agent/hostapd must
+                                // never receive keys or private PSK entries.
+                                obj.insert("key".into(), serde_json::json!(""));
+                                obj.remove("private_psks");
+                            }
                         }
                         crate::ft::apply_profile_peers(store, cn, &mut v, at);
                         profiles.push(v);
@@ -1670,15 +1692,35 @@ async fn route_inner(
                     }
                 }
             }
-            // Private PSK policy: hostapd names the matched PPSK (SAE and
-            // non-keyed WPA2-PSK); the controller applies its role/VLAN like
-            // RADIUS Filter-Id/Tunnel-Password. Keyed WPA2-PSK is resolved
-            // during M2 MIC verification instead.
+            // Private PSK policy: hostapd names the matched PPSK for
+            // AP-authenticated BSSes; controller-side SAE stores the matched
+            // name at auth completion; keyed WPA2-PSK is resolved during M2
+            // MIC verification. All paths apply role/VLAN like RADIUS.
             let profile_psks = req
                 .iface
                 .as_deref()
                 .map(|iface| crate::fleet::private_psks_for_iface(store, cn, iface, assoc_now))
                 .unwrap_or_default();
+            let keyed_sae = req
+                .iface
+                .as_deref()
+                .map(|iface| {
+                    crate::ptk::find_ap_profile(&store, cn, Some(iface), assoc_now)
+                        .map(|(_, _, enc)| crate::encryption::is_sae(&enc))
+                        .unwrap_or(false)
+                        && crate::ptk::keyed_bssid_for(&store, cn, iface, assoc_now).is_some()
+                })
+                .unwrap_or(false);
+            let preserved_psk_name = if req.new_assoc && keyed_sae {
+                store
+                    .get(
+                        &StateKey::UserField { client: req.mac.clone(), field: "psk_name".into() },
+                        assoc_now,
+                    )
+                    .and_then(|v| v.as_str().map(String::from))
+            } else {
+                None
+            };
             if !profile_psks.is_empty() && req.new_assoc {
                 crate::users::clear_client_role(store, &req.mac);
                 crate::users::clear_private_psk(store, &req.mac);
@@ -1690,7 +1732,8 @@ async fn route_inner(
                     assoc_now,
                 );
             }
-            if let Some(name) = req.psk_name.as_deref() {
+            let apply_psk_name = req.psk_name.as_deref().or(preserved_psk_name.as_deref());
+            if let Some(name) = apply_psk_name {
                 if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, name) {
                     let mac_ok = psk
                         .mac
@@ -1910,6 +1953,108 @@ async fn route_inner(
                 eprintln!("authorize {} on {}/{}: method=11r", mac_s, cn, req.iface);
             }
             response("200 OK", &serde_json::json!({"ok": true}))
+        }
+        ("POST", "/v1/agent/auth") => {
+            // Controller-keyed SAE: hostapd relays 802.11 Authentication
+            // frames here; the controller derives PWE/PMK and returns the
+            // Authentication response frame for hostapd to transmit. No SAE
+            // password or PMK is stored on the AP.
+            let Some(cn) = client_cn else {
+                return error_response("403 Forbidden", "client certificate CN required");
+            };
+            let req: AuthFrameReport = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e.to_string()),
+            };
+            let Ok(mac) = crate::ha::parse_mac(&req.mac) else {
+                return error_response("400 Bad Request", "invalid mac");
+            };
+            let Some(raw) = crate::okc::hex_decode(&req.frame) else {
+                return error_response("400 Bad Request", "invalid frame hex");
+            };
+            if raw.len() < 30 {
+                return error_response("400 Bad Request", "short auth frame");
+            }
+            let now = now_ms();
+            let Some(bssid) = crate::ptk::keyed_bssid_for(store, cn, &req.iface, now) else {
+                return error_response("400 Bad Request", "not a controller-keyed BSS");
+            };
+            let mut frame_mac = [0u8; 6];
+            frame_mac.copy_from_slice(&raw[10..16]);
+            if frame_mac != mac {
+                return error_response("400 Bad Request", "frame client mismatch");
+            }
+            let mut frame_bssid = [0u8; 6];
+            frame_bssid.copy_from_slice(&raw[4..10]);
+            if frame_bssid != bssid {
+                return error_response("400 Bad Request", "frame BSSID mismatch");
+            }
+            let mut frame_addr3 = [0u8; 6];
+            frame_addr3.copy_from_slice(&raw[16..22]);
+            if frame_addr3 != bssid {
+                return error_response("400 Bad Request", "frame BSSID addr3 mismatch");
+            }
+            let reply = match crate::sae::handle_auth_frame(store, cn, &req.iface, &raw) {
+                Ok(r) => r,
+                Err(e) => return error_response("400 Bad Request", e),
+            };
+            if let Some(matched) = &reply.matched {
+                let mac_s = crate::splitmac::mac_str(&reply.client);
+                let profile = crate::ft::profile_for(store, cn, &req.iface, now);
+                if let Some(profile) = &profile {
+                    let xxkey_hex: String =
+                        matched.pmk.iter().map(|b| format!("{b:02x}")).collect();
+                    store.set_local(
+                        StateKey::UserField { client: mac_s.clone(), field: "ft_xxkey".into() },
+                        serde_json::json!({
+                            "ssid": profile.ssid,
+                            "xxkey": xxkey_hex,
+                            "ap": cn,
+                            "iface": req.iface,
+                            "at_ms": now,
+                        }),
+                        Some(now + 24 * 3600 * 1000),
+                    );
+                    store.set_local(
+                        StateKey::Pmk {
+                            client: mac_s.clone(),
+                            pmkid: profile.ssid.clone(),
+                        },
+                        serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
+                        Some(now + 24 * 3600 * 1000),
+                    );
+                    crate::okc::on_pmk_available(store, &mac_s, now);
+                    if profile.controller_keyed && profile.ft {
+                        crate::okc::update_keyed_pmksa(store, &mac_s, now);
+                    }
+                }
+                if let Some(psk) = &matched.psk {
+                    crate::users::apply_private_psk(
+                        store,
+                        cn,
+                        Some(&req.iface),
+                        &mac_s,
+                        psk,
+                        now,
+                    );
+                } else {
+                    let policy = crate::fleet::dynamic_vlan_policy_for_profile(
+                        store,
+                        cn,
+                        &req.iface,
+                        now,
+                    );
+                    crate::users::clear_client_role(store, &mac_s);
+                    crate::users::clear_private_psk(store, &mac_s);
+                    crate::users::apply_radius_vlan(store, &mac_s, policy.as_ref(), None, now);
+                }
+            }
+            let frame_hex: String = reply
+                .response_frame
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            response("200 OK", &serde_json::json!({"ok": true, "frame": frame_hex}))
         }
         ("POST", "/v1/agent/xxkey") => {
             // Agent reports the SAE PMK (XXKey) from hostapd after SAE auth.
@@ -4725,5 +4870,143 @@ mod private_psk_api_tests {
             store.get(&StateKey::UserField { client: mac.into(), field: "vlan".into() }, at),
             Some(serde_json::json!(105))
         );
+    }
+
+    async fn post_auth_frame(store: &StateStore, frame: Vec<u8>) -> Vec<u8> {
+        let body = serde_json::json!({
+            "mac": "02:00:00:00:00:11",
+            "iface": "phy0-ap0",
+            "frame": frame.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        }).to_string();
+        let resp = route(store, "POST", "/v1/agent/auth", body.as_bytes(), false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(String::from_utf8_lossy(&resp[..split]).contains(" 200 "));
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let hex = json["frame"].as_str().unwrap();
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    }
+
+    #[tokio::test]
+    async fn controller_sae_auth_route_stores_pmk_and_private_psk_policy() {
+        let store = StateStore::new("sae-auth-api");
+        let bssid = [0x02u8, 0, 0, 0, 0, 0x22];
+        let client = [0x02u8, 0, 0, 0, 0, 0x11];
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "ppsk-sae",
+                "encryption": "wpa3-sae",
+                "key": "fallback-pass",
+                "vlan": 105,
+                "dynamic_vlan": true,
+                "dynamic_vlans": [105, 106],
+                "controller_keyed": true,
+                "private_psks": [
+                    {"name": "alice", "mac": "02:00:00:00:00:11", "key": "alice-pass",
+                     "vlan": 105, "client_role": "iot"}
+                ],
+            }),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({ "phy0-ap0": "02:00:00:00:00:22" }),
+            None,
+        );
+        let role = crate::fleet::ClientRoleConfig {
+            base_acl: crate::acl::ACL_OUTBOUND_ONLY.into(),
+            vlan: Some(106),
+            rules: vec![],
+        };
+        store.set_local(
+            StateKey::UserField { client: "client-role:iot".into(), field: "config".into() },
+            serde_json::to_value(&role).unwrap(),
+            None,
+        );
+        let mut c = crate::sae::TestSaeClient::new(
+            bssid, client, "ppsk-sae", b"alice-pass", true,
+        );
+        let resp1 = post_auth_frame(&store, c.commit_frame()).await;
+        c.absorb_server_commit(&resp1).unwrap();
+        let resp2 = post_auth_frame(&store, c.confirm_frame(1)).await;
+        assert!(c.verify_server_confirm(&resp2, 1));
+        let at = crate::now_ms();
+        let pmk = store
+            .get(&StateKey::Pmk { client: "02:00:00:00:00:11".into(), pmkid: "ppsk-sae".into() }, at)
+            .expect("SAE PMK stored");
+        let want_pmk: String = c.pmk.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(pmk["pmk"], want_pmk);
+        assert_eq!(
+            store
+                .get(&StateKey::UserField { client: "02:00:00:00:00:11".into(), field: "psk_name".into() }, at)
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("alice".into())
+        );
+        assert_eq!(crate::users::client_role_for(&store, "02:00:00:00:00:11", at).as_deref(), Some("iot"));
+        assert_eq!(crate::users::radius_vlan_for(&store, "02:00:00:00:00:11", at), Some(106));
+
+        // The desired state sent to the untrusted AP carries no key material.
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let desired: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let prof = &desired["profiles"][0];
+        assert_eq!(prof["key"], "");
+        assert!(prof.get("private_psks").is_none(), "{prof}");
+
+        // Association report must preserve the SAE-matched PPSK policy.
+        let assoc = serde_json::json!({
+            "mac": "02:00:00:00:00:11", "vlan": 105, "band": "2g",
+            "iface": "phy0-ap0", "authorized": false, "new_assoc": true,
+        }).to_string();
+        let resp = route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
+        let at = crate::now_ms();
+        assert_eq!(
+            store
+                .get(&StateKey::UserField { client: "02:00:00:00:00:11".into(), field: "psk_name".into() }, at)
+                .and_then(|v| v.as_str().map(String::from)),
+            Some("alice".into())
+        );
+        assert_eq!(crate::users::client_role_for(&store, "02:00:00:00:00:11", at).as_deref(), Some("iot"));
+        assert_eq!(crate::users::radius_vlan_for(&store, "02:00:00:00:00:11", at), Some(106));
+    }
+
+    #[tokio::test]
+    async fn keyed_wpa2_psk_desired_profile_carries_no_key_material() {
+        let store = StateStore::new("keyed-wpa2-keyless");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": "phy0-ap0",
+                "ssid": "ppsk-wpa2",
+                "encryption": "wpa2-psk",
+                "key": "fallback-pass",
+                "controller_keyed": true,
+                "private_psks": [
+                    {"name": "alice", "key": "alice-pass", "mac": "02:00:00:00:00:11"}
+                ],
+            }),
+            None,
+        );
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let desired: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let prof = &desired["profiles"][0];
+        assert_eq!(prof["key"], "");
+        assert!(prof.get("private_psks").is_none(), "{prof}");
+        // The controller still holds the keys for M2 candidate verification.
+        let stored = store
+            .get(
+                &StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+                crate::now_ms(),
+            )
+            .unwrap();
+        assert_eq!(stored["key"], "fallback-pass");
+        assert_eq!(stored["private_psks"][0]["key"], "alice-pass");
     }
 }

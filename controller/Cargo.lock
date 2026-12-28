@@ -996,6 +996,8 @@ dependencies = [
  "kdl",
  "libc",
  "md-5",
+ "num-bigint",
+ "num-traits",
  "ring",
  "rustici",
  "rustls",

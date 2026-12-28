@@ -79,6 +79,7 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac);
 static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
+static void queue_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex);
 static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
@@ -783,19 +784,25 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!msg || !method)
 		return 0;
 	{
-		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, __EV_MAX };
+		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, EV_FRAME, __EV_MAX };
 		static const struct blobmsg_policy evp[__EV_MAX] = {
 			[EV_IFNAME] = { .name = "ifname", .type = BLOBMSG_TYPE_STRING },
 			[EV_ADDR] = { .name = "address", .type = BLOBMSG_TYPE_STRING },
 			[EV_MAC] = { .name = "mac", .type = BLOBMSG_TYPE_STRING },
 			[EV_REASON] = { .name = "reason", .type = BLOBMSG_TYPE_INT32 },
+			[EV_FRAME] = { .name = "frame", .type = BLOBMSG_TYPE_STRING },
 		};
 		struct blob_attr *tb[__EV_MAX] = {0};
 		blobmsg_parse(evp, __EV_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 		const char *ifname = tb[EV_IFNAME] ? blobmsg_get_string(tb[EV_IFNAME]) : NULL;
 		const char *addr = tb[EV_ADDR] ? blobmsg_get_string(tb[EV_ADDR]) :
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
+		const char *frame_hex = tb[EV_FRAME] ? blobmsg_get_string(tb[EV_FRAME]) : NULL;
 		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
+		if (ifname && addr && frame_hex && !strcmp(method, "wifictl-auth")) {
+			queue_wifictl_auth(ifname, addr, frame_hex);
+			return 0;
+		}
 		if (ifname && addr) {
 			struct client_state *cs = find_client(addr, false);
 			if (cs)
@@ -1911,8 +1918,8 @@ static bool safe_ppsk_key(const char *s)
 /// written; otherwise removes the file and returns false.
 static bool write_private_psk_file(const char *sec, const char *kind,
 				   json_object *arr, bool sae,
-				   bool controller_keyed, char *out_path,
-				   size_t out_cap)
+				   bool controller_keyed, const char *fallback_key,
+				   char *out_path, size_t out_cap)
 {
 	char path[160], tmp[200];
 	if (snprintf(path, sizeof(path), "/etc/wifictl/%s-%s.conf", kind, sec) >= (int)sizeof(path))
@@ -1932,7 +1939,15 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 	}
 	size_t n = arr ? json_object_array_length(arr) : 0;
 	int written = 0;
-	for (size_t i = 0; i < n; i++) {
+	int entries = 0;
+	/* SAE has no implicit fallback once any wildcard sae_password exists;
+	 * include the shared fallback key as the last candidate (written first
+	 * because hostapd prepends file lines). */
+	if (sae && fallback_key && safe_ppsk_key(fallback_key)) {
+		if (fprintf(f, "%s\n", fallback_key) < 0)
+			written = -1;
+	}
+	for (size_t i = 0; written >= 0 && i < n; i++) {
 		json_object *e = json_object_array_get_idx(arr, i);
 		if (!e || json_object_get_type(e) != json_type_object)
 			continue;
@@ -1984,25 +1999,26 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 				break;
 		}
 		written++;
+		entries++;
 	}
-	bool ok = !ferror(f);
+	bool ok = written >= 0 && !ferror(f);
 	if (fclose(f) != 0)
 		ok = false;
-	if (ok && written > 0) {
+	if (ok && entries > 0) {
 		if (rename(tmp, path) != 0) {
 			unlink(tmp);
 			ok = false;
 		}
 	} else {
 		unlink(tmp);
-		if (ok && written == 0)
+		if (ok && entries == 0)
 			unlink(path);
 	}
 	if (!ok) {
 		fprintf(stderr, "multi profile %s private psk file write failed\n", sec);
 		return false;
 	}
-	return written > 0;
+	return entries > 0;
 }
 
 static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
@@ -2152,6 +2168,10 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32], old_owe_groups[32][16];
 	char old_psk_file[32][160], old_sae_file[32][160], old_sae_track[32][16];
 	bool old_psk_bak[32], old_sae_bak[32];
+	bool controller_keyed = pf && json_get_bool_or(pf, "controller_keyed", false);
+	const char *effective_key = key;
+	if (controller_keyed && (enc_is_psk(encryption) || enc_is_sae(encryption)))
+		effective_key = "";
 	int count = 0;
 	int requested = 0;
 	for (char *tok = strtok(copy, ","); tok && count < 32; tok = strtok(NULL, ",")) {
@@ -2198,7 +2218,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
 			old_iface[i], ssid, old_iface[i], uci_enc,
-			old_iface[i], key, old_iface[i], enabled ? "0" : "1");
+			old_iface[i], effective_key, old_iface[i], enabled ? "0" : "1");
 		if (system(cmd) != 0)
 			goto rollback;
 		/* Managed BSSes advertise 802.11k RRM and 802.11v BSS transition
@@ -2232,7 +2252,6 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		json_object *pp_arr = NULL;
 		bool have_pp = pf && json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
 			       pp_arr && json_object_get_type(pp_arr) == json_type_array;
-		bool controller_keyed = pf && json_get_bool_or(pf, "controller_keyed", false);
 		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
 		snprintf(psk_path, sizeof(psk_path), "/etc/wifictl/psk-%s.conf", old_iface[i]);
 		snprintf(sae_path, sizeof(sae_path), "/etc/wifictl/sae-%s.conf", old_iface[i]);
@@ -2243,14 +2262,14 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		old_psk_bak[i] = rename(psk_path, psk_bak) == 0;
 		old_sae_bak[i] = rename(sae_path, sae_bak) == 0;
 		bool have_psk_file = false, have_sae_file = false;
-		if (have_pp && enc_is_psk(encryption)) {
+		if (have_pp && !controller_keyed && enc_is_psk(encryption)) {
 			have_psk_file = write_private_psk_file(old_iface[i], "psk", pp_arr, false,
-							       controller_keyed, psk_path,
+							       false, NULL, psk_path,
 							       sizeof(psk_path));
 		}
-		if (have_pp && enc_is_sae(encryption)) {
+		if (have_pp && !controller_keyed && enc_is_sae(encryption)) {
 			have_sae_file = write_private_psk_file(old_iface[i], "sae", pp_arr, true,
-							       controller_keyed, sae_path,
+							       false, key, sae_path,
 							       sizeof(sae_path));
 		}
 		if (!have_psk_file)
@@ -3511,6 +3530,99 @@ static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen
 	closedir(d);
 }
 
+#define AUTH_RING_SIZE 64
+struct auth_ring_entry {
+	char ifname[IFNAMSIZ];
+	char mac[18];
+	char frame_hex[1024];
+};
+static struct auth_ring_entry auth_ring[AUTH_RING_SIZE];
+static int auth_ring_head, auth_ring_tail, auth_ring_count;
+
+static bool auth_hex_ok(const char *s, size_t min_bytes, size_t max_bytes)
+{
+	if (!s)
+		return false;
+	size_t n = strlen(s);
+	if (n % 2 || n < min_bytes * 2 || n > max_bytes * 2)
+		return false;
+	for (const char *p = s; *p; p++)
+		if (!isxdigit((unsigned char)*p))
+			return false;
+	return true;
+}
+
+static void queue_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
+{
+	if (!ifname || !safe_ft_token(ifname) || !mac || !safe_mac_addr(mac) ||
+	    !auth_hex_ok(frame_hex, 30, 512))
+		return;
+	if (auth_ring_count >= AUTH_RING_SIZE)
+		return;
+	struct auth_ring_entry *e = &auth_ring[auth_ring_tail];
+	snprintf(e->ifname, sizeof(e->ifname), "%s", ifname);
+	snprintf(e->mac, sizeof(e->mac), "%s", mac);
+	snprintf(e->frame_hex, sizeof(e->frame_hex), "%s", frame_hex);
+	auth_ring_tail = (auth_ring_tail + 1) % AUTH_RING_SIZE;
+	auth_ring_count++;
+}
+
+static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char *frame_hex)
+{
+	if (!g_ubus || !ifname || !safe_ft_token(ifname) || !mac || !frame_hex)
+		return false;
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", ifname);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+		return false;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", mac);
+	blobmsg_add_string(&b, "frame", frame_hex);
+	int ret = ubus_invoke(g_ubus, id, "wifictl_auth_tx", b.head, NULL, NULL, 200);
+	blob_buf_free(&b);
+	return ret == 0;
+}
+
+static void auth_drain_cb(struct uloop_timeout *timer)
+{
+	for (int drained = 0; drained < 8 && auth_ring_count > 0; drained++) {
+		struct auth_ring_entry *e = &auth_ring[auth_ring_head];
+		char body[1400];
+		int n = snprintf(body, sizeof(body),
+			"{\"mac\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
+			e->mac, e->ifname, e->frame_hex);
+		if (n > 0 && n < (int)sizeof(body)) {
+			for (int i = 0; i < g_cfg.controller_count; i++) {
+				size_t rlen = 0;
+				char *resp = https_request(g_cfg.controllers[i], "POST",
+							   "/v1/agent/auth", body, (size_t)n,
+							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+				if (!resp)
+					continue;
+				json_object *root = json_tokener_parse(resp);
+				free(resp);
+				if (!root)
+					break;
+				const char *out = json_get_string(root, "frame");
+				if (auth_hex_ok(out, 30, 512)) {
+					if (!hostapd_auth_tx_ubus(e->ifname, e->mac, out))
+						fprintf(stderr, "auth tx ubus failed for %s on %s\n",
+							e->mac, e->ifname);
+				}
+				json_object_put(root);
+				break;
+			}
+		}
+		auth_ring_head = (auth_ring_head + 1) % AUTH_RING_SIZE;
+		auth_ring_count--;
+	}
+	uloop_timeout_set(timer, 100);
+}
+
+static struct uloop_timeout auth_drain_timer = { .cb = auth_drain_cb };
+
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
 static void eapol_report_80211(const unsigned char *f, int len, const char *iface)
 {
@@ -4171,7 +4283,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(ft_ifnames[nft], sizeof(ft_ifnames[nft]), "%s", ifname);
 			nft++;
 		}
-		if ((enc_is_sae(enc) || enc_is_owe(enc)) &&
+		if (((enc_is_sae(enc) && !controller_keyed) || enc_is_owe(enc)) &&
 		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
 			snprintf(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), "%s", ifname);
 			nsae++;
@@ -4338,14 +4450,14 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		psk_path[0] = 0;
 		sae_path[0] = 0;
 		bool have_psk_file = false, have_sae_file = false;
-		if (have_pp && enc_is_psk(enc)) {
+		if (have_pp && !controller_keyed && enc_is_psk(enc)) {
 			have_psk_file = write_private_psk_file(sec, "psk", pp_arr, false,
-							       controller_keyed, psk_path,
+							       false, NULL, psk_path,
 							       sizeof(psk_path));
 		}
-		if (have_pp && enc_is_sae(enc)) {
+		if (have_pp && !controller_keyed && enc_is_sae(enc)) {
 			have_sae_file = write_private_psk_file(sec, "sae", pp_arr, true,
-							       controller_keyed, sae_path,
+							       false, key, sae_path,
 							       sizeof(sae_path));
 		}
 		char stale_psk[160], stale_sae[160];
@@ -4377,6 +4489,9 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		}
 		bool enabled = json_get_bool_or(pf, "enabled", true);
 		const char *uci_enc = uci_encryption_for(enc);
+		const char *uci_key = key;
+		if (controller_keyed && (enc_is_psk(enc) || enc_is_sae(enc)))
+			uci_key = "";
 		snprintf(cmd, sizeof(cmd),
 			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
 			"uci set wireless.%s.device='%s'; uci set wireless.%s.mode='ap'; "
@@ -4384,7 +4499,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			"uci set wireless.%s.encryption='%s'; uci set wireless.%s.key='%s'; "
 			"uci set wireless.%s.disabled='%s'; uci -q delete wireless.%s.network 2>/dev/null; "
 			"uci -q delete wireless.%s.macaddr 2>/dev/null || true",
-			sec, sec, sec, device, sec, sec, ifname, sec, ssid, sec, uci_enc, sec, key,
+			sec, sec, sec, device, sec, sec, ifname, sec, ssid, sec, uci_enc, sec, uci_key,
 			sec, enabled ? "0" : "1", sec, sec);
 		if (system(cmd) != 0) {
 			fprintf(stderr, "multi profile %s apply failed\n", sec);
@@ -6340,6 +6455,7 @@ int main(int argc, char **argv)
 	eapol_idle_timer.cb = eapol_idle_cb;
 	uloop_timeout_set(&eapol_idle_timer, 1000);
 	uloop_timeout_set(&eapol_drain_timer, 200);
+	uloop_timeout_set(&auth_drain_timer, 100);
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;
 	uloop_timeout_set(&desired_timer, 5000);

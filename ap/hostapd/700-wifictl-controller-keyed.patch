@@ -76,6 +76,14 @@ diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
  #ifdef CONFIG_SAE
  		sae_deinit_pt(tmp->pt);
  #endif /* CONFIG_SAE */
+@@ -1291,6 +1292,7 @@
+ 	}
+ 
+ 	if (full_config && bss->wpa &&
++	    !bss->wifictl_controller_keyed &&
+ 	    wpa_key_mgmt_wpa_psk_no_sae(bss->wpa_key_mgmt) &&
+ 	    bss->ssid.wpa_psk == NULL && bss->ssid.wpa_passphrase == NULL &&
+ 	    bss->ssid.wpa_psk_file == NULL &&
 diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
 --- a/src/ap/drv_callbacks.c
 +++ b/src/ap/drv_callbacks.c
@@ -119,10 +127,34 @@ diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
  
  	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_WIRED) {
  		if (eloop_cancel_timeout(ap_handle_timer, hapd, sta) > 0) {
+diff --git a/src/ap/ubus.h b/src/ap/ubus.h
+--- a/src/ap/ubus.h
++++ b/src/ap/ubus.h
+@@ -50,6 +50,8 @@
+ int hostapd_ubus_handle_event(struct hostapd_data *hapd, struct hostapd_ubus_request *req);
+ void hostapd_ubus_handle_link_measurement(struct hostapd_data *hapd, const u8 *data, size_t len);
+ void hostapd_ubus_notify(struct hostapd_data *hapd, const char *type, const u8 *mac);
++void hostapd_ubus_notify_wifictl_auth(struct hostapd_data *hapd, const u8 *addr,
++				     const u8 *frame, size_t len);
+ void hostapd_ubus_notify_beacon_report(struct hostapd_data *hapd,
+ 				       const u8 *addr, u8 token, u8 rep_mode,
+ 				       struct rrm_measurement_beacon_report *rep,
+@@ -116,6 +118,11 @@
+ {
+ }
+ 
++static inline void hostapd_ubus_notify_wifictl_auth(struct hostapd_data *hapd, const u8 *addr,
++					   const u8 *frame, size_t len)
++{
++}
++
+ static inline void hostapd_ubus_notify_beacon_report(struct hostapd_data *hapd,
+ 						     const u8 *addr, u8 token,
+ 						     u8 rep_mode,
 diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 --- a/src/ap/ubus.c
 +++ b/src/ap/ubus.c
-@@ -13,6 +13,10 @@
+@@ -13,9 +13,14 @@
  #include "common/ieee802_11_defs.h"
  #include "common/hw_features_common.h"
  #include "hostapd.h"
@@ -133,7 +165,11 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #include "neighbor_db.h"
  #include "wps_hostapd.h"
  #include "sta_info.h"
-@@ -1643,9 +1647,369 @@
++#include "ap_mlme.h"
+ #include "ubus.h"
+ #include "ap_drv_ops.h"
+ #include "beacon.h"
+@@ -1643,9 +1648,446 @@
  #endif
  
  
@@ -164,6 +200,64 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +	/* Port control: identical to what wpa_auth does after a successful
 +	 * 4-way handshake. The driver opens the bridge port for this STA. */
 +	ap_sta_set_authorized(hapd, sta, 1);
++	return 0;
++}
++
++static const struct blobmsg_policy wifictl_auth_tx_policy[] = {
++	{ "addr", BLOBMSG_TYPE_STRING },
++	{ "frame", BLOBMSG_TYPE_STRING },
++};
++
++/* Controller-keyed SAE: the controller computes the SAE Authentication
++ * response and hands the complete 802.11 Authentication frame here for
++ * transmission. hostapd keeps no SAE password or PMK on the AP. */
++static int
++hostapd_bss_wifictl_auth_tx(struct ubus_context *ctx,
++			    struct ubus_object *obj,
++			    struct ubus_request_data *req,
++			    const char *method, struct blob_attr *msg)
++{
++	struct blob_attr *tb[2];
++	struct hostapd_data *hapd = get_hapd_from_object(obj);
++	u8 addr[ETH_ALEN];
++	const char *frame_hex;
++	u8 frame[512];
++	size_t frame_len;
++	struct ieee80211_mgmt *mgmt;
++	struct sta_info *sta;
++	u16 alg, tx, status;
++
++	blobmsg_parse(wifictl_auth_tx_policy, 2, tb,
++		      blob_data(msg), blob_len(msg));
++	if (!tb[0] || !tb[1] || hwaddr_aton(blobmsg_get_string(tb[0]), addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	frame_hex = blobmsg_get_string(tb[1]);
++	frame_len = os_strlen(frame_hex);
++	if (frame_len < 2 * (IEEE80211_HDRLEN + sizeof(mgmt->u.auth)) ||
++	    frame_len % 2 || frame_len / 2 > sizeof(frame) ||
++	    hexstr2bin(frame_hex, frame, frame_len / 2))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	frame_len /= 2;
++	mgmt = (struct ieee80211_mgmt *) frame;
++	if (WLAN_FC_GET_STYPE(mgmt->frame_control) != WLAN_FC_STYPE_AUTH ||
++	    !ether_addr_equal(mgmt->sa, hapd->own_addr) ||
++	    !ether_addr_equal(mgmt->da, addr))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	alg = le_to_host16(mgmt->u.auth.auth_alg);
++	tx = le_to_host16(mgmt->u.auth.auth_transaction);
++	status = le_to_host16(mgmt->u.auth.status_code);
++	if (alg != WLAN_AUTH_SAE)
++		return UBUS_STATUS_INVALID_ARGUMENT;
++	if (hostapd_drv_send_mlme(hapd, frame, frame_len, 0, NULL, 0, 0) < 0)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	if (tx == 2 && status == WLAN_STATUS_SUCCESS) {
++		sta = ap_get_sta(hapd, addr);
++		if (sta) {
++			sta->flags |= WLAN_STA_AUTH;
++			sta->auth_alg = WLAN_AUTH_SAE;
++			mlme_authenticate_indication(hapd, sta);
++		}
++	}
 +	return 0;
 +}
 +
@@ -236,6 +330,23 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
 +		dst[i * 2 + 1] = hex[src[i] & 0xf];
 +	}
 +	dst[len * 2] = '\0';
++}
++
++void hostapd_ubus_notify_wifictl_auth(struct hostapd_data *hapd,
++				      const u8 *addr, const u8 *frame,
++				      size_t len)
++{
++	char hex[1024];
++
++	if (!hapd->ubus.obj.has_subscribers || !addr || !frame || len < 30 ||
++	    len * 2 + 1 > sizeof(hex))
++		return;
++	wifictl_hex_encode(frame, len, hex);
++	blob_buf_init(&b, 0);
++	blobmsg_add_macaddr(&b, "address", addr);
++	blobmsg_add_string(&b, "ifname", hapd->conf->iface);
++	blobmsg_add_string(&b, "frame", hex);
++	ubus_notify(ctx, &hapd->ubus.obj, "wifictl-auth", b.head, -1);
 +}
 +
 +static const struct blobmsg_policy wifictl_sta_key_policy[] = {
@@ -488,6 +599,8 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  	UBUS_METHOD_NOARG("get_clients", hostapd_bss_get_clients),
 +	UBUS_METHOD("wifictl_authorize", hostapd_bss_wifictl_authorize,
 +		    wifictl_authorize_policy),
++	UBUS_METHOD("wifictl_auth_tx", hostapd_bss_wifictl_auth_tx,
++		    wifictl_auth_tx_policy),
 +	UBUS_METHOD("wifictl_group_key", hostapd_bss_wifictl_group_key,
 +		    wifictl_group_key_policy),
 +	UBUS_METHOD("wifictl_sta_key", hostapd_bss_wifictl_sta_key,
@@ -503,6 +616,37 @@ diff --git a/src/ap/ubus.c b/src/ap/ubus.c
  #ifdef CONFIG_TAXONOMY
  	UBUS_METHOD("get_sta_ies", hostapd_bss_get_sta_ies, addr_policy),
  #endif
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -58,6 +58,7 @@
+ #include "gas_query_ap.h"
+ #include "comeback_token.h"
+ #include "nan_usd_ap.h"
++#include "ubus.h"
+ #include "pasn/pasn_common.h"
+ 
+ 
+@@ -3363,6 +3364,7 @@
+ 
+ #ifdef CONFIG_SAE
+ 	if (auth_alg == WLAN_AUTH_SAE && !from_queue &&
++	    !hapd->conf->wifictl_controller_keyed &&
+ 	    (auth_transaction == 1 ||
+ 	     (auth_transaction == 2 && auth_sae_queued_addr(hapd, sa)))) {
+ 		/* Handle SAE Authentication commit message through a queue to
+@@ -3564,6 +3566,11 @@
+ #endif /* CONFIG_IEEE80211R_AP */
+ #ifdef CONFIG_SAE
+ 	case WLAN_AUTH_SAE:
++		if (hapd->conf->wifictl_controller_keyed) {
++			hostapd_ubus_notify_wifictl_auth(hapd, sta->addr,
++							 (const u8 *) mgmt, len);
++			return;
++		}
+ #ifdef CONFIG_MESH
+ 		if (status_code == WLAN_STATUS_SUCCESS &&
+ 		    hapd->conf->mesh & MESH_ENABLED) {
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c

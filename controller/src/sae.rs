@@ -1,0 +1,1119 @@
+//! Controller-side WPA3-SAE authentication (group 19 / P-256).
+//!
+//! In controller-keyed split-MAC mode the AP is untrusted: hostapd only relays
+//! 802.11 Authentication frames, while the controller holds the SAE passwords,
+//! derives the PWE/PMK and verifies Confirm. No SAE password or PMK is placed
+//! on the AP.
+
+use crate::{StateKey, StateStore};
+use num_bigint::BigUint;
+use num_traits::{One, Zero};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+const SAE_GROUP_P256: u16 = 19;
+const WLAN_STATUS_SUCCESS: u16 = 0;
+const WLAN_STATUS_UNSPECIFIED_FAILURE: u16 = 1;
+const WLAN_STATUS_SAE_HASH_TO_ELEMENT: u16 = 126;
+const WLAN_AUTH_SAE: u16 = 3;
+
+fn p() -> &'static BigUint {
+    static P: OnceLock<BigUint> = OnceLock::new();
+    P.get_or_init(|| BigUint::parse_bytes(b"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16).unwrap())
+}
+fn n() -> &'static BigUint {
+    static N: OnceLock<BigUint> = OnceLock::new();
+    N.get_or_init(|| BigUint::parse_bytes(b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16).unwrap())
+}
+fn a_coeff() -> &'static BigUint {
+    static A: OnceLock<BigUint> = OnceLock::new();
+    A.get_or_init(|| mod_sub(&BigUint::zero(), &BigUint::from(3u32), p()))
+}
+fn b_coeff() -> &'static BigUint {
+    static B: OnceLock<BigUint> = OnceLock::new();
+    B.get_or_init(|| BigUint::parse_bytes(b"5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16).unwrap())
+}
+
+fn mod_add(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+    (a + b) % m
+}
+fn mod_sub(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+    let bb = b % m;
+    if a >= &bb {
+        (a - &bb) % m
+    } else {
+        ((a + m) - &bb) % m
+    }
+}
+fn mod_mul(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+    (a * b) % m
+}
+fn mod_sq(a: &BigUint, m: &BigUint) -> BigUint {
+    mod_mul(a, a, m)
+}
+fn mod_pow(base: &BigUint, exp: &BigUint, m: &BigUint) -> BigUint {
+    base.modpow(exp, m)
+}
+fn mod_inv(a: &BigUint, m: &BigUint) -> BigUint {
+    let exp = mod_sub(m, &BigUint::from(2u32), m);
+    mod_pow(a, &exp, m)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Point {
+    x: BigUint,
+    y: BigUint,
+}
+
+fn point_neg(pt: &Point) -> Point {
+    let p = p();
+    let y = if pt.y.is_zero() {
+        BigUint::zero()
+    } else {
+        mod_sub(p, &pt.y, p)
+    };
+    Point { x: pt.x.clone(), y }
+}
+
+fn point_add(p1: &Option<Point>, p2: &Option<Point>) -> Option<Point> {
+    match (p1, p2) {
+        (None, _) => p2.clone(),
+        (_, None) => p1.clone(),
+        (Some(a), Some(b)) => {
+            let p = p();
+            if a.x == b.x {
+                if mod_add(&a.y, &b.y, p).is_zero() {
+                    return None;
+                }
+                return point_double(a);
+            }
+            let lambda = mod_mul(
+                &mod_sub(&b.y, &a.y, p),
+                &mod_inv(&mod_sub(&b.x, &a.x, p), p),
+                p,
+            );
+            let x3 = mod_sub(&mod_sub(&mod_sq(&lambda, p), &a.x, p), &b.x, p);
+            let y3 = mod_sub(&mod_mul(&lambda, &mod_sub(&a.x, &x3, p), p), &a.y, p);
+            Some(Point { x: x3, y: y3 })
+        }
+    }
+}
+
+fn point_double(pt: &Point) -> Option<Point> {
+    if pt.y.is_zero() {
+        return None;
+    }
+    let p = p();
+    let a = a_coeff();
+    let lambda = mod_mul(
+        &mod_add(&mod_mul(&BigUint::from(3u32), &mod_sq(&pt.x, p), p), a, p),
+        &mod_inv(&mod_mul(&BigUint::from(2u32), &pt.y, p), p),
+        p,
+    );
+    let x3 = mod_sub(&mod_sq(&lambda, p), &mod_mul(&BigUint::from(2u32), &pt.x, p), p);
+    let y3 = mod_sub(&mod_mul(&lambda, &mod_sub(&pt.x, &x3, p), p), &pt.y, p);
+    Some(Point { x: x3, y: y3 })
+}
+
+struct Jac {
+    x: BigUint,
+    y: BigUint,
+    z: BigUint,
+}
+fn jac_inf() -> Jac {
+    Jac { x: BigUint::one(), y: BigUint::one(), z: BigUint::zero() }
+}
+fn jac_double(r: &Jac) -> Jac {
+    if r.z.is_zero() || r.y.is_zero() {
+        return jac_inf();
+    }
+    let p = p();
+    let z2 = mod_sq(&r.z, p);
+    let s = mod_mul(&BigUint::from(4u32), &mod_mul(&r.x, &mod_sq(&r.y, p), p), p);
+    let m = mod_mul(
+        &BigUint::from(3u32),
+        &mod_mul(&mod_sub(&r.x, &z2, p), &mod_add(&r.x, &z2, p), p),
+        p,
+    );
+    let x3 = mod_sub(&mod_sq(&m, p), &mod_mul(&BigUint::from(2u32), &s, p), p);
+    let y4 = mod_sq(&mod_sq(&r.y, p), p);
+    let y3 = mod_sub(
+        &mod_mul(&m, &mod_sub(&s, &x3, p), p),
+        &mod_mul(&BigUint::from(8u32), &y4, p),
+        p,
+    );
+    let z3 = mod_mul(&BigUint::from(2u32), &mod_mul(&r.y, &r.z, p), p);
+    Jac { x: x3, y: y3, z: z3 }
+}
+fn jac_add_mixed(r: &Jac, q: &Point) -> Jac {
+    if r.z.is_zero() {
+        return Jac { x: q.x.clone(), y: q.y.clone(), z: BigUint::one() };
+    }
+    let p = p();
+    let z1_2 = mod_sq(&r.z, p);
+    let u2 = mod_mul(&q.x, &z1_2, p);
+    let z1_3 = mod_mul(&z1_2, &r.z, p);
+    let s2 = mod_mul(&q.y, &z1_3, p);
+    let h = mod_sub(&u2, &r.x, p);
+    let rr = mod_sub(&s2, &r.y, p);
+    if h.is_zero() {
+        if rr.is_zero() {
+            return jac_double(r);
+        }
+        return jac_inf();
+    }
+    let hh = mod_sq(&h, p);
+    let hhh = mod_mul(&h, &hh, p);
+    let v = mod_mul(&r.x, &hh, p);
+    let x3 = mod_sub(&mod_sub(&mod_sq(&rr, p), &hhh, p), &mod_mul(&BigUint::from(2u32), &v, p), p);
+    let y3 = mod_sub(
+        &mod_mul(&rr, &mod_sub(&v, &x3, p), p),
+        &mod_mul(&r.y, &hhh, p),
+        p,
+    );
+    let z3 = mod_mul(&r.z, &h, p);
+    Jac { x: x3, y: y3, z: z3 }
+}
+fn jac_to_affine(r: &Jac) -> Option<Point> {
+    if r.z.is_zero() {
+        return None;
+    }
+    let p = p();
+    let zi = mod_inv(&r.z, p);
+    let zi2 = mod_sq(&zi, p);
+    let zi3 = mod_mul(&zi2, &zi, p);
+    Some(Point {
+        x: mod_mul(&r.x, &zi2, p),
+        y: mod_mul(&r.y, &zi3, p),
+    })
+}
+fn point_mul(k: &BigUint, pt: &Point) -> Option<Point> {
+    if k.is_zero() {
+        return None;
+    }
+    let mut r = jac_inf();
+    let bits = k.bits();
+    for i in (0..bits).rev() {
+        r = jac_double(&r);
+        if k.bit(i) {
+            r = jac_add_mixed(&r, pt);
+        }
+    }
+    jac_to_affine(&r)
+}
+
+fn is_on_curve(pt: &Point) -> bool {
+    let p = p();
+    if &pt.x >= p || &pt.y >= p {
+        return false;
+    }
+    let lhs = mod_sq(&pt.y, p);
+    let x2 = mod_sq(&pt.x, p);
+    let x3 = mod_mul(&x2, &pt.x, p);
+    let rhs = mod_add(&mod_add(&x3, &mod_mul(a_coeff(), &pt.x, p), p), b_coeff(), p);
+    lhs == rhs
+}
+
+fn legendre(v: &BigUint) -> i8 {
+    let p = p();
+    let e = (p - BigUint::one()) >> 1;
+    let r = mod_pow(v, &e, p);
+    if r.is_zero() {
+        0
+    } else if r.is_one() {
+        1
+    } else {
+        -1
+    }
+}
+
+fn sqrt_mod(v: &BigUint) -> Option<BigUint> {
+    let p = p();
+    if legendre(v) == 0 {
+        return Some(BigUint::zero());
+    }
+    if legendre(v) != 1 {
+        return None;
+    }
+    let e = (p + BigUint::one()) >> 2;
+    let y = mod_pow(v, &e, p);
+    if mod_sq(&y, p) == *v { Some(y) } else { None }
+}
+
+fn big_to_32(v: &BigUint) -> [u8; 32] {
+    let b = v.to_bytes_be();
+    let mut out = [0u8; 32];
+    let start = 32usize.saturating_sub(b.len());
+    let src_start = b.len().saturating_sub(32);
+    let len = b.len().min(32);
+    out[start..start + len].copy_from_slice(&b[src_start..src_start + len]);
+    out
+}
+fn big_from_32(b: &[u8]) -> BigUint {
+    BigUint::from_bytes_be(b)
+}
+fn point_to_bytes(pt: &Point) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&big_to_32(&pt.x));
+    out[32..].copy_from_slice(&big_to_32(&pt.y));
+    out
+}
+fn point_from_bytes(b: &[u8]) -> Option<Point> {
+    if b.len() < 64 {
+        return None;
+    }
+    let x = big_from_32(&b[..32]);
+    let y = big_from_32(&b[32..64]);
+    let pt = Point { x, y };
+    is_on_curve(&pt).then_some(pt)
+}
+
+fn hmac_sha256(key: &[u8], elems: &[&[u8]]) -> [u8; 32] {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&k);
+    for e in elems {
+        ctx.update(e);
+    }
+    let tag = ctx.sign();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn hkdf_extract(salt: &[u8], elems: &[&[u8]]) -> [u8; 32] {
+    hmac_sha256(salt, elems)
+}
+fn hkdf_expand(prk: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while out.len() < out_len {
+        let tag = hmac_sha256(prk, &[&t, info, &[counter]]);
+        t = tag.to_vec();
+        out.extend_from_slice(&tag);
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn sha256_prf_bits(key: &[u8], label: &[u8], data: &[u8], out_bits: usize) -> Vec<u8> {
+    let out_len = (out_bits + 7) / 8;
+    let mut out = Vec::with_capacity(out_len);
+    let len_le = (out_bits as u16).to_le_bytes();
+    let mut counter: u16 = 1;
+    while out.len() < out_len {
+        let c_le = counter.to_le_bytes();
+        let tag = hmac_sha256(key, &[&c_le, label, data, &len_le]);
+        let take = (out_len - out.len()).min(32);
+        out.extend_from_slice(&tag[..take]);
+        counter = counter.wrapping_add(1);
+    }
+    if out_bits % 8 != 0 {
+        let last = out.len() - 1;
+        let mask = (0xffu8) << (8 - (out_bits % 8));
+        out[last] &= mask;
+    }
+    out
+}
+
+fn max_min_addrs(addr1: &[u8; 6], addr2: &[u8; 6]) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    if addr1 > addr2 {
+        out[..6].copy_from_slice(addr1);
+        out[6..].copy_from_slice(addr2);
+    } else {
+        out[..6].copy_from_slice(addr2);
+        out[6..].copy_from_slice(addr1);
+    }
+    out
+}
+
+fn sswu(u: &BigUint) -> Option<Point> {
+    let p = p();
+    let a = a_coeff();
+    let b = b_coeff();
+    let z = mod_sub(p, &BigUint::from(10u32), p);
+    let one = BigUint::one();
+    let two = BigUint::from(2u32);
+    let three = BigUint::from(3u32);
+    let u2 = mod_sq(u, p);
+    let t1 = mod_mul(&z, &u2, p);
+    let t2 = mod_sq(&t1, p);
+    let m = mod_add(&t1, &t2, p);
+    let m_zero = m.is_zero();
+    let t = if m_zero { BigUint::zero() } else { mod_inv(&m, p) };
+    let x1a = mod_mul(b, &mod_inv(&mod_mul(&z, a, p), p), p);
+    let neg_b_over_a = mod_mul(&mod_sub(p, b, p), &mod_inv(a, p), p);
+    let x1b = mod_mul(&neg_b_over_a, &mod_add(&one, &t, p), p);
+    let x1 = if m_zero { x1a } else { x1b };
+    let gx1 = mod_add(&mod_add(&mod_pow(&x1, &three, p), &mod_mul(a, &x1, p), p), b, p);
+    let x2 = mod_mul(&mod_mul(&z, &u2, p), &x1, p);
+    let gx2 = mod_add(&mod_add(&mod_pow(&x2, &three, p), &mod_mul(a, &x2, p), p), b, p);
+    let e = (p - &one) >> 1;
+    let qr = mod_pow(&gx1, &e, p);
+    let is_qr = qr.is_zero() || qr.is_one();
+    let v = if is_qr { gx1 } else { gx2 };
+    let x = if is_qr { x1 } else { x2 };
+    let y = sqrt_mod(&v)?;
+    let y = if (u.bit(0)) == (y.bit(0)) {
+        y
+    } else if y.is_zero() {
+        y
+    } else {
+        mod_sub(p, &y, p)
+    };
+    let pt = Point { x, y };
+    is_on_curve(&pt).then_some(pt)
+}
+
+fn derive_pwe_hunt(ap: &[u8; 6], sta: &[u8; 6], password: &[u8]) -> Result<Point, String> {
+    let p = p();
+    let key = max_min_addrs(ap, sta);
+    let p_bytes = big_to_32(p);
+    for counter in 1u8..=200 {
+        let seed = hmac_sha256(&key, &[password, &[counter]]);
+        let pwd_value = sha256_prf_bits(&seed, b"SAE Hunting and Pecking", &p_bytes, 256);
+        let x = big_from_32(&pwd_value);
+        if &x >= p {
+            continue;
+        }
+        let y2 = mod_add(
+            &mod_add(&mod_pow(&x, &BigUint::from(3u32), p), &mod_mul(a_coeff(), &x, p), p),
+            b_coeff(),
+            p,
+        );
+        if legendre(&y2) != 1 {
+            continue;
+        }
+        let Some(y) = sqrt_mod(&y2) else { continue };
+        if mod_sq(&y, p) != y2 {
+            continue;
+        }
+        let y = if (seed[31] & 1) == (y.bit(0) as u8) {
+            y
+        } else if y.is_zero() {
+            y
+        } else {
+            mod_sub(p, &y, p)
+        };
+        let pt = Point { x, y };
+        if is_on_curve(&pt) {
+            return Ok(pt);
+        }
+    }
+    Err("SAE: failed to derive PWE".into())
+}
+
+fn derive_pt_h2e(ssid: &str, password: &[u8]) -> Result<Point, String> {
+    let p = p();
+    let seed = hkdf_extract(ssid.as_bytes(), &[password]);
+    let val_len = 48usize;
+    let v1 = hkdf_expand(&seed, b"SAE Hash to Element u1 P1", val_len);
+    let u1 = big_from_32(&v1) % p;
+    let p1 = sswu(&u1).ok_or("SAE: SSWU P1 failed")?;
+    let v2 = hkdf_expand(&seed, b"SAE Hash to Element u2 P2", val_len);
+    let u2 = big_from_32(&v2) % p;
+    let p2 = sswu(&u2).ok_or("SAE: SSWU P2 failed")?;
+    point_add(&Some(p1), &Some(p2)).ok_or_else(|| "SAE: PT is infinity".into())
+}
+
+fn derive_pwe_h2e(ap: &[u8; 6], sta: &[u8; 6], ssid: &str, password: &[u8]) -> Result<Point, String> {
+    let pt = derive_pt_h2e(ssid, password)?;
+    let key = max_min_addrs(ap, sta);
+    let zeros = [0u8; 32];
+    let hash = hkdf_extract(&zeros, &[&key[..6], &key[6..]]);
+    let n = n();
+    let val = (big_from_32(&hash) % (n - BigUint::one())) + BigUint::one();
+    point_mul(&val, &pt).ok_or_else(|| "SAE: PWE is infinity".into())
+}
+
+fn rand_below(limit: &BigUint) -> BigUint {
+    use ring::rand::SecureRandom;
+    let rng = ring::rand::SystemRandom::new();
+    loop {
+        let mut b = [0u8; 32];
+        rng.fill(&mut b).unwrap();
+        let v = BigUint::from_bytes_be(&b);
+        if &v < limit {
+            return v;
+        }
+    }
+}
+
+fn rand_scalar() -> BigUint {
+    let n = n();
+    // 2..=n-1
+    rand_below(&(n - BigUint::from(2u32))) + BigUint::from(2u32)
+}
+
+#[derive(Clone)]
+struct Candidate {
+    key: String,
+    psk: Option<crate::fleet::PrivatePskConfig>,
+}
+impl Candidate {
+    fn id(&self) -> String {
+        match &self.psk {
+            Some(p) => p.name.clone(),
+            None => "\0fallback".to_string(),
+        }
+    }
+}
+
+struct SaeSession {
+    ap_cn: String,
+    iface: String,
+    ssid: String,
+    failed: HashSet<String>,
+    candidate: Option<Candidate>,
+    peer_scalar: BigUint,
+    peer_elem: Point,
+    own_scalar: BigUint,
+    own_elem: Point,
+    kck: [u8; 32],
+    pmk: [u8; 32],
+    h2e: bool,
+    send_confirm: u16,
+    last_peer_commit: Vec<u8>,
+    last_commit_resp: Vec<u8>,
+    accepted: bool,
+    last_confirm_resp: Option<Vec<u8>>,
+    last_ms: u64,
+}
+
+type SessionKey = ([u8; 6], [u8; 6]);
+
+const SAE_SESSION_TTL_MS: u64 = 120_000;
+const SAE_MAX_SESSIONS: usize = 4096;
+
+fn sessions() -> &'static Mutex<HashMap<SessionKey, SaeSession>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, SaeSession>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_sessions(map: &mut HashMap<SessionKey, SaeSession>, now: u64) {
+    map.retain(|_, s| now.saturating_sub(s.last_ms) < SAE_SESSION_TTL_MS);
+    if map.len() >= SAE_MAX_SESSIONS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, s)| s.last_ms)
+            .map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+}
+
+pub struct SaeAuthReply {
+    pub client: [u8; 6],
+    pub bssid: [u8; 6],
+    pub response_frame: Vec<u8>,
+    pub matched: Option<SaeMatched>,
+}
+
+pub struct SaeMatched {
+    pub psk: Option<crate::fleet::PrivatePskConfig>,
+    pub key: String,
+    pub pmk: [u8; 32],
+}
+
+fn build_auth_frame(da: &[u8; 6], sa: &[u8; 6], transaction: u16, status: u16, variable: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(30 + variable.len());
+    f.push(0xb0); // management / authentication
+    f.push(0x00);
+    f.extend_from_slice(&[0, 0]); // duration
+    f.extend_from_slice(da);
+    f.extend_from_slice(sa);
+    f.extend_from_slice(sa);
+    f.extend_from_slice(&[0, 0]); // seq ctrl
+    f.extend_from_slice(&WLAN_AUTH_SAE.to_le_bytes());
+    f.extend_from_slice(&transaction.to_le_bytes());
+    f.extend_from_slice(&status.to_le_bytes());
+    f.extend_from_slice(variable);
+    f
+}
+
+fn failure_frame(client: &[u8; 6], bssid: &[u8; 6], tx: u16) -> Vec<u8> {
+    build_auth_frame(client, bssid, tx, WLAN_STATUS_UNSPECIFIED_FAILURE, &[])
+}
+
+fn derive_shared(
+    own_scalar: &BigUint,
+    peer_scalar: &BigUint,
+    peer_elem: &Point,
+    pwe: &Point,
+    rand: &BigUint,
+) -> Result<([u8; 32], [u8; 32]), String> {
+    let n = n();
+    let sp = point_mul(peer_scalar, pwe).ok_or("SAE: peer scalar * PWE infinity")?;
+    let sum = point_add(&Some(sp), &Some(peer_elem.clone())).ok_or("SAE: element sum infinity")?;
+    let k_point = point_mul(rand, &sum).ok_or("SAE: K infinity")?;
+    let k = big_to_32(&k_point.x);
+    let zeros = [0u8; 32];
+    let keyseed = hkdf_extract(&zeros, &[&k]);
+    let sum_scalar = mod_add(own_scalar, peer_scalar, n);
+    let val = big_to_32(&sum_scalar);
+    let keys = sha256_prf(&keyseed, b"SAE KCK and PMK", &val, 64);
+    let mut kck = [0u8; 32];
+    let mut pmk = [0u8; 32];
+    kck.copy_from_slice(&keys[..32]);
+    pmk.copy_from_slice(&keys[32..64]);
+    Ok((kck, pmk))
+}
+
+fn sha256_prf(key: &[u8], label: &[u8], data: &[u8], out_len: usize) -> Vec<u8> {
+    sha256_prf_bits(key, label, data, out_len * 8)
+}
+
+fn confirm_hmac(kck: &[u8; 32], sc: &[u8; 2], scalar1: &BigUint, elem1: &Point, scalar2: &BigUint, elem2: &Point) -> [u8; 32] {
+    let s1 = big_to_32(scalar1);
+    let e1 = point_to_bytes(elem1);
+    let s2 = big_to_32(scalar2);
+    let e2 = point_to_bytes(elem2);
+    hmac_sha256(kck, &[sc, &s1, &e1, &s2, &e2])
+}
+
+fn candidates_for(store: &StateStore, ap_cn: &str, iface: &str, client: &[u8; 6], at: u64) -> Result<(String, String, bool, bool, Vec<Candidate>), String> {
+    let Some((ssid, key, enc, psks)) = crate::ptk::find_ap_profile_details(store, ap_cn, Some(iface), at) else {
+        return Err("SAE: no profile".into());
+    };
+    if !crate::encryption::is_sae(&enc) {
+        return Err("SAE: profile is not SAE".into());
+    }
+    let mac_s = crate::splitmac::mac_str(client);
+    let mut out = Vec::new();
+    for p in crate::fleet::eligible_private_psks(&psks, &mac_s) {
+        out.push(Candidate { key: p.key.clone(), psk: Some(p.clone()) });
+    }
+    if !key.is_empty() {
+        out.push(Candidate { key, psk: None });
+    }
+    let profile = crate::ft::profile_for(store, ap_cn, iface, at);
+    let keyed = profile.as_ref().map(|p| p.controller_keyed).unwrap_or(false);
+    let ft = profile.as_ref().map(|p| p.ft).unwrap_or(false);
+    Ok((ssid, String::new(), keyed, ft, out))
+}
+
+pub fn handle_auth_frame(
+    store: &StateStore,
+    ap_cn: &str,
+    iface: &str,
+    frame: &[u8],
+) -> Result<SaeAuthReply, String> {
+    if frame.len() < 30 {
+        return Err("SAE: short auth frame".into());
+    }
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    if (fc & 0x000c) != 0 || ((fc >> 4) & 0x0f) != 11 {
+        return Err("SAE: not an authentication frame".into());
+    }
+    let mut client = [0u8; 6];
+    client.copy_from_slice(&frame[10..16]);
+    let mut bssid = [0u8; 6];
+    bssid.copy_from_slice(&frame[4..10]);
+    let auth_alg = u16::from_le_bytes([frame[24], frame[25]]);
+    let tx = u16::from_le_bytes([frame[26], frame[27]]);
+    let status = u16::from_le_bytes([frame[28], frame[29]]);
+    if auth_alg != WLAN_AUTH_SAE {
+        return Err("SAE: not SAE auth algorithm".into());
+    }
+    if tx != 1 && tx != 2 {
+        return Err("SAE: unexpected transaction".into());
+    }
+    let variable = &frame[30..];
+    let now = crate::now_ms();
+    let (ssid, _unused, keyed, _ft, candidates) = candidates_for(store, ap_cn, iface, &client, now)?;
+    if !keyed {
+        return Err("SAE: not controller-keyed".into());
+    }
+    if candidates.is_empty() {
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    }
+    let sk = (client, bssid);
+    if tx == 1 {
+        if variable.len() < 2 + 32 + 64 {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+        }
+        let group = u16::from_le_bytes([variable[0], variable[1]]);
+        if group != SAE_GROUP_P256 {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+        }
+        let peer_scalar = big_from_32(&variable[2..34]);
+        let Some(peer_elem) = point_from_bytes(&variable[34..98]) else {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+        };
+        let n = n();
+        if peer_scalar <= BigUint::one() || &peer_scalar >= n {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+        }
+        let h2e = match status {
+            WLAN_STATUS_SUCCESS => false,
+            WLAN_STATUS_SAE_HASH_TO_ELEMENT => true,
+            _ => return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None }),
+        };
+        let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
+        prune_sessions(&mut map, now);
+        if let Some(existing) = map.get_mut(&sk) {
+            existing.last_ms = now;
+            if existing.ap_cn == ap_cn && existing.iface == iface &&
+                existing.last_peer_commit == variable && !existing.last_commit_resp.is_empty() {
+                return Ok(SaeAuthReply {
+                    client,
+                    bssid,
+                    response_frame: existing.last_commit_resp.clone(),
+                    matched: None,
+                });
+            }
+        }
+        let failed = map.get(&sk).map(|s| s.failed.clone()).unwrap_or_default();
+        let mut selected = map.get(&sk).and_then(|s| s.candidate.clone());
+        if let Some(c) = &selected {
+            if failed.contains(&c.id()) || map.get(&sk).map(|s| s.accepted).unwrap_or(false) {
+                selected = None;
+            }
+        }
+        if selected.is_none() {
+            selected = candidates.iter().find(|c| !failed.contains(&c.id())).cloned();
+        }
+        let mut failed = failed;
+        if selected.is_none() {
+            failed.clear();
+            selected = candidates.first().cloned();
+        }
+        let Some(cand) = selected else {
+            return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+        };
+        let pwe = if h2e {
+            derive_pwe_h2e(&bssid, &client, &ssid, cand.key.as_bytes())?
+        } else {
+            derive_pwe_hunt(&bssid, &client, cand.key.as_bytes())?
+        };
+        let mut rand = rand_scalar();
+        let mut mask = rand_scalar();
+        let mut own_scalar = mod_add(&rand, &mask, n);
+        let mut tries = 0;
+        while own_scalar <= BigUint::one() && tries < 10 {
+            rand = rand_scalar();
+            mask = rand_scalar();
+            own_scalar = mod_add(&rand, &mask, n);
+            tries += 1;
+        }
+        let mask_pwe = point_mul(&mask, &pwe).ok_or("SAE: mask*PWE infinity")?;
+        let own_elem = point_neg(&mask_pwe);
+        let (kck, pmk) = derive_shared(&own_scalar, &peer_scalar, &peer_elem, &pwe, &rand)?;
+        let mut var = Vec::with_capacity(98);
+        var.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
+        var.extend_from_slice(&big_to_32(&own_scalar));
+        var.extend_from_slice(&point_to_bytes(&own_elem));
+        let resp = build_auth_frame(
+            &client,
+            &bssid,
+            1,
+            if h2e { WLAN_STATUS_SAE_HASH_TO_ELEMENT } else { WLAN_STATUS_SUCCESS },
+            &var,
+        );
+        map.insert(sk, SaeSession {
+            ap_cn: ap_cn.to_string(),
+            iface: iface.to_string(),
+            ssid,
+            failed,
+            candidate: Some(cand),
+            peer_scalar,
+            peer_elem,
+            own_scalar,
+            own_elem,
+            kck,
+            pmk,
+            h2e,
+            send_confirm: 0,
+            last_peer_commit: variable.to_vec(),
+            last_commit_resp: resp.clone(),
+            accepted: false,
+            last_confirm_resp: None,
+            last_ms: now,
+        });
+        return Ok(SaeAuthReply { client, bssid, response_frame: resp, matched: None });
+    }
+    // tx == 2: confirm
+    if status != WLAN_STATUS_SUCCESS || variable.len() < 34 {
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    }
+    let sc: [u8; 2] = [variable[0], variable[1]];
+    let recv = &variable[2..34];
+    let mut map = sessions().lock().map_err(|_| "SAE: session lock".to_string())?;
+    prune_sessions(&mut map, now);
+    let Some(sess) = map.get_mut(&sk) else {
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    };
+    sess.last_ms = now;
+    if sess.ap_cn != ap_cn || sess.iface != iface {
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    }
+    if sess.accepted {
+        if let Some(resp) = &sess.last_confirm_resp {
+            let matched = sess.candidate.as_ref().map(|c| SaeMatched {
+                psk: c.psk.clone(),
+                key: c.key.clone(),
+                pmk: sess.pmk,
+            });
+            return Ok(SaeAuthReply { client, bssid, response_frame: resp.clone(), matched });
+        }
+    }
+    let Some(cand) = sess.candidate.clone() else {
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    };
+    let expect = confirm_hmac(&sess.kck, &sc, &sess.peer_scalar, &sess.peer_elem, &sess.own_scalar, &sess.own_elem);
+    if ring::constant_time::verify_slices_are_equal(&expect, recv).is_err() {
+        sess.failed.insert(cand.id());
+        sess.candidate = None;
+        sess.last_peer_commit.clear();
+        sess.last_commit_resp.clear();
+        return Ok(SaeAuthReply { client, bssid, response_frame: failure_frame(&client, &bssid, tx), matched: None });
+    }
+    sess.send_confirm = sess.send_confirm.wrapping_add(1);
+    let sc_ap = sess.send_confirm.to_le_bytes();
+    let ap_confirm = confirm_hmac(&sess.kck, &sc_ap, &sess.own_scalar, &sess.own_elem, &sess.peer_scalar, &sess.peer_elem);
+    let mut var = Vec::with_capacity(34);
+    var.extend_from_slice(&sc_ap);
+    var.extend_from_slice(&ap_confirm);
+    let resp = build_auth_frame(&client, &bssid, 2, WLAN_STATUS_SUCCESS, &var);
+    sess.accepted = true;
+    sess.last_confirm_resp = Some(resp.clone());
+    let pmk = sess.pmk;
+    let matched = SaeMatched { psk: cand.psk.clone(), key: cand.key.clone(), pmk };
+    Ok(SaeAuthReply { client, bssid, response_frame: resp, matched: Some(matched) })
+}
+
+/// Test helper: clear in-memory SAE sessions.
+#[cfg(test)]
+pub(crate) fn clear_sessions() {
+    if let Ok(mut m) = sessions().lock() {
+        m.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestSaeClient {
+    ap: [u8; 6],
+    sta: [u8; 6],
+    h2e: bool,
+    pwe: Point,
+    rand: BigUint,
+    scalar: BigUint,
+    elem: Point,
+    server_scalar: Option<BigUint>,
+    server_elem: Option<Point>,
+    kck: Option<[u8; 32]>,
+    pub pmk: Option<[u8; 32]>,
+}
+
+#[cfg(test)]
+fn build_auth_request(sta: &[u8; 6], ap: &[u8; 6], transaction: u16, status: u16, variable: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(30 + variable.len());
+    f.push(0xb0);
+    f.push(0x00);
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(ap);
+    f.extend_from_slice(sta);
+    f.extend_from_slice(ap);
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(&WLAN_AUTH_SAE.to_le_bytes());
+    f.extend_from_slice(&transaction.to_le_bytes());
+    f.extend_from_slice(&status.to_le_bytes());
+    f.extend_from_slice(variable);
+    f
+}
+
+#[cfg(test)]
+impl TestSaeClient {
+    pub(crate) fn new(
+        ap: [u8; 6],
+        sta: [u8; 6],
+        ssid: &str,
+        password: &[u8],
+        h2e: bool,
+    ) -> Self {
+        let pwe = if h2e {
+            derive_pwe_h2e(&ap, &sta, ssid, password).unwrap()
+        } else {
+            derive_pwe_hunt(&ap, &sta, password).unwrap()
+        };
+        let n = n();
+        let rand = BigUint::parse_bytes(b"1111111111111111111111111111111111111111111111111111111111111111", 16).unwrap();
+        let mask = BigUint::parse_bytes(b"2222222222222222222222222222222222222222222222222222222222222222", 16).unwrap();
+        let scalar = mod_add(&rand, &mask, n);
+        let elem = point_neg(&point_mul(&mask, &pwe).unwrap());
+        Self {
+            ap,
+            sta,
+            h2e,
+            pwe,
+            rand,
+            scalar,
+            elem,
+            server_scalar: None,
+            server_elem: None,
+            kck: None,
+            pmk: None,
+        }
+    }
+    pub(crate) fn commit_frame(&self) -> Vec<u8> {
+        let mut var = Vec::new();
+        var.extend_from_slice(&SAE_GROUP_P256.to_le_bytes());
+        var.extend_from_slice(&big_to_32(&self.scalar));
+        var.extend_from_slice(&point_to_bytes(&self.elem));
+        build_auth_request(
+            &self.sta,
+            &self.ap,
+            1,
+            if self.h2e { WLAN_STATUS_SAE_HASH_TO_ELEMENT } else { WLAN_STATUS_SUCCESS },
+            &var,
+        )
+    }
+    pub(crate) fn absorb_server_commit(&mut self, resp: &[u8]) -> Result<(), String> {
+        if resp.len() < 30 + 98 {
+            return Err("short server commit".into());
+        }
+        let tx = u16::from_le_bytes([resp[26], resp[27]]);
+        let status = u16::from_le_bytes([resp[28], resp[29]]);
+        if tx != 1 || (status != WLAN_STATUS_SUCCESS && status != WLAN_STATUS_SAE_HASH_TO_ELEMENT) {
+            return Err(format!("server commit status {status}"));
+        }
+        let var = &resp[30..];
+        let group = u16::from_le_bytes([var[0], var[1]]);
+        if group != SAE_GROUP_P256 {
+            return Err("bad group".into());
+        }
+        let ss = big_from_32(&var[2..34]);
+        let se = point_from_bytes(&var[34..98]).ok_or("bad server element")?;
+        let (kck, pmk) = derive_shared(&self.scalar, &ss, &se, &self.pwe, &self.rand)?;
+        self.server_scalar = Some(ss);
+        self.server_elem = Some(se);
+        self.kck = Some(kck);
+        self.pmk = Some(pmk);
+        Ok(())
+    }
+    pub(crate) fn confirm_frame(&self, sc: u16) -> Vec<u8> {
+        let scb = sc.to_le_bytes();
+        let confirm = confirm_hmac(
+            &self.kck.expect("kck"),
+            &scb,
+            &self.scalar,
+            &self.elem,
+            self.server_scalar.as_ref().unwrap(),
+            self.server_elem.as_ref().unwrap(),
+        );
+        let mut var = Vec::new();
+        var.extend_from_slice(&scb);
+        var.extend_from_slice(&confirm);
+        build_auth_request(&self.sta, &self.ap, 2, WLAN_STATUS_SUCCESS, &var)
+    }
+    pub(crate) fn verify_server_confirm(&self, resp: &[u8], sc: u16) -> bool {
+        if resp.len() < 30 + 34 {
+            return false;
+        }
+        let tx = u16::from_le_bytes([resp[26], resp[27]]);
+        let status = u16::from_le_bytes([resp[28], resp[29]]);
+        if tx != 2 || status != WLAN_STATUS_SUCCESS {
+            return false;
+        }
+        let scb = sc.to_le_bytes();
+        if &resp[30..32] != scb {
+            return false;
+        }
+        let expect = confirm_hmac(
+            &self.kck.expect("kck"),
+            &scb,
+            self.server_scalar.as_ref().unwrap(),
+            self.server_elem.as_ref().unwrap(),
+            &self.scalar,
+            &self.elem,
+        );
+        resp[32..64] == expect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pwe_matches_hostapd_vectors() {
+        let ap = [0x02u8, 0, 0, 0, 0, 0xa1];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let pw = b"test-password-123";
+        let ssid = "test-ssid";
+        let hunt = derive_pwe_hunt(&ap, &sta, pw).unwrap();
+        let hb = point_to_bytes(&hunt);
+        let want_hunt = "4ab707bc1c00289797be9c13bcc758c1ce291b4e33dc384ec81f95738986b74a0b45657549da937055cee0fe704ea0afe7baa055c55665a4370d60c608e0e451";
+        assert_eq!(hb.iter().map(|b| format!("{b:02x}")).collect::<String>(), want_hunt);
+        let pt = derive_pt_h2e(ssid, pw).unwrap();
+        let pb = point_to_bytes(&pt);
+        let want_pt = "934e37f3baef2568713ae406f7c530c5b1f53239c51e85303fdf75db3f5437d27ffe79e683b91435ee6cf2d899f570d6e0db124076fe5e9c85a12dcd00f1c2ab";
+        assert_eq!(pb.iter().map(|b| format!("{b:02x}")).collect::<String>(), want_pt);
+        let h2e = derive_pwe_h2e(&ap, &sta, ssid, pw).unwrap();
+        let eb = point_to_bytes(&h2e);
+        let want_h2e = "b2456691e0bd6c37f9018094b8a7712fadf7a789fa5da9cbbde58cdcc233516ce760f3202babb793a7c0363746909e66caef5e4185f9b697ecf061bec96f0727";
+        assert_eq!(eb.iter().map(|b| format!("{b:02x}")).collect::<String>(), want_h2e);
+    }
+
+    #[test]
+    fn point_mul_matches_generator() {
+        let g = Point {
+            x: BigUint::parse_bytes(b"6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", 16).unwrap(),
+            y: BigUint::parse_bytes(b"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 16).unwrap(),
+        };
+        assert!(is_on_curve(&g));
+        let n_g = point_mul(n(), &g);
+        assert!(n_g.is_none(), "n*G must be infinity");
+        let two_g = point_mul(&BigUint::from(2u32), &g).unwrap();
+        assert!(is_on_curve(&two_g));
+        assert_eq!(point_add(&Some(g.clone()), &Some(g)), Some(two_g));
+    }
+
+    #[test]
+    fn full_h2e_handshake_derives_same_pmk() {
+        let ap = [0x02u8, 0, 0, 0, 0, 0xa1];
+        let sta = [0x02u8, 0, 0, 0, 0, 0x77];
+        let ssid = "test-ssid";
+        let pw = b"test-password-123";
+        let pwe = derive_pwe_h2e(&ap, &sta, ssid, pw).unwrap();
+        let n = n();
+        let rand_c = BigUint::parse_bytes(b"1111111111111111111111111111111111111111111111111111111111111111", 16).unwrap();
+        let mask_c = BigUint::parse_bytes(b"2222222222222222222222222222222222222222222222222222222222222222", 16).unwrap();
+        let scalar_c = mod_add(&rand_c, &mask_c, n);
+        let elem_c = point_neg(&point_mul(&mask_c, &pwe).unwrap());
+        let rand_s = BigUint::parse_bytes(b"3333333333333333333333333333333333333333333333333333333333333333", 16).unwrap();
+        let mask_s = BigUint::parse_bytes(b"4444444444444444444444444444444444444444444444444444444444444444", 16).unwrap();
+        let scalar_s = mod_add(&rand_s, &mask_s, n);
+        let elem_s = point_neg(&point_mul(&mask_s, &pwe).unwrap());
+        let (kck_c, pmk_c) = derive_shared(&scalar_c, &scalar_s, &elem_s, &pwe, &rand_c).unwrap();
+        let (kck_s, pmk_s) = derive_shared(&scalar_s, &scalar_c, &elem_c, &pwe, &rand_s).unwrap();
+        assert_eq!(kck_c, kck_s);
+        assert_eq!(pmk_c, pmk_s);
+        let sc = 1u16.to_le_bytes();
+        let c = confirm_hmac(&kck_c, &sc, &scalar_c, &elem_c, &scalar_s, &elem_s);
+        let s = confirm_hmac(&kck_s, &sc, &scalar_s, &elem_s, &scalar_c, &elem_c);
+        assert_ne!(c, s, "confirm differs by role");
+    }
+
+    static SAE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn ppsk_store() -> StateStore {
+        let store = StateStore::new("sae-ppsk-test");
+        let ap = "ap1";
+        let iface = "phy0-ap0";
+        let bssid = "02:00:00:00:00:22";
+        store.set_local(
+            crate::StateKey::UserField { client: format!("ap:{ap}"), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0",
+                "ifname": iface,
+                "ssid": "ppsk-ssid",
+                "encryption": "wpa3-sae",
+                "key": "fallback-pass",
+                "vlan": 105,
+                "dynamic_vlan": true,
+                "dynamic_vlans": [105, 106],
+                "controller_keyed": true,
+                "private_psks": [
+                    {"name": "alice", "mac": "02:00:00:00:00:01", "key": "alice-pass",
+                     "vlan": 105, "client_role": "iot"},
+                    {"name": "named", "key": "named-pass", "vlan": 106}
+                ],
+            }),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: format!("ap:{ap}"), field: "keyed_bss".into() },
+            serde_json::json!({ iface: bssid }),
+            None,
+        );
+        store
+    }
+
+    #[test]
+    fn controller_sae_auth_selects_mac_bound_unbound_and_fallback() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let alice = [0x02u8, 0, 0, 0, 0, 1];
+        let mut c = TestSaeClient::new(ap, alice, "ppsk-ssid", b"alice-pass", true);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        assert_eq!(r.response_frame[28..30], [126, 0]);
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        let m = r2.matched.expect("matched ppsk");
+        assert_eq!(m.psk.as_ref().unwrap().name, "alice");
+        assert_eq!(m.pmk, c.pmk.unwrap());
+
+        // Unbound named PPSK for a different MAC.
+        let other = [0x02u8, 0, 0, 0, 0, 2];
+        let mut c = TestSaeClient::new(ap, other, "ppsk-ssid", b"named-pass", true);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        let m = r2.matched.expect("matched named");
+        assert_eq!(m.psk.as_ref().unwrap().name, "named");
+
+        // Fallback key: the unbound named candidate is tried first, then a
+        // retry commit selects the fallback key.
+        let fb = [0x02u8, 0, 0, 0, 0, 3];
+        let mut matched_fallback = None;
+        for _ in 0..3 {
+            let mut c = TestSaeClient::new(ap, fb, "ppsk-ssid", b"fallback-pass", true);
+            let commit = c.commit_frame();
+            let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+            c.absorb_server_commit(&r.response_frame).unwrap();
+            let confirm = c.confirm_frame(1);
+            let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+            if let Some(m) = r2.matched {
+                assert!(c.verify_server_confirm(&r2.response_frame, 1));
+                matched_fallback = Some(m);
+                break;
+            }
+        }
+        let m = matched_fallback.expect("matched fallback");
+        assert!(m.psk.is_none());
+        assert_eq!(m.key, "fallback-pass");
+    }
+
+    #[test]
+    fn controller_sae_auth_retries_next_candidate_after_confirm_failure() {
+        let _guard = SAE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_sessions();
+        let store = ppsk_store();
+        let ap = [0x02u8, 0, 0, 0, 0, 0x22];
+        let other = [0x02u8, 0, 0, 0, 0, 2];
+        // Client uses the unbound password; first candidate is MAC-bound alice
+        // only if MAC matches, so use alice MAC with named-pass to exercise
+        // candidate fallback after a wrong-password confirm.
+        let alice = [0x02u8, 0, 0, 0, 0, 1];
+        let mut c = TestSaeClient::new(ap, alice, "ppsk-ssid", b"named-pass", true);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert_eq!(r2.response_frame[28..30], [1, 0], "confirm failure status");
+        // New commit: controller should select the next candidate (named).
+        let mut c = TestSaeClient::new(ap, alice, "ppsk-ssid", b"named-pass", true);
+        let commit = c.commit_frame();
+        let r = handle_auth_frame(&store, "ap1", "phy0-ap0", &commit).unwrap();
+        c.absorb_server_commit(&r.response_frame).unwrap();
+        let confirm = c.confirm_frame(1);
+        let r2 = handle_auth_frame(&store, "ap1", "phy0-ap0", &confirm).unwrap();
+        assert!(c.verify_server_confirm(&r2.response_frame, 1));
+        let m = r2.matched.expect("matched named");
+        assert_eq!(m.psk.as_ref().unwrap().name, "named");
+        let _ = other;
+    }
+}
