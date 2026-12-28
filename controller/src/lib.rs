@@ -39,7 +39,7 @@ pub mod neighbor;
 pub mod proxy;
 pub mod proxy_io;
 #[cfg(test)]
-mod proxy_integration_tests;
+pub(crate) mod proxy_integration_tests;
 pub mod ptk;
 pub mod peer;
 pub mod oidc;
@@ -222,11 +222,13 @@ fn client_relevant_key(key: &StateKey) -> bool {
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 pub struct StateStore {
     controller_id: String,
+    instance_id: u64,
     map: DashMap<StateKey, StoredValue>,
     seq: AtomicU64,
     pending: Mutex<VecDeque<StateUpdate>>,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
+    config_mutation_seq: AtomicU64,
     client_mutation_seq: AtomicU64,
     /// Incremented only when a client's `tk` state changes (local or remote),
     /// so dataplane caches keyed by client MAC can invalidate immediately on
@@ -243,19 +245,27 @@ pub struct StateStore {
     ap_entries: DashMap<StateKey, StoredValue>,
     /// Index of managed DHCPv4 leases (client "dhcp4:<vlan>").
     dhcp_entries: DashMap<StateKey, StoredValue>,
+    /// Index of floorplan configuration entries (client "floorplan:<floor>").
+    floorplan_entries: DashMap<StateKey, StoredValue>,
     /// Index of PMK records for client-only fallback lookup at fleet scale.
     pmk_entries: DashMap<StateKey, StoredValue>,
+    /// Client MAC -> PMKID set, so per-client PMK lookups/clears do not scan
+    /// every PMK record in the store.
+    pmk_ids_by_client: DashMap<String, std::collections::HashSet<String>>,
 }
 
 impl StateStore {
     pub fn new(controller_id: impl Into<String>) -> Self {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         Self {
             controller_id: controller_id.into(),
+            instance_id: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             map: DashMap::new(),
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
+            config_mutation_seq: AtomicU64::new(0),
             client_mutation_seq: AtomicU64::new(0),
             tk_mutation_seq: AtomicU64::new(0),
             crypto_mutation_seq: AtomicU64::new(0),
@@ -263,12 +273,24 @@ impl StateStore {
             client_entries: DashMap::new(),
             ap_entries: DashMap::new(),
             dhcp_entries: DashMap::new(),
+            floorplan_entries: DashMap::new(),
             pmk_entries: DashMap::new(),
+            pmk_ids_by_client: DashMap::new(),
         }
     }
 
     pub fn controller_id(&self) -> &str {
         &self.controller_id
+    }
+
+    /// Unique per live StateStore instance (test/cache isolation).
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Incremented only when floorplan or AP position state changes.
+    pub fn config_mutation_seq(&self) -> u64 {
+        self.config_mutation_seq.load(Ordering::SeqCst)
     }
 
     /// Apply a local mutation, queue it for the peer, and return the update.
@@ -339,6 +361,12 @@ impl StateStore {
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
+            if matches!(&update.key, StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet"))
+            {
+                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
             if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -389,8 +417,18 @@ impl StateStore {
                         },
                     );
                 }
+                if client.starts_with("floorplan:") {
+                    self.floorplan_entries.insert(
+                        update.key.clone(),
+                        StoredValue {
+                            value: update.value.clone(),
+                            version: update.version.clone(),
+                            expires_at_ms: update.expires_at_ms,
+                        },
+                    );
+                }
             }
-            if matches!(&update.key, StateKey::Pmk { .. }) {
+            if let StateKey::Pmk { client, pmkid } = &update.key {
                 self.pmk_entries.insert(
                     update.key.clone(),
                     StoredValue {
@@ -399,6 +437,10 @@ impl StateStore {
                         expires_at_ms: update.expires_at_ms,
                     },
                 );
+                self.pmk_ids_by_client
+                    .entry(client.clone())
+                    .or_default()
+                    .insert(pmkid.clone());
             }
         }
         should_apply
@@ -519,16 +561,58 @@ impl StateStore {
         out
     }
 
+    fn remove_pmk_index(&self, key: &StateKey) {
+        let StateKey::Pmk { client, pmkid } = key else {
+            return;
+        };
+        if let Some(mut ids) = self.pmk_ids_by_client.get_mut(client) {
+            ids.remove(pmkid);
+            if ids.is_empty() {
+                drop(ids);
+                self.pmk_ids_by_client.remove(client);
+            }
+        }
+    }
+
+    /// State keys of all live PMK records for one client.
+    pub fn pmk_keys_for_client(&self, client: &str, at_ms: u64) -> Vec<StateKey> {
+        let Some(ids) = self.pmk_ids_by_client.get(client) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for pmkid in ids.iter() {
+            let key = StateKey::Pmk { client: client.to_string(), pmkid: pmkid.clone() };
+            if let Some(entry) = self.pmk_entries.get(&key) {
+                if entry.expires_at_ms.map(|exp| exp <= at_ms).unwrap_or(false) {
+                    continue;
+                }
+                out.push(key);
+            }
+        }
+        out
+    }
+
     /// PMK records for one client (fallback lookup without scanning all state).
     pub fn pmk_updates_for_client(&self, client: &str, at_ms: u64) -> Vec<StateUpdate> {
         let mut out = Vec::new();
-        for entry in self.pmk_entries.iter() {
-            let StateKey::Pmk { client: c, .. } = entry.key() else {
-                continue;
-            };
-            if c != client {
-                continue;
+        for key in self.pmk_keys_for_client(client, at_ms) {
+            if let Some(entry) = self.pmk_entries.get(&key) {
+                out.push(StateUpdate {
+                    key,
+                    value: entry.value.clone(),
+                    version: entry.version.clone(),
+                    expires_at_ms: entry.expires_at_ms,
+                });
             }
+        }
+        out
+    }
+
+    /// Snapshot only client/proxy/AP relevant entries. This keeps the proxy
+    /// slow path off the full telemetry/PMK state map at fleet scale.
+    pub fn client_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
+        let mut out = Vec::new();
+        for entry in self.client_entries.iter() {
             if let Some(exp) = entry.expires_at_ms {
                 if exp <= at_ms {
                     continue;
@@ -544,15 +628,12 @@ impl StateStore {
         out
     }
 
-    /// Snapshot only client/proxy/AP relevant entries. This keeps the proxy
-    /// slow path off the full telemetry/PMK state map at fleet scale.
-    pub fn client_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
+    /// Snapshot floorplan configuration entries only.
+    pub fn floorplan_snapshot(&self, at_ms: u64) -> Vec<StateUpdate> {
         let mut out = Vec::new();
-        for entry in self.client_entries.iter() {
+        for entry in self.floorplan_entries.iter() {
             if let Some(exp) = entry.expires_at_ms {
-                if exp <= at_ms {
-                    continue;
-                }
+                if exp <= at_ms { continue; }
             }
             out.push(StateUpdate {
                 key: entry.key().clone(),
@@ -593,7 +674,9 @@ impl StateStore {
             self.map.remove(k);
             self.ap_entries.remove(k);
             self.dhcp_entries.remove(k);
+            self.floorplan_entries.remove(k);
             self.pmk_entries.remove(k);
+            self.remove_pmk_index(k);
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -747,7 +830,9 @@ impl StateStore {
         for k in &keys {
             self.map.remove(k);
             self.ap_entries.remove(k);
+            self.floorplan_entries.remove(k);
             self.pmk_entries.remove(k);
+            self.remove_pmk_index(k);
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);

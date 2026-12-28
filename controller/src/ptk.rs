@@ -3643,18 +3643,7 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
     // A new association starts a new EAP exchange. Drop cached RADIUS PMKs
     // for this client so handle_assoc_keyed doesn't send M1 with the
     // previous session's PMK before the new EAP-Success arrives.
-    let keys: Vec<StateKey> = store
-        .snapshot(now)
-        .into_iter()
-        .filter_map(|u| {
-            if matches!(&u.key, StateKey::Pmk { client: c, .. } if c == client) {
-                Some(u.key)
-            } else {
-                None
-            }
-        })
-        .collect();
-    for key in keys {
+    for key in store.pmk_keys_for_client(client, now) {
         store.set_local(
             key,
             serde_json::json!({"pmk": "", "invalidated_at_ms": now}),
@@ -3683,18 +3672,12 @@ pub fn invalidate_client_handshake_keep_pmk(
         serde_json::json!({"at_ms": 0}),
         None,
     );
-    let keys: Vec<StateKey> = store
-        .snapshot(now)
-        .into_iter()
-        .filter_map(|u| match &u.key {
-            StateKey::Pmk { client: c, pmkid } if c == client => {
-                let keep = ssid.map(|s| pmkid == s || pmkid.is_empty()).unwrap_or(false);
-                if keep { None } else { Some(u.key) }
-            }
-            _ => None,
-        })
-        .collect();
-    for key in keys {
+    for key in store.pmk_keys_for_client(client, now) {
+        let StateKey::Pmk { pmkid, .. } = &key else { continue };
+        let keep = ssid.map(|s| pmkid == s || pmkid.is_empty()).unwrap_or(false);
+        if keep {
+            continue;
+        }
         store.set_local(
             key,
             serde_json::json!({"pmk": "", "invalidated_at_ms": now}),

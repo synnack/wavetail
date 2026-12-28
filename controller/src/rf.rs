@@ -709,7 +709,7 @@ pub fn floorplan_key(floor: &str) -> StateKey {
 
 pub fn load_floorplans(store: &StateStore, at_ms: u64) -> Vec<Floorplan> {
     let mut out = Vec::new();
-    for u in store.snapshot(at_ms) {
+    for u in store.floorplan_snapshot(at_ms) {
         if let StateKey::UserField { client, field } = &u.key {
             if let Some(floor) = client.strip_prefix("floorplan:") {
                 if field == "config" {

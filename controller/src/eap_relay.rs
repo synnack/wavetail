@@ -170,20 +170,17 @@ fn random16() -> [u8; 16] {
 pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(String, String)> {
     let want = crate::splitmac::mac_str(bssid);
     let now = crate::now_ms();
-    for u in store.snapshot(now) {
-        let StateKey::UserField { client, field } = &u.key else {
-            continue;
+    for ap_cn in store.ap_names() {
+        let key = StateKey::UserField {
+            client: format!("ap:{ap_cn}"),
+            field: "keyed_bss".into(),
         };
-        if field != "keyed_bss" || !client.starts_with("ap:") {
-            continue;
-        }
-        let ap_cn = client.trim_start_matches("ap:").to_string();
-        if let Some(obj) = u.value.as_object() {
-            for (ifname, mac) in obj {
-                if let Some(m) = mac.as_str() {
-                    if m.eq_ignore_ascii_case(&want) {
-                        return Some((ap_cn, ifname.clone()));
-                    }
+        let Some(v) = store.get(&key, now) else { continue };
+        let Some(obj) = v.as_object() else { continue };
+        for (ifname, mac) in obj {
+            if let Some(m) = mac.as_str() {
+                if m.eq_ignore_ascii_case(&want) {
+                    return Some((ap_cn, ifname.clone()));
                 }
             }
         }
@@ -2359,7 +2356,7 @@ pub(crate) mod eap_relay_tests {
         // the 1024-client variant below, bounded loosely here only to catch
         // actual hangs.
         assert!(
-            elapsed < std::time::Duration::from_secs(60),
+            elapsed < std::time::Duration::from_secs(5),
             "256-client storm took {:?}; expected linear behavior, possible hang",
             elapsed
         );

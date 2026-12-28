@@ -70,11 +70,13 @@ struct bus_conn {
 	struct uloop_fd ufd;
 	struct uloop_timeout retry_timer;
 	struct uloop_timeout tick_timer;
+	struct uloop_timeout drive_timer;
 	enum bus_state state;
 	uint64_t state_at_ms;
 	uint64_t last_ping_ms;
 	uint64_t next_id;
 	bool in_drive;
+	bool drive_scheduled;
 	struct bus_req *pending_head, *pending_tail;
 	struct bus_req *out_head, *out_tail;
 	unsigned char *wbuf;
@@ -110,6 +112,7 @@ static void bus_fd_cb(struct uloop_fd *u, unsigned int events);
 static void bus_tick_cb(struct uloop_timeout *t);
 static void bus_retry_cb(struct uloop_timeout *t);
 static void bus_drive(struct bus_conn *c);
+static void bus_drive_cb(struct uloop_timeout *t);
 
 static struct bus_conn *bus_conn_for_ufd(struct uloop_fd *u)
 {
@@ -180,6 +183,9 @@ static void bus_clear_queues(struct bus_conn *c, const char *status)
 static void bus_close(struct bus_conn *c, const char *status)
 {
 	bool was_active = c->state != BUS_CLOSED;
+	if (c->drive_timer.pending)
+		uloop_timeout_cancel(&c->drive_timer);
+	c->drive_scheduled = false;
 	if (c->ufd.registered)
 		uloop_fd_delete(&c->ufd);
 	if (c->ssl) {
@@ -590,22 +596,26 @@ static void bus_handle_frame(struct bus_conn *c, const char *json, size_t len)
 
 static void bus_consume_frames(struct bus_conn *c)
 {
-	while (c->rlen >= 4) {
-		size_t flen = (size_t)c->rbuf[0] << 24 |
-			      (size_t)c->rbuf[1] << 16 |
-			      (size_t)c->rbuf[2] << 8 |
-			      (size_t)c->rbuf[3];
+	size_t off = 0;
+	while (c->rlen - off >= 4) {
+		size_t flen = (size_t)c->rbuf[off] << 24 |
+			      (size_t)c->rbuf[off + 1] << 16 |
+			      (size_t)c->rbuf[off + 2] << 8 |
+			      (size_t)c->rbuf[off + 3];
 		if (flen > BUS_MAX_FRAME) {
 			bus_close(c, "frame too large");
 			return;
 		}
-		if (c->rlen < 4 + flen)
-			return;
-		bus_handle_frame(c, (const char *)c->rbuf + 4, flen);
+		if (c->rlen - off < 4 + flen)
+			break;
+		bus_handle_frame(c, (const char *)c->rbuf + off + 4, flen);
 		if (c->state == BUS_CLOSED)
 			return;
-		memmove(c->rbuf, c->rbuf + 4 + flen, c->rlen - 4 - flen);
-		c->rlen -= 4 + flen;
+		off += 4 + flen;
+	}
+	if (off) {
+		memmove(c->rbuf, c->rbuf + off, c->rlen - off);
+		c->rlen -= off;
 	}
 }
 
@@ -774,6 +784,18 @@ static void bus_fd_cb(struct uloop_fd *u, unsigned int events)
 	bus_drive(c);
 }
 
+static void bus_drive_cb(struct uloop_timeout *t)
+{
+	for (int i = 0; i < g_bus_n; i++) {
+		struct bus_conn *c = &g_bus[i];
+		if (&c->drive_timer != t)
+			continue;
+		c->drive_scheduled = false;
+		bus_drive(c);
+		return;
+	}
+}
+
 static void bus_retry_cb(struct uloop_timeout *t)
 {
 	for (int i = 0; i < g_bus_n; i++) {
@@ -915,6 +937,7 @@ void agent_bus_init(int idx, const char *host, int port,
 	if (c->initialized) {
 		uloop_timeout_cancel(&c->tick_timer);
 		uloop_timeout_cancel(&c->retry_timer);
+		uloop_timeout_cancel(&c->drive_timer);
 		if (c->ufd.registered)
 			uloop_fd_delete(&c->ufd);
 		if (c->ssl)
@@ -939,6 +962,7 @@ void agent_bus_init(int idx, const char *host, int port,
 	bus_cert_cn(c->cert, c->ap_name, sizeof(c->ap_name));
 	c->retry_timer.cb = bus_retry_cb;
 	c->tick_timer.cb = bus_tick_cb;
+	c->drive_timer.cb = bus_drive_cb;
 	c->initialized = true;
 	uloop_timeout_set(&c->tick_timer, BUS_TICK_MS);
 	bus_start_connect(c);
@@ -977,13 +1001,19 @@ static char *bus_build_request(uint64_t id, const char *method,
 	}
 	size_t pos = (size_t)n;
 	for (size_t i = 0; i < body_len; i++) {
-		int w = snprintf(out + pos, cap - pos, i ? ",%u" : "%u",
-				 (unsigned char)body[i]);
-		if (w < 0 || (size_t)w >= cap - pos) {
-			free(out);
-			return NULL;
+		unsigned int v = (unsigned char)body[i];
+		if (i)
+			out[pos++] = ',';
+		if (v >= 100) {
+			out[pos++] = (char)('0' + v / 100);
+			out[pos++] = (char)('0' + (v / 10) % 10);
+			out[pos++] = (char)('0' + v % 10);
+		} else if (v >= 10) {
+			out[pos++] = (char)('0' + v / 10);
+			out[pos++] = (char)('0' + v % 10);
+		} else {
+			out[pos++] = (char)('0' + v);
 		}
-		pos += (size_t)w;
 	}
 	if (pos + 3 >= cap) {
 		free(out);
@@ -1037,7 +1067,12 @@ static bool bus_enqueue(struct bus_conn *c, const char *method,
 			return false;
 		}
 		bus_append_outstanding(c, r);
-		bus_drive(c);
+		/* Coalesce bursts queued in one event-loop turn into a single
+		 * SSL_write; the 0 ms timer fires on the next uloop iteration. */
+		if (!c->drive_scheduled && !c->in_drive) {
+			c->drive_scheduled = true;
+			uloop_timeout_set(&c->drive_timer, 0);
+		}
 	} else {
 		int n = 0;
 		for (struct bus_req *q = c->pending_head; q; q = q->next)

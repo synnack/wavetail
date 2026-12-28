@@ -688,4 +688,94 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         crate::eap_relay::test_reset();
     }
 
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_1024_assoc_eap_dhcp_ra_ns_dhcpv6() {
+        use crate::proxy_integration_tests::{
+            Sim, client_ll, dhcpv4_frame, dhcpv6_frame, ns_frame, ra_frame,
+            rs_frame, set_client_ip, set_pair, set_store_base,
+        };
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        const CLIENTS: usize = 1024;
+        const ROUNDS: usize = 6;
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        setup_eap_store(&store);
+        set_store_base(&store, &["controller0"]);
+        set_pair(&store, "ap1", &["controller0"]);
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let (mock, mock_addr, _peak, stop) =
+            crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS, ROUNDS, 500);
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(b"relay-test-secret".to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let (status, stdout, stderr) = run_harness_storm(&harness, addr.port(), &certs,
+                                                         CLIENTS, ROUNDS, 15_000).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().unwrap();
+        assert!(status.success(), "storm harness failed: {status:?} stderr={stderr}");
+        let done = stdout.lines().find_map(|l| l.strip_prefix("DONE ")).expect("DONE line");
+        assert!(done.contains(&format!("completed={CLIENTS}")), "{done}");
+        let eap_ms: u64 = done.split("elapsed_ms=").nth(1).unwrap().trim().parse().unwrap();
+
+        let router_mac = [0x02u8, 0, 0, 0, 0, 0xfe];
+        let router_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let server_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let ctl_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0];
+        let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
+        let mut sim = Sim::new("controller0", &["controller0"], &[(100, "router0")], store.clone());
+        let t0 = std::time::Instant::now();
+        let _ = sim.router(100, &ra_frame(router_mac, true));
+        for i in 0..CLIENTS {
+            let mac = [0x02, 0x02, 0xbb, 0x00, (i >> 8) as u8, i as u8];
+            let mac_s = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            let v4 = format!("10.0.{}.{}", i / 250, i % 250 + 1);
+            let v6 = format!("2001:db8:100::{:x}", i + 1);
+            set_client_ip(&store, &mac_s, "ap1", 100, Some(&v4), Some(&v6));
+            let xid = 0x1000_0000u32 + i as u32;
+            // DHCPv4 DORA
+            assert!(!sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, xid)).is_empty());
+            assert!(!sim.router(100, &dhcpv4_frame(2, 2, mac, xid)).is_empty());
+            assert!(!sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, xid)).is_empty());
+            assert!(!sim.router(100, &dhcpv4_frame(2, 5, mac, xid)).is_empty());
+            // RS/RA
+            let mut ll = client_ll(0);
+            ll[14] = (i >> 8) as u8;
+            ll[15] = i as u8;
+            assert!(!sim.client("tun100", 100, &rs_frame(mac, ll)).is_empty());
+            // NS/NA (client resolving upstream router link-local)
+            assert!(!sim.client("tun100", 100, &ns_frame(mac, ll, router_ll)).is_empty());
+            // DHCPv6 SARR
+            assert!(!sim.client("tun100", 100,
+                &dhcpv6_frame(1, mac, mac, ll, [0x33,0x33,0,1,0,2], ff_all_dhcp, 546, 547)).is_empty());
+            assert!(!sim.router(100,
+                &dhcpv6_frame(2, mac, router_mac, server_ll, [0x02,0,0,0,0,0xc0], ctl_ll, 547, 546)).is_empty());
+            assert!(!sim.client("tun100", 100,
+                &dhcpv6_frame(3, mac, mac, ll, [0x33,0x33,0,1,0,2], ff_all_dhcp, 546, 547)).is_empty());
+            assert!(!sim.router(100,
+                &dhcpv6_frame(7, mac, router_mac, server_ll, [0x02,0,0,0,0,0xc0], ctl_ll, 547, 546)).is_empty());
+        }
+        let proxy_ms = t0.elapsed().as_millis() as u64;
+        let total_ms = eap_ms + proxy_ms;
+        for i in 0..CLIENTS {
+            let mac = format!("02:02:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            assert!(store.get(
+                &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                crate::now_ms(),
+            ).is_some(), "missing PMK");
+        }
+        let limit = if cfg!(debug_assertions) { 10_000 } else { 1000 };
+        assert!(total_ms < limit,
+            "1024-client assoc+EAP+DHCPv4+RA/NS+DHCPv6 took {total_ms} ms (eap={eap_ms} proxy={proxy_ms}); target < {limit} ms");
+        crate::eap_relay::test_reset();
+    }
 }

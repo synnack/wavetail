@@ -197,6 +197,8 @@ cargo test --release --manifest-path controller/Cargo.toml --lib \
   reauth_storm_1024_clients_6_rounds -- --nocapture
 cargo test --release --manifest-path controller/Cargo.toml --lib \
   c_agent_bus_e2e_eap_storm_768_full_reauths -- --nocapture
+cargo test --release --manifest-path controller/Cargo.toml --lib \
+  c_agent_bus_e2e_1024_assoc_eap_dhcp_ra_ns_dhcpv6 -- --nocapture
 if [ "${1:-}" = "--with-clickhouse" ]; then
   ch="${2:?usage: $0 --with-clickhouse http://host:port}"
   echo "== ClickHouse persist roundtrip =="

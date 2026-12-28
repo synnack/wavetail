@@ -292,15 +292,9 @@ pub fn private_psks_for_iface(
     iface: &str,
     at: u64,
 ) -> Vec<PrivatePskConfig> {
-    let ap_key = format!("ap:{ap_cn}");
-    for u in store.snapshot(at) {
-        if let StateKey::UserField { client, field } = &u.key {
-            if client != &ap_key || !field.starts_with("profile:") {
-                continue;
-            }
-            if profile_matches_iface(&u.value, iface) {
-                return profile_private_psks(&u.value);
-            }
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
+        if profile_matches_iface(&value, iface) {
+            return profile_private_psks(&value);
         }
     }
     Vec::new()

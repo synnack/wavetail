@@ -1503,17 +1503,12 @@ async fn route_inner(
                     );
                 }
                 let ht = store
-                    .snapshot(now_ms())
+                    .ap_user_fields(cn, "profile:", now_ms())
                     .into_iter()
-                    .filter_map(|u| match &u.key {
-                        StateKey::UserField { client: c, field } if c == &format!("ap:{cn}") && field.starts_with("profile:") => {
-                            u.value.get("ifname").and_then(|v| v.as_str()).filter(|f| *f == iface).and_then(|_| {
-                                u.value.get("htmode").and_then(|v| v.as_str()).map(String::from)
-                            })
-                        }
-                        _ => None,
-                    })
-                    .next();
+                    .find(|(_, v)| v.get("ifname").and_then(|f| f.as_str()) == Some(iface))
+                    .and_then(|(_, v)| {
+                        v.get("htmode").and_then(|h| h.as_str()).map(String::from)
+                    });
                 if let Some(w) = ht.as_deref().and_then(crate::neighbor::htmode_width_mhz) {
                     store.set_local(
                         StateKey::UserField { client: req.mac.clone(), field: "channel_width_mhz".into() },

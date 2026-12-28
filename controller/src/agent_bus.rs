@@ -34,15 +34,23 @@ use tokio::sync::mpsc;
 /// Frame cap, shared with the peer wire.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-/// 4-byte BE length + JSON, identical framing to the peer wire.
-pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMessage) -> std::io::Result<()> {
+/// Encode one length-prefixed frame.
+pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
     let body = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
-    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(&body).await?;
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// 4-byte BE length + JSON, identical framing to the peer wire.
+pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMessage) -> std::io::Result<()> {
+    let frame = encode_msg(msg)?;
+    w.write_all(&frame).await?;
     w.flush().await
 }
 
@@ -181,10 +189,29 @@ where
     // pongs all flow through the channel in arrival order. The read half
     // stays with this task; frames never interleave because only the writer
     // writes.
-    let (mut rh, mut wh) = tokio::io::split(stream);
+    let (rh, mut wh) = tokio::io::split(stream);
+    let mut rh = tokio::io::BufReader::new(rh);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_msg(&mut wh, &msg).await.is_err() {
+            let Ok(first) = encode_msg(&msg) else { break };
+            let mut buf = first;
+            let mut batch = 1usize;
+            while batch < 256 {
+                match rx.try_recv() {
+                    Ok(next) => match encode_msg(&next) {
+                        Ok(frame) => {
+                            buf.extend_from_slice(&frame);
+                            batch += 1;
+                        }
+                        Err(_) => break,
+                    },
+                    Err(_) => break,
+                }
+            }
+            if wh.write_all(&buf).await.is_err() {
+                break;
+            }
+            if wh.flush().await.is_err() {
                 break;
             }
         }

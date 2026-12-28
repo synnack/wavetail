@@ -8,9 +8,9 @@
  *       Send one request, print STATUS/BODY lines, exit 0 on 2xx.
  *
  *   agent_bus_e2e --storm <port> <cert> <key> <ca> <clients> <rounds> <timeout-ms>
- *       Drive N keyed-EAP conversations over one multiplexed connection
- *       (identity + (rounds-1) MD5-style responses), print DONE lines, exit 0
- *       when all clients completed.
+ *       Drive N keyed association + EAP conversations over one multiplexed
+ *       connection (assoc report, identity, (rounds-1) MD5-style responses),
+ *       print DONE lines, exit 0 when all clients completed.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -86,6 +86,20 @@ static void storm_cb(void *vctx, bool ok, const char *status,
 		uloop_end();
 		return;
 	}
+	if (ctx->round == 0) {
+		json_object *okobj = NULL;
+		bool okv = json_object_object_get_ex(root, "ok", &okobj) && okobj &&
+			   json_object_get_boolean(okobj);
+		json_object_put(root);
+		if (!okv) {
+			g_failed++;
+			uloop_end();
+			return;
+		}
+		int idx = ctx->idx;
+		storm_send(idx, 1);
+		return;
+	}
 	json_object *frames = NULL;
 	bool valid = json_object_object_get_ex(root, "frames", &frames) &&
 		     frames && json_object_get_type(frames) == json_type_array &&
@@ -117,6 +131,31 @@ static void storm_cb(void *vctx, bool ok, const char *status,
 
 static void storm_send(int idx, int round)
 {
+	if (round == 0) {
+		char body[300];
+		int blen = snprintf(body, sizeof(body),
+			"{\"mac\":\"02:02:bb:00:%02x:%02x\",\"vlan\":100,\"band\":\"2g\",\"iface\":\"%s\",\"authorized\":false,\"new_assoc\":true}",
+			(idx >> 8) & 0xff, idx & 0xff, g_iface);
+		if (blen <= 0 || blen >= (int)sizeof(body)) {
+			g_failed++;
+			uloop_end();
+			return;
+		}
+		struct storm_ctx *actx = calloc(1, sizeof(*actx));
+		if (!actx) {
+			g_failed++;
+			uloop_end();
+			return;
+		}
+		actx->idx = idx;
+		actx->round = 0;
+		if (!agent_bus_request("POST", "/v1/agent/client", body, (size_t)blen,
+				       storm_cb, actx)) {
+			g_failed++;
+			uloop_end();
+		}
+		return;
+	}
 	unsigned char mpdu[24 + 8 + 4 + 16];
 	size_t n = 0;
 	memset(mpdu, 0, sizeof(mpdu));
@@ -195,7 +234,7 @@ static void ready_cb(struct uloop_timeout *t)
 	}
 	g_start_ms = mono_ms();
 	for (int i = 0; i < g_clients; i++)
-		storm_send(i, 1);
+		storm_send(i, 0);
 }
 
 int main(int argc, char **argv)

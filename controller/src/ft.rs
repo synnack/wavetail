@@ -251,21 +251,23 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
             out.insert(p.ap.clone(), (fp.floor.clone(), p.x, p.y, z));
         }
     }
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
-            continue;
-        };
-        let Some(ap) = client.strip_prefix("ap:") else {
-            continue;
-        };
-        if field != "fleet" || out.contains_key(ap) {
+    for ap in store.ap_names() {
+        if out.contains_key(&ap) {
             continue;
         }
-        let floor = u.value.get("floor").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(value) = store
+            .ap_user_fields(&ap, "fleet", at)
+            .into_iter()
+            .find(|(field, _)| field == "fleet")
+            .map(|(_, v)| v)
+        else {
+            continue;
+        };
+        let floor = value.get("floor").and_then(|v| v.as_str()).unwrap_or("");
         if floor.is_empty() {
             continue;
         }
-        let pos = u.value.get("position").and_then(|v| v.as_str()).unwrap_or("");
+        let pos = value.get("position").and_then(|v| v.as_str()).unwrap_or("");
         let parts: Vec<&str> = pos
             .split(|c: char| c == ',' || c == ' ')
             .filter(|s| !s.is_empty())
@@ -280,7 +282,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
             .get(floor)
             .copied()
             .unwrap_or_else(|| floor.parse::<f64>().unwrap_or(0.0) * 3.6);
-        out.insert(ap.to_string(), (floor.to_string(), x, y, z));
+        out.insert(ap, (floor.to_string(), x, y, z));
     }
     out
 }
@@ -302,20 +304,36 @@ fn are_neighbors(a: &(String, f64, f64, f64), b: &(String, f64, f64, f64)) -> bo
 /// Floorplan neighbors of an AP (excluding itself), matching the RF planner's
 /// neighbor rule (same floor <=20 m, adjacent floor <=10 m).
 pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
-    let pos = ap_positions(store, at);
-    let Some(anchor) = pos.get(ap_cn) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, p) in &pos {
-        if name == ap_cn {
-            continue;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u64, String), (u64, Vec<String>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let seq = store.config_mutation_seq();
+    let key = (store.instance_id(), ap_cn.to_string());
+    if let Ok(map) = cache.lock() {
+        if let Some((cached_seq, cached)) = map.get(&key) {
+            if *cached_seq == seq {
+                return cached.clone();
+            }
         }
-        if are_neighbors(anchor, p) {
-            out.push(name.clone());
+    }
+    let pos = ap_positions(store, at);
+    let mut out = Vec::new();
+    if let Some(anchor) = pos.get(ap_cn) {
+        for (name, p) in &pos {
+            if name == ap_cn {
+                continue;
+            }
+            if are_neighbors(anchor, p) {
+                out.push(name.clone());
+            }
         }
     }
     out.sort();
+    if let Ok(mut map) = cache.lock() {
+        if store.config_mutation_seq() == seq {
+            map.insert(key, (seq, out.clone()));
+        }
+    }
     out
 }
 
@@ -576,21 +594,13 @@ pub fn refresh_peers_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> bool {
         }
     }
     // Drop stale ft_peer fields (profile removed / iface renamed).
-    let stale: Vec<StateKey> = store
-        .snapshot(at)
-        .into_iter()
-        .filter_map(|u| match u.key {
-            StateKey::UserField { client, field }
-                if client == format!("ap:{ap_cn}")
-                    && field.starts_with("ft_peer:")
-                    && !expected_fields.contains(&field) =>
-            {
-                Some(StateKey::UserField { client, field })
-            }
-            _ => None,
-        })
-        .collect();
-    for key in stale {
+    for key in store.ap_user_field_keys("ft_peer:", at) {
+        let StateKey::UserField { client, field } = &key else {
+            continue;
+        };
+        if client != &format!("ap:{ap_cn}") || expected_fields.contains(field) {
+            continue;
+        }
         changed = true;
         store.set_local(key, serde_json::Value::Null, Some(at));
     }
@@ -810,5 +820,24 @@ mod tests {
             )
             .is_some(),
             "neighbor peer config also refreshed");
+    }
+
+    #[test]
+    fn neighbor_cache_invalidates_when_floorplan_moves() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "sae", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "sae", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:04:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:04:02");
+        place(&s, "1", 0.0, "ap1", 1.0, 1.0);
+        place(&s, "1", 0.0, "ap2", 2.0, 1.0);
+        let now = crate::now_ms();
+        assert_eq!(neighbor_aps(&s, "ap1", now), vec!["ap2".to_string()]);
+        // Move ap2 out of range; a cached topology must not keep stale peers.
+        place(&s, "1", 0.0, "ap2", 80.0, 1.0);
+        assert!(neighbor_aps(&s, "ap1", now).is_empty());
+        // Moving it back must restore the neighbor relation immediately.
+        place(&s, "1", 0.0, "ap2", 3.0, 1.0);
+        assert_eq!(neighbor_aps(&s, "ap1", now), vec!["ap2".to_string()]);
     }
 }

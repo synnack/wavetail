@@ -12,7 +12,7 @@ use crate::{StateKey, StateStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-struct Sim {
+pub(crate) struct Sim {
     store: Arc<StateStore>,
     engine: Arc<Mutex<ProxyEngine>>,
     shared: Arc<Mutex<ProxyShared>>,
@@ -20,7 +20,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(
+    pub(crate) fn new(
         local: &str,
         controllers: &[&str],
         wired: &[(u16, &str)],
@@ -48,24 +48,24 @@ impl Sim {
         let _ = emit_ownership_announcements(&self.engine, &self.shared);
     }
 
-    fn clear(&mut self) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn clear(&mut self) -> Vec<(String, Vec<u8>)> {
         self.shared.lock().unwrap().take_captured()
     }
 
-    fn client(&mut self, iface: &str, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn client(&mut self, iface: &str, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
         let _ = self.clear();
         handle_tunnel_frame(iface, vlan, frame, self.now, &self.engine, &self.shared);
         self.clear()
     }
 
-    fn router(&mut self, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn router(&mut self, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
         let _ = self.clear();
         handle_wired_frame(vlan, frame, self.now, &self.engine, &self.shared);
         self.clear()
     }
 }
 
-fn set_store_base(store: &StateStore, controllers: &[&str]) {
+pub(crate) fn set_store_base(store: &StateStore, controllers: &[&str]) {
     store.set_local(
         StateKey::UserField { client: "ha".into(), field: "controllers".into() },
         serde_json::json!(controllers),
@@ -73,7 +73,7 @@ fn set_store_base(store: &StateStore, controllers: &[&str]) {
     );
 }
 
-fn set_pair(store: &StateStore, ap: &str, pair: &[&str]) {
+pub(crate) fn set_pair(store: &StateStore, ap: &str, pair: &[&str]) {
     store.set_local(
         StateKey::UserField { client: format!("ap:{ap}"), field: "pair".into() },
         serde_json::json!(pair),
@@ -113,7 +113,7 @@ fn set_bfd(store: &StateStore, ap: &str, controller: &str, healthy: bool) {
     );
 }
 
-fn mac_bytes(mac: &str) -> [u8; 6] {
+pub(crate) fn mac_bytes(mac: &str) -> [u8; 6] {
     let mut out = [0u8; 6];
     for (i, p) in mac.split(':').enumerate() {
         out[i] = u8::from_str_radix(p, 16).unwrap();
@@ -121,7 +121,7 @@ fn mac_bytes(mac: &str) -> [u8; 6] {
     out
 }
 
-fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> {
+pub(crate) fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> {
     let mut f = vec![0u8; 14 + 20 + 8 + 240 + 4];
     if op == 1 {
         f[0..6].copy_from_slice(&[0xff; 6]);
@@ -183,7 +183,7 @@ fn finish_ipv4(f: &mut [u8]) {
     ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
-fn dhcpv6_frame(
+pub(crate) fn dhcpv6_frame(
     msg_type: u8,
     client_mac: [u8; 6],
     src_mac: [u8; 6],
@@ -241,7 +241,7 @@ fn finish_icmpv6(f: &mut [u8]) {
     icmp[2..4].copy_from_slice(&csum.to_be_bytes());
 }
 
-fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
+pub(crate) fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
     let mut icmp = vec![0u8; 24];
     icmp[0] = 134;
     icmp[4] = 64;
@@ -264,7 +264,7 @@ fn ra_frame(router_mac: [u8; 6], other_config: bool) -> Vec<u8> {
     f
 }
 
-fn rs_frame(client_mac: [u8; 6], client_ll: [u8; 16]) -> Vec<u8> {
+pub(crate) fn rs_frame(client_mac: [u8; 6], client_ll: [u8; 16]) -> Vec<u8> {
     let mut f = Vec::new();
     f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 2]);
     f.extend_from_slice(&client_mac);
@@ -280,7 +280,7 @@ fn rs_frame(client_mac: [u8; 6], client_ll: [u8; 16]) -> Vec<u8> {
     f
 }
 
-fn client_ll(last: u8) -> [u8; 16] {
+pub(crate) fn client_ll(last: u8) -> [u8; 16] {
     [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]
 }
 
@@ -304,7 +304,7 @@ fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn set_client_ip(store: &StateStore, mac: &str, ap: &str, vlan: u16, ipv4: Option<&str>, ipv6: Option<&str>) {
+pub(crate) fn set_client_ip(store: &StateStore, mac: &str, ap: &str, vlan: u16, ipv4: Option<&str>, ipv6: Option<&str>) {
     set_client(store, mac, ap, vlan);
     if let Some(v) = ipv4 {
         store.set_local(
@@ -358,7 +358,7 @@ fn mdns_frame(src_mac: [u8; 6], dst_mac: [u8; 6], dport: u16) -> Vec<u8> {
     f
 }
 
-fn ns_frame(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
+pub(crate) fn ns_frame(src_mac: [u8; 6], src_ip: [u8; 16], target: [u8; 16]) -> Vec<u8> {
     let mut f = Vec::new();
     f.extend_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
     f.extend_from_slice(&src_mac);
