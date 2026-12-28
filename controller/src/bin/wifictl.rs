@@ -135,7 +135,7 @@ const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", 
 const BLACKLIST_PROPS: &[&str] = &["reason"];
 const CLIENT_ROLE_PROPS: &[&str] = &["base-acl", "vlan", "acl"];
 const CLIENT_ROLE_RULE_PROPS: &[&str] = &["source-prefix", "destination-prefix", "protocol", "source-port", "destination-port", "action"];
-const BASE_ACLS: &[&str] = &["outbound-only", "none"];
+const BASE_ACLS: &[&str] = &["outbound-only", "none", "default-deny"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
 const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "clients", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk"];
@@ -1059,7 +1059,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "facility" => "Syslog facility (e.g. local0)",
             "reason" => "Reason for a blacklist entry",
             "private-psk" => "Named private PSK entry (optional MAC, VLAN, client-role)",
-            "base-acl" => "Base client ACL (outbound-only, none)",
+            "base-acl" => "Base client ACL (outbound-only, none, default-deny)",
             "source-prefix" => "Source CIDR prefix match for a client-role rule",
             "destination-prefix" => "Destination CIDR prefix match for a client-role rule",
             "protocol" => "Protocol match (tcp, udp, icmp, icmpv6, any)",
@@ -1909,7 +1909,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
             }
         }
     }
-    if let Some(offer) = offset("dhcpv4_offer_ms").filter(|t| Some(*t) != dhcp4_start) {
+    if let Some(offer) = offset("dhcpv4_offer_ms") {
         events.push(TimelineEvent::Point("dhcpv4 offer", offer));
     }
     if let (Some(nak), Some(_ack)) = (offset("dhcpv4_nak_ms"), offset("dhcpv4_ack_ms")) {
@@ -1931,7 +1931,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
             }
         }
     }
-    if let Some(adv) = offset("dhcpv6_adv_ms").filter(|t| Some(*t) != dhcp6_start) {
+    if let Some(adv) = offset("dhcpv6_adv_ms") {
         events.push(TimelineEvent::Point("dhcpv6 adv", adv));
     }
     if let (Some(nolease), Some(_reply)) =
@@ -3935,6 +3935,7 @@ ap "ap1" {
         let d = render_user_detail(&u, assoc + 1_200_000);
         assert!(d.contains("timeline (since association"), "{d}");
         assert!(d.contains("2m11s (late)") && d.contains("911285-911384ms (99ms) (late)"), "{d}");
+        assert!(d.contains("dhcpv4 offer") && d.contains("15m11s (late)"), "{d}");
         assert!(!d.contains("no auth, DHCP or RS timing observed"), "{d}");
         assert!(!d.contains("timings"), "{d}");
         let unsolicited = serde_json::json!({"assoc_ms": assoc, "ra_ms": assoc + 200});
