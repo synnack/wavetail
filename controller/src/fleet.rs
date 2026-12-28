@@ -2866,6 +2866,25 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             None,
         );
     }
+    // Per-profile tunnel mode is authoritative; when every profile bound to
+    // a VLAN agrees on one mode, publish it into vlan:<vid>.config so the
+    // controller's EVPN/FDB planning knows the data path (vxlan/gre/local).
+    let mut vlan_profile_modes: std::collections::BTreeMap<u16, Option<String>> =
+        std::collections::BTreeMap::new();
+    for profile in fleet.ssid_profiles.values() {
+        let Some(vid) = profile.vlan else { continue };
+        let mode = effective_profile_mode(fleet, profile);
+        match vlan_profile_modes.get_mut(&vid) {
+            None => {
+                vlan_profile_modes.insert(vid, Some(mode));
+            }
+            Some(slot) => {
+                if slot.as_deref() != Some(mode.as_str()) {
+                    *slot = None;
+                }
+            }
+        }
+    }
     for (vlan_name, vc) in &fleet.vlans {
         let vid = vc.vlan_id;
         if vid == 0 {
@@ -2906,7 +2925,11 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         if let Some(tagged) = vc.legacy_tagged {
             vlan_state.insert("tagged".into(), serde_json::json!(tagged));
         }
-        if let Some(mode) = &vc.tunnel_mode {
+        let vlan_mode = vlan_profile_modes
+            .get(&vid)
+            .and_then(|m| m.clone())
+            .or_else(|| vc.tunnel_mode.clone().filter(|m| !m.is_empty()));
+        if let Some(mode) = vlan_mode {
             vlan_state.insert("tunnel_mode".into(), serde_json::json!(mode));
         }
         store.set_local(
@@ -4395,6 +4418,14 @@ ap "a1" {
         assert_eq!(v100["vni"], 5000, "VNI must come from fleet.toml, not VLAN id");
         assert_eq!(v100["routed_interface"]["subnet_ipv4"], "10.0.100.0/24");
         assert_eq!(v100["routed_interface"]["dhcp"], true);
+        assert_eq!(v100["tunnel_mode"], "vxlan");
+        let v102 = store
+            .get(
+                &StateKey::UserField { client: "vlan:102".into(), field: "config".into() },
+                now,
+            )
+            .unwrap();
+        assert_eq!(v102["tunnel_mode"], "gre-raw-crypted");
 
         let gre5 = store
             .get(
