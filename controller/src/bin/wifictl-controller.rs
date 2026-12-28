@@ -50,17 +50,48 @@ fn load_config(path: &str) -> Result<Config, Box<dyn Error>> {
     Ok(toml::from_str(&text)?)
 }
 
-fn check_uplink_health() -> bool {
-    let carrier = std::fs::read_to_string("/sys/class/net/eth0/carrier")
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
-    if !carrier {
-        return false;
+/// Interface carrying the IPv4 default route, from /proc/net/route.
+fn default_route_iface_v4(route: &str) -> Option<String> {
+    for line in route.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        if cols[1] == "00000000" && cols[2] != "00000000" {
+            return Some(cols[0].to_string());
+        }
     }
+    None
+}
+
+/// Interface carrying the IPv6 default route, from /proc/net/ipv6_route.
+fn default_route_iface_v6(route: &str) -> Option<String> {
+    for line in route.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        if cols[0] == "00000000000000000000000000000000" && cols[1] == "00" {
+            return Some(cols[9].to_string());
+        }
+    }
+    None
+}
+
+fn check_uplink_health() -> bool {
     let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    if let Some(gw) = wifictl_core::ha::parse_default_gateway_v4(&v4) {
+    if let (Some(iface), Some(gw)) = (
+        default_route_iface_v4(&v4),
+        wifictl_core::ha::parse_default_gateway_v4(&v4),
+    ) {
+        let carrier = std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if !carrier {
+            return false;
+        }
         let ok = std::process::Command::new("ping")
-            .args(["-4", "-c", "1", "-W", "1", "-I", "eth0", &gw.to_string()])
+            .args(["-4", "-c", "1", "-W", "1", "-I", &iface, &gw.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -69,10 +100,19 @@ fn check_uplink_health() -> bool {
         return wifictl_core::ha::evaluate_uplink_health(carrier, true, ok);
     }
     let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
-    if let Some(gw) = wifictl_core::ha::parse_default_gateway_v6(&v6) {
+    if let (Some(iface), Some(gw)) = (
+        default_route_iface_v6(&v6),
+        wifictl_core::ha::parse_default_gateway_v6(&v6),
+    ) {
+        let carrier = std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if !carrier {
+            return false;
+        }
         let ip6 = std::net::Ipv6Addr::from(gw).to_string();
         let ok = std::process::Command::new("ping")
-            .args(["-6", "-c", "1", "-W", "1", "-I", "eth0", &ip6])
+            .args(["-6", "-c", "1", "-W", "1", "-I", &iface, &ip6])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -555,6 +595,27 @@ pub async fn graceful_shutdown_with_env(
         }
     }
     trace
+}
+
+#[cfg(test)]
+mod uplink_tests {
+    use super::*;
+
+    #[test]
+    fn default_route_iface_follows_renamed_nic() {
+        let v4 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+ens2\t00000000\t0105FF0A\t0003\t0\t0\t1002\t00000000\t0\t0\t0
+ens2\t0005FF0A\t00000000\t0001\t0\t0\t1002\t00FFFFFF\t0\t0\t0
+br100.100\t0064FF0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(default_route_iface_v4(v4).as_deref(), Some("ens2"));
+        let v6 = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000000 00000000 00000003 ens2
+20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000000 00000000 00000001 lo
+";
+        assert_eq!(default_route_iface_v6(v6).as_deref(), Some("ens2"));
+    }
 }
 
 #[cfg(test)]
