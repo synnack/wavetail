@@ -1159,6 +1159,7 @@ async function loadFloorData() {
     else $('fp-ap-select').replaceChildren(mk('option', { value: '' }, '(no APs in fleet)'));
     if (prevAp && apNames.includes(prevAp)) $('fp-ap-select').value = prevAp;
     refreshRfApOptions();
+    updateFpStepUi();
     if (currentFloor && floors.find(f=>f.floor===currentFloor)) await selectFloor(currentFloor);
     else if (floors.length) await selectFloor(floors[0].floor);
     else drawFloor();
@@ -1204,6 +1205,7 @@ async function selectFloor(id) {
     renderApInspector(fp);
     renderAreaInspector(fp);
     refreshAreaPolygonSelect();
+    updateFpStepUi();
     drawFloor(fp);
     refreshPendingBadge();
   } catch(e) { status(e.message,'bad'); }
@@ -1224,15 +1226,55 @@ async function saveFloorSettings() {
 
 let pendingImport = null;
 let fpEditMode = false;
+let fpStep = 'walls';
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
 let areaDrawMode = false, areaDraft = [], selectedAreaName = null;
 let dragMode = false, dragTarget = null; // {kind:'ap'|'vertex', ap?, area?, index?}
+function updateFpStepUi() {
+  document.querySelectorAll('.fp-step-btn').forEach(b => {
+    const active = b.dataset.fpStep === fpStep;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.fp-step-panel').forEach(p => {
+    p.classList.toggle('hidden', !fpEditMode || p.dataset.fpStep !== fpStep);
+  });
+  document.querySelectorAll('.fp-inspector').forEach(p => {
+    const show = !fpEditMode || p.dataset.fpStep === fpStep;
+    p.classList.toggle('hidden', !show);
+  });
+}
+function focusFpStep(step) {
+  if (!fpEditMode || fpStep === step) return;
+  fpStep = step;
+  const note = $('fp-mode-note');
+  if (note) note.textContent = 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points');
+  updateFpStepUi();
+  updateModeButtons();
+  updateFpHint();
+}
+function setFpStep(step) {
+  if (!fpEditMode || !['walls', 'areas', 'aps'].includes(step)) return;
+  fpStep = step;
+  measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  areaDrawMode = false; areaDraft = []; placeApMode = false; moveApMode = false;
+  probeMode = false; dragMode = false; dragTarget = null;
+  const note = $('fp-mode-note');
+  if (note) note.textContent = 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points');
+  updateFpStepUi();
+  updateModeButtons();
+  updateFpHint();
+  if (currentFloor) {
+    const fp = floors.find(f => f.floor === currentFloor);
+    if (fp) { drawFloor(fp); renderWallInspector(fp); renderApInspector(fp); renderAreaInspector(fp); }
+  }
+}
 function updateModeButtons() {
   const pb = $('fp-place-ap-btn'); if (pb) pb.textContent = placeApMode ? 'Cancel placing' : 'Place AP on plan';
   const pr = $('fp-probe-btn'); if (pr) pr.textContent = probeMode ? 'Cancel probe' : 'Probe signal at point';
   const mb = document.querySelector('[data-action="move-ap-on-plan"]'); if (mb) mb.textContent = moveApMode ? 'Cancel moving' : 'Move on plan';
-  const ab = $('fp-area-polygon-btn'); if (ab) ab.textContent = areaDrawMode ? 'Cancel drawing' : 'Draw area boundary (click points, double-click to close)';
-  const db = $('fp-drag-btn'); if (db) db.textContent = dragMode ? 'Done dragging' : 'Drag points (APs & area vertices)';
+  const ab = $('fp-area-polygon-btn'); if (ab) ab.textContent = areaDrawMode ? 'Cancel drawing' : 'Draw boundary (click points, double-click to close)';
+  const db = $('fp-drag-btn'); if (db) db.textContent = dragMode ? 'Done dragging' : 'Drag area vertices';
   const cs = $('fp-clear-sim-btn'); if (cs) cs.classList.toggle('hidden', !simData);
   const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode || moveApMode || areaDrawMode || dragMode));
 }
@@ -1245,7 +1287,11 @@ function updateFpHint(msg) {
   else if (placeApMode) $('fp-hint').textContent = 'Click the plan to place '+($('fp-ap-select').value || 'the selected AP')+'.';
   else if (moveApMode) $('fp-hint').textContent = 'Click the plan to move '+(selectedAp || 'the selected AP')+'.';
   else if (probeMode) $('fp-hint').textContent = 'Click the plan to probe predicted signal at that point.';
-  else if (fpEditMode) $('fp-hint').textContent = 'Edit mode: click a wall to edit it, or use the placement / drawing tools below.';
+  else if (fpEditMode) {
+    if (fpStep === 'walls') $('fp-hint').textContent = 'Model walls: calibrate scale, draw a wall, or click a wall on the plan to edit it.';
+    else if (fpStep === 'areas') $('fp-hint').textContent = 'Define areas: pick an area, draw or drag its boundary, then assign APs inside it.';
+    else $('fp-hint').textContent = 'Place access points: select or create an AP, then place or move it on the plan.';
+  }
   else $('fp-hint').textContent = 'Read-only view. Click a wall to inspect it; click Edit floorplan to modify.';
 }
 function toggleDrag() {
@@ -1267,10 +1313,17 @@ async function clearSimulation() {
 }
 function toggleFloorEdit() {
   fpEditMode = !fpEditMode;
-  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; moveApMode = false; areaDrawMode = false; areaDraft = []; dragMode = false; dragTarget = null; }
+  if (!fpEditMode) {
+    measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+    placeApMode = false; probeMode = false; moveApMode = false;
+    areaDrawMode = false; areaDraft = []; dragMode = false; dragTarget = null;
+  } else {
+    fpStep = 'walls';
+  }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
-  $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
+  $('fp-mode-note').textContent = fpEditMode ? 'Editing · ' + (fpStep === 'walls' ? 'Model walls' : fpStep === 'areas' ? 'Define areas' : 'Place access points') : 'Read-only view';
+  updateFpStepUi();
   updateModeButtons();
   updateFpHint();
   if (currentFloor) selectFloor(currentFloor); else drawFloor();
@@ -2403,8 +2456,11 @@ $('fp-canvas').addEventListener('click', ev => {
   if (hitAp) {
     selectedAp = hitAp.ap;
     selectedWallId = null;
+    selectedAreaName = null;
+    focusFpStep('aps');
     renderApInspector(fp);
     renderWallInspector(fp);
+    renderAreaInspector(fp);
     drawFloor(fp);
     status('AP ' + hitAp.ap + ' selected');
     return;
@@ -2413,8 +2469,11 @@ $('fp-canvas').addEventListener('click', ev => {
   if (hit) {
     selectedWallId = hit.id;
     selectedAp = null;
+    selectedAreaName = null;
+    focusFpStep('walls');
     renderWallInspector(fp);
     renderApInspector(fp);
+    renderAreaInspector(fp);
     drawFloor(fp);
     status('wall ' + hit.id + ' selected');
     return;
@@ -2422,7 +2481,12 @@ $('fp-canvas').addEventListener('click', ev => {
   const hitArea = areaAtCanvasPoint(fp, px, py, t);
   if (hitArea) {
     selectedAreaName = hitArea.area;
+    selectedWallId = null;
+    selectedAp = null;
+    focusFpStep('areas');
     renderAreaInspector(fp);
+    renderWallInspector(fp);
+    renderApInspector(fp);
     drawFloor(fp);
     status('area ' + hitArea.area + ' selected');
     return;
@@ -2777,6 +2841,7 @@ document.addEventListener('click', ev => {
     case 'clients-refresh': loadClientsView(); break;
     case 'open-sta': renderSta(activeSta); break;
     case 'toggle-floor-edit': toggleFloorEdit(); break;
+    case 'fp-step': setFpStep(el.dataset.fpStep); break;
     case 'save-floor': saveFloor(); break;
     case 'import-floor': importFloor(); break;
     case 'apply-import': applyImport(); break;

@@ -648,6 +648,12 @@ mod tests {
             "ui.html missing clear-simulation control");
         assert!(html.contains("id=\"fp-drag-btn\"") && html.contains("toggle-drag"),
             "ui.html missing drag-points control");
+        assert!(html.contains("data-fp-step=\"walls\"") && html.contains("Model walls")
+            && html.contains("data-fp-step=\"areas\"") && html.contains("Define areas")
+            && html.contains("data-fp-step=\"aps\"") && html.contains("Place access points"),
+            "floorplan edit mode must be split into Model walls / Define areas / Place access points");
+        assert!(js.contains("function setFpStep(") && js.contains("function updateFpStepUi(")
+            && js.contains("focusFpStep("), "floorplan step switching behavior missing");
         for marker in ["toggleDrag", "clearSimulation", "dragTarget", "mousedown"] {
             assert!(js.contains(marker), "ui.js missing drag/clear-sim behavior: {marker}");
         }

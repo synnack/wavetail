@@ -125,3 +125,16 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 #fp-canvas { width:100%; height:auto; cursor:default; }
 #fp-canvas.fp-crosshair { cursor:crosshair; }
 .fp-wall-controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+
+/* Floorplan editor: three-step workflow (walls / areas / APs). */
+.fp-step-nav { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--line); }
+.fp-step-btn { flex:1 1 110px; text-align:center; background:#f8fafc; font-weight:600; }
+.fp-step-btn.active { background:var(--soft); color:var(--accent); border-color:#b9d4f2; }
+.fp-step-panel h3 { font-size:13px; margin:0 0 6px; color:#102a43; }
+.fp-step-panel .fp-section { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+.fp-step-panel .fp-section h3:not(:first-child) { margin-top:12px; }
+.fp-inspectors { display:grid; grid-template-columns:1fr; gap:8px; margin-top:10px; }
+.fp-inspector { margin-bottom:0; }
+.fp-coverage { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
+.fp-coverage > summary { cursor:pointer; color:var(--accent); font-weight:600; }
+.fp-coverage[open] > summary { margin-bottom:8px; }
