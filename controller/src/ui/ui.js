@@ -2752,7 +2752,7 @@ function showPendingDiff(diff) {
   });
   document.querySelectorAll('[data-commit-controls]').forEach(el => el.classList.toggle('hidden', !d));
   document.querySelectorAll('[data-commit-controls-global]').forEach(el => el.classList.toggle('hidden', !d));
-  document.querySelectorAll('[data-action="commit-candidate"]').forEach(el => { el.disabled = !d; });
+  document.querySelectorAll('[data-action="commit-candidate"], [data-action="discard-candidate"]').forEach(el => { el.disabled = !d; });
 }
 function openPendingPanel() {
   const el = $('pending-panel');
@@ -2769,6 +2769,17 @@ async function reviewCommit() {
     showPendingDiff(r.diff || '');
     refreshPendingBadge(true);
     status('pending changes loaded');
+  } catch(e) { status(e.message,'bad'); }
+}
+async function discardCandidate() {
+  if (!window.confirm('Discard all pending configuration changes?')) return;
+  try {
+    await api('/v1/ui/config/discard', {method:'POST', body:JSON.stringify({})});
+    showPendingDiff('');
+    closePendingPanel();
+    document.querySelectorAll('[data-commit-comment]').forEach(el => { el.value = ''; });
+    status('candidate discarded');
+    refreshPendingBadge(true);
   } catch(e) { status(e.message,'bad'); }
 }
 async function commitCandidate() {
@@ -3021,6 +3032,7 @@ document.addEventListener('click', ev => {
     case 'review-commit': reviewCommit(); break;
     case 'open-pending-panel': openPendingPanel(); break;
     case 'close-pending-panel': closePendingPanel(); break;
+    case 'discard-candidate': discardCandidate(); break;
     case 'commit-candidate': commitCandidate(); break;
   }
 });

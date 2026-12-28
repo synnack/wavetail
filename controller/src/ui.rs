@@ -191,11 +191,14 @@ impl<'a> UiBackend<'a> {
             }
         }
     }
-    async fn discard(&self) {
+    async fn discard(&self) -> Result<(), String> {
         match self {
-            UiBackend::Local { config, .. } => config.discard(),
+            UiBackend::Local { config, .. } => {
+                config.discard();
+                Ok(())
+            }
             UiBackend::Remote { client, .. } => {
-                let _ = client.json("POST", "/v1/config/discard", Some(&serde_json::json!({}))).await;
+                client.json("POST", "/v1/config/discard", Some(&serde_json::json!({}))).await.map(|_| ())
             }
         }
     }
@@ -828,7 +831,7 @@ async fn apply_plan_to_candidate(backend: &UiBackend<'_>, plan: &rf::RfPlan, red
         if let Some(prev) = previous {
             let _ = backend.load_override(&prev).await;
         } else {
-            backend.discard().await;
+            let _ = backend.discard().await;
         }
     }
     result
@@ -1914,6 +1917,10 @@ async fn route_ui_mode(
                 Err(e) => err_resp("400 Bad Request", e),
             }
         }
+        ("POST", ["config", "discard"]) => match backend.discard().await {
+            Ok(()) => json_resp("200 OK", &serde_json::json!({"status": "discarded"})),
+            Err(e) => err_resp("400 Bad Request", e),
+        },
         ("POST", ["config", "commit"]) => {
             #[derive(Deserialize)]
             struct CommitReq { #[serde(default)] confirm: bool, #[serde(default)] comment: Option<String>, #[serde(default)] actor: Option<String> }
@@ -2624,6 +2631,28 @@ ap "ap1" {
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", "/v1/ui/config/commit", br#"{"confirm":true,"comment":"edited RF plan"}"#).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         assert!(mgr.active_text().unwrap().contains("channel 40"));
+    }
+
+    #[tokio::test]
+    async fn ui_discard_route_clears_pending_candidate() {
+        let (mgr, _dir) = manager("discard");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let resp = route_ui(
+            &backend,
+            "POST",
+            "/v1/ui/config/set",
+            br#"{"path":"ssid-profile.p.ssid","value":"pending"}"#,
+        ).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let diff = json(&route_ui(&backend, "GET", "/v1/ui/config/diff", b"").await);
+        assert!(diff["diff"].as_str().unwrap_or("").contains("pending"), "{diff}");
+        let resp = route_ui(&backend, "POST", "/v1/ui/config/discard", b"{}").await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        assert_eq!(json(&resp)["status"], "discarded");
+        assert!(mgr.candidate_text().is_none(), "discard must clear the candidate");
+        let diff = json(&route_ui(&backend, "GET", "/v1/ui/config/diff", b"").await);
+        assert_eq!(diff["diff"], "");
     }
 
     #[tokio::test]
