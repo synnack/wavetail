@@ -1817,62 +1817,88 @@ static char *read_http_body(SSL *ssl, int *reuse_ok)
 	return resp_body;
 }
 
+static bool https_parse_url(const char *url, char host[256], char port[16],
+			    char hostport[256])
+{
+	if (strncmp(url, "https://", 8) != 0)
+		return false;
+	const char *p = url + 8;
+	const char *slash = strchr(p, '/');
+	if (slash) {
+		size_t n = (size_t)(slash - p);
+		if (n >= 256) return false;
+		memcpy(hostport, p, n);
+		hostport[n] = 0;
+	} else {
+		snprintf(hostport, 256, "%s", p);
+	}
+	snprintf(port, 16, "443");
+	if (hostport[0] == '[') {
+		char *end = strchr(hostport, ']');
+		if (!end) return false;
+		size_t n = (size_t)(end - (hostport + 1));
+		if (n >= 256) return false;
+		memcpy(host, hostport + 1, n);
+		host[n] = 0;
+		if (end[1] == ':')
+			snprintf(port, 16, "%s", end + 2);
+		else if (end[1] != 0)
+			return false;
+	} else {
+		snprintf(host, 256, "%s", hostport);
+		char *colon = strrchr(host, ':');
+		if (colon) {
+			snprintf(port, 16, "%s", colon + 1);
+			*colon = 0;
+		}
+	}
+	return true;
+}
+
+static int pool_acquire(const char *url, const char *host, const char *port,
+			const char *cert, const char *key, const char *ca)
+{
+	int idx = pool_find(url);
+	if (idx >= 0 && !g_pool[idx].ssl) idx = -1;
+	if (idx < 0) {
+		idx = pool_slot();
+		struct pooled_conn *npc = &g_pool[idx];
+		pool_close(idx);
+		npc->ctx = make_client_ctx(ca, cert, key);
+		if (!npc->ctx) return -1;
+		npc->fd = tcp_connect_bounded(host, port);
+		if (npc->fd < 0) { pool_close(idx); return -1; }
+		npc->ssl = tls_client_setup(npc->ctx, npc->fd, host);
+		if (!npc->ssl) { pool_close(idx); return -1; }
+		snprintf(npc->url, sizeof(npc->url), "%s", url);
+	}
+	return idx;
+}
+
+/* Establish/pool the TLS connection before sampling event send time. */
+static bool https_preconnect(const char *url, const char *cert, const char *key,
+			     const char *ca)
+{
+	char host[256], port[16], hostport[256];
+	if (!https_parse_url(url, host, port, hostport))
+		return false;
+	return pool_acquire(url, host, port, cert, key, ca) >= 0;
+}
+
 static char *https_request(const char *url, const char *method, const char *path,
 			   const char *req_body, size_t body_len,
 			   const char *cert, const char *key, const char *ca, size_t *out_len)
 {
-	if (strncmp(url, "https://", 8) != 0)
+	char host[256], port[16], hostport[256];
+	if (!https_parse_url(url, host, port, hostport))
 		return NULL;
-	const char *p = url + 8;
-	const char *slash = strchr(p, '/');
-	char hostport[256];
-	if (slash) {
-		size_t n = (size_t)(slash - p);
-		if (n >= sizeof(hostport)) return NULL;
-		memcpy(hostport, p, n);
-		hostport[n] = 0;
-	} else {
-		snprintf(hostport, sizeof(hostport), "%s", p);
-	}
-	char host[256], port[16] = "443";
-	if (hostport[0] == '[') {
-		char *end = strchr(hostport, ']');
-		if (!end) return NULL;
-		size_t n = (size_t)(end - (hostport + 1));
-		if (n >= sizeof(host)) return NULL;
-		memcpy(host, hostport + 1, n);
-		host[n] = 0;
-		if (end[1] == ':')
-			snprintf(port, sizeof(port), "%s", end + 2);
-		else if (end[1] != 0)
-			return NULL;
-	} else {
-		snprintf(host, sizeof(host), "%s", hostport);
-		char *colon = strrchr(host, ':');
-		if (colon) {
-			snprintf(port, sizeof(port), "%s", colon + 1);
-			*colon = 0;
-		}
-	}
 	/* Two attempts: reuse the pooled connection; on any failure rebuild
 	 * it once and retry. Preserves old behavior for unreachable
 	 * controllers (bounded work, then fail) while never losing a request
 	 * to a stale pooled connection. */
 	for (int attempt = 0; attempt < 2; attempt++) {
-		int idx = pool_find(url);
-		if (idx >= 0 && !g_pool[idx].ssl) idx = -1;
-		if (idx < 0) {
-			idx = pool_slot();
-			struct pooled_conn *npc = &g_pool[idx];
-			pool_close(idx);
-			npc->ctx = make_client_ctx(ca, cert, key);
-			if (!npc->ctx) return NULL;
-			npc->fd = tcp_connect_bounded(host, port);
-			if (npc->fd < 0) { pool_close(idx); return NULL; }
-			npc->ssl = tls_client_setup(npc->ctx, npc->fd, host);
-			if (!npc->ssl) { pool_close(idx); return NULL; }
-			snprintf(npc->url, sizeof(npc->url), "%s", url);
-		}
+		int idx = pool_acquire(url, host, port, cert, key, ca);
+		if (idx < 0) return NULL;
 		struct pooled_conn *pc = &g_pool[idx];
 		char req[1024];
 		int rlen = snprintf(req, sizeof(req),
@@ -2906,6 +2932,8 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		snprintf(authorized_field, sizeof(authorized_field),
 			 ",\"authorized_mono_ms\":%llu", (unsigned long long)authorized_ms);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
+		/* Establish the pooled TLS connection before sampling send time. */
+		(void)https_preconnect(g_cfg.controllers[i], g_cfg.cert, g_cfg.key, g_cfg.ca);
 		/* Include time spent trying an unavailable controller. */
 		char assoc_field[160] = "", body[700];
 		if (assoc_ms)
