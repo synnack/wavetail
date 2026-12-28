@@ -523,6 +523,55 @@ fn parse_static_tunnel_fdb(text: &str) -> Vec<FdbKey> {
     out
 }
 
+/// Parse remote-VTEP FDB entries (any flags, including FRR's extern_learn
+/// entries) for tunnel devices: (mac, dev, dst).
+fn parse_tunnel_dst_fdb(text: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 5 || !is_valid_mac(toks[0]) {
+            continue;
+        }
+        let Some(dev) = toks.iter().position(|t| *t == "dev").and_then(|i| toks.get(i + 1)) else { continue };
+        if !dev.starts_with("vxlan") {
+            continue;
+        }
+        let Some(dst) = toks.iter().position(|t| *t == "dst").and_then(|i| toks.get(i + 1)) else { continue };
+        out.push((toks[0].to_ascii_lowercase(), dev.to_string(), dst.to_string()));
+    }
+    out
+}
+
+/// For locally attached VXLAN clients, remove remote-VTEP entries that point
+/// somewhere other than the owning AP (e.g. a stale FRR/EVPN entry pointing
+/// at the peer controller after a role or failover change). Entries for
+/// clients owned by the peer are left untouched.
+fn stale_dst_delete_commands(
+    existing: &[(String, String, String)],
+    desired: &[FdbKey],
+) -> Vec<String> {
+    let local: HashSet<(String, String)> = desired
+        .iter()
+        .filter(|k| k.self_entry && k.dst.is_some())
+        .map(|k| (k.mac.clone(), k.dev.clone()))
+        .collect();
+    let wanted: HashSet<(String, String, String)> = desired
+        .iter()
+        .filter(|k| k.self_entry)
+        .filter_map(|k| k.dst.as_ref().map(|d| (k.mac.clone(), k.dev.clone(), d.clone())))
+        .collect();
+    let mut out = Vec::new();
+    for (mac, dev, dst) in existing {
+        let key = (mac.clone(), dev.clone(), dst.clone());
+        if local.contains(&(mac.clone(), dev.clone())) && !wanted.contains(&key) {
+            out.push(format!("fdb del {mac} dev {dev} dst {dst} self"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn stale_fdb_delete_commands(existing: &[FdbKey], desired: &[FdbKey]) -> Vec<String> {
     let wanted: HashSet<&FdbKey> = desired.iter().collect();
     let mut out = Vec::new();
@@ -682,6 +731,7 @@ pub fn sync(store: &StateStore, local_controller: &str) -> usize {
     let fdb_out = output(&["bridge", "fdb", "show"]);
     let wired = parse_wired_macs(&fdb_out);
     let existing_static_fdb = parse_static_tunnel_fdb(&fdb_out);
+    let existing_dst_fdb = parse_tunnel_dst_fdb(&fdb_out);
     let plan = plan_from_store(store, local_controller, now, &wired);
     let desired_neigh = desired_neigh_keys(&plan.routes);
     let known_client_macs: HashSet<String> = plan
@@ -706,6 +756,7 @@ pub fn sync(store: &StateStore, local_controller: &str) -> usize {
             }
         }
     }
+    bridge_cmds.extend(stale_dst_delete_commands(&existing_dst_fdb, &desired_fdb));
     bridge_cmds.extend(stale_fdb_delete_commands(&existing_static_fdb, &desired_fdb));
     bridge_cmds.extend(fdb_replace_commands(&desired_fdb));
 
@@ -990,6 +1041,24 @@ mod tests {
             &"fdb del 02:00:00:00:00:02 dev gre-43-101 vlan 101 master".to_string()
         ), "{dels:?}");
         assert_eq!(dels.len(), 2, "{dels:?}");
+    }
+
+    #[test]
+    fn stale_remote_dst_fdb_for_local_client_is_replaced() {
+        let fdb = "\
+02:00:00:00:00:01 dev vxlan100 vlan 100 extern_learn master br100
+02:00:00:00:00:01 dev vxlan100 dst 10.0.0.45 self extern_learn
+02:00:00:00:00:01 dev vxlan100 dst 10.0.0.43 self static
+02:00:00:00:00:02 dev vxlan100 dst 10.0.0.45 self extern_learn
+";
+        let existing = parse_tunnel_dst_fdb(fdb);
+        assert_eq!(existing.len(), 3, "{existing:?}");
+        let desired = tunnel_fdb_keys(&route_for(Some(100), Some("vxlan"), Some("10.0.0.43")));
+        let dels = stale_dst_delete_commands(&existing, &desired);
+        assert_eq!(
+            dels,
+            vec!["fdb del 02:00:00:00:00:01 dev vxlan100 dst 10.0.0.45 self".to_string()]
+        );
     }
 
     #[test]
