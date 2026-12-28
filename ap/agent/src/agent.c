@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <errno.h>
+#include <grp.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/wait.h>
@@ -1930,6 +1931,18 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 		snprintf(out_path, out_cap, "%s", path);
 	unlink(tmp);
 	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		/* hostapd runs as the unprivileged 'network' user; its
+		 * wpa_psk_file/sae_password_file must be group-readable or
+		 * hostapd silently falls back to the shared passphrase. */
+		struct group *gr = getgrnam("network");
+		if (gr) {
+			(void)fchown(fd, 0, gr->gr_gid);
+			(void)fchmod(fd, 0640);
+		} else {
+			(void)fchmod(fd, 0644);
+		}
+	}
 	FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
 	if (fd >= 0 && !f)
 		close(fd);

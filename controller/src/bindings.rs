@@ -1602,6 +1602,8 @@ fn private_psk_agent_hostapd_and_controller_contract() {
         "psk_name",
         "O_EXCL",
         "00:00:00:00:00:00",
+        "getgrnam(\"network\")",
+        "fchmod(fd, 0640)",
     ] {
         assert!(agent.contains(marker), "agent private PSK wiring missing: {marker}");
     }
