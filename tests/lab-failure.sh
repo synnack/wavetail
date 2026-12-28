@@ -46,28 +46,59 @@ for _ in $(seq 1 15); do
 done
 [ "$caught_up" -eq 1 ] && pass "FreeRADIUS spool catches up after Vector restart" || fail "FreeRADIUS spool did not catch up"
 
-# --- Test 3: controller restart preserves keys
+# --- Test 3: controller restart preserves keys and completes rejoin in <=30s
 key_client="failover-$(date +%s)"
 run "$CTL0" "/usr/local/bin/wifictlctl set-field '$key_client' test_key '\"preserved\"'" >/dev/null
 sleep 2
+rejoin_start="$(date +%s)"
 run "$CTL0" 'systemctl restart wifictl-controller' >/dev/null 2>&1
-sleep 4
-val="$(run "$CTL0" "/usr/local/bin/wifictlctl get-field '$key_client' test_key" || true)"
-if echo "$val" | grep -q '"preserved"'; then
-  pass "controller restart preserves state keys"
+rejoin_ok=0
+val=""
+for _ in $(seq 1 30); do
+  val="$(run "$CTL0" "/usr/local/bin/wifictlctl get-field '$key_client' test_key" || true)"
+  if echo "$val" | grep -q '"preserved"'; then rejoin_ok=1; break; fi
+  sleep 1
+done
+rejoin_elapsed=$(( $(date +%s) - rejoin_start ))
+if [ "$rejoin_ok" -eq 1 ] && [ "$rejoin_elapsed" -le 30 ]; then
+  pass "controller restart preserves state keys (rejoin ${rejoin_elapsed}s <= 30s)"
 else
-  fail "controller restart lost state keys: $val"
+  fail "controller restart lost state keys or exceeded 30s rejoin: ${rejoin_elapsed}s $val"
 fi
 
 # --- Test 4: peer state survives controller0 restart
-# The peer client reconnects asynchronously; poll rather than a single read.
 peer_ok=0
+peer_val=""
 for _ in $(seq 1 30); do
-  sleep 1
   peer_val="$(run "$CTL1" "/usr/local/bin/wifictlctl get-field '$key_client' test_key" || true)"
   if echo "$peer_val" | grep -q '"preserved"'; then peer_ok=1; break; fi
+  sleep 1
 done
-[ "$peer_ok" -eq 1 ] && pass "peer controller still has state after controller0 restart" || fail "peer controller lost state after controller0 restart"
+[ "$peer_ok" -eq 1 ] && pass "peer controller still has state after controller0 restart" || fail "peer controller lost state after controller0 restart: $peer_val"
+
+# --- Test 5: a restarted controller must rejoin the peer and resync in <=30s
+# controller0 is down while controller1 receives a key, so controller0's local
+# ClickHouse cannot have it; only peer snapshot rejoin can restore it.
+peer_key="peer-rejoin-$(date +%s)"
+run "$CTL0" 'systemctl stop wifictl-controller' >/dev/null 2>&1
+run "$CTL1" "/usr/local/bin/wifictlctl set-field '$peer_key' test_key '\"from-peer\"'" >/dev/null
+sleep 1
+rejoin_start="$(date +%s)"
+run "$CTL0" 'systemctl start wifictl-controller' >/dev/null 2>&1
+peer_rejoin_ok=0
+peer_rejoin_val=""
+for _ in $(seq 1 30); do
+  peer_rejoin_val="$(run "$CTL0" "/usr/local/bin/wifictlctl get-field '$peer_key' test_key" || true)"
+  if echo "$peer_rejoin_val" | grep -q '"from-peer"'; then peer_rejoin_ok=1; break; fi
+  sleep 1
+done
+peer_rejoin_elapsed=$(( $(date +%s) - rejoin_start ))
+if [ "$peer_rejoin_ok" -eq 1 ] && [ "$peer_rejoin_elapsed" -le 30 ]; then
+  pass "restarted controller rejoins peer state within 30s (took ${peer_rejoin_elapsed}s)"
+else
+  fail "restarted controller did not rejoin peer state within 30s (${peer_rejoin_elapsed}s): $peer_rejoin_val"
+  run "$CTL0" 'systemctl start wifictl-controller' >/dev/null 2>&1 || true
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "ALL FAILURE-INJECTION TESTS PASSED"; else echo "$fails FAILURE-INJECTION TEST(S) FAILED"; exit 1; fi

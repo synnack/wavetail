@@ -640,6 +640,106 @@ mod tests {
         env::remove_var("WIFICTL_FAKE_NTP_SYNCED");
     }
 
+    #[tokio::test]
+    async fn peer_rejoin_completes_within_30_seconds_after_restart() {
+        let tmp = tempfile_dir();
+        let (ca, cert, key) = test_certs(&tmp);
+        let joined = Arc::new(AtomicBool::new(true));
+        let survivor = Arc::new(StateStore::new("controller0"));
+        let seed = StateKey::UserField {
+            client: "02:00:00:00:00:21".into(),
+            field: "tk".into(),
+        };
+        survivor.set_local(seed.clone(), serde_json::json!({"tk": "survivor"}), None);
+        let _ = survivor.drain_pending(100); // only the snapshot can deliver this
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let server_cfg = server_config(&cert, &key, &ca).unwrap();
+        let srv_store = survivor.clone();
+        let srv_joined = joined.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_peer_server(addr, server_cfg.into(), srv_store, srv_joined).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // First controller instance connects and receives the survivor snapshot.
+        let first = Arc::new(StateStore::new("controller1"));
+        let first_store = first.clone();
+        let first_joined = joined.clone();
+        let peer_addr = addr.to_string();
+        let first_name = "localhost".to_string();
+        let first_connector = client_config(&cert, &key, &ca).unwrap();
+        let first_client = tokio::spawn(async move {
+            let _ = run_peer_client(
+                &peer_addr,
+                &first_name,
+                first_connector.into(),
+                first_store,
+                first_joined,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if first.get(&seed, crate::now_ms()).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial peer sync must complete within 30s");
+        first_client.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // State changes while the restarted controller is down. Its own
+        // ClickHouse has never seen this key, so only peer rejoin can supply it.
+        let rejoin_key = StateKey::UserField {
+            client: "02:00:00:00:00:22".into(),
+            field: "ap".into(),
+        };
+        survivor.set_local(rejoin_key.clone(), serde_json::json!("u6plus-01"), None);
+        let _ = survivor.drain_pending(100);
+        let restarted = Arc::new(StateStore::new("controller1"));
+        let restarted_store = restarted.clone();
+        let restarted_joined = joined.clone();
+        let peer_addr2 = addr.to_string();
+        let restarted_name = "localhost".to_string();
+        let restarted_connector = client_config(&cert, &key, &ca).unwrap();
+        let started = std::time::Instant::now();
+        let restarted_client = tokio::spawn(async move {
+            let _ = run_peer_client(
+                &peer_addr2,
+                &restarted_name,
+                restarted_connector.into(),
+                restarted_store,
+                restarted_joined,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if restarted.get(&rejoin_key, crate::now_ms())
+                    == Some(serde_json::json!("u6plus-01"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restarted controller must rejoin and resync within 30s");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "loopback peer rejoin should be far faster than 30s, took {elapsed:?}"
+        );
+        restarted_client.abort();
+        server.abort();
+    }
+
     async fn run_peer_client_inner(
         addr: SocketAddr,
         name: String,
