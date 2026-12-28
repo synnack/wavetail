@@ -603,6 +603,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
             "BFD failover sticky stability/upstream health gating missing");
     assert!(src.contains("apply_controller_uplinks") && src.contains("controller_uplinks"),
             "AP must consume controller uplink health map from desired state");
+    assert!(src.contains("bfd_force_rebalance();\n\tpthread_mutex_unlock(&g_bfd_lock);\n\tif (teardown_first)"),
+            "every tunnel reconcile must reapply BFD/uplink health to l2tun peer active bits");
     assert!(src.contains("IPV6_V6ONLY"), "dual-stack BFD v6 socket must be v6only");
     assert!(src.contains("IPV6_UNICAST_HOPS"), "IPv6 BFD hop limit missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");

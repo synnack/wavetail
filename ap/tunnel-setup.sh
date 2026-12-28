@@ -492,14 +492,41 @@ neigh_mac() {
 # Configure a lean L2 fast-path tunnel netdev.  peer0 is the active
 # controller; peer1 is configured as standby (set active=1 for L2-hash
 # active/active dual-tunnel operation).
+l2tun_peer_value() {
+    local line="$1" key="$2" tok
+    for tok in $line; do
+        case "$tok" in
+            "$key="*) printf '%s\n' "${tok#"$key"=}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 l2tun_peer_matches() {
-    local path="$1" expected="$2" old old_n exp_n
+    local path="$1" expected="$2" old exp_mode old_mode exp_dst old_dst
     [ -r "$path" ] || return 1
     old=$(cat "$path" 2>/dev/null) || return 1
-    [ "$old" = "$expected" ] && return 0
-    old_n=$(printf '%s\n' "$old" | sed 's/ active=[01]//')
-    exp_n=$(printf '%s\n' "$expected" | sed 's/ active=[01]//')
-    [ "$old_n" = "$exp_n" ]
+    # sysfs shows the live peer as "active=.. mode=.. ipver=.. key=.. vni=.. dstip=..",
+    # while the input line also carries srcmac/dstmac/srcip. Compare the
+    # canonical fields so an unchanged peer (and its live BFD active bit) is
+    # never rewritten on periodic tunnel reassert.
+    exp_mode=$(l2tun_peer_value "$expected" mode) || return 1
+    exp_dst=$(l2tun_peer_value "$expected" dstip) || return 1
+    old_mode=$(l2tun_peer_value "$old" mode) || return 1
+    old_dst=$(l2tun_peer_value "$old" dstip) || return 1
+    [ "$old_mode" = "$exp_mode" ] || return 1
+    [ "$old_dst" = "$exp_dst" ] || return 1
+    case "$exp_mode" in
+        vxlan)
+            [ "$(l2tun_peer_value "$old" vni)" = "$(l2tun_peer_value "$expected" vni)" ]
+            ;;
+        gre)
+            [ "$(l2tun_peer_value "$old" key)" = "$(l2tun_peer_value "$expected" key)" ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 l2tun_dev() {

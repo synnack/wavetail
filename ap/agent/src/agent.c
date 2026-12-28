@@ -2953,10 +2953,13 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 
 	if (mode != g_active_tunnel_mode)
 		snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
+	// Re-apply BFD/uplink health to the l2tun peer active bits after every
+	// tunnel reconcile: a config rewrite resets the peers to their script
+	// defaults, while the BFD session state only rewrites on transitions.
+	pthread_mutex_lock(&g_bfd_lock);
+	bfd_force_rebalance();
+	pthread_mutex_unlock(&g_bfd_lock);
 	if (teardown_first) {
-		pthread_mutex_lock(&g_bfd_lock);
-		bfd_force_rebalance();
-		pthread_mutex_unlock(&g_bfd_lock);
 		fprintf(stderr, "tunnel mode set to %s\n", mode);
 		// BSS/tunnel devices now exist: refresh fw4's flowtable device list,
 		// then flush cached flows so traffic re-learns through the new devices.

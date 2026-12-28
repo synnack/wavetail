@@ -7,7 +7,18 @@ trap 'rm -rf "$tmp"' EXIT
 sed -n '/^ipsec_config() {/,/^}/p' ap/tunnel-setup.sh > "$tmp/render"
 sed -n '/^install_ipsec_certs() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
 sed -n '/^raw_chunk_size() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
+sed -n '/^l2tun_peer_value() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
+sed -n '/^l2tun_peer_matches() {/,/^}/p' ap/tunnel-setup.sh >> "$tmp/render"
 . "$tmp/render"
+# Live sysfs show output (with ipver/key/vni/dstip) must match the input
+# peer spec so periodic reassert does not rewrite the peer and reset its
+# BFD active bit.
+printf '%s\n' 'active=0 mode=vxlan ipver=4 key=0 vni=10100 dstip=10.255.5.44' > "$tmp/peer"
+l2tun_peer_matches "$tmp/peer" 'mode=vxlan active=1 srcmac=02:00:00:00:00:01 dstmac=02:00:00:00:00:02 srcip=10.255.5.43 dstip=10.255.5.44 vni=10100'
+if l2tun_peer_matches "$tmp/peer" 'mode=vxlan active=1 srcmac=02:00:00:00:00:01 dstmac=02:00:00:00:00:02 srcip=10.255.5.43 dstip=10.255.5.45 vni=10100'; then exit 1; fi
+printf '%s\n' 'active=1 mode=gre ipver=4 key=101 vni=0 dstip=10.255.5.44' > "$tmp/peer"
+l2tun_peer_matches "$tmp/peer" 'mode=gre active=0 srcmac=02:00:00:00:00:01 dstmac=02:00:00:00:00:02 srcip=10.255.5.43 dstip=10.255.5.44 key=101'
+if l2tun_peer_matches "$tmp/peer" 'mode=gre active=0 srcmac=02:00:00:00:00:01 dstmac=02:00:00:00:00:02 srcip=10.255.5.43 dstip=10.255.5.44 key=102'; then exit 1; fi
 secrets=$tmp/secrets
 PROTECTION=none
 [ "$(raw_chunk_size 192.0.2.1 1492)" = 1440 ]
