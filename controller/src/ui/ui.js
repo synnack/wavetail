@@ -690,39 +690,37 @@ async function loadMdnsInventory() {
 }
 
 // Whitelist (or unwhitelist) one observed mDNS device. The entry lands in
-// the candidate fleet config (mdns-devices block) with the device's observed
-// area as its lookup area and every service it announced as allowed — the
-// same staged-candidate review/commit flow as every other mutation. The
-// observed area is required: the lookup-area list must be non-empty and
-// areas must exist, so devices observed outside any declared area cannot be
-// whitelisted until that area exists.
+// the candidate fleet config (mdns-devices block). The whitelist semantics
+// are "where may clients look this device up" — NOT where the device is:
+// a wired printer is seen on some VLAN but must be reachable from every
+// area whose clients need it. So whitelisting grants ALL declared areas by
+// default; restricting an entry is a follow-up edit (CLI or a future
+// per-row area picker). Unwhitelisting deletes the whole device entry.
 async function mdnsToggleApprove(el) {
   const mac = el.dataset.mac;
   const name = el.dataset.name;
   const approved = el.dataset.approved === '1';
   const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
-  const area = dev && dev.area && areas.some(a => a.name === dev.area) ? dev.area : null;
-  if (!approved && !area) {
-    status('device is not in a declared area — create the area first', 'bad');
+  if (!areas.length) {
+    status('no areas declared — create an area first', 'bad');
     return;
   }
   try {
     if (approved) {
-      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name, value: ''})});
-      // Re-assert mac/areas/services so the entry is complete.
-      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
-      if (area) {
-        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: area})});
-      }
-      for (const s of (dev.services || [])) {
-        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
-      }
-      status('whitelisted ' + mac + ' (candidate)');
-    } else {
       await api('/v1/ui/config/delete', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name})});
       status('removed ' + mac + ' from whitelist (candidate)');
+    } else {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
+      for (const a of areas) {
+        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a.name})});
+      }
+      for (const s of (dev ? dev.services : [])) {
+        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
+      }
+      status('whitelisted ' + mac + ' in all areas (candidate)');
     }
     await refreshPendingBadge();
+    await loadMdnsInventory();
   } catch(e) { status(e.message, 'bad'); }
 }
 
@@ -752,15 +750,17 @@ function drawMdnsInventory(d) {
       'data-mac': dev.mac,
       'data-name': dev.name || mdnsDeviceName(dev),
       'data-approved': approved ? '1' : '0',
+      title: approved ? 'Remove the whitelist entry' : 'Whitelist: lookups allowed in ALL declared areas (restrict via CLI)',
     }, approved ? 'Remove' : 'Whitelist');
+    const lookup = (dev.lookup_areas || []).join(', ') || '-';
     return [
-      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, toggle,
+      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, lookup, toggle,
       mdnsServiceList(dev).join(', ') || '-',
       dev.last_seen_ms ? new Date(dev.last_seen_ms).toISOString() : '-',
     ];
   });
   table($('mdns-table'),
-    ['MAC','IP','VLAN','Area','Whitelist','Action','Services','Last seen'],
+    ['MAC','IP','VLAN','Seen at','Whitelist','Lookup areas','Action','Services','Last seen'],
     rows,
     null,
     { sortable: true, defaultSort: 0, maxRows: ROW_CAP });
