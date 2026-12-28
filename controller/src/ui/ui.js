@@ -143,7 +143,7 @@ async function logout() {
   currentUser = null; csrfToken = '';
   showLogin('Signed out');
 }
-const TABS = ['overview','clients','floorplan','rf','ap'];
+const TABS = ['overview','clients','mdns','floorplan','rf','ap'];
 function currentHashFloor() {
   const segs = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   return segs[0] === 'floorplan' && segs[1] ? decodeURIComponent(segs[1]) : null;
@@ -179,6 +179,7 @@ async function applyRoute() {
   if (tab === 'clients') $('sta-detail').classList.add('hidden');
   if (tab === 'overview') loadOverview();
   else if (tab === 'clients') initClientsTab();
+  else if (tab === 'mdns') loadMdnsInventory();
   else if (tab === 'floorplan' || tab === 'rf') loadFloorData();
 }
 window.addEventListener('hashchange', applyRoute);
@@ -667,7 +668,6 @@ let clientsTotal = {};   // mode -> total clients server-side (may exceed cache)
 function initClientsTab() {
   setClientsMode(clientsMode, { fresh: false });
   loadBlacklist();
-  loadMdnsInventory();
 }
 
 // --- mDNS inventory: one table with area/service filters. Data comes from
