@@ -494,8 +494,43 @@ static void dual_ready_cb(struct uloop_timeout *t)
 	fflush(stdout);
 }
 
+static void push_wait_ready_cb(struct uloop_timeout *t)
+{
+	if (!agent_bus_ready_to(0)) {
+		uloop_timeout_set(t, 1);
+		return;
+	}
+	g_dual_ready_printed = true;
+	printf("READY\n");
+	fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && !strcmp(argv[1], "--push-wait")) {
+		if (argc != 7) {
+			fprintf(stderr,
+				"usage: %s --push-wait port cert key ca timeout_ms\n",
+				argv[0]);
+			return 2;
+		}
+		int port = atoi(argv[2]);
+		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
+		g_timeout_ms = strtoull(argv[6], NULL, 10);
+		if (port <= 0 || !g_timeout_ms)
+			return 2;
+		g_dual_wait = true;
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_set_push_handler(dual_push_cb);
+		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		g_dual_ready_timer.cb = push_wait_ready_cb;
+		uloop_timeout_set(&g_dual_ready_timer, 1);
+		uloop_run();
+		uloop_done();
+		return g_dual_ready_printed ? 0 : g_rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "--dual-wait")) {
 		if (argc != 8) {
 			fprintf(stderr,

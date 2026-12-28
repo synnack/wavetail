@@ -1156,6 +1156,26 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             Self { child, stdin, stdout }
         }
 
+        fn spawn_push_wait(harness: &std::path::Path, port: u16, certs: &TestCerts) -> Self {
+            let mut child = Command::new(harness)
+                .args([
+                    "--push-wait",
+                    &port.to_string(),
+                    &certs.cli_crt.to_string_lossy(),
+                    &certs.cli_key.to_string_lossy(),
+                    &certs.ca.to_string_lossy(),
+                    "30000",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn push-wait harness");
+            let stdin = child.stdin.take().unwrap();
+            let stdout = StdBufReader::new(child.stdout.take().unwrap());
+            Self { child, stdin, stdout }
+        }
+
         fn spawn_dual(harness: &std::path::Path, port0: u16, port1: u16, certs: &TestCerts) -> Self {
             let mut child = Command::new(harness)
                 .args([
@@ -1542,5 +1562,85 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         drop(h);
         server.abort();
         crate::eap_relay::test_reset();
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_m2_authorize_push() {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let client = [0x02u8, 0, 0, 0, 0, 1];
+        let bssid = [0x02u8, 0, 0, 0, 0, 2];
+        let ssid = "wifictl-keyed";
+        let pass = "hunter2";
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": ssid, "encryption": "psk2", "key": pass}),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let mut h = StdioHarness::spawn_push_wait(&harness, addr.port(), &certs);
+        assert_eq!(h.read_line(), "READY");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::agent_bus::agent_by_cn_for("controller0", "ap1").is_none() {
+            assert!(std::time::Instant::now() < deadline, "agent not registered");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let now = crate::now_ms();
+        let m1 = crate::ptk::handle_assoc_keyed(&store, "ap1", &client, "w2v5", now)
+            .expect("M1 generated for keyed PSK BSS");
+        assert!(!m1.is_empty());
+        let anonce_hex = store
+            .get(
+                &crate::StateKey::UserField {
+                    client: format!("eapol:{}", crate::splitmac::mac_str(&client)),
+                    field: "m1".into(),
+                },
+                now,
+            )
+            .unwrap()["anonce"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = crate::ptk::pmk_from_psk(pass, ssid);
+        let snonce = [9u8; 32];
+        let ptk = crate::ptk::derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let rsn_ie = [
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x0c, 0x00,
+        ];
+        let eth = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), &bssid, &client,
+        );
+        let eapol = &eth[14..];
+        let mut raw = vec![0x08, 0x01, 0x00, 0x00];
+        raw.extend_from_slice(&bssid);
+        raw.extend_from_slice(&client);
+        raw.extend_from_slice(&[0xff; 6]);
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw.extend_from_slice(eapol);
+        assert!(crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap());
+        let line = h.read_line();
+        assert!(line.starts_with("PUSH /v1/agent/authorize "), "{line}");
+        assert!(line.contains(r#""authorize":[{"mac":"02:00:00:00:00:01","method":"4wh"}]"#), "{line}");
     }
 }
