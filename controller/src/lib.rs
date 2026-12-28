@@ -203,9 +203,10 @@ fn client_relevant_key(key: &StateKey) -> bool {
                 && matches!(
                     field.as_str(),
                     "ipv4" | "ipv6" | "ap" | "iface" | "owner" | "owner_epoch" | "vlan" | "band" | "ssid" | "first_ipv4" | "first_ipv6" | "last_seen" | "tk" | "ft_xxkey" | "assoc_ft" | "assoc_akm"
-                    | "assoc_at" | "dhcpv4_start" | "dhcpv4_offer" | "dhcpv4_ack" | "dhcpv4_nak" | "dhcpv4_requests"
-                    | "dhcpv6_start" | "dhcpv6_adv" | "dhcpv6_reply" | "dhcpv6_nolease" | "dhcpv6_requests"
-                    | "rs" | "ra" | "rs_count"
+                    | "assoc_at" | "assoc_clock" | "authorized_at_ms" | "pending_auth"
+                    | "dhcpv4_xid" | "dhcpv4_start" | "dhcpv4_offer" | "dhcpv4_ack" | "dhcpv4_nak" | "dhcpv4_requests"
+                    | "dhcpv6_xid" | "dhcpv6_start" | "dhcpv6_adv" | "dhcpv6_reply" | "dhcpv6_nolease" | "dhcpv6_requests"
+                    | "rs" | "ra" | "rs_count" | "local_rs"
                     | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
                     | "last_disconnect" | "disconnect_count" | "fast_reconnects"
                     | "session_reset" | "client_role"
@@ -1018,6 +1019,26 @@ mod state_tests {
         assert!(s.client_snapshot(now_ms()).iter().any(|u| {
             matches!(&u.key, StateKey::UserField { field, .. } if field == "owner_epoch")
         }));
+    }
+
+    #[test]
+    fn timing_telemetry_fields_are_client_relevant() {
+        let s = StateStore::new("a");
+        for field in [
+            "assoc_clock", "authorized_at_ms", "pending_auth",
+            "dhcpv4_xid", "dhcpv6_xid", "local_rs",
+        ] {
+            let before = s.client_mutation_seq();
+            s.set_local(
+                StateKey::UserField { client: "02:00:00:00:00:01".into(), field: field.into() },
+                json!(1),
+                None,
+            );
+            assert!(s.client_mutation_seq() > before, "{field}");
+            assert!(s.client_snapshot(now_ms()).iter().any(|u| {
+                matches!(&u.key, StateKey::UserField { field: f, .. } if f == field)
+            }), "{field}");
+        }
     }
 
     #[test]

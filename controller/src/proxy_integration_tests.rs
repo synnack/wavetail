@@ -163,7 +163,24 @@ fn dhcpv4_frame(op: u8, msg_type: u8, client_mac: [u8; 6], xid: u32) -> Vec<u8> 
     bootp[28..34].copy_from_slice(&client_mac);
     bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
     bootp[240..244].copy_from_slice(&[53, 1, msg_type, 255]);
+    finish_ipv4(&mut f);
     f
+}
+
+fn finish_ipv4(f: &mut [u8]) {
+    let ip = &mut f[14..];
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    ip[10] = 0; ip[11] = 0;
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < ihl {
+        sum += u16::from_be_bytes([ip[i], ip[i + 1]]) as u32;
+        i += 2;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
 fn dhcpv6_frame(
@@ -195,9 +212,22 @@ fn dhcpv6_frame(
     f.extend_from_slice(&sport.to_be_bytes());
     f.extend_from_slice(&dport.to_be_bytes());
     f.extend_from_slice(&((8 + msg.len()) as u16).to_be_bytes());
-    f.extend_from_slice(&[0, 0]); // checksum (rewrite recomputes for replies)
+    f.extend_from_slice(&[0, 0]); // checksum
     f.extend_from_slice(&msg);
+    finish_udp6(&mut f);
     f
+}
+
+fn finish_udp6(f: &mut [u8]) {
+    let ip = &mut f[14..];
+    let src: [u8; 16] = ip[8..24].try_into().unwrap();
+    let dst: [u8; 16] = ip[24..40].try_into().unwrap();
+    let plen = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let udp = &mut ip[40..40 + plen];
+    udp[6] = 0; udp[7] = 0;
+    let csum = udp6_checksum(&src, &dst, udp);
+    let csum = if csum == 0 { 0xffff } else { csum };
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
 }
 
 fn finish_icmpv6(f: &mut [u8]) {
@@ -246,6 +276,7 @@ fn rs_frame(client_mac: [u8; 6], client_ll: [u8; 16]) -> Vec<u8> {
     f.extend_from_slice(&client_ll);
     f.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     f.extend_from_slice(&[133, 0, 0, 0, 0, 0, 0, 0]);
+    finish_icmpv6(&mut f);
     f
 }
 
@@ -710,7 +741,7 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     // The next association may reuse a lease or perform a fresh exchange.
     // Previous completions must not freeze the counters or the new reply.
     let roam = base + 2_000;
-    crate::users::record_association(&store, mac_s, "ap1", roam, None);
+    crate::users::record_association(&store, mac_s, "ap1", roam, None, None);
     sim.now = roam + 10;
     let mut renew = dhcpv4_frame(1, 3, mac, 0x4444);
     renew[14 + 20 + 8 + 12..14 + 20 + 8 + 16].copy_from_slice(&[10, 0, 100, 50]);
@@ -744,7 +775,7 @@ fn late_first_observation_updates_addresses_but_not_join_timing() {
     let mac = mac_bytes(client);
     set_client(&store, client, "ap1", 100);
     let base = crate::now_ms();
-    crate::users::record_association(&store, client, "ap1", base, None);
+    crate::users::record_association(&store, client, "ap1", base, None, None);
     let mut sim = Sim::new("controller0", &["controller0"], &[(100, "router0")], store.clone());
     sim.now = base + 131_766;
     let _ = sim.client("tun100", 100, &rs_frame(mac, client_ll(1)));
@@ -788,6 +819,7 @@ fn client_fingerprint_is_recorded_from_existing_proxy_frames() {
     discover[14 + 2..14 + 4].copy_from_slice(&new_ip_len.to_be_bytes());
     let new_udp_len = (discover.len() - 14 - 20) as u16;
     discover[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&new_udp_len.to_be_bytes());
+    finish_ipv4(&mut discover);
     let _ = sim.client("tun100", 100, &discover);
     let fp = store.get(
         &StateKey::UserField { client: mac_s.into(), field: "dhcp_fingerprint".into() },
@@ -865,6 +897,7 @@ fn client_dhcp_no_lease_is_flagged() {
     let new_len = (old_len - 14 - 40 + extra.len()) as u16;
     rep[14 + 4..14 + 6].copy_from_slice(&new_len.to_be_bytes());
     rep[14 + 40 + 4..14 + 40 + 6].copy_from_slice(&new_len.to_be_bytes());
+    finish_udp6(&mut rep);
     let _ = sim.router(100, &rep);
 
     let rows = crate::users::build_users(&store, base + 20_000);

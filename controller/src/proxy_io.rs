@@ -601,6 +601,161 @@ fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
     Some((&udp[8..], sport, dport, src))
 }
 
+fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
+    let mut chunks = bytes.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    sum
+}
+
+fn checksum_fold(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn ipv4_header_valid(ip: &[u8], ihl: usize) -> bool {
+    ip.len() >= ihl && ihl >= 20 && checksum_fold(checksum_sum(0, &ip[..ihl])) == 0
+}
+
+fn udp4_checksum_valid(ip: &[u8], ihl: usize, udp: &[u8], udp_len: usize) -> bool {
+    if udp_len < 8 || udp_len > udp.len() || ip.len() < 20 || ihl > ip.len() {
+        return false;
+    }
+    if u16::from_be_bytes([udp[6], udp[7]]) == 0 {
+        return true; /* IPv4 UDP checksum is optional */
+    }
+    let mut sum = checksum_sum(0, &ip[12..20]);
+    sum += 17;
+    sum += udp_len as u32;
+    checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
+}
+
+fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
+    if ip6.len() < 40 || udp_len < 8 || udp_len > udp.len() {
+        return false;
+    }
+    let mut sum = checksum_sum(0, &ip6[8..40]);
+    sum += 17;
+    sum += udp_len as u32;
+    checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
+}
+
+pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Message) -> bool {
+    if frame.len() < 14 || frame[12..14] != [0x08, 0x00] {
+        return false;
+    }
+    let ip = &frame[14..];
+    if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 17 {
+        return false;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ihl < 20 || ip.len() < ihl + 8 || !ipv4_header_valid(ip, ihl) {
+        return false;
+    }
+    let ip_total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if ip_total < ihl + 8 || ip_total > ip.len()
+        || (u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff) != 0
+    {
+        return false;
+    }
+    let udp = &ip[ihl..];
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if udp_len < 8 || udp_len > ip_total - ihl
+        || !udp4_checksum_valid(ip, ihl, udp, udp_len)
+    {
+        return false;
+    }
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    match msg.op {
+        1 => {
+            sport == 68
+                && dport == 67
+                && frame[6..12] == msg.client_mac
+                && (frame[6] & 1) == 0
+                && frame[6..12] != [0u8; 6]
+        }
+        2 => {
+            sport == 67
+                && dport == 68
+                && (frame[..6] == [0xffu8; 6] || frame[..6] == msg.client_mac)
+                && (frame[6] & 1) == 0
+                && frame[6..12] != [0u8; 6]
+                && ip[12..16] != [0u8; 4]
+                && (ip[12] & 0xf0) != 0xe0
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn valid_dhcpv6_timing_frame(
+    frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: &[u8; 6],
+) -> bool {
+    if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
+        return false;
+    }
+    let ip6 = &frame[14..];
+    if ip6[0] >> 4 != 6 || ip6[6] != 17 {
+        return false;
+    }
+    let plen = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
+    if plen < 8 || plen > ip6.len().saturating_sub(40) {
+        return false;
+    }
+    let udp = &ip6[40..];
+    let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if ulen < 8 || ulen > plen || !udp6_checksum_valid(ip6, udp, ulen) {
+        return false;
+    }
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if matches!(msg.msg_type, 1 | 3 | 4 | 11) {
+        sport == 546 && dport == 547 && frame[6..12] == *client_mac
+    } else if matches!(msg.msg_type, 2 | 7) {
+        sport == 547 && dport == 546 && ip6[8..24] != [0; 16] && ip6[8] != 0xff
+    } else {
+        false
+    }
+}
+
+pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: &[u8; 6]) -> bool {
+    if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
+        return false;
+    }
+    let ip6 = &frame[14..];
+    if ip6[0] >> 4 != 6 || ip6[6] != 58 || ip6[7] != 255 || ip6[40 + 1] != 0 {
+        return false;
+    }
+    let plen = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
+    if plen < 8 || plen > ip6.len().saturating_sub(40) {
+        return false;
+    }
+    let icmp = &ip6[40..40 + plen];
+    if icmp[0] != if reply { 134 } else { 133 } {
+        return false;
+    }
+    let src: [u8; 16] = ip6[8..24].try_into().unwrap();
+    let dst: [u8; 16] = ip6[24..40].try_into().unwrap();
+    if crate::ha::icmpv6_checksum(&src, &dst, icmp) != 0 {
+        return false;
+    }
+    if reply {
+        plen >= 16
+            && frame[..6] == *mac
+            && (frame[6] & 1) == 0
+            && frame[6..12] != [0u8; 6]
+            && src[0] == 0xfe && (src[1] & 0xc0) == 0x80
+    } else {
+        frame[6..12] == *mac && (frame[6] & 1) == 0 && frame[6..12] != [0u8; 6]
+    }
+}
+
 pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
     if frame.len() < 14 {
         return None;
@@ -1191,7 +1346,7 @@ pub(crate) fn handle_tunnel_frame(
                         msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
                     crate::fingerprint::record_mac(&store, msg.client_mac);
                     crate::fingerprint::record_dhcpv4(&store, &mac_s, &msg);
-                    if clean[6..12] == msg.client_mac {
+                    if valid_dhcpv4_timing_frame(&clean, &msg) {
                         crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
                     }
                     // Option 82 (RFC 3046): tag the request with the client's
@@ -1238,7 +1393,7 @@ pub(crate) fn handle_tunnel_frame(
                                 );
                                 let reply_store = shared.lock().unwrap().store.clone();
                                 if let Some(store) = reply_store {
-                                    if clean[6..12] == rmsg.client_mac {
+                                    if valid_dhcpv4_timing_frame(&reply, &rmsg) {
                                         crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &rmsg, now);
                                     }
                                     if rmsg.msg_type == Some(5) && rmsg.yiaddr != [0; 4] {
@@ -1294,7 +1449,7 @@ pub(crate) fn handle_tunnel_frame(
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                         crate::fingerprint::record_mac(&store, mac);
                         crate::fingerprint::record_dhcpv6(&store, &mac_s, &msg);
-                        if clean[6..12] == mac {
+                        if valid_dhcpv6_timing_frame(&clean, &msg, &mac) {
                             crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
                         }
                         // DHCPv6 analogue of option 82: Interface-ID (option
@@ -1364,10 +1519,12 @@ pub(crate) fn handle_tunnel_frame(
         persist_ra(shared, &entry);
     }
     if clean.len() >= 12 && icmpv6_type(&clean) == Some(133) {
-        if let Some(store) = shared.lock().unwrap().store.clone() {
-            let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]);
-            crate::users::record_rs(&store, &mac_s, vlan, now, !rs_replies.is_empty());
+        let client_mac: [u8; 6] = clean[6..12].try_into().unwrap();
+        if valid_nd_timing_frame(&clean, false, &client_mac) {
+            if let Some(store) = shared.lock().unwrap().store.clone() {
+                let mac_s = crate::splitmac::mac_str(&client_mac);
+                crate::users::record_rs(&store, &mac_s, vlan, now, !rs_replies.is_empty());
+            }
         }
     }
     if let Some(reply) = ns_reply {
@@ -1452,7 +1609,9 @@ pub(crate) fn handle_wired_frame(
                             let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                 msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
                                 msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
-                            crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                            if valid_dhcpv4_timing_frame(&clean, &msg) {
+                                crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                            }
                             if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
                                 let ip = std::net::Ipv4Addr::from(msg.yiaddr);
                                 crate::bindings::record_client_addr(
@@ -1484,7 +1643,9 @@ pub(crate) fn handle_wired_frame(
                             if let Some(store) = shared.lock().unwrap().store.clone() {
                                 let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                                crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
+                                if valid_dhcpv6_timing_frame(&clean, &msg, &mac) {
+                                    crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
+                                }
                             }
                             let sh = shared.lock().unwrap();
                             sh.send_to_client_iface(&p.iface, p.vlan, &reply);
@@ -1644,7 +1805,9 @@ pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<P
                         msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
                         msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]
                     );
-                    crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                    if valid_dhcpv4_timing_frame(&frame, &msg) {
+                        crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                    }
                     if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
                         let ip = std::net::Ipv4Addr::from(msg.yiaddr);
                         crate::bindings::record_client_addr(

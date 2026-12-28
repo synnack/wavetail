@@ -63,7 +63,11 @@ pub(crate) fn ap_event_time(
 
 pub(crate) fn record_association(
     store: &StateStore, mac: &str, ap: &str, now: u64, clock: Option<(u64, u64)>,
+    boot_id: Option<&str>,
 ) {
+    let boot = boot_id.filter(|b| {
+        !b.is_empty() && b.len() <= 64 && b.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+    });
     let previous = store.get(&key(mac, "assoc_at"), now).and_then(|v| v.as_u64());
     let at = if let Some((observed, sent)) = clock {
         let Some(age) = sent.checked_sub(observed).filter(|v| *v <= CONNECT_WINDOW_MS) else {
@@ -74,13 +78,21 @@ pub(crate) fn record_association(
             if at < prev {
                 return;
             }
-            // A smaller uptime can be legitimate after a reboot since
-            // the previous association. Otherwise reject reordered posts.
+            // AP uptime restarts on reboot. A matching boot id must have
+            // monotonically increasing uptime; otherwise reject reordered
+            // association reports from an older join.
             if let Some(old) = store.get(&key(mac, "assoc_clock"), now) {
-                if old["ap"] == ap && old["mono_ms"].as_u64().is_some_and(|t| {
-                    observed == t || (observed < t && sent > now.saturating_sub(prev))
-                }) {
-                    return;
+                if old["ap"] == ap {
+                    let same_boot = match (old["boot"].as_str(), boot) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if old["mono_ms"].as_u64().is_some_and(|t| {
+                        observed == t || (same_boot && observed < t)
+                    }) {
+                        return;
+                    }
                 }
             }
         }
@@ -97,7 +109,7 @@ pub(crate) fn record_association(
     store.set_local(key(mac, "assoc_at"), serde_json::json!(at), None);
     if let Some((observed, _)) = clock {
         store.set_local(key(mac, "assoc_clock"), serde_json::json!({
-            "ap": ap, "mono_ms": observed, "at_ms": at,
+            "ap": ap, "mono_ms": observed, "at_ms": at, "boot": boot,
         }), None);
     }
     // FT and controller-keyed exchanges may finish before the delayed
@@ -1505,7 +1517,7 @@ mod tests {
         record_first_addr(&store, mac, "first_ipv6", assoc + 120);
         assert_eq!(getf(&store, mac, "rs", now + CONNECT_WINDOW_MS), None);
         assert_eq!(build_users(&store, now)[0].rs_ms, None);
-        record_association(&store, mac, "ap1", now, Some((4_000, 4_300)));
+        record_association(&store, mac, "ap1", now, Some((4_000, 4_300)), None);
         let row = &build_users(&store, now)[0];
         assert_eq!(row.assoc_ms, Some(assoc));
         assert_eq!(row.rs_delay_ms, Some(70));
@@ -1515,7 +1527,7 @@ mod tests {
         // FT key reports may precede the association report on the target AP.
         let roam = now + 60_000;
         record_auth(&store, mac, "ap2", "11r", roam + 14);
-        record_association(&store, mac, "ap2", roam + 300, Some((7_000, 7_300)));
+        record_association(&store, mac, "ap2", roam + 300, Some((7_000, 7_300)), None);
         let row = &build_users(&store, roam + 300)[0];
         assert_eq!(row.assoc_ms, Some(roam));
         assert_eq!(row.auth_latency_ms, Some(14));
@@ -1523,7 +1535,7 @@ mod tests {
         assert_eq!(row.ra_delay_ms, None);
         assert_eq!(row.ipv6_ms, None);
         record_auth(&store, mac, "ap1", "4wh", roam + 420);
-        record_association(&store, mac, "ap2", roam + 600, Some((7_350, 7_600)));
+        record_association(&store, mac, "ap2", roam + 600, Some((7_350, 7_600)), None);
         assert_eq!(build_users(&store, roam + 600)[0].auth_latency_ms, None);
     }
 
@@ -1532,10 +1544,10 @@ mod tests {
         let store = StateStore::new("controller0");
         let mac = "02:00:00:00:00:77";
         let now = crate::now_ms();
-        record_association(&store, mac, "ap1", now, Some((7_000, 7_300)));
+        record_association(&store, mac, "ap1", now, Some((7_000, 7_300)), Some("aaaa"));
         mark_client_withdrawn(&store, mac, now + 20);
         for clock in [(7_000, 7_020), (6_000, 6_020), (7_200, 7_190), (0, u64::MAX), (7_100, 7_400)] {
-            record_association(&store, mac, "ap1", now + 100, Some(clock));
+            record_association(&store, mac, "ap1", now + 100, Some(clock), Some("aaaa"));
             assert_eq!(getf(&store, mac, "assoc_at", now), Some(json!(now - 300)));
             assert_eq!(getf(&store, mac, "session_reset", now), Some(json!(now + 20)));
         }
@@ -1543,7 +1555,7 @@ mod tests {
         assert_eq!(ap_event_time(&store, mac, "ap1", u64::MAX, now), None);
         assert_eq!(ap_event_time(&store, mac, "ap2", 7_050, now), None);
         // A rebooted AP has lower uptime than the elapsed wall time.
-        record_association(&store, mac, "ap1", now + 60_000, Some((2_000, 2_250)));
+        record_association(&store, mac, "ap1", now + 60_000, Some((2_000, 2_250)), Some("bbbb"));
         assert_eq!(getf(&store, mac, "assoc_at", now + 60_000), Some(json!(now + 59_750)));
         assert_eq!(getf(&store, mac, "session_reset", now + 60_000), None);
     }

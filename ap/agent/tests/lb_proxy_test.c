@@ -11,6 +11,43 @@ static void put16(uint8_t *p, uint16_t v)
 	p[1] = (uint8_t)(v & 0xff);
 }
 
+static void finish_ipv4(uint8_t *b)
+{
+	uint8_t *ip = b + 14;
+	size_t ihl = (size_t)(ip[0] & 0x0f) * 4;
+	ip[10] = ip[11] = 0;
+	uint32_t sum = 0;
+	for (size_t i = 0; i + 1 < ihl; i += 2)
+		sum += ((uint32_t)ip[i] << 8) | ip[i + 1];
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	uint16_t csum = (uint16_t)~sum;
+	put16(ip + 10, csum);
+}
+
+static void finish_udp6(uint8_t *b, size_t udp_len)
+{
+	uint8_t *ip6 = b + 14;
+	uint8_t *udp = ip6 + 40;
+	udp[6] = udp[7] = 0;
+	uint32_t sum = 0;
+	for (int i = 0; i < 32; i += 2)
+		sum += ((uint32_t)ip6[8 + i] << 8) | ip6[9 + i];
+	sum += (uint32_t)((udp_len >> 16) & 0xffff);
+	sum += (uint32_t)(udp_len & 0xffff);
+	sum += 17;
+	for (size_t i = 0; i + 1 < udp_len; i += 2)
+		sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
+	if (udp_len & 1)
+		sum += (uint32_t)udp[udp_len - 1] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	uint16_t csum = (uint16_t)~sum;
+	if (!csum)
+		csum = 0xffff;
+	put16(udp + 6, csum);
+}
+
 static size_t build_arp_req(uint8_t *b, const uint8_t sha[6],
 			    const uint8_t spa[4], const uint8_t tpa[4])
 {
@@ -58,6 +95,7 @@ static size_t build_dhcp(uint8_t *b, uint8_t msgtype,
 	bootp[236] = 0x63; bootp[237] = 0x82; bootp[238] = 0x53; bootp[239] = 0x63;
 	bootp[240] = 53; bootp[241] = 1; bootp[242] = msgtype;
 	bootp[243] = 255;
+	finish_ipv4(b);
 	return 14 + 20 + 8 + 243;
 }
 
@@ -207,6 +245,7 @@ static size_t build_dhcp6(uint8_t *b, uint8_t msgtype, const uint8_t mac[6])
 	size_t mlen = 4 + 4 + 10;
 	put16(udp + 4, (uint16_t)(8 + mlen));
 	put16(ip6 + 4, (uint16_t)(8 + mlen));
+	finish_udp6(b, 8 + mlen);
 	return 14 + 40 + 8 + mlen;
 }
 
@@ -385,6 +424,13 @@ int main(void)
 	/* IP total length larger than captured frame is rejected. */
 	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
 	put16(buf + 14 + 2, 600);
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch) == false);
+	/* Corrupt IPv4 header or nonzero invalid UDP checksum is rejected. */
+	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
+	buf[14 + 10] ^= 1;
+	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch) == false);
+	dn = build_dhcp(buf, 5, tmp_ip, client2_mac);
+	put16(buf + 14 + 20 + 6, 0x1234);
 	assert(lb_parse_dhcp_reply(buf, dn, &mtype, yi, ch) == false);
 	/* Non-local DHCP chaddr does not enter the binding table. */
 	const uint8_t nonlocal_ip[4] = {10,255,5,212};
@@ -694,6 +740,9 @@ int main(void)
 	size_t cidlen = 0;
 	assert(lb_parse_dhcpv6(b2, n6, &mt6, cid, &cidlen, sm, sip));
 	assert(mt6 == 1 && cidlen == 10);
+	b2[14 + 40 + 6] ^= 1;
+	assert(lb_parse_dhcpv6(b2, n6, &mt6, cid, &cidlen, sm, sip) == false);
+	b2[14 + 40 + 6] ^= 1;
 	olen2 = 0;
 	assert(lb_insert_dhcpv6_interface_id(b2, n6, "ap-1/5GHz/lab", o2, sizeof(o2), &olen2) == 1);
 	assert(olen2 == n6 + 4 + strlen("ap-1/5GHz/lab"));

@@ -74,6 +74,7 @@ struct ClientAssocRequest {
     assoc_mono_ms: Option<u64>,
     sent_mono_ms: Option<u64>,
     authorized_mono_ms: Option<u64>,
+    boot_id: Option<String>,
     /// Client selected an 802.11r FT AKM in its association RSN IE.
     #[serde(default)]
     ft: Option<bool>,
@@ -1139,12 +1140,8 @@ async fn route_inner(
                         let Some(msg) = crate::ha::parse_dhcpv4(&frame) else { continue };
                         let mac = crate::splitmac::mac_str(&msg.client_mac);
                         crate::fingerprint::record_mac(store, msg.client_mac);
-                        let valid_direction = match (msg.op, crate::proxy_io::udp_ports(&frame)) {
-                            (1, Some((68, 67))) => frame[6..12] == msg.client_mac,
-                            (2, Some((67, 68))) => true,
-                            _ => false,
-                        };
-                        if let Some(t) = observed(&mac).filter(|_| valid_direction) {
+                        let valid = crate::proxy_io::valid_dhcpv4_timing_frame(&frame, &msg);
+                        if let Some(t) = observed(&mac).filter(|_| valid) {
                             crate::users::record_dhcpv4_timing(store, &mac, vlan, &msg, t);
                         }
                         if msg.op == 1 {
@@ -1163,12 +1160,8 @@ async fn route_inner(
                         let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
                         let mac = crate::splitmac::mac_str(&macb);
                         crate::fingerprint::record_mac(store, macb);
-                        let valid_direction = match (msg.msg_type, crate::proxy_io::udp_ports(&frame)) {
-                            (1 | 3 | 4 | 11, Some((546, 547))) => frame[6..12] == macb,
-                            (2 | 7, Some((547, 546))) => true,
-                            _ => false,
-                        };
-                        if let Some(t) = observed(&mac).filter(|_| valid_direction) {
+                        let valid = crate::proxy_io::valid_dhcpv6_timing_frame(&frame, &msg, &macb);
+                        if let Some(t) = observed(&mac).filter(|_| valid) {
                             crate::users::record_dhcpv6_timing(store, &mac, vlan, &msg, t);
                         }
                         if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
@@ -1178,16 +1171,15 @@ async fn route_inner(
                     }
                     "rs" | "ra" => {
                         let reply = ty == "ra";
-                        if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd]
-                            || frame[14] >> 4 != 6 || frame[20..22] != [58, 255] || frame[55] != 0
-                            || frame[54] != (if reply { 134 } else { 133 })
-                            || (reply && (frame.len() < 14 + 40 + 16 || frame[0] & 1 != 0 || frame[38] == 0xff))
-                        {
+                        if frame.len() < 14 + 40 + 8 {
                             continue;
                         }
                         let addr = if reply { &frame[..6] } else { &frame[6..12] };
                         let Ok(addr) = addr.try_into() else { continue };
-                        let mac = crate::splitmac::mac_str(addr);
+                        if !crate::proxy_io::valid_nd_timing_frame(&frame, reply, &addr) {
+                            continue;
+                        }
+                        let mac = crate::splitmac::mac_str(&addr);
                         if let Some(t) = observed(&mac) {
                             crate::users::record_local_nd(store, &mac, vlan, t, reply);
                             accepted += 1;
@@ -1573,7 +1565,7 @@ async fn route_inner(
             if !blacklisted && ((req.new_assoc && legacy)
                 || ((req.new_assoc || req.authorized) && clock.is_some()))
             {
-                crate::users::record_association(store, &req.mac, cn, assoc_now, clock);
+                crate::users::record_association(store, &req.mac, cn, assoc_now, clock, req.boot_id.as_deref());
             }
             if req.authorized && !blacklisted {
                 if let Some(at) = req.authorized_mono_ms.and_then(|t| {
@@ -3745,17 +3737,32 @@ ap "a1" {
             let mut frame = [0u8; 14 + 40 + 16];
             frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
             frame[14] = 0x60;
-            frame[20..22].copy_from_slice(&[58, 255]);
-            frame[54] = if reply { 134 } else { 133 };
+            frame[18..20].copy_from_slice(&(if reply { 16u16 } else { 8 }).to_be_bytes());
+            frame[14 + 6] = 58;
+            frame[14 + 7] = 255;
+            let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let dst = if reply {
+                [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+            } else {
+                [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+            };
+            frame[22..38].copy_from_slice(&src);
+            frame[38..54].copy_from_slice(&dst);
             if reply {
                 frame[..6].copy_from_slice(&macb);
+                frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xfe]);
             } else {
+                frame[..6].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 2]);
                 frame[6..12].copy_from_slice(&macb);
             }
             if multicast {
-                frame[0] = 0x33;
-                frame[38] = 0xff;
+                frame[..6].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
             }
+            frame[54] = if reply { 134 } else { 133 };
+            let plen = if reply { 16 } else { 8 };
+            frame[54 + 2..54 + 4].fill(0);
+            let csum = crate::ha::icmpv6_checksum(&src, &dst, &frame[54..54 + plen]);
+            frame[54 + 2..54 + 4].copy_from_slice(&csum.to_be_bytes());
             let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
             serde_json::json!({
                 "type":if reply { "ra" } else { "rs" }, "vlan":100, "observed_mono_ms":t, "frame":hex,
@@ -3781,6 +3788,18 @@ ap "a1" {
         let store = StateStore::new("ctl");
         let mac = "02:00:00:00:00:55";
         let macb = crate::ha::parse_mac(mac).unwrap();
+        let finish_ipv4 = |f: &mut [u8]| {
+            let ip = &mut f[14..];
+            ip[10] = 0; ip[11] = 0;
+            let mut sum = 0u32;
+            for w in ip[..20].chunks_exact(2) {
+                sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        };
         let mut f = vec![0u8; 14 + 20 + 8 + 240 + 32];
         f[0..6].copy_from_slice(&[0xff; 6]);
         f[6..12].copy_from_slice(&macb);
@@ -3804,6 +3823,7 @@ ap "a1" {
         f[14 + 2..14 + 4].copy_from_slice(&ip_len.to_be_bytes());
         let udp_len = (flen - 14 - 20) as u16;
         f[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&udp_len.to_be_bytes());
+        finish_ipv4(&mut f);
         let hex: String = f.iter().map(|b| format!("{b:02x}")).collect();
         let legacy = serde_json::json!({"mac":mac, "new_assoc":true, "vlan":5}).to_string();
         route(&store, "POST", "/v1/agent/client", legacy.as_bytes(), false, Some("ap1"), None).await;
@@ -3832,7 +3852,9 @@ ap "a1" {
         f[14 + 20 + 8] = 2;
         f[14 + 20 + 8 + 242] = 5;
         f[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 0, 7]);
+        f[14 + 12..14 + 16].copy_from_slice(&[10, 0, 0, 1]);
         f[14 + 20..14 + 24].copy_from_slice(&[0, 67, 0, 68]);
+        finish_ipv4(&mut f);
         let ack: String = f.iter().map(|b| format!("{b:02x}")).collect();
         let batch = serde_json::json!([
             {"type":"dhcpv4","vlan":5,"observed_mono_ms":4999,"frame":hex},

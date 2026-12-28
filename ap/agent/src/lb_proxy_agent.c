@@ -1084,13 +1084,18 @@ static void lb_nd_fd_cb(struct uloop_fd *u, unsigned int events)
 		if (mcast_nd)
 			(void)lb_fdb_refresh_throttled(250);
 		ensure_source_local(buf, (size_t)n);
-		/* Only a directed router response can be attributed to one STA.
-		 * Never report the periodic multicast copies as join events. */
-		if (n >= 14 + 40 + 8 && buf[21] == 255 && buf[55] == 0) {
-			if (buf[54] == 133 && lb_mac_is_local_wifi(&g_lb_table, buf + 6))
-				lb_report_frame("rs", lb_vlan_for_mac(buf + 6), buf, (size_t)n);
-			if (buf[54] == 134 && n >= 14 + 40 + 16 && !(buf[0] & 1) &&
-			    buf[38] != 0xff && lb_mac_is_uplink(&g_lb_table, buf + 6) &&
+		/* Only a validated, directed router response can be attributed
+		 * to one STA. Never report periodic multicast copies as joins. */
+		uint8_t nd_type = 0, nd_eth_src[6], nd_src6[16], nd_dst6[16];
+		uint8_t nd_target[16], nd_lladdr[6];
+		bool nd_has_lladdr = false;
+		if (lb_parse_nd(buf, (size_t)n, &nd_type, nd_eth_src, nd_src6,
+				nd_dst6, nd_target, nd_lladdr, &nd_has_lladdr)) {
+			if (nd_type == 133 && lb_mac_is_local_wifi(&g_lb_table, nd_eth_src))
+				lb_report_frame("rs", lb_vlan_for_mac(nd_eth_src), buf, (size_t)n);
+			if (nd_type == 134 && !(buf[0] & 1) &&
+			    nd_src6[0] == 0xfe && (nd_src6[1] & 0xc0) == 0x80 &&
+			    lb_mac_is_uplink(&g_lb_table, nd_eth_src) &&
 			    lb_mac_is_local_wifi(&g_lb_table, buf))
 				lb_report_frame("ra", lb_vlan_for_mac(buf), buf, (size_t)n);
 		}
@@ -1179,6 +1184,8 @@ static void lb_dhcp_fd_cb(struct uloop_fd *u, unsigned int events)
 		bool local = lb_mac_is_local_wifi(&g_lb_table, chaddr);
 		if (!local)
 			continue;
+		if (!is_broadcast_mac(buf) && memcmp(buf, chaddr, 6))
+			continue; /* not addressed to the client */
 		lb_report_frame("dhcpv4", lb_vlan_for_mac(chaddr), buf, (size_t)n);
 		if (mtype == 5)
 			(void)lb_handle_dhcp_frame(&g_lb_table, buf, (size_t)n, now);

@@ -501,6 +501,12 @@ size_t lb_build_arp_reply(uint8_t *out, size_t outlen,
 	return total;
 }
 
+static uint16_t csum16(const uint8_t *p, size_t n);
+static uint16_t udp4_checksum(const uint8_t src[4], const uint8_t dst[4],
+			      const uint8_t *udp, size_t len);
+static uint16_t udp6_checksum(const uint8_t src[16], const uint8_t dst[16],
+			      const uint8_t *udp, size_t len);
+
 bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 			 uint8_t yiaddr[4], uint8_t chaddr[6])
 {
@@ -517,6 +523,8 @@ bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 	size_t ip_total = rd16(ip + 2);
 	if (ip_total < ihl + 8 + 240 || ip_total > len - ETH_HLEN)
 		return false;
+	if (csum16(ip, ihl) != 0) /* IPv4 header checksum */
+		return false;
 	if (ip[9] != 17) /* UDP */
 		return false;
 	if (!lb_ipv4_valid_unicast(ip + 12)) /* server source address */
@@ -528,6 +536,9 @@ bool lb_parse_dhcp_reply(const uint8_t *buf, size_t len, uint8_t *msgtype,
 		return false;
 	size_t udp_len = rd16(udp + 4);
 	if (udp_len < 8 + 240 || udp_len > ip_total - ihl)
+		return false;
+	if (rd16(udp + 6) &&
+	    udp4_checksum(ip + 12, ip + 16, udp, udp_len) != 0xffff)
 		return false;
 	const uint8_t *bootp = udp + 8;
 	if (bootp[0] != 2 || bootp[1] != 1 || bootp[2] != 6) /* BOOTREPLY, ethernet */
@@ -1220,6 +1231,8 @@ bool lb_parse_dhcpv6(const uint8_t *buf, size_t len, uint8_t *msgtype,
 		return false;
 	size_t ulen = rd16(udp + 4);
 	if (ulen < 8 + 4 || ulen > plen)
+		return false;
+	if (udp6_checksum(ip6 + 8, ip6 + 24, udp, ulen) != 0xffff)
 		return false;
 	const uint8_t *msg = udp + 8;
 	if (msgtype) *msgtype = msg[0];
