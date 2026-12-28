@@ -59,8 +59,10 @@ static void controller_host_from_url(const char *url, char *out, size_t outlen);
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
+static uint64_t now_ms(void);
+static void flush_fp_events(void);
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
-		       bool force, bool new_assoc, bool ft, unsigned akm);
+		       bool force, bool new_assoc, bool ft, unsigned akm, uint64_t event_ms);
 static void assoc_schedule_post(const char *ifname, const char *mac);
 static const char *json_get_string(json_object *obj, const char *key);
 static bool json_get_bool_or(json_object *obj, const char *key, bool def);
@@ -207,10 +209,23 @@ static bool safe_ft_token(const char *s)
 
 
 #define MAX_PENDING_ASSOC AP_MAX_STAS
-static struct { char ifname[IFNAMSIZ]; char mac[18]; } g_pending_assoc[MAX_PENDING_ASSOC];
+static struct { char ifname[IFNAMSIZ]; char mac[18]; uint64_t at_ms; } g_pending_assoc[MAX_PENDING_ASSOC];
 static int g_pending_assoc_n;
 static struct uloop_timeout assoc_post_timer;
 static bool assoc_post_armed;
+
+static uint64_t take_pending_assoc(const char *ifname, const char *mac)
+{
+	for (int i = 0; i < g_pending_assoc_n; i++) {
+		if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
+		    !strcasecmp(g_pending_assoc[i].mac, mac)) {
+			uint64_t at_ms = g_pending_assoc[i].at_ms;
+			g_pending_assoc[i] = g_pending_assoc[--g_pending_assoc_n];
+			return at_ms;
+		}
+	}
+	return 0;
+}
 
 static void assoc_post_cb(struct uloop_timeout *timer)
 {
@@ -221,6 +236,7 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 	for (int i = 0; i < n; i++) {
 		const char *ifname = g_pending_assoc[i].ifname;
 		const char *mac = g_pending_assoc[i].mac;
+		uint64_t at_ms = g_pending_assoc[i].at_ms;
 		bool tk_reported = false;
 		bool authorized = false;
 		bool ft = false;
@@ -241,10 +257,12 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 			 * it and re-sending an M1 the connected client ignores. */
 			authorized = tk_reported || sta_authorized_ubus(ifname, mac);
 		}
-		post_assoc(ifname, mac, authorized, true, true, ft, akm);
+		post_assoc(ifname, mac, authorized, true, true, ft, akm, at_ms);
 		if (ifname_is_sae(ifname))
 			report_sta_pmk(ifname, mac);
 	}
+	/* A steady stream of joins must not starve deferred observations. */
+	flush_fp_events();
 }
 
 static void assoc_schedule_post(const char *ifname, const char *mac)
@@ -276,6 +294,7 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 		 sizeof(g_pending_assoc[g_pending_assoc_n].ifname), "%s", ifname);
 	snprintf(g_pending_assoc[g_pending_assoc_n].mac,
 		 sizeof(g_pending_assoc[g_pending_assoc_n].mac), "%s", cmac);
+	g_pending_assoc[g_pending_assoc_n].at_ms = now_ms();
 	g_pending_assoc_n++;
 	if (!assoc_post_armed) {
 		assoc_post_armed = true;
@@ -811,6 +830,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		}
 		if (ifname && addr &&
 		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
+			uint64_t authorized_ms = now_ms();
 			/* Port-authorized transition: report immediately (bypass the
 			 * poll dedup) so the controller stops re-sending M1. For a
 			 * controller-keyed FT reassociation hostapd derived the
@@ -822,7 +842,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 						  sizeof(suite), aa, sizeof(aa)))
 					post_keyed_tk(ifname, addr, tk, suite, aa, ft);
 			}
-			post_assoc(ifname, addr, true, true, false, false, 0);
+			post_assoc(ifname, addr, true, true, false, false, 0, authorized_ms);
 		}
 		if (ifname && addr && !strcmp(method, "assoc")) {
 			/* Report every new association promptly: keyed BSSes need
@@ -1013,7 +1033,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		post_assoc(cc->iface, mac,
 			   c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false,
-			   false, false, false, 0);
+			   false, false, false, 0, 0);
 		bool rrm = client_rrm_capable(c[C_RRM]);
 		struct client_state *st = find_client(mac, rrm);
 		if (st) {
@@ -2777,6 +2797,7 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	seen_client_forget(ifname, cmac);
+	(void)take_pending_assoc(ifname, cmac);
 	char body[256];
 	int n = snprintf(body, sizeof(body),
 			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"reason\":%u}",
@@ -2796,22 +2817,17 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 }
 
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
-		       bool force, bool new_assoc, bool ft, unsigned akm)
+		       bool force, bool new_assoc, bool ft, unsigned akm, uint64_t event_ms)
 {
 	if (!ifname || !mac || !*mac)
 		return;
+	uint64_t assoc_ms = new_assoc ? event_ms : 0;
+	uint64_t authorized_ms = authorized && !new_assoc ? event_ms : 0;
 	seen_client_add(ifname, mac);
-	if (authorized) {
-		/* The station is already authorized; drop any queued delayed
-		 * new_assoc report so it cannot trigger a redundant M1/rekey. */
-		for (int i = 0; i < g_pending_assoc_n; i++) {
-			if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
-			    !strcasecmp(g_pending_assoc[i].mac, mac)) {
-				g_pending_assoc[i] = g_pending_assoc[--g_pending_assoc_n];
-				break;
-			}
-		}
-	}
+	/* Already authorized: drop any queued delayed new_assoc control
+	 * action, retaining its original timestamp for diagnostics. */
+	if (authorized && !new_assoc)
+		assoc_ms = take_pending_assoc(ifname, mac);
 	/* Short dedup window: the poll runs every 30s, so unauthenticated
 	 * clients (controller-keyed BSS: retry EAP/M1) are reported on each
 	 * poll; already-authorized clients are flagged so the controller
@@ -2830,7 +2846,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 			break;
 		}
 	}
-	if (skip)
+	if (skip && !assoc_ms)
 		return;
 	if (seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
 		snprintf(seen[seen_n].mac, sizeof(seen[seen_n].mac), "%s", mac);
@@ -2855,14 +2871,24 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	char psk_field[64] = "";
 	if (psk_name[0])
 		snprintf(psk_field, sizeof(psk_field), ",\"psk_name\":\"%s\"", psk_name);
-	char body[600];
-	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s}",
-			 mac, vlan, band, ifname, authorized ? "true" : "false",
-			 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field);
-	if (n <= 0 || n >= (int)sizeof(body))
-		return;
+	char authorized_field[48] = "";
+	if (authorized_ms)
+		snprintf(authorized_field, sizeof(authorized_field),
+			 ",\"authorized_mono_ms\":%llu", (unsigned long long)authorized_ms);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
+		/* Include time spent trying an unavailable controller. */
+		char assoc_field[96] = "", body[600];
+		if (assoc_ms)
+			snprintf(assoc_field, sizeof(assoc_field),
+				 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu",
+				 (unsigned long long)assoc_ms, (unsigned long long)now_ms());
+		int n = snprintf(body, sizeof(body),
+				 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s%s%s}",
+				 mac, vlan, band, ifname, authorized ? "true" : "false",
+				 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field,
+				 assoc_field, authorized_field);
+		if (n <= 0 || n >= (int)sizeof(body))
+			return;
 		size_t len = 0;
 		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/client",
 					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
@@ -5715,6 +5741,9 @@ static void flush_fp_events(void)
 {
 	time_t now = time(NULL);
 	if (g_fp_event_n <= 0)
+		return;
+	/* Send the association clock before its first local DHCP batch. */
+	if (g_pending_assoc_n > 0)
 		return;
 	if (g_fp_event_n < 16 && now - g_fp_last_flush < 2)
 		return;
