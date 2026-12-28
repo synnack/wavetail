@@ -108,3 +108,35 @@ run. Rates are Mbit/s (`sum_received`, UP = STA→controller0, DOWN = controller
 - WireGuard MTU is derived from the underlay MTU minus the outer IP/UDP
   overhead; the protected path segments VXLAN GRO before bridge delivery.
 - 2G DOWN remains radio-limited; run-to-run variance was ~10–20%.
+
+## Post-fix regression check (2026-12-28)
+
+Same four-STA, two-radio workload and `bench_acl.py` method. These runs verify
+the mt76 injected-rate fix (`c1785ba`, `e417404`): raw split-MAC injected frames
+leave `rates[0].count == 0` and must not set `MT_TXD2_FIX_RATE` (legacy 1 Mbps);
+sta-sim radiotap injection still requests its fixed rate with `count > 0`.
+
+IPsec off (`ap-ipsec disable`, plain underlay), rates in Mbit/s:
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 161.8 | 213.5 | 172.8 | 182.0 | **730.1** | 91.9 | 291.8 | 50.5 | 458.0 | **892.2** |
+| vxlan | 140.0 | 168.3 | 151.4 | 168.6 | **628.4** | 67.7 | 170.0 | 42.3 | 161.2 | **441.2** |
+| greplain (gre-decrypted) | 166.2 | 207.0 | 127.5 | 220.7 | **721.4** | 85.5 | 212.9 | 45.6 | 206.6 | **550.5** |
+| gre (gre-raw-crypted / split-MAC) | 152.2 | 226.5 | 132.8 | 225.2 | **736.6** | 93.6 | 326.6 | 51.0 | 338.9 | **810.1** |
+
+IPsec enabled (`ap-ipsec enable`, current fleet-PKI certificates), rates in Mbit/s:
+
+| Mode | UP A2g | UP A5g | UP B2g | UP B5g | **UP agg** | DOWN A2g | DOWN A5g | DOWN B2g | DOWN B5g | **DOWN agg** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-breakout | 185.2 | 176.5 | 200.1 | 185.2 | **747.0** | 72.0 | 364.6 | 49.9 | 247.0 | **733.5** |
+| vxlan | 59.4 | 63.5 | 73.9 | 66.9 | **263.6** | 37.2 | 78.3 | 28.6 | 58.6 | **202.8** |
+| greplain (gre-decrypted) | 62.5 | 55.6 | 54.8 | 81.9 | **254.8** | 45.8 | 69.3 | 28.3 | 62.9 | **206.4** |
+| gre (gre-raw-crypted / split-MAC) | 60.8 | 50.6 | 63.6 | 61.8 | **236.8** | 74.1 | 83.0 | 58.3 | 70.5 | **286.0** |
+
+- Raw logs: `/tmp/opencode/bench-postfix-plain.log` and
+  `/tmp/opencode/bench-postfix-ipsec.log`.
+- Plain gre returns to the historical ~804/818 range (736.6/810.1) and IPsec
+  gre is back in the protected ~320/330 range (236.8/286.0).
+- `ap-ipsec` is left disabled on `u6plus-01` after this check; it had only been
+  enabled during the fleet-PKI certificate conversion.
