@@ -1476,6 +1476,17 @@ fn client_blacklist_and_kick_reauth_are_wired() {
     ] {
         assert!(agent.contains(m), "agent push client policy handler missing: {m}");
     }
+    for m in ["\"disassoc\"", "\"deauth\"", "\"local-deauth\"", "\"inactive-deauth\""] {
+        assert!(agent.contains(m), "agent must forward hostapd real-time disconnect event: {m}");
+    }
+    let users_src = include_str!("users.rs");
+    assert!(users_src.contains("fn session_associated") &&
+            users_src.contains("!session_associated(&f)"),
+            "idle associated clients must stay visible without a poll timer");
+    let lib_src = include_str!("lib.rs");
+    assert!(lib_src.contains("assoc_at") && lib_src.contains("last_disconnect") &&
+            lib_src.contains("!associated && at_ms.saturating_sub"),
+            "expiry must preserve associated clients until a real disconnect event");
     let users = include_str!("users.rs");
     assert!(users.contains("push_to_agents(store, \"/v1/agent/client_action\"") &&
             users.contains("push_to_agents(store, \"/v1/agent/blacklist\""),

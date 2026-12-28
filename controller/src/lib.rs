@@ -750,13 +750,25 @@ impl StateStore {
     /// Returns the number of keys removed.
     pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
         let mut activities: std::collections::HashMap<String, ClientActivity> = std::collections::HashMap::new();
+        let mut assoc_at: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut last_disconnect: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for e in self.map.iter() {
             match e.key() {
                 StateKey::UserField { client, field } if is_client_mac(client) => {
+                    let lc = client.to_ascii_lowercase();
                     activities
-                        .entry(client.to_ascii_lowercase())
+                        .entry(lc.clone())
                         .or_default()
                         .record(field, &e.value, e.version.timestamp_ms);
+                    if field == "assoc_at" {
+                        if let Some(v) = e.value.as_u64() {
+                            assoc_at.insert(lc.clone(), v);
+                        }
+                    } else if field == "last_disconnect" {
+                        if let Some(v) = e.value.get("at_ms").and_then(|v| v.as_u64()) {
+                            last_disconnect.insert(lc, v);
+                        }
+                    }
                 }
                 StateKey::Pmk { client, .. } if is_client_mac(client) => {
                     activities
@@ -770,7 +782,12 @@ impl StateStore {
         let known: std::collections::HashSet<String> = activities.keys().cloned().collect();
         let stale: std::collections::HashSet<String> = activities
             .iter()
-            .filter(|(_, act)| at_ms.saturating_sub(act.activity_ms()) > stale_ms)
+            .filter(|(mac, act)| {
+                let associated = assoc_at
+                    .get(*mac)
+                    .is_some_and(|a| *a > last_disconnect.get(*mac).copied().unwrap_or(0));
+                !associated && at_ms.saturating_sub(act.activity_ms()) > stale_ms
+            })
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -1133,6 +1150,40 @@ mod state_tests {
         let rows = crate::users::build_users(&s, now);
         assert!(rows.iter().all(|u| u.mac != mac_old));
         assert!(rows.iter().any(|u| u.mac == mac_new));
+    }
+
+    #[test]
+    fn associated_idle_client_survives_expiry_until_disconnect() {
+        let s = StateStore::new("a");
+        let now = now_ms();
+        let mac = "02:00:00:00:00:11";
+        let set = |store: &StateStore, field: &str, v: serde_json::Value, ts: u64| {
+            store.apply_remote(StateUpdate {
+                key: StateKey::UserField { client: mac.into(), field: field.into() },
+                value: v,
+                version: Version { timestamp_ms: ts, controller_id: "a".into(), seq: 1 },
+                expires_at_ms: None,
+            });
+        };
+        let old = now - 20 * 60 * 1000;
+        set(&s, "ap", json!("ap1"), old);
+        set(&s, "assoc_at", json!(old), old);
+        set(&s, "last_seen", json!(old), old);
+        set(&s, "tk", json!({"tk": "aa", "kck_verified": true}), old);
+        assert_eq!(s.expire_stale_clients(now, crate::CLIENT_STALE_MS), 0,
+            "an idle but associated client must not expire without a disconnect event");
+        let rows = crate::users::build_users(&s, now);
+        assert!(rows.iter().any(|u| u.mac == mac),
+            "an idle associated client must remain visible without poll refresh");
+
+        // A real-time disconnect event ends the association; the row stays
+        // briefly as recently disconnected, then expires normally.
+        set(&s, "last_disconnect", json!({"at_ms": now - 1000, "reason": 3}), now - 1000);
+        assert!(crate::users::build_users(&s, now).iter().any(|u| u.mac == mac));
+        let later = now + crate::CLIENT_STALE_MS + 60_000;
+        assert!(s.expire_stale_clients(later, crate::CLIENT_STALE_MS) >= 5,
+            "disconnected client state must expire after the stale window");
+        assert!(crate::users::build_users(&s, later).iter().all(|u| u.mac != mac));
     }
 
     #[test]

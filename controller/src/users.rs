@@ -428,6 +428,22 @@ fn is_mac(s: &str) -> bool {
         && s.split(':').all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok())
 }
 
+/// True while the latest association has no newer disconnect event. An idle
+/// but still-associated client must stay visible without relying on a poll
+/// timer to refresh last_seen.
+fn session_associated(f: &HashMap<String, serde_json::Value>) -> bool {
+    let assoc = f.get("assoc_at").and_then(|v| v.as_u64());
+    let disconnect = f
+        .get("last_disconnect")
+        .and_then(|v| v.get("at_ms"))
+        .and_then(|v| v.as_u64());
+    match (assoc, disconnect) {
+        (Some(a), Some(d)) => a > d,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
     let blacklisted: std::collections::HashSet<String> = snap
@@ -508,7 +524,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             continue;
         }
         let activity = activities.get(&mac).map(|a| a.activity_ms()).unwrap_or(0);
-        if at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
+        if !session_associated(&f) && at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
             continue;
         }
         let has_any = [

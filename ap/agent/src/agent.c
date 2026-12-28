@@ -929,7 +929,10 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			       !strcmp(method, "assoc")) &&
 		    !ifname_is_keyed(ifname)) {
 			eapol_activate_iface(ifname);
-		} else if (ifname && (!strcmp(method, "sta-disassoc") ||
+		} else if (ifname && (!strcmp(method, "disassoc") ||
+				      !strcmp(method, "deauth") ||
+				      !strcmp(method, "local-deauth") ||
+				      !strcmp(method, "inactive-deauth") ||
 				      !strcmp(method, "sta-disassoc") ||
 				      !strcmp(method, "sta-deauth") ||
 				      !strcmp(method, "sta_disassoc") ||
@@ -3002,8 +3005,10 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	static int seen_n;
 	time_t now = time(NULL);
 	bool skip = false;
+	bool seen_before = false;
 	for (int i = 0; i < seen_n; i++) {
 		if (!strcasecmp(seen[i].mac, mac)) {
+			seen_before = true;
 			if (!force && now - seen[i].last < 20) {
 				skip = true;
 			} else {
@@ -3014,7 +3019,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	}
 	if (skip && !assoc_ms)
 		return;
-	if (seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
+	if (!seen_before && seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
 		snprintf(seen[seen_n].mac, sizeof(seen[seen_n].mac), "%s", mac);
 		seen[seen_n].last = now;
 		seen_n++;
