@@ -769,6 +769,43 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
 }
 
 #[test]
+fn invalid_dhcp_and_nd_checksums_do_not_set_join_timing() {
+    let store = Arc::new(StateStore::new("controller0"));
+    let client = "02:00:00:00:00:01";
+    let mac = mac_bytes(client);
+    set_client(&store, client, "ap1", 100);
+    let base = crate::now_ms();
+    crate::users::record_association(&store, client, "ap1", base, None, None);
+    let mut sim = Sim::new("controller0", &["controller0"], &[(100, "router0")], store.clone());
+    sim.now = base + 100;
+    let mut bad4 = dhcpv4_frame(1, 1, mac, 0x6161);
+    bad4[14 + 10] ^= 1;
+    let _ = sim.client("tun100", 100, &bad4);
+    let mut bad6 = dhcpv6_frame(
+        1, mac, mac, client_ll(1), [0x33, 0x33, 0, 1, 0, 2],
+        [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 546, 547,
+    );
+    bad6[14 + 40 + 6] ^= 1;
+    let _ = sim.client("tun100", 100, &bad6);
+    let mut bad_rs = rs_frame(mac, client_ll(1));
+    bad_rs[14 + 40 + 2] ^= 1;
+    let _ = sim.client("tun100", 100, &bad_rs);
+    for field in [
+        "dhcpv4_start", "dhcpv4_requests", "dhcpv6_start", "dhcpv6_requests",
+        "rs", "rs_count",
+    ] {
+        assert_eq!(
+            store.get(&StateKey::UserField { client: client.into(), field: field.into() }, sim.now),
+            None,
+            "{field}",
+        );
+    }
+    let _ = sim.client("tun100", 100, &rs_frame(mac, client_ll(1)));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.rs_delay_ms, Some(100));
+}
+
+#[test]
 fn late_first_observation_updates_addresses_but_not_join_timing() {
     let store = Arc::new(StateStore::new("controller0"));
     let client = "02:00:00:00:00:01";
