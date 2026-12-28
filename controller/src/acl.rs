@@ -777,8 +777,9 @@ pub fn apply_nft_ruleset(ruleset: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// Enable bridge hairpin on controller tunnel ports by default so same-AP
-/// client-to-client traffic can traverse the controller ACL.
+/// Keep bridge hairpin disabled on controller tunnel ports: tunnel ports are
+/// shared across APs/controllers and hairpinning broadcast/multicast there
+/// creates a packet loop. Client-side ports (AP wifi / split0) do the hairpin.
 pub fn ensure_controller_tunnel_hairpins() {
     let Ok(rd) = std::fs::read_dir("/sys/class/net") else { return; };
     for e in rd.flatten() {
@@ -788,7 +789,7 @@ pub fn ensure_controller_tunnel_hairpins() {
         }
         let p = format!("/sys/class/net/{name}/brport/hairpin_mode");
         if std::path::Path::new(&p).exists() {
-            let _ = std::fs::write(&p, "1\n");
+            let _ = std::fs::write(&p, "0\n");
         }
     }
 }
@@ -906,6 +907,14 @@ mod tests {
         assert!(!acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,50000,22,0x02), true));
         // site host any protocol allowed (inbound SYN too)
         assert!(acl.allow_frame(&eth_ipv4([10,0,5,9],[10,0,0,5],6,50000,22,0x02), true));
+    }
+
+    #[test]
+    fn controller_tunnel_ports_do_not_enable_hairpin() {
+        let src = include_str!("acl.rs");
+        assert!(src.contains("brport/hairpin_mode"), "hairpin cleanup missing");
+        assert!(src.contains("write(&p, \"0\\n\")"), "tunnel hairpin must be disabled");
+        assert!(!src.contains("write(&p, \"1\\n\")"), "tunnel hairpin must not be enabled");
     }
 
     #[test]
