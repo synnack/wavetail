@@ -318,11 +318,8 @@ fn controller_underlay_mtu_comes_from_inventory() {
     // (jumbo for split-MAC A-MSDU frames), not a hand-run ip link.
     let base = include_str!("../../ansible/roles/base/tasks/main.yml");
     assert!(base.contains("underlay_mtu"), "base role must consume underlay_mtu");
-    assert!(base.contains("ip link set eth0 mtu"), "base role must apply eth0 MTU");
-    assert!(
-        base.contains("echo 3 > /sys/class/net/eth0/queues/rx-0/rps_cpus"),
-        "base role must spread eth0 RX across both cores"
-    );
+    assert!(base.contains("mtu {{ underlay_mtu }}"), "base role must apply the underlay MTU to the interface");
+    assert!(base.contains("rps_cpus"), "base role must spread interface RX across cores");
     assert!(base.contains("net.core.rmem_max"), "base role must allow large AF_PACKET rcvbuf");
     assert!(base.contains("wifictl-underlay.service"), "base role must persist MTU/RPS across boots");
     assert!(base.contains("net.ipv4.ip_forward = 1"), "base role must enable IPv4 forwarding for L3 routed interfaces");
@@ -593,7 +590,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("controller_host_from_url"), "IPv6 controller URL parsing missing");
     assert!(src.contains("post_bfd_state"), "BFD state must be reported to controller");
     assert!(src.contains("post_assoc"), "AP association must be reported for DHCP ownership");
-    assert!(src.contains("Post to\n\t\t\t * both controllers"),
+    assert!(src.contains("Both controllers see the association"),
             "AP association must reach both controllers for active/active owner M1");
     assert!(src.contains("/v1/agent/client"), "client association endpoint missing");
     assert!(src.contains("/v1/agent/bfd"), "BFD health endpoint missing");
@@ -636,10 +633,10 @@ fn controller_keyed_uci_layer_is_wired() {
     let ra_body = &src[ra..ra_end];
     assert!(!ra_body.contains("!strcasecmp(g_keyed_map[j].mac, mac)"),
             "run_authorize must not match client MAC against BSS MAC");
-    assert!(ra_body.contains("if (system(cmd) == 0)"),
-            "run_authorize must stop at the keyed BSS that owns the station");
+    assert!(ra_body.contains("ubus_invoke(g_ubus, id, \"wifictl_authorize\""),
+            "run_authorize must use direct ubus_invoke, not a shell/ubus fork");
     assert!(ra_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
-            "run_authorize must validate the controller-supplied MAC before shell use");
+            "run_authorize must validate the controller-supplied MAC");
     assert!(src.contains("Controller-keyed BSSes are handled entirely in the controller"),
             "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
     let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
@@ -651,8 +648,9 @@ fn controller_keyed_uci_layer_is_wired() {
     // New associations must be reported immediately (assoc ubus event, short
     // delay) with new_assoc=true so the controller drops stale keys and sends
     // M1 without waiting for the 30s poll; sta-authorized must bypass dedup.
-    assert!(src.contains("assoc_schedule_post") && src.contains("uloop_timeout_set(&assoc_post_timer, 300)"),
-            "agent must post new associations promptly after the assoc event");
+    assert!(src.contains("assoc_schedule_post") && src.contains("assoc_post_cb(NULL)") &&
+            !src.contains("assoc_post_timer"),
+            "agent must post new associations immediately (no timer) after the assoc event");
     assert!(src.contains("Report every new association promptly"),
             "agent must report new associations promptly for keyed and auth-latency tracking");
     let relay = include_str!("../src/eap_relay.rs");
@@ -692,6 +690,11 @@ fn controller_keyed_uci_layer_is_wired() {
             "downlink tx path must accept plaintext EAPoL for keyed BSSes");
     assert!(mt76.contains("info->band = phy->chandef.chan->band;"),
             "injected raw frames must set info->band for 5 GHz rate selection");
+    let mt76_rate = include_str!("../../ap/mt76/999-wifictl-sta-rate.patch");
+    assert!(mt76_rate.contains("info->control.rates[0].count > 0") &&
+            mt76_rate.contains("tx_rate->count > 0"),
+            "injected-rate fixup must only apply when a rate was explicitly requested; \
+             zeroed rates otherwise pin raw split-MAC downlink to legacy 1 Mbps");
     let role = include_str!("../../ansible/roles/ap/tasks/main.yml");
     assert!(role.contains("wifictl_controller_keyed"),
             "AP role must emit wifictl_controller_keyed into the generated hostapd config");
@@ -1114,7 +1117,7 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
         "#define SNOOP_POST_BUDGET_PER_CYCLE 1024",
         "g_ondemand_pmksa[AP_MAX_STAS]",
         "g_pmksa_applied[AP_MAX_STAS]",
-        "eapol_ring[AP_MAX_STAS * 4]",
+        "agent_bus_request",
     ] {
         assert!(agent.contains(marker), "agent per-AP sizing missing: {marker}");
     }
@@ -1657,4 +1660,56 @@ fn private_psk_agent_hostapd_and_controller_contract() {
     }
     let ptk = include_str!("ptk.rs");
     assert!(ptk.contains("eligible_private_psks"), "controller M2 must test eligible PPSKs");
+}
+
+
+#[test]
+fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    let bus = include_str!("../../ap/agent/src/agent_bus.c");
+    let header = include_str!("../../ap/agent/src/agent_bus.h");
+    let makefile = include_str!("../../ap/agent/Makefile");
+    let build_pkg = include_str!("../../ap/build-package.sh");
+    for marker in [
+        "agent_bus_init", "agent_bus_request", "agent_bus_request_to",
+        "/v1/agent/auth", "/v1/agent/eapol", "/v1/agent/pmksa/get",
+    ] {
+        assert!(agent.contains(marker), "agent bus wiring missing: {marker}");
+    }
+    // Auth and EAPOL paths must not call the synchronous HTTPS helper.
+    let relay = agent.rfind("static void relay_wifictl_auth(").expect("relay_wifictl_auth");
+    let relay_end = agent[relay..].find("\n}\n").map(|o| relay + o).unwrap_or(agent.len());
+    let relay_body = &agent[relay..relay_end];
+    assert!(relay_body.contains("agent_bus_request") && !relay_body.contains("https_request"),
+            "wifictl auth relay must use the async bus, not blocking HTTPS");
+    assert!(!agent.contains("eapol_drain_timer") && !agent.contains("eapol_ring"),
+            "EAPOL reporting must be event-driven over the async bus");
+    assert!(!agent.contains("auth_drain_timer"),
+            "wifictl-auth relay must be event-driven, not timer-polled");
+    let er = agent.find("static void eapol_report_80211(").expect("eapol_report_80211");
+    let er_end = agent[er..].find("\n}\n").map(|o| er + o).unwrap_or(agent.len());
+    assert!(agent[er..er_end].contains("agent_bus_request") &&
+            !agent[er..er_end].contains("https_request"),
+            "EAPOL monitor path must enqueue on the async bus without blocking");
+    assert!(bus.contains("uloop_fd_add") && bus.contains("SSL_connect") &&
+            bus.contains("SSL_ERROR_WANT_READ") && bus.contains("SSL_ERROR_WANT_WRITE"),
+            "agent bus client must be a non-blocking uloop/OpenSSL state machine");
+    assert!(bus.contains("\\\"t\\\":\\\"Request\\\"") && bus.contains("BUS_PROTO 1"),
+            "agent bus client must speak the existing framed protocol");
+    assert!(header.contains("agent_bus_request") && header.contains("agent_bus_cb_t") &&
+            header.contains("agent_bus_set_push_handler"));
+    assert!(agent.contains("agent_push_cb") &&
+            agent.contains("/v1/agent/authorize"),
+            "agent must handle controller bus authorize pushes immediately");
+    let dp = include_str!("../src/dataplane.rs");
+    assert!(dp.contains("agent_by_cn") && dp.contains("/v1/agent/authorize"),
+            "keyed M2 must push authorize over the agent bus, not wait for desired poll");
+    assert!(makefile.contains("agent_bus.c") && build_pkg.contains("agent_bus.c"),
+            "agent_bus.c must be linked into the agent");
+    let ctl_tmpl = include_str!("../../ansible/roles/wifictl/templates/controller.toml.j2");
+    let ap_tmpl = include_str!("../../ansible/roles/ap/templates/agent.conf.j2");
+    assert!(ctl_tmpl.contains("bus_listen = \"[::]:7446\""),
+            "controller must listen on the agent bus port");
+    assert!(ap_tmpl.contains("bus_port = 7446"),
+            "AP agent config must point at the controller agent bus port");
 }

@@ -43,6 +43,7 @@
 #include <linux/filter.h>
 #include <libubus.h>
 #include <libubox/blobmsg.h>
+#include <libubox/blobmsg_json.h>
 #include <libubox/uloop.h>
 #include "arp_snoop_pkt.h"
 #include "beacon_policy.h"
@@ -54,7 +55,9 @@
 #include "bfd_timer.h"
 #include "bfd_pkt.h"
 #include "ops_probe.h"
+#include "agent_bus.h"
 static volatile int g_bindings_dirty;
+static struct ubus_context *g_ubus;
 static void controller_host_from_url(const char *url, char *out, size_t outlen);
 static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
@@ -172,6 +175,10 @@ static int g_pmksa_n;
 struct ondemand_pmksa { char iface[32]; char mac[18]; char pmkid[33]; };
 static struct ondemand_pmksa g_ondemand_pmksa[AP_MAX_STAS];
 static int g_ondemand_pmksa_n;
+struct ondemand_pending { char iface[32]; char mac[18]; uint64_t token; };
+static struct ondemand_pending g_ondemand_pending[AP_MAX_STAS];
+static int g_ondemand_pending_n;
+static uint64_t g_ondemand_token;
 
 static bool ifname_is_pmksa(const char *ifname)
 {
@@ -216,8 +223,6 @@ struct pending_assoc {
 };
 static struct pending_assoc g_pending_assoc[MAX_PENDING_ASSOC];
 static int g_pending_assoc_n;
-static struct uloop_timeout assoc_post_timer;
-static bool assoc_post_armed;
 static char g_boot_id[64];
 
 static void init_boot_id(void)
@@ -254,7 +259,6 @@ static uint64_t take_pending_assoc(const char *ifname, const char *mac)
 static void assoc_post_cb(struct uloop_timeout *timer)
 {
 	(void)timer;
-	assoc_post_armed = false;
 	int n = g_pending_assoc_n;
 	for (int i = 0; i < n && g_pending_assoc_n > 0; i++) {
 		/* Pop before posting: callbacks may schedule a new association
@@ -326,11 +330,8 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 		 sizeof(g_pending_assoc[g_pending_assoc_n].mac), "%s", cmac);
 	g_pending_assoc[g_pending_assoc_n].at_ms = now_ms();
 	g_pending_assoc_n++;
-	if (!assoc_post_armed) {
-		assoc_post_armed = true;
-		assoc_post_timer.cb = assoc_post_cb;
-		uloop_timeout_set(&assoc_post_timer, 300);
-	}
+	/* Event-driven: report immediately, never wait for a timer. */
+	assoc_post_cb(NULL);
 }
 
 /// Execute `{"authorize":[{"mac":"…"}]}` actions from a controller response:
@@ -382,11 +383,21 @@ static void run_authorize(const char *resp)
 			 * BSSes where the station is not associated, so the
 			 * first success is the right one. */
 			for (int j = 0; j < g_keyed_n; j++) {
-				char cmd[256];
-				snprintf(cmd, sizeof(cmd),
-					 "ubus call hostapd.%s wifictl_authorize '{\"addr\":\"%s\"}' 2>/dev/null",
-					 g_keyed_map[j].ifname, cmac);
-				if (system(cmd) == 0) {
+				if (!g_ubus || !safe_ft_token(g_keyed_map[j].ifname))
+					continue;
+				char obj[64];
+				snprintf(obj, sizeof(obj), "hostapd.%s",
+					 g_keyed_map[j].ifname);
+				uint32_t id = 0;
+				if (ubus_lookup_id(g_ubus, obj, &id) != 0)
+					continue;
+				struct blob_buf b = {0};
+				blob_buf_init(&b, 0);
+				blobmsg_add_string(&b, "addr", cmac);
+				int ret = ubus_invoke(g_ubus, id, "wifictl_authorize",
+						      b.head, NULL, NULL, 50);
+				blob_buf_free(&b);
+				if (ret == 0) {
 					fprintf(stderr, "authorize %s on %s method=%s\n",
 						cmac, g_keyed_map[j].ifname, method);
 					break;
@@ -397,6 +408,15 @@ static void run_authorize(const char *resp)
 	json_object_put(root);
 }
 
+static bool agent_push_cb(const char *path, const char *body, size_t body_len)
+{
+	(void)body_len;
+	if (path && !strcmp(path, "/v1/agent/authorize") && body) {
+		run_authorize(body);
+		return true;
+	}
+	return false;
+}
 
 /* Apply controller-provided OKC/FT PMKSA entries to hostapd via the standard
  * PMKSA_ADD control-interface command, and remove entries that disappeared
@@ -569,6 +589,7 @@ struct config {
 	int report_timeout_s;
 	int strikes;
 	int blacklist_s;
+	int bus_port;
 };
 
 struct client_state {
@@ -613,7 +634,6 @@ static const char *canonical_tunnel_mode(const char *mode)
 	if (!strcmp(mode, "gre-plain")) return "gre-decrypted";
 	return mode;
 }
-static struct ubus_context *g_ubus;
 static struct ubus_subscriber g_sub;
 static struct iface_entry g_ifaces[MAX_IFACES];
 static int g_iface_count;
@@ -668,7 +688,7 @@ static bool sta_authorized_ubus(const char *iface, const char *mac)
 	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
 		return false;
 	struct sta_auth_ctx ctx = { .mac = mac, .authorized = false };
-	ubus_invoke(g_ubus, id, "get_clients", NULL, sta_auth_cb, &ctx, 150);
+	ubus_invoke(g_ubus, id, "get_clients", NULL, sta_auth_cb, &ctx, 50);
 	return ctx.authorized;
 }
 
@@ -776,6 +796,7 @@ static int load_config(const char *path, struct config *cfg)
 		else if (!strcmp(k, "report_timeout_s")) cfg->report_timeout_s = atoi(buf);
 		else if (!strcmp(k, "strikes")) cfg->strikes = atoi(buf);
 		else if (!strcmp(k, "blacklist_s")) cfg->blacklist_s = atoi(buf);
+		else if (!strcmp(k, "bus_port")) cfg->bus_port = atoi(buf);
 	}
 	fclose(f);
 	return 0;
@@ -885,7 +906,8 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			fetch_pmksa_on_demand(ifname, addr);
 		}
 		if (ifname && (!strcmp(method, "probe") || !strcmp(method, "auth") ||
-			       !strcmp(method, "assoc"))) {
+			       !strcmp(method, "assoc")) &&
+		    !ifname_is_keyed(ifname)) {
 			eapol_activate_iface(ifname);
 		} else if (ifname && (!strcmp(method, "sta-disassoc") ||
 				      !strcmp(method, "sta-disassoc") ||
@@ -2564,12 +2586,35 @@ static int ifname_vlan(const char *ifname)
 	return vlan;
 }
 
+struct ubus_json_ctx {
+	char *out;
+	size_t outlen;
+	bool ok;
+};
+
+static void ubus_json_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	(void)type;
+	struct ubus_json_ctx *ctx = req ? req->priv : NULL;
+	if (!ctx || !msg)
+		return;
+	char *json = blobmsg_format_json(msg, true);
+	if (!json)
+		return;
+	if (json[0]) {
+		int n = snprintf(ctx->out, ctx->outlen, "%s", json);
+		if (n > 0 && (size_t)n < ctx->outlen)
+			ctx->ok = true;
+	}
+	free(json);
+}
+
 static bool ubus_call_json(const char *iface, const char *method, const char *mac,
 			   char *out, size_t outlen)
 {
 	unsigned int m[6];
 	char extra[2], cmac[18];
-	if (!iface || !safe_ft_token(iface) || !method || !out || outlen < 8)
+	if (!g_ubus || !iface || !safe_ft_token(iface) || !method || !out || outlen < 8)
 		return false;
 	if (!mac || sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
 			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6 ||
@@ -2578,17 +2623,18 @@ static bool ubus_call_json(const char *iface, const char *method, const char *ma
 		return false;
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
-	char cmd[256];
-	snprintf(cmd, sizeof(cmd),
-		 "ubus call hostapd.%s %s '{\"addr\":\"%s\"}' 2>/dev/null",
-		 iface, method, cmac);
-	FILE *fp = popen(cmd, "r");
-	if (!fp)
+	char obj[64];
+	snprintf(obj, sizeof(obj), "hostapd.%s", iface);
+	uint32_t id = 0;
+	if (ubus_lookup_id(g_ubus, obj, &id) != 0)
 		return false;
-	size_t n = fread(out, 1, outlen - 1, fp);
-	out[n] = 0;
-	int rc = pclose(fp);
-	return rc == 0 && n > 0;
+	struct blob_buf b = {0};
+	blob_buf_init(&b, 0);
+	blobmsg_add_string(&b, "addr", cmac);
+	struct ubus_json_ctx ctx = { .out = out, .outlen = outlen, .ok = false };
+	int ret = ubus_invoke(g_ubus, id, method, b.head, ubus_json_cb, &ctx, 50);
+	blob_buf_free(&b);
+	return ret == 0 && ctx.ok;
 }
 
 static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
@@ -2608,9 +2654,82 @@ static bool pmksa_add_ubus(const char *iface, const char *mac, const char *pmk,
 	blobmsg_add_string(&b, "pmkid", pmkid);
 	blobmsg_add_u32(&b, "akmp", (uint32_t)akmp);
 	blobmsg_add_u32(&b, "expires", (uint32_t)expires);
-	int ret = ubus_invoke(g_ubus, id, "wifictl_pmksa_add", b.head, NULL, NULL, 100);
+	int ret = ubus_invoke(g_ubus, id, "wifictl_pmksa_add", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 	return ret == 0;
+}
+
+/* On-demand PMKSA lookup from the controller key service. Called on probe,
+ * auth and assoc so a roaming client gets the target-BSS PMKSA into hostapd
+ * even when desired-state preprovisioning has not arrived yet. */
+struct pmksa_req_ctx {
+	char ifname[IFNAMSIZ];
+	char cmac[18];
+	uint64_t token;
+};
+
+static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
+			   const char *body, size_t body_len)
+{
+	(void)status; (void)body_len;
+	struct pmksa_req_ctx *ctx = vctx;
+	if (!ctx)
+		return;
+	int pending_idx = -1;
+	for (int i = 0; i < g_ondemand_pending_n; i++) {
+		if (!strcmp(g_ondemand_pending[i].iface, ctx->ifname) &&
+		    !strcasecmp(g_ondemand_pending[i].mac, ctx->cmac) &&
+		    g_ondemand_pending[i].token == ctx->token) {
+			pending_idx = i;
+			break;
+		}
+	}
+	if (pending_idx < 0)
+		return; /* forgotten or reset while request was in flight */
+	g_ondemand_pending[pending_idx] =
+		g_ondemand_pending[--g_ondemand_pending_n];
+	if (!ok || !body)
+		return;
+	json_object *root = json_tokener_parse(body);
+	if (!root)
+		return;
+	json_object *pm = NULL;
+	if (json_object_object_get_ex(root, "pmksa", &pm) && pm &&
+	    json_object_get_type(pm) == json_type_object) {
+		const char *pmk = json_get_string(pm, "pmk");
+		const char *pmkid = json_get_string(pm, "pmkid");
+		const char *pif = json_get_string(pm, "iface");
+		json_object *o = NULL;
+		int akmp = 1, expires = 43200;
+		if (json_object_object_get_ex(pm, "akmp", &o) && o)
+			akmp = json_object_get_int(o);
+		if (json_object_object_get_ex(pm, "expires_s", &o) && o)
+			expires = json_object_get_int(o);
+		if (expires <= 0 || expires > 86400)
+			expires = 43200;
+		if (akmp <= 0)
+			akmp = 1;
+		bool hex_ok = pmk && strlen(pmk) == 64 &&
+			      pmkid && strlen(pmkid) == 32 &&
+			      (!pif || !strcmp(pif, ctx->ifname));
+		if (hex_ok) {
+			for (const char *p = pmk; *p; p++)
+				if (!isxdigit((unsigned char)*p)) hex_ok = false;
+			for (const char *p = pmkid; *p; p++)
+				if (!isxdigit((unsigned char)*p)) hex_ok = false;
+		}
+		if (hex_ok && pmksa_add_ubus(ctx->ifname, ctx->cmac, pmk, pmkid,
+					     akmp, expires)) {
+			if (g_ondemand_pmksa_n < AP_MAX_STAS) {
+				struct ondemand_pmksa *e =
+					&g_ondemand_pmksa[g_ondemand_pmksa_n++];
+				snprintf(e->iface, sizeof(e->iface), "%s", ctx->ifname);
+				snprintf(e->mac, sizeof(e->mac), "%s", ctx->cmac);
+				snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
+			}
+		}
+	}
+	json_object_put(root);
 }
 
 /* On-demand PMKSA lookup from the controller key service. Called on probe,
@@ -2634,63 +2753,45 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 		    !strcasecmp(g_ondemand_pmksa[j].mac, cmac))
 			return;
 	}
+	for (int j = 0; j < g_ondemand_pending_n; j++) {
+		if (!strcmp(g_ondemand_pending[j].iface, ifname) &&
+		    !strcasecmp(g_ondemand_pending[j].mac, cmac))
+			return;
+	}
+	if (g_ondemand_pmksa_n + g_ondemand_pending_n >= AP_MAX_STAS)
+		return;
 	char body[256];
 	int blen = snprintf(body, sizeof(body),
 			    "{\"mac\":\"%s\",\"iface\":\"%s\"}", cmac, ifname);
 	if (blen <= 0 || blen >= (int)sizeof(body))
 		return;
-	for (int c = 0; c < g_cfg.controller_count; c++) {
-		size_t rlen = 0;
-		char *resp = https_request(g_cfg.controllers[c], "POST",
-					   "/v1/agent/pmksa/get", body, (size_t)blen,
-					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-		if (!resp)
-			continue;
-		json_object *root = json_tokener_parse(resp);
-		free(resp);
-		if (!root)
-			continue;
-		json_object *pm = NULL;
-		bool ok = false;
-		if (json_object_object_get_ex(root, "pmksa", &pm) && pm &&
-		    json_object_get_type(pm) == json_type_object) {
-			const char *pmk = json_get_string(pm, "pmk");
-			const char *pmkid = json_get_string(pm, "pmkid");
-			const char *pif = json_get_string(pm, "iface");
-			json_object *o = NULL;
-			int akmp = 1, expires = 43200;
-			if (json_object_object_get_ex(pm, "akmp", &o) && o)
-				akmp = json_object_get_int(o);
-			if (json_object_object_get_ex(pm, "expires_s", &o) && o)
-				expires = json_object_get_int(o);
-			if (expires <= 0 || expires > 86400)
-				expires = 43200;
-			if (akmp <= 0)
-				akmp = 1;
-			bool hex_ok = pmk && strlen(pmk) == 64 &&
-				      pmkid && strlen(pmkid) == 32 &&
-				      (!pif || !strcmp(pif, ifname));
-			if (hex_ok) {
-				for (const char *p = pmk; *p; p++)
-					if (!isxdigit((unsigned char)*p)) hex_ok = false;
-				for (const char *p = pmkid; *p; p++)
-					if (!isxdigit((unsigned char)*p)) hex_ok = false;
-			}
-			if (hex_ok &&
-			    pmksa_add_ubus(ifname, cmac, pmk, pmkid, akmp, expires)) {
-				if (g_ondemand_pmksa_n < AP_MAX_STAS) {
-					struct ondemand_pmksa *e =
-						&g_ondemand_pmksa[g_ondemand_pmksa_n++];
-					snprintf(e->iface, sizeof(e->iface), "%s", ifname);
-					snprintf(e->mac, sizeof(e->mac), "%s", cmac);
-					snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
-				}
-				ok = true;
+	struct pmksa_req_ctx *ctx = calloc(1, sizeof(*ctx));
+	if (!ctx)
+		return;
+	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
+	snprintf(ctx->cmac, sizeof(ctx->cmac), "%s", cmac);
+	ctx->token = ++g_ondemand_token;
+	if (!ctx->token)
+		ctx->token = ++g_ondemand_token;
+	if (g_ondemand_pending_n >= AP_MAX_STAS) {
+		free(ctx);
+		return;
+	}
+	struct ondemand_pending *pe =
+		&g_ondemand_pending[g_ondemand_pending_n++];
+	snprintf(pe->iface, sizeof(pe->iface), "%s", ifname);
+	snprintf(pe->mac, sizeof(pe->mac), "%s", cmac);
+	pe->token = ctx->token;
+	if (!agent_bus_request("POST", "/v1/agent/pmksa/get", body, (size_t)blen,
+			       fetch_pmksa_cb, ctx)) {
+		/* bus took ownership of ctx; remove pending marker */
+		for (int j = 0; j < g_ondemand_pending_n; j++) {
+			if (g_ondemand_pending[j].token == pe->token) {
+				g_ondemand_pending[j] =
+					g_ondemand_pending[--g_ondemand_pending_n];
+				break;
 			}
 		}
-		json_object_put(root);
-		if (ok)
-			break;
 	}
 }
 
@@ -2702,6 +2803,15 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac)
 		if (!strcmp(g_ondemand_pmksa[j].iface, iface) &&
 		    !strcasecmp(g_ondemand_pmksa[j].mac, mac)) {
 			g_ondemand_pmksa[j] = g_ondemand_pmksa[--g_ondemand_pmksa_n];
+			continue;
+		}
+		j++;
+	}
+	for (int j = 0; j < g_ondemand_pending_n; ) {
+		if (!strcmp(g_ondemand_pending[j].iface, iface) &&
+		    !strcasecmp(g_ondemand_pending[j].mac, mac)) {
+			g_ondemand_pending[j] =
+				g_ondemand_pending[--g_ondemand_pending_n];
 			continue;
 		}
 		j++;
@@ -2751,17 +2861,8 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 			 mac, ifname, tk, suite, aa, ft ? "true" : "false");
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
-	for (int c = 0; c < g_cfg.controller_count; c++) {
-		size_t rlen = 0;
-		char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/tk",
-					   body, (size_t)n, g_cfg.cert, g_cfg.key,
-					   g_cfg.ca, &rlen);
-		if (resp) {
-			fprintf(stderr, "keyed tk reported %s on %s\n", mac, ifname);
-			free(resp);
-			break;
-		}
-	}
+	if (!agent_bus_request("POST", "/v1/agent/tk", body, (size_t)n, NULL, NULL))
+		fprintf(stderr, "keyed tk bus enqueue failed for %s on %s\n", mac, ifname);
 }
 
 static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned *akm,
@@ -2821,18 +2922,8 @@ static void report_sta_pmk(const char *iface, const char *mac)
 		int n = snprintf(body, sizeof(body),
 				 "{\"mac\":\"%s\",\"iface\":\"%s\",\"xxkey\":\"%s\"}",
 				 mac, iface, pmk);
-		if (n > 0 && n < (int)sizeof(body)) {
-			for (int c = 0; c < g_cfg.controller_count; c++) {
-				size_t rlen = 0;
-				char *resp = https_request(g_cfg.controllers[c], "POST",
-							   "/v1/agent/xxkey", body, (size_t)n,
-							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-				if (resp) {
-					free(resp);
-					break;
-				}
-			}
-		}
+		if (n > 0 && n < (int)sizeof(body))
+			agent_bus_request("POST", "/v1/agent/xxkey", body, (size_t)n, NULL, NULL);
 	}
 	json_object_put(root);
 }
@@ -2860,16 +2951,15 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 			 cmac, ifname, reason);
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t rlen = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST",
-					   "/v1/agent/disconnect", body, (size_t)n,
-					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-		if (resp) {
-			free(resp);
-			break;
-		}
-	}
+	agent_bus_request("POST", "/v1/agent/disconnect", body, (size_t)n, NULL, NULL);
+}
+
+static void assoc_bus_cb(void *ctx, bool ok, const char *status,
+			 const char *body, size_t body_len)
+{
+	(void)ctx; (void)status; (void)body_len;
+	if (ok && body)
+		run_authorize(body);
 }
 
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
@@ -2931,38 +3021,26 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	if (authorized_ms)
 		snprintf(authorized_field, sizeof(authorized_field),
 			 ",\"authorized_mono_ms\":%llu", (unsigned long long)authorized_ms);
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		/* Establish the pooled TLS connection before sampling send time. */
-		(void)https_preconnect(g_cfg.controllers[i], g_cfg.cert, g_cfg.key, g_cfg.ca);
-		/* Include time spent trying an unavailable controller. */
-		char assoc_field[160] = "", body[700];
-		if (assoc_ms)
-			snprintf(assoc_field, sizeof(assoc_field),
-				 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu%s%s%s",
-				 (unsigned long long)assoc_ms, (unsigned long long)now_ms(),
-				 g_boot_id[0] ? ",\"boot_id\":\"" : "",
-				 g_boot_id[0] ? g_boot_id : "",
-				 g_boot_id[0] ? "\"" : "");
-		int n = snprintf(body, sizeof(body),
-				 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s%s%s}",
-				 mac, vlan, band, ifname, authorized ? "true" : "false",
-				 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field,
-				 assoc_field, authorized_field);
-		if (n <= 0 || n >= (int)sizeof(body))
-			return;
-		size_t len = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/client",
-					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-		if (resp) {
-			/* The controller may piggyback authorize actions on
-			 * the association response (keyed BSSes: the agent
-			 * sets the port-authorized bit on its behalf). Post to
-			 * both controllers so the active/active owner generates
-			 * the M1 that matches the L2-hashed raw M2 path. */
-			run_authorize(resp);
-			free(resp);
-		}
-	}
+	char assoc_field[160] = "", body[700];
+	if (assoc_ms)
+		snprintf(assoc_field, sizeof(assoc_field),
+			 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu%s%s%s",
+			 (unsigned long long)assoc_ms, (unsigned long long)now_ms(),
+			 g_boot_id[0] ? ",\"boot_id\":\"" : "",
+			 g_boot_id[0] ? g_boot_id : "",
+			 g_boot_id[0] ? "\"" : "");
+	int n = snprintf(body, sizeof(body),
+			 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s%s%s}",
+			 mac, vlan, band, ifname, authorized ? "true" : "false",
+			 new_assoc ? ",\"new_assoc\":true" : "", ft_field, psk_field,
+			 assoc_field, authorized_field);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	/* Both controllers see the association so the active/active owner
+	 * generates the M1 matching the L2-hashed raw M2 path. */
+	for (int i = 0; i < g_cfg.controller_count; i++)
+		agent_bus_request_to(i, "POST", "/v1/agent/client", body, (size_t)n,
+				     assoc_bus_cb, NULL);
 }
 
 static void post_bfd_state(const char *ip, bool up)
@@ -2972,13 +3050,9 @@ static void post_bfd_state(const char *ip, bool up)
 			 ip, up ? "true" : "false");
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t len = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/bfd",
-					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-		if (resp)
-			free(resp);
-	}
+	for (int i = 0; i < g_cfg.controller_count; i++)
+		agent_bus_request_to(i, "POST", "/v1/agent/bfd", body, (size_t)n,
+				     NULL, NULL);
 }
 
 /// Extract the controller host from an https://[v6]:port/... or
@@ -3607,14 +3681,6 @@ static int is_eapol_llc(const unsigned char *p)
 	       p[6] == 0x88 && p[7] == 0x8E;
 }
 
-struct eapol_ring_entry {
-	char src[18];
-	char dst[18];
-	char iface[IFNAMSIZ];
-	char frame_hex[600];
-};
-static struct eapol_ring_entry eapol_ring[AP_MAX_STAS * 4];
-static int eapol_ring_head, eapol_ring_tail, eapol_ring_count;
 
 static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen)
 {
@@ -3667,9 +3733,38 @@ static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char
 	blob_buf_init(&b, 0);
 	blobmsg_add_string(&b, "addr", mac);
 	blobmsg_add_string(&b, "frame", frame_hex);
-	int ret = ubus_invoke(g_ubus, id, "wifictl_auth_tx", b.head, NULL, NULL, 200);
+	int ret = ubus_invoke(g_ubus, id, "wifictl_auth_tx", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 	return ret == 0;
+}
+
+struct auth_req_ctx {
+	char ifname[IFNAMSIZ];
+	char mac[18];
+};
+
+static void auth_bus_cb(void *vctx, bool ok, const char *status,
+			const char *body, size_t body_len)
+{
+	(void)status; (void)body_len;
+	struct auth_req_ctx *ctx = vctx;
+	if (!ctx)
+		return;
+	if (!ok || !body) {
+		fprintf(stderr, "auth bus failed for %s on %s\n",
+			ctx->mac, ctx->ifname);
+		return;
+	}
+	json_object *root = json_tokener_parse(body);
+	if (!root)
+		return;
+	const char *out = json_get_string(root, "frame");
+	if (auth_hex_ok(out, 30, 512)) {
+		if (!hostapd_auth_tx_ubus(ctx->ifname, ctx->mac, out))
+			fprintf(stderr, "auth tx ubus failed for %s on %s\n",
+				ctx->mac, ctx->ifname);
+	}
+	json_object_put(root);
 }
 
 static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
@@ -3683,26 +3778,13 @@ static void relay_wifictl_auth(const char *ifname, const char *mac, const char *
 		mac, ifname, frame_hex);
 	if (n <= 0 || n >= (int)sizeof(body))
 		return;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t rlen = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST",
-					   "/v1/agent/auth", body, (size_t)n,
-					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-		if (!resp)
-			continue;
-		json_object *root = json_tokener_parse(resp);
-		free(resp);
-		if (!root)
-			break;
-		const char *out = json_get_string(root, "frame");
-		if (auth_hex_ok(out, 30, 512)) {
-			if (!hostapd_auth_tx_ubus(ifname, mac, out))
-				fprintf(stderr, "auth tx ubus failed for %s on %s\n",
-					mac, ifname);
-		}
-		json_object_put(root);
-		break;
-	}
+	struct auth_req_ctx *ctx = calloc(1, sizeof(*ctx));
+	if (!ctx)
+		return;
+	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
+	snprintf(ctx->mac, sizeof(ctx->mac), "%s", mac);
+	agent_bus_request("POST", "/v1/agent/auth", body, (size_t)n,
+			  auth_bus_cb, ctx);
 }
 
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
@@ -3748,54 +3830,14 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	char frame_hex[600];
 	if (hex_encode(eapol, eapol_len, frame_hex, sizeof(frame_hex)) < 0) return;
 
-	/* Queue to a file-scope ring drained by a 200ms timer; an inline HTTPS
-	 * POST blocks for up to seconds and the socket buffer overflows,
-	 * dropping the very M2 we came here for. */
-	if (eapol_ring_count < (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]))) {
-		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_tail];
-		snprintf(e->src, sizeof(e->src), "%s", src);
-		snprintf(e->dst, sizeof(e->dst), "%s", dst);
-		snprintf(e->iface, sizeof(e->iface), "%s", iface ? iface : "");
-		snprintf(e->frame_hex, sizeof(e->frame_hex), "%s", frame_hex);
-		eapol_ring_tail = (eapol_ring_tail + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
-		eapol_ring_count++;
-	}
+	char body[1200];
+	int n = snprintf(body, sizeof(body),
+		"{\"src\":\"%s\",\"dst\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
+		src, dst, iface ? iface : "", frame_hex);
+	if (n > 0 && n < (int)sizeof(body))
+		agent_bus_request("POST", "/v1/agent/eapol", body, (size_t)n,
+				  assoc_bus_cb, NULL);
 }
-
-static void eapol_drain_cb(struct uloop_timeout *timer)
-{
-	for (int drained = 0; drained < 8 && eapol_ring_count > 0; drained++) {
-		struct eapol_ring_entry *e = &eapol_ring[eapol_ring_head];
-		char body[1200];
-		int n = snprintf(body, sizeof(body),
-			"{\"src\":\"%s\",\"dst\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
-			e->src, e->dst, e->iface, e->frame_hex);
-		if (n > 0 && n < (int)sizeof(body)) {
-			for (int i = 0; i < g_cfg.controller_count; i++) {
-				size_t rlen = 0;
-				char *resp = https_request(g_cfg.controllers[i], "POST",
-							   "/v1/agent/eapol", body, (size_t)n,
-							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-				if (resp) {
-					fprintf(stderr, "eapol reported %s->%s resp=%.*s\n",
-						e->src, e->dst,
-						(int)(rlen > 200 ? 200 : rlen), resp);
-					/* Controller-keyed BSSes: M2 verification
-					 * completes the handshake controller-side;
-					 * the authorize action rides the response. */
-					run_authorize(resp);
-					free(resp);
-					break;
-				}
-			}
-		}
-		eapol_ring_head = (eapol_ring_head + 1) % (int)(sizeof(eapol_ring) / sizeof(eapol_ring[0]));
-		eapol_ring_count--;
-	}
-	uloop_timeout_set(timer, 50);
-}
-
-static struct uloop_timeout eapol_drain_timer = { .cb = eapol_drain_cb };
 
 static void eapol_sniff_read(int fd)
 {
@@ -4810,6 +4852,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	/* hostapd restarts on wifi reconf and loses all PMKSA cache entries. */
 	g_pmksa_applied_n = 0;
 	g_ondemand_pmksa_n = 0;
+	g_ondemand_pending_n = 0;
 	/* Wait briefly for the BSS netdevs to appear, then tell mt7915 which
 	 * BSSIDs are keyless/raw split-MAC. */
 	for (int t = 0; t < 50; t++) {
@@ -5247,15 +5290,8 @@ static void flush_beacon_obs(void)
 		if (len <= 0)
 			break;
 		for (int c = 0; c < g_cfg.controller_count; c++) {
-			size_t rlen = 0;
-			char *resp = https_request(g_cfg.controllers[c], "POST",
-						   "/v1/agent/beacon-report", body,
-						   len, g_cfg.cert, g_cfg.key,
-						   g_cfg.ca, &rlen);
-			if (!resp)
-				continue;
-			free(resp);
-			break;
+			agent_bus_request_to(c, "POST", "/v1/agent/beacon-report",
+					     body, len, NULL, NULL);
 		}
 	}
 }
@@ -5601,7 +5637,7 @@ static void pmksa_del_ubus(uint32_t iface_id, const char *mac)
 	struct blob_buf b = {0};
 	blob_buf_init(&b, 0);
 	blobmsg_add_string(&b, "addr", mac);
-	ubus_invoke(g_ubus, iface_id, "wifictl_pmksa_del", b.head, NULL, NULL, 100);
+	ubus_invoke(g_ubus, iface_id, "wifictl_pmksa_del", b.head, NULL, NULL, 50);
 	blob_buf_free(&b);
 }
 
@@ -5826,13 +5862,9 @@ static void flush_fp_events(void)
 			off += l;
 		}
 		body[off++] = ']';
-		for (int c = 0; c < g_cfg.controller_count; c++) {
-			size_t rlen = 0;
-			char *resp = https_request(g_cfg.controllers[c], "POST",
-						   "/v1/agent/fingerprint", body, off,
-						   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-			free(resp);
-		}
+		for (int c = 0; c < g_cfg.controller_count; c++)
+			agent_bus_request_to(c, "POST", "/v1/agent/fingerprint",
+					     body, off, NULL, NULL);
 		free(body);
 		for (int i = 0; i < take; i++)
 			free(g_fp_events[i]);
@@ -6488,6 +6520,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	init_boot_id();
+	if (g_cfg.bus_port <= 0)
+		g_cfg.bus_port = 7446;
 	uloop_init();
 	g_ubus = ubus_connect(NULL);
 	if (!g_ubus) {
@@ -6511,6 +6545,7 @@ int main(int argc, char **argv)
 		for (int i = 0; i < iters; i++) {
 			pmksa_del(iface, mac);
 			g_ondemand_pmksa_n = 0;
+	g_ondemand_pending_n = 0;
 			struct timespec t0, t1;
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			fetch_pmksa_on_demand(iface, mac);
@@ -6536,11 +6571,20 @@ int main(int argc, char **argv)
 	if (ubus_register_subscriber(g_ubus, &g_sub) < 0)
 		fprintf(stderr, "failed to register ubus subscriber\n");
 
+	/* Non-blocking mTLS agent bus to each controller. */
+	agent_bus_set_push_handler(agent_push_cb);
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		char host[256];
+		controller_host_from_url(g_cfg.controllers[i], host, sizeof(host));
+		if (host[0])
+			agent_bus_init(i, host, g_cfg.bus_port, g_cfg.cert,
+				       g_cfg.key, g_cfg.ca, agent_ap_name());
+	}
+
 	bfd_init();
 	poll_eapol(); /* bind monitors only for raw BSSes with stations */
 	eapol_idle_timer.cb = eapol_idle_cb;
 	uloop_timeout_set(&eapol_idle_timer, 1000);
-	uloop_timeout_set(&eapol_drain_timer, 200);
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;
 	uloop_timeout_set(&desired_timer, 5000);

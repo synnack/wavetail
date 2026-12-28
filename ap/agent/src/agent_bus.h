@@ -1,0 +1,35 @@
+#ifndef WIFICTL_AGENT_BUS_H
+#define WIFICTL_AGENT_BUS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Non-blocking client for the controller's framed mTLS agent bus
+ * (controller/src/agent_bus.rs). One connection per controller is kept
+ * open; requests are multiplexed by id and responses are delivered from
+ * uloop callbacks. No call blocks the agent main loop.
+ *
+ * The bus client takes ownership of `ctx` and always frees it after
+ * invoking `cb` (or on immediate failure). Callers must pass malloc'd
+ * context or NULL.
+ */
+typedef void (*agent_bus_cb_t)(void *ctx, bool ok, const char *status,
+			       const char *body, size_t body_len);
+typedef bool (*agent_bus_push_cb_t)(const char *path, const char *body,
+				    size_t body_len);
+
+void agent_bus_set_push_handler(agent_bus_push_cb_t cb);
+void agent_bus_init(int idx, const char *host, int port,
+		    const char *cert, const char *key, const char *ca,
+		    const char *ap_name);
+bool agent_bus_request(const char *method, const char *path,
+		       const char *body, size_t body_len,
+		       agent_bus_cb_t cb, void *ctx);
+bool agent_bus_request_to(int idx, const char *method, const char *path,
+			  const char *body, size_t body_len,
+			  agent_bus_cb_t cb, void *ctx);
+bool agent_bus_ready(void);
+
+#endif

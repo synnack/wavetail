@@ -211,18 +211,21 @@ where
                 let cn = ap.clone();
                 let inflight = inflight.clone();
                 tokio::task::spawn_blocking(move || {
-                    // route() is async; run it on a per-request current-thread
-                    // runtime. Blocking-pool threads are cheap and the EAP
-                    // routes block on FreeRADIUS anyway.
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build();
-                    let out = match rt {
-                        Ok(rt) => rt.block_on(crate::api::route(
+                    // route() is async; reuse one current-thread runtime per
+                    // blocking-pool thread instead of building a runtime per
+                    // request (storm path).
+                    thread_local! {
+                        static ROUTE_RT: tokio::runtime::Runtime =
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("agent bus route runtime");
+                    }
+                    let out = ROUTE_RT.with(|rt| {
+                        rt.block_on(crate::api::route(
                             &store, &method, &path, &body, is_admin, Some(&cn), None,
-                        )),
-                        Err(_) => b"HTTP/1.1 500 Internal Server Error\r\n\r\n".to_vec(),
-                    };
+                        ))
+                    });
                     let (status, body) = split_status(&out);
                     // Release the slot before queueing the response: the
                     // agent may pipeline the next request before draining
@@ -238,7 +241,11 @@ where
             AgentBusMessage::Response { .. } | AgentBusMessage::Push { .. } => {}
         }
     }
-    registry().lock().ok().map(|mut m| m.remove(&ap));
+    registry().lock().ok().map(|mut m| {
+        if m.get(&ap).map(|h| h.tx.same_channel(&tx)).unwrap_or(false) {
+            m.remove(&ap);
+        }
+    });
     drop(tx);
     let _ = writer.await;
 }

@@ -3,6 +3,7 @@ controllers = [{% for ctl in groups["controllers"] | default([]) %}{% set ip = h
 cert = "/etc/wifictl/pki/ap.crt"
 key = "/etc/wifictl/pki/ap.key"
 ca = "/etc/wifictl/pki/ca.crt"
+bus_port = 7446
 poll_interval_s = 30
 hostname = "{{ inventory_hostname }}"
 binding_iface = "{{ ap_binding_iface | default("br100") }}"
