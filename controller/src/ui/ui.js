@@ -1240,7 +1240,14 @@ function updateFpStepUi() {
     p.classList.toggle('hidden', !fpEditMode || p.dataset.fpStep !== fpStep);
   });
   document.querySelectorAll('.fp-inspector').forEach(p => {
-    const show = !fpEditMode || p.dataset.fpStep === fpStep;
+    let show;
+    if (fpEditMode) {
+      show = p.dataset.fpStep === fpStep;
+    } else {
+      show = (p.dataset.fpStep === 'walls' && !!selectedWallId)
+        || (p.dataset.fpStep === 'areas' && !!selectedAreaName)
+        || (p.dataset.fpStep === 'aps' && !!selectedAp);
+    }
     p.classList.toggle('hidden', !show);
   });
 }
@@ -2461,6 +2468,7 @@ $('fp-canvas').addEventListener('click', ev => {
     renderApInspector(fp);
     renderWallInspector(fp);
     renderAreaInspector(fp);
+    updateFpStepUi();
     drawFloor(fp);
     status('AP ' + hitAp.ap + ' selected');
     return;
@@ -2474,6 +2482,7 @@ $('fp-canvas').addEventListener('click', ev => {
     renderWallInspector(fp);
     renderApInspector(fp);
     renderAreaInspector(fp);
+    updateFpStepUi();
     drawFloor(fp);
     status('wall ' + hit.id + ' selected');
     return;
@@ -2487,6 +2496,7 @@ $('fp-canvas').addEventListener('click', ev => {
     renderAreaInspector(fp);
     renderWallInspector(fp);
     renderApInspector(fp);
+    updateFpStepUi();
     drawFloor(fp);
     status('area ' + hitArea.area + ' selected');
     return;
@@ -2498,6 +2508,7 @@ $('fp-canvas').addEventListener('click', ev => {
     renderWallInspector(fp);
     renderApInspector(fp);
     renderAreaInspector(fp);
+    updateFpStepUi();
     drawFloor(fp);
   }
 });
