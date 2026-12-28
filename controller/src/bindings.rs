@@ -1568,3 +1568,14 @@ fn agent_11k_rrm_neighbor_and_beacon_report_wiring_is_present() {
     let api = include_str!("../src/api.rs");
     assert!(api.contains("neighbor::desired_neighbors_json"));
 }
+
+#[test]
+fn client_role_acl_nft_is_wired_to_agent_and_desired_state() {
+    let api = include_str!("api.rs");
+    assert!(api.contains("\"acl_nft\": crate::acl::nft_ruleset"), "desired state must carry acl_nft");
+    let agent = include_str!("../../ap/agent/src/agent.c");
+    assert!(agent.contains("apply_desired_acl_nft"), "AP agent must apply acl_nft");
+    assert!(agent.contains("nft -f /etc/wifictl/acl.nft"), "AP agent must load the nft ruleset");
+    assert!(agent.contains("nft delete table bridge wifictl_acl"), "AP agent must remove the ACL table when empty");
+    assert!(agent.contains("!strcmp(key, \"acl_nft\")"), "acl_nft must be volatile in desired profile hash");
+}

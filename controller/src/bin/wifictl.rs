@@ -32,7 +32,7 @@ fn usage() -> ! {
            show configuration [<section>]  show active fleet.kdl or a subconfig (secrets unredacted)\n\
            show candidate                  show candidate config\n\
            show diff                       diff candidate vs active\n\
-           show users [<prefix>|sta <mac>|username <user>|troubled]\n\
+           show clients [<prefix>|sta <mac>|username <user>|troubled]\n\
                                            central STA/user table and per-STA detail\n\
            show aps [<ap-name>]            list APs, or detailed status for one AP\n\
            show controllers [detail]       list controllers or detailed controller state\n\
@@ -108,7 +108,7 @@ fn split_args(line: &str) -> Vec<String> {
     out
 }
 
-const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist"];
+const ROOTS: &[&str] = &["site", "syslog", "ui-user", "api-key", "ssid-profile", "radio-profile", "vlan", "ap-group", "ap", "blacklist", "client-role"];
 const SITE_PROPS: &[&str] = &["name", "country", "probe-domain", "name-server"];
 const SSID_PROPS: &[&str] = &[
     "ssid", "encryption", "tunnel-mode", "dtim-period", "key", "radius-server",
@@ -130,12 +130,15 @@ const UI_USER_PROPS: &[&str] = &["password-hash", "role", "disabled", "password"
 const API_KEY_PROPS: &[&str] = &["key", "key-generate", "role", "key-hash"];
 const SYSLOG_PROPS: &[&str] = &["enabled", "host", "port", "ca", "cert", "key", "facility"];
 const BLACKLIST_PROPS: &[&str] = &["reason"];
+const CLIENT_ROLE_PROPS: &[&str] = &["base-acl", "vlan", "acl"];
+const CLIENT_ROLE_RULE_PROPS: &[&str] = &["source-prefix", "destination-prefix", "protocol", "source-port", "destination-port", "action"];
+const BASE_ACLS: &[&str] = &["outbound-only", "none"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "users", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "clients", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk"];
 const SHOW_CONFIG_SECTIONS: &[&str] = &[
     "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
-    "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist",
+    "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist", "client-role",
 ];
 const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
     ("site", "site"),
@@ -159,6 +162,8 @@ const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
     ("aps", "ap"),
     ("ap", "ap"),
     ("blacklist", "blacklist"),
+    ("client-role", "client-role"),
+    ("client-roles", "client-role"),
 ];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
@@ -202,6 +207,7 @@ struct CompletionContext {
     areas: Vec<String>,
     mdns_devices: Vec<String>,
     blacklist: Vec<String>,
+    client_roles: Vec<String>,
 }
 
 impl CompletionContext {
@@ -232,6 +238,8 @@ impl CompletionContext {
         ctx.aps.sort();
         ctx.blacklist = fleet.blacklist.keys().cloned().collect();
         ctx.blacklist.sort();
+        ctx.client_roles = fleet.client_roles.keys().cloned().collect();
+        ctx.client_roles.sort();
         ctx
     }
 
@@ -248,6 +256,7 @@ impl CompletionContext {
             "area" => self.areas.clone(),
             "mdns-device" => self.mdns_devices.clone(),
             "blacklist" => self.blacklist.clone(),
+            "client-role" => self.client_roles.clone(),
             _ => Vec::new(),
         }
     }
@@ -301,6 +310,7 @@ fn props_for_root(root: &str) -> &'static [&'static str] {
         "ap-group" => GROUP_PROPS,
         "ap" => AP_PROPS,
         "blacklist" => BLACKLIST_PROPS,
+        "client-role" => CLIENT_ROLE_PROPS,
         _ => &[],
     }
 }
@@ -340,6 +350,25 @@ fn resolve_path_args(args: &[String]) -> Result<Vec<String>, String> {
     }
     out.push(rest[0].clone());
     if rest.len() < 2 {
+        return Ok(out);
+    }
+    if root == "client-role" && rest[1] == "acl" {
+        out.push("acl".into());
+        if rest.len() >= 3 && rest[2] == "rule" {
+            out.push("rule".into());
+            if rest.len() >= 4 {
+                out.push(rest[3].clone());
+            }
+            if rest.len() >= 5 {
+                let field = unique_prefix(&rest[4], CLIENT_ROLE_RULE_PROPS)?;
+                out.push(field.to_string());
+                out.extend(rest[5..].iter().cloned());
+            } else {
+                out.extend(rest[4..].iter().cloned());
+            }
+        } else {
+            out.extend(rest[2..].iter().cloned());
+        }
         return Ok(out);
     }
     let props = props_for_root(root);
@@ -458,6 +487,9 @@ fn is_bool_prop(prop: &str) -> bool {
 
 fn value_options_for(root: &str, prop: &str) -> Vec<&'static str> {
     match prop {
+        "base-acl" => BASE_ACLS.to_vec(),
+        "action" => vec!["accept", "drop"],
+        "protocol" => vec!["tcp", "udp", "icmp", "icmpv6", "any"],
         "tunnel-mode" => TUNNEL_MODES.to_vec(),
         "encryption" => ENCRYPTION_MODES.to_vec(),
         "role" => {
@@ -555,6 +587,17 @@ fn active_value_context(tokens: &[&str]) -> Option<(&'static str, String)> {
         }
         return None;
     }
+    if root == "client-role" {
+        if rest.len() >= 5 && rest[2] == "acl" && rest[3] == "rule" {
+            let prop = unique_prefix(rest[5], CLIENT_ROLE_RULE_PROPS).ok()?;
+            return Some(("client-role", prop.to_string()));
+        }
+        if rest.len() >= 3 {
+            let prop = unique_prefix(rest[2], CLIENT_ROLE_PROPS).ok()?;
+            return Some(("client-role", prop.to_string()));
+        }
+        return None;
+    }
     let props = props_for_root(root);
     if rest.len() >= 3 && rest[2] != "radio" {
         let prop = unique_prefix(rest[2], props).ok()?;
@@ -594,6 +637,25 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
                 let Ok(prop) = unique_prefix(rest[3], UI_USER_PROPS) else { return Vec::new(); };
                 return value_options_with_context("ui-user", prop, ctx);
             }
+        }
+        return Vec::new();
+    }
+    if rest[0] == "client-role" {
+        if rest.len() == 1 { return ctx.client_roles.clone(); }
+        if rest.len() == 2 { return CLIENT_ROLE_PROPS.iter().map(|s| s.to_string()).collect(); }
+        if rest.len() >= 3 && rest[2] == "acl" {
+            if rest.len() == 3 { return vec!["rule".to_string()]; }
+            if rest.len() == 4 { return vec!["<rule-name>".to_string()]; }
+            if rest.len() == 5 { return CLIENT_ROLE_RULE_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if with_values && rest.len() == 6 {
+                let Ok(field) = unique_prefix(rest[5], CLIENT_ROLE_RULE_PROPS) else { return Vec::new(); };
+                return value_options_for("client-role", field).iter().map(|s| s.to_string()).collect();
+            }
+            return Vec::new();
+        }
+        if with_values && rest.len() == 3 {
+            let Ok(prop) = unique_prefix(rest[2], CLIENT_ROLE_PROPS) else { return Vec::new(); };
+            return value_options_with_context("client-role", prop, ctx);
         }
         return Vec::new();
     }
@@ -679,8 +741,8 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
 fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
     match tokens {
         ["show", "aps"] => vec![("<ap-name>", "AP name for detailed status and clients")],
-        ["show", "users", "sta"] => vec![("<mac>", "Client MAC address or prefix")],
-        ["show", "users", "username"] => vec![("<user>", "RADIUS username")],
+        ["show", "clients", "sta"] => vec![("<mac>", "Client MAC address or prefix")],
+        ["show", "clients", "username"] => vec![("<user>", "RADIUS username")],
         ["show", "pmk"] => vec![("[<client-prefix>]", "Optional client MAC prefix")],
         ["show", "mdns"] => vec![("[<filter>]", "Optional service/device filter")],
         ["show", "configuration", _] => vec![("<name>", "Configuration item name")],
@@ -699,6 +761,7 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["set", "api-key"] | ["delete", "api-key"] => vec![("<name>", "API key name")],
         ["set", "vlan"] | ["delete", "vlan"] => vec![("<vlan-name|id>", "VLAN name or numeric id")],
         ["set", "blacklist"] | ["delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
+        ["set", "client-role"] | ["delete", "client-role"] => vec![("<role-name>", "Client role name")],
         ["set", "ap"] | ["delete", "ap"] => vec![("<ap-name>", "AP name")],
         ["set", "ssid-profile"] | ["delete", "ssid-profile"] => vec![("<profile>", "SSID profile name")],
         ["set", "radio-profile"] | ["delete", "radio-profile"] => vec![("<profile>", "Radio profile name")],
@@ -747,7 +810,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
                     return props_for_root(root).iter().map(|s| s.to_string()).collect();
                 }
             }
-            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("users") && rest.len() == 1 {
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("clients") && rest.len() == 1 {
                 return vec!["sta".into(), "username".into(), "troubled".into()];
             }
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("aps") && rest.len() == 1 {
@@ -820,7 +883,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 
 fn command_usage(cmd: &str) -> &'static str {
     match cmd {
-        "show" => "show configuration|candidate|diff|users|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|client-addresses|radius-accounting|pmk [<client-prefix>]",
+        "show" => "show configuration|candidate|diff|clients|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|client-addresses|radius-accounting|pmk [<client-prefix>]",
         "configure" => "configure",
         "set" => "set <path...> <value>",
         "delete" => "delete <path...>",
@@ -850,7 +913,7 @@ fn command_usage(cmd: &str) -> &'static str {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, users, APs, controllers, mDNS, client addresses, RADIUS accounting or PMKs",
+        "show" => "Show active/candidate configuration, diff, clients, APs, controllers, mDNS, client addresses, RADIUS accounting or PMKs",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -887,7 +950,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "configuration" => "Show active fleet.kdl configuration, or a section/name/path within it",
             "candidate" => "Show candidate configuration",
             "diff" => "Show unified diff candidate vs active",
-            "users" => "Show central STA/user table; sta <mac> for detail, username <user> for one user's sessions, troubled for flagged clients",
+            "clients" => "Show central client table; sta <mac> for detail, username <user> for one user's sessions, troubled for flagged clients",
             "aps" => "Show APs, or detailed status/clients for one AP: show aps <ap-name>",
             "controllers" => "Show controllers, mgmt/VTEP IPs and uplink health",
             "detail" => "Add routed-interface and per-controller IP detail",
@@ -910,6 +973,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "ap-groups" | "ap-group" => "AP groups",
             "ap" => "Access points",
             "blacklist" => "Persistent client MAC blacklist",
+            "client-role" | "client-roles" => "Client policy role (base ACL, VLAN override, rules)",
             _ => "Available option",
         };
     }
@@ -952,6 +1016,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
                 "ap-group" => "Group defaults for APs/radios/SSID profiles",
                 "ap" => "Per-AP identity, placement, overrides and profiles",
                 "blacklist" => "Persistent client MAC blacklist entry (reason)",
+                "client-role" => "Client policy role assigned by RADIUS Filter-Id",
                 _ => "Configuration root",
             };
         }
@@ -968,6 +1033,12 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "ca" | "cert" | "key" => "TLS CA/client certificate/key path",
             "facility" => "Syslog facility (e.g. local0)",
             "reason" => "Reason for a blacklist entry",
+            "base-acl" => "Base client ACL (outbound-only, none)",
+            "source-prefix" => "Source CIDR prefix match for a client-role rule",
+            "destination-prefix" => "Destination CIDR prefix match for a client-role rule",
+            "protocol" => "Protocol match (tcp, udp, icmp, icmpv6, any)",
+            "source-port" | "destination-port" => "TCP/UDP port match",
+            "action" => "Rule action (accept, drop)",
             "name" => "Name",
             "site" => "Site assignment (references a site node)",
             "country" => "Regulatory country code",
@@ -1618,7 +1689,7 @@ fn system_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// What to show from `show users`: the scan table (optionally by MAC
+/// What to show from `show clients`: the scan table (optionally by MAC
 /// prefix), one STA's full detail, all sessions of one username, or only
 /// the clients with trouble/blacklist flags. The TK is never in the table;
 /// it lives in the per-STA detail view and `get-pmk`.
@@ -1631,7 +1702,7 @@ enum UsersView<'a> {
 }
 
 fn parse_users_args(rest: &[String]) -> Result<UsersView<'_>, String> {
-    const USAGE: &str = "usage: show users [mac-prefix | sta <mac> | username <user> | troubled]";
+    const USAGE: &str = "usage: show clients [mac-prefix | sta <mac> | username <user> | troubled]";
     match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => Ok(UsersView::Table { prefix: None }),
         ["sta", mac] => Ok(UsersView::Sta(mac)),
@@ -1884,6 +1955,9 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     line("outer identity", s("outer_identity").unwrap_or_else(|| dash.clone()), &mut out);
     line("owner", s("owner").unwrap_or_else(|| dash.clone()), &mut out);
     line("blacklisted", if blacklisted { "yes".into() } else { "no".into() }, &mut out);
+    if let Some(role) = u.get("client_role").and_then(|v| v.as_str()) {
+        line("client role", role.to_string(), &mut out);
+    }
     if let Some(r) = u.get("mac_randomized").and_then(|b| b.as_bool()) {
         line("mac randomized", if r { "yes".into() } else { "no".into() }, &mut out);
     }
@@ -2419,7 +2493,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                         _ => Ok(CommandOutput::plain("no pending configuration changes\n")),
                     }
                 }
-                [a, tail @ ..] if a == "users" => {
+                [a, tail @ ..] if a == "clients" => {
                     let view = parse_users_args(tail)?;
                     Ok(CommandOutput::plain(users_view(cfg, view).await?))
                 }
@@ -2454,7 +2528,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show users [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
+                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show clients [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
             }
         }
         "configure" => {
@@ -3882,7 +3956,7 @@ ap "ap1" {
         let h = help_text("show", &ctx);
         assert!(!h.contains("Available option"), "generic fallback leaked into `? show`: {h}");
         // New users selectors and controllers detail are described.
-        let h = help_text("show users", &ctx);
+        let h = help_text("show clients", &ctx);
         assert!(h.contains("sta") && h.contains("username") && h.contains("troubled"), "{h}");
         assert!(h.contains("Full detail for one STA"), "{h}");
         assert!(!h.contains("Available option"), "{h}");
@@ -3895,7 +3969,7 @@ ap "ap1" {
         assert!(help_text("kick", &ctx).contains("<mac>"));
         assert!(help_text("reauth", &ctx).contains("<mac>"));
         assert!(help_text("set blacklist", &ctx).contains("<mac>"));
-        assert!(help_text("show users sta", &ctx).contains("<mac>"));
+        assert!(help_text("show clients sta", &ctx).contains("<mac>"));
         let root = help_text("", &ctx);
         assert!(root.contains("<ap-name>") && root.contains("<mac>"), "{root}");
     }
@@ -4180,5 +4254,28 @@ mod cli_cleanup_tests {
         assert!(out.contains("02:00:00:00:00:01"), "{out}");
         assert!(out.contains("signal=-55.0 dBm"), "{out}");
         assert_eq!(render_ap_detail(&serde_json::json!({"found": false}), "nope"), "no AP matching nope\n");
+    }
+}
+
+#[cfg(test)]
+mod client_role_cli_tests {
+    use super::*;
+
+    #[test]
+    fn client_role_paths_complete_and_resolve() {
+        let args: Vec<String> = ["set", "client-role", "managed", "acl", "rule", "winrm", "source-prefix", "192.0.2.1/32"]
+            .iter().map(|s| s.to_string()).collect();
+        let resolved = resolve_command_tokens(&args).unwrap();
+        assert_eq!(resolved, args);
+        let ctx = CompletionContext::from_text(
+            "site \"lab\" {\n}\nclient-role \"managed\" {\n    base-acl outbound-only\n}\n",
+        );
+        assert_eq!(complete_line("set client-role ", &ctx).0, "set client-role managed ");
+        let (line, _) = complete_line("set client-role managed b", &ctx);
+        assert_eq!(line, "set client-role managed base-acl ");
+        let (line, _) = complete_line("set client-role managed acl rule winrm p", &ctx);
+        assert_eq!(line, "set client-role managed acl rule winrm protocol ");
+        let h = help_text("set client-role", &CompletionContext::default());
+        assert!(h.contains("<role-name>"), "{h}");
     }
 }

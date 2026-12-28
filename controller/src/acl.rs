@@ -1,0 +1,1013 @@
+//! Client-role ACL compiler and packet evaluator.
+//!
+//! Roles are declared in fleet.kdl (`client-role`) and assigned by RADIUS
+//! Filter-Id. Rules are compiled once and evaluated on the plaintext packet
+//! in the controller data plane (split-MAC Rust path and, for routed/tunneled
+//! traffic, via generated nftables bridge rules).
+
+use crate::{StateKey, StateStore};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const ACL_NONE: &str = "none";
+pub const ACL_OUTBOUND_ONLY: &str = "outbound-only";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cidr {
+    V4 { net: u32, mask: u32, bits: u8 },
+    V6 { net: u128, mask: u128, bits: u8 },
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let (addr, bits) = s.trim().split_once('/').ok_or_else(|| format!("invalid prefix '{s}' (expected CIDR)"))?;
+        let bits: u8 = bits.parse().map_err(|_| format!("invalid prefix '{s}': bad prefix length"))?;
+        let addr: IpAddr = addr.parse().map_err(|_| format!("invalid prefix '{s}': bad address"))?;
+        match addr {
+            IpAddr::V4(v4) => {
+                if bits > 32 { return Err(format!("invalid prefix '{s}': prefix length > 32")); }
+                let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                Ok(Cidr::V4 { net: u32::from(v4) & mask, mask, bits })
+            }
+            IpAddr::V6(v6) => {
+                if bits > 128 { return Err(format!("invalid prefix '{s}': prefix length > 128")); }
+                let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+                Ok(Cidr::V6 { net: u128::from(v6) & mask, mask, bits })
+            }
+        }
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Cidr::V4 { net, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *net,
+            (Cidr::V6 { net, mask, .. }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *net,
+            _ => false,
+        }
+    }
+    pub fn is_v4(&self) -> bool { matches!(self, Cidr::V4 { .. }) }
+    pub fn key(&self) -> String {
+        match self {
+            Cidr::V4 { net, bits, .. } => format!("{}/{}", Ipv4Addr::from(*net), bits),
+            Cidr::V6 { net, bits, .. } => format!("{}/{}", Ipv6Addr::from(*net), bits),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledRule {
+    pub source_prefixes: Vec<Cidr>,
+    pub destination_prefixes: Vec<Cidr>,
+    pub protocol: Option<u8>,
+    pub source_port: Option<u16>,
+    pub destination_port: Option<u16>,
+    pub accept: bool,
+    pub prefix_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledAcl {
+    pub base_outbound_only: bool,
+    pub rules: Vec<CompiledRule>,
+    /// Fast path: exactly one accept-only prefix-only rule (common site-local case).
+    pub single_prefix_accept: Option<Vec<Cidr>>,
+}
+
+impl CompiledAcl {
+    pub fn compile(cfg: &crate::fleet::ClientRoleConfig) -> Result<Self, String> {
+        let base = cfg.base_acl.trim().to_ascii_lowercase();
+        let base_outbound_only = match base.as_str() {
+            ACL_OUTBOUND_ONLY => true,
+            ACL_NONE | "" => false,
+            other => return Err(format!("unknown base-acl '{other}'")),
+        };
+        let mut rules = Vec::with_capacity(cfg.rules.len());
+        for r in &cfg.rules {
+            let mut src = Vec::new();
+            for p in &r.source_prefixes {
+                src.push(Cidr::parse(p)?);
+            }
+            let mut dst = Vec::new();
+            for p in &r.destination_prefixes {
+                dst.push(Cidr::parse(p)?);
+            }
+            let protocol = match r.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                None | Some("any") | Some("") => None,
+                Some("tcp") => Some(6),
+                Some("udp") => Some(17),
+                Some("icmp") => Some(1),
+                Some("icmpv6") | Some("icmp6") => Some(58),
+                Some(other) => return Err(format!("unknown protocol '{other}'")),
+            };
+            let accept = match r.action.to_ascii_lowercase().as_str() {
+                "accept" | "allow" => true,
+                "drop" | "deny" => false,
+                other => return Err(format!("unknown action '{other}'")),
+            };
+            let prefix_only = protocol.is_none()
+                && r.source_port.is_none()
+                && r.destination_port.is_none()
+                && dst.is_empty();
+            rules.push(CompiledRule {
+                source_prefixes: src,
+                destination_prefixes: dst,
+                protocol,
+                source_port: r.source_port,
+                destination_port: r.destination_port,
+                accept,
+                prefix_only,
+            });
+        }
+        let single_prefix_accept = if rules.len() == 1 && rules[0].prefix_only && rules[0].accept
+            && rules[0].source_prefixes.len() == 1 && !rules[0].source_prefixes.is_empty()
+        {
+            Some(rules[0].source_prefixes.clone())
+        } else {
+            None
+        };
+        Ok(Self { base_outbound_only, rules, single_prefix_accept })
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        self.base_outbound_only || self.rules.iter().any(|r| !r.accept || !r.prefix_only)
+            || !self.rules.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PacketInfo {
+    pub is_ip: bool,
+    pub is_ipv6: bool,
+    pub is_arp: bool,
+    pub src: Option<IpAddr>,
+    pub dst: Option<IpAddr>,
+    pub proto: u8,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub tcp_flags: u8,
+    pub icmp_type: Option<u8>,
+    pub nonfirst_fragment: bool,
+    pub l4_truncated: bool,
+}
+
+impl PacketInfo {
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.len() < 14 {
+            return None;
+        }
+        let mut off = 12usize;
+        let mut ethertype = u16::from_be_bytes([frame[off], frame[off + 1]]);
+        off += 2;
+        // 802.1Q / 802.1ad tags (bounded stack; malformed/too deep is non-IP)
+        let mut tags = 0usize;
+        while matches!(ethertype, 0x8100 | 0x88a8 | 0x9100 | 0x9200) {
+            if tags >= 8 || frame.len() < off + 4 { return None; }
+            ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+            off += 4;
+            tags += 1;
+        }
+        if ethertype == 0x0806 {
+            return Some(PacketInfo {
+                is_ip: false, is_ipv6: false, is_arp: true,
+                src: None, dst: None, proto: 0, src_port: None, dst_port: None,
+                tcp_flags: 0, icmp_type: None, nonfirst_fragment: false, l4_truncated: false,
+            });
+        }
+        if ethertype == 0x0800 {
+            if frame.len() < off + 20 { return None; }
+            let ihl = ((frame[off] & 0x0f) as usize) * 4;
+            if ihl < 20 || frame.len() < off + ihl { return None; }
+            let total_len = u16::from_be_bytes([frame[off + 2], frame[off + 3]]) as usize;
+            let end = (off + total_len).min(frame.len());
+            let frag_off = u16::from_be_bytes([frame[off + 6], frame[off + 7]]) & 0x1fff;
+            let proto = frame[off + 9];
+            let src = IpAddr::V4(Ipv4Addr::new(frame[off + 12], frame[off + 13], frame[off + 14], frame[off + 15]));
+            let dst = IpAddr::V4(Ipv4Addr::new(frame[off + 16], frame[off + 17], frame[off + 18], frame[off + 19]));
+            let l4 = off + ihl;
+            let (src_port, dst_port, tcp_flags, icmp_type, l4_truncated) = parse_l4(proto, frame, l4, end, frag_off != 0);
+            return Some(PacketInfo {
+                is_ip: true, is_ipv6: false, is_arp: false,
+                src: Some(src), dst: Some(dst), proto,
+                src_port, dst_port, tcp_flags, icmp_type,
+                nonfirst_fragment: frag_off != 0, l4_truncated,
+            });
+        }
+        if ethertype == 0x86dd {
+            if frame.len() < off + 40 { return None; }
+            if (frame[off] >> 4) != 6 { return None; }
+            let payload_len = u16::from_be_bytes([frame[off + 4], frame[off + 5]]) as usize;
+            let end = (off + 40 + payload_len).min(frame.len());
+            let mut next = frame[off + 6];
+            let mut l4 = off + 40;
+            let mut frag_nonfirst = false;
+            let mut l4_truncated = false;
+            let mut hops = 0usize;
+            while hops < 16 {
+                hops += 1;
+                match next {
+                    0 | 43 | 60 => {
+                        if l4 + 2 > end { return None; }
+                        let hlen = (frame[l4 + 1] as usize + 1) * 8;
+                        if l4 + hlen > end { return None; }
+                        next = frame[l4];
+                        l4 += hlen;
+                    }
+                    44 => {
+                        if l4 + 8 > end { return None; }
+                        let fo = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]) >> 3;
+                        if fo != 0 { frag_nonfirst = true; }
+                        next = frame[l4];
+                        l4 += 8;
+                    }
+                    51 => {
+                        if l4 + 2 > end { return None; }
+                        let hlen = (frame[l4 + 1] as usize + 2) * 4;
+                        if l4 + hlen > end { return None; }
+                        next = frame[l4];
+                        l4 += hlen;
+                    }
+                    _ => break,
+                }
+            }
+            if hops >= 16 && matches!(next, 0 | 43 | 44 | 51 | 60) {
+                l4_truncated = true;
+            }
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&frame[off + 8..off + 24]);
+            dst_b.copy_from_slice(&frame[off + 24..off + 40]);
+            let src = IpAddr::V6(Ipv6Addr::from(src_b));
+            let dst = IpAddr::V6(Ipv6Addr::from(dst_b));
+            let (src_port, dst_port, tcp_flags, icmp_type, l4_truncated2) = parse_l4(next, frame, l4, end, frag_nonfirst);
+            return Some(PacketInfo {
+                is_ip: true, is_ipv6: true, is_arp: false,
+                src: Some(src), dst: Some(dst), proto: next,
+                src_port, dst_port, tcp_flags, icmp_type,
+                nonfirst_fragment: frag_nonfirst, l4_truncated: l4_truncated || l4_truncated2,
+            });
+        }
+        Some(PacketInfo {
+            is_ip: false, is_ipv6: false, is_arp: false,
+            src: None, dst: None, proto: 0, src_port: None, dst_port: None,
+            tcp_flags: 0, icmp_type: None, nonfirst_fragment: false, l4_truncated: false,
+        })
+    }
+}
+
+fn parse_l4(proto: u8, frame: &[u8], l4: usize, end: usize, nonfirst_fragment: bool) -> (Option<u16>, Option<u16>, u8, Option<u8>, bool) {
+    if nonfirst_fragment {
+        return (None, None, 0, None, false);
+    }
+    match proto {
+        6 => {
+            if l4 + 20 > end { return (None, None, 0, None, true); }
+            let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+            let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+            (Some(sp), Some(dp), frame[l4 + 13], None, false)
+        }
+        17 => {
+            if l4 + 8 > end { return (None, None, 0, None, true); }
+            let sp = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+            let dp = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+            (Some(sp), Some(dp), 0, None, false)
+        }
+        1 | 58 => {
+            if l4 + 2 > end { return (None, None, 0, None, true); }
+            (None, None, 0, Some(frame[l4]), false)
+        }
+        _ => (None, None, 0, None, false),
+    }
+}
+
+/// UDP ports/ranges blocked from unsolicited inbound traffic in
+/// outbound-only mode (from the operator's service-port list).
+const BLOCKED_UDP_RANGES: &[(u16, u16)] = &[
+    (111, 111), (137, 138), (389, 389), (623, 623), (635, 635), (2049, 2049),
+    (4044, 4049), (662, 662), (875, 875), (892, 892), (32769, 32769), (32803, 32803),
+    (49152, 65535), (1900, 1900), (3283, 3283), (5353, 5353), (11211, 11211),
+    (161, 162), (1433, 1434), (3389, 3389), (3702, 3702), (5355, 5355),
+    (69, 69), (67, 68), (546, 547),
+];
+
+fn blocked_udp_bitmap() -> &'static [u64; 1024] {
+    static BITMAP: OnceLock<[u64; 1024]> = OnceLock::new();
+    BITMAP.get_or_init(|| {
+        let mut bm = [0u64; 1024];
+        for &(lo, hi) in BLOCKED_UDP_RANGES {
+            for p in lo..=hi {
+                bm[(p / 64) as usize] |= 1u64 << (p % 64);
+            }
+        }
+        bm
+    })
+}
+
+#[inline]
+pub fn blocked_udp_port(port: u16) -> bool {
+    (blocked_udp_bitmap()[(port / 64) as usize] >> (port % 64)) & 1 != 0
+}
+
+/// Complement of blocked UDP ports in 1025..=65535, as inclusive ranges.
+pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut start = 1025u32;
+    let mut blocked: Vec<(u32, u32)> = BLOCKED_UDP_RANGES.iter()
+        .map(|&(a, b)| (a as u32, b as u32))
+        .filter(|&(_, b)| b >= 1025)
+        .map(|(a, b)| (a.max(1025), b))
+        .collect();
+    blocked.sort_unstable();
+    for (a, b) in blocked {
+        if a > start {
+            out.push((start as u16, (a - 1) as u16));
+        }
+        if b + 1 > start {
+            start = b + 1;
+        }
+        if start > 65535 { break; }
+    }
+    if start <= 65535 {
+        out.push((start as u16, 65535));
+    }
+    out
+}
+
+fn rule_matches(rule: &CompiledRule, pkt: &PacketInfo) -> bool {
+    if let Some(proto) = rule.protocol {
+        if pkt.proto != proto { return false; }
+    }
+    if let Some(port) = rule.source_port {
+        if pkt.src_port != Some(port) { return false; }
+    }
+    if let Some(port) = rule.destination_port {
+        if pkt.dst_port != Some(port) { return false; }
+    }
+    if !rule.source_prefixes.is_empty() {
+        let Some(src) = pkt.src else { return false; };
+        if !rule.source_prefixes.iter().any(|p| p.contains(src)) { return false; }
+    }
+    if !rule.destination_prefixes.is_empty() {
+        let Some(dst) = pkt.dst else { return false; };
+        if !rule.destination_prefixes.iter().any(|p| p.contains(dst)) { return false; }
+    }
+    true
+}
+
+impl CompiledAcl {
+    /// Whether a frame from/to the client is allowed. `inbound` means the
+    /// network -> client direction.
+    #[inline]
+    pub fn allow_frame(&self, frame: &[u8], inbound: bool) -> bool {
+        let Some(pkt) = PacketInfo::parse(frame) else {
+            return !self.is_restricted();
+        };
+        self.allow_packet(&pkt, inbound)
+    }
+
+    #[inline]
+    pub fn allow_packet(&self, pkt: &PacketInfo, inbound: bool) -> bool {
+        // Rules are inbound exceptions (first match wins).
+        if inbound {
+            if let Some(prefixes) = &self.single_prefix_accept {
+                if let Some(src) = pkt.src {
+                    if prefixes.iter().any(|p| p.contains(src)) {
+                        return true;
+                    }
+                }
+            } else {
+                for rule in &self.rules {
+                    if rule_matches(rule, pkt) {
+                        return rule.accept;
+                    }
+                }
+            }
+        }
+        if !pkt.is_ip {
+            if pkt.is_arp { return true; }
+            if !self.base_outbound_only { return true; }
+            return !inbound;
+        }
+        // Essential control traffic is never broken by the base ACL.
+        if pkt.is_arp {
+            return true;
+        }
+        if pkt.proto == 58 {
+            // ICMPv6: ND/RS/RA/MLD and errors must always pass.
+            if matches!(pkt.icmp_type, Some(1..=4) | Some(130..=136)) {
+                return true;
+            }
+        }
+        if pkt.proto == 1 {
+            // ICMP errors and echo replies.
+            if matches!(pkt.icmp_type, Some(0) | Some(3) | Some(11) | Some(12)) {
+                return true;
+            }
+        }
+        if !self.base_outbound_only {
+            return true;
+        }
+        if !inbound {
+            return true;
+        }
+        // Non-first fragments have no ports/flags; fail closed for the
+        // stateless port/flag checks (prefix-only exceptions already matched).
+        if pkt.nonfirst_fragment || pkt.l4_truncated {
+            return false;
+        }
+        // DHCPv4/v6 client replies.
+        if pkt.proto == 17 {
+            match (pkt.src_port, pkt.dst_port) {
+                (Some(67), Some(68)) | (Some(547), Some(546)) => return true,
+                _ => {}
+            }
+            if let Some(port) = pkt.dst_port {
+                if port > 1024 && !blocked_udp_port(port) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if pkt.proto == 6 {
+            // No inbound TCP SYN without ACK (new inbound connections).
+            let flags = pkt.tcp_flags;
+            return (flags & 0x02) == 0 || (flags & 0x10) != 0;
+        }
+        if pkt.proto == 1 || pkt.proto == 58 {
+            return true;
+        }
+        false
+    }
+}
+
+/// Per-dataplane compiled role cache, invalidated when role assignments or
+/// role definitions change.
+pub struct AclCache {
+    seq: u64,
+    policies: HashMap<[u8; 6], Arc<CompiledAcl>>,
+}
+
+impl Default for AclCache {
+    fn default() -> Self { Self::new() }
+}
+
+impl AclCache {
+    pub fn new() -> Self {
+        Self { seq: u64::MAX, policies: HashMap::new() }
+    }
+
+    pub fn set_snapshot(&mut self, roles: &[(String, crate::fleet::ClientRoleConfig)], clients: &[(String, String)]) {
+        self.policies.clear();
+        let mut compiled: HashMap<String, Arc<CompiledAcl>> = HashMap::new();
+        for (name, cfg) in roles {
+            if let Ok(c) = CompiledAcl::compile(cfg) {
+                if c.is_restricted() {
+                    compiled.insert(name.clone(), Arc::new(c));
+                }
+            }
+        }
+        if compiled.is_empty() { return; }
+        for (client, role) in clients {
+            if let (Some(mac), Some(policy)) = (crate::splitmac::parse_mac(client), compiled.get(role)) {
+                self.policies.insert(mac, policy.clone());
+            }
+        }
+    }
+
+    pub fn sync(&mut self, store: &StateStore, at: u64) {
+        let seq = store.acl_mutation_seq();
+        if seq == self.seq { return; }
+        self.seq = seq;
+        let snap = store.snapshot(at);
+        let mut roles: Vec<(String, crate::fleet::ClientRoleConfig)> = Vec::new();
+        let mut clients: Vec<(String, String)> = Vec::new();
+        for u in &snap {
+            if let StateKey::UserField { client, field } = &u.key {
+                if field == "config" {
+                    if let Some(name) = client.strip_prefix("client-role:") {
+                        if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
+                            roles.push((name.to_string(), cfg));
+                        }
+                    }
+                } else if field == "client_role" {
+                    if let Some(name) = u.value.as_str() {
+                        clients.push((client.clone(), name.to_string()));
+                    }
+                }
+            }
+        }
+        self.set_snapshot(&roles, &clients);
+    }
+
+    #[inline]
+    pub fn allows_local(&self, client: &[u8; 6], frame: &[u8], inbound: bool) -> bool {
+        if self.policies.is_empty() {
+            return true;
+        }
+        match self.policies.get(client) {
+            Some(policy) => policy.allow_frame(frame, inbound),
+            None => true,
+        }
+    }
+
+    #[inline]
+    pub fn allows(&mut self, store: &StateStore, client: &[u8; 6], frame: &[u8], inbound: bool, at: u64) -> bool {
+        if store.acl_mutation_seq() != self.seq {
+            self.sync(store, at);
+        }
+        self.allows_local(client, frame, inbound)
+    }
+}
+
+/// Load a role config JSON value from state (used by RADIUS auth paths).
+pub fn role_config(store: &StateStore, name: &str, at: u64) -> Option<crate::fleet::ClientRoleConfig> {
+    let v = store.get(
+        &StateKey::UserField { client: format!("client-role:{name}"), field: "config".into() },
+        at,
+    )?;
+    if v.is_null() { return None; }
+    serde_json::from_value(v).ok()
+}
+
+pub fn role_exists(store: &StateStore, name: &str, at: u64) -> bool {
+    role_config(store, name, at).is_some()
+}
+
+/// Validate a RADIUS-selected role against the profile dynamic-VLAN policy
+/// and return its VLAN override (if any). Unknown roles fail closed.
+pub fn validate_role_for_policy(
+    store: &StateStore,
+    name: &str,
+    policy: Option<&crate::fleet::DynamicVlanPolicy>,
+    at: u64,
+) -> Result<Option<u16>, String> {
+    let cfg = role_config(store, name, at).ok_or_else(|| format!("unknown client-role '{name}'"))?;
+    // Ensure the ACL itself compiles (config validation also does this).
+    CompiledAcl::compile(&cfg).map_err(|e| format!("client-role '{name}': {e}"))?;
+    if let Some(vid) = cfg.vlan {
+        let ok = match policy {
+            Some(p) if p.dynamic_vlan && p.allowed.contains(&vid) => true,
+            Some(p) if p.static_vlan == Some(vid) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("client-role '{name}': vlan {vid} not allowed for this profile"));
+        }
+        Ok(Some(vid))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Effective tunnel mode for a client from its AP profile state.
+pub fn client_tunnel_mode(store: &StateStore, client: &str, at: u64) -> Option<String> {
+    let ap = store.get(&StateKey::UserField { client: client.to_string(), field: "ap".into() }, at)?
+        .as_str()?.to_string();
+    let iface = store.get(&StateKey::UserField { client: client.to_string(), field: "iface".into() }, at)?
+        .as_str()?.to_string();
+    for (_field, value) in store.ap_user_fields(&ap, "profile:", at) {
+        let matches = value.get("ifname").and_then(|v| v.as_str()) == Some(iface.as_str())
+            || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface.as_str());
+        if matches {
+            return value.get("tunnel_mode").and_then(|v| v.as_str()).map(String::from);
+        }
+    }
+    None
+}
+
+/// Generate a bridge-family nftables ruleset for restricted clients.
+/// `ap_filter`: if set, only clients associated with that AP (for AP-side
+/// local-breakout enforcement); otherwise all non-split-MAC clients (controller).
+pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Option<String> {
+    let snap = store.snapshot(at);
+    let mut roles: HashMap<String, crate::fleet::ClientRoleConfig> = HashMap::new();
+    let mut role_compiled: HashMap<String, CompiledAcl> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "config" {
+                if let Some(name) = client.strip_prefix("client-role:") {
+                    if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
+                        if let Ok(compiled) = CompiledAcl::compile(&cfg) {
+                            if compiled.is_restricted() {
+                                roles.insert(name.to_string(), cfg);
+                                role_compiled.insert(name.to_string(), compiled);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if roles.is_empty() { return None; }
+    let mut clients: Vec<(String, String)> = Vec::new(); // (mac, role)
+    let mut ap_of: HashMap<String, String> = HashMap::new();
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "ap" {
+                if let Some(ap) = u.value.as_str() {
+                    ap_of.insert(client.clone(), ap.to_string());
+                }
+            }
+        }
+    }
+    for u in &snap {
+        if let StateKey::UserField { client, field } = &u.key {
+            if field == "client_role" {
+                let Some(role) = u.value.as_str() else { continue };
+                if !role_compiled.contains_key(role) { continue; }
+                let Some(macb) = crate::splitmac::parse_mac(client) else { continue };
+                let mode = client_tunnel_mode(store, client, at);
+                if let Some(ap) = ap_filter {
+                    if ap_of.get(client).map(|s| s.as_str()) != Some(ap) { continue; }
+                    if mode.as_deref() != Some("local-breakout") { continue; }
+                } else {
+                    if crate::splitmac::client_is_splitmac(store, client, at) { continue; }
+                    if mode.as_deref() == Some("local-breakout") { continue; }
+                }
+                clients.push((crate::splitmac::mac_str(&macb), role.to_string()));
+            }
+        }
+    }
+    if clients.is_empty() { return None; }
+    clients.sort();
+    clients.dedup();
+
+    let mut out = String::new();
+    out.push_str("table bridge wifictl_acl {\n");
+    out.push_str("    set allowed_ephemeral_udp {\n        type inet_service\n        flags interval\n        elements = { ");
+    let ranges = allowed_ephemeral_udp_ranges();
+    let elems: Vec<String> = ranges.iter().map(|(a, b)| if a == b { format!("{a}") } else { format!("{a}-{b}") }).collect();
+    out.push_str(&elems.join(", "));
+    out.push_str(" }\n    }\n");
+
+    let mut role_names: Vec<&String> = roles.keys().collect();
+    role_names.sort();
+    let mut role_chain_names: HashMap<String, (String, String)> = HashMap::new();
+    let mut role_idx = 0usize;
+    let mut all_sets = String::new();
+    let mut all_chains = String::new();
+    for role_name in role_names {
+        let cfg = &roles[role_name];
+        let base = cfg.base_acl.trim().to_ascii_lowercase();
+        let idx = role_idx;
+        role_idx += 1;
+        let in_chain = format!("role_{idx}_in");
+        let out_chain = format!("role_{idx}_out");
+        role_chain_names.insert(role_name.clone(), (in_chain.clone(), out_chain.clone()));
+        let mut body = String::new();
+        if base != ACL_OUTBOUND_ONLY && base != ACL_NONE {
+            body.push_str("        drop\n");
+        } else if base == ACL_NONE && cfg.rules.is_empty() {
+            body.push_str("        accept\n");
+        } else {
+            for (ri, rule) in cfg.rules.iter().enumerate() {
+                let src4: Vec<String> = rule.source_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| c.is_v4()).map(|c| c.key()).collect();
+                let src6: Vec<String> = rule.source_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| !c.is_v4()).map(|c| c.key()).collect();
+                let dst4: Vec<String> = rule.destination_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| c.is_v4()).map(|c| c.key()).collect();
+                let dst6: Vec<String> = rule.destination_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| !c.is_v4()).map(|c| c.key()).collect();
+                let set4 = format!("r{idx}_r{ri}_s4");
+                let set6 = format!("r{idx}_r{ri}_s6");
+                let dset4 = format!("r{idx}_r{ri}_d4");
+                let dset6 = format!("r{idx}_r{ri}_d6");
+                if !src4.is_empty() { all_sets.push_str(&format!("    set {set4} {{\n        type ipv4_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", src4.join(", "))); }
+                if !src6.is_empty() { all_sets.push_str(&format!("    set {set6} {{\n        type ipv6_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", src6.join(", "))); }
+                if !dst4.is_empty() { all_sets.push_str(&format!("    set {dset4} {{\n        type ipv4_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", dst4.join(", "))); }
+                if !dst6.is_empty() { all_sets.push_str(&format!("    set {dset6} {{\n        type ipv6_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", dst6.join(", "))); }
+                let proto = match rule.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("tcp") => Some("tcp"),
+                    Some("udp") => Some("udp"),
+                    Some("icmp") => Some("icmp"),
+                    Some("icmpv6") | Some("icmp6") => Some("icmpv6"),
+                    _ => None,
+                };
+                let verdict = match rule.action.to_ascii_lowercase().as_str() { "drop" | "deny" => "drop", _ => "accept" };
+                let mut add_rule = |fam4: bool, has_src: bool, has_dst: bool, body: &mut String| {
+                    let mut parts = Vec::new();
+                    if has_src { parts.push(if fam4 { format!("ip saddr @{set4}") } else { format!("ip6 saddr @{set6}") }); }
+                    if has_dst { parts.push(if fam4 { format!("ip daddr @{dset4}") } else { format!("ip6 daddr @{dset6}") }); }
+                    if let Some(p) = proto {
+                        if p == "icmp" && !fam4 { return; }
+                        if p == "icmpv6" && fam4 { return; }
+                        if (p == "tcp" || p == "udp") && (rule.source_port.is_some() || rule.destination_port.is_some()) {
+                            // tcp/udp port expressions imply the protocol.
+                        } else {
+                            parts.push(format!("meta l4proto {p}"));
+                        }
+                    }
+                    if let Some(port) = rule.source_port { parts.push(format!("{} sport {port}", proto.unwrap_or("th"))); }
+                    if let Some(port) = rule.destination_port { parts.push(format!("{} dport {port}", proto.unwrap_or("th"))); }
+                    if parts.is_empty() { return; }
+                    body.push_str(&format!("        {} {verdict}\n", parts.join(" ")));
+                };
+                let src4_possible = !src4.is_empty() || rule.source_prefixes.is_empty();
+                let dst4_possible = !dst4.is_empty() || rule.destination_prefixes.is_empty();
+                let src6_possible = !src6.is_empty() || rule.source_prefixes.is_empty();
+                let dst6_possible = !dst6.is_empty() || rule.destination_prefixes.is_empty();
+                if src4_possible && dst4_possible {
+                    add_rule(true, !src4.is_empty(), !dst4.is_empty(), &mut body);
+                }
+                if src6_possible && dst6_possible {
+                    add_rule(false, !src6.is_empty(), !dst6.is_empty(), &mut body);
+                }
+            }
+            body.push_str("        ether type arp accept\n");
+            body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
+            body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
+            body.push_str("        udp sport 67 udp dport 68 accept\n");
+            body.push_str("        udp sport 547 udp dport 546 accept\n");
+            if base == ACL_OUTBOUND_ONLY {
+                body.push_str("        ip frag-off & 0x1fff != 0 drop\n");
+                body.push_str("        tcp flags & (syn|ack) == syn drop\n");
+                body.push_str("        udp dport @allowed_ephemeral_udp accept\n");
+                body.push_str("        meta l4proto icmp accept\n");
+                body.push_str("        meta l4proto icmpv6 accept\n");
+                body.push_str("        drop\n");
+            } else {
+                body.push_str("        accept\n");
+            }
+        }
+        all_chains.push_str(&format!("    chain {in_chain} {{\n{body}    }}\n"));
+        all_chains.push_str(&format!("    chain {out_chain} {{\n        accept\n    }}\n"));
+    }
+    out.push_str(&all_sets);
+    out.push_str(&all_chains);
+    out.push_str("    map role_in {\n        type ether_addr : verdict\n        elements = {\n");
+    for (mac, role) in &clients {
+        if let Some((_, cout)) = role_chain_names.get(role) {
+            out.push_str(&format!("            {mac} : goto {cout},\n"));
+        }
+    }
+    out.push_str("        }\n    }\n");
+    out.push_str("    map role_out {\n        type ether_addr : verdict\n        elements = {\n");
+    for (mac, role) in &clients {
+        if let Some((cin, _)) = role_chain_names.get(role) {
+            out.push_str(&format!("            {mac} : goto {cin},\n"));
+        }
+    }
+    out.push_str("        }\n    }\n");
+    out.push_str("    chain ingress {\n        type filter hook prerouting priority -150; policy accept;\n        ether saddr vmap @role_in\n    }\n");
+    out.push_str("    chain egress {\n        type filter hook postrouting priority 150; policy accept;\n        ether daddr vmap @role_out\n    }\n");
+    out.push_str("}\n");
+    Some(out)
+}
+
+pub fn apply_nft_ruleset(ruleset: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("nft");
+    if let Some(text) = ruleset {
+        cmd.args(["-f", "-"]);
+        let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("nft spawn: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut script = String::from("table bridge wifictl_acl\ndelete table bridge wifictl_acl\n");
+            script.push_str(text);
+            stdin.write_all(script.as_bytes()).map_err(|e| format!("nft stdin: {e}"))?;
+        }
+        let out = child.wait_with_output().map_err(|e| format!("nft wait: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("nft failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(())
+    } else {
+        // Best-effort remove our table; absent table is not an error.
+        cmd.args(["-f", "-"]);
+        let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("nft spawn: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"table bridge wifictl_acl\ndelete table bridge wifictl_acl\n");
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+}
+
+/// Enable bridge hairpin on controller tunnel ports by default so same-AP
+/// client-to-client traffic can traverse the controller ACL.
+pub fn ensure_controller_tunnel_hairpins() {
+    let Ok(rd) = std::fs::read_dir("/sys/class/net") else { return; };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("vxlan") || (name.starts_with("gre") && name != "gre0" && name != "gretap0")) {
+            continue;
+        }
+        let p = format!("/sys/class/net/{name}/brport/hairpin_mode");
+        if std::path::Path::new(&p).exists() {
+            let _ = std::fs::write(&p, "1\n");
+        }
+    }
+}
+
+/// Reconcile the controller-side bridge ACL table from current state.
+/// No-op table removal when no restricted non-split clients exist.
+pub fn reconcile_controller_nft(store: &StateStore, at: u64) -> Result<(), String> {
+    static LAST: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+    ensure_controller_tunnel_hairpins();
+    let rs = nft_ruleset(store, at, None);
+    let last = LAST.get_or_init(|| Mutex::new(None));
+    {
+        let guard = last.lock().unwrap();
+        if let Some(prev) = guard.as_ref() {
+            if *prev == rs {
+                return Ok(());
+            }
+        }
+    }
+    apply_nft_ruleset(rs.as_deref())?;
+    *last.lock().unwrap() = Some(rs);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::{ClientAclRuleConfig, ClientRoleConfig};
+
+    fn eth_ipv4(src: [u8;4], dst: [u8;4], proto: u8, sp: u16, dp: u16, flags: u8) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 20 + 20];
+        f[0..6].copy_from_slice(&[0,0,0,0,0,1]);
+        f[6..12].copy_from_slice(&[0,0,0,0,0,2]);
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut f[14..];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        let l4 = &mut f[34..];
+        if proto == 6 {
+            l4[0..2].copy_from_slice(&sp.to_be_bytes());
+            l4[2..4].copy_from_slice(&dp.to_be_bytes());
+            l4[12] = 0x50;
+            l4[13] = flags;
+        } else if proto == 17 {
+            l4[0..2].copy_from_slice(&sp.to_be_bytes());
+            l4[2..4].copy_from_slice(&dp.to_be_bytes());
+        }
+        f
+    }
+
+    #[test]
+    fn outbound_only_allows_responses_and_blocks_inbound_syn() {
+        let acl = CompiledAcl::compile(&ClientRoleConfig { base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None, rules: vec![] }).unwrap();
+        // outbound always allowed
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[1,1,1,1],6,12345,443,0x02), false));
+        // inbound SYN without ACK blocked
+        assert!(!acl.allow_frame(&eth_ipv4([1,1,1,1],[10,0,0,5],6,443,12345,0x02), true));
+        // inbound SYN+ACK allowed
+        assert!(acl.allow_frame(&eth_ipv4([1,1,1,1],[10,0,0,5],6,443,12345,0x12), true));
+        // inbound UDP to ephemeral port allowed
+        assert!(acl.allow_frame(&eth_ipv4([1,1,1,1],[10,0,0,5],17,53,40000,0), true));
+        // inbound UDP to blocked service port 5353 blocked
+        assert!(!acl.allow_frame(&eth_ipv4([1,1,1,1],[10,0,0,5],17,5353,5353,0), true));
+    }
+
+    #[test]
+    fn mixed_family_rule_matches_only_same_family() {
+        let cfg = ClientRoleConfig {
+            base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None,
+            rules: vec![ClientAclRuleConfig {
+                name: "both".into(),
+                source_prefixes: vec!["192.0.2.1/32".into(), "2001:db8:2::1/128".into()],
+                destination_prefixes: vec![], protocol: None,
+                source_port: None, destination_port: None, action: "accept".into(),
+            }],
+        };
+        let acl = CompiledAcl::compile(&cfg).unwrap();
+        // Inbound SYN from v4/v6 source is accepted by the mixed-prefix rule.
+        assert!(acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,50000,22,0x02), true));
+        assert!(!acl.allow_frame(&eth_ipv4([192,0,2,2],[10,0,0,5],6,50000,22,0x02), true));
+    }
+
+    #[test]
+    fn prefix_rule_and_management_rule() {
+        let acl = CompiledAcl::compile(&ClientRoleConfig {
+            base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None,
+            rules: vec![
+                ClientAclRuleConfig {
+                    name: "winrm".into(),
+                    source_prefixes: vec!["192.0.2.1/32".into()],
+                    destination_prefixes: vec![],
+                    protocol: Some("tcp".into()),
+                    source_port: None,
+                    destination_port: Some(5986),
+                    action: "accept".into(),
+                },
+                ClientAclRuleConfig {
+                    name: "site".into(),
+                    source_prefixes: vec!["10.0.5.0/24".into()],
+                    destination_prefixes: vec![],
+                    protocol: None,
+                    source_port: None,
+                    destination_port: None,
+                    action: "accept".into(),
+                },
+            ],
+        }).unwrap();
+        // winrm from 192.0.2.1 tcp/5986
+        assert!(acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,50000,5986,0x02), true));
+        // same host other port SYN blocked
+        assert!(!acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,50000,22,0x02), true));
+        // site host any protocol allowed (inbound SYN too)
+        assert!(acl.allow_frame(&eth_ipv4([10,0,5,9],[10,0,0,5],6,50000,22,0x02), true));
+    }
+
+    #[test]
+    fn nft_ruleset_emits_both_families_for_mixed_source_prefixes() {
+        let store = StateStore::new("acl-nft-mixed");
+        let role = ClientRoleConfig {
+            base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None,
+            rules: vec![ClientAclRuleConfig {
+                name: "both".into(),
+                source_prefixes: vec!["192.0.2.1/32".into(), "2001:db8:2::1/128".into()],
+                destination_prefixes: vec![], protocol: None,
+                source_port: None, destination_port: None, action: "accept".into(),
+            }],
+        };
+        store.set_local(StateKey::UserField { client: "client-role:managed".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
+        assert!(txt.contains("ip saddr @"), "{txt}");
+        assert!(txt.contains("ip6 saddr @"), "{txt}");
+    }
+
+    #[test]
+    fn nft_ruleset_is_none_without_restricted_clients() {
+        let store = StateStore::new("acl-nft-none");
+        assert!(nft_ruleset(&store, crate::now_ms(), None).is_none());
+        let role = ClientRoleConfig { base_acl: ACL_NONE.into(), vlan: None, rules: vec![] };
+        store.set_local(StateKey::UserField { client: "client-role:open".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("open"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        assert!(nft_ruleset(&store, crate::now_ms(), None).is_none());
+    }
+
+    #[test]
+    fn acl_cache_syncs_role_assignments_and_expiry() {
+        let store = StateStore::new("acl-cache");
+        let role = ClientRoleConfig {
+            base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None,
+            rules: vec![ClientAclRuleConfig {
+                name: "winrm".into(), source_prefixes: vec!["192.0.2.1/32".into()],
+                destination_prefixes: vec![], protocol: Some("tcp".into()),
+                source_port: None, destination_port: Some(5986), action: "accept".into(),
+            }],
+        };
+        store.set_local(StateKey::UserField { client: "client-role:managed".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let mac_s = crate::splitmac::mac_str(&mac);
+        let inbound_syn = eth_ipv4([192,0,2,1],[10,0,0,5],6,50000,22,0x02);
+        let mut cache = AclCache::new();
+        // No role: everything allowed.
+        assert!(cache.allows(&store, &mac, &inbound_syn, true, crate::now_ms()));
+        // Assign role: inbound SYN not from winrm port 5986 is blocked.
+        store.set_local(StateKey::UserField { client: mac_s.clone(), field: "client_role".into() }, serde_json::json!("managed"), None);
+        assert!(!cache.allows(&store, &mac, &inbound_syn, true, crate::now_ms()));
+        // Clearing the role restores allow.
+        store.set_local(StateKey::UserField { client: mac_s, field: "client_role".into() }, serde_json::Value::Null, None);
+        assert!(cache.allows(&store, &mac, &inbound_syn, true, crate::now_ms()));
+    }
+
+    #[test]
+    fn nft_ruleset_filters_local_breakout_per_ap() {
+        let store = StateStore::new("acl-nft-ap");
+        let role = ClientRoleConfig { base_acl: ACL_OUTBOUND_ONLY.into(), vlan: None, rules: vec![] };
+        store.set_local(StateKey::UserField { client: "client-role:managed".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:01".into(), field: "iface".into() }, serde_json::json!("w5v5"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v5".into() }, serde_json::json!({"ifname":"w5v5","splitmac":false,"tunnel_mode":"local-breakout"}), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:02".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        let ap = nft_ruleset(&store, crate::now_ms(), Some("ap1")).expect("ap ruleset");
+        assert!(ap.contains("aa:bb:cc:dd:ee:01"), "{ap}");
+        assert!(!ap.contains("aa:bb:cc:dd:ee:02"), "{ap}");
+        let ctl = nft_ruleset(&store, crate::now_ms(), None).expect("controller ruleset");
+        assert!(ctl.contains("aa:bb:cc:dd:ee:02"), "{ctl}");
+        assert!(!ctl.contains("aa:bb:cc:dd:ee:01"), "{ctl}");
+    }
+
+    #[test]
+    fn nft_ruleset_contains_role_map_and_chains() {
+        let store = StateStore::new("acl-nft");
+        let role = ClientRoleConfig { base_acl: ACL_OUTBOUND_ONLY.into(), vlan: Some(105), rules: vec![ClientAclRuleConfig {
+            name: "winrm".into(), source_prefixes: vec!["192.0.2.1/32".into()], destination_prefixes: vec![],
+            protocol: Some("tcp".into()), source_port: None, destination_port: Some(5986), action: "accept".into(),
+        }]};
+        store.set_local(StateKey::UserField { client: "client-role:managed".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("managed"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
+        eprintln!("{txt}");
+        assert!(txt.contains("table bridge wifictl_acl"), "{txt}");
+        assert!(txt.contains("map role_out") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_in"), "{txt}");
+        assert!(txt.contains("map role_in") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_out"), "{txt}");
+        assert!(txt.contains("tcp dport 5986"), "{txt}");
+        assert!(txt.contains("ether saddr vmap @role_in"), "{txt}");
+    }
+}

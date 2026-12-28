@@ -137,6 +137,72 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
     }
+    if fleet.client_roles.len() > 64 {
+        return Err(format!("too many client-role definitions ({})", fleet.client_roles.len()));
+    }
+    for (name, role) in &fleet.client_roles {
+        if role.rules.len() > 64 {
+            return Err(format!("client-role '{name}': too many ACL rules ({})", role.rules.len()));
+        }
+        if name.trim().is_empty() {
+            return Err("client-role name must not be empty".into());
+        }
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Err(format!("client-role '{name}': name may only contain letters, digits, '_', '-', '.'"));
+        }
+        let base = role.base_acl.trim().to_ascii_lowercase();
+        if !matches!(base.as_str(), "none" | "outbound-only") {
+            return Err(format!("client-role '{name}': unknown base-acl '{}'", role.base_acl));
+        }
+        if let Some(vid) = role.vlan {
+            if vid == 0 || vid > 4094 {
+                return Err(format!("client-role '{name}': vlan {vid} out of range"));
+            }
+            if !fleet.vlans.values().any(|vc| vc.vlan_id == vid) {
+                return Err(format!("client-role '{name}': vlan {vid} is not declared in vlans"));
+            }
+        }
+        let mut rule_names = HashSet::new();
+        for rule in &role.rules {
+            if rule.name.trim().is_empty() {
+                return Err(format!("client-role '{name}': rule name must not be empty"));
+            }
+            if !rule_names.insert(rule.name.clone()) {
+                return Err(format!("client-role '{name}': duplicate rule '{}'", rule.name));
+            }
+            if rule.source_prefixes.is_empty() && rule.destination_prefixes.is_empty() {
+                return Err(format!("client-role '{name}': rule '{}': at least one prefix required", rule.name));
+            }
+            if rule.source_prefixes.len() + rule.destination_prefixes.len() > 64 {
+                return Err(format!("client-role '{name}': rule '{}': too many prefixes", rule.name));
+            }
+            for p in rule.source_prefixes.iter().chain(rule.destination_prefixes.iter()) {
+                crate::acl::Cidr::parse(p)
+                    .map_err(|e| format!("client-role '{name}': rule '{}': {e}", rule.name))?;
+            }
+            if let Some(proto) = &rule.protocol {
+                if !matches!(proto.to_ascii_lowercase().as_str(), "tcp" | "udp" | "icmp" | "icmpv6" | "icmp6" | "any") {
+                    return Err(format!("client-role '{name}': rule '{}': unknown protocol '{proto}'", rule.name));
+                }
+            }
+            if (rule.source_port.is_some() || rule.destination_port.is_some())
+                && !matches!(rule.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(), Some("tcp") | Some("udp"))
+            {
+                return Err(format!("client-role '{name}': rule '{}': port match requires protocol tcp or udp", rule.name));
+            }
+            if let Some(p) = rule.source_port {
+                if p == 0 { return Err(format!("client-role '{name}': rule '{}': invalid source-port 0", rule.name)); }
+            }
+            if let Some(p) = rule.destination_port {
+                if p == 0 { return Err(format!("client-role '{name}': rule '{}': invalid destination-port 0", rule.name)); }
+            }
+            if !matches!(rule.action.to_ascii_lowercase().as_str(), "accept" | "allow" | "drop" | "deny") {
+                return Err(format!("client-role '{name}': rule '{}': unknown action '{}'", rule.name, rule.action));
+            }
+        }
+        crate::acl::CompiledAcl::compile(role)
+            .map_err(|e| format!("client-role '{name}': {e}"))?;
+    }
     let mut mdns_macs: HashSet<String> = HashSet::new();
     for (name, d) in &fleet.mdns_devices {
         if name.trim().is_empty() {
@@ -828,11 +894,12 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
+        "base-acl", "protocol", "action",
     ];
     let int_props = [
         "dtim-period", "vlan-id", "vni", "mtu", "bss-index", "txpower", "channel",
         "min-rate", "basic-rate", "channel-width", "beacon-interval", "port",
-        "ipv6-only-preferred",
+        "ipv6-only-preferred", "source-port", "destination-port",
     ];
     let bool_props = [
         "tagged", "dynamic-vlan", "ft", "okc", "client-isolation", "ap-ipsec", "ap-wireguard", "ofdma", "mu-mimo", "airtime-fairness",
@@ -1040,6 +1107,90 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
         return Err("empty path".into());
     };
     match first {
+        "client-role" => {
+            if segs.len() < 2 {
+                return Err("usage: set client-role <name> [base-acl|vlan|acl rule <rule> <field>] <value>".into());
+            }
+            let name = &segs[1];
+            let node = if let Some(existing) = doc.nodes_mut().iter_mut().find(|n| {
+                n.name().value() == "client-role"
+                    && kdl_node_ident(n).as_deref() == Some(name.as_str())
+            }) {
+                existing
+            } else {
+                let mut n = new_kdl_node("client-role");
+                n.push(KdlEntry::new(KdlValue::from(name.as_str())));
+                doc.nodes_mut().push(n);
+                doc.nodes_mut().last_mut().unwrap()
+            };
+            if segs.len() == 2 {
+                return Ok(());
+            }
+            if segs[2] == "base-acl" || segs[2] == "vlan" {
+                if segs.len() != 3 {
+                    return Err(format!("usage: set client-role <name> {} <value>", segs[2]));
+                }
+                return set_kdl_property(node, &segs[2], raw);
+            }
+            if segs[2] == "acl" {
+                // client-role.<name>.acl.rule.<rule>.<field>
+                if segs.len() < 6 || segs[3] != "rule" {
+                    return Err("usage: set client-role <name> acl rule <rule> <field> <value>".into());
+                }
+                let rule_name = &segs[4];
+                let field = &segs[5];
+                let children = ensure_children(node);
+                let acl = if let Some(existing) = children.nodes_mut().iter_mut()
+                    .find(|n| n.name().value() == "acl") {
+                    existing
+                } else {
+                    let mut an = new_kdl_node("acl");
+                    an.set_children(KdlDocument::new());
+                    push_kdl_child(children, an);
+                    children.nodes_mut().last_mut().unwrap()
+                };
+                let achildren = ensure_children(acl);
+                let rule = if let Some(existing) = achildren.nodes_mut().iter_mut().find(|n| {
+                    n.name().value() == "rule" && kdl_node_ident(n).as_deref() == Some(rule_name.as_str())
+                }) {
+                    existing
+                } else {
+                    let mut rn = new_kdl_node("rule");
+                    rn.push(KdlEntry::new(KdlValue::from(rule_name.as_str())));
+                    push_kdl_child(achildren, rn);
+                    achildren.nodes_mut().last_mut().unwrap()
+                };
+                match field.as_str() {
+                    "source-prefix" | "destination-prefix" => {
+                        let p = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+                        crate::acl::Cidr::parse(&p)?;
+                        let rchildren = ensure_children(rule);
+                        if !rchildren.nodes().iter().any(|n| {
+                            n.name().value() == field && n.get(0).and_then(|v| v.as_string()) == Some(p.as_str())
+                        }) {
+                            let mut pn = new_kdl_node(field);
+                            pn.push(KdlEntry::new(KdlValue::from(p.as_str())));
+                            push_kdl_child(rchildren, pn);
+                        }
+                        Ok(())
+                    }
+                    "source-port" | "destination-port" => {
+                        let v: u32 = raw.trim().trim_matches('"').trim_matches('\'').parse()
+                            .map_err(|_| format!("property '{field}': expected port 1..65535"))?;
+                        if v == 0 || v > 65535 {
+                            return Err(format!("property '{field}': port {v} out of range"));
+                        }
+                        set_kdl_property(rule, field, raw)
+                    }
+                    "protocol" | "action" => {
+                        set_kdl_property(rule, field, raw)
+                    }
+                    other => Err(format!("client-role rule: unknown field '{other}'")),
+                }
+            } else {
+                Err(format!("client-role: unknown property '{}'", segs[2]))
+            }
+        }
         "blacklist" => {
             if segs.len() < 2 || segs.len() > 3 {
                 return Err("usage: set blacklist <mac> [reason <text>]".into());
@@ -1115,6 +1266,9 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                 return Err("usage: set ssid-profile <name> <property> <value>".into());
             }
             let node = ensure_container_node(doc, "ssid-profiles", "ssid-profile", &segs[1], false)?;
+            if segs.len() != 3 {
+                return Err("usage: set ssid-profile <name> <property> <value>".into());
+            }
             set_kdl_property(node, &segs[2], raw)
         }
         "radio-profile" => {
@@ -1531,6 +1685,52 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
         return Err("empty path".into());
     };
     match first {
+        "client-role" => {
+            if segs.len() < 2 {
+                return Err("usage: delete client-role <name> [base-acl|vlan|acl rule <rule>]".into());
+            }
+            let name = &segs[1];
+            if segs.len() == 2 {
+                let before = doc.nodes().len();
+                doc.nodes_mut().retain(|n| {
+                    !(n.name().value() == "client-role"
+                        && kdl_node_ident(n).as_deref() == Some(name.as_str()))
+                });
+                if doc.nodes().len() == before {
+                    return Err(format!("client-role '{name}' not found"));
+                }
+                return Ok(());
+            }
+            let node = doc.nodes_mut().iter_mut().find(|n| {
+                n.name().value() == "client-role"
+                    && kdl_node_ident(n).as_deref() == Some(name.as_str())
+            }).ok_or_else(|| format!("client-role '{name}' not found"))?;
+            if segs.len() == 3 && (segs[2] == "base-acl" || segs[2] == "vlan") {
+                return remove_kdl_property(node, &segs[2]);
+            }
+            if segs.len() >= 4 && segs[2] == "acl" && segs[3] == "rule" {
+                let children = node.children_mut().as_mut().ok_or("missing acl")?;
+                let acl = children.nodes_mut().iter_mut().find(|n| n.name().value() == "acl")
+                    .ok_or("missing acl")?;
+                let achildren = acl.children_mut().as_mut().ok_or("missing acl rules")?;
+                if segs.len() == 4 {
+                    let before = achildren.nodes().len();
+                    achildren.nodes_mut().retain(|n| n.name().value() != "rule");
+                    if achildren.nodes().len() == before { return Err("no acl rules".into()); }
+                    return Ok(());
+                }
+                let rule_name = &segs[4];
+                let before = achildren.nodes().len();
+                achildren.nodes_mut().retain(|n| {
+                    !(n.name().value() == "rule" && kdl_node_ident(n).as_deref() == Some(rule_name.as_str()))
+                });
+                if achildren.nodes().len() == before {
+                    return Err(format!("client-role '{name}': rule '{rule_name}' not found"));
+                }
+                return Ok(());
+            }
+            Err("usage: delete client-role <name> [base-acl|vlan|acl rule <rule>]".into())
+        }
         "blacklist" => {
             if segs.len() < 2 || segs.len() > 3 {
                 return Err("usage: delete blacklist <mac> [reason]".into());
@@ -2114,6 +2314,32 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                 if let Some(children) = node.children() {
                     for child in children.nodes() {
                         emit_set_leaf(&mut out, &["site".to_string()], child)?;
+                    }
+                }
+            }
+            "client-role" => {
+                let Some(ident) = kdl_node_ident(node) else { continue };
+                let base = vec!["client-role".to_string(), ident.clone()];
+                if let Some(cs) = node.children() {
+                    for c in cs.nodes() {
+                        match c.name().value() {
+                            "base-acl" | "vlan" => emit_set_leaf(&mut out, &base, c)?,
+                            "acl" => {
+                                if let Some(ac) = c.children() {
+                                    for rn in ac.nodes() {
+                                        if rn.name().value() != "rule" { continue; }
+                                        let Some(rule_ident) = kdl_node_ident(rn) else { continue };
+                                        let parent = vec!["client-role".to_string(), ident.clone(), "acl".into(), "rule".into(), rule_ident];
+                                        if let Some(rc) = rn.children() {
+                                            for f in rc.nodes() {
+                                                emit_set_leaf(&mut out, &parent, f)?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -4239,5 +4465,35 @@ mod antenna_profile_config_tests {
         let no_az = "site \"lab\" {\n    country NL\n}\nap-group \"g\" {\n    site \"lab\"\n}\nap \"ap1\" {\n    ap-group \"g\"\n}\n";
         let no_az = set_config_path(no_az, "ap.ap1.antenna-profile", "wall-panel").unwrap();
         assert!(parse_fleet_text(&no_az).unwrap_err().contains("requires azimuth"));
+    }
+}
+
+#[cfg(test)]
+mod client_role_config_tests {
+    use super::*;
+
+    #[test]
+    fn client_role_set_delete_render_and_validate() {
+        let base = "site \"lab\" {\n}\nvlans {\n    vlan \"guest\" {\n        vlan-id 105\n    }\n}\n";
+        let t1 = set_config_path(base, "client-role.managed.base-acl", "outbound-only").unwrap();
+        let t2 = set_config_path(&t1, "client-role.managed.vlan", "105").unwrap();
+        let t3 = set_config_path(&t2, "client-role.managed.acl.rule.allow-winrm.source-prefix", "192.0.2.1/32").unwrap();
+        let t4 = set_config_path(&t3, "client-role.managed.acl.rule.allow-winrm.protocol", "tcp").unwrap();
+        let t5 = set_config_path(&t4, "client-role.managed.acl.rule.allow-winrm.destination-port", "5986").unwrap();
+        let t6 = set_config_path(&t5, "client-role.managed.acl.rule.allow-winrm.action", "accept").unwrap();
+        let fleet = fleet::parse_kdl(&t6).unwrap();
+        validate_fleet(&fleet).unwrap();
+        let role = &fleet.client_roles["managed"];
+        assert_eq!(role.vlan, Some(105));
+        assert_eq!(role.rules.len(), 1);
+        assert_eq!(role.rules[0].destination_port, Some(5986));
+        let cmds = render_set_commands(&t6).unwrap();
+        assert!(cmds.contains("set client-role managed acl rule allow-winrm source-prefix 192.0.2.1/32"), "{cmds}");
+        let deleted = delete_config_path(&t6, "client-role.managed").unwrap();
+        assert!(!deleted.contains("client-role"));
+        let bad = set_config_path(base, "client-role.bad.acl.rule.r.source-prefix", "nope").unwrap_err();
+        assert!(bad.contains("prefix"), "{bad}");
+        let port_bad = set_config_path(&t6, "client-role.managed.acl.rule.allow-winrm.destination-port", "65537").unwrap_err();
+        assert!(port_bad.contains("out of range"), "{port_bad}");
     }
 }

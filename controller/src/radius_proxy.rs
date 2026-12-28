@@ -110,6 +110,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 if packet.get(crate::radius::ATTR_STATE).is_none() && packet.has_eap_message() {
                     let client = crate::splitmac::mac_str(&mac);
                     crate::users::clear_radius_vlan(&proxy.store, &client);
+                    crate::users::clear_client_role(&proxy.store, &client);
                 }
             }
             let req_auth = packet.authenticator;
@@ -172,6 +173,16 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                     ssid.as_deref(),
                     now_after,
                 );
+                let role_name_res = resp.filter_id();
+                if let Err(e) = &role_name_res {
+                    eprintln!("radius: invalid Filter-Id: {e}");
+                }
+                let role_name = role_name_res.as_ref().ok().cloned().flatten();
+                let role_check = match (&role_name_res, &role_name) {
+                    (Ok(_), Some(r)) => crate::acl::validate_role_for_policy(&proxy.store, r, policy.as_ref(), now_after),
+                    (Ok(_), None) => Ok(None),
+                    (Err(e), _) => Err(e.clone()),
+                };
                 let valid = match &tunnel {
                     Err(e) => {
                         eprintln!("radius: invalid tunnel VLAN attributes: {e}");
@@ -194,19 +205,30 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                         }
                     },
                 };
+                let valid = valid && role_check.is_ok();
+                if let Err(e) = &role_check {
+                    eprintln!("radius: {e}");
+                }
                 if !valid {
                     if let Some(mac) = calling_mac {
                         let client = crate::splitmac::mac_str(&mac);
                         crate::users::invalidate_client_sessions(&proxy.store, &client, now_after);
                     }
                     resp = make_accept_reject(&resp, &packet);
-                } else if let Ok(v) = tunnel {
-                    let policy_dynamic = policy
-                        .as_ref()
-                        .map(|p| p.dynamic_vlan)
-                        .unwrap_or(false);
-                    if v.is_some() || policy_dynamic {
-                        accept_vlan = Some((policy, v));
+                } else {
+                    if let Some(mac) = calling_mac {
+                        let client = crate::splitmac::mac_str(&mac);
+                        crate::users::apply_client_role(&proxy.store, &client, role_name.as_deref(), now_after);
+                    }
+                    if let Ok(v) = tunnel {
+                        let policy_dynamic = policy
+                            .as_ref()
+                            .map(|p| p.dynamic_vlan)
+                            .unwrap_or(false);
+                        let role_vlan = role_check.as_ref().ok().copied().flatten();
+                        if role_vlan.is_some() || v.is_some() || policy_dynamic {
+                            accept_vlan = Some((policy, role_vlan.or(v)));
+                        }
                     }
                 }
             }
@@ -246,6 +268,23 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                                 vid,
                                 now_vlan,
                             );
+                            if let Some(vid) = vid {
+                                if crate::users::client_role_for(&proxy.store, &client, now_vlan)
+                                    .and_then(|r| crate::acl::role_config(&proxy.store, &r, now_vlan))
+                                    .and_then(|c| c.vlan) == Some(vid)
+                                {
+                                    // Role VLAN overrides the RADIUS tunnel attributes
+                                    // sent to hostapd so the AP places the client in
+                                    // the role VLAN.
+                                    resp.attrs.retain(|a| !matches!(a.typ,
+                                        crate::radius::ATTR_TUNNEL_TYPE
+                                        | crate::radius::ATTR_TUNNEL_MEDIUM_TYPE
+                                        | crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID));
+                                    resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
+                                    resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                                    resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, vid.to_string().into_bytes());
+                                }
+                            }
                             let recheck_now = crate::now_ms();
                             if crate::users::is_client_blacklisted(&proxy.store, &client, recheck_now)
                                 || crate::eap_relay::session_generation(&mac) != gen_before
@@ -272,6 +311,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                             crate::now_ms(),
                         );
                         let client = crate::splitmac::mac_str(&mac);
+                        crate::users::clear_client_role(&proxy.store, &client);
                         crate::users::apply_radius_vlan(
                             &proxy.store,
                             &client,
@@ -505,6 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn blacklisted_or_kicked_access_request_is_dropped() {
+        let _eap_lock = crate::eap_relay::test_lock();
         // Pre-check: a blacklisted client must not reach upstream at all.
         let store = Arc::new(StateStore::new("test-blacklist"));
         let mac = "aa:bb:cc:dd:ee:ff";
@@ -551,6 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_accept_reencrypts_mppe_keys_and_captures_pmk() {
+        let _eap_lock = crate::eap_relay::test_lock();
         let recv = vec![0x11; 32];
         let send = vec![0x22; 32];
         let (upstream, task) = mock_upstream(true, b"upstream-secret", recv.clone(), send.clone()).await;
@@ -649,6 +691,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_accept_dynamic_vlan_validates_allowlist_and_records_state() {
+        let _eap_lock = crate::eap_relay::test_lock();
         let mac = "aa:bb:cc:dd:ee:ff";
         // Valid declared allowlist VLAN is accepted and recorded.
         let store = Arc::new(StateStore::new("dvlan-ok"));
@@ -714,8 +757,87 @@ mod tests {
         );
     }
 
+    async fn accept_with_role_case(
+        store: Arc<StateStore>,
+        group: Option<&[u8]>,
+        filter_id: Option<&[u8]>,
+    ) -> (Packet, [u8; 16]) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let group = group.map(|g| g.to_vec());
+        let filter_id = filter_id.map(|g| g.to_vec());
+        let upstream = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let req = Packet::parse(&buf[..n]).unwrap();
+            let mut resp = Packet { code: ACCESS_ACCEPT, id: req.id, authenticator: [0; 16], attrs: Vec::new() };
+            resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]);
+            if let Some(g) = group {
+                resp.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
+                resp.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
+                resp.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g);
+            }
+            if let Some(f) = filter_id {
+                resp.add(crate::radius::ATTR_FILTER_ID, f);
+            }
+            replace_mppe_keys(&mut resp, b"upstream-secret", &req.authenticator, &[0x11; 32], &[0x22; 32]);
+            set_message_authenticator(&mut resp, Some(&req.authenticator), b"upstream-secret");
+            sign_response_authenticator(&mut resp, &req.authenticator, b"upstream-secret");
+            sock.send_to(&resp.encode(), src).await.unwrap();
+        });
+        let p = proxy(addr, addr, store);
+        let req = make_request(22, b"ap-secret");
+        let req_auth = req.authenticator;
+        let bytes = handle_packet(&p, &req.encode()).await.expect("response");
+        upstream.await.unwrap();
+        (Packet::parse(&bytes).unwrap(), req_auth)
+    }
+
+    #[tokio::test]
+    async fn access_accept_role_filter_id_sets_role_and_overrides_vlan() {
+        let _eap_lock = crate::eap_relay::test_lock();
+        let mac = "aa:bb:cc:dd:ee:ff";
+        let store = Arc::new(StateStore::new("role-accept"));
+        seed_dynamic_vlan_profile(&store, true, &[100, 102, 105]);
+        let role = crate::fleet::ClientRoleConfig {
+            base_acl: "outbound-only".into(),
+            vlan: Some(105),
+            rules: vec![],
+        };
+        store.set_local(
+            crate::StateKey::UserField { client: "client-role:managed".into(), field: "config".into() },
+            serde_json::to_value(&role).unwrap(),
+            None,
+        );
+        let (resp, req_auth) = accept_with_role_case(store.clone(), None, Some(b"managed")).await;
+        assert_eq!(resp.code, ACCESS_ACCEPT);
+        assert!(verify_response_authenticator(&resp, &req_auth, b"ap-secret"));
+        assert_eq!(crate::radius::parse_tunnel_vlan(&resp).unwrap(), Some(105));
+        assert_eq!(crate::users::client_role_for(&store, mac, crate::now_ms()).as_deref(), Some("managed"));
+        assert_eq!(crate::users::radius_vlan_for(&store, mac, crate::now_ms()), Some(105));
+
+        // Unknown role fails closed.
+        let store2 = Arc::new(StateStore::new("role-unknown"));
+        seed_dynamic_vlan_profile(&store2, true, &[100, 102, 105]);
+        let (resp2, _) = accept_with_role_case(store2.clone(), None, Some(b"nope")).await;
+        assert_eq!(resp2.code, ACCESS_REJECT);
+        assert_eq!(crate::users::client_role_for(&store2, mac, crate::now_ms()), None);
+
+        // Role VLAN not in profile allowlist fails closed.
+        let store3 = Arc::new(StateStore::new("role-vlan-bad"));
+        seed_dynamic_vlan_profile(&store3, true, &[100, 102]);
+        store3.set_local(
+            crate::StateKey::UserField { client: "client-role:managed".into(), field: "config".into() },
+            serde_json::to_value(&role).unwrap(),
+            None,
+        );
+        let (resp3, _) = accept_with_role_case(store3.clone(), None, Some(b"managed")).await;
+        assert_eq!(resp3.code, ACCESS_REJECT);
+    }
+
     #[tokio::test]
     async fn access_challenge_preserves_eap_state() {
+        let _eap_lock = crate::eap_relay::test_lock();
         let (upstream, task) = mock_upstream(false, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store);
@@ -731,6 +853,7 @@ mod tests {
 
     #[tokio::test]
     async fn bad_request_message_authenticator_is_dropped() {
+        let _eap_lock = crate::eap_relay::test_lock();
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         let store = Arc::new(StateStore::new("test"));
@@ -742,6 +865,7 @@ mod tests {
 
     #[tokio::test]
     async fn accounting_request_is_forwarded_and_resigned() {
+        let _eap_lock = crate::eap_relay::test_lock();
         let (upstream, task) = mock_upstream(true, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store.clone());

@@ -24,6 +24,7 @@ struct Worker {
     shared: Shared,
     crypto_cache: FastMap<[u8; 6], crate::splitmac::ClientCrypto>,
     crypto_seq: u64,
+    acl_cache: crate::acl::AclCache,
     last_pn: FastMap<([u8; 6], u8, [u8; 16]), u64>,
     local_ifaces: FastMap<[u8; 6], Arc<str>>,
     reasm: crate::splitmac::ChunkReassembler,
@@ -128,6 +129,10 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
             apply_crypto_snapshot(&w.shared, &entries, &mut w.known_clients);
             true
         }
+        CtrlMsg::Acl { roles, clients } => {
+            w.acl_cache.set_snapshot(&roles, &clients);
+            true
+        }
         CtrlMsg::Shutdown => false,
     }
 }
@@ -156,6 +161,9 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
             .map(|(m, c)| (*m, *c))
             .collect();
         for (client, crypto) in clients {
+            if !w.acl_cache.allows_local(&client, frame, true) {
+                continue;
+            }
             dataplane::send_downlink_single_with(
                 &w.shared,
                 &mut w.tx_state,
@@ -178,6 +186,9 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
         return;
     };
     if dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid {
+        return;
+    }
+    if !w.acl_cache.allows_local(&dst, frame, true) {
         return;
     }
     dataplane::send_downlink_single_with(
@@ -258,6 +269,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         shared,
         crypto_cache: FastMap::default(),
         crypto_seq: u64::MAX,
+        acl_cache: crate::acl::AclCache::new(),
         last_pn: FastMap::default(),
         local_ifaces: FastMap::default(),
         reasm: crate::splitmac::ChunkReassembler::new(),
@@ -382,6 +394,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let tap_fd = w.tap_fd;
                     let shared = &w.shared;
+                    let acl_cache = &mut w.acl_cache;
                     dataplane::process_uplink_frame(
                         shared,
                         frame,
@@ -395,6 +408,13 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                         &ifname,
                         &mut eapol,
                         &mut |eth| {
+                            if eth.len() >= 12 {
+                                let mut src = [0u8; 6];
+                                src.copy_from_slice(&eth[6..12]);
+                                if !acl_cache.allows_local(&src, eth, false) {
+                                    return;
+                                }
+                            }
                             let _ = unsafe {
                                 libc::write(
                                     tap_fd,

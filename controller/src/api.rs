@@ -1050,6 +1050,7 @@ async fn route_inner(
                     // actions (kick / force reauthentication).
                     "blacklist": blacklist,
                     "client_actions": client_actions,
+                    "acl_nft": crate::acl::nft_ruleset(store, at, Some(cn)),
                     "pmksa": crate::okc::desired_pmksa(store, cn, at),
                     // 11k neighbor reports per BSS ifname (empty = none)
                     "neighbors": neighbors,
@@ -1617,6 +1618,7 @@ async fn route_inner(
                         // session and start a fresh 4-way handshake.
                         crate::ptk::invalidate_client_handshake(&store, &req.mac);
                         crate::eap_relay::reset_session(&client_mac);
+                        crate::users::clear_client_role(store, &req.mac);
                         crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                     } else if is_keyed {
                         // Keyed EAP/SAE: EAPOL-Start normally already started
@@ -1632,6 +1634,7 @@ async fn route_inner(
                         } else if assoc_ft {
                             crate::ptk::invalidate_client_handshake(&store, &req.mac);
                             crate::eap_relay::reset_session(&client_mac);
+                            crate::users::clear_client_role(store, &req.mac);
                             crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                         } else {
                             let ssid = crate::ptk::find_ap_profile(
@@ -1642,6 +1645,7 @@ async fn route_inner(
                                 &store, &req.mac, ssid.as_deref(),
                             );
                             crate::eap_relay::reset_session(&client_mac);
+                            crate::users::clear_client_role(store, &req.mac);
                             crate::users::apply_radius_vlan(store, &req.mac, profile_policy.as_ref(), None, assoc_now);
                         }
                     }

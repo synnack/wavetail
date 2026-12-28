@@ -4551,7 +4551,8 @@ static uint64_t desired_profile_hash(const char *body)
 		    !strcmp(key, "beacon_snr_dbm") ||
 		    !strcmp(key, "beacon_interval_s") ||
 		    !strcmp(key, "beacon_all_clients") ||
-		    !strcmp(key, "mdns_whitelist_active") || !strcmp(key, "mdns_devices"))
+		    !strcmp(key, "mdns_whitelist_active") || !strcmp(key, "mdns_devices") ||
+		    !strcmp(key, "acl_nft"))
 			continue;
 		json_object_object_add(copy, key, json_object_get(val));
 	}
@@ -5426,6 +5427,64 @@ static void apply_desired_mdns_policy(json_object *root)
 	}
 }
 
+static void apply_desired_acl_nft(json_object *root)
+{
+	static uint64_t last_hash;
+	static bool applied;
+	json_object *o = NULL;
+	const char *txt = NULL;
+	bool has = root &&
+		json_object_object_get_ex(root, "acl_nft", &o) &&
+		o && json_object_get_type(o) == json_type_string &&
+		json_object_get_string(o)[0] != 0;
+	if (has)
+		txt = json_object_get_string(o);
+	uint64_t h = has ? fnv1a(txt) : 0;
+	if (applied && h == last_hash)
+		return;
+	const char *path = "/etc/wifictl/acl.nft";
+	if (!has) {
+		(void)system("nft delete table bridge wifictl_acl 2>/dev/null");
+		unlink(path);
+		last_hash = h;
+		applied = true;
+		return;
+	}
+	char tmp[160];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+	if (fd < 0) {
+		fprintf(stderr, "acl.nft write failed\n");
+		return;
+	}
+	FILE *f = fdopen(fd, "w");
+	if (!f) {
+		close(fd);
+		unlink(tmp);
+		fprintf(stderr, "acl.nft fdopen failed\n");
+		return;
+	}
+	bool ok = fputs("table bridge wifictl_acl\ndelete table bridge wifictl_acl\n", f) >= 0 &&
+		fputs(txt, f) >= 0;
+	if (fflush(f) != 0)
+		ok = false;
+	if (fclose(f) != 0)
+		ok = false;
+	if (ok && rename(tmp, path) != 0)
+		ok = false;
+	if (!ok) {
+		unlink(tmp);
+		fprintf(stderr, "acl.nft write/rename failed\n");
+		return;
+	}
+	if (system("nft -f /etc/wifictl/acl.nft") != 0) {
+		fprintf(stderr, "acl.nft apply failed\n");
+		return;
+	}
+	last_hash = h;
+	applied = true;
+}
+
 static void apply_desired_ops(json_object *root)
 {
 	const char *domain = json_get_string(root, "probe_domain");
@@ -5471,6 +5530,7 @@ static void poll_desired(void)
 				fprintf(stderr, "tunnel protection setup failed; will retry\n");
 				if (desired) {
 					apply_desired_ops(desired);
+					apply_desired_acl_nft(desired);
 					run_blacklist(desired);
 					run_client_actions(desired);
 				}
@@ -5493,6 +5553,7 @@ static void poll_desired(void)
 				apply_desired_neighbors(root);
 				apply_desired_ops(root);
 				apply_desired_mdns_policy(root);
+				apply_desired_acl_nft(root);
 				run_blacklist(root);
 				run_client_actions(root);
 				run_loc_req(root);
@@ -5513,6 +5574,7 @@ static void poll_desired(void)
 		apply_desired_neighbors(root);
 		apply_desired_ops(root);
 		apply_desired_mdns_policy(root);
+		apply_desired_acl_nft(root);
 		run_blacklist(root);
 		run_client_actions(root);
 		run_loc_req(root);

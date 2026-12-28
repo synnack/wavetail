@@ -1231,6 +1231,7 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut ifnames: HashMap<i32, Arc<str>> = HashMap::new();
                 let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
                 let mut crypto_seq = u64::MAX;
+                let mut acl_cache = crate::acl::AclCache::new();
                 let mut local_ifaces: FastMap<[u8; 6], Arc<str>> = FastMap::default();
                 let mut last_expire = 0u64;
                 loop {
@@ -1282,6 +1283,13 @@ pub fn spawn(store: Arc<StateStore>) {
                         &ifname,
                         &mut |full| handle_raw_eapol_frame(shared.store.clone(), full),
                         &mut |eth| {
+                            if eth.len() >= 12 {
+                                let mut src = [0u8; 6];
+                                src.copy_from_slice(&eth[6..12]);
+                                if !acl_cache.allows(&shared.store, &src, eth, false, crate::now_ms_coarse()) {
+                                    return;
+                                }
+                            }
                             let w = unsafe {
                                 libc::write(
                                     tap_fd,
@@ -1316,6 +1324,7 @@ pub fn spawn(store: Arc<StateStore>) {
                 let mut batch: Vec<(u16, Vec<u8>)> = Vec::with_capacity(64);
                 let mut crypto_cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
                 let mut crypto_seq = u64::MAX;
+                let mut acl_cache = crate::acl::AclCache::new();
                 loop {
                     let n = unsafe {
                         libc::read(
@@ -1391,6 +1400,7 @@ pub fn spawn(store: Arc<StateStore>) {
                             for (client, crypto) in crypto_cache.iter() {
                                 if now < crypto.expires_at_ms
                                     && effective_client_vlan(crypto.vlan, default_vlan) == vid
+                                    && acl_cache.allows(&shared.store, client, &frame, true, now)
                                 {
                                     send_downlink_single(
                                         &shared, tx_fd, &mut tx_state, client, crypto, &frame, now,
@@ -1409,6 +1419,9 @@ pub fn spawn(store: Arc<StateStore>) {
                             continue;
                         };
                         if effective_client_vlan(crypto.vlan, default_vlan) != vid {
+                            continue;
+                        }
+                        if !acl_cache.allows(&shared.store, &dst, &frame, true, now) {
                             continue;
                         }
                         let candidate =

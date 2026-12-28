@@ -25,6 +25,8 @@ struct CtrlState {
     ifaces: Vec<(String, i32)>,
     iface_gen: u64,
     crypto: Vec<Vec<CryptoEntry>>,
+    acl_roles: Vec<(String, crate::fleet::ClientRoleConfig)>,
+    acl_clients: Vec<(String, String)>,
 }
 
 fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
@@ -55,6 +57,27 @@ fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<Vec<CryptoEntry>> 
         out[s].push(crypto_entry(&mac, &c));
     }
     out
+}
+
+fn acl_snapshot(store: &StateStore, at: u64) -> (Vec<(String, crate::fleet::ClientRoleConfig)>, Vec<(String, String)>) {
+    let mut roles = Vec::new();
+    let mut clients = Vec::new();
+    for u in store.snapshot(at) {
+        if let crate::StateKey::UserField { client, field } = &u.key {
+            if field == "config" {
+                if let Some(name) = client.strip_prefix("client-role:") {
+                    if let Ok(cfg) = serde_json::from_value::<crate::fleet::ClientRoleConfig>(u.value.clone()) {
+                        roles.push((name.to_string(), cfg));
+                    }
+                }
+            } else if field == "client_role" {
+                if let Some(name) = u.value.as_str() {
+                    clients.push((client.clone(), name.to_string()));
+                }
+            }
+        }
+    }
+    (roles, clients)
 }
 
 fn scan_active_ifaces() -> Vec<(String, i32)> {
@@ -291,7 +314,7 @@ async fn handle_conn(
                 match msg {
                     WorkerMsg::Hello { .. } => {}
                     WorkerMsg::Ready { .. } => {
-                        let (ifaces_msg, crypto_msg) = {
+                        let (ifaces_msg, crypto_msg, acl_msg) = {
                             let mut st = state.lock().unwrap();
                             st.ready[shard] = true;
                             (
@@ -300,10 +323,15 @@ async fn handle_conn(
                                     active: st.ifaces.clone(),
                                 },
                                 CtrlMsg::Crypto { entries: st.crypto[shard].clone() },
+                                CtrlMsg::Acl {
+                                    roles: st.acl_roles.clone(),
+                                    clients: st.acl_clients.clone(),
+                                },
                             )
                         };
                         let _ = tx.send(ifaces_msg);
                         let _ = tx.send(crypto_msg);
+                        let _ = tx.send(acl_msg);
                     }
                     WorkerMsg::Octets { entries } => {
                         let mut parsed = Vec::with_capacity(entries.len());
@@ -377,7 +405,9 @@ pub async fn spawn_with_socket(
     }
 
     let initial_crypto_seq = store.crypto_mutation_seq();
+    let initial_acl_seq = store.acl_mutation_seq();
     let crypto = crypto_snapshots(&store, shards);
+    let (acl_roles, acl_clients) = acl_snapshot(&store, crate::now_ms());
     let ifaces = scan_active_ifaces();
     let active_ifaces: Arc<RwLock<FastMap<String, i32>>> = Arc::new(RwLock::new(FastMap::default()));
     {
@@ -393,6 +423,8 @@ pub async fn spawn_with_socket(
         ifaces,
         iface_gen: 1,
         crypto,
+        acl_roles,
+        acl_clients,
     }));
 
     let fanout_id = (std::process::id() & 0x7fff) as u16;
@@ -458,9 +490,25 @@ pub async fn spawn_with_socket(
             let mut last_tap_attach = Instant::now() - Duration::from_secs(1);
             let mut last_child_check = Instant::now() - Duration::from_secs(1);
             let mut last_crypto_seq = initial_crypto_seq;
+            let mut last_acl_seq = initial_acl_seq;
             loop {
                 tick.tick().await;
                 let now = Instant::now();
+
+                let aseq = store.acl_mutation_seq();
+                if aseq != last_acl_seq {
+                    last_acl_seq = aseq;
+                    let (roles, clients) = acl_snapshot(&store, crate::now_ms());
+                    let mut st = state.lock().unwrap();
+                    st.acl_roles = roles.clone();
+                    st.acl_clients = clients.clone();
+                    let msg = CtrlMsg::Acl { roles, clients };
+                    for s in 0..shards {
+                        if let Some((_, tx)) = &st.workers[s] {
+                            let _ = tx.send(msg.clone());
+                        }
+                    }
+                }
 
                 let seq = store.crypto_mutation_seq();
                 if seq != last_crypto_seq {
@@ -649,6 +697,8 @@ mod tests {
             ifaces: vec![("gre-eth0.100".into(), 7)],
             iface_gen: 2,
             crypto: crypto_snapshots(&store, shards),
+            acl_roles: Vec::new(),
+            acl_clients: Vec::new(),
         }));
         let (server, client_sock) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
@@ -669,8 +719,10 @@ mod tests {
         }
         let l1 = lines.next_line().await.unwrap().unwrap();
         let l2 = lines.next_line().await.unwrap().unwrap();
+        let l3 = lines.next_line().await.unwrap().unwrap();
         let m1: CtrlMsg = serde_json::from_str(&l1).unwrap();
         let m2: CtrlMsg = serde_json::from_str(&l2).unwrap();
+        let m3: CtrlMsg = serde_json::from_str(&l3).unwrap();
         match m1 {
             CtrlMsg::Ifaces { gen, active } => {
                 assert_eq!(gen, 2);
@@ -685,6 +737,13 @@ mod tests {
                 assert_eq!(entries[0].kind, "gcmp");
             }
             other => panic!("expected crypto, got {other:?}"),
+        }
+        match m3 {
+            CtrlMsg::Acl { roles, clients } => {
+                assert!(roles.is_empty());
+                assert!(clients.is_empty());
+            }
+            other => panic!("expected acl, got {other:?}"),
         }
         let oct = WorkerMsg::Octets {
             entries: vec![(splitmac::mac_str(&client), 123, 456)],

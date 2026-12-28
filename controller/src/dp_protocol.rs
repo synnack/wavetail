@@ -82,6 +82,10 @@ pub enum WorkerMsg {
 pub enum CtrlMsg {
     Ifaces { gen: u64, active: Vec<(String, i32)> },
     Crypto { entries: Vec<CryptoEntry> },
+    Acl {
+        roles: Vec<(String, crate::fleet::ClientRoleConfig)>,
+        clients: Vec<(String, String)>,
+    },
     Shutdown,
 }
 

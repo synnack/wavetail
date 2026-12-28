@@ -635,6 +635,16 @@ pub fn handle_eap_response(
             drop_session_socket(&client);
             let policy = crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, iface, now);
             let tunnel = radius::parse_tunnel_vlan(&resp);
+            let role_name_res = resp.filter_id();
+            if let Err(e) = &role_name_res {
+                eprintln!("eap-relay: invalid Filter-Id: {e}");
+            }
+            let role_name = role_name_res.as_ref().ok().cloned().flatten();
+            let role_check = match (&role_name_res, &role_name) {
+                (Ok(_), Some(r)) => crate::acl::validate_role_for_policy(store, r, policy.as_ref(), now),
+                (Ok(_), None) => Ok(None),
+                (Err(e), _) => Err(e.clone()),
+            };
             let valid = match &tunnel {
                 Err(e) => {
                     eprintln!("eap-relay: invalid tunnel VLAN attributes: {e}");
@@ -657,6 +667,10 @@ pub fn handle_eap_response(
                     }
                 },
             };
+            let valid = valid && role_check.is_ok();
+            if let Err(e) = &role_check {
+                eprintln!("eap-relay: {e}");
+            }
             if !valid {
                 if let Ok(mut map) = sessions().lock() {
                     map.remove(&client);
@@ -676,6 +690,7 @@ pub fn handle_eap_response(
                 };
                 return vec![eapol_frame(&client, &bssid, &[4, id, 0, 4])];
             }
+            crate::users::apply_client_role(store, &client_s, role_name.as_deref(), now);
             // Capture the MSK/PMK exactly as the AP-side proxy does.
             if let Err(e) =
                 radius::capture_pmk_from_accept(&resp, &req, &cfg.secret, &req_auth, &Arc::new(store.clone()))
@@ -688,8 +703,9 @@ pub fn handle_eap_response(
             }
             if let Ok(v) = tunnel {
                 let policy_dynamic = policy.as_ref().map(|p| p.dynamic_vlan).unwrap_or(false);
-                if v.is_some() || policy_dynamic {
-                    crate::users::apply_radius_vlan(store, &client_s, policy.as_ref(), v, now);
+                let role_vlan = role_check.as_ref().ok().copied().flatten();
+                if role_vlan.is_some() || v.is_some() || policy_dynamic {
+                    crate::users::apply_radius_vlan(store, &client_s, policy.as_ref(), role_vlan.or(v), now);
                 }
             }
             if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
@@ -724,6 +740,7 @@ pub fn handle_eap_response(
                 map.remove(&client);
             }
             let policy = crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, iface, now);
+            crate::users::clear_client_role(store, &client_s);
             crate::users::apply_radius_vlan(store, &client_s, policy.as_ref(), None, now);
             // Record identities even on reject: the user table should show
             // failed attempts (outer identity + whatever User-Name came back).
@@ -1865,6 +1882,10 @@ mod eap_relay_tests {
     }
 
     fn spawn_mock_radius_vlan(group: Option<&'static [u8]>) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        spawn_mock_radius_vlan_role(group, None)
+    }
+
+    fn spawn_mock_radius_vlan_role(group: Option<&'static [u8]>, filter_id: Option<&'static [u8]>) -> (std::thread::JoinHandle<()>, SocketAddr) {
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let h = std::thread::spawn(move || {
@@ -1890,6 +1911,9 @@ mod eap_relay_tests {
                 acc.add(crate::radius::ATTR_TUNNEL_TYPE, vec![0, 0, 0, 13]);
                 acc.add(crate::radius::ATTR_TUNNEL_MEDIUM_TYPE, vec![0, 0, 0, 6]);
                 acc.add(crate::radius::ATTR_TUNNEL_PRIVATE_GROUP_ID, g.to_vec());
+            }
+            if let Some(f) = filter_id {
+                acc.add(crate::radius::ATTR_FILTER_ID, f.to_vec());
             }
             set_message_authenticator(&mut acc, Some(&req2.authenticator), SECRET);
             sign_response_authenticator(&mut acc, &req2.authenticator, SECRET);
@@ -1977,6 +2001,34 @@ mod eap_relay_tests {
             crate::users::radius_vlan_for(&store2, &crate::splitmac::mac_str(&CLIENT), crate::now_ms()),
             None
         );
+    }
+
+    #[test]
+    fn role_filter_id_sets_role_and_vlan_override() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4];
+        let (srv, addr) = spawn_mock_radius_vlan_role(None, Some(b"managed"));
+        install_cfg(addr);
+        let store1 = store();
+        seed_keyed_profile(&store1, true, &[100, 102, 105]);
+        let role = crate::fleet::ClientRoleConfig {
+            base_acl: "outbound-only".into(),
+            vlan: Some(105),
+            rules: vec![],
+        };
+        store1.set_local(
+            crate::StateKey::UserField { client: "client-role:managed".into(), field: "config".into() },
+            serde_json::to_value(&role).unwrap(),
+            None,
+        );
+        let out = submit(&store1, "ap2", "w2v5", CLIENT, BSSID, eap_identity_resp(1, "walter"));
+        assert_eq!(out.len(), 1);
+        let out2 = submit(&store1, "ap2", "w2v5", CLIENT, BSSID, md5_resp);
+        srv.join().unwrap();
+        assert_eq!(out2.len(), 2, "EAP-Success + M1");
+        let mac = crate::splitmac::mac_str(&CLIENT);
+        assert_eq!(crate::users::client_role_for(&store1, &mac, crate::now_ms()).as_deref(), Some("managed"));
+        assert_eq!(crate::users::radius_vlan_for(&store1, &mac, crate::now_ms()), Some(105));
     }
 
     // --- reauthentication storm: 1024 concurrent TTLS/PAP conversations ----

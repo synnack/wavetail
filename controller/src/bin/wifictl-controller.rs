@@ -231,6 +231,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     {
+        let acl_store = store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut last = (u64::MAX, u64::MAX);
+            loop {
+                tick.tick().await;
+                let key = (acl_store.client_mutation_seq(), acl_store.acl_mutation_seq());
+                if key == last { continue; }
+                let store = acl_store.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    match wifictl_core::acl::reconcile_controller_nft(&store, wifictl_core::now_ms()) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("acl: controller nft reconcile failed: {e}");
+                            false
+                        }
+                    }
+                }).await.unwrap_or(false);
+                if ok {
+                    last = key;
+                }
+            }
+        });
+    }
+    {
         let evpn_store = store.clone();
         let evpn_local = cfg.controller_id.clone();
         tokio::spawn(async move {

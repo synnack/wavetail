@@ -20,6 +20,7 @@ pub const COA_ACK: u8 = 44;
 pub const COA_NAK: u8 = 45;
 
 pub const ATTR_USER_NAME: u8 = 1;
+pub const ATTR_FILTER_ID: u8 = 11;
 pub const ATTR_CALLED_STATION_ID: u8 = 30;
 pub const ATTR_CALLING_STATION_ID: u8 = 31;
 pub const ATTR_TUNNEL_TYPE: u8 = 64;
@@ -135,6 +136,31 @@ impl Packet {
     pub fn get_string(&self, typ: u8) -> Option<String> {
         self.get(typ)
             .map(|v| String::from_utf8_lossy(v).to_string())
+    }
+
+    /// Parse Filter-Id (RFC 2865 attr 11) as the client-role name. Multiple
+    /// identical values are accepted; conflicting/empty/non-UTF8 values fail.
+    pub fn filter_id(&self) -> Result<Option<String>, String> {
+        let vals = self.get_all(ATTR_FILTER_ID);
+        if vals.is_empty() {
+            return Ok(None);
+        }
+        let mut out: Option<String> = None;
+        for v in vals {
+            let s = std::str::from_utf8(v).map_err(|_| "Filter-Id is not valid UTF-8".to_string())?;
+            let s = s.trim();
+            if s.is_empty() {
+                return Err("empty Filter-Id".into());
+            }
+            if let Some(prev) = &out {
+                if prev != s {
+                    return Err("conflicting Filter-Id values".into());
+                }
+            } else {
+                out = Some(s.to_string());
+            }
+        }
+        Ok(out)
     }
 
     pub fn add(&mut self, typ: u8, value: Vec<u8>) {
@@ -1078,5 +1104,22 @@ mod tests {
         let aa = [1, 2, 3, 4, 5, 6];
         let spa = [6, 5, 4, 3, 2, 1];
         assert_eq!(derive_pmkid(&pmk, &aa, &spa), derive_pmkid(&pmk, &aa, &spa));
+    }
+}
+
+#[cfg(test)]
+mod filter_id_tests {
+    use super::*;
+
+    #[test]
+    fn filter_id_parses_and_rejects_conflicts() {
+        let mut p = Packet { code: ACCESS_ACCEPT, id: 1, authenticator: [0; 16], attrs: Vec::new() };
+        assert_eq!(p.filter_id().unwrap(), None);
+        p.add(ATTR_FILTER_ID, b"managed-windows".to_vec());
+        assert_eq!(p.filter_id().unwrap().as_deref(), Some("managed-windows"));
+        p.add(ATTR_FILTER_ID, b"managed-windows".to_vec());
+        assert_eq!(p.filter_id().unwrap().as_deref(), Some("managed-windows"));
+        p.add(ATTR_FILTER_ID, b"other".to_vec());
+        assert!(p.filter_id().is_err());
     }
 }

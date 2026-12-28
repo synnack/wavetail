@@ -1,4 +1,4 @@
-//! Central STA/user table aggregation for `wifictl show users`.
+//! Central client table aggregation for `wifictl show clients`.
 //!
 //! Combines synced state records into one row per client MAC:
 //! - IP bindings / AP / owner
@@ -160,6 +160,7 @@ pub struct UserRow {
     pub channel: Option<u32>,
     pub channel_width_mhz: Option<u32>,
     pub vlan: Option<u32>,
+    pub client_role: Option<String>,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
     pub ap: Option<String>,
@@ -511,6 +512,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             channel,
             channel_width_mhz,
             vlan,
+            client_role: str_field("client_role"),
             // Address lists (see bindings::record_client_addr): display the
             // primary (first) address; the full list lives in state.
             ipv4: crate::bindings::first_client_addr(f.get("ipv4")),
@@ -686,9 +688,39 @@ pub(crate) fn radius_vlan_for(store: &StateStore, mac: &str, at_ms: u64) -> Opti
         .map(|n| n as u16)
 }
 
+/// Record a RADIUS-assigned client role (Filter-Id). None clears it.
+pub(crate) fn apply_client_role(store: &StateStore, mac: &str, role: Option<&str>, _at_ms: u64) {
+    let value = match role {
+        Some(r) if !r.is_empty() => serde_json::json!(r),
+        _ => serde_json::Value::Null,
+    };
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+        value,
+        None,
+    );
+}
+
+pub(crate) fn client_role_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<String> {
+    store
+        .get(
+            &StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+            at_ms,
+        )
+        .and_then(|v| v.as_str().map(String::from))
+}
+
+pub(crate) fn clear_client_role(store: &StateStore, mac: &str) {
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+        serde_json::Value::Null,
+        None,
+    );
+}
+
 /// Record the RADIUS-assigned dynamic VLAN as the client's effective VLAN.
-/// With no Tunnel-Private-Group-ID (optional dynamic VLAN) the override is
-/// cleared and the profile's static fallback VLAN is restored.
+/// A configured client-role VLAN overrides the RADIUS/profile VLAN. With no
+/// override the profile's static fallback VLAN is restored.
 pub(crate) fn apply_radius_vlan(
     store: &StateStore,
     mac: &str,
@@ -697,6 +729,10 @@ pub(crate) fn apply_radius_vlan(
     at_ms: u64,
 ) {
     let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    let role_vlan = client_role_for(store, mac, at_ms)
+        .and_then(|r| crate::acl::role_config(store, &r, at_ms))
+        .and_then(|c| c.vlan);
+    let assigned = role_vlan.or(assigned);
     match assigned {
         Some(vid) => {
             store.set_local(
@@ -742,6 +778,11 @@ pub(crate) fn clear_radius_vlan(store: &StateStore, mac: &str) {
         serde_json::Value::Null,
         None,
     );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
+        serde_json::Value::Null,
+        None,
+    );
 }
 
 pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u64) {
@@ -753,6 +794,11 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
     );
     store.set_local(
         StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "client_role".into() },
         serde_json::Value::Null,
         None,
     );

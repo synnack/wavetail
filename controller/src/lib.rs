@@ -12,6 +12,7 @@ mod agent_bus_tests;
 pub mod auth;
 pub mod bench;
 pub mod bindings;
+pub mod acl;
 pub mod config;
 pub mod dataplane;
 pub mod dp_worker;
@@ -206,7 +207,7 @@ fn client_relevant_key(key: &StateKey) -> bool {
                     | "rs" | "ra" | "rs_count"
                     | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
                     | "last_disconnect" | "disconnect_count" | "fast_reconnects"
-                    | "session_reset"
+                    | "session_reset" | "client_role"
                     | "oui_vendor" | "mac_randomized" | "dhcp_fingerprint" | "dhcpv6_fingerprint" | "mdns_fingerprint"
                 )
         }
@@ -231,6 +232,8 @@ pub struct StateStore {
     /// Incremented when either `tk` or `open_bss` changes; the dataplane's
     /// unified crypto cache (kind + TK) invalidates on this counter.
     crypto_mutation_seq: AtomicU64,
+    /// Incremented when a client role assignment or role definition changes.
+    acl_mutation_seq: AtomicU64,
     client_entries: DashMap<StateKey, StoredValue>,
     /// Index of AP-scoped fields (profiles/bss maps/PMKSA lists) so key
     /// lookups on the roaming fast path do not scan all client state.
@@ -253,6 +256,7 @@ impl StateStore {
             client_mutation_seq: AtomicU64::new(0),
             tk_mutation_seq: AtomicU64::new(0),
             crypto_mutation_seq: AtomicU64::new(0),
+            acl_mutation_seq: AtomicU64::new(0),
             client_entries: DashMap::new(),
             ap_entries: DashMap::new(),
             dhcp_entries: DashMap::new(),
@@ -345,6 +349,11 @@ impl StateStore {
             {
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
+            if matches!(&update.key, StateKey::UserField { client, field }
+                if field == "client_role" || (client.starts_with("client-role:") && field == "config"))
+            {
+                self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
             if client_relevant_key(&update.key) {
                 self.client_entries.insert(
                     update.key.clone(),
@@ -412,6 +421,10 @@ impl StateStore {
     /// state (`tk` or `open_bss`) changes.
     pub fn crypto_mutation_seq(&self) -> u64 {
         self.crypto_mutation_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn acl_mutation_seq(&self) -> u64 {
+        self.acl_mutation_seq.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: &StateKey, at_ms: u64) -> Option<serde_json::Value> {
@@ -560,6 +573,9 @@ impl StateStore {
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                if matches!(k, StateKey::UserField { field, .. } if field == "client_role") {
+                    self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
         keys.len()
@@ -711,6 +727,9 @@ impl StateStore {
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                if matches!(k, StateKey::UserField { field, .. } if field == "client_role") {
+                    self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
         keys.len()
