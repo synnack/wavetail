@@ -41,6 +41,8 @@ fn usage() -> ! {
            show client-addresses           list client MAC/IPv4/IPv6 address mappings\n\
            show radius-accounting          list live RADIUS accounting session records\n\
            show pmk [<client-prefix>]      list PMKs (optional client prefix)\n\
+           show commit log                 list configuration commits\n\
+           show commit history             show configuration commit history (patches)\n\
            set <path...> <value>           set candidate value, preserving comments/order\n\
            delete <path...>                delete candidate path, preserving comments/order\n\
            load override|merge <file>      replace/merge candidate from file\n\
@@ -48,7 +50,7 @@ fn usage() -> ! {
            confirm                         confirm a commit confirmed\n\
            rollback [<n>]                  load previous config into candidate\n\
            discard                         discard candidate\n\
-           git status|log|history|push|pull inspect/push/pull config git history\n\
+           git status|push|pull            inspect/push/pull config git state\n\
            reload                          import local fleet.kdl + reconcile\n\
            health\n\
            snapshot\n\
@@ -140,7 +142,8 @@ const CLIENT_ROLE_RULE_PROPS: &[&str] = &["source-prefix", "destination-prefix",
 const BASE_ACLS: &[&str] = &["outbound-only", "none", "default-deny"];
 const RADIO_CHILDREN: &[&str] = &["ssid", "radio-profile", "allowed-channels"];
 const BANDS: &[&str] = &["2g", "5g", "6g"];
-const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "clients", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk"];
+const SHOW_SUBS: &[&str] = &["configuration", "candidate", "diff", "clients", "aps", "controllers", "mdns", "client-addresses", "radius-accounting", "pmk", "commit"];
+const SHOW_COMMIT_SUBS: &[&str] = &["log", "history"];
 const SHOW_CONFIG_SECTIONS: &[&str] = &[
     "site", "syslog", "areas", "mdns-devices", "ui-users", "api-keys",
     "vlans", "radio-profiles", "ssid-profiles", "ap-groups", "ap", "blacklist", "client-role",
@@ -172,7 +175,7 @@ const SHOW_SECTION_ALIASES: &[(&str, &str)] = &[
 ];
 const LOAD_MODES: &[&str] = &["override", "merge"];
 const COMMIT_OPTS: &[&str] = &["check", "comment", "confirmed"];
-const GIT_SUBS: &[&str] = &["status", "log", "history", "push", "pull"];
+const GIT_SUBS: &[&str] = &["status", "push", "pull"];
 const PIPE_STAGES: &[&str] = &["display", "no-pager", "grep", "compare"];
 const TUNNEL_MODES: &[&str] = &["gre-raw-crypted", "gre-decrypted", "vxlan", "local-breakout"];
 const ENCRYPTION_MODES: &[&str] = &[
@@ -852,6 +855,9 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("controllers") && rest.len() == 1 {
                 return vec!["detail".into()];
             }
+            if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("commit") && rest.len() == 1 {
+                return SHOW_COMMIT_SUBS.iter().map(|s| s.to_string()).collect();
+            }
             Vec::new()
         }
         "load" => {
@@ -916,7 +922,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
 
 fn command_usage(cmd: &str) -> &'static str {
     match cmd {
-        "show" => "show configuration|candidate|diff|clients|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|client-addresses|radius-accounting|pmk [<client-prefix>]",
+        "show" => "show configuration|candidate|diff|clients|aps [<ap-name>]|controllers [detail]|mdns [<filter>]|client-addresses|radius-accounting|pmk [<client-prefix>]|commit log|history",
         "configure" => "configure",
         "set" => "set <path...> <value>",
         "delete" => "delete <path...>",
@@ -925,7 +931,7 @@ fn command_usage(cmd: &str) -> &'static str {
         "confirm" => "confirm",
         "rollback" => "rollback [<n>]",
         "discard" => "discard",
-        "git" => "git status|log|history|push|pull",
+        "git" => "git status|push|pull",
         "reload" => "reload",
         "health" => "health",
         "snapshot" => "snapshot",
@@ -946,7 +952,7 @@ fn command_usage(cmd: &str) -> &'static str {
 fn command_description(cmd: &str) -> &'static str {
     match cmd {
         "configure" => "Interactive configure mode with tab completion and ? help",
-        "show" => "Show active/candidate configuration, diff, clients, APs, controllers, mDNS, client addresses, RADIUS accounting or PMKs",
+        "show" => "Show active/candidate configuration, diff, commit log/history, clients, APs, controllers, mDNS, client addresses, RADIUS accounting or PMKs",
         "set" => "Set a candidate configuration path (e.g. set ui-user admin password <pw>)",
         "delete" => "Delete a candidate configuration path",
         "load" => "Load candidate configuration from a file (override or merge)",
@@ -954,7 +960,7 @@ fn command_description(cmd: &str) -> &'static str {
         "confirm" => "Confirm a commit-confirmed change",
         "rollback" => "Load a previous committed configuration into the candidate",
         "discard" => "Discard the candidate configuration",
-        "git" => "Inspect, push or pull configuration git history",
+        "git" => "Inspect, push or pull configuration git state",
         "reload" => "Reload local fleet.kdl and reconcile controller state",
         "health" => "Show controller health",
         "snapshot" => "Dump the live state snapshot",
@@ -979,6 +985,13 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     }
     let first = tokens.first().copied().unwrap_or("");
     if first == "show" {
+        if tokens.get(1).is_some_and(|t| *t == "commit") {
+            return match opt {
+                "log" => "List configuration commits",
+                "history" => "Show configuration commit history with patches",
+                _ => "Available option",
+            };
+        }
         return match opt {
             "configuration" => "Show active fleet.kdl configuration, or a section/name/path within it",
             "candidate" => "Show candidate configuration",
@@ -994,6 +1007,7 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
             "client-addresses" => "List client MAC/IPv4/IPv6 address mappings",
             "radius-accounting" => "List live RADIUS accounting session records",
             "pmk" => "List PMKs (optional client prefix)",
+            "commit" => "Show configuration commit log or history",
             "site" => "Site-wide settings",
             "syslog" => "Remote syslog-TLS forwarding",
             "areas" | "area" => "Named coverage areas",
@@ -1028,8 +1042,6 @@ fn option_description(tokens: &[&str], opt: &str) -> &'static str {
     if first == "git" {
         return match opt {
             "status" => "Show configuration git status",
-            "log" => "Show configuration git log",
-            "history" => "Show configuration git history",
             "push" => "Push configuration commits to the configured remote",
             "pull" => "Poll/pull the configured upstream branch",
             _ => "Available option",
@@ -2404,6 +2416,81 @@ fn with_newline(mut s: String) -> String {
     s
 }
 
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_BOLD: &str = "\x1b[1m";
+const ANSI_RED: &str = "\x1b[31m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+
+fn colors_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none()
+        && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1
+}
+
+fn colorize_commit_log(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        if body.is_empty() {
+            out.push_str(nl);
+            continue;
+        }
+        match body.split_once(' ') {
+            Some((hash, subject)) => {
+                out.push_str(ANSI_YELLOW);
+                out.push_str(hash);
+                out.push_str(ANSI_RESET);
+                out.push(' ');
+                out.push_str(subject);
+                out.push_str(nl);
+            }
+            None => {
+                out.push_str(ANSI_YELLOW);
+                out.push_str(body);
+                out.push_str(ANSI_RESET);
+                out.push_str(nl);
+            }
+        }
+    }
+    out
+}
+
+fn colorize_commit_history(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let color = if body.starts_with("commit ") {
+            Some(ANSI_YELLOW)
+        } else if body.starts_with("diff --git ") {
+            Some(ANSI_BOLD)
+        } else if body.starts_with("@@") {
+            Some(ANSI_CYAN)
+        } else if body.starts_with('+') {
+            Some(ANSI_GREEN)
+        } else if body.starts_with('-') {
+            Some(ANSI_RED)
+        } else {
+            None
+        };
+        if let Some(color) = color {
+            out.push_str(color);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
 fn split_pipeline(args: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
     let mut main = Vec::new();
     let mut stages: Vec<Vec<String>> = Vec::new();
@@ -2671,6 +2758,19 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                         _ => Ok(CommandOutput::plain("no pending configuration changes\n")),
                     }
                 }
+                [a, b] if a == "commit" && b == "log" => {
+                    let v = api_json(cfg, "GET", "/v1/config/log", None).await?;
+                    let raw = v["log"].as_str().unwrap_or("");
+                    let text = if colors_enabled() { colorize_commit_log(raw) } else { raw.to_string() };
+                    Ok(CommandOutput::plain(text))
+                }
+                [a, b] if a == "commit" && b == "history" => {
+                    let v = api_json(cfg, "GET", "/v1/config/git/history", None).await?;
+                    let raw = v["history"].as_str().unwrap_or("");
+                    let text = if colors_enabled() { colorize_commit_history(raw) } else { raw.to_string() };
+                    Ok(CommandOutput::plain(text))
+                }
+                [a, ..] if a == "commit" => Err("usage: show commit log|history".into()),
                 [a, tail @ ..] if a == "clients" => {
                     let view = parse_users_args(tail)?;
                     Ok(CommandOutput::plain(users_view(cfg, view).await?))
@@ -2706,7 +2806,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     }
                     Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(|s| s.as_str())).await?))
                 }
-                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show clients [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
+                _ => Err("usage: show configuration [<section>] | show candidate | show diff | show commit log|history | show clients [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
             }
         }
         "configure" => {
@@ -2854,17 +2954,9 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
         }
         "git" => {
             match rest.first().map(|s| s.as_str()) {
-                Some("log") => {
-                    let v = api_json(cfg, "GET", "/v1/config/log", None).await?;
-                    Ok(CommandOutput::plain(v["log"].as_str().unwrap_or("").to_string()))
-                }
                 Some("status") => {
                     let v = api_json(cfg, "GET", "/v1/config/git/status", None).await?;
                     Ok(CommandOutput::plain(v["status"].as_str().unwrap_or("").to_string()))
-                }
-                Some("history") => {
-                    let v = api_json(cfg, "GET", "/v1/config/git/history", None).await?;
-                    Ok(CommandOutput::plain(v["history"].as_str().unwrap_or("").to_string()))
                 }
                 Some("push") => {
                     let v = api_json(cfg, "POST", "/v1/config/git/push", Some(serde_json::json!({}))).await?;
@@ -2874,7 +2966,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     let v = api_json(cfg, "POST", "/v1/config/git/pull", Some(serde_json::json!({}))).await?;
                     Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
                 }
-                _ => Err("usage: git status|log|history|push|pull".into()),
+                _ => Err("usage: git status|push|pull".into()),
             }
         }
         "reload" => {
@@ -3544,11 +3636,15 @@ mod tests {
         assert!(cands.contains(&"configure".to_string()));
         assert!(cands.contains(&"confirm".to_string()));
         let (line, cands) = complete_line("show co", &ctx);
-        // `co` is now ambiguous (configuration, controllers): complete to the
-        // common prefix and offer both.
-        assert_eq!(line, "show con");
+        // `co` is ambiguous (commit, configuration, controllers).
+        assert_eq!(line, "show co");
+        assert!(cands.contains(&"commit".to_string()));
         assert!(cands.contains(&"configuration".to_string()));
         assert!(cands.contains(&"controllers".to_string()));
+        let (line, _) = complete_line("show commit hi", &ctx);
+        assert_eq!(line, "show commit history ");
+        let (line, _) = complete_line("show commit lo", &ctx);
+        assert_eq!(line, "show commit log ");
         let (line, _) = complete_line("show conf", &ctx);
         assert_eq!(line, "show configuration ");
         let (line, _) = complete_line("show dif", &ctx);
@@ -3560,10 +3656,32 @@ mod tests {
         assert!(cands.contains(&"push".to_string()) && cands.contains(&"pull".to_string()));
         let (line, _) = complete_line("git pus", &ctx);
         assert_eq!(line, "git push ");
-        let (line, _) = complete_line("git hist", &ctx);
-        assert_eq!(line, "git history ");
+        let (line, _) = complete_line("git stat", &ctx);
+        assert_eq!(line, "git status ");
         let (line, _) = complete_line("del", &ctx);
         assert_eq!(line, "delete ");
+        let args: Vec<String> = ["show", "commit", "history"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_command_tokens(&args).unwrap(), args);
+    }
+
+    #[test]
+    fn commit_views_colorize_log_and_history() {
+        let log = "abc123 first subject\ndef456 second\n";
+        let colored = colorize_commit_log(log);
+        assert!(colored.contains(&format!("{ANSI_YELLOW}abc123{ANSI_RESET} first subject\n")));
+        assert!(colored.contains(&format!("{ANSI_YELLOW}def456{ANSI_RESET} second\n")));
+        assert_eq!(
+            colorize_commit_log("abc123"),
+            format!("{ANSI_YELLOW}abc123{ANSI_RESET}"),
+        );
+        let history = "commit abc123\nAuthor: A\n\ndiff --git a/fleet.kdl b/fleet.kdl\n@@ -1 +1 @@\n-old\n+new\n";
+        let colored = colorize_commit_history(history);
+        assert!(colored.contains(&format!("{ANSI_YELLOW}commit abc123{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_BOLD}diff --git a/fleet.kdl b/fleet.kdl{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_CYAN}@@ -1 +1 @@{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_RED}-old{ANSI_RESET}\n")));
+        assert!(colored.contains(&format!("{ANSI_GREEN}+new{ANSI_RESET}\n")));
+        assert!(colored.contains("Author: A\n"));
     }
 
     #[test]
@@ -4239,6 +4357,9 @@ ap "ap1" {
         }
         let h = help_text("show", &ctx);
         assert!(!h.contains("Available option"), "generic fallback leaked into `? show`: {h}");
+        let h = help_text("show commit", &ctx);
+        assert!(h.contains("log") && h.contains("history"), "{h}");
+        assert!(!h.contains("Available option"), "{h}");
         // New users selectors and controllers detail are described.
         let h = help_text("show clients", &ctx);
         assert!(h.contains("sta") && h.contains("username") && h.contains("troubled"), "{h}");
