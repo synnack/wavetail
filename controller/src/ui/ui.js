@@ -723,22 +723,27 @@ async function mdnsToggleApprove(el) {
 }
 
 function openMdnsWhitelistDialog(mac, name, dev) {
-  // Build the dialog: area checkboxes (all pre-checked) + services summary.
+  // Build the dialog: area checkboxes (observed VLANs pre-checked), area
+  // picker collapses when the campus has many areas.
   const backdrop = mk('div', { class: 'modal-backdrop', id: 'mdns-dialog-backdrop' });
   const box = mk('div', { class: 'modal-box' });
   box.appendChild(mk('h2', null, 'Whitelist ' + mac));
   box.appendChild(mk('p', { class: 'muted' },
     'Clients in every checked area will be able to look this device up. ' +
-    'A wired device observed on one VLAN is usually wanted everywhere, but ' +
-    'this exposes it across the entire campus — uncheck what should not see it.'));
+    'Uncheck what should not see it. The device was observed on VLAN ' +
+    (dev ? (dev.vlans || [dev.vlan]).join(', ') : '?') + '.'));
   const servicesText = (dev ? mdnsServiceList(dev) : []).join(', ') || '(no services announced yet)';
   box.appendChild(mk('p', null, mk('b', null, 'Services: '), servicesText));
 
-  const areaBox = mk('div', { class: 'mdns-area-picker' });
+  const areaBox = mk('div', { class: 'mdns-area-picker', id: 'mdns-dialog-areas' });
+  if (areas.length > 8) areaBox.classList.add('mdns-area-picker-collapsible');
+  const seenVlans = new Set((dev && dev.vlans ? dev.vlans : (dev ? [dev.vlan] : [])).filter(v => v != null));
   for (const a of areas) {
     const label = mk('label', { class: 'mdns-area-row' });
-    const cb = mk('input', { type: 'checkbox', 'data-area': a.name, checked: '' });
-    cb.checked = true;
+    const cb = mk('input', { type: 'checkbox', 'data-area': a.name });
+    // Pre-check areas whose clients share a VLAN with the device — the
+    // default that just works for a device plugged in nearby.
+    if (areasOverlapVlan(a, seenVlans)) cb.checked = true;
     label.appendChild(cb);
     label.appendChild(document.createTextNode(a.name + (a.description ? ' — ' + a.description : '')));
     areaBox.appendChild(label);
@@ -763,10 +768,24 @@ function openMdnsWhitelistDialog(mac, name, dev) {
   document.body.appendChild(backdrop);
 }
 
+// True when an area's APs serve any of the given VLANs. The mapping comes
+// from the fleet: an AP's fleet record (fleet_aps) exposes the AP's own
+// declared VLAN ("vlan" in the ap block — the SSID default), and the AP's
+// area column is the area it belongs to. Pre-checked areas in the
+// whitelist dialog are exactly these overlaps — the default that just
+// works for a device plugged in nearby.
+function areasOverlapVlan(area, seenVlans) {
+  if (!seenVlans || !seenVlans.size) return false;
+  for (const ap of (typeof fleetAps !== 'undefined' ? fleetAps : [])) {
+    if (ap.area === area.name && seenVlans.has(ap.vlan)) return true;
+  }
+  return false;
+}
+
 async function mdnsWhitelistConfirm(btn) {
   const mac = btn.dataset.mac, name = btn.dataset.name;
   const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
-  const picked = [...document.querySelectorAll('#mdns-dialog-backdrop input[type=checkbox][data-area]:checked')]
+  const picked = [...document.querySelectorAll('#mdns-dialog-areas input[type=checkbox][data-area]:checked')]
     .map(cb => cb.dataset.area);
   const errEl = document.querySelector('#mdns-dialog-backdrop .login-error');
   if (!picked.length) { errEl.textContent = 'Pick at least one area.'; return; }
@@ -818,9 +837,14 @@ function drawMdnsInventory(d) {
       'data-approved': approved ? '1' : '0',
       title: approved ? 'Remove the whitelist entry' : 'Whitelist: pick lookup areas in the dialog',
     }, approved ? 'Remove' : 'Whitelist');
-    // Editable lookup-area picker: one checkbox list per row, applied on
-    // change. Disabled while unapproved (nothing to restrict yet).
-    const areaPicker = mk('div', { class: 'mdns-area-picker mdns-row-picker' });
+    // Collapsed summary of lookup areas — expandable to the full picker, so
+    // a large campus with hundreds of areas stays one click per row.
+    const lookup = mk('details', { class: 'mdns-lookup-details' },
+      mk('summary', null,
+        (dev.lookup_areas && dev.lookup_areas.length)
+          ? dev.lookup_areas.join(', ')
+          : '(none)'));
+    const picker = mk('div', { class: 'mdns-area-picker mdns-row-picker' });
     for (const a of areas) {
       const label = mk('label', { class: 'mdns-area-row' });
       const cb = mk('input', {
@@ -834,10 +858,11 @@ function drawMdnsInventory(d) {
       if (!approved) cb.disabled = true;
       label.appendChild(cb);
       label.appendChild(document.createTextNode(a.name));
-      areaBox_appendRow(areaPicker, label);
+      picker.appendChild(label);
     }
+    lookup.appendChild(picker);
     return [
-      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, areaPicker, toggle,
+      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, lookup, toggle,
       mdnsServiceList(dev).join(', ') || '-',
       dev.last_seen_ms ? new Date(dev.last_seen_ms).toISOString() : '-',
     ];
@@ -848,8 +873,6 @@ function drawMdnsInventory(d) {
     null,
     { sortable: true, defaultSort: 0, maxRows: ROW_CAP });
 }
-
-function areaBox_appendRow(picker, label) { picker.appendChild(label); }
 
 // Toggle one lookup area for one device: add or remove it in the candidate
 // fleet config. The device entry must exist (whitelist first).

@@ -3031,6 +3031,21 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             }
         }
         // Store the fleet-level AP record (identity + effective policy, not hardware)
+        // VLANs this AP serves, from its SSID profiles' declared VLANs —
+        // the per-AP area-to-VLAN map for the mDNS UI. Computed before the
+        // entry block because json! does not accept block expressions.
+        let mut served_vlans: Vec<u64> = Vec::new();
+        for b in &resolve_ap(&fleet, ap, &discovered_radios)?.bindings {
+            if let Some(p) = fleet.ssid_profiles.get(&b.profile) {
+                if let Some(v) = p.vlan {
+                    let v = v as u64;
+                    if !served_vlans.contains(&v) { served_vlans.push(v); }
+                }
+            }
+        }
+        served_vlans.sort_unstable();
+        served_vlans.dedup();
+
         let ap_entry = serde_json::json!({
             "groups": ap.groups,
             "country": eff_country,
@@ -3046,6 +3061,9 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "beacon_all_clients": eff_beacon_all,
             "steer_btm": eff_steer.unwrap_or(true),
             "area": ap.area,
+            // VLANs this AP serves, from its SSID profiles' declared VLANs —
+            // the per-AP area-to-VLAN map for the mDNS UI.
+            "served_vlans": served_vlans,
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {
@@ -3108,8 +3126,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 return Err(format!(
                     "ap {}: binding '{}'→'{}' references unknown ssid-profile",
                     resolved.name, binding.iface, binding.profile
-                ));
-            };
+                ));            };
             let mut p = serde_json::Map::new();
             let is_transition = crate::encryption::is_transition(&profile_cfg.encryption);
             let effective_encryption: &str = if binding.hidden_ssid {

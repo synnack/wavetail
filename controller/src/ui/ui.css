@@ -79,8 +79,10 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .modal-box h3 { margin:14px 0 6px; color:#102a43; font-size:14px; }
 .mdns-area-picker { border:1px solid var(--line); border-radius:6px; padding:8px; }
 .mdns-area-row { display:flex; align-items:center; gap:8px; padding:4px 2px; }
+.mdns-lookup-details summary { cursor:pointer; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .mdns-row-picker { min-width:120px; max-height:110px; overflow:auto; display:block; }
 .mdns-dialog-buttons { display:flex; gap:10px; margin-top:16px; }
+.mdns-area-picker-collapsible { max-height:200px; overflow:auto; }
 .pending-panel h2 { margin:0; color:#102a43; }
 .pending-panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .pending-panel pre { max-height:340px; overflow:auto; font-size:12px; }

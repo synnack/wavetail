@@ -1497,6 +1497,7 @@ async fn route_ui_mode(
                 let fleet_ref = fleet.as_ref();
                 for d in list.iter_mut() {
                     let mac = d.get("mac").and_then(|m| m.as_str()).unwrap_or("");
+                    let vlan = d.get("vlan").and_then(|v| v.as_u64());
                     let entry = fleet_ref
                         .and_then(|f| f.mdns_devices.values().find(|x| x.mac.eq_ignore_ascii_case(mac)));
                     let (approved, lookup_areas, allowed_services) = match entry {
@@ -1508,6 +1509,20 @@ async fn route_ui_mode(
                         (Some(f), Some(a)) => f.areas.contains_key(a),
                         _ => false,
                     };
+                    // The VLAN this device was seen on, plus every VLAN whose
+                    // routed subnet or controller-port maps to a declared
+                    // area — used to flag scope creep in the UI.
+                    let mut vlans_seen = vec![vlan];
+                    if let Some(f) = fleet_ref {
+                        for v in f.vlans.values() {
+                            if let Some(ri) = &v.routed_interface {
+                                if area.as_deref().map(|a| f.areas.contains_key(a)).unwrap_or(false) {
+                                    vlans_seen.push(Some(v.vlan_id as u64));
+                                }
+                            }
+                        }
+                    }
+                    d["vlans"] = serde_json::json!(vlans_seen);
                     d["approved"] = serde_json::json!(approved);
                     d["lookup_areas"] = serde_json::json!(lookup_areas);
                     d["services_allowed"] = serde_json::json!(allowed_services);
