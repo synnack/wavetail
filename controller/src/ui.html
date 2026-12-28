@@ -193,6 +193,7 @@
           <label>threshold dBm <input id="rf-threshold" type="number" step="1" value="-67" class="w70"></label>
           <label>overlay <select id="rf-ap-overlay"><option value="">Best signal (all APs)</option></select></label>
           <button data-action="simulate-floor">Simulate coverage</button>
+          <button id="fp-clear-sim-btn" data-action="clear-simulation">Clear simulation</button>
           <button id="fp-probe-btn" data-action="toggle-probe">Probe signal at point</button>
           <button data-action="plan-rf">Plan channels / TX power</button>
         </div>
@@ -212,6 +213,9 @@
           <button data-action="save-area-polygon">Save boundary</button>
           <button data-action="clear-area-polygon">Discard draft</button>
           <button data-action="assign-area-polygon">Assign APs inside boundary</button>
+        </div>
+        <div class="row fp-edit-only hidden mt8">
+          <button id="fp-drag-btn" data-action="toggle-drag">Drag points (APs &amp; area vertices)</button>
         </div>
         <div class="row fp-edit-only hidden mt8">
           <label>AP <select id="fp-ap-select"></select></label>

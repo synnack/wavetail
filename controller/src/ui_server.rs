@@ -644,6 +644,13 @@ mod tests {
         assert!(html.contains("length m <input id=\"fp-width\""), "X dimension label must be length");
         assert!(html.contains("width m <input id=\"fp-height\""), "Y dimension label must be width, not height");
         assert!(html.contains("id=\"fp-probe-btn\""), "ui.html missing probe control");
+        assert!(html.contains("id=\"fp-clear-sim-btn\"") && html.contains("clear-simulation"),
+            "ui.html missing clear-simulation control");
+        assert!(html.contains("id=\"fp-drag-btn\"") && html.contains("toggle-drag"),
+            "ui.html missing drag-points control");
+        for marker in ["toggleDrag", "clearSimulation", "dragTarget", "mousedown"] {
+            assert!(js.contains(marker), "ui.js missing drag/clear-sim behavior: {marker}");
+        }
         assert!(html.contains("width=\"2000\" height=\"1375\""), "floorplan canvas must use the large read-only canvas");
         for marker in ["drawRfHeatmap", "imageSmoothingEnabled", "rfColor", "refreshRfApOptions"] {
             assert!(js.contains(marker), "ui.js missing RF overlay behavior: {marker}");

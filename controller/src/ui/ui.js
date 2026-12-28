@@ -947,7 +947,7 @@ function gotoFloor(id) { goto('/floorplan/' + encodeURIComponent(id)); }
 
 async function selectFloor(id) {
   const changed = currentFloor !== id;
-  if (changed) { selectedWallId = null; selectedAp = null; selectedAreaName = null; areaDraft = []; areaDrawMode = false; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
+  if (changed) { selectedWallId = null; selectedAp = null; selectedAreaName = null; areaDraft = []; areaDrawMode = false; probePos = null; placeApMode = false; probeMode = false; moveApMode = false; dragMode = false; dragTarget = null; stopSimAnimation(); stopWaveAnimation(); updateModeButtons(); }
   currentFloor = id;
   reflectFloorInHash(id);
   document.querySelectorAll('#floors-list button').forEach(b => b.classList.toggle('active', b.dataset.floor === id));
@@ -992,27 +992,48 @@ let pendingImport = null;
 let fpEditMode = false;
 let measureMode = false, measurePts = [], drawWallMode = false, wallPts = [];
 let areaDrawMode = false, areaDraft = [], selectedAreaName = null;
+let dragMode = false, dragTarget = null; // {kind:'ap'|'vertex', ap?, area?, index?}
 function updateModeButtons() {
   const pb = $('fp-place-ap-btn'); if (pb) pb.textContent = placeApMode ? 'Cancel placing' : 'Place AP on plan';
   const pr = $('fp-probe-btn'); if (pr) pr.textContent = probeMode ? 'Cancel probe' : 'Probe signal at point';
   const mb = document.querySelector('[data-action="move-ap-on-plan"]'); if (mb) mb.textContent = moveApMode ? 'Cancel moving' : 'Move on plan';
   const ab = $('fp-area-polygon-btn'); if (ab) ab.textContent = areaDrawMode ? 'Cancel drawing' : 'Draw area boundary (click points, double-click to close)';
-  const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode || moveApMode || areaDrawMode));
+  const db = $('fp-drag-btn'); if (db) db.textContent = dragMode ? 'Done dragging' : 'Drag points (APs & area vertices)';
+  const cs = $('fp-clear-sim-btn'); if (cs) cs.classList.toggle('hidden', !simData);
+  const c = $('fp-canvas'); if (c) c.classList.toggle('fp-crosshair', !!(measureMode || drawWallMode || placeApMode || probeMode || moveApMode || areaDrawMode || dragMode));
 }
 function updateFpHint(msg) {
   if (msg) { $('fp-hint').textContent = msg; return; }
   if (measureMode) $('fp-hint').textContent = 'Calibration: click two points on a known wall.';
   else if (drawWallMode) $('fp-hint').textContent = 'Draw wall: click start and end points.';
   else if (areaDrawMode) $('fp-hint').textContent = 'Area boundary: click vertices for '+(($('fp-area-polygon-select')||{}).value||'the selected area')+', double-click to close the polygon.';
+  else if (dragMode) $('fp-hint').textContent = 'Drag: press on an AP marker or area vertex and move; release to drop.';
   else if (placeApMode) $('fp-hint').textContent = 'Click the plan to place '+($('fp-ap-select').value || 'the selected AP')+'.';
   else if (moveApMode) $('fp-hint').textContent = 'Click the plan to move '+(selectedAp || 'the selected AP')+'.';
   else if (probeMode) $('fp-hint').textContent = 'Click the plan to probe predicted signal at that point.';
   else if (fpEditMode) $('fp-hint').textContent = 'Edit mode: click a wall to edit it, or use the placement / drawing tools below.';
   else $('fp-hint').textContent = 'Read-only view. Click a wall to inspect it; click Edit floorplan to modify.';
 }
+function toggleDrag() {
+  dragMode = !dragMode;
+  dragTarget = null;
+  measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = [];
+  updateModeButtons(); updateFpHint();
+  const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp);
+}
+async function clearSimulation() {
+  stopSimAnimation(); stopWaveAnimation();
+  simData = null;
+  $('rf-legend').classList.add('hidden');
+  $('rf-summary').textContent = '';
+  updateModeButtons();
+  const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp);
+  status('simulation cleared');
+}
 function toggleFloorEdit() {
   fpEditMode = !fpEditMode;
-  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; moveApMode = false; areaDrawMode = false; areaDraft = []; }
+  if (!fpEditMode) { measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; probeMode = false; moveApMode = false; areaDrawMode = false; areaDraft = []; dragMode = false; dragTarget = null; }
   document.querySelectorAll('.fp-edit-only').forEach(el => el.classList.toggle('hidden', !fpEditMode));
   $('fp-edit-btn').textContent = fpEditMode ? 'Done editing' : 'Edit floorplan';
   $('fp-mode-note').textContent = fpEditMode ? 'Editing' : 'Read-only view';
@@ -1047,13 +1068,13 @@ function b64FromBuffer(buf) {
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
-function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
-function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleMeasure() { measureMode = !measureMode; measurePts = []; drawWallMode = false; wallPts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; dragMode = false; dragTarget = null; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
+function toggleDrawWall() { drawWallMode = !drawWallMode; wallPts = []; measureMode = false; measurePts = []; placeApMode = false; moveApMode = false; probeMode = false; areaDrawMode = false; areaDraft = []; dragMode = false; dragTarget = null; updateModeButtons(); updateFpHint(); if (currentFloor) selectFloor(currentFloor); }
 function toggleAreaDraw() {
   areaDrawMode = !areaDrawMode;
   areaDraft = [];
   measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
-  placeApMode = false; moveApMode = false; probeMode = false;
+  placeApMode = false; moveApMode = false; probeMode = false; dragMode = false; dragTarget = null;
   updateModeButtons(); updateFpHint();
   const fp = floors.find(f=>f.floor===currentFloor); if (fp) { drawFloor(fp); renderAreaInspector(fp); }
 }
@@ -1091,14 +1112,16 @@ const AREA_FILL = 'rgba(244,119,33,0.16)';
 const AREA_STROKE = '#f47721';
 function drawAreaPolygons(ctx, fp, tx, ty, opts) {
   const draft = opts && opts.draft;
+  const highlightAll = !!(opts && opts.highlight);
   for (const poly of (fp.areas || [])) {
     if (poly.points.length < 3) continue;
     const selected = selectedAreaName === poly.area && !(draft && draft.name === poly.area);
+    const emphasized = selected || highlightAll || (dragMode && dragTarget && dragTarget.area === poly.area);
     traceAreaPolygon(poly.points, tx, ty, true);
-    ctx.fillStyle = selected ? 'rgba(244,119,33,0.30)' : AREA_FILL;
+    ctx.fillStyle = emphasized ? 'rgba(244,119,33,0.30)' : AREA_FILL;
     ctx.fill();
-    ctx.strokeStyle = selected ? '#ffb066' : AREA_STROKE;
-    ctx.lineWidth = selected ? 3 : 2;
+    ctx.strokeStyle = emphasized ? '#ffb066' : AREA_STROKE;
+    ctx.lineWidth = emphasized ? 3 : 2;
     ctx.stroke();
     const label = poly.area;
     ctx.font = '600 13px sans-serif';
@@ -1106,6 +1129,15 @@ function drawAreaPolygons(ctx, fp, tx, ty, opts) {
     const ly = ty(Math.min(...poly.points.map(p => p.y))) - 6;
     ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(label, lx + 4, ly);
     ctx.fillStyle = '#102a43'; ctx.fillText(label, lx + 4, ly);
+    // Draggable vertex handles: larger solid dots in drag mode so a press
+    // lands on the vertex, not just inside the polygon fill.
+    if (dragMode || fpEditMode) {
+      for (const p of poly.points) {
+        ctx.beginPath(); ctx.arc(tx(p.x), ty(p.y), dragMode ? 6 : 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff'; ctx.fill();
+        ctx.strokeStyle = emphasized ? '#ffb066' : AREA_STROKE; ctx.lineWidth = 2; ctx.stroke();
+      }
+    }
   }
   if (draft && draft.points && draft.points.length) {
     const closing = draft.points.length > 2;
@@ -1471,7 +1503,7 @@ function togglePlaceAp() {
   if (!fpEditMode) return status('click Edit floorplan to modify','bad');
   if (!currentFloor) return status('select a floor','bad');
   const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
-  placeApMode = !placeApMode; moveApMode = false; probeMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  placeApMode = !placeApMode; moveApMode = false; probeMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; dragMode = false; dragTarget = null;
   updateModeButtons(); updateFpHint();
   const fp = floors.find(f => f.floor === currentFloor); if (fp) { renderApInspector(fp); drawFloor(fp); }
 }
@@ -1536,7 +1568,7 @@ async function returnApToInventory() {
 }
 function toggleProbe() {
   if (!simData || simData.floor !== currentFloor) return status('run Simulate coverage first','bad');
-  probeMode = !probeMode; placeApMode = false; moveApMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = [];
+  probeMode = !probeMode; placeApMode = false; moveApMode = false; measureMode = false; measurePts = []; drawWallMode = false; wallPts = []; dragMode = false; dragTarget = null;
   updateModeButtons(); updateFpHint();
 }
 function probeAt(pos) {
@@ -1905,7 +1937,7 @@ function drawFloor(fp) {
     }
     if (measurePts.length) { ctx.strokeStyle='#d29922'; ctx.lineWidth=3; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(measurePts[0].x),ty(measurePts[0].y)); if (measurePts[1]) ctx.lineTo(tx(measurePts[1].x),ty(measurePts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
     if (wallPts.length) { ctx.strokeStyle='#0b6bcb'; ctx.lineWidth=4; ctx.setLineDash([8,5]); ctx.beginPath(); ctx.moveTo(tx(wallPts[0].x),ty(wallPts[0].y)); if (wallPts[1]) ctx.lineTo(tx(wallPts[1].x),ty(wallPts[1].y)); ctx.stroke(); ctx.setLineDash([]); }
-    drawAreaPolygons(ctx, fp, tx, ty, { draft: areaDrawMode ? { name: ($('fp-area-polygon-select')||{}).value, points: areaDraft } : null });
+    drawAreaPolygons(ctx, fp, tx, ty, { draft: areaDrawMode ? { name: ($('fp-area-polygon-select')||{}).value, points: areaDraft } : null, highlight: placeApMode || moveApMode || dragMode });
     const activeBand = $('rf-band') ? $('rf-band').value : '';
     for (const p of fp.ap_placements) {
       const info = apInputs.find(a => a.ap === p.ap && a.band === activeBand);
@@ -2010,6 +2042,71 @@ function wallAtCanvasPoint(fp, px, py, t) {
   }
   return best;
 }
+$('fp-canvas').addEventListener('mousedown', ev => {
+  if (!dragMode || !currentFloor || dragTarget) return;
+  const fp = drawFloor.current || floors.find(f=>f.floor===currentFloor); if (!fp) return;
+  const rect = $('fp-canvas').getBoundingClientRect();
+  const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
+  const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
+  const t = drawFloor.transform; if (!t) return;
+  const hitAp = apAtCanvasPoint(fp, px, py, t);
+  if (hitAp) { dragTarget = { kind: 'ap', ap: hitAp.ap }; ev.preventDefault(); return; }
+  // Nearest area vertex wins over the polygon fill.
+  const grab = 12 / t.scale;
+  let best = null;
+  for (const poly of (fp.areas || [])) {
+    (poly.points || []).forEach((p, index) => {
+      const d = Math.hypot(p.x - (px-t.pad)/t.scale, p.y - (py-t.pad)/t.scale);
+      if (d < grab && (!best || d < best.d)) best = { d, area: poly.area, index, x: p.x, y: p.y };
+    });
+  }
+  if (best) { dragTarget = { kind: 'vertex', area: best.area, index: best.index, startX: best.x, startY: best.y }; ev.preventDefault(); }
+});
+$('fp-canvas').addEventListener('mousemove', ev => {
+  if (!dragMode || !dragTarget) return;
+  const fp = drawFloor.current; if (!fp) return;
+  const rect = $('fp-canvas').getBoundingClientRect();
+  const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
+  const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
+  const t = drawFloor.transform; if (!t) return;
+  const pos = { x: Math.max(0, Math.min(fp.width_m,(px-t.pad)/t.scale)), y: Math.max(0, Math.min(fp.height_m,(py-t.pad)/t.scale)) };
+  if (dragTarget.kind === 'vertex') {
+    const poly = (fp.areas || []).find(a => a.area === dragTarget.area);
+    if (poly && poly.points[dragTarget.index]) {
+      poly.points[dragTarget.index] = pos;
+      drawFloor(fp);
+    }
+  } else {
+    const p = (fp.ap_placements || []).find(x => x.ap === dragTarget.ap);
+    if (p) { p.x = pos.x; p.y = pos.y; drawFloor(fp); }
+  }
+});
+window.addEventListener('mouseup', ev => {
+  if (!dragMode || !dragTarget) return;
+  const target = dragTarget; dragTarget = null;
+  const fp = drawFloor.current; if (!fp) return;
+  if (target.kind === 'ap') {
+    const p = (fp.ap_placements || []).find(x => x.ap === target.ap);
+    if (!p) return;
+    const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
+    const elv = p.elevation_deg != null ? p.elevation_deg : -90;
+    const body = { x: +p.x.toFixed(3), y: +p.y.toFixed(3), height_m: p.height_m, antenna_profile: p.antenna_profile || null,
+      azimuth_deg: az, elevation_deg: elv, tx_power_dbm: p.tx_power_dbm,
+      antenna_gain_dbi: p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3 };
+    api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(target.ap),
+      { method:'POST', body:JSON.stringify(body) })
+      .then(()=>{ status('AP '+target.ap+' moved'); return loadFloorData(); })
+      .catch(e=>{ status(e.message,'bad'); loadFloorData(); });
+  } else {
+    const poly = (fp.areas || []).find(a => a.area === target.area);
+    if (!poly) return;
+    const pts = poly.points.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+    api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas',
+      { method:'POST', body:JSON.stringify({ area: target.area, points: pts }) })
+      .then(()=>{ status('boundary of '+target.area+' moved'); return loadFloorData(); })
+      .catch(e=>{ status(e.message,'bad'); loadFloorData(); });
+  }
+});
 $('fp-canvas').addEventListener('click', ev => {
   if (!currentFloor) return;
   const fp = drawFloor.current || floors.find(f=>f.floor===currentFloor); if (!fp) return;
@@ -2433,7 +2530,7 @@ document.addEventListener('click', ev => {
     case 'assign-area-polygon': assignAreaPolygon(); break;
     case 'delete-area-polygon': deleteAreaPolygon(); break;
     case 'place-ap': togglePlaceAp(); break;
-    case 'move-ap-on-plan': if (selectedAp) { moveApMode = !moveApMode; placeApMode = false; probeMode = false; updateModeButtons(); updateFpHint(); const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp); } break;
+    case 'move-ap-on-plan': if (selectedAp) { moveApMode = !moveApMode; placeApMode = false; probeMode = false; dragMode = false; dragTarget = null; updateModeButtons(); updateFpHint(); const fp = floors.find(f=>f.floor===currentFloor); if (fp) drawFloor(fp); } break;
     case 'move-ap-floor': moveApToFloor(); break;
     case 'return-ap': returnApToInventory(); break;
     case 'create-planned-ap': createPlannedAp(); break;
@@ -2445,6 +2542,8 @@ document.addEventListener('click', ev => {
     case 'save-planned-group': savePlannedGroup(); break;
     case 'toggle-probe': toggleProbe(); break;
     case 'simulate-floor': simulateFloor(); break;
+    case 'clear-simulation': clearSimulation(); break;
+    case 'toggle-drag': toggleDrag(); break;
     case 'plan-rf': planRf(); break;
     case 'load-channel-history': loadChannelHistory(); break;
     case 'new-profile': newProfile(); break;
