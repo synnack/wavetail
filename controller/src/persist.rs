@@ -99,44 +99,55 @@ fn as_u64_flex(v: Option<&Value>) -> Option<u64> {
     }
 }
 
+fn apply_loaded_row(store: &StateStore, row: &Value, now_ms: u64) -> bool {
+    let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+    let k1 = row.get("k1").and_then(Value::as_str).unwrap_or("").to_string();
+    let k2 = row.get("k2").and_then(Value::as_str).unwrap_or("").to_string();
+    let key = match kind {
+        "user_field" => StateKey::UserField { client: k1, field: k2 },
+        "pmk" => StateKey::Pmk { client: k1, pmkid: k2 },
+        _ => return false,
+    };
+    let expires_at_ms = as_u64_flex(row.get("expires_at_ms"));
+    if expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+        return false;
+    }
+    let value_s = row.get("value").and_then(Value::as_str).unwrap_or("null");
+    let value: Value = serde_json::from_str(value_s).unwrap_or(Value::Null);
+    let update = StateUpdate {
+        key,
+        value,
+        version: Version {
+            timestamp_ms: as_u64_flex(row.get("version_ts")).unwrap_or(0),
+            controller_id: row
+                .get("version_controller")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            seq: as_u64_flex(row.get("version_seq")).unwrap_or(0),
+        },
+        expires_at_ms,
+    };
+    store.apply_remote(update);
+    true
+}
+
 pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> {
     let query = "SELECT kind, k1, k2, value, version_ts, version_controller, version_seq, expires_at_ms \
                  FROM wifictl.state \
                  ORDER BY kind, k1, k2, version_ts DESC, version_controller DESC, version_seq DESC \
                  LIMIT 1 BY kind, k1, k2 FORMAT JSONEachRow";
     let text = clickhouse_post(url, query).await?;
+    let now = crate::now_ms();
     let mut loaded = 0usize;
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
         let row: Value = serde_json::from_str(line).map_err(|e| format!("state row json: {e}"))?;
-        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
-        let k1 = row.get("k1").and_then(Value::as_str).unwrap_or("").to_string();
-        let k2 = row.get("k2").and_then(Value::as_str).unwrap_or("").to_string();
-        let key = match kind {
-            "user_field" => StateKey::UserField { client: k1, field: k2 },
-            "pmk" => StateKey::Pmk { client: k1, pmkid: k2 },
-            _ => continue,
-        };
-        let value_s = row.get("value").and_then(Value::as_str).unwrap_or("null");
-        let value: Value = serde_json::from_str(value_s).unwrap_or(Value::Null);
-        let update = StateUpdate {
-            key,
-            value,
-            version: Version {
-                timestamp_ms: as_u64_flex(row.get("version_ts")).unwrap_or(0),
-                controller_id: row
-                    .get("version_controller")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                seq: as_u64_flex(row.get("version_seq")).unwrap_or(0),
-            },
-            expires_at_ms: as_u64_flex(row.get("expires_at_ms")),
-        };
-        store.apply_remote(update);
-        loaded += 1;
+        if apply_loaded_row(store, &row, now) {
+            loaded += 1;
+        }
     }
     store.mark_clean();
     Ok(loaded)
@@ -214,6 +225,45 @@ mod roundtrip_tests {
 
     fn clickhouse_url() -> Option<String> {
         std::env::var("WIFICTL_TEST_CLICKHOUSE").ok()
+    }
+
+    #[test]
+    fn expired_state_rows_are_skipped_but_cleared_tombstones_load() {
+        let store = StateStore::new("reload");
+        let now = crate::now_ms();
+        let live = serde_json::json!({
+            "kind": "user_field", "k1": "ap:ap1", "k2": "ap_info",
+            "value": "{\"ok\":true}", "version_ts": now, "version_controller": "c0",
+            "version_seq": 1, "expires_at_ms": now + 60_000,
+        });
+        let expired = serde_json::json!({
+            "kind": "user_field", "k1": "ap:ap1", "k2": "old",
+            "value": "1", "version_ts": now, "version_controller": "c0",
+            "version_seq": 2, "expires_at_ms": now - 1,
+        });
+        let tombstone = serde_json::json!({
+            "kind": "user_field", "k1": "02:00:00:00:00:01", "k2": "session_reset",
+            "value": "null", "version_ts": now + 10, "version_controller": "c0",
+            "version_seq": 3, "expires_at_ms": null,
+        });
+        assert!(apply_loaded_row(&store, &live, now));
+        assert!(!apply_loaded_row(&store, &expired, now),
+                "expired rows must not occupy the DashMap");
+        assert!(apply_loaded_row(&store, &tombstone, now));
+        assert!(store.get(
+            &StateKey::UserField { client: "ap:ap1".into(), field: "old".into() }, now
+        ).is_none());
+        assert_eq!(
+            store.get(
+                &StateKey::UserField {
+                    client: "02:00:00:00:00:01".into(),
+                    field: "session_reset".into(),
+                },
+                now,
+            ),
+            Some(Value::Null),
+            "null tombstones without expiry must load to clear old state"
+        );
     }
 
     #[tokio::test]

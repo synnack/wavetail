@@ -334,7 +334,10 @@ pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64)
             _ => current(field),
         };
         if !keep {
-            store.set_local(key(mac, field), serde_json::Value::Null, Some(assoc.min(now)));
+            // Persist the tombstone as a normal LWW record. An expires_at in
+            // the past would be filtered out of snapshot() and never reach
+            // ClickHouse, letting an older non-null row resurrect on restart.
+            store.set_local(key(mac, field), serde_json::Value::Null, None);
         } else if provisional && !matches!(field, "auth_method" | "eap_auth_at") {
             if let Some(value) = store.get(&key(mac, field), now) {
                 store.set_local(key(mac, field), value, None);
@@ -518,9 +521,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let mut rows = Vec::new();
     for (mac, f) in fields {
         // Kick/reauth/blacklist mark the session withdrawn so the client
-        // disappears from the active table immediately, until it associates
-        // again (which clears session_reset in reset_session_telemetry).
-        if f.get("session_reset").map(|v| !v.is_null()).unwrap_or(false) {
+        // disappears from the active table immediately, until a newer valid
+        // association invalidates the marker. A stale marker older than the
+        // current association must not hide a live session after restart.
+        let reset_at = f.get("session_reset").and_then(|v| v.as_u64());
+        let assoc_at = f.get("assoc_at").and_then(|v| v.as_u64());
+        if reset_at.is_some_and(|reset| assoc_at.map_or(true, |assoc| assoc <= reset)) {
             continue;
         }
         let activity = activities.get(&mac).map(|a| a.activity_ms()).unwrap_or(0);
@@ -1546,7 +1552,9 @@ mod tests {
     }
 
     fn getf(store: &StateStore, mac: &str, field: &str, now: u64) -> Option<serde_json::Value> {
-        store.get(&StateKey::UserField { client: mac.into(), field: field.into() }, now)
+        store
+            .get(&StateKey::UserField { client: mac.into(), field: field.into() }, now)
+            .filter(|v| !v.is_null())
     }
 
     #[test]
@@ -1630,6 +1638,81 @@ mod tests {
         record_association(&store, mac, "ap1", now + 60_000, Some((2_000, 2_250)), Some("bbbb"));
         assert_eq!(getf(&store, mac, "assoc_at", now + 60_000), Some(json!(now + 59_750)));
         assert_eq!(getf(&store, mac, "session_reset", now + 60_000), None);
+    }
+
+    #[test]
+    fn cleared_session_reset_tombstone_survives_snapshot_and_restart_reload() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:79";
+        let now = crate::now_ms();
+        for (field, value) in [
+            ("ap", json!("ap1")),
+            ("last_seen", json!(now)),
+            ("tk", json!({"tk": "aa", "kck_verified": true, "at_ms": now})),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: field.into() },
+                value,
+                None,
+            );
+        }
+        mark_client_withdrawn(&store, mac, now);
+        assert!(build_users(&store, now).is_empty(), "withdrawn client is hidden");
+
+        // A fresh association clears the marker with a newer LWW tombstone
+        // that must remain visible to snapshot()/ClickHouse persistence.
+        reset_session_telemetry(&store, mac, now + 1_000);
+        let key = StateKey::UserField { client: mac.into(), field: "session_reset".into() };
+        let old_ver = crate::Version {
+            timestamp_ms: now,
+            controller_id: "controller0".into(),
+            seq: 0,
+        };
+        let tombstone = store.get_update(&key, now + 1_000).expect("session_reset tombstone");
+        assert_eq!(tombstone.value, serde_json::Value::Null);
+        assert!(tombstone.expires_at_ms.is_none(),
+                "tombstone must not expire before it is persisted");
+        assert!(tombstone.version > old_ver);
+        let snap = store.snapshot(now + 1_000);
+        assert!(snap.iter().any(|u| u.key == key && u.value.is_null()),
+                "snapshot must include the cleared session_reset marker");
+
+        // Simulate a restart loading the latest ClickHouse snapshot: the
+        // newer null row must beat the old non-null session_reset row.
+        let reloaded = StateStore::new("controller0");
+        for u in snap {
+            reloaded.apply_remote(u);
+        }
+        assert!(build_users(&reloaded, now + 1_001).iter().any(|r| r.mac == mac),
+                "restarted controller must not resurrect stale session_reset");
+    }
+
+    #[test]
+    fn newer_association_invalidates_stale_withdrawal_marker() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:7a";
+        let now = crate::now_ms();
+        for (field, value) in [
+            ("ap", json!("ap1")),
+            ("assoc_at", json!(now + 1_000)),
+            ("tk", json!({"tk": "aa", "kck_verified": true, "at_ms": now + 1_000})),
+            ("session_reset", json!(now)),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: field.into() },
+                value,
+                None,
+            );
+        }
+        assert!(build_users(&store, now + 1_000).iter().any(|r| r.mac == mac),
+                "a session newer than the withdrawal marker must be visible");
+        store.set_local(
+            StateKey::UserField { client: mac.into(), field: "session_reset".into() },
+            json!(now + 2_000),
+            None,
+        );
+        assert!(build_users(&store, now + 2_000).iter().all(|r| r.mac != mac),
+                "a newer withdrawal marker hides the session again");
     }
 
     #[test]
