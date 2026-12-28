@@ -209,10 +209,34 @@ static bool safe_ft_token(const char *s)
 
 
 #define MAX_PENDING_ASSOC AP_MAX_STAS
-static struct { char ifname[IFNAMSIZ]; char mac[18]; uint64_t at_ms; } g_pending_assoc[MAX_PENDING_ASSOC];
+struct pending_assoc {
+	char ifname[IFNAMSIZ];
+	char mac[18];
+	uint64_t at_ms;
+};
+static struct pending_assoc g_pending_assoc[MAX_PENDING_ASSOC];
 static int g_pending_assoc_n;
 static struct uloop_timeout assoc_post_timer;
 static bool assoc_post_armed;
+static char g_boot_id[64];
+
+static void init_boot_id(void)
+{
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+	if (!f)
+		return;
+	char buf[64] = {0};
+	if (fgets(buf, sizeof(buf), f)) {
+		size_t n = 0;
+		for (const char *p = buf; *p && n + 1 < sizeof(g_boot_id); p++) {
+			if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+			    (*p >= 'A' && *p <= 'F') || *p == '-')
+				g_boot_id[n++] = *p;
+		}
+		g_boot_id[n] = 0;
+	}
+	fclose(f);
+}
 
 static uint64_t take_pending_assoc(const char *ifname, const char *mac)
 {
@@ -232,11 +256,17 @@ static void assoc_post_cb(struct uloop_timeout *timer)
 	(void)timer;
 	assoc_post_armed = false;
 	int n = g_pending_assoc_n;
-	g_pending_assoc_n = 0;
-	for (int i = 0; i < n; i++) {
-		const char *ifname = g_pending_assoc[i].ifname;
-		const char *mac = g_pending_assoc[i].mac;
-		uint64_t at_ms = g_pending_assoc[i].at_ms;
+	for (int i = 0; i < n && g_pending_assoc_n > 0; i++) {
+		/* Pop before posting: callbacks may schedule a new association
+		 * reentrantly. New entries stay queued for the next timer. */
+		struct pending_assoc item = g_pending_assoc[0];
+		g_pending_assoc_n--;
+		if (g_pending_assoc_n > 0)
+			memmove(&g_pending_assoc[0], &g_pending_assoc[1],
+				(size_t)g_pending_assoc_n * sizeof(g_pending_assoc[0]));
+		const char *ifname = item.ifname;
+		const char *mac = item.mac;
+		uint64_t at_ms = item.at_ms;
 		bool tk_reported = false;
 		bool authorized = false;
 		bool ft = false;
@@ -2877,11 +2907,14 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 			 ",\"authorized_mono_ms\":%llu", (unsigned long long)authorized_ms);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		/* Include time spent trying an unavailable controller. */
-		char assoc_field[96] = "", body[600];
+		char assoc_field[160] = "", body[700];
 		if (assoc_ms)
 			snprintf(assoc_field, sizeof(assoc_field),
-				 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu",
-				 (unsigned long long)assoc_ms, (unsigned long long)now_ms());
+				 ",\"assoc_mono_ms\":%llu,\"sent_mono_ms\":%llu%s%s%s",
+				 (unsigned long long)assoc_ms, (unsigned long long)now_ms(),
+				 g_boot_id[0] ? ",\"boot_id\":\"" : "",
+				 g_boot_id[0] ? g_boot_id : "",
+				 g_boot_id[0] ? "\"" : "");
 		int n = snprintf(body, sizeof(body),
 				 "{\"mac\":\"%s\",\"vlan\":%d,\"band\":\"%s\",\"iface\":\"%s\",\"authorized\":%s%s%s%s%s%s}",
 				 mac, vlan, band, ifname, authorized ? "true" : "false",
@@ -6426,6 +6459,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cannot read config %s\n", config_path);
 		return 1;
 	}
+	init_boot_id();
 	uloop_init();
 	g_ubus = ubus_connect(NULL);
 	if (!g_ubus) {
