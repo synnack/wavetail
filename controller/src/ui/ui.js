@@ -1155,7 +1155,7 @@ function pointInPolygonScreen(poly, px, py, t) {
   }
   return inside;
 }
-function traceAreaPolygon(pts, tx, ty, close) {
+function traceAreaPolygon(ctx, pts, tx, ty, close) {
   if (!pts.length) return;
   ctx.beginPath();
   ctx.moveTo(tx(pts[0].x), ty(pts[0].y));
@@ -1171,7 +1171,7 @@ function drawAreaPolygons(ctx, fp, tx, ty, opts) {
     if (poly.points.length < 3) continue;
     const selected = selectedAreaName === poly.area && !(draft && draft.name === poly.area);
     const emphasized = selected || highlightAll || (dragMode && dragTarget && dragTarget.area === poly.area);
-    traceAreaPolygon(poly.points, tx, ty, true);
+    traceAreaPolygon(ctx, poly.points, tx, ty, true);
     ctx.fillStyle = emphasized ? 'rgba(244,119,33,0.30)' : AREA_FILL;
     ctx.fill();
     ctx.strokeStyle = emphasized ? '#ffb066' : AREA_STROKE;
@@ -1195,7 +1195,7 @@ function drawAreaPolygons(ctx, fp, tx, ty, opts) {
   }
   if (draft && draft.points && draft.points.length) {
     const closing = draft.points.length > 2;
-    traceAreaPolygon(draft.points, tx, ty, false);
+    traceAreaPolygon(ctx, draft.points, tx, ty, false);
     if (closing) {
       ctx.fillStyle = 'rgba(244,119,33,0.10)';
       ctx.fill();
