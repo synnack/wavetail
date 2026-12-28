@@ -344,7 +344,7 @@ pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
         }
     }
     let pos = ap_positions(store, at);
-    let valid_until = store.topology_min_expiry();
+    let valid_until = store.topology_min_expiry(at);
     let out = neighbors_from_positions(&pos, ap_cn);
     if let Ok(mut guard) = store.topology_cache.lock() {
         if store.config_mutation_seq() == seq {

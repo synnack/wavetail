@@ -357,12 +357,6 @@ impl StateStore {
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
-            if matches!(&update.key, StateKey::UserField { client, field }
-                if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet"))
-            {
-                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
-            }
             if matches!(&update.key, StateKey::UserField { field, .. } if field == "tk") {
                 self.tk_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 self.crypto_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -437,6 +431,15 @@ impl StateStore {
                         expires_at_ms: update.expires_at_ms,
                     },
                 );
+            }
+            // Publish topology changes only after all map/index updates are
+            // visible, so a cache rebuild cannot capture old indexed state
+            // under the new sequence.
+            if matches!(&update.key, StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet"))
+            {
+                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
         should_apply
@@ -594,18 +597,23 @@ impl StateStore {
 
     /// Earliest expiry among floorplan and AP fleet-position entries that
     /// feed the neighbor topology cache. None means all are non-expiring.
-    pub(crate) fn topology_min_expiry(&self) -> Option<u64> {
+    pub(crate) fn topology_min_expiry(&self, at_ms: u64) -> Option<u64> {
         let mut min: Option<u64> = None;
+        let mut note = |exp: u64| {
+            if exp > at_ms {
+                min = Some(min.map_or(exp, |m| m.min(exp)));
+            }
+        };
         for entry in self.floorplan_entries.iter() {
             if let Some(exp) = entry.expires_at_ms {
-                min = Some(min.map_or(exp, |m| m.min(exp)));
+                note(exp);
             }
         }
         for entry in self.ap_entries.iter() {
             if let StateKey::UserField { client, field } = entry.key() {
                 if client.starts_with("ap:") && field == "fleet" {
                     if let Some(exp) = entry.expires_at_ms {
-                        min = Some(min.map_or(exp, |m| m.min(exp)));
+                        note(exp);
                     }
                 }
             }
@@ -685,18 +693,24 @@ impl StateStore {
 
     /// Return and remove expired entries. Called periodically by the controller.
     pub fn expire(&self, at_ms: u64) -> usize {
-        let keys: Vec<StateKey> = self
+        let keys: Vec<(StateKey, Version)> = self
             .map
             .iter()
             .filter(|e| e.expires_at_ms.map(|x| x <= at_ms).unwrap_or(false))
-            .map(|e| e.key().clone())
+            .map(|e| (e.key().clone(), e.version.clone()))
             .collect();
-        let topology_changed = keys.iter().any(|k| matches!(k,
-            StateKey::UserField { client, field }
-                if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet")));
-        for k in &keys {
-            self.map.remove(k);
+        let mut removed = 0usize;
+        for (k, version) in &keys {
+            let entry = match self.map.entry(k.clone()) {
+                dashmap::Entry::Occupied(e) => e,
+                dashmap::Entry::Vacant(_) => continue,
+            };
+            // Only remove the exact expired version; a concurrent refresh
+            // must survive. Holding the map shard guard across index updates
+            // serializes against apply_update's map.insert.
+            if entry.get().version != *version {
+                continue;
+            }
             self.ap_entries.remove(k);
             self.dhcp_entries.remove(k);
             self.floorplan_entries.remove(k);
@@ -712,11 +726,16 @@ impl StateStore {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            if matches!(k, StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet"))
+            {
+                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
+            entry.remove();
+            removed += 1;
         }
-        if topology_changed {
-            self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
-        }
-        keys.len()
+        removed
     }
 
     /// Withdraw all state for client MACs whose last activity is older than
@@ -791,36 +810,38 @@ impl StateStore {
             }
         }
 
-        let keys: Vec<StateKey> = self
+        let keys: Vec<(StateKey, Version)> = self
             .map
             .iter()
             .filter_map(|e| {
                 let k = e.key();
-                match k {
+                let selected = match k {
                     StateKey::UserField { client, field } => {
                         let lc = client.to_ascii_lowercase();
                         if is_client_mac(client) {
-                            if stale.contains(&lc) {
-                                if field == "acct" && open_acct.contains(&lc) {
-                                    return None;
-                                }
-                                return Some(k.clone());
+                            if stale.contains(&lc)
+                                && !(field == "acct" && open_acct.contains(&lc))
+                            {
+                                Some(k.clone())
+                            } else {
+                                None
                             }
-                            return None;
-                        }
-                        if let Some(mac) = client.strip_prefix("eapol:") {
+                        } else if let Some(mac) = client.strip_prefix("eapol:") {
                             if is_client_mac(mac) {
                                 let lm = mac.to_ascii_lowercase();
                                 if stale.contains(&lm)
                                     || (!known.contains(&lm)
                                         && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms)
                                 {
-                                    return Some(k.clone());
+                                    Some(k.clone())
+                                } else {
+                                    None
                                 }
+                            } else {
+                                None
                             }
-                            return None;
-                        }
-                        if client.starts_with("ap:") {
+                        } else if client.starts_with("ap:") {
+                            let mut hit = false;
                             if let Some(rest) = field.strip_prefix("pmksa:") {
                                 if rest.len() > 17 && rest.as_bytes().get(17) == Some(&b':') {
                                     let mac = &rest[..17];
@@ -830,22 +851,24 @@ impl StateStore {
                                             || (!known.contains(&lm)
                                                 && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms)
                                         {
-                                            return Some(k.clone());
+                                            hit = true;
                                         }
                                     }
                                 }
                             }
-                            return None;
-                        }
-                        if let Some(bssid) = client.strip_prefix("gtk:") {
+                            if hit { Some(k.clone()) } else { None }
+                        } else if let Some(bssid) = client.strip_prefix("gtk:") {
                             if is_client_mac(bssid)
                                 && !live_bssids.contains(&bssid.to_ascii_lowercase())
                                 && at_ms.saturating_sub(e.version.timestamp_ms) > stale_ms
                             {
-                                return Some(k.clone());
+                                Some(k.clone())
+                            } else {
+                                None
                             }
+                        } else {
+                            None
                         }
-                        None
                     }
                     StateKey::Pmk { client, .. } if is_client_mac(client) => {
                         if stale.contains(&client.to_ascii_lowercase()) {
@@ -855,15 +878,19 @@ impl StateStore {
                         }
                     }
                     StateKey::Pmk { .. } => None,
-                }
+                };
+                selected.map(|k| (k, e.version.clone()))
             })
             .collect();
-        let topology_changed = keys.iter().any(|k| matches!(k,
-            StateKey::UserField { client, field }
-                if client.starts_with("floorplan:")
-                    || (client.starts_with("ap:") && field == "fleet")));
-        for k in &keys {
-            self.map.remove(k);
+        let mut removed = 0usize;
+        for (k, version) in &keys {
+            let entry = match self.map.entry(k.clone()) {
+                dashmap::Entry::Occupied(e) => e,
+                dashmap::Entry::Vacant(_) => continue,
+            };
+            if entry.get().version != *version {
+                continue;
+            }
             self.ap_entries.remove(k);
             self.floorplan_entries.remove(k);
             if matches!(k, StateKey::Pmk { .. }) {
@@ -878,11 +905,16 @@ impl StateStore {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            if matches!(k, StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet"))
+            {
+                self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
+            }
+            entry.remove();
+            removed += 1;
         }
-        if topology_changed {
-            self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
-        }
-        keys.len()
+        removed
     }
 
     /// Drain up to `limit` queued updates for transmission to the peer.
@@ -1285,20 +1317,52 @@ mod state_tests {
     }
 
     #[test]
+    fn expire_does_not_drop_concurrently_refreshed_entries() {
+        let s = std::sync::Arc::new(StateStore::new("a"));
+        let mac = "02:00:00:00:00:01";
+        let fp = StateKey::UserField { client: "floorplan:1".into(), field: "config".into() };
+        let pmk = StateKey::Pmk { client: mac.into(), pmkid: "ssid".into() };
+        s.set_local(fp.clone(), json!({"v": 0}), Some(1));
+        s.set_local(pmk.clone(), json!({"pmk": "00"}), Some(1));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = s.clone();
+        let stop2 = stop.clone();
+        let fp2 = fp.clone();
+        let pmk2 = pmk.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 1..3000u64 {
+                let exp = crate::now_ms() + 3_600_000;
+                s2.set_local(fp2.clone(), json!({"v": i}), Some(exp));
+                s2.set_local(pmk2.clone(), json!({"pmk": "aa"}), Some(exp));
+            }
+            stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = s.expire(crate::now_ms());
+        }
+        writer.join().unwrap();
+        let now = crate::now_ms();
+        assert!(s.get(&fp, now).is_some(), "fresh floorplan update must survive expire");
+        assert_eq!(s.floorplan_snapshot(now).len(), 1);
+        assert_eq!(s.pmk_keys_for_client(mac, now), vec![pmk.clone()]);
+        assert_eq!(s.pmk_updates_for_client(mac, now).len(), 1);
+    }
+
+    #[test]
     fn topology_expiry_and_removal_bump_config_seq() {
         let s = StateStore::new("a");
         let fp = StateKey::UserField { client: "floorplan:1".into(), field: "config".into() };
         s.set_local(fp.clone(), json!({}), Some(1000));
         let fleet = StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() };
         s.set_local(fleet.clone(), json!({}), Some(2000));
-        assert_eq!(s.topology_min_expiry(), Some(1000));
+        assert_eq!(s.topology_min_expiry(0), Some(1000));
         let seq = s.config_mutation_seq();
         s.expire(1000);
         assert!(s.config_mutation_seq() > seq, "floorplan expiry invalidates topology");
-        assert_eq!(s.topology_min_expiry(), Some(2000));
+        assert_eq!(s.topology_min_expiry(1000), Some(2000));
         let seq = s.config_mutation_seq();
         s.expire(2000);
         assert!(s.config_mutation_seq() > seq, "fleet position expiry invalidates topology");
-        assert_eq!(s.topology_min_expiry(), None);
+        assert_eq!(s.topology_min_expiry(2000), None);
     }
 }

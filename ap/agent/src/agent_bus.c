@@ -1036,6 +1036,12 @@ bool agent_bus_ready(void)
 	return false;
 }
 
+bool agent_bus_ready_to(int idx)
+{
+	return idx >= 0 && idx < g_bus_n &&
+	       g_bus[idx].initialized && g_bus[idx].state == BUS_READY;
+}
+
 static char *bus_build_request(uint64_t id, const char *method,
 			       const char *path, const char *body,
 			       size_t body_len, size_t *out_len)

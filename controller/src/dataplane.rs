@@ -1096,7 +1096,7 @@ pub(crate) fn handle_raw_eapol_frame(
                     .map(|a| !a.is_empty())
                     .unwrap_or(false)
                 {
-                    if let Some(handle) = crate::agent_bus::agent_by_cn(&ap_cn) {
+                    if let Some(handle) = crate::agent_bus::agent_by_cn_for(store.controller_id(), &ap_cn) {
                         if let Ok(body) = serde_json::to_vec(&resp) {
                             let _ = handle.push(
                                 crate::agent_bus::next_id(),

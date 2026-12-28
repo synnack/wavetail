@@ -591,6 +591,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_sae_auth_and_ppsk() {
+        let _g = crate::eap_relay::test_lock();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -1155,6 +1156,36 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             Self { child, stdin, stdout }
         }
 
+        fn spawn_dual(harness: &std::path::Path, port0: u16, port1: u16, certs: &TestCerts) -> Self {
+            let mut child = Command::new(harness)
+                .args([
+                    "--dual-wait",
+                    &port0.to_string(),
+                    &port1.to_string(),
+                    &certs.cli_crt.to_string_lossy(),
+                    &certs.cli_key.to_string_lossy(),
+                    &certs.ca.to_string_lossy(),
+                    "30000",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn dual harness");
+            let stdin = child.stdin.take().unwrap();
+            let stdout = StdBufReader::new(child.stdout.take().unwrap());
+            Self { child, stdin, stdout }
+        }
+
+        fn read_line(&mut self) -> String {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).unwrap();
+            if n == 0 {
+                panic!("stdio harness exited");
+            }
+            line.trim().to_string()
+        }
+
         fn exchange(&mut self, eap: &[u8]) -> Vec<Vec<u8>> {
             let hex: String = eap.iter().map(|b| format!("{b:02x}")).collect();
             writeln!(self.stdin, "{hex}").unwrap();
@@ -1376,6 +1407,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn c_agent_bus_e2e_long_path_request_builds_safely() {
+        let _g = crate::eap_relay::test_lock();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -1404,5 +1436,111 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             "long request prefix/body must serialize cleanly: {stdout} {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_dual_controller_push_authorize() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store0 = Arc::new(StateStore::new("controller0"));
+        let store1 = Arc::new(StateStore::new("controller1"));
+        for s in [&store0, &store1] {
+            s.set_local(
+                crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        let addr0 = start_bus_server(store0.clone(), &certs).await;
+        let addr1 = start_bus_server(store1.clone(), &certs).await;
+        let mut h = StdioHarness::spawn_dual(&harness, addr0.port(), addr1.port(), &certs);
+        assert_eq!(h.read_line(), "READY");
+        for id in ["controller0", "controller1"] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::agent_bus::agent_by_cn_for(id, "ap1").is_none() {
+                assert!(std::time::Instant::now() < deadline, "agent not registered on {id}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        let body0 = br#"{"mac":"02:aa:bb:00:00:01","authorize":true,"controller":0}"#;
+        crate::agent_bus::push_to_agents(&store0, "/v1/agent/authorize", body0);
+        let line0 = h.read_line();
+        assert!(line0.starts_with("PUSH /v1/agent/authorize "), "{line0}");
+        assert!(line0.ends_with(&*String::from_utf8_lossy(body0)), "{line0}");
+        let body1 = br#"{"mac":"02:aa:bb:00:00:02","authorize":true,"controller":1}"#;
+        crate::agent_bus::push_to_agents(&store1, "/v1/agent/authorize", body1);
+        let line1 = h.read_line();
+        assert!(line1.starts_with("PUSH /v1/agent/authorize "), "{line1}");
+        assert!(line1.ends_with(&*String::from_utf8_lossy(body1)), "{line1}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_reconnects_after_controller_drop() {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::transport::api_server_config(&certs.srv_crt, &certs.srv_key, &certs.ca).unwrap(),
+        );
+        let handles: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handles_srv = handles.clone();
+        let store_srv = store.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let acceptor = acceptor.clone();
+                let store = store_srv.clone();
+                let h = tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let cn = tls.get_ref().1.peer_certificates()
+                        .and_then(|c| c.first())
+                        .and_then(|c| crate::api::cert_cn(c.as_ref()))
+                        .unwrap_or_default();
+                    crate::agent_bus::serve_session(tls, store, cn, false).await;
+                });
+                handles_srv.lock().unwrap().push(h);
+            }
+        });
+        let mut h = StdioHarness::spawn(&harness, port, &certs);
+        let wait_conn = |n: usize| {
+            let handles = handles.clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    if handles.lock().unwrap().len() >= n {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "connection {n} not accepted");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        wait_conn(1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // First request completes over connection 1.
+        let _ = h.exchange(&[2, 1, 0, 5, 1]);
+        // Drop the controller-side connection; the C agent must reconnect.
+        let first = handles.lock().unwrap()[0].abort_handle();
+        first.abort();
+        wait_conn(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = h.exchange(&[2, 1, 0, 5, 1]);
+        assert!(handles.lock().unwrap().len() >= 2, "agent did not reconnect");
+        drop(h);
+        server.abort();
+        crate::eap_relay::test_reset();
     }
 }

@@ -31,5 +31,6 @@ bool agent_bus_request_to(int idx, const char *method, const char *path,
 			  const char *body, size_t body_len,
 			  agent_bus_cb_t cb, void *ctx);
 bool agent_bus_ready(void);
+bool agent_bus_ready_to(int idx);
 
 #endif

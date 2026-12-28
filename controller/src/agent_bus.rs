@@ -128,22 +128,36 @@ impl AgentHandle {
     }
 }
 
-static REGISTRY: std::sync::OnceLock<Mutex<HashMap<String, AgentHandle>>> = std::sync::OnceLock::new();
+static REGISTRY: std::sync::OnceLock<Mutex<HashMap<(String, String), AgentHandle>>> = std::sync::OnceLock::new();
 
-fn registry() -> &'static Mutex<HashMap<String, AgentHandle>> {
+fn registry() -> &'static Mutex<HashMap<(String, String), AgentHandle>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Look up an agent's push channel by CN.
+/// Look up an agent's push channel by CN (any controller; test helper).
 pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
-    registry().lock().ok()?.get(cn).cloned()
+    registry()
+        .lock()
+        .ok()?
+        .values()
+        .find(|h| h.ap == cn)
+        .cloned()
+}
+
+/// Look up an agent's push channel for a specific controller instance.
+pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
+    registry()
+        .lock()
+        .ok()?
+        .get(&(controller_id.to_string(), cn.to_string()))
+        .cloned()
 }
 
 /// Push a control event to every currently connected AP agent. Offline APs
 /// catch up from the desired-state poll on reconnect.
 pub fn push_to_agents(store: &crate::StateStore, path: &str, body: &[u8]) {
     for ap in store.ap_names() {
-        if let Some(handle) = agent_by_cn(&ap) {
+        if let Some(handle) = agent_by_cn_for(store.controller_id(), &ap) {
             let _ = handle.push(next_id(), path.to_string(), body.to_vec());
         }
     }
@@ -175,11 +189,32 @@ where
     )
     .await;
 
+    let controller_id = store.controller_id().to_string();
     let (tx, mut rx) = mpsc::channel::<AgentBusMessage>(MAX_IN_FLIGHT * 2);
+    let key = (controller_id.clone(), ap.clone());
     registry()
         .lock()
         .ok()
-        .map(|mut m| m.insert(ap.clone(), AgentHandle { ap: ap.clone(), tx: tx.clone() }));
+        .map(|mut m| {
+            m.insert(
+                key.clone(),
+                AgentHandle { ap: ap.clone(), tx: tx.clone() },
+            )
+        });
+    struct RegistryGuard {
+        key: (String, String),
+        tx: mpsc::Sender<AgentBusMessage>,
+    }
+    impl Drop for RegistryGuard {
+        fn drop(&mut self) {
+            if let Ok(mut m) = registry().lock() {
+                if m.get(&self.key).map(|h| h.tx.same_channel(&self.tx)).unwrap_or(false) {
+                    m.remove(&self.key);
+                }
+            }
+        }
+    }
+    let _registry_guard = RegistryGuard { key, tx: tx.clone() };
 
     // In-flight request count, shared with the spawned handlers so each can
     // release its slot exactly once before its response is queued.
@@ -304,12 +339,8 @@ where
             AgentBusMessage::Response { .. } | AgentBusMessage::Push { .. } => {}
         }
     }
-    registry().lock().ok().map(|mut m| {
-        if m.get(&ap).map(|h| h.tx.same_channel(&tx)).unwrap_or(false) {
-            m.remove(&ap);
-        }
-    });
     drop(tx);
+    drop(_registry_guard);
     let _ = writer.await;
 }
 

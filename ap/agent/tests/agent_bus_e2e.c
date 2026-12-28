@@ -471,8 +471,59 @@ static void stdio_ready_cb(struct uloop_timeout *t)
 	uloop_fd_add(&g_stdin_fd, ULOOP_READ);
 }
 
+/* ---- dual-controller push/reconnect mode ---- */
+static bool g_dual_wait;
+static bool g_dual_ready_printed;
+static struct uloop_timeout g_dual_ready_timer;
+
+static bool dual_push_cb(const char *path, const char *body, size_t len)
+{
+	printf("PUSH %s %.*s\n", path ? path : "", (int)len, body ? body : "");
+	fflush(stdout);
+	return true;
+}
+
+static void dual_ready_cb(struct uloop_timeout *t)
+{
+	if (!agent_bus_ready_to(0) || !agent_bus_ready_to(1)) {
+		uloop_timeout_set(t, 1);
+		return;
+	}
+	g_dual_ready_printed = true;
+	printf("READY\n");
+	fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && !strcmp(argv[1], "--dual-wait")) {
+		if (argc != 8) {
+			fprintf(stderr,
+				"usage: %s --dual-wait port0 port1 cert key ca timeout_ms\n",
+				argv[0]);
+			return 2;
+		}
+		int port0 = atoi(argv[2]);
+		int port1 = atoi(argv[3]);
+		const char *cert = argv[4], *key = argv[5], *ca = argv[6];
+		g_timeout_ms = strtoull(argv[7], NULL, 10);
+		if (port0 <= 0 || port1 <= 0 || !g_timeout_ms)
+			return 2;
+		g_dual_wait = true;
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_set_push_handler(dual_push_cb);
+		agent_bus_init(0, "127.0.0.1", port0, cert, key, ca, "ap1");
+		agent_bus_init(1, "127.0.0.1", port1, cert, key, ca, "ap1");
+		g_dual_ready_timer.cb = dual_ready_cb;
+		uloop_timeout_set(&g_dual_ready_timer, 1);
+		uloop_run();
+		uloop_done();
+		if (g_dual_wait && g_dual_ready_printed)
+			return 0;
+		return g_rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "--stdio")) {
 		if (argc != 7) {
 			fprintf(stderr,
