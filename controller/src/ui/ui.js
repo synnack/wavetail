@@ -689,6 +689,43 @@ async function loadMdnsInventory() {
   } catch(e) { if (note) note.textContent = e.message; }
 }
 
+// Whitelist (or unwhitelist) one observed mDNS device. The entry lands in
+// the candidate fleet config (mdns-devices block) with the device's observed
+// area as its lookup area and every service it announced as allowed — the
+// same staged-candidate review/commit flow as every other mutation. The
+// observed area is required: the lookup-area list must be non-empty and
+// areas must exist, so devices observed outside any declared area cannot be
+// whitelisted until that area exists.
+async function mdnsToggleApprove(el) {
+  const mac = el.dataset.mac;
+  const name = el.dataset.name;
+  const approved = el.dataset.approved === '1';
+  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
+  const area = dev && dev.area && areas.some(a => a.name === dev.area) ? dev.area : null;
+  if (!approved && !area) {
+    status('device is not in a declared area — create the area first', 'bad');
+    return;
+  }
+  try {
+    if (approved) {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name, value: ''})});
+      // Re-assert mac/areas/services so the entry is complete.
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
+      if (area) {
+        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: area})});
+      }
+      for (const s of (dev.services || [])) {
+        await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
+      }
+      status('whitelisted ' + mac + ' (candidate)');
+    } else {
+      await api('/v1/ui/config/delete', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name})});
+      status('removed ' + mac + ' from whitelist (candidate)');
+    }
+    await refreshPendingBadge();
+  } catch(e) { status(e.message, 'bad'); }
+}
+
 function mdnsServiceList(dev) {
   return (dev.services || []).map(s => {
     const instances = (s.instances || []).slice(0, 2).join(', ');
@@ -710,17 +747,29 @@ function drawMdnsInventory(d) {
   const rows = devices.map(dev => {
     const approved = dev.approved;
     const badge = mk('span', { class: approved ? 'ok' : 'bad' }, approved ? 'approved' : 'unapproved');
+    const toggle = mk('button', {
+      'data-action': 'mdns-toggle-approve',
+      'data-mac': dev.mac,
+      'data-name': dev.name || mdnsDeviceName(dev),
+      'data-approved': approved ? '1' : '0',
+    }, approved ? 'Remove' : 'Whitelist');
     return [
-      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge,
+      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, toggle,
       mdnsServiceList(dev).join(', ') || '-',
       dev.last_seen_ms ? new Date(dev.last_seen_ms).toISOString() : '-',
     ];
   });
   table($('mdns-table'),
-    ['MAC','IP','VLAN','Area','Whitelist','Services','Last seen'],
+    ['MAC','IP','VLAN','Area','Whitelist','Action','Services','Last seen'],
     rows,
-    (i, row) => gotoSta(row[0]),
+    null,
     { sortable: true, defaultSort: 0, maxRows: ROW_CAP });
+}
+
+// Deterministic device name for the whitelist key: derived from the MAC so
+// re-observing the same device maps onto the same fleet entry.
+function mdnsDeviceName(dev) {
+  return 'mdns-' + String(dev.mac || '').toLowerCase().replace(/:/g, '-');
 }
 
 async function setClientsMode(mode, opts={}) {
@@ -2607,6 +2656,7 @@ document.addEventListener('click', ev => {
     case 'add-blacklist': addBlacklist(); break;
     case 'refresh-blacklist': loadBlacklist(); break;
     case 'mdns-refresh': loadMdnsInventory(); break;
+    case 'mdns-toggle-approve': mdnsToggleApprove(el); break;
     case 'unblacklist-mac': unblacklistMac(el.dataset.mac); break;
     case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
     case 'clients-refresh': loadClientsView(); break;

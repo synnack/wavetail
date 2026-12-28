@@ -1422,6 +1422,41 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             let node = ensure_container_node(doc, "areas", "area", &segs[1], false)?;
             set_kdl_property(node, "description", raw)
         }
+        "mdns-device" => {
+            // set mdns-device <name> mac <mac>
+            // set mdns-device <name> lookup-area <area>   (append; idempotent)
+            // set mdns-device <name> service <svc>        (append; idempotent)
+            if segs.len() != 3 {
+                return Err("usage: set mdns-device <name> mac|lookup-area|service <value>".into());
+            }
+            let node = ensure_container_node(doc, "mdns-devices", "mdns-device", &segs[1], false)?;
+            match (segs[2].as_str(), raw) {
+                ("mac", mac) => {
+                    crate::ha::parse_mac(mac).map_err(|e| format!("mac '{mac}': {e}"))?;
+                    set_kdl_property(node, "mac", mac)
+                }
+                (prop @ ("lookup-area" | "service"), value) => {
+                    if prop == "service" {
+                        crate::mdns::canonical_service(value)
+                            .map_err(|e| format!("service '{value}': {e}"))?;
+                    }
+                    let children = ensure_children(node);
+                    let duplicate = children.nodes().iter().any(|n| {
+                        n.name().value() == prop
+                            && n.get(0).and_then(|v| v.as_string()) == Some(value)
+                    });
+                    if !duplicate {
+                        let mut n = new_kdl_node(prop);
+                        n.push(KdlEntry::new(KdlValue::from(value)));
+                        push_kdl_child(children, n);
+                    }
+                    Ok(())
+                }
+                (other, _) => Err(format!(
+                    "usage: set mdns-device <name> mac|lookup-area|service <value> (unknown property '{other}')"
+                )),
+            }
+        }
         "vlan" => {
             if segs.len() < 3 {
                 return Err("usage: set vlan <name|id> <property> <value>".into());
@@ -1920,6 +1955,45 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             });
             if children.nodes().len() == before {
                 return Err(format!("area '{}' not found", segs[1]));
+            }
+            Ok(())
+        }
+        "mdns-device" => {
+            // delete mdns-device <name>
+            // delete mdns-device <name> <lookup-area|service> <value...>
+            //   (the value is the remaining dot-joined path, e.g.
+            //    mdns-device.printer-1.service._ipp._tcp)
+            if segs.len() != 2 && segs.len() < 4 {
+                return Err("usage: delete mdns-device <name> [<lookup-area|service> <value>]".into());
+            }
+            if segs.len() == 2 {
+                let cont = doc.get_mut("mdns-devices").ok_or("missing mdns-devices node")?;
+                let children = cont.children_mut().as_mut().ok_or("missing mdns-devices children")?;
+                let before = children.nodes().len();
+                children.nodes_mut().retain(|n| {
+                    !(n.name().value() == "mdns-device"
+                        && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+                });
+                if children.nodes().len() == before {
+                    return Err(format!("mdns-device '{}' not found", segs[1]));
+                }
+                return Ok(());
+            }
+            let prop = segs[2].as_str();
+            if prop != "lookup-area" && prop != "service" {
+                return Err("usage: delete mdns-device <name> lookup-area|service <value>".into());
+            }
+            let value = segs[3..].join(".");
+            let node = find_container_node_mut(doc, "mdns-devices", "mdns-device", &segs[1])
+                .ok_or_else(|| format!("mdns-device '{}' not found", segs[1]))?;
+            let children = node.children_mut().as_mut().ok_or("no entries")?;
+            let before = children.nodes().len();
+            children.nodes_mut().retain(|n| {
+                !(n.name().value() == prop
+                    && n.get(0).and_then(|v| v.as_string()) == Some(value.as_str()))
+            });
+            if children.nodes().len() == before {
+                return Err(format!("mdns-device '{}' has no {prop} '{}'", segs[1], value));
             }
             Ok(())
         }
@@ -2628,6 +2702,20 @@ pub fn render_set_commands(text: &str) -> Result<String, String> {
                             }
                         } else {
                             emit_set_leaf(&mut out, &parent, c)?;
+                        }
+                    }
+                }
+            }
+            "mdns-devices" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "mdns-device" { continue; }
+                        let Some(ident) = kdl_node_ident(child) else { continue };
+                        let parent = vec!["mdns-device".to_string(), ident];
+                        if let Some(cs) = child.children() {
+                            for c in cs.nodes() {
+                                emit_set_leaf(&mut out, &parent, c)?;
+                            }
                         }
                     }
                 }
@@ -4567,6 +4655,51 @@ mod redact_tests {
 #[cfg(test)]
 mod blacklist_config_tests {
     use super::*;
+
+    #[test]
+    fn mdns_device_paths_set_delete_render_and_validate() {
+        let base = "site \"lab\" {\n}\nareas {\n    area lobby {\n    }\n}\n";
+        // Create with mac, lookup-area and services.
+        let text = set_config_path(base, "mdns-device.printer-1.mac", "AA:BB:CC:DD:EE:01").unwrap();
+        assert!(text.contains("mdns-device printer-1"), "{text}");
+        let text = set_config_path(&text, "mdns-device.printer-1.lookup-area", "lobby").unwrap();
+        assert!(text.contains("lookup-area lobby"), "{text}");
+        let text = set_config_path(&text, "mdns-device.printer-1.service", "_ipp._tcp").unwrap();
+        assert!(text.contains("service _ipp._tcp"), "{text}");
+        // Duplicate appends are idempotent.
+        let text = set_config_path(&text, "mdns-device.printer-1.lookup-area", "lobby").unwrap();
+        assert_eq!(text.matches("lookup-area lobby").count(), 1, "{text}");
+        // Validation passes and the parsed fleet matches.
+        let fleet = fleet::parse_kdl(&text).unwrap();
+        validate_fleet(&fleet).unwrap();
+        let d = fleet.mdns_devices.get("printer-1").unwrap();
+        assert_eq!(d.mac, "aa:bb:cc:dd:ee:01");
+        assert_eq!(d.lookup_areas, vec!["lobby".to_string()]);
+        assert_eq!(d.services, vec!["_ipp._tcp".to_string()]);
+        // CLI round-trip renders the same path.
+        let cmds = render_set_commands(&text).unwrap();
+        assert!(cmds.contains("set mdns-device printer-1 mac AA:BB:CC:DD:EE:01"), "{cmds}");
+        assert!(cmds.contains("set mdns-device printer-1 lookup-area lobby"), "{cmds}");
+        assert!(cmds.contains("set mdns-device printer-1 service _ipp._tcp"), "{cmds}");
+        // Removing a single service keeps the device and its other entries.
+        let text2 = set_config_path(&text, "mdns-device.printer-1.service", "_printer._tcp").unwrap();
+        assert!(text2.contains("service _printer._tcp"), "{text2}");
+        let trimmed = delete_config_path(&text2, "mdns-device.printer-1.service._printer._tcp").unwrap();
+        assert!(trimmed.contains("service _ipp._tcp"), "{trimmed}");
+        assert!(!trimmed.contains("service _printer._tcp"), "{trimmed}");
+        // Unknown device errors.
+        let bad = delete_config_path(&trimmed, "mdns-device.ghost").unwrap_err();
+        assert!(bad.contains("not found"), "{bad}");
+        // Deleting the whole device removes it.
+        let gone = delete_config_path(&trimmed, "mdns-device.printer-1").unwrap();
+        assert!(!gone.contains("printer-1"), "{gone}");
+        // Service must be canonical; junk is rejected.
+        let junk = set_config_path(&base, "mdns-device.x.service", "not a service!").unwrap_err();
+        assert!(junk.contains("service"), "{junk}");
+        // MAC must parse.
+        let badmac = set_config_path(&base, "mdns-device.x.mac", "nope").unwrap_err();
+        assert!(badmac.contains("mac"), "{badmac}");
+    }
 
     #[test]
     fn blacklist_paths_set_delete_render_and_validate() {
