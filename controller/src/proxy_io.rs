@@ -724,36 +724,57 @@ pub(crate) fn valid_dhcpv6_timing_frame(
     }
 }
 
+const ETH_P_IPV4: u16 = 0x0800;
+const VLAN_PROBE_MAC_PREFIX: [u8; 4] = [0x02, 0x57, 0x49, 0x46];
+const IPV4_HEADER_LEN: usize = 20;
+const UDP_HEADER_LEN: usize = 8;
+const BOOTP_MIN_LEN: usize = 240;
+const IPV4_IHL_MASK: u8 = 0x0f;
+const IPV4_IHL_WORDS_TO_BYTES: usize = 4;
+const IPPROTO_UDP: u8 = 17;
+const DHCP_CLIENT_PORT: u16 = 68;
+const DHCP_SERVER_PORT: u16 = 67;
+const DHCP_MSG_TYPE_OPTION: u8 = 53;
+const DHCP_OPTION_LEN_ONE: u8 = 1;
+const DHCP_DISCOVER: u8 = 1;
+const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
+
 /// The controller's routed-VLAN probe injects a DHCP Discover with this
-/// locally administered source prefix. On split0 the bridge delivers it as
+/// locally administered source prefix. A bridge may deliver it as
 /// PACKET_OUTGOING; accept that one frame so the local managed-DHCP handler
 /// sees the same client path a real station uses.
 pub(crate) fn is_vlan_probe_frame(frame: &[u8]) -> bool {
-    let base = if frame.len() >= 18 && frame[12..14] == [0x81, 0x00] { 18 } else { 14 };
-    if frame.len() < base + 20 + 8 + 240
-        || frame[6..10] != [0x02, 0x57, 0x49, 0x46]
-        || frame[base..base + 2] != [0x45, 0x00]
+    let (base, ethertype) = if frame.len() >= 18 && frame[12..14] == ETH_P_8021Q.to_be_bytes() {
+        (18, &frame[16..18])
+    } else {
+        (14, &frame[12..14])
+    };
+    if frame.len() < base + IPV4_HEADER_LEN + UDP_HEADER_LEN + BOOTP_MIN_LEN
+        || frame[6..10] != VLAN_PROBE_MAC_PREFIX
+        || ethertype != ETH_P_IPV4.to_be_bytes()
     {
         return false;
     }
     let ip = &frame[base..];
-    if ip[9] != 17 {
+    if ip[9] != IPPROTO_UDP {
         return false;
     }
-    let ihl = (ip[0] & 0x0f) as usize * 4;
-    if ihl < 20 || frame.len() < base + ihl + 8 + 240 {
-        return false;
-    }
-    let udp = &frame[base + ihl..];
-    if u16::from_be_bytes([udp[0], udp[1]]) != 68
-        || u16::from_be_bytes([udp[2], udp[3]]) != 67
+    let ihl = (ip[0] & IPV4_IHL_MASK) as usize * IPV4_IHL_WORDS_TO_BYTES;
+    if ihl < IPV4_HEADER_LEN
+        || frame.len() < base + ihl + UDP_HEADER_LEN + BOOTP_MIN_LEN
     {
         return false;
     }
-    let bootp = &udp[8..];
+    let udp = &frame[base + ihl..];
+    if u16::from_be_bytes([udp[0], udp[1]]) != DHCP_CLIENT_PORT
+        || u16::from_be_bytes([udp[2], udp[3]]) != DHCP_SERVER_PORT
+    {
+        return false;
+    }
+    let bootp = &udp[UDP_HEADER_LEN..];
     bootp[0] == 1
-        && bootp[236..240] == [99, 130, 83, 99]
-        && bootp[240..243] == [53, 1, 1]
+        && bootp[236..240] == DHCP_MAGIC_COOKIE
+        && bootp[240..243] == [DHCP_MSG_TYPE_OPTION, DHCP_OPTION_LEN_ONE, DHCP_DISCOVER]
 }
 
 fn worker_accepts_frame(_iface: &str, is_wired: bool, pkttype: u8, frame: &[u8]) -> bool {
@@ -1355,6 +1376,7 @@ pub(crate) fn handle_tunnel_frame(
     now: u64,
     engine: &Arc<Mutex<ProxyEngine>>,
     shared: &Arc<Mutex<ProxyShared>>,
+    outgoing: bool,
 ) {
     let clean = strip_outer_vlan(frame);
     let ethertype = if clean.len() >= 14 {
@@ -1511,11 +1533,13 @@ pub(crate) fn handle_tunnel_frame(
                                     }
                                 }
                             }
-                            // A controller VLAN probe originates on br100.<vlan>;
-                            // sending the reply out the tunnel port would never
-                            // reach the probe socket. Hand it back through the
-                            // VLAN interface so the bridge taps it for the probe.
-                            let reply_iface = if is_vlan_probe_frame(frame) {
+                            // A locally originated controller VLAN probe is
+                            // transmitted through br100.<vlan>; sending its reply
+                            // out the tunnel port would never reach the probe
+                            // socket. Hand it back through the VLAN interface so
+                            // the probe sees the outgoing reply. Frames arriving
+                            // from a remote tunnel still reply on that tunnel.
+                            let reply_iface = if outgoing && is_vlan_probe_frame(frame) {
                                 format!("br100.{vlan}")
                             } else {
                                 iface.to_string()
@@ -1878,7 +1902,15 @@ fn worker(
         if is_wired {
             handle_wired_frame(vlan, frame, now, &engine, &shared);
         } else {
-            handle_tunnel_frame(&iface, vlan, frame, now, &engine, &shared);
+            handle_tunnel_frame(
+                &iface,
+                vlan,
+                frame,
+                now,
+                &engine,
+                &shared,
+                sll.sll_pkttype == libc::PACKET_OUTGOING,
+            );
         }
     }
 }
@@ -2189,7 +2221,7 @@ mod tests {
         arp[20..22].copy_from_slice(&2u16.to_be_bytes());
         arp[22..28].copy_from_slice(&mac);
         arp[28..32].copy_from_slice(&[10, 0, 0, 5]);
-        handle_tunnel_frame("split0", 102, &arp, crate::now_ms(), &engine, &shared);
+        handle_tunnel_frame("split0", 102, &arp, crate::now_ms(), &engine, &shared, false);
 
         let mut nd = vec![0u8; 14 + 40 + 8];
         nd[6..12].copy_from_slice(&mac);
@@ -2198,7 +2230,7 @@ mod tests {
         nd[14 + 6] = 58;
         nd[14 + 8..14 + 24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
         nd[14 + 40] = 136;
-        handle_tunnel_frame("split0", 102, &nd, crate::now_ms(), &engine, &shared);
+        handle_tunnel_frame("split0", 102, &nd, crate::now_ms(), &engine, &shared, false);
 
         let key4 = crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv4".into() };
         let key6 = crate::StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ipv6".into() };
@@ -2596,6 +2628,7 @@ veth102_br        102 PVID Egress Untagged
             crate::now_ms(),
             &engine,
             &shared,
+            false,
         );
 
         let mut sh = shared.lock().unwrap();
@@ -2721,6 +2754,7 @@ veth102_br        102 PVID Egress Untagged
             crate::now_ms(),
             &engine,
             &shared,
+            false,
         );
         {
             let mut sh = shared.lock().unwrap();
@@ -2759,14 +2793,19 @@ veth102_br        102 PVID Egress Untagged
     #[test]
     fn probe_reply_is_sent_via_vlan_interface() {
         let store = Arc::new(StateStore::new("controller0"));
-        store.set_local(
-            crate::StateKey::UserField { client: "vlan:101".into(), field: "config".into() },
-            serde_json::json!({
-                "vlan": 101,
-                "routed_interface": {"dhcp": true, "subnet_ipv4": "10.255.101.0/24"},
-            }),
-            None,
-        );
+        for (vlan, subnet) in [(100u16, "10.255.100.0/24"), (101u16, "10.255.101.0/24")] {
+            store.set_local(
+                crate::StateKey::UserField {
+                    client: format!("vlan:{vlan}"),
+                    field: "config".into(),
+                },
+                serde_json::json!({
+                    "vlan": vlan,
+                    "routed_interface": {"dhcp": true, "subnet_ipv4": subnet},
+                }),
+                None,
+            );
+        }
         let mut sh = ProxyShared::new_sim(HashMap::new());
         sh.store = Some(store.clone());
         let shared = Arc::new(Mutex::new(sh));
@@ -2779,14 +2818,35 @@ veth102_br        102 PVID Egress Untagged
             crate::now_ms(),
             &engine,
             &shared,
+            true,
         );
         let cap = shared.lock().unwrap().take_captured();
         let reply = cap.iter().find(|(iface, _)| iface == "br100.101")
-            .expect("probe reply must leave through br100.101");
+            .expect("local probe reply must leave through br100.101");
         let parsed = crate::ops::parse_dhcp_reply(&reply.1).expect("valid DHCP reply");
         assert_eq!(parsed.msg_type, 2);
         assert_eq!(parsed.xid, 0x1234);
         assert_eq!(parsed.client_mac, [0x02, 0x57, 0x49, 0x46, 0, 101]);
+
+        // A probe frame arriving from a remote tunnel replies back on that
+        // tunnel so the originating controller receives it.
+        let shared = Arc::new(Mutex::new({
+            let mut sh = ProxyShared::new_sim(HashMap::new());
+            sh.store = Some(store);
+            sh
+        }));
+        handle_tunnel_frame(
+            "vxlan100",
+            100,
+            &probe,
+            crate::now_ms(),
+            &engine,
+            &shared,
+            false,
+        );
+        let cap = shared.lock().unwrap().take_captured();
+        assert!(cap.iter().any(|(iface, _)| iface == "vxlan100"),
+            "remote probe reply must use the ingress tunnel: {cap:?}");
     }
 
 }

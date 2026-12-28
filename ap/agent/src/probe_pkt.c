@@ -8,20 +8,33 @@ long probe_elapsed_ms(const struct timespec *start, const struct timespec *now)
 	return ms > 0 ? ms : 0;
 }
 
+enum {
+	ETHERTYPE_OFFSET = 12,
+	ETHERTYPE_IPV4 = 0x0800,
+	IP_PROTO_OFFSET = 23,
+	IPPROTO_UDP = 17,
+	IP_IHL_OFFSET = 14,
+	IHL_MASK = 0x0f,
+	IHL_TO_BYTES_SHIFT = 2,
+	UDP_DPORT_FROM_IHL = 16,
+	DHCP_CLIENT_PORT = 68,
+	BPF_ACCEPT_SNAPLEN = 0xffff,
+};
+
 int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap)
 {
 	static const struct sock_filter code[] = {
-		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x0800, 0, 9),
-		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 23),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 7),
-		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 14),
-		BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
-		BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 2),
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, ETHERTYPE_OFFSET),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETHERTYPE_IPV4, 0, 9),
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, IP_PROTO_OFFSET),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 7),
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, IP_IHL_OFFSET),
+		BPF_STMT(BPF_ALU | BPF_AND | BPF_K, IHL_MASK),
+		BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, IHL_TO_BYTES_SHIFT),
 		BPF_STMT(BPF_MISC | BPF_TAX, 0),
-		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 16),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 68, 0, 1),
-		BPF_STMT(BPF_RET | BPF_K, 0xffff),
+		BPF_STMT(BPF_LD | BPF_H | BPF_IND, UDP_DPORT_FROM_IHL),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DHCP_CLIENT_PORT, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, BPF_ACCEPT_SNAPLEN),
 		BPF_STMT(BPF_RET | BPF_K, 0),
 	};
 	const size_t n = sizeof(code) / sizeof(code[0]);

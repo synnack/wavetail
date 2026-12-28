@@ -25,6 +25,8 @@
 #include <unistd.h>
 
 #define MAX_LB_VLANS 16
+#define DHCP_PROBE_TIMEOUT_MS 1440L
+#define DHCP_PROBE_POLL_SLICE_MS 120L
 
 static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_probe_domain[256];
@@ -128,15 +130,15 @@ static int dhcp_probe_iface(const char *iface, int vlan, uint8_t offered[4],
 	}
 	uint8_t buf[1600];
 	int ok = 0;
-	const long timeout_ms = 1440;
 	while (!ok) {
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		long elapsed = probe_elapsed_ms(&t0, &t1);
-		if (elapsed >= timeout_ms)
+		if (elapsed >= DHCP_PROBE_TIMEOUT_MS)
 			break;
-		long left = timeout_ms - elapsed;
+		long left = DHCP_PROBE_TIMEOUT_MS - elapsed;
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		if (poll(&pfd, 1, left < 120 ? (int)left : 120) <= 0)
+		long slice = left < DHCP_PROBE_POLL_SLICE_MS ? left : DHCP_PROBE_POLL_SLICE_MS;
+		if (poll(&pfd, 1, (int)slice) <= 0)
 			continue;
 		ssize_t n = recv(fd, buf, sizeof(buf), 0);
 		if (n <= 0)

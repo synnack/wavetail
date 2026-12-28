@@ -54,7 +54,7 @@ impl Sim {
 
     pub(crate) fn client(&mut self, iface: &str, vlan: u16, frame: &[u8]) -> Vec<(String, Vec<u8>)> {
         let _ = self.clear();
-        handle_tunnel_frame(iface, vlan, frame, self.now, &self.engine, &self.shared);
+        handle_tunnel_frame(iface, vlan, frame, self.now, &self.engine, &self.shared, false);
         self.clear()
     }
 
@@ -1557,13 +1557,13 @@ fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
         handle_wired_frame(vlan, &ra, 10_000, &engine, &shared);
         let _ = shared.lock().unwrap().take_captured();
         let rs = rs_frame(mac, ll);
-        handle_tunnel_frame(&iface, vlan, &rs, 10_000, &engine, &shared);
+        handle_tunnel_frame(&iface, vlan, &rs, 10_000, &engine, &shared, false);
         let caps = shared.lock().unwrap().take_captured();
         let ra_rep = one(&caps, &iface);
         assert_eq!(&ra_rep[14..], &ra[14..], "VLAN {vlan} RA must be byte-exact");
         // DHCPv4 Discover -> wired port, Offer -> client tunnel.
         let discover = dhcpv4_frame(1, 1, mac, 0x2200 + vlan as u32);
-        handle_tunnel_frame(&iface, vlan, &discover, 10_000, &engine, &shared);
+        handle_tunnel_frame(&iface, vlan, &discover, 10_000, &engine, &shared, false);
         let caps = shared.lock().unwrap().take_captured();
         let relayed = one(&caps, &router_iface);
         assert_eq!(&relayed[0..14], &discover[0..14], "VLAN {vlan} eth header");
@@ -1575,7 +1575,7 @@ fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
         // DHCPv6 Information-Request -> wired, Reply -> client tunnel.
         let ff_all_dhcp = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2];
         let info = dhcpv6_frame(11, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547);
-        handle_tunnel_frame(&iface, vlan, &info, 10_000, &engine, &shared);
+        handle_tunnel_frame(&iface, vlan, &info, 10_000, &engine, &shared, false);
         let caps = shared.lock().unwrap().take_captured();
         let relayed6 = one(&caps, &router_iface);
         assert_eq!(

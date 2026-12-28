@@ -584,27 +584,61 @@ pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<
     Ok(())
 }
 
+#[repr(C)]
+struct ProbeSockFilter { code: u16, jt: u8, jf: u8, k: u32 }
+#[repr(C)]
+struct ProbeSockFprog { len: u16, filter: *const ProbeSockFilter }
+
+const BPF_LD_H_ABS: u16 = 0x28;
+const BPF_LD_B_ABS: u16 = 0x30;
+const BPF_LD_H_IND: u16 = 0x48;
+const BPF_ALU_AND_K: u16 = 0x54;
+const BPF_ALU_LSH_K: u16 = 0x64;
+const BPF_MISC_TAX: u16 = 0x07;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+const BPF_ACCEPT_SNAPLEN: u32 = 0xffff;
+const ETHERTYPE_IPV4: u32 = 0x0800;
+const ETHERTYPE_OFFSET: u32 = 12;
+const IP_PROTO_OFFSET: u32 = 23;
+const IP_IHL_OFFSET: u32 = 14;
+const UDP_DPORT_FROM_IHL: u32 = 16;
+const IPPROTO_UDP: u32 = 17;
+const IHL_MASK: u32 = 0x0f;
+const IHL_TO_BYTES_SHIFT: u32 = 2;
+const DHCP_CLIENT_PORT: u32 = 68;
+
+/// Kernel-side filter for the VLAN DHCP probe: only IPv4 UDP replies to
+/// port 68. The probe socket uses ETH_P_ALL because Linux delivers locally
+/// transmitted frames only to ETH_P_ALL packet sockets; the filter keeps
+/// the probe from waking on unrelated traffic.
+fn build_probe_bpf() -> [ProbeSockFilter; 12] {
+    [
+        ProbeSockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: ETHERTYPE_OFFSET },
+        ProbeSockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 9, k: ETHERTYPE_IPV4 },
+        ProbeSockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: IP_PROTO_OFFSET },
+        ProbeSockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 7, k: IPPROTO_UDP },
+        ProbeSockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: IP_IHL_OFFSET },
+        ProbeSockFilter { code: BPF_ALU_AND_K, jt: 0, jf: 0, k: IHL_MASK },
+        ProbeSockFilter { code: BPF_ALU_LSH_K, jt: 0, jf: 0, k: IHL_TO_BYTES_SHIFT },
+        ProbeSockFilter { code: BPF_MISC_TAX, jt: 0, jf: 0, k: 0 },
+        ProbeSockFilter { code: BPF_LD_H_IND, jt: 0, jf: 0, k: UDP_DPORT_FROM_IHL },
+        ProbeSockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: DHCP_CLIENT_PORT },
+        ProbeSockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: BPF_ACCEPT_SNAPLEN },
+        ProbeSockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0 },
+    ]
+}
+
 fn attach_bpf(fd: i32) -> Result<(), String> {
-    #[repr(C)]
-    struct SockFilter { code: u16, jt: u8, jf: u8, k: u32 }
-    #[repr(C)]
-    struct SockFprog { len: u16, filter: *const SockFilter }
-    let code = [
-        SockFilter { code: 0x28, jt: 0, jf: 0, k: 12 }, // ldh [12] ethertype
-        SockFilter { code: 0x15, jt: 0, jf: 3, k: 0x0800 }, // IPv4
-        SockFilter { code: 0x30, jt: 0, jf: 0, k: 23 }, // ldb [23] IP proto
-        SockFilter { code: 0x15, jt: 0, jf: 1, k: 17 }, // UDP
-        SockFilter { code: 0x06, jt: 0, jf: 0, k: 0xffff },
-        SockFilter { code: 0x06, jt: 0, jf: 0, k: 0 },
-    ];
-    let prog = SockFprog { len: code.len() as u16, filter: code.as_ptr() };
+    let code = build_probe_bpf();
+    let prog = ProbeSockFprog { len: code.len() as u16, filter: code.as_ptr() };
     let rc = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_ATTACH_FILTER,
             &prog as *const _ as *const libc::c_void,
-            std::mem::size_of::<SockFprog>() as libc::socklen_t,
+            std::mem::size_of::<ProbeSockFprog>() as libc::socklen_t,
         )
     };
     if rc < 0 {
@@ -617,7 +651,13 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
     let cif = std::ffi::CString::new(iface).map_err(|_| "bad iface".to_string())?;
     let ifindex = unsafe { libc::if_nametoindex(cif.as_ptr()) };
     if ifindex == 0 { return Err(format!("no such interface {iface}")); }
-    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (libc::ETH_P_IP as i32).to_be() & 0xffff) };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            (libc::ETH_P_ALL as u16).to_be() as i32,
+        )
+    };
     if fd < 0 { return Err(format!("socket: {}", std::io::Error::last_os_error())); }
     if let Err(e) = attach_bpf(fd) {
         unsafe { libc::close(fd); }
@@ -625,7 +665,7 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
     }
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
-    sll.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+    sll.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
     sll.sll_ifindex = ifindex as i32;
     if unsafe { libc::bind(fd, &sll as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_ll>() as u32) } < 0 {
         let e = std::io::Error::last_os_error();
@@ -914,6 +954,50 @@ mod tests {
         assert_eq!(info.offered_ip, Some(Ipv4Addr::new(10, 0, 100, 50)));
         assert_eq!(info.server_id, Some(Ipv4Addr::new(10, 0, 100, 1)));
         assert_eq!(info.dns_servers, vec![Ipv4Addr::new(10, 0, 100, 2)]);
+
+        // Probe filter accepts server replies (UDP dport 68) only.
+        let code = build_probe_bpf();
+        assert_eq!(eval_probe_bpf(&code, &rep), 0xffff);
+        assert_eq!(eval_probe_bpf(&code, &req), 0, "client request dport 67");
+        let mut bad_proto = rep.clone();
+        bad_proto[14 + 9] = 6;
+        assert_eq!(eval_probe_bpf(&code, &bad_proto), 0);
+        let mut bad_ether = rep.clone();
+        bad_ether[12] = 0x86; bad_ether[13] = 0xdd;
+        assert_eq!(eval_probe_bpf(&code, &bad_ether), 0);
+    }
+
+    fn eval_probe_bpf(code: &[ProbeSockFilter], frame: &[u8]) -> u32 {
+        let (mut a, mut x, mut pc) = (0u32, 0u32, 0usize);
+        while pc < code.len() {
+            let i = &code[pc];
+            match i.code {
+                BPF_LD_H_ABS => {
+                    a = if i.k as usize + 2 <= frame.len() {
+                        u16::from_be_bytes([frame[i.k as usize], frame[i.k as usize + 1]]) as u32
+                    } else { 0 };
+                    pc += 1;
+                }
+                BPF_LD_B_ABS => {
+                    a = frame.get(i.k as usize).copied().unwrap_or(0) as u32;
+                    pc += 1;
+                }
+                BPF_LD_H_IND => {
+                    let off = x as usize + i.k as usize;
+                    a = if off + 2 <= frame.len() {
+                        u16::from_be_bytes([frame[off], frame[off + 1]]) as u32
+                    } else { 0 };
+                    pc += 1;
+                }
+                BPF_ALU_AND_K => { a &= i.k; pc += 1; }
+                BPF_ALU_LSH_K => { a <<= i.k; pc += 1; }
+                BPF_MISC_TAX => { x = a; pc += 1; }
+                BPF_JMP_JEQ_K => pc += 1 + if a == i.k { i.jt as usize } else { i.jf as usize },
+                BPF_RET_K => return i.k,
+                _ => return 0,
+            }
+        }
+        0
     }
 
     #[test]
