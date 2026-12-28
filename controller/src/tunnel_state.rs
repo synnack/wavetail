@@ -595,6 +595,50 @@ fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
     Some((u32::from(addr) & mask, prefix))
 }
 
+/// Legacy controller deployments put the overlay IPv4 address on br100
+/// (e.g. 10.255.100.44/24) while routed interfaces now own per-VLAN
+/// subinterfaces (br100.100 with 10.255.100.1/24). The duplicate connected
+/// route makes the kernel pick the untagged bridge device for replies, so
+/// client traffic breaks. Return addresses on br100 that collide with a
+/// configured routed-interface IPv4 subnet.
+fn br100_conflicting_ipv4_addrs(
+    ip_addr_output: &str,
+    routed: &[RoutedInterfaceDesired],
+) -> Vec<String> {
+    let subnets: Vec<(u32, u8)> = routed
+        .iter()
+        .filter_map(|ri| ri.subnet_ipv4.as_deref())
+        .filter_map(parse_ipv4_cidr)
+        .collect();
+    if subnets.is_empty() {
+        return Vec::new();
+    }
+    let mut conflicts = Vec::new();
+    for line in ip_addr_output.lines() {
+        let mut toks = line.split_whitespace();
+        let mut cidr = None;
+        while let Some(tok) = toks.next() {
+            if tok == "inet" {
+                cidr = toks.next();
+                break;
+            }
+        }
+        let Some(cidr) = cidr else { continue };
+        let Some((ip_s, prefix_s)) = cidr.split_once('/') else { continue };
+        let Ok(ip) = ip_s.parse::<Ipv4Addr>() else { continue };
+        let Ok(prefix) = prefix_s.parse::<u8>() else { continue };
+        if prefix > 32 {
+            continue;
+        }
+        let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+        let network = u32::from(ip) & mask;
+        if subnets.iter().any(|&(net, p)| p == prefix && net == network) {
+            conflicts.push(cidr.to_string());
+        }
+    }
+    conflicts
+}
+
 fn parse_ipv6_cidr(cidr: &str) -> Option<(u128, u8)> {
     let (addr, prefix_s) = cidr.split_once('/')?;
     let addr: Ipv6Addr = addr.parse().ok()?;
@@ -1015,6 +1059,14 @@ fn reconcile_routed_interfaces(
             }
         }
         run_cmd(&format!("bridge vlan add dev br100 vid {} self 2>/dev/null", ri.vid));
+    }
+    // Drop legacy overlay addresses on br100 that duplicate a routed
+    // subinterface's subnet, but leave unrelated operator addresses alone.
+    let (ok, addr_out) = run_cmd("ip -4 -o addr show dev br100 2>/dev/null");
+    if ok {
+        for cidr in br100_conflicting_ipv4_addrs(&addr_out, routed) {
+            run_cmd(&format!("ip addr del {cidr} dev br100 2>/dev/null || true"));
+        }
     }
     for old_vid in old_lines.keys() {
         if !routed.iter().any(|r| r.vid == *old_vid) {
@@ -1807,6 +1859,27 @@ mod tests {
         assert!(role.contains("radvd"), "controller role must install the RA daemon");
         assert!(role.contains("/etc/radvd.conf"),
             "controller unit must allow writing RA config");
+    }
+
+    #[test]
+    fn br100_conflicting_ipv4_addrs_removes_only_duplicate_routed_subnets() {
+        let routed = vec![RoutedInterfaceDesired {
+            vid: 100,
+            subnet_ipv4: Some("10.255.100.0/24".into()),
+            subnet_ipv6: None,
+            dhcp: true,
+            router_advertisements: false,
+            name_servers: Vec::new(),
+        }];
+        let out = "\
+4: br100    inet 10.255.100.44/24 scope global br100\\       valid_lft forever preferred_lft forever
+4: br100    inet 192.168.50.1/24 scope global secondary br100\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            br100_conflicting_ipv4_addrs(out, &routed),
+            vec!["10.255.100.44/24".to_string()]
+        );
+        assert!(br100_conflicting_ipv4_addrs(out, &[]).is_empty());
     }
 
     #[test]
