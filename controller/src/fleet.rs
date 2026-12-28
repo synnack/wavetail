@@ -500,6 +500,9 @@ pub struct MdnsDeviceConfig {
     pub mac: String,
     pub lookup_areas: Vec<String>,
     pub services: Vec<String>,
+    /// VLANs the device was observed on (from its mdns state record).
+    /// Empty = unrestricted / not yet observed.
+    pub vlans: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -2057,6 +2060,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         let mut mac: Option<String> = None;
         let mut lookup_areas: Vec<String> = Vec::new();
         let mut services: Vec<String> = Vec::new();
+        let mut vlans: Vec<u16> = Vec::new();
         if let Some(children) = node.children() {
             for child in children.nodes() {
                 match child.name().value() {
@@ -2076,18 +2080,28 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                         let s = node_arg_string(child, 0).ok_or_else(|| format!("mdns-device '{name}': service value required"))?;
                         services.push(crate::mdns::canonical_service(&s).map_err(|e| format!("mdns-device '{name}': {e}"))?);
                     }
+                    "vlan" => {
+                        let v: u16 = node_arg_string(child, 0)
+                            .ok_or_else(|| format!("mdns-device '{name}': vlan value required"))?
+                            .parse()
+                            .map_err(|_| format!("mdns-device '{name}': invalid vlan"))?;
+                        if !(1..=4094).contains(&v) {
+                            return Err(format!("mdns-device '{name}': vlan {v} out of range"));
+                        }
+                        vlans.push(v);
+                    }
                     other => return Err(format!("mdns-device '{name}': unknown child node '{other}'")),
                 }
             }
         }
         let mac = mac.ok_or_else(|| format!("mdns-device '{name}': mac required"))?;
-        if lookup_areas.is_empty() { return Err(format!("mdns-device '{name}': at least one lookup-area required")); }
-        if services.is_empty() { return Err(format!("mdns-device '{name}': at least one service required")); }
         lookup_areas.sort();
         lookup_areas.dedup();
         services.sort();
         services.dedup();
-        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services }).is_some() {
+        vlans.sort();
+        vlans.dedup();
+        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services, vlans }).is_some() {
             return Err(format!("duplicate mdns-device '{name}'"));
         }
     }
@@ -2188,6 +2202,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_str(&mut cc, "mac", &d.mac);
             for a in &d.lookup_areas { push_stmt_str(&mut cc, "lookup-area", a); }
             for svc in &d.services { push_stmt_str(&mut cc, "service", svc); }
+            for v in &d.vlans { push_stmt_str(&mut cc, "vlan", &v.to_string()); }
             n.set_children(cc);
             rc.nodes_mut().push(n);
         }
@@ -2936,6 +2951,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         let client = format!("ap:{}", ap.name);
         let now = crate::now_ms();
 
+
         // Discover radios from ap_info state (pushed by the AP or Ansible).
         // If not yet discovered, we still store the fleet entry but can't
         // resolve profiles until the AP reports in.
@@ -3024,28 +3040,17 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 .collect();
             devs.sort_by(|a, b| a.mac.cmp(&b.mac));
             for d in devs {
+                // An entry with no VLAN restriction is reachable from every
+                // VLAN, so emit an empty list (unrestricted).
+                let dev_vlans = d.vlans.clone();
                 ap_mdns_devices.push(serde_json::json!({
                     "mac": d.mac,
                     "services": d.services,
+                    "vlans": dev_vlans,
                 }));
             }
         }
         // Store the fleet-level AP record (identity + effective policy, not hardware)
-        // VLANs this AP serves, from its SSID profiles' declared VLANs —
-        // the per-AP area-to-VLAN map for the mDNS UI. Computed before the
-        // entry block because json! does not accept block expressions.
-        let mut served_vlans: Vec<u64> = Vec::new();
-        for b in &resolve_ap(&fleet, ap, &discovered_radios)?.bindings {
-            if let Some(p) = fleet.ssid_profiles.get(&b.profile) {
-                if let Some(v) = p.vlan {
-                    let v = v as u64;
-                    if !served_vlans.contains(&v) { served_vlans.push(v); }
-                }
-            }
-        }
-        served_vlans.sort_unstable();
-        served_vlans.dedup();
-
         let ap_entry = serde_json::json!({
             "groups": ap.groups,
             "country": eff_country,
@@ -3061,9 +3066,6 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "beacon_all_clients": eff_beacon_all,
             "steer_btm": eff_steer.unwrap_or(true),
             "area": ap.area,
-            // VLANs this AP serves, from its SSID profiles' declared VLANs —
-            // the per-AP area-to-VLAN map for the mDNS UI.
-            "served_vlans": served_vlans,
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {
@@ -3970,10 +3972,14 @@ ap "other-ap" {
         assert_eq!(d.mac, "aa:bb:cc:dd:ee:ff");
         assert_eq!(d.lookup_areas, vec!["lobby"]);
         assert_eq!(d.services, vec!["_ipp._tcp"]);
+        // No vlan statement in the source: unbound (legacy entry), renders
+        // back without a vlan line. New entries from the UI always carry it.
+        assert!(d.vlans.is_empty());
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("mdns-devices {"), "{rendered}");
         assert!(rendered.contains("lookup-area lobby"), "{rendered}");
         assert!(rendered.contains("service _ipp._tcp"), "{rendered}");
+        assert!(!rendered.contains("vlan "), "{rendered}");
         let reparsed = parse_kdl(&rendered).unwrap();
         crate::config::validate_fleet(&reparsed).unwrap();
         assert_eq!(reparsed.mdns_devices["printer"].mac, "aa:bb:cc:dd:ee:ff");
@@ -3990,9 +3996,11 @@ ap "other-ap" {
         let ap2 = store.get(&StateKey::UserField { client: "ap:other-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(ap2["mdns_devices"], serde_json::json!([]));
 
-        // Service list is mandatory.
-        let missing_service = parse_kdl(&kdl.replace("        service \"_IPP._TCP.local\"\n", "")).unwrap_err();
-        assert!(missing_service.contains("service required"), "{missing_service}");
+        // Service list is optional at parse time: a device may be whitelisted
+        // before it announces anything. It becomes reachable only once both
+        // lookup areas and services exist.
+        let no_service = parse_kdl(&kdl.replace("        service \"_IPP._TCP.local\"\n", "")).unwrap();
+        assert!(no_service.mdns_devices["printer"].services.is_empty());
         // Lookup area is mandatory and must exist.
         let bad_area = parse_kdl(&kdl.replace("lookup-area \"lobby\"", "lookup-area \"nowhere\"")).unwrap();
         assert!(crate::config::validate_fleet(&bad_area).unwrap_err().contains("unknown lookup-area"));

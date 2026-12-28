@@ -80,6 +80,7 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .mdns-area-picker { border:1px solid var(--line); border-radius:6px; padding:8px; }
 .mdns-area-row { display:flex; align-items:center; gap:8px; padding:4px 2px; }
 .mdns-lookup-details summary { cursor:pointer; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mdns-area-search { width:100%; padding:4px 6px; margin-bottom:6px; box-sizing:border-box; }
 .mdns-row-picker { min-width:120px; max-height:110px; overflow:auto; display:block; }
 .mdns-dialog-buttons { display:flex; gap:10px; margin-top:16px; }
 .mdns-area-picker-collapsible { max-height:200px; overflow:auto; }

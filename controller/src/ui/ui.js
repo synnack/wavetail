@@ -798,6 +798,11 @@ async function mdnsWhitelistConfirm(btn) {
     for (const a of picked) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a})});
     }
+    // The entry is VLAN-bound: mDNS is a single-VLAN L2 protocol, so the
+    // device is only ever looked up on the VLAN it was observed on.
+    if (dev && dev.vlan) {
+      await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.vlan', value: String(dev.vlan)})});
+    }
     for (const s of dev.services) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
     }
@@ -838,15 +843,22 @@ function drawMdnsInventory(d) {
       title: approved ? 'Remove the whitelist entry' : 'Whitelist: pick lookup areas in the dialog',
     }, approved ? 'Remove' : 'Whitelist');
     // Collapsed summary of lookup areas — expandable to the full picker, so
-    // a large campus with hundreds of areas stays one click per row.
+    // a large campus with hundreds of areas stays one click per row. A
+    // search field filters the list before the checkboxes.
     const lookup = mk('details', { class: 'mdns-lookup-details' },
       mk('summary', null,
         (dev.lookup_areas && dev.lookup_areas.length)
           ? dev.lookup_areas.join(', ')
-          : '(none)'));
+          : '(none)'));    const search = mk('input', {
+      type: 'search',
+      class: 'mdns-area-search',
+      placeholder: 'filter areas…',
+      'aria-label': 'Filter lookup areas for ' + devName,
+      'data-mac': dev.mac,
+    });
     const picker = mk('div', { class: 'mdns-area-picker mdns-row-picker' });
     for (const a of areas) {
-      const label = mk('label', { class: 'mdns-area-row' });
+      const label = mk('label', { class: 'mdns-area-row', 'data-name': a.name });
       const cb = mk('input', {
         type: 'checkbox',
         'data-area': a.name,
@@ -860,6 +872,7 @@ function drawMdnsInventory(d) {
       label.appendChild(document.createTextNode(a.name));
       picker.appendChild(label);
     }
+    lookup.appendChild(search);
     lookup.appendChild(picker);
     return [
       dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge, lookup, toggle,
@@ -2918,6 +2931,18 @@ document.addEventListener('click', ev => {
   }
 });
 document.addEventListener('input', ev => {
+  // Area search inside a lookup-areas picker: filter rows by substring.
+  const search = ev.target.closest('.mdns-area-search');
+  if (search) {
+    const needle = search.value.trim().toLowerCase();
+    const picker = search.parentElement.querySelector('.mdns-area-picker');
+    if (picker) {
+      picker.querySelectorAll('.mdns-area-row').forEach(l => {
+        l.style.display = !needle || l.textContent.toLowerCase().includes(needle) ? '' : 'none';
+      });
+    }
+    return;
+  }
   const el = ev.target.closest('[data-plan-field]');
   if (el && lastPlan) {
     const ap = el.dataset.ap, band = el.dataset.band, field = el.dataset.planField;
