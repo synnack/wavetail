@@ -465,6 +465,7 @@ async fn keyed_ft_roam_assert(
 
 #[tokio::test]
 async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let xxkey = ptk::pmk_from_psk(PASS, SSID);
     let (store, _kck, _kek, tk, _r1n) =
         keyed_ft_initial("psk2", AKM_FT_PSK, &xxkey, 3, false).await;
@@ -483,6 +484,7 @@ async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
 
 #[tokio::test]
 async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let pmk = [0x44u8; 32];
     let xxkey = [0x77u8; 32];
     let store = Arc::new(StateStore::new("roam-keyed-ft-eap"));
@@ -562,6 +564,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
 
 #[tokio::test]
 async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let pmk = [0x55u8; 32];
     let (store, _kck, _kek, tk, _r1n) =
         keyed_ft_initial("sae", AKM_FT_SAE, &pmk, 0, true).await;
@@ -579,6 +582,7 @@ async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
 
 #[tokio::test]
 async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let store = Arc::new(StateStore::new("roam-keyed-okc"));
     set_profile(&store, AP1, "wpa2", "", false, true, true);
     set_profile(&store, AP2, "wpa2", "", false, true, true);
@@ -841,6 +845,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
 
 #[tokio::test]
 async fn emulated_non_keyed_ft_and_okc_roam() {
+    let _eap_lock = crate::eap_relay::test_lock();
     for mode in ["gre-decrypted", "vxlan", "local-breakout"] {
         non_keyed_roam_for_mode(mode).await;
     }
@@ -848,6 +853,7 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
 
 #[tokio::test]
 async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let store = StateStore::new("roam-neighbors");
     // Anchor ap1 has two radios serving the same SSID; ap2/ap3 are same-floor
     // neighbors (<=20 m), ap5 is an adjacent-floor neighbor (<=10 m), ap4 is
@@ -990,6 +996,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
 
 #[tokio::test]
 async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let store = StateStore::new("roam-ondemand");
     set_profile(&store, AP1, "wpa2", "", false, true, false);
     set_profile(&store, AP2, "wpa2", "", false, true, false);
@@ -1079,6 +1086,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
 
 #[tokio::test]
 async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
+    let _eap_lock = crate::eap_relay::test_lock();
     let store = StateStore::new("roam-scale");
     set_profile(&store, AP1, "wpa2", "", false, true, false);
     set_profile(&store, AP2, "wpa2", "", false, true, false);
