@@ -12,6 +12,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const ACL_NONE: &str = "none";
 pub const ACL_OUTBOUND_ONLY: &str = "outbound-only";
+pub const ACL_DEFAULT_DENY: &str = "default-deny";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseAcl {
+    None,
+    OutboundOnly,
+    DefaultDeny,
+}
+
+impl BaseAcl {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | ACL_NONE => Ok(BaseAcl::None),
+            ACL_OUTBOUND_ONLY => Ok(BaseAcl::OutboundOnly),
+            ACL_DEFAULT_DENY => Ok(BaseAcl::DefaultDeny),
+            other => Err(format!("unknown base-acl '{other}'")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cidr {
@@ -66,7 +85,7 @@ pub struct CompiledRule {
 
 #[derive(Debug, Clone)]
 pub struct CompiledAcl {
-    pub base_outbound_only: bool,
+    pub base: BaseAcl,
     pub rules: Vec<CompiledRule>,
     /// Fast path: exactly one accept-only prefix-only rule (common site-local case).
     pub single_prefix_accept: Option<Vec<Cidr>>,
@@ -74,12 +93,7 @@ pub struct CompiledAcl {
 
 impl CompiledAcl {
     pub fn compile(cfg: &crate::fleet::ClientRoleConfig) -> Result<Self, String> {
-        let base = cfg.base_acl.trim().to_ascii_lowercase();
-        let base_outbound_only = match base.as_str() {
-            ACL_OUTBOUND_ONLY => true,
-            ACL_NONE | "" => false,
-            other => return Err(format!("unknown base-acl '{other}'")),
-        };
+        let base = BaseAcl::parse(&cfg.base_acl)?;
         let mut rules = Vec::with_capacity(cfg.rules.len());
         for r in &cfg.rules {
             let mut src = Vec::new();
@@ -117,18 +131,19 @@ impl CompiledAcl {
                 prefix_only,
             });
         }
-        let single_prefix_accept = if rules.len() == 1 && rules[0].prefix_only && rules[0].accept
+        let single_prefix_accept = if base == BaseAcl::OutboundOnly
+            && rules.len() == 1 && rules[0].prefix_only && rules[0].accept
             && rules[0].source_prefixes.len() == 1 && !rules[0].source_prefixes.is_empty()
         {
             Some(rules[0].source_prefixes.clone())
         } else {
             None
         };
-        Ok(Self { base_outbound_only, rules, single_prefix_accept })
+        Ok(Self { base, rules, single_prefix_accept })
     }
 
     pub fn is_restricted(&self) -> bool {
-        self.base_outbound_only || self.rules.iter().any(|r| !r.accept || !r.prefix_only)
+        self.base != BaseAcl::None || self.rules.iter().any(|r| !r.accept || !r.prefix_only)
             || !self.rules.is_empty()
     }
 }
@@ -352,6 +367,29 @@ fn rule_matches(rule: &CompiledRule, pkt: &PacketInfo) -> bool {
     true
 }
 
+/// Match a packet in the return direction of a rule: destination/source
+/// prefixes and ports are swapped.
+fn rule_matches_reverse(rule: &CompiledRule, pkt: &PacketInfo) -> bool {
+    if let Some(proto) = rule.protocol {
+        if pkt.proto != proto { return false; }
+    }
+    if let Some(port) = rule.destination_port {
+        if pkt.src_port != Some(port) { return false; }
+    }
+    if let Some(port) = rule.source_port {
+        if pkt.dst_port != Some(port) { return false; }
+    }
+    if !rule.destination_prefixes.is_empty() {
+        let Some(src) = pkt.src else { return false; };
+        if !rule.destination_prefixes.iter().any(|p| p.contains(src)) { return false; }
+    }
+    if !rule.source_prefixes.is_empty() {
+        let Some(dst) = pkt.dst else { return false; };
+        if !rule.source_prefixes.iter().any(|p| p.contains(dst)) { return false; }
+    }
+    true
+}
+
 impl CompiledAcl {
     /// Whether a frame from/to the client is allowed. `inbound` means the
     /// network -> client direction.
@@ -364,7 +402,66 @@ impl CompiledAcl {
     }
 
     #[inline]
+    fn allow_default_deny(&self, pkt: &PacketInfo) -> bool {
+        // All non-IP frames (ARP, EAPOL, LLDP, ...) pass.
+        if !pkt.is_ip {
+            return true;
+        }
+        // Bidirectional allowlist: rules match forward and reverse. For TCP
+        // the reverse match is return traffic and cannot open a new connection
+        // with a SYN-only packet.
+        for rule in &self.rules {
+            if rule_matches(rule, pkt) {
+                return rule.accept;
+            }
+            if rule_matches_reverse(rule, pkt) {
+                if !rule.accept {
+                    return false;
+                }
+                if pkt.proto == 6
+                    && (pkt.tcp_flags & 0x02) != 0
+                    && (pkt.tcp_flags & 0x10) == 0
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+        // Proxy/control traffic is never blocked by the default-deny base:
+        // ICMP errors/replies, ICMPv6 ND/RS/RA/MLD, DHCPv4/v6 both directions,
+        // and mDNS UDP/5353 both directions.
+        if pkt.proto == 58
+            && matches!(pkt.icmp_type, Some(1..=4) | Some(130..=136))
+        {
+            return true;
+        }
+        if pkt.proto == 1
+            && matches!(pkt.icmp_type, Some(0) | Some(3) | Some(11) | Some(12))
+        {
+            return true;
+        }
+        if pkt.proto == 17 {
+            if matches!(
+                (pkt.src_port, pkt.dst_port),
+                (Some(67), Some(68))
+                    | (Some(68), Some(67))
+                    | (Some(547), Some(546))
+                    | (Some(546), Some(547))
+            ) {
+                return true;
+            }
+            if pkt.src_port == Some(5353) || pkt.dst_port == Some(5353) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     pub fn allow_packet(&self, pkt: &PacketInfo, inbound: bool) -> bool {
+        if self.base == BaseAcl::DefaultDeny {
+            return self.allow_default_deny(pkt);
+        }
         // Rules are inbound exceptions (first match wins).
         if inbound {
             if let Some(prefixes) = &self.single_prefix_accept {
@@ -383,7 +480,7 @@ impl CompiledAcl {
         }
         if !pkt.is_ip {
             if pkt.is_arp { return true; }
-            if !self.base_outbound_only { return true; }
+            if self.base != BaseAcl::OutboundOnly { return true; }
             return !inbound;
         }
         // Essential control traffic is never broken by the base ACL.
@@ -402,7 +499,7 @@ impl CompiledAcl {
                 return true;
             }
         }
-        if !self.base_outbound_only {
+        if self.base != BaseAcl::OutboundOnly {
             return true;
         }
         if !inbound {
@@ -652,8 +749,9 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
         let in_chain = format!("role_{idx}_in");
         let out_chain = format!("role_{idx}_out");
         role_chain_names.insert(role_name.clone(), (in_chain.clone(), out_chain.clone()));
+        let deny_base = base == ACL_DEFAULT_DENY;
         let mut body = String::new();
-        if base != ACL_OUTBOUND_ONLY && base != ACL_NONE {
+        if base != ACL_OUTBOUND_ONLY && base != ACL_NONE && !deny_base {
             body.push_str("        drop\n");
         } else if base == ACL_NONE && cfg.rules.is_empty() {
             body.push_str("        accept\n");
@@ -679,10 +777,25 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                     _ => None,
                 };
                 let verdict = match rule.action.to_ascii_lowercase().as_str() { "drop" | "deny" => "drop", _ => "accept" };
-                let mut add_rule = |fam4: bool, has_src: bool, has_dst: bool, body: &mut String| {
+                let add_rule = |fam4: bool, reverse: bool, body: &mut String| {
+                    let (src_set, dst_set, has_src, has_dst) = if reverse {
+                        (
+                            if fam4 { dset4.as_str() } else { dset6.as_str() },
+                            if fam4 { set4.as_str() } else { set6.as_str() },
+                            if fam4 { !dst4.is_empty() } else { !dst6.is_empty() },
+                            if fam4 { !src4.is_empty() } else { !src6.is_empty() },
+                        )
+                    } else {
+                        (
+                            if fam4 { set4.as_str() } else { set6.as_str() },
+                            if fam4 { dset4.as_str() } else { dset6.as_str() },
+                            if fam4 { !src4.is_empty() } else { !src6.is_empty() },
+                            if fam4 { !dst4.is_empty() } else { !dst6.is_empty() },
+                        )
+                    };
                     let mut parts = Vec::new();
-                    if has_src { parts.push(if fam4 { format!("ip saddr @{set4}") } else { format!("ip6 saddr @{set6}") }); }
-                    if has_dst { parts.push(if fam4 { format!("ip daddr @{dset4}") } else { format!("ip6 daddr @{dset6}") }); }
+                    if has_src { parts.push(format!("{} saddr @{src_set}", if fam4 { "ip" } else { "ip6" })); }
+                    if has_dst { parts.push(format!("{} daddr @{dst_set}", if fam4 { "ip" } else { "ip6" })); }
                     if let Some(p) = proto {
                         if p == "icmp" && !fam4 { return; }
                         if p == "icmpv6" && fam4 { return; }
@@ -692,9 +805,17 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                             parts.push(format!("meta l4proto {p}"));
                         }
                     }
-                    if let Some(port) = rule.source_port { parts.push(format!("{} sport {port}", proto.unwrap_or("th"))); }
-                    if let Some(port) = rule.destination_port { parts.push(format!("{} dport {port}", proto.unwrap_or("th"))); }
+                    let (sp, dp) = if reverse {
+                        (rule.destination_port, rule.source_port)
+                    } else {
+                        (rule.source_port, rule.destination_port)
+                    };
+                    if let Some(port) = sp { parts.push(format!("{} sport {port}", proto.unwrap_or("th"))); }
+                    if let Some(port) = dp { parts.push(format!("{} dport {port}", proto.unwrap_or("th"))); }
                     if parts.is_empty() { return; }
+                    if reverse && verdict == "accept" && proto == Some("tcp") {
+                        parts.push("tcp flags & (syn|ack) != syn".into());
+                    }
                     body.push_str(&format!("        {} {verdict}\n", parts.join(" ")));
                 };
                 let src4_possible = !src4.is_empty() || rule.source_prefixes.is_empty();
@@ -702,31 +823,61 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                 let src6_possible = !src6.is_empty() || rule.source_prefixes.is_empty();
                 let dst6_possible = !dst6.is_empty() || rule.destination_prefixes.is_empty();
                 if src4_possible && dst4_possible {
-                    add_rule(true, !src4.is_empty(), !dst4.is_empty(), &mut body);
+                    add_rule(true, false, &mut body);
                 }
                 if src6_possible && dst6_possible {
-                    add_rule(false, !src6.is_empty(), !dst6.is_empty(), &mut body);
+                    add_rule(false, false, &mut body);
+                }
+                if deny_base {
+                    let rev_src4_possible = !dst4.is_empty() || rule.destination_prefixes.is_empty();
+                    let rev_dst4_possible = !src4.is_empty() || rule.source_prefixes.is_empty();
+                    let rev_src6_possible = !dst6.is_empty() || rule.destination_prefixes.is_empty();
+                    let rev_dst6_possible = !src6.is_empty() || rule.source_prefixes.is_empty();
+                    if rev_src4_possible && rev_dst4_possible {
+                        add_rule(true, true, &mut body);
+                    }
+                    if rev_src6_possible && rev_dst6_possible {
+                        add_rule(false, true, &mut body);
+                    }
                 }
             }
-            body.push_str("        ether type arp accept\n");
-            body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
-            body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
-            body.push_str("        udp sport 67 udp dport 68 accept\n");
-            body.push_str("        udp sport 547 udp dport 546 accept\n");
-            if base == ACL_OUTBOUND_ONLY {
-                body.push_str("        ip frag-off & 0x1fff != 0 drop\n");
-                body.push_str("        tcp flags & (syn|ack) == syn drop\n");
-                body.push_str("        meta l4proto tcp accept\n");
-                body.push_str("        udp dport @allowed_ephemeral_udp accept\n");
-                body.push_str("        meta l4proto icmp accept\n");
-                body.push_str("        meta l4proto icmpv6 accept\n");
+            if deny_base {
+                body.push_str("        ether type != ip ether type != ip6 accept\n");
+                body.push_str("        ether type arp accept\n");
+                body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
+                body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
+                body.push_str("        udp sport 67 udp dport 68 accept\n");
+                body.push_str("        udp sport 68 udp dport 67 accept\n");
+                body.push_str("        udp sport 547 udp dport 546 accept\n");
+                body.push_str("        udp sport 546 udp dport 547 accept\n");
+                body.push_str("        udp sport 5353 accept\n");
+                body.push_str("        udp dport 5353 accept\n");
                 body.push_str("        drop\n");
             } else {
-                body.push_str("        accept\n");
+                body.push_str("        ether type arp accept\n");
+                body.push_str("        icmpv6 type { 1, 2, 3, 4, 130, 131, 132, 133, 134, 135, 136 } accept\n");
+                body.push_str("        icmp type { 0, 3, 11, 12 } accept\n");
+                body.push_str("        udp sport 67 udp dport 68 accept\n");
+                body.push_str("        udp sport 547 udp dport 546 accept\n");
+                if base == ACL_OUTBOUND_ONLY {
+                    body.push_str("        ip frag-off & 0x1fff != 0 drop\n");
+                    body.push_str("        tcp flags & (syn|ack) == syn drop\n");
+                    body.push_str("        meta l4proto tcp accept\n");
+                    body.push_str("        udp dport @allowed_ephemeral_udp accept\n");
+                    body.push_str("        meta l4proto icmp accept\n");
+                    body.push_str("        meta l4proto icmpv6 accept\n");
+                    body.push_str("        drop\n");
+                } else {
+                    body.push_str("        accept\n");
+                }
             }
         }
         all_chains.push_str(&format!("    chain {in_chain} {{\n{body}    }}\n"));
-        all_chains.push_str(&format!("    chain {out_chain} {{\n        accept\n    }}\n"));
+        if deny_base {
+            all_chains.push_str(&format!("    chain {out_chain} {{\n{body}    }}\n"));
+        } else {
+            all_chains.push_str(&format!("    chain {out_chain} {{\n        accept\n    }}\n"));
+        }
     }
     out.push_str(&all_sets);
     out.push_str(&all_chains);
@@ -998,6 +1149,98 @@ mod tests {
         let ctl = nft_ruleset(&store, crate::now_ms(), None).expect("controller ruleset");
         assert!(ctl.contains("aa:bb:cc:dd:ee:02"), "{ctl}");
         assert!(!ctl.contains("aa:bb:cc:dd:ee:01"), "{ctl}");
+    }
+
+    #[test]
+    fn default_deny_blocks_all_but_proxy_and_non_ip_traffic() {
+        let acl = CompiledAcl::compile(&ClientRoleConfig {
+            base_acl: ACL_DEFAULT_DENY.into(), vlan: None, rules: vec![],
+        }).unwrap();
+        // Non-IP frames (EAPOL) and ARP pass both directions.
+        let mut eapol = vec![0u8; 60];
+        eapol[12..14].copy_from_slice(&0x888eu16.to_be_bytes());
+        assert!(acl.allow_frame(&eapol, false));
+        assert!(acl.allow_frame(&eapol, true));
+        let mut arp = vec![0u8; 42];
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert!(acl.allow_frame(&arp, false));
+        assert!(acl.allow_frame(&arp, true));
+        // DHCPv4/v6 both directions and mDNS UDP/5353 pass.
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[255,255,255,255],17,68,67,0), false));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,1],[10,0,0,5],17,67,68,0), true));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[10,0,0,1],17,546,547,0), false));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,1],[10,0,0,5],17,547,546,0), true));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[224,0,0,251],17,5353,5353,0), false));
+        assert!(acl.allow_frame(&eth_ipv4([224,0,0,251],[10,0,0,5],17,5353,5353,0), true));
+        // Everything else is blocked by default, both directions.
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,0,5],[10,0,5,9],6,12345,443,0x02), false));
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,5,9],[10,0,0,5],6,443,12345,0x12), true));
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,0,5],[10,0,5,9],17,40000,53,0), false));
+    }
+
+    #[test]
+    fn default_deny_rules_are_bidirectional_with_tcp_return_direction() {
+        let acl = CompiledAcl::compile(&ClientRoleConfig {
+            base_acl: ACL_DEFAULT_DENY.into(), vlan: None,
+            rules: vec![
+                ClientAclRuleConfig {
+                    name: "https".into(),
+                    source_prefixes: vec![],
+                    destination_prefixes: vec!["10.0.5.0/24".into()],
+                    protocol: Some("tcp".into()),
+                    source_port: None,
+                    destination_port: Some(443),
+                    action: "accept".into(),
+                },
+                ClientAclRuleConfig {
+                    name: "winrm".into(),
+                    source_prefixes: vec!["192.0.2.1/32".into()],
+                    destination_prefixes: vec![],
+                    protocol: Some("tcp".into()),
+                    source_port: None,
+                    destination_port: Some(5986),
+                    action: "accept".into(),
+                },
+            ],
+        }).unwrap();
+        // Outbound HTTPS SYN matches forward; return SYN+ACK matches reverse.
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[10,0,5,9],6,12345,443,0x02), false));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,5,9],[10,0,0,5],6,443,12345,0x12), true));
+        // Reverse direction cannot open a new connection with SYN-only.
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,5,9],[10,0,0,5],6,443,12345,0x02), true));
+        // Inbound winrm SYN matches forward; return traffic matches reverse.
+        assert!(acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,55555,5986,0x02), true));
+        assert!(acl.allow_frame(&eth_ipv4([10,0,0,5],[192,0,2,1],6,5986,55555,0x12), false));
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,0,5],[192,0,2,1],6,5986,55555,0x02), false));
+        // Unlisted destinations/ports are still blocked.
+        assert!(!acl.allow_frame(&eth_ipv4([10,0,0,5],[10,0,6,9],6,12345,443,0x02), false));
+        assert!(!acl.allow_frame(&eth_ipv4([192,0,2,1],[10,0,0,5],6,55555,22,0x02), true));
+    }
+
+    #[test]
+    fn default_deny_nft_ruleset_is_bidirectional_and_exempts_proxies() {
+        let store = StateStore::new("acl-nft-default-deny");
+        let role = ClientRoleConfig {
+            base_acl: ACL_DEFAULT_DENY.into(), vlan: None,
+            rules: vec![ClientAclRuleConfig {
+                name: "https".into(), source_prefixes: vec![], destination_prefixes: vec!["10.0.5.0/24".into()],
+                protocol: Some("tcp".into()), source_port: None, destination_port: Some(443), action: "accept".into(),
+            }],
+        };
+        store.set_local(StateKey::UserField { client: "client-role:locked".into(), field: "config".into() }, serde_json::to_value(&role).unwrap(), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "client_role".into() }, serde_json::json!("locked"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "ap".into() }, serde_json::json!("ap1"), None);
+        store.set_local(StateKey::UserField { client: "aa:bb:cc:dd:ee:ff".into(), field: "iface".into() }, serde_json::json!("w5v102"), None);
+        store.set_local(StateKey::UserField { client: "ap:ap1".into(), field: "profile:w5v102".into() }, serde_json::json!({"ifname":"w5v102","splitmac":false,"tunnel_mode":"vxlan"}), None);
+        let txt = nft_ruleset(&store, crate::now_ms(), None).expect("ruleset");
+        assert_eq!(txt.matches("chain role_0_in").count(), 1, "{txt}");
+        assert_eq!(txt.matches("chain role_0_out").count(), 1, "{txt}");
+        assert_eq!(txt.matches("udp sport 68 udp dport 67 accept").count(), 2, "{txt}");
+        assert_eq!(txt.matches("udp dport 5353 accept").count(), 2, "{txt}");
+        assert_eq!(txt.matches("ether type != ip ether type != ip6 accept").count(), 2, "{txt}");
+        assert!(txt.contains("ip daddr @r0_r0_d4 tcp dport 443 accept"), "{txt}");
+        assert!(txt.contains("ip saddr @r0_r0_d4 tcp sport 443 tcp flags & (syn|ack) != syn accept"), "{txt}");
+        assert_eq!(txt.matches("        drop\n").count(), 2, "{txt}");
     }
 
     #[test]

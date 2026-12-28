@@ -150,10 +150,8 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
             return Err(format!("client-role '{name}': name may only contain letters, digits, '_', '-', '.'"));
         }
-        let base = role.base_acl.trim().to_ascii_lowercase();
-        if !matches!(base.as_str(), "none" | "outbound-only") {
-            return Err(format!("client-role '{name}': unknown base-acl '{}'", role.base_acl));
-        }
+        crate::acl::BaseAcl::parse(&role.base_acl)
+            .map_err(|e| format!("client-role '{name}': {e}"))?;
         if let Some(vid) = role.vlan {
             if vid == 0 || vid > 4094 {
                 return Err(format!("client-role '{name}': vlan {vid} out of range"));

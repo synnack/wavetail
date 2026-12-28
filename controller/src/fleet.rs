@@ -515,7 +515,7 @@ pub struct BlacklistConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientRoleConfig {
-    /// Base ACL: "none" or "outbound-only".
+    /// Base ACL: "none", "outbound-only", or "default-deny".
     pub base_acl: String,
     /// Optional VLAN override (stronger than RADIUS dynamic VLAN/profile VLAN).
     pub vlan: Option<u16>,
@@ -5545,6 +5545,17 @@ client-role "site-local" {
         f2.client_roles.remove("site-local");
         apply_fleet(&f2, &store).unwrap();
         assert!(!crate::acl::role_exists(&store, "site-local", crate::now_ms()));
+    }
+
+    #[test]
+    fn default_deny_client_role_validates_and_renders() {
+        let kdl = KDL.replace("outbound-only", "default-deny");
+        let fleet = parse_kdl(&kdl).unwrap();
+        crate::config::validate_fleet(&fleet).unwrap();
+        let rendered = render_kdl(&fleet).unwrap();
+        assert!(rendered.contains("default-deny"), "{rendered}");
+        let reparsed = parse_kdl(&rendered).unwrap();
+        assert_eq!(reparsed.client_roles["managed-windows"].base_acl, "default-deny");
     }
 
     #[test]

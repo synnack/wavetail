@@ -30,7 +30,7 @@ Two parts:
   commit/rollback with git history), health, snapshot, clients, client
   addresses, RADIUS accounting, PMK lookup.
 - **Client roles**: fleet-declared `client-role` policies (base ACL
-  `outbound-only`/`none`, optional VLAN override, prefix/protocol/port
+  `outbound-only`/`none`/`default-deny`, optional VLAN override, prefix/protocol/port
   rules) selected by RADIUS `Filter-Id`. Enforced in the controller
   dataplane (split-MAC Rust path) and via generated bridge-family nftables
   rules for tunneled/local-breakout traffic, with no table installed when no
