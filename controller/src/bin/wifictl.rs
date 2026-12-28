@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use wifictl_core::transport;
+use wifictl_core::users::CONNECT_WINDOW_MS;
 
 #[derive(Debug, Deserialize)]
 struct CliConfig {
@@ -1848,50 +1849,50 @@ fn fmt_ago(now_ms: u64, t_ms: u64) -> String {
     format!("{} ago", fmt_dur(now_ms.saturating_sub(t_ms)))
 }
 
-/// The association-to-online sequence as a proportional ruler: one row per
-/// milestone, a tick at its offset from association, and the duration since
-/// association. Epoch timestamps only — the AP reports those; the durations
-/// live in the timings list.
+/// Filter legacy controllers' unbounded observations in both detail sections.
+fn join_offset(u: &serde_json::Value, field: &str) -> Option<u64> {
+    let assoc = u.get("assoc_ms")?.as_u64()?;
+    u.get(field)?.as_u64()?.checked_sub(assoc).filter(|&t| t <= CONNECT_WINDOW_MS)
+}
+
+/// Keep the first second readable even when a phase takes several retries.
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
-    let assoc = u.get("assoc_ms").and_then(|v| v.as_u64())?;
-    // Events that predate the association belong to the previous session
-    // (state raced a re-assoc) and would draw the scale useless; drop them.
-    let events: &[(&str, &str)] = &[
-        ("auth", "auth_at_ms"),
-        ("dhcpv4 start", "dhcpv4_start_ms"),
-        ("dhcpv4 offer", "dhcpv4_offer_ms"),
-        ("dhcpv4 ack", "dhcpv4_ack_ms"),
-        ("dhcpv4 nak", "dhcpv4_nak_ms"),
-        ("dhcpv6 start", "dhcpv6_start_ms"),
-        ("dhcpv6 adv", "dhcpv6_adv_ms"),
-        ("dhcpv6 reply", "dhcpv6_reply_ms"),
-        ("rs", "rs_ms"),
-        ("ra", "ra_ms"),
-    ];
-    let mut evs: Vec<(String, u64)> = vec![("assoc".into(), 0)];
-    for (label, key) in events {
-        if let Some(t) = u.get(*key).and_then(|v| v.as_u64()) {
-            // Before the association means the previous session; skip it.
-            if t < assoc {
-                continue;
-            }
-            evs.push((label.to_string(), t - assoc));
+    let offset = |key: &str| join_offset(u, key);
+    let mut events = vec![("assoc", 0)];
+    for (label, key, start) in [
+        ("auth", "auth_at_ms", None),
+        ("authorized", "authorized_at_ms", None),
+        ("dhcpv4 start", "dhcpv4_start_ms", None),
+        ("dhcpv4 offer", "dhcpv4_offer_ms", Some("dhcpv4_start_ms")),
+        ("dhcpv4 ack", "dhcpv4_ack_ms", Some("dhcpv4_start_ms")),
+        ("dhcpv4 nak", "dhcpv4_nak_ms", Some("dhcpv4_start_ms")),
+        ("dhcpv6 start", "dhcpv6_start_ms", None),
+        ("dhcpv6 adv", "dhcpv6_adv_ms", Some("dhcpv6_start_ms")),
+        ("dhcpv6 reply", "dhcpv6_reply_ms", Some("dhcpv6_start_ms")),
+        ("dhcpv6 no lease", "dhcpv6_nolease_ms", Some("dhcpv6_start_ms")),
+        ("rs", "rs_ms", None),
+        ("ra", "ra_ms", Some("rs_ms")),
+        ("first ipv4", "first_ipv4_ms", None),
+        ("first ipv6", "first_ipv6_ms", None),
+    ] {
+        let Some(t) = offset(key) else { continue };
+        if start.is_none_or(|s| offset(s).is_some_and(|v| v <= t)) {
+            events.push((label, t));
         }
     }
-    if evs.len() < 2 {
+    if events.len() < 2 {
         return None;
     }
-    let span = evs.iter().map(|(_, t)| *t).max().unwrap_or(0);
-    const WIDTH: usize = 40;
-    let mut out = format!("  timeline (since association, span {})\n", fmt_dur(span));
-    for (label, t) in evs {
-        let pos = if span == 0 {
-            0
-        } else {
-            ((t as f64 / span as f64) * WIDTH as f64).round() as usize
-        }
-        .min(WIDTH);
-        out.push_str(&format!("    {:<14} {}┼ {}\n", label, "─".repeat(pos), fmt_dur(t)));
+    events.sort_by_key(|&(_, t)| t);
+    let mut out = format!(
+        "  timeline (since association, target <1s, first {}s)\n",
+        CONNECT_WINDOW_MS / 1000,
+    );
+    for (label, t) in events {
+        let pos = (t.min(1000) * 40 / 1000) as usize;
+        let tick = if t < 1000 { "┼" } else { "▶" };
+        let late = if t < 1000 { "" } else { " (>=1s)" };
+        out.push_str(&format!("    {label:<15} {}{tick} {t}ms{late}\n", "─".repeat(pos)));
     }
     Some(out)
 }
@@ -2063,11 +2064,13 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     if let Some(tk) = s("tk") {
         line("tk", tk, &mut out);
     }
-    let auth = match (s("auth_method"), n("auth_latency_ms")) {
-        (Some(m), Some(l)) => format!("{m}, {} to auth", fmt_dur(l)),
-        (Some(m), None) => m,
-        (None, Some(l)) => format!("-, {} to auth", fmt_dur(l)),
-        (None, None) => dash.clone(),
+    let auth_time = join_offset(u, "auth_at_ms").map(|t| format!("{t}ms to auth"))
+        .or_else(|| join_offset(u, "authorized_at_ms").map(|t| format!("{t}ms to port authorization")));
+    let auth = match (s("auth_method"), auth_time) {
+        (Some(m), Some(t)) => format!("{m}, {t}"),
+        (Some(m), None) => format!("{m}, initial timing unavailable"),
+        (None, Some(t)) => t,
+        (None, None) => "initial timing unavailable".into(),
     };
     line("auth", auth, &mut out);
     if let Some(fail) = n("auth_failures") {
@@ -2101,9 +2104,12 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         line("associated", fmt_ago(now, at), &mut out);
     }
 
-    // The connect sequence, drawn to scale where the AP gave timestamps.
     if let Some(tl) = user_detail_timeline(u) {
         out.push_str(&tl);
+    } else if n("assoc_ms").is_some() {
+        line("initial setup", "no auth, DHCP or RS timing observed".into(), &mut out);
+    } else {
+        line("initial setup", "association time unavailable".into(), &mut out);
     }
     // A handshake completed before this association (kept across roams)
     // shows as its own line - it is the last full exchange, not this assoc's.
@@ -2120,42 +2126,33 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
         }
     }
 
-    // Durations the AP did not hand us timestamps for, plus counters.
-    // Values that predate the association by more than a minute cannot be
-    // durations of this session (state raced a re-assoc); hide rather than
-    // show nonsense like a 17-day "first ipv4".
-    let assoc_at = n("assoc_ms");
-    let plausible = |v: u64| -> bool {
-        match assoc_at {
-            Some(a) => v <= now.saturating_sub(a).saturating_add(60_000),
-            None => true,
-        }
-    };
+    // first_ipv*_ms are epochs; only ipv*_ms are elapsed durations.
     let mut timings: Vec<(String, String)> = Vec::new();
-    for (label, key) in [
-        ("first ipv4", "first_ipv4_ms"),
-        ("first ipv6", "first_ipv6_ms"),
-        ("ipv4", "ipv4_ms"),
-        ("ipv6", "ipv6_ms"),
-        ("dhcpv4 requests", "dhcpv4_requests"),
-        ("dhcpv4 start delay", "dhcpv4_start_delay_ms"),
-        ("dhcpv4 done delay", "dhcpv4_done_delay_ms"),
-        ("dhcpv4 handshake", "dhcpv4_handshake_ms"),
-        ("dhcpv6 requests", "dhcpv6_requests"),
-        ("dhcpv6 start delay", "dhcpv6_start_delay_ms"),
-        ("dhcpv6 done delay", "dhcpv6_done_delay_ms"),
-        ("dhcpv6 handshake", "dhcpv6_handshake_ms"),
-        ("rs count", "rs_count"),
-        ("rs delay", "rs_delay_ms"),
-        ("ra delay", "ra_delay_ms"),
-        ("rs to ra", "rs_to_ra_ms"),
+    for (label, key, start, end) in [
+        ("ipv4", "ipv4_ms", "first_ipv4_ms", None),
+        ("ipv6", "ipv6_ms", "first_ipv6_ms", None),
+        ("dhcpv4 requests", "dhcpv4_requests", "dhcpv4_start_ms", None),
+        ("dhcpv4 start delay", "dhcpv4_start_delay_ms", "dhcpv4_start_ms", None),
+        ("dhcpv4 done delay", "dhcpv4_done_delay_ms", "dhcpv4_start_ms", Some("dhcpv4_ack_ms")),
+        ("dhcpv4 handshake", "dhcpv4_handshake_ms", "dhcpv4_start_ms", Some("dhcpv4_ack_ms")),
+        ("dhcpv6 requests", "dhcpv6_requests", "dhcpv6_start_ms", None),
+        ("dhcpv6 start delay", "dhcpv6_start_delay_ms", "dhcpv6_start_ms", None),
+        ("dhcpv6 done delay", "dhcpv6_done_delay_ms", "dhcpv6_start_ms", Some("dhcpv6_reply_ms")),
+        ("dhcpv6 handshake", "dhcpv6_handshake_ms", "dhcpv6_start_ms", Some("dhcpv6_reply_ms")),
+        ("rs count", "rs_count", "rs_ms", None),
+        ("rs delay", "rs_delay_ms", "rs_ms", None),
+        ("ra delay", "ra_delay_ms", "rs_ms", Some("ra_ms")),
+        ("rs to ra", "rs_to_ra_ms", "rs_ms", Some("ra_ms")),
     ] {
         if let Some(v) = n(key) {
-            if !plausible(v) {
+            let Some(t) = join_offset(u, start) else { continue };
+            if end.is_some_and(|e| join_offset(u, e).is_none_or(|done| done < t)) {
                 continue;
             }
-            // Counters stay bare numbers; durations get units.
             let is_count = key.ends_with("requests") || key == "rs_count";
+            if !is_count && v > CONNECT_WINDOW_MS {
+                continue;
+            }
             let txt = if is_count { v.to_string() } else { fmt_dur(v) };
             timings.push((label.into(), txt));
         }
@@ -3758,7 +3755,7 @@ ap "ap1" {
     }
 
     #[test]
-    fn timeline_scales_to_span_and_skips_missing_phases() {
+    fn timeline_shows_the_first_second_and_skips_missing_phases() {
         let now = 100_000u64;
         // All event epochs are after the association (assoc = now - 5000).
         let u = serde_json::json!({
@@ -3771,8 +3768,8 @@ ap "ap1" {
             // no ra, no dhcpv6: those rows must be absent
         });
         let tl = user_detail_timeline(&u).expect("timeline for assoc+events");
-        // Span is the largest offset from association: rs at 1000ms.
-        assert!(tl.contains("span 1.00s"), "{tl}");
+        assert!(tl.contains("target <1s"), "{tl}");
+        assert!(tl.contains("1000ms (>=1s)"), "{tl}");
         let lines: Vec<&str> = tl.lines().collect();
         assert_eq!(lines.len(), 6, "{tl}"); // header + assoc/auth/dhcp start/ack/rs
         // dhcpv6 and ra phases absent: no rows for them.
@@ -3793,6 +3790,57 @@ ap "ap1" {
         assert!(user_detail_timeline(&stale).is_none());
         // No epoch events at all -> no timeline.
         assert!(user_detail_timeline(&serde_json::json!({"mac": "02:00:00:00:00:44"})).is_none());
+    }
+
+    #[test]
+    fn timeline_orders_phases_and_preserves_millisecond_precision() {
+        let u = serde_json::json!({
+            "assoc_ms": 1000, "auth_at_ms": 1010, "authorized_at_ms": 1025,
+            "dhcpv4_start_ms": 1100, "dhcpv4_ack_ms": 2001,
+            "rs_ms": 1090, "ra_ms": 1999, "dhcpv6_reply_ms": 1091,
+        });
+        let tl = user_detail_timeline(&u).unwrap();
+        let milestones: Vec<_> = tl.lines().skip(1)
+            .map(|l| l.trim().split("  ").next().unwrap()).collect();
+        assert_eq!(milestones, ["assoc", "auth", "authorized", "rs", "dhcpv4 start", "ra", "dhcpv4 ack"]);
+        assert!(tl.contains("┼ 999ms\n"), "{tl}");
+        assert!(tl.contains("▶ 1001ms (>=1s)"), "{tl}");
+    }
+
+    #[test]
+    fn late_dhcp_and_periodic_ra_do_not_look_like_a_slow_join() {
+        let assoc = 1_798_420_296_656u64;
+        let u = serde_json::json!({
+            "assoc_ms": assoc, "dhcpv4_start_ms": assoc + 911_285,
+            "dhcpv4_offer_ms": assoc + 911_285, "dhcpv4_ack_ms": assoc + 911_384,
+            "dhcpv4_requests": 2, "dhcpv4_handshake_ms": 99,
+            "dhcpv4_start_delay_ms": 911_285, "dhcpv4_done_delay_ms": 911_384,
+            "ra_ms": assoc + 131_766, "ra_delay_ms": 131_766,
+        });
+        let d = render_user_detail(&u, assoc + 1_200_000);
+        assert!(d.contains("no auth, DHCP or RS timing observed"), "{d}");
+        assert!(!d.contains("timeline") && !d.contains("timings"), "{d}");
+        let unsolicited = serde_json::json!({"assoc_ms": assoc, "ra_ms": assoc + 200});
+        assert!(user_detail_timeline(&unsolicited).is_none());
+        // The real association was later. The same DHCP observations now
+        // show both the delay before the request and a short exchange.
+        let join = serde_json::json!({
+            "assoc_ms": assoc + 906_485, "authorized_at_ms": assoc + 906_561,
+            "dhcpv4_start_ms": assoc + 911_285, "dhcpv4_ack_ms": assoc + 911_384,
+            "dhcpv4_handshake_ms": 99,
+        });
+        let d = render_user_detail(&join, assoc + 1_200_000);
+        assert!(d.contains("76ms to port authorization"), "{d}");
+        assert!(d.contains("4800ms (>=1s)") && d.contains("4899ms (>=1s)"), "{d}");
+        assert!(d.contains("dhcpv4 handshake 99ms"), "{d}");
+        let incomplete = serde_json::json!({
+            "assoc_ms": assoc, "dhcpv4_start_ms": assoc + 29_000, "dhcpv4_ack_ms": assoc + 31_000,
+            "dhcpv4_handshake_ms": 2000, "first_ipv6_ms": assoc + 991,
+        });
+        let d = render_user_detail(&incomplete, assoc + 40_000);
+        assert!(d.contains("first ipv6") && d.contains("991ms"), "{d}");
+        assert!(!d.contains("dhcpv4 ack") && !d.contains("dhcpv4 handshake"), "{d}");
+        assert!(d.contains("initial timing unavailable"), "{d}");
     }
 
     #[test]

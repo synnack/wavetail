@@ -5759,16 +5759,7 @@ pub fn handle_eapol(
             }
         });
         store_tk(store, &client, &bssid, &ssid, true, &tk, &kek, suite);
-        store.set_local(
-            StateKey::UserField { client: client.clone(), field: "auth_method".into() },
-            serde_json::json!(auth_method),
-            Some(now + 24 * 3600 * 1000),
-        );
-        store.set_local(
-            StateKey::UserField { client: client.clone(), field: "auth_at_ms".into() },
-            serde_json::json!(now),
-            Some(now + 24 * 3600 * 1000),
-        );
+        crate::users::record_auth(store, &client, ap_cn, auth_method, now);
         eprintln!(
             "authorize {} on {}/{}: method={}",
             client,

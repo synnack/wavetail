@@ -69,6 +69,11 @@ struct ClientAssocRequest {
     /// new association must discard any previous session's TK/M1 state.
     #[serde(default)]
     new_assoc: bool,
+    /// AP monotonic event times, independent of the control-plane flags.
+    /// A fast sta-authorized can carry the queued association as well.
+    assoc_mono_ms: Option<u64>,
+    sent_mono_ms: Option<u64>,
+    authorized_mono_ms: Option<u64>,
     /// Client selected an 802.11r FT AKM in its association RSN IE.
     #[serde(default)]
     ft: Option<bool>,
@@ -1111,31 +1116,44 @@ async fn route_inner(
                 let Some(frame) = ev.get("frame").and_then(|v| v.as_str()).and_then(|h| hex_decode(h, 4096)) else {
                     continue;
                 };
+                let observed = |mac: &str| {
+                    if ev.get("vlan").is_some_and(|v| v.as_u64() != Some(u64::from(vlan))) {
+                        return None;
+                    }
+                    let field = |name: &str| store.get(
+                        &StateKey::UserField { client: mac.into(), field: name.into() }, at,
+                    );
+                    if field("ap")?.as_str()? != cn {
+                        return None;
+                    }
+                    match ev.get("observed_mono_ms") {
+                        Some(t) => crate::users::ap_event_time(store, mac, cn, t.as_u64()?, at),
+                        // Only legacy associations lack an AP clock. Never
+                        // mix batch receipt times into a timestamped join.
+                        None if field("assoc_clock").is_none() => Some(at),
+                        None => None,
+                    }
+                };
                 match ty {
                     "dhcpv4" => {
                         let Some(msg) = crate::ha::parse_dhcpv4(&frame) else { continue };
                         let mac = crate::splitmac::mac_str(&msg.client_mac);
                         crate::fingerprint::record_mac(store, msg.client_mac);
+                        let valid_direction = match (msg.op, crate::proxy_io::udp_ports(&frame)) {
+                            (1, Some((68, 67))) => frame[6..12] == msg.client_mac,
+                            (2, Some((67, 68))) => true,
+                            _ => false,
+                        };
+                        if let Some(t) = observed(&mac).filter(|_| valid_direction) {
+                            crate::users::record_dhcpv4_timing(store, &mac, vlan, &msg, t);
+                        }
                         if msg.op == 1 {
                             crate::fingerprint::record_dhcpv4(store, &mac, &msg);
-                            crate::users::record_first_ts(store, &mac, "dhcpv4_start", at);
-                            crate::users::bump_counter_until(store, &mac, "dhcpv4_requests", "dhcpv4_ack");
-                        } else if msg.op == 2 {
-                            match msg.msg_type {
-                                Some(2) => crate::users::record_first_ts(store, &mac, "dhcpv4_offer", at),
-                                Some(6) => crate::users::record_first_ts(store, &mac, "dhcpv4_nak", at),
-                                Some(5) => {
-                                    crate::users::record_first_ts(store, &mac, "dhcpv4_ack", at);
-                                    if msg.yiaddr != [0, 0, 0, 0] {
-                                        let ip = std::net::Ipv4Addr::new(msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3]);
-                                        crate::bindings::record_client_addr(
-                                            store, &mac, "ipv4", &ip.to_string(),
-                                            Some(at.saturating_add(3600_000)),
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
+                        } else if msg.op == 2 && msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
+                            let ip = std::net::Ipv4Addr::from(msg.yiaddr);
+                            crate::bindings::record_client_addr(
+                                store, &mac, "ipv4", &ip.to_string(), Some(at.saturating_add(3600_000)),
+                            );
                         }
                         accepted += 1;
                     }
@@ -1145,24 +1163,35 @@ async fn route_inner(
                         let Some(macb) = crate::ha::dhcpv6_client_mac(cid) else { continue };
                         let mac = crate::splitmac::mac_str(&macb);
                         crate::fingerprint::record_mac(store, macb);
+                        let valid_direction = match (msg.msg_type, crate::proxy_io::udp_ports(&frame)) {
+                            (1 | 3 | 4 | 11, Some((546, 547))) => frame[6..12] == macb,
+                            (2 | 7, Some((547, 546))) => true,
+                            _ => false,
+                        };
+                        if let Some(t) = observed(&mac).filter(|_| valid_direction) {
+                            crate::users::record_dhcpv6_timing(store, &mac, vlan, &msg, t);
+                        }
                         if matches!(msg.msg_type, 1 | 3 | 4 | 5 | 6 | 11) {
                             crate::fingerprint::record_dhcpv6(store, &mac, &msg);
-                            crate::users::record_first_ts(store, &mac, "dhcpv6_start", at);
-                            crate::users::bump_counter_until(store, &mac, "dhcpv6_requests", "dhcpv6_reply");
-                        } else {
-                            match msg.msg_type {
-                                2 => crate::users::record_first_ts(store, &mac, "dhcpv6_adv", at),
-                                7 => {
-                                    if msg.no_addrs_avail {
-                                        crate::users::record_first_ts(store, &mac, "dhcpv6_nolease", at);
-                                    } else {
-                                        crate::users::record_first_ts(store, &mac, "dhcpv6_reply", at);
-                                    }
-                                }
-                                _ => {}
-                            }
                         }
                         accepted += 1;
+                    }
+                    "rs" | "ra" => {
+                        let reply = ty == "ra";
+                        if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd]
+                            || frame[14] >> 4 != 6 || frame[20..22] != [58, 255] || frame[55] != 0
+                            || frame[54] != (if reply { 134 } else { 133 })
+                            || (reply && (frame.len() < 14 + 40 + 16 || frame[0] & 1 != 0 || frame[38] == 0xff))
+                        {
+                            continue;
+                        }
+                        let addr = if reply { &frame[..6] } else { &frame[6..12] };
+                        let Ok(addr) = addr.try_into() else { continue };
+                        let mac = crate::splitmac::mac_str(addr);
+                        if let Some(t) = observed(&mac) {
+                            crate::users::record_local_nd(store, &mac, vlan, t, reply);
+                            accepted += 1;
+                        }
                     }
                     "mdns" => {
                         if frame.len() < 14 { continue; }
@@ -1205,10 +1234,7 @@ async fn route_inner(
                 crate::bindings::record_client_addr(
                     store, &req.mac, "ipv4", &ip.to_string(), expires,
                 );
-                let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv4".into() };
-                if store.get(&first_key, now_ms()).is_none() {
-                    store.set_local(first_key, serde_json::json!(now_ms()), expires);
-                }
+                crate::users::record_first_addr(store, &req.mac, "first_ipv4", now_ms());
                 stored_ip = Some(ip);
             }
             if let Some(v6) = req.ipv6.as_deref() {
@@ -1218,10 +1244,7 @@ async fn route_inner(
                 crate::bindings::record_client_addr(
                     store, &req.mac, "ipv6", &ip.to_string(), expires,
                 );
-                let first_key = StateKey::UserField { client: req.mac.clone(), field: "first_ipv6".into() };
-                if store.get(&first_key, now_ms()).is_none() {
-                    store.set_local(first_key, serde_json::json!(now_ms()), expires);
-                }
+                crate::users::record_first_addr(store, &req.mac, "first_ipv6", now_ms());
                 if stored_ip.is_none() {
                     stored_ip = Some(ip);
                 }
@@ -1530,10 +1553,6 @@ async fn route_inner(
             } else {
                 0
             };
-            // Open (unencrypted) raw split-MAC BSS: remember the client's
-            // BSSID so the controller dataplane can exchange unprotected
-            // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
-            // 4-way handshake or M1.
             if req.new_assoc {
                 if let Some(d) = store.get(
                     &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
@@ -1545,15 +1564,28 @@ async fn route_inner(
                         }
                     }
                 }
-                crate::users::reset_session_telemetry(store, &req.mac, assoc_now);
             }
-            let assoc_key = StateKey::UserField {
-                client: req.mac.clone(),
-                field: "assoc_at".into(),
-            };
-            if req.new_assoc || store.get(&assoc_key, assoc_now).is_none() {
-                store.set_local(assoc_key, serde_json::json!(assoc_now), expires);
+            // Periodic get_clients snapshots are evidence of liveness only.
+            // The AP can cancel the delayed new_assoc control action when
+            // the port opens early, but still reports the original event.
+            let clock = req.assoc_mono_ms.zip(req.sent_mono_ms);
+            let legacy = req.assoc_mono_ms.is_none() && req.sent_mono_ms.is_none();
+            if !blacklisted && ((req.new_assoc && legacy)
+                || ((req.new_assoc || req.authorized) && clock.is_some()))
+            {
+                crate::users::record_association(store, &req.mac, cn, assoc_now, clock);
             }
+            if req.authorized && !blacklisted {
+                if let Some(at) = req.authorized_mono_ms.and_then(|t| {
+                    crate::users::ap_event_time(store, &req.mac, cn, t, assoc_now)
+                }) {
+                    crate::users::record_first_ts(store, &req.mac, "authorized_at_ms", at);
+                }
+            }
+            // Open (unencrypted) raw split-MAC BSS: remember the client's
+            // BSSID so the controller dataplane can exchange unprotected
+            // 802.11 frames. Hostapd auto-authorizes open BSSes; there is no
+            // 4-way handshake or M1.
             let mut is_open_bss = false;
             if let Some(iface) = req.iface.as_deref() {
                 if let Some((_, _, enc)) =
@@ -1953,16 +1985,7 @@ async fn route_inner(
             let bssid_s = crate::splitmac::mac_str(&bssid);
             crate::ptk::store_tk(store, &mac_s, &bssid_s, &ssid, true, &tk, &[0u8; 16], suite);
             if req.ft {
-                store.set_local(
-                    StateKey::UserField { client: mac_s.clone(), field: "auth_method".into() },
-                    serde_json::json!("11r"),
-                    Some(now + 24 * 3600 * 1000),
-                );
-                store.set_local(
-                    StateKey::UserField { client: mac_s.clone(), field: "auth_at_ms".into() },
-                    serde_json::json!(now),
-                    Some(now + 24 * 3600 * 1000),
-                );
+                crate::users::record_auth(store, &mac_s, cn, "11r", now);
                 eprintln!("authorize {} on {}/{}: method=11r", mac_s, cn, req.iface);
             }
             response("200 OK", &serde_json::json!({"ok": true}))
@@ -3670,6 +3693,90 @@ ap "a1" {
     }
 
     #[tokio::test]
+    async fn association_timing_uses_events_and_never_resets_on_polls_or_rekeys() {
+        let store = StateStore::new("ctl");
+        let mac = "02:00:00:00:00:55";
+        let poll = serde_json::json!({"mac":mac, "authorized":true}).to_string();
+        route(&store, "POST", "/v1/agent/client", poll.as_bytes(), false, Some("ap1"), None).await;
+        store.set_local(StateKey::UserField { client: mac.into(), field: "tk".into() },
+            serde_json::json!({"kck_verified":false, "at_ms":now_ms()}), None);
+        assert_eq!(crate::users::build_users(&store, now_ms())[0].assoc_ms, None);
+
+        // sta-authorized beat the delayed association post. The AP sends
+        // both timestamps without asking for a new controller handshake.
+        let fast = serde_json::json!({
+            "mac":mac, "authorized":true, "assoc_mono_ms":4000,
+            "authorized_mono_ms":4037, "sent_mono_ms":4250,
+        }).to_string();
+        route(&store, "POST", "/v1/agent/client", fast.as_bytes(), false, Some("ap1"), None).await;
+        let first = &crate::users::build_users(&store, now_ms())[0];
+        let assoc = first.assoc_ms.unwrap();
+        assert_eq!(first.authorized_at_ms, Some(assoc + 37));
+        assert_eq!(first.auth_latency_ms, Some(37));
+        for body in [&poll, &fast] {
+            route(&store, "POST", "/v1/agent/client", body.as_bytes(), false, Some("ap1"), None).await;
+        }
+        crate::users::record_auth(&store, mac, "ap1", "4wh", assoc + 1_000);
+        assert_eq!(crate::users::build_users(&store, now_ms())[0].auth_latency_ms, Some(37));
+        crate::users::record_auth(&store, mac, "ap1", "4wh", assoc + 21);
+        crate::users::record_auth(&store, mac, "ap1", "4wh", assoc + 1_500);
+        crate::users::record_first_ts(&store, mac, "authorized_at_ms", assoc + 1_700);
+        let later = &crate::users::build_users(&store, now_ms())[0];
+        assert_eq!(later.assoc_ms, Some(assoc));
+        assert_eq!(later.auth_latency_ms, Some(21));
+        assert_eq!(later.authorized_at_ms, Some(assoc + 37));
+        let in_two_days = now_ms() + 2 * 86_400_000;
+        for (field, t) in [("assoc_at", assoc), ("auth_at_ms", assoc + 21)] {
+            assert_eq!(store.get(&StateKey::UserField { client: mac.into(), field: field.into() }, in_two_days),
+                Some(serde_json::json!(t)));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_breakout_timing_only_counts_directed_ra_after_rs() {
+        let store = StateStore::new("ctl");
+        let mac = "02:00:00:00:00:55";
+        let macb = crate::ha::parse_mac(mac).unwrap();
+        let assoc = serde_json::json!({
+            "mac":mac, "vlan":100, "new_assoc":true, "assoc_mono_ms":5000, "sent_mono_ms":5300,
+        }).to_string();
+        route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        let event = |t, reply: bool, multicast: bool| {
+            let mut frame = [0u8; 14 + 40 + 16];
+            frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+            frame[14] = 0x60;
+            frame[20..22].copy_from_slice(&[58, 255]);
+            frame[54] = if reply { 134 } else { 133 };
+            if reply {
+                frame[..6].copy_from_slice(&macb);
+            } else {
+                frame[6..12].copy_from_slice(&macb);
+            }
+            if multicast {
+                frame[0] = 0x33;
+                frame[38] = 0xff;
+            }
+            let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::json!({
+                "type":if reply { "ra" } else { "rs" }, "vlan":100, "observed_mono_ms":t, "frame":hex,
+            })
+        };
+        let batch = serde_json::json!([
+            event(5010, true, false), event(5020, false, true), event(5030, true, true),
+        ]).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", batch.as_bytes(), false, Some("ap1"), None).await;
+        let row = &crate::users::build_users(&store, now_ms() + 10_000)[0];
+        assert_eq!(row.rs_delay_ms, Some(20));
+        assert_eq!(row.ra_delay_ms, None);
+        assert!(!row.trouble.iter().any(|t| t == "rs_timeout"));
+        let batch = serde_json::json!([event(5050, true, false), event(5100, true, false)]).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", batch.as_bytes(), false, Some("ap1"), None).await;
+        let row = &crate::users::build_users(&store, now_ms())[0];
+        assert_eq!(row.ra_delay_ms, Some(50));
+        assert_eq!(row.rs_to_ra_ms, Some(30));
+    }
+
+    #[tokio::test]
     async fn agent_fingerprint_endpoint_records_local_breakout_dhcp_and_desired_mdns_policy() {
         let store = StateStore::new("ctl");
         let mac = "02:00:00:00:00:55";
@@ -3698,6 +3805,8 @@ ap "a1" {
         let udp_len = (flen - 14 - 20) as u16;
         f[14 + 20 + 4..14 + 20 + 6].copy_from_slice(&udp_len.to_be_bytes());
         let hex: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let legacy = serde_json::json!({"mac":mac, "new_assoc":true, "vlan":5}).to_string();
+        route(&store, "POST", "/v1/agent/client", legacy.as_bytes(), false, Some("ap1"), None).await;
         let body = serde_json::json!([{"type":"dhcpv4","vlan":5,"frame":hex}]).to_string();
         let resp = route(&store, "POST", "/v1/agent/fingerprint", body.as_bytes(), false, Some("ap1"), None).await;
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&resp));
@@ -3708,6 +3817,36 @@ ap "a1" {
         assert_eq!(fp["vendor_class"], "android-dhcp");
         assert_eq!(fp["option55"], serde_json::json!([1, 3]));
         assert_eq!(store.get(&StateKey::UserField { client: mac.into(), field: "dhcpv4_start".into() }, now_ms()).is_some(), true);
+
+        // Even when delivered in one batch, use each frame's observation
+        // time, ignoring observations from before the association.
+        let store = StateStore::new("ctl");
+        let assoc = serde_json::json!({
+            "mac":mac, "vlan":5, "new_assoc":true, "assoc_mono_ms":5000, "sent_mono_ms":5300,
+        }).to_string();
+        route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        let other_ap = serde_json::json!({"type":"dhcpv4","vlan":5,"observed_mono_ms":5020,"frame":hex}).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", other_ap.as_bytes(), false, Some("ap2"), None).await;
+        f[11] ^= 1;
+        let other_client: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        f[14 + 20 + 8] = 2;
+        f[14 + 20 + 8 + 242] = 5;
+        f[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 0, 7]);
+        f[14 + 20..14 + 24].copy_from_slice(&[0, 67, 0, 68]);
+        let ack: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let batch = serde_json::json!([
+            {"type":"dhcpv4","vlan":5,"observed_mono_ms":4999,"frame":hex},
+            {"type":"dhcpv4","vlan":6,"observed_mono_ms":5020,"frame":hex},
+            {"type":"dhcpv4","vlan":5,"observed_mono_ms":5030,"frame":other_client},
+            {"type":"dhcpv4","vlan":5,"observed_mono_ms":5100,"frame":hex},
+            {"type":"dhcpv4","vlan":5,"observed_mono_ms":5133,"frame":ack},
+        ]).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", batch.as_bytes(), false, Some("ap1"), None).await;
+        let row = &crate::users::build_users(&store, now_ms())[0];
+        assert_eq!(row.dhcpv4_requests, Some(1));
+        assert_eq!(row.dhcpv4_start_delay_ms, Some(100));
+        assert_eq!(row.dhcpv4_handshake_ms, Some(33));
+        assert_eq!(row.ipv4_ms, Some(133));
 
         // Desired state carries the AP's effective mDNS whitelist for local breakout.
         store.set_local(

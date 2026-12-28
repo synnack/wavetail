@@ -601,7 +601,7 @@ fn dhcpv6_udp(frame: &[u8]) -> Option<(&[u8], u16, u16, [u8; 16])> {
     Some((&udp[8..], sport, dport, src))
 }
 
-fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
+pub(crate) fn udp_ports(frame: &[u8]) -> Option<(u16, u16)> {
     if frame.len() < 14 {
         return None;
     }
@@ -1191,8 +1191,9 @@ pub(crate) fn handle_tunnel_frame(
                         msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
                     crate::fingerprint::record_mac(&store, msg.client_mac);
                     crate::fingerprint::record_dhcpv4(&store, &mac_s, &msg);
-                    crate::users::record_first_ts(&store, &mac_s, "dhcpv4_start", now);
-                    crate::users::bump_counter_until(&store, &mac_s, "dhcpv4_requests", "dhcpv4_ack");
+                    if clean[6..12] == msg.client_mac {
+                        crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                    }
                     // Option 82 (RFC 3046): tag the request with the client's
                     // AP/band/SSID and BSSID so the DHCP server logs where
                     // the client sits.
@@ -1237,23 +1238,14 @@ pub(crate) fn handle_tunnel_frame(
                                 );
                                 let reply_store = shared.lock().unwrap().store.clone();
                                 if let Some(store) = reply_store {
-                                    match rmsg.msg_type {
-                                        Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
-                                        Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
-                                        Some(5) => {
-                                            crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
-                                            if rmsg.yiaddr != [0, 0, 0, 0] {
-                                                let ip = std::net::Ipv4Addr::new(
-                                                    rmsg.yiaddr[0], rmsg.yiaddr[1], rmsg.yiaddr[2], rmsg.yiaddr[3],
-                                                );
-                                                let expires = Some(now.saturating_add(3_600_000));
-                                                crate::bindings::record_client_addr(
-                                                    &store, &mac_s, "ipv4", &ip.to_string(), expires,
-                                                );
-                                                crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
-                                            }
-                                        }
-                                        _ => {}
+                                    if clean[6..12] == rmsg.client_mac {
+                                        crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &rmsg, now);
+                                    }
+                                    if rmsg.msg_type == Some(5) && rmsg.yiaddr != [0; 4] {
+                                        let ip = std::net::Ipv4Addr::from(rmsg.yiaddr);
+                                        crate::bindings::record_client_addr(
+                                            &store, &mac_s, "ipv4", &ip.to_string(), Some(now.saturating_add(3_600_000)),
+                                        );
                                     }
                                 }
                             }
@@ -1302,8 +1294,9 @@ pub(crate) fn handle_tunnel_frame(
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                         crate::fingerprint::record_mac(&store, mac);
                         crate::fingerprint::record_dhcpv6(&store, &mac_s, &msg);
-                        crate::users::record_first_ts(&store, &mac_s, "dhcpv6_start", now);
-                        crate::users::bump_counter_until(&store, &mac_s, "dhcpv6_requests", "dhcpv6_reply");
+                        if clean[6..12] == mac {
+                            crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
+                        }
                         // DHCPv6 analogue of option 82: Interface-ID (option
                         // 18) with the client's AP/band/SSID.
                         if let Some((circuit, _bssid)) = client_relay_info(&store, &mac_s, now) {
@@ -1370,18 +1363,11 @@ pub(crate) fn handle_tunnel_frame(
         crate::metrics::proxy_ra_received();
         persist_ra(shared, &entry);
     }
-    let icmp_type = icmpv6_type(&clean);
-    if clean.len() >= 12 && (icmp_type == Some(133) || icmp_type == Some(134)) {
+    if clean.len() >= 12 && icmpv6_type(&clean) == Some(133) {
         if let Some(store) = shared.lock().unwrap().store.clone() {
             let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]);
-            if icmp_type == Some(133) {
-                crate::users::record_first_ts(&store, &mac_s, "rs", now);
-                crate::users::bump_counter(&store, &mac_s, "rs_count");
-                if !rs_replies.is_empty() {
-                    crate::users::record_first_ts(&store, &mac_s, "ra", now);
-                }
-            }
+            crate::users::record_rs(&store, &mac_s, vlan, now, !rs_replies.is_empty());
         }
     }
     if let Some(reply) = ns_reply {
@@ -1466,23 +1452,12 @@ pub(crate) fn handle_wired_frame(
                             let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                 msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
                                 msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]);
-                            match msg.msg_type {
-                                Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
-                                Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
-                                Some(5) => {
-                                    crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
-                                    if msg.yiaddr != [0, 0, 0, 0] {
-                                        let ip = std::net::Ipv4Addr::new(
-                                            msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3],
-                                        );
-                                        let expires = Some(crate::now_ms().saturating_add(3_600_000));
-                                        crate::bindings::record_client_addr(
-                                            &store, &mac_s, "ipv4", &ip.to_string(), expires,
-                                        );
-                                        crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
-                                    }
-                                }
-                                _ => {}
+                            crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                            if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
+                                let ip = std::net::Ipv4Addr::from(msg.yiaddr);
+                                crate::bindings::record_client_addr(
+                                    &store, &mac_s, "ipv4", &ip.to_string(), Some(crate::now_ms().saturating_add(3_600_000)),
+                                );
                             }
                         }
                         let sh = shared.lock().unwrap();
@@ -1509,16 +1484,7 @@ pub(crate) fn handle_wired_frame(
                             if let Some(store) = shared.lock().unwrap().store.clone() {
                                 let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                                match msg.msg_type {
-                                    2 => crate::users::record_first_ts(&store, &mac_s, "dhcpv6_adv", now),
-                                    7 => {
-                                        crate::users::record_first_ts(&store, &mac_s, "dhcpv6_reply", now);
-                                        if msg.no_addrs_avail {
-                                            crate::users::record_first_ts(&store, &mac_s, "dhcpv6_nolease", now);
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
                             }
                             let sh = shared.lock().unwrap();
                             sh.send_to_client_iface(&p.iface, p.vlan, &reply);
@@ -1653,11 +1619,6 @@ fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
             for (client, vlan, frame) in due {
                 if let Some(iface) = sh.client_ifaces.get(&(vlan, client)) {
                     sh.send_to_client_iface(iface, vlan, &frame);
-                    if let Some(store) = &sh.store {
-                        let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                            client[0], client[1], client[2], client[3], client[4], client[5]);
-                        crate::users::record_first_ts(store, &mac_s, "ra", now);
-                    }
                 }
             }
         }
@@ -1683,23 +1644,12 @@ pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<P
                         msg.client_mac[0], msg.client_mac[1], msg.client_mac[2],
                         msg.client_mac[3], msg.client_mac[4], msg.client_mac[5]
                     );
-                    match msg.msg_type {
-                        Some(2) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_offer", now),
-                        Some(6) => crate::users::record_first_ts(&store, &mac_s, "dhcpv4_nak", now),
-                        Some(5) => {
-                            crate::users::record_first_ts(&store, &mac_s, "dhcpv4_ack", now);
-                            if msg.yiaddr != [0, 0, 0, 0] {
-                                let ip = std::net::Ipv4Addr::new(
-                                    msg.yiaddr[0], msg.yiaddr[1], msg.yiaddr[2], msg.yiaddr[3],
-                                );
-                                let expires = Some(now.saturating_add(3_600_000));
-                                crate::bindings::record_client_addr(
-                                    &store, &mac_s, "ipv4", &ip.to_string(), expires,
-                                );
-                                crate::users::record_first_ts(&store, &mac_s, "first_ipv4", now);
-                            }
-                        }
-                        _ => {}
+                    crate::users::record_dhcpv4_timing(&store, &mac_s, vlan, &msg, now);
+                    if msg.msg_type == Some(5) && msg.yiaddr != [0; 4] {
+                        let ip = std::net::Ipv4Addr::from(msg.yiaddr);
+                        crate::bindings::record_client_addr(
+                            &store, &mac_s, "ipv4", &ip.to_string(), Some(now.saturating_add(3_600_000)),
+                        );
                     }
                 }
                 if let Some(clean) = rewrite_dhcpv4_reply(&frame, mac) {

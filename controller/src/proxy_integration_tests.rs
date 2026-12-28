@@ -685,6 +685,7 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     assert_eq!(row.dhcpv4_done_delay_ms, Some(650));
     assert_eq!(row.dhcpv4_handshake_ms, Some(250));
     assert_eq!(row.ipv4.as_deref(), Some("10.0.100.50"));
+    assert_eq!(row.ipv4_ms, Some(650));
     assert_eq!(row.dhcpv6_start_ms, Some(base + 700));
     assert_eq!(row.dhcpv6_adv_ms, Some(base + 800));
     assert_eq!(row.dhcpv6_reply_ms, Some(base + 950));
@@ -693,6 +694,75 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     assert_eq!(row.dhcpv6_done_delay_ms, Some(950));
     assert_eq!(row.dhcpv6_handshake_ms, Some(250));
     assert!(row.trouble.contains(&"dhcpv4_retries".to_string()), "{:?}", row.trouble);
+
+    // Neither another exchange nor a repeated RS can change a completed
+    // phase, even inside the initial observation window.
+    sim.now = base + 1_100;
+    let _ = sim.client("tun100", 100, &rs_frame(mac, ll));
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x4343));
+    let _ = sim.router(100, &dhcpv4_frame(2, 6, mac, 0x4343));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.rs_count, Some(2));
+    assert_eq!(row.dhcpv4_requests, Some(3));
+    assert_eq!(row.dhcpv4_nak_ms, None);
+    assert_eq!(row.dhcpv4_handshake_ms, Some(250));
+
+    // The next association may reuse a lease or perform a fresh exchange.
+    // Previous completions must not freeze the counters or the new reply.
+    let roam = base + 2_000;
+    crate::users::record_association(&store, mac_s, "ap1", roam, None);
+    sim.now = roam + 10;
+    let mut renew = dhcpv4_frame(1, 3, mac, 0x4444);
+    renew[14 + 20 + 8 + 12..14 + 20 + 8 + 16].copy_from_slice(&[10, 0, 100, 50]);
+    let _ = sim.client("tun100", 100, &renew);
+    let mut renew_ack = dhcpv4_frame(2, 5, mac, 0x4444);
+    renew_ack[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 100, 50]);
+    let _ = sim.router(100, &renew_ack);
+    let _ = sim.client("tun100", 100,
+        &dhcpv6_frame(5, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547));
+    sim.now = roam + 50;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x4545));
+    let _ = sim.router(100, &renew_ack);
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.dhcpv4_start_delay_ms, Some(50));
+    assert_eq!(row.dhcpv4_requests, Some(1));
+    assert_eq!(row.dhcpv4_ack_ms, None);
+    assert_eq!(row.first_ipv4_ms, Some(base + 650));
+    assert_eq!(row.ipv4_ms, None);
+    assert_eq!(row.dhcpv6_start_ms, None);
+    sim.now = roam + 80;
+    let _ = sim.router(100, &dhcpv4_frame(2, 5, mac, 0x4545));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.dhcpv4_handshake_ms, Some(30));
+    assert_eq!(row.dhcpv4_done_delay_ms, Some(80));
+}
+
+#[test]
+fn late_first_observation_updates_addresses_but_not_join_timing() {
+    let store = Arc::new(StateStore::new("controller0"));
+    let client = "02:00:00:00:00:01";
+    let mac = mac_bytes(client);
+    set_client(&store, client, "ap1", 100);
+    let base = crate::now_ms();
+    crate::users::record_association(&store, client, "ap1", base, None);
+    let mut sim = Sim::new("controller0", &["controller0"], &[(100, "router0")], store.clone());
+    sim.now = base + 131_766;
+    let _ = sim.client("tun100", 100, &rs_frame(mac, client_ll(1)));
+    sim.now = base + 911_285;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x4242));
+    let _ = sim.router(100, &dhcpv4_frame(2, 2, mac, 0x4242));
+    sim.now += 99;
+    let mut ack = dhcpv4_frame(2, 5, mac, 0x4242);
+    ack[14 + 20 + 8 + 16..14 + 20 + 8 + 20].copy_from_slice(&[10, 0, 100, 50]);
+    let _ = sim.router(100, &ack);
+    for field in ["rs", "rs_count", "dhcpv4_start", "dhcpv4_requests", "dhcpv4_offer", "dhcpv4_ack"] {
+        assert_eq!(store.get(&StateKey::UserField { client: client.into(), field: field.into() }, sim.now),
+            None, "{field}");
+    }
+    let row = &crate::users::build_users(&store, crate::now_ms())[0];
+    assert_eq!(row.ipv4.as_deref(), Some("10.0.100.50"));
+    assert_eq!(row.dhcpv4_handshake_ms, None);
+    assert_eq!(row.ipv4_ms, None);
 }
 
 #[test]
@@ -805,6 +875,22 @@ fn client_dhcp_no_lease_is_flagged() {
     assert!(row.trouble.contains(&"dhcpv6_no_lease".to_string()), "{:?}", row.trouble);
     assert!(!row.trouble.contains(&"dhcpv4_timeout".to_string()), "{:?}", row.trouble);
     assert!(!row.trouble.contains(&"dhcpv6_timeout".to_string()), "{:?}", row.trouble);
+
+    // An INIT-REBOOT NAK can be followed by a successful fresh exchange.
+    // Preserve the initial failure and show that the client recovered.
+    sim.now = base + 500;
+    let _ = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x5252));
+    let _ = sim.router(100, &dhcpv4_frame(2, 5, mac, 0x5252));
+    let _ = sim.client("tun100", 100,
+        &dhcpv6_frame(3, mac, mac, ll, [0x33, 0x33, 0, 1, 0, 2], ff_all_dhcp, 546, 547));
+    let _ = sim.router(100,
+        &dhcpv6_frame(7, mac, router_mac, server_ll, [0x02, 0, 0, 0, 0, 0xc0], ctl_ll, 547, 546));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.dhcpv4_nak_ms, Some(base + 200));
+    assert_eq!(row.dhcpv6_nolease_ms, Some(base + 400));
+    assert_eq!(row.dhcpv4_done_delay_ms, Some(500));
+    assert_eq!(row.dhcpv6_done_delay_ms, Some(500));
+    assert!(!row.trouble.iter().any(|f| f.ends_with("_no_lease")));
 }
 
 #[test]

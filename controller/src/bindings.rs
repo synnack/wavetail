@@ -603,6 +603,8 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
             "BFD failover sticky stability/upstream health gating missing");
     assert!(src.contains("apply_controller_uplinks") && src.contains("controller_uplinks"),
             "AP must consume controller uplink health map from desired state");
+    assert!(src.contains("(wg && !strcmp(transport_cache[i].key, transport_cache[0].key))"),
+            "IPsec peers carry no per-controller key; dedup must ignore the '-' placeholder");
     assert!(src.contains("bfd_force_rebalance();\n\tpthread_mutex_unlock(&g_bfd_lock);\n\tif (teardown_first)"),
             "every tunnel reconcile must reapply BFD/uplink health to l2tun peer active bits");
     assert!(src.contains("IPV6_V6ONLY"), "dual-stack BFD v6 socket must be v6only");
@@ -660,7 +662,7 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(api.contains("eap_active || (fresh_tk && tk_age_ms < 1000)"),
             "new_assoc must not disturb an in-flight or just-completed EAP handshake");
     assert!(src.contains("\\\"new_assoc\\\":true"), "agent report must carry new_assoc flag");
-    assert!(src.contains("post_assoc(ifname, addr, true, true, false, false, 0)"),
+    assert!(src.contains("post_assoc(ifname, addr, true, true, false, false, 0, authorized_ms)"),
             "sta-authorized event must bypass the poll dedup");
     let api = include_str!("../src/api.rs");
     assert!(api.contains("new_assoc") && api.contains("invalidate_client_handshake"),
@@ -1172,8 +1174,13 @@ fn keyed_path_audit_hardening_present() {
     let cb_end = agent[cb..].find("\n}\n").map(|o| cb + o).unwrap_or(agent.len());
     let cb_body = &agent[cb..cb_end];
     assert!(cb_body.contains("sta_authorized_ubus(ifname, mac)") &&
-            cb_body.contains("post_assoc(ifname, mac, authorized, true, true, ft, akm)"),
+            cb_body.contains("post_assoc(ifname, mac, authorized, true, true, ft, akm, at_ms)"),
             "delayed keyed new_assoc must report hostapd authorized state");
+    assert!(agent.contains("g_pending_assoc[g_pending_assoc_n].at_ms = now_ms()") &&
+            agent.contains("assoc_ms = take_pending_assoc(ifname, mac)") &&
+            agent.contains("(void)take_pending_assoc(ifname, cmac)") &&
+            agent.contains("authorized && !new_assoc ? event_ms : 0"),
+            "fast authorization must carry the association time without a new M1");
     assert!(agent.contains("sta_auth_cb") &&
             agent.contains("ubus_invoke(g_ubus, id, \"get_clients\""),
             "agent must query hostapd get_clients for port-authorized state");
@@ -1608,10 +1615,9 @@ fn private_psk_agent_hostapd_and_controller_contract() {
         assert!(agent.contains(marker), "agent private PSK wiring missing: {marker}");
     }
     for marker in [
-        "queue_wifictl_auth",
+        "relay_wifictl_auth",
         "hostapd_auth_tx_ubus",
         "wifictl_auth_tx",
-        "auth_drain_timer",
         "/v1/agent/auth",
         "const char *effective_key = key;",
         "const char *uci_key = key;",
@@ -1621,6 +1627,8 @@ fn private_psk_agent_hostapd_and_controller_contract() {
     ] {
         assert!(agent.contains(marker), "agent controller-keyed PPSK marker missing: {marker}");
     }
+    assert!(!agent.contains("auth_drain_timer"),
+            "wifictl-auth relay must be event-driven, not timer-polled");
     let patch = include_str!("../../ap/hostapd/700-wifictl-controller-keyed.patch");
     for marker in [
         "wifictl_name", "psk_name", "used_pw", "PTK_valid", "sae_passwords",

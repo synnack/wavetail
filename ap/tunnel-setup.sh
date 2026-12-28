@@ -628,10 +628,9 @@ install_ipsec_certs() {
 
 ipsec_config() {
     local ctl secret src apts ctlts i=0 req
-    # IKE authenticates with the AP certificate against the CA in x509ca;
-    # only the controller pins the AP identity (its cert SAN), so no IDs
-    # are configured here. The `secret` field is a PSK-era leftover,
-    # always "-" now, and ignored.
+    # IKE authenticates both sides with certificates against the CA in
+    # x509ca; the controller pins the AP identity (its cert SAN), while the
+    # AP pins the controller cert CN supplied in the second peer field.
     install_ipsec_certs || return 1
     echo "connections {"
     while read -r ctl secret; do
@@ -656,6 +655,7 @@ ipsec_config() {
     }
     remote {
       auth = pubkey
+      id = CN=$secret
     }
     children {
       gre-$i {

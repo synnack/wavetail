@@ -41,13 +41,14 @@ printf -- 'KEY\n' > "$tmp/pki/ap.key"
 printf -- 'CA\n' > "$tmp/pki/ca.crt"
 export WIFICTL_PKI_DIR="$tmp/pki" WIFICTL_SWANCTL_DIR="$tmp/swan"
 ipsec_config > "$tmp/conf" <<EOF
-2001:db8::2 -
-192.0.2.2 -
+2001:db8::2 controller0.synnack.net
+192.0.2.2 controller1.synnack.net
 EOF
 grep -Fq 'local_ts = [2001:db8::1]/128[udp/4789]' "$tmp/conf"
 grep -Fq 'remote_ts = 192.0.2.2/32[47]' "$tmp/conf"
 # IKE authenticates by certificate: no PSKs anywhere in the render.
 grep -Fq 'auth = pubkey' "$tmp/conf"
+grep -Fq 'id = CN=controller1.synnack.net' "$tmp/conf"
 grep -Fq 'certs = ap.crt' "$tmp/conf"
 if grep -Fq 'auth = psk' "$tmp/conf"; then exit 1; fi
 if grep -Eq 'secret|id-1' "$tmp/conf"; then exit 1; fi

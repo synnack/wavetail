@@ -240,7 +240,7 @@ fn render_ipsec_config(peers: &[transport::Peer]) -> Result<String, String> {
     }}
     remote {{
       auth = pubkey
-      id = {name}
+      id = CN={name}
     }}
     children {{
 "));
@@ -1453,7 +1453,7 @@ mod tests {
         // no PSK exists anywhere in the config.
         assert!(cfg.contains("auth = pubkey"), "{cfg}");
         assert!(cfg.contains("certs = controller.crt"), "{cfg}");
-        assert!(cfg.contains("id = ap1"), "{cfg}");
+        assert!(cfg.contains("id = CN=ap1"), "{cfg}");
         assert!(!cfg.contains("auth = psk"), "{cfg}");
         assert!(!cfg.contains("secret"), "{cfg}");
         assert!(!cfg.contains("%any"));

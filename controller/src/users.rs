@@ -17,18 +17,21 @@ use std::collections::HashMap;
 /// withdrawn entirely — the client table only ever shows active clients.
 pub const ACTIVE_WINDOW_MS: u64 = crate::CLIENT_STALE_MS;
 
-/// Lifetime of per-session diagnostic timing/counter fields. Active clients
-/// refresh `last_seen`, and `expire_stale_clients` withdraws the whole client
-/// after 15 minutes of silence; 24h keeps timings visible for long sessions.
+/// Match the no-IP grace period. Keep slow joins visible, but never fill an
+/// empty milestone with traffic minutes into an established session.
+pub const CONNECT_WINDOW_MS: u64 = 30_000;
+
+/// Lifetime of counters that span multiple associations.
 const TIMING_TTL_MS: u64 = 24 * 3600 * 1000;
 
 /// Diagnostic fields reset on a fresh association. Kept as a list so the
 /// proxy, API and EAP paths agree on what belongs to one session.
 pub const SESSION_TIMING_FIELDS: &[&str] = &[
-    "assoc_at",
+    "assoc_at", "assoc_clock", "authorized_at_ms",
+    "dhcpv4_xid", "dhcpv6_xid",
     "dhcpv4_start", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_nak", "dhcpv4_requests",
     "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease", "dhcpv6_requests",
-    "rs", "ra", "rs_count",
+    "rs", "ra", "rs_count", "local_rs",
     "eap_auth_at", "auth_method", "auth_at_ms",
     "first_ipv4", "first_ipv6",
     // Set by kick/reauth/blacklist so the client leaves the active user table
@@ -36,29 +39,252 @@ pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "session_reset",
 ];
 
-/// Markers of a *complete* handshake per phase. On re-association a
-/// completed handshake is kept as "the last full handshake" (roams redo
-/// auth/DHCP-observe but not necessarily a fresh exchange), while a pending
-/// one (start without terminal marker) is discarded — it never described a
-/// real exchange.
-const HANDSHAKE_DONE_FIELDS: &[(&str, &str)] = &[
-    ("dhcpv4_start", "dhcpv4_ack"),
-    ("dhcpv6_start", "dhcpv6_reply"),
-    ("rs", "ra"),
-    ("eap_auth_at", "auth_at_ms"),
-];
+fn key(mac: &str, field: &str) -> StateKey {
+    StateKey::UserField { client: mac.into(), field: field.into() }
+}
 
-/// Record the first timestamp for a per-session event. Existing values win so
-/// retransmissions cannot move the start/complete markers.
-pub(crate) fn record_first_ts(store: &StateStore, mac: &str, field: &str, at_ms: u64) {
-    let now = crate::now_ms();
-    let key = StateKey::UserField { client: mac.to_string(), field: field.to_string() };
-    if store.get(&key, now).is_none() {
-        store.set_local(
-            key,
-            serde_json::json!(at_ms),
-            Some(now.saturating_add(TIMING_TTL_MS)),
-        );
+/// The AP timestamps ubus events and local-breakout packets on the same
+/// monotonic clock. Map that clock to controller time once per association.
+/// Never use an AP clock reading as an epoch, TTL or authorization decision.
+pub(crate) fn ap_event_time(
+    store: &StateStore, mac: &str, ap: &str, observed_ms: u64, now: u64,
+) -> Option<u64> {
+    let clock = store.get(&key(mac, "assoc_clock"), now)?;
+    let assoc = store.get(&key(mac, "assoc_at"), now)?.as_u64()?;
+    if clock["ap"].as_str()? != ap || clock["at_ms"] != assoc {
+        return None;
+    }
+    let elapsed = observed_ms.checked_sub(clock["mono_ms"].as_u64()?)?;
+    let at = assoc.checked_add(elapsed)?;
+    // The association POST can have a longer transit time than a later
+    // report. Keep the AP delta intact across small transport variations.
+    (elapsed <= CONNECT_WINDOW_MS && at <= now.saturating_add(1000)).then_some(at)
+}
+
+pub(crate) fn record_association(
+    store: &StateStore, mac: &str, ap: &str, now: u64, clock: Option<(u64, u64)>,
+) {
+    let previous = store.get(&key(mac, "assoc_at"), now).and_then(|v| v.as_u64());
+    let at = if let Some((observed, sent)) = clock {
+        let Some(age) = sent.checked_sub(observed).filter(|v| *v <= CONNECT_WINDOW_MS) else {
+            return;
+        };
+        let Some(at) = now.checked_sub(age) else { return };
+        if let Some(prev) = previous {
+            if at < prev {
+                return;
+            }
+            // A smaller uptime can be legitimate after a reboot since
+            // the previous association. Otherwise reject reordered posts.
+            if let Some(old) = store.get(&key(mac, "assoc_clock"), now) {
+                if old["ap"] == ap && old["mono_ms"].as_u64().is_some_and(|t| {
+                    observed == t || (observed < t && sent > now.saturating_sub(prev))
+                }) {
+                    return;
+                }
+            }
+        }
+        at
+    } else {
+        now
+    };
+    if store.get(&key(mac, "session_reset"), now).and_then(|v| v.as_u64()).is_some_and(|t| at < t) {
+        return;
+    }
+    reset_session_telemetry(store, mac, at);
+    // Keep the anchor as long as the client is active. A poll an hour later
+    // must not start a new timeline when the ordinary client fields expire.
+    store.set_local(key(mac, "assoc_at"), serde_json::json!(at), None);
+    if let Some((observed, _)) = clock {
+        store.set_local(key(mac, "assoc_clock"), serde_json::json!({
+            "ap": ap, "mono_ms": observed, "at_ms": at,
+        }), None);
+    }
+    // FT and controller-keyed exchanges may finish before the delayed
+    // association report, while the previous join's timestamps are frozen.
+    if let Some(auth) = store.get(&key(mac, "pending_auth"), now) {
+        if auth["ap"] == ap {
+            if let Some(t) = auth["at_ms"].as_u64().filter(|&t| t >= at && t <= now) {
+                record_first_ts(store, mac, "auth_at_ms", t);
+                store.set_local(key(mac, "auth_method"), auth["method"].clone(), Some(now.saturating_add(TIMING_TTL_MS)));
+            }
+        }
+    }
+}
+
+pub(crate) fn record_auth(store: &StateStore, mac: &str, ap: &str, method: &str, at: u64) {
+    // The current method is also used by the AP's authorize action. Only
+    // the diagnostic timestamp freezes when the port has opened.
+    store.set_local(key(mac, "auth_method"), serde_json::json!(method), Some(at.saturating_add(TIMING_TTL_MS)));
+    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+        if timing.assoc != 0 && timing.current("authorized_at_ms").is_none_or(|t| at <= t)
+            && store.get(&key(mac, "assoc_clock"), at).is_none_or(|v| v["ap"] == ap)
+        {
+            timing.first("auth_at_ms");
+        }
+    }
+    // Keep at most one early completion, only for the reporting delay.
+    store.set_local(key(mac, "pending_auth"), serde_json::json!({
+        "ap": ap, "method": method, "at_ms": at,
+    }), Some(at.saturating_add(CONNECT_WINDOW_MS)));
+}
+
+/// Packets and key events can race the delayed association notification.
+/// Provisional observations are retained only if they belong to the join
+/// when its timestamp arrives. No association is inferred from traffic.
+struct ConnectTiming<'a> {
+    store: &'a StateStore,
+    mac: &'a str,
+    assoc: u64,
+    at: u64,
+}
+
+impl<'a> ConnectTiming<'a> {
+    fn new(store: &'a StateStore, mac: &'a str, at: u64) -> Option<Self> {
+        let assoc = store.get(&key(mac, "assoc_at"), crate::now_ms()).and_then(|v| v.as_u64());
+        if let Some(start) = assoc {
+            if at.checked_sub(start)? > CONNECT_WINDOW_MS {
+                return None;
+            }
+        }
+        Some(Self { store, mac, assoc: assoc.unwrap_or(0), at })
+    }
+
+    fn value(&self, field: &str) -> Option<u64> {
+        self.store.get(&key(self.mac, field), crate::now_ms())?.as_u64()
+    }
+
+    fn packet(store: &'a StateStore, mac: &'a str, vlan: u16, at: u64) -> Option<Self> {
+        let timing = Self::new(store, mac, at)?;
+        // A tunnel packet can precede the association report. Where an
+        // assigned VLAN is known, ignore copies from other networks.
+        if timing.value("vlan").is_some_and(|v| v != 0 && v != u64::from(vlan)) {
+            return None;
+        }
+        Some(timing)
+    }
+
+    fn current(&self, field: &str) -> Option<u64> {
+        self.value(field).filter(|&t| t >= self.assoc)
+    }
+
+    fn set(&self, field: &str, value: u64) {
+        // expire_stale_clients withdraws these with the association.
+        let expires = (self.assoc == 0).then(|| self.at.saturating_add(CONNECT_WINDOW_MS));
+        self.store.set_local(key(self.mac, field), serde_json::json!(value), expires);
+    }
+
+    fn first(&self, field: &str) {
+        if self.current(field).is_none() {
+            self.set(field, self.at);
+        }
+    }
+
+    fn request(&self, start: &str, count: &str) {
+        self.first(start);
+        self.set(count, self.value(count).unwrap_or(0).saturating_add(1));
+    }
+
+    /// Return true only on the first successful, matching ACK or Reply.
+    fn dhcp(&self, v6: bool, xid: u32, kind: u8, no_addrs: bool) -> bool {
+        let (start, count, transaction, offer, done, failed) = if v6 {
+            ("dhcpv6_start", "dhcpv6_requests", "dhcpv6_xid", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease")
+        } else {
+            ("dhcpv4_start", "dhcpv4_requests", "dhcpv4_xid", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_nak")
+        };
+        if self.current(done).is_some() {
+            return false;
+        }
+        let xid = u64::from(xid);
+        if matches!(kind, 1 | 3) || (v6 && matches!(kind, 4 | 11)) {
+            self.request(start, count);
+            // DHCPv6 Request can have a different ID from Solicit.
+            if self.value(transaction) != Some(xid) {
+                self.set(transaction, xid);
+            }
+        } else if self.current(start).is_some_and(|t| t <= self.at)
+            && self.value(transaction) == Some(xid)
+        {
+            match (v6, kind) {
+                (_, 2) => self.first(offer),
+                (false, 6) => self.first(failed),
+                (true, 7) if no_addrs => self.first(failed),
+                (false, 5) | (true, 7) => {
+                    self.first(done);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn record_dhcpv4_timing(
+    store: &StateStore, mac: &str, vlan: u16, msg: &crate::ha::DhcpV4Message, at: u64,
+) {
+    let Some(kind) = msg.msg_type else { return };
+    // DISCOVER or INIT-REBOOT/SELECTING REQUEST; renew/rebind have ciaddr.
+    if !matches!((msg.op, kind), (1, 1 | 3) | (2, 2 | 5 | 6))
+        || (msg.op == 1 && msg.ciaddr != [0; 4])
+    {
+        return;
+    }
+    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+        if timing.dhcp(false, msg.xid, kind, false) && msg.yiaddr != [0; 4] {
+            record_first_addr(store, mac, "first_ipv4", at);
+        }
+    }
+}
+
+pub(crate) fn record_dhcpv6_timing(
+    store: &StateStore, mac: &str, vlan: u16, msg: &crate::ha::DhcpV6Message, at: u64,
+) {
+    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+        let [a, b, c] = msg.xid;
+        timing.dhcp(true, u32::from_be_bytes([0, a, b, c]), msg.msg_type, msg.no_addrs_avail);
+    }
+}
+
+pub(crate) fn record_rs(store: &StateStore, mac: &str, vlan: u16, at: u64, answered: bool) {
+    if let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) {
+        if timing.current("ra").is_none() {
+            timing.request("rs", "rs_count");
+            if answered {
+                timing.first("ra");
+            }
+        }
+    }
+}
+
+/// Local breakout observes the request and a directed response separately.
+/// The upstream router may answer by multicast, which cannot be attributed
+/// to an individual station and must not imply a timeout.
+pub(crate) fn record_local_nd(store: &StateStore, mac: &str, vlan: u16, at: u64, reply: bool) {
+    let Some(timing) = ConnectTiming::packet(store, mac, vlan, at) else { return };
+    if timing.current("ra").is_some() {
+        return;
+    }
+    if !reply {
+        timing.first("local_rs");
+        timing.request("rs", "rs_count");
+    } else if timing.current("local_rs").is_some_and(|t| t <= at) {
+        timing.first("ra");
+    }
+}
+
+/// A retained address belongs to the network session, even across a roam.
+pub(crate) fn record_first_addr(store: &StateStore, mac: &str, field: &str, at: u64) {
+    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+        if timing.value(field).is_none() {
+            timing.set(field, at);
+        }
+    }
+}
+
+pub(crate) fn record_first_ts(store: &StateStore, mac: &str, field: &str, at: u64) {
+    if let Some(timing) = ConnectTiming::new(store, mac, at) {
+        timing.first(field);
     }
 }
 
@@ -74,75 +300,33 @@ pub(crate) fn bump_counter(store: &StateStore, mac: &str, field: &str) {
     );
 }
 
-/// Increment a retry counter only until `done_field` is recorded, so later
-/// renewals/rebinds in a long-lived session do not look like handshake retries.
-pub(crate) fn bump_counter_until(store: &StateStore, mac: &str, field: &str, done_field: &str) {
+/// Preserve first addresses and completed phases as history across roams.
+/// Events observed during the AP reporting delay belong to the new join.
+pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64) {
     let now = crate::now_ms();
-    if store
-        .get(&StateKey::UserField { client: mac.to_string(), field: done_field.to_string() }, now)
-        .is_some()
-    {
-        return;
-    }
-    bump_counter(store, mac, field);
-}
-
-/// Re-association telemetry carry-over. A client can roam (new association)
-/// without dropping its DHCP lease or re-running RS, so timings are not
-/// simply cleared:
-///
-/// - `first_ipv4`/`first_ipv6` belong to the network session and always
-///   survive — they record when the client got its address, whatever AP it
-///   was on.
-/// - a *complete* handshake phase (start marker with its terminal marker:
-///   ack/reply/ra/auth) is kept as the last full handshake for that phase —
-///   the client genuinely completed it, just possibly before this assoc.
-/// - a *pending* phase (start without terminal marker, or a bare nak /
-///   no-lease marker, or a retry counter mid-flight) describes an exchange
-///   that never finished and is discarded, along with the assoc-anchored
-///   counters that would otherwise double-count.
-///
-/// The association timestamp itself is written by the caller after this.
-pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, now: u64) {
-    let keep: Vec<&str> = HANDSHAKE_DONE_FIELDS
-        .iter()
-        .filter_map(|(start, done)| {
-            let has_start = store
-                .get(&StateKey::UserField { client: mac.into(), field: (*start).into() }, now)
-                .is_some();
-            let has_done = store
-                .get(&StateKey::UserField { client: mac.into(), field: (*done).into() }, now)
-                .is_some();
-            (has_start && has_done).then_some(*done)
-        })
-        .chain(["first_ipv4", "first_ipv6"].iter().copied())
-        .collect();
-    for field in SESSION_TIMING_FIELDS {
-        if *field == "assoc_at" || keep.contains(&field) {
-            continue;
+    let current = |field| store.get(&key(mac, field), now).and_then(|v| v.as_u64())
+        .is_some_and(|t| t >= assoc);
+    let provisional = store.get(&key(mac, "assoc_at"), now).is_none();
+    for &field in SESSION_TIMING_FIELDS {
+        let keep = match field {
+            "assoc_at" => continue,
+            "assoc_clock" | "session_reset" => false,
+            "first_ipv4" | "first_ipv6" | "dhcpv4_ack" | "dhcpv6_reply" | "ra" | "auth_at_ms" => {
+                !provisional || current(field)
+            }
+            "dhcpv4_requests" | "dhcpv4_xid" => current("dhcpv4_start"),
+            "dhcpv6_requests" | "dhcpv6_xid" => current("dhcpv6_start"),
+            "rs_count" => current("rs"),
+            "auth_method" => current("auth_at_ms"),
+            _ => current(field),
+        };
+        if !keep {
+            store.set_local(key(mac, field), serde_json::Value::Null, Some(assoc.min(now)));
+        } else if provisional && !matches!(field, "auth_method" | "eap_auth_at") {
+            if let Some(value) = store.get(&key(mac, field), now) {
+                store.set_local(key(mac, field), value, None);
+            }
         }
-        store.set_local(
-            StateKey::UserField { client: mac.to_string(), field: (*field).to_string() },
-            serde_json::Value::Null,
-            Some(now),
-        );
-    }
-    // Reopen the kept phases so a renewed exchange can move the markers:
-    // clear only the *start* marker of a kept phase, leaving the terminal
-    // marker in place would freeze the pair. Instead we snapshot nothing and
-    // let the next DHCPINIT/RS overwrite via record_first_ts — which only
-    // writes when absent. So explicitly null the start markers of kept
-    // phases now; if the client re-runs the exchange the pair updates, and
-    // if it does not, the terminal marker still says "completed at".
-    for (start, _) in HANDSHAKE_DONE_FIELDS {
-        if !keep.contains(start) {
-            continue;
-        }
-        store.set_local(
-            StateKey::UserField { client: mac.to_string(), field: (*start).to_string() },
-            serde_json::Value::Null,
-            Some(now),
-        );
     }
 }
 
@@ -175,6 +359,8 @@ pub struct UserRow {
     pub last_seen_ms: Option<u64>,
     pub auth_method: Option<String>,
     pub auth_at_ms: Option<u64>,
+    /// Actual hostapd port transition, distinct from controller key verification.
+    pub authorized_at_ms: Option<u64>,
     pub auth_latency_ms: Option<u64>,
     pub last_disconnect_ms: Option<u64>,
     pub last_disconnect_reason: Option<u64>,
@@ -323,8 +509,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let tk_ssid = tk_obj.and_then(|v| v.get("ssid")).and_then(|v| v.as_str()).map(String::from);
         let ssid = tk_ssid.clone().or_else(|| str_field("ssid"));
         let suite = tk_obj.and_then(|v| v.get("suite")).and_then(|v| v.as_str()).map(String::from);
-        let assoc_ms = num_field("assoc_at")
-            .or_else(|| tk_obj.and_then(|v| v.get("at_ms")).and_then(|v| v.as_u64()));
+        // A key timestamp can be a rekey or an invalidation tombstone.
+        let assoc_ms = num_field("assoc_at");
         let radius = f.get("radius_session");
         let identity = f.get("identity");
         let user = identity
@@ -372,47 +558,39 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         }
         let first_ipv4_ms = num_field("first_ipv4");
         let first_ipv6_ms = num_field("first_ipv6");
-        let ipv4_ms = match (assoc_ms, first_ipv4_ms) {
-            (Some(a), Some(t)) if t >= a => Some(t - a),
-            _ => None,
+        let delay = |start: Option<u64>, end: Option<u64>| {
+            end?.checked_sub(start?).filter(|&d| d <= CONNECT_WINDOW_MS)
         };
-        let ipv6_ms = match (assoc_ms, first_ipv6_ms) {
-            (Some(a), Some(t)) if t >= a => Some(t - a),
-            _ => None,
-        };
-        let delay = |start: Option<u64>, end: Option<u64>| match (start, end) {
-            (Some(s), Some(e)) if e >= s => Some(e - s),
-            _ => None,
-        };
+        let ipv4_ms = delay(assoc_ms, first_ipv4_ms);
+        let ipv6_ms = delay(assoc_ms, first_ipv6_ms);
         let auth_failures = num_field("auth_failures");
-        let auth_at_ms = num_field("auth_at_ms");
-        // A completed handshake may predate the current association (kept
-        // across roams as the last full exchange). In that case the marker
-        // is its own anchor, so delays describe the exchange instead of a
-        // nonsense assoc-to-marker gap.
-        let anchored = |t: Option<u64>| -> Option<u64> {
-            match (t, assoc_ms) {
-                (Some(t), Some(a)) if t < a => Some(t),
-                (t, _) => t,
-            }
+        // Apply the same rules to legacy and peer state. Keep a previous
+        // completion as history until the new association starts that phase;
+        // it must never satisfy or suppress a new request.
+        let current = |field| num_field(field).filter(|&t| delay(assoc_ms, Some(t)).is_some());
+        let response = |start: Option<u64>, field| {
+            num_field(field).filter(|&t| match (assoc_ms, start) {
+                (Some(a), None) => t < a,
+                (Some(a), Some(s)) => t >= s && t - a <= CONNECT_WINDOW_MS,
+                _ => false,
+            })
         };
-        let dhcpv4_start_ms = anchored(num_field("dhcpv4_start"));
-        let dhcpv4_offer_ms = anchored(num_field("dhcpv4_offer"));
-        let dhcpv4_ack_ms = anchored(num_field("dhcpv4_ack"));
-        let dhcpv4_nak_ms = anchored(num_field("dhcpv4_nak"));
-        let dhcpv6_start_ms = anchored(num_field("dhcpv6_start"));
-        let dhcpv6_adv_ms = anchored(num_field("dhcpv6_adv"));
-        let dhcpv6_reply_ms = anchored(num_field("dhcpv6_reply"));
-        let dhcpv6_nolease_ms = anchored(num_field("dhcpv6_nolease"));
-        let rs_ms = anchored(num_field("rs"));
-        let ra_ms = anchored(num_field("ra"));
-        let auth_at_ms = anchored(auth_at_ms);
-        // Retry counters of completed handshakes were cleared at reset; the
-        // remaining counters describe the current assoc and stay assoc-based.
-        let dhcpv4_requests = num_field("dhcpv4_requests");
-        let dhcpv6_requests = num_field("dhcpv6_requests");
-        let rs_count = num_field("rs_count");
-        let auth_latency_ms = delay(assoc_ms, auth_at_ms);
+        let dhcpv4_start_ms = current("dhcpv4_start");
+        let dhcpv4_offer_ms = dhcpv4_start_ms.and(response(dhcpv4_start_ms, "dhcpv4_offer"));
+        let dhcpv4_ack_ms = response(dhcpv4_start_ms, "dhcpv4_ack");
+        let dhcpv4_nak_ms = dhcpv4_start_ms.and(response(dhcpv4_start_ms, "dhcpv4_nak"));
+        let dhcpv6_start_ms = current("dhcpv6_start");
+        let dhcpv6_adv_ms = dhcpv6_start_ms.and(response(dhcpv6_start_ms, "dhcpv6_adv"));
+        let dhcpv6_reply_ms = response(dhcpv6_start_ms, "dhcpv6_reply");
+        let dhcpv6_nolease_ms = dhcpv6_start_ms.and(response(dhcpv6_start_ms, "dhcpv6_nolease"));
+        let rs_ms = current("rs");
+        let ra_ms = response(rs_ms, "ra");
+        let auth_at_ms = current("auth_at_ms");
+        let authorized_at_ms = current("authorized_at_ms");
+        let dhcpv4_requests = dhcpv4_start_ms.and(num_field("dhcpv4_requests"));
+        let dhcpv6_requests = dhcpv6_start_ms.and(num_field("dhcpv6_requests"));
+        let rs_count = rs_ms.and(num_field("rs_count"));
+        let auth_latency_ms = delay(assoc_ms, auth_at_ms.or(authorized_at_ms));
         let last_disconnect = f.get("last_disconnect");
         let last_disconnect_ms = last_disconnect
             .and_then(|v| v.get("at_ms"))
@@ -435,10 +613,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         if rs_count.unwrap_or(0) > 2 {
             trouble.push("rs_retries".to_string());
         }
-        if dhcpv4_nak_ms.is_some() {
+        if dhcpv4_nak_ms.is_some() && dhcpv4_ack_ms.is_none() {
             trouble.push("dhcpv4_no_lease".to_string());
         }
-        if dhcpv6_nolease_ms.is_some() {
+        if dhcpv6_nolease_ms.is_some() && dhcpv6_reply_ms.is_none() {
             trouble.push("dhcpv6_no_lease".to_string());
         }
         if let Some(start) = dhcpv4_start_ms {
@@ -450,12 +628,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             }
         }
         if let Some(start) = dhcpv6_start_ms {
-            if dhcpv6_reply_ms.is_none() && at_ms.saturating_sub(start) > 10_000 {
+            if dhcpv6_reply_ms.is_none() && dhcpv6_nolease_ms.is_none() && at_ms.saturating_sub(start) > 10_000 {
                 trouble.push("dhcpv6_timeout".to_string());
             }
         }
         if let Some(start) = rs_ms {
-            if ra_ms.is_none() && at_ms.saturating_sub(start) > 5_000 {
+            if ra_ms.is_none() && current("local_rs").is_none() && at_ms.saturating_sub(start) > 5_000 {
                 trouble.push("rs_timeout".to_string());
             }
         }
@@ -464,7 +642,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                 && f.get("ipv6").is_none()
                 && dhcpv4_start_ms.is_none()
                 && dhcpv6_start_ms.is_none()
-                && at_ms.saturating_sub(assoc) > 30_000
+                && at_ms.saturating_sub(assoc) > CONNECT_WINDOW_MS
             {
                 trouble.push("no_ip".to_string());
             }
@@ -473,7 +651,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             trouble.push("slow_auth".to_string());
         }
         if let Some(assoc) = assoc_ms {
-            if auth_at_ms.is_none()
+            if auth_latency_ms.is_none()
                 && splitmac_profile
                 && !open_profile
                 && tk_hex.is_none()
@@ -529,6 +707,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             last_seen_ms: num_field("last_seen"),
             auth_method: str_field("auth_method"),
             auth_at_ms,
+            authorized_at_ms,
             auth_latency_ms,
             last_disconnect_ms,
             last_disconnect_reason,
@@ -1316,6 +1495,60 @@ mod tests {
     }
 
     #[test]
+    fn timing_promotes_only_recent_observations_from_the_join() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:77";
+        let now = crate::now_ms();
+        let assoc = now - 300;
+        put(&store, mac, "ap", json!("ap1"));
+        record_rs(&store, mac, 100, assoc + 70, true);
+        record_first_addr(&store, mac, "first_ipv6", assoc + 120);
+        assert_eq!(getf(&store, mac, "rs", now + CONNECT_WINDOW_MS), None);
+        assert_eq!(build_users(&store, now)[0].rs_ms, None);
+        record_association(&store, mac, "ap1", now, Some((4_000, 4_300)));
+        let row = &build_users(&store, now)[0];
+        assert_eq!(row.assoc_ms, Some(assoc));
+        assert_eq!(row.rs_delay_ms, Some(70));
+        assert_eq!(row.rs_count, Some(1));
+        assert_eq!(row.ipv6_ms, Some(120));
+        assert_eq!(getf(&store, mac, "rs", now + CONNECT_WINDOW_MS), Some(json!(assoc + 70)));
+        // FT key reports may precede the association report on the target AP.
+        let roam = now + 60_000;
+        record_auth(&store, mac, "ap2", "11r", roam + 14);
+        record_association(&store, mac, "ap2", roam + 300, Some((7_000, 7_300)));
+        let row = &build_users(&store, roam + 300)[0];
+        assert_eq!(row.assoc_ms, Some(roam));
+        assert_eq!(row.auth_latency_ms, Some(14));
+        assert_eq!(row.auth_method.as_deref(), Some("11r"));
+        assert_eq!(row.ra_delay_ms, None);
+        assert_eq!(row.ipv6_ms, None);
+        record_auth(&store, mac, "ap1", "4wh", roam + 420);
+        record_association(&store, mac, "ap2", roam + 600, Some((7_350, 7_600)));
+        assert_eq!(build_users(&store, roam + 600)[0].auth_latency_ms, None);
+    }
+
+    #[test]
+    fn timing_rejects_replayed_or_malformed_clocks_and_keeps_withdrawals() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:77";
+        let now = crate::now_ms();
+        record_association(&store, mac, "ap1", now, Some((7_000, 7_300)));
+        mark_client_withdrawn(&store, mac, now + 20);
+        for clock in [(7_000, 7_020), (6_000, 6_020), (7_200, 7_190), (0, u64::MAX), (7_100, 7_400)] {
+            record_association(&store, mac, "ap1", now + 100, Some(clock));
+            assert_eq!(getf(&store, mac, "assoc_at", now), Some(json!(now - 300)));
+            assert_eq!(getf(&store, mac, "session_reset", now), Some(json!(now + 20)));
+        }
+        assert_eq!(ap_event_time(&store, mac, "ap1", 6_999, now), None);
+        assert_eq!(ap_event_time(&store, mac, "ap1", u64::MAX, now), None);
+        assert_eq!(ap_event_time(&store, mac, "ap2", 7_050, now), None);
+        // A rebooted AP has lower uptime than the elapsed wall time.
+        record_association(&store, mac, "ap1", now + 60_000, Some((2_000, 2_250)));
+        assert_eq!(getf(&store, mac, "assoc_at", now + 60_000), Some(json!(now + 59_750)));
+        assert_eq!(getf(&store, mac, "session_reset", now + 60_000), None);
+    }
+
+    #[test]
     fn reassoc_keeps_completed_handshakes_and_first_addrs() {
         let store = StateStore::new("controller0");
         let mac = "02:00:00:00:00:77";
@@ -1350,8 +1583,8 @@ mod tests {
         assert_eq!(getf(&store, mac, "dhcpv6_start", t1), None);
         assert_eq!(getf(&store, mac, "dhcpv6_requests", t1), None);
         // A fresh DHCPv4 exchange after the roam replaces the kept pair.
-        putf(&store, mac, "dhcpv4_start", json!(t1 + 5), t1);
-        putf(&store, mac, "dhcpv4_ack", json!(t1 + 125), t1);
+        record_first_ts(&store, mac, "dhcpv4_start", t1 + 5);
+        record_first_ts(&store, mac, "dhcpv4_ack", t1 + 125);
         let now2 = crate::now_ms();
         assert_eq!(getf(&store, mac, "dhcpv4_start", now2), Some(json!(t1 + 5)));
         assert_eq!(getf(&store, mac, "dhcpv4_ack", now2), Some(json!(t1 + 125)));
@@ -1369,10 +1602,11 @@ mod tests {
         putf(&store, mac, "ipv4", json!("10.0.100.9"), now);
         let rows = build_users(&store, now);
         let row = rows.iter().find(|r| r.mac == mac).unwrap();
-        // Anchored to the marker itself: the exchange took 0ms (start==ack
-        // anchor), not a nonsense 20ms-into-the-future gap.
+        // History only, never a duration for the new association.
         assert_eq!(row.dhcpv4_ack_ms, Some(now - 30_000));
         assert_eq!(row.dhcpv4_start_ms, None);
+        assert_eq!(row.dhcpv4_done_delay_ms, None);
+        assert_eq!(row.dhcpv4_handshake_ms, None);
     }
 
     #[test]
@@ -1436,6 +1670,7 @@ mod tests {
         put(&store, mac, "ap", json!("ap1"));
         put(&store, mac, "owner", json!("controller0"));
         put(&store, mac, "ipv4", json!("10.0.100.10"));
+        put(&store, mac, "assoc_at", json!(1_000u64));
         put(&store, mac, "first_ipv4", json!(1_250u64));
         put(&store, mac, "first_ipv6", json!(1_600u64));
         put(&store, mac, "last_seen", json!(2_000u64));

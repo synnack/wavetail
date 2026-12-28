@@ -80,7 +80,7 @@ static void ondemand_pmksa_forget(const char *iface, const char *mac);
 static void queue_beacon_obs(const char *iface, const char *client,
 			     const char *bssid, int rcpi, int rsni);
 static void post_disconnect(const char *ifname, const char *mac, unsigned reason);
-static void queue_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex);
+static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex);
 static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
@@ -801,7 +801,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		const char *frame_hex = tb[EV_FRAME] ? blobmsg_get_string(tb[EV_FRAME]) : NULL;
 		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
 		if (ifname && addr && frame_hex && !strcmp(method, "wifictl-auth")) {
-			queue_wifictl_auth(ifname, addr, frame_hex);
+			relay_wifictl_auth(ifname, addr, frame_hex);
 			return 0;
 		}
 		if (ifname && addr) {
@@ -3044,7 +3044,14 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 			free(body);
 			if (!reply) goto out;
 			const char *ip = json_get_string(reply, "endpoint");
-			const char *key = json_get_string(reply, wg ? "public_key" : "psk");
+			/* IKE authenticates by certificate: the ipsec reply carries the
+			 * controller cert CN to pin as the remote IKE identity. */
+			const char *key = wg ? json_get_string(reply, "public_key")
+					    : json_get_string(reply, "id");
+			if (!wg && (!key || !*key || strlen(key) > 63)) {
+				json_object_put(reply);
+				goto out;
+			}
 			if (!transport_peer_valid(ip, key, wg) ||
 			    !transport_peer_matches(g_cfg.controllers[i], ip)) {
 				json_object_put(reply);
@@ -3057,7 +3064,7 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 		/* Preserve established peer slots across a missed HTTPS poll. */
 		if (!transport_cache[i].ip[0]) continue;
 		if (i && (!strcmp(transport_cache[i].ip, transport_cache[0].ip) ||
-			  !strcmp(transport_cache[i].key, transport_cache[0].key)))
+			  (wg && !strcmp(transport_cache[i].key, transport_cache[0].key))))
 			goto out;
 		if (dprintf(fd, "%s %s\n", transport_cache[i].ip, transport_cache[i].key) < 0)
 			goto out;
@@ -3547,15 +3554,6 @@ static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen
 	closedir(d);
 }
 
-#define AUTH_RING_SIZE 64
-struct auth_ring_entry {
-	char ifname[IFNAMSIZ];
-	char mac[18];
-	char frame_hex[1024];
-};
-static struct auth_ring_entry auth_ring[AUTH_RING_SIZE];
-static int auth_ring_head, auth_ring_tail, auth_ring_count;
-
 static bool auth_hex_ok(const char *s, size_t min_bytes, size_t max_bytes)
 {
 	if (!s)
@@ -3567,21 +3565,6 @@ static bool auth_hex_ok(const char *s, size_t min_bytes, size_t max_bytes)
 		if (!isxdigit((unsigned char)*p))
 			return false;
 	return true;
-}
-
-static void queue_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
-{
-	if (!ifname || !safe_ft_token(ifname) || !mac || !safe_mac_addr(mac) ||
-	    !auth_hex_ok(frame_hex, 30, 512))
-		return;
-	if (auth_ring_count >= AUTH_RING_SIZE)
-		return;
-	struct auth_ring_entry *e = &auth_ring[auth_ring_tail];
-	snprintf(e->ifname, sizeof(e->ifname), "%s", ifname);
-	snprintf(e->mac, sizeof(e->mac), "%s", mac);
-	snprintf(e->frame_hex, sizeof(e->frame_hex), "%s", frame_hex);
-	auth_ring_tail = (auth_ring_tail + 1) % AUTH_RING_SIZE;
-	auth_ring_count++;
 }
 
 static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char *frame_hex)
@@ -3602,43 +3585,38 @@ static bool hostapd_auth_tx_ubus(const char *ifname, const char *mac, const char
 	return ret == 0;
 }
 
-static void auth_drain_cb(struct uloop_timeout *timer)
+static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex)
 {
-	for (int drained = 0; drained < 8 && auth_ring_count > 0; drained++) {
-		struct auth_ring_entry *e = &auth_ring[auth_ring_head];
-		char body[1400];
-		int n = snprintf(body, sizeof(body),
-			"{\"mac\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
-			e->mac, e->ifname, e->frame_hex);
-		if (n > 0 && n < (int)sizeof(body)) {
-			for (int i = 0; i < g_cfg.controller_count; i++) {
-				size_t rlen = 0;
-				char *resp = https_request(g_cfg.controllers[i], "POST",
-							   "/v1/agent/auth", body, (size_t)n,
-							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-				if (!resp)
-					continue;
-				json_object *root = json_tokener_parse(resp);
-				free(resp);
-				if (!root)
-					break;
-				const char *out = json_get_string(root, "frame");
-				if (auth_hex_ok(out, 30, 512)) {
-					if (!hostapd_auth_tx_ubus(e->ifname, e->mac, out))
-						fprintf(stderr, "auth tx ubus failed for %s on %s\n",
-							e->mac, e->ifname);
-				}
-				json_object_put(root);
-				break;
-			}
+	if (!ifname || !safe_ft_token(ifname) || !mac || !safe_mac_addr(mac) ||
+	    !auth_hex_ok(frame_hex, 30, 512))
+		return;
+	char body[1400];
+	int n = snprintf(body, sizeof(body),
+		"{\"mac\":\"%s\",\"iface\":\"%s\",\"frame\":\"%s\"}",
+		mac, ifname, frame_hex);
+	if (n <= 0 || n >= (int)sizeof(body))
+		return;
+	for (int i = 0; i < g_cfg.controller_count; i++) {
+		size_t rlen = 0;
+		char *resp = https_request(g_cfg.controllers[i], "POST",
+					   "/v1/agent/auth", body, (size_t)n,
+					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
+		if (!resp)
+			continue;
+		json_object *root = json_tokener_parse(resp);
+		free(resp);
+		if (!root)
+			break;
+		const char *out = json_get_string(root, "frame");
+		if (auth_hex_ok(out, 30, 512)) {
+			if (!hostapd_auth_tx_ubus(ifname, mac, out))
+				fprintf(stderr, "auth tx ubus failed for %s on %s\n",
+					mac, ifname);
 		}
-		auth_ring_head = (auth_ring_head + 1) % AUTH_RING_SIZE;
-		auth_ring_count--;
+		json_object_put(root);
+		break;
 	}
-	uloop_timeout_set(timer, 100);
 }
-
-static struct uloop_timeout auth_drain_timer = { .cb = auth_drain_cb };
 
 /* Report an EAPoL-Key frame found in a raw 802.11 data frame. */
 static void eapol_report_80211(const unsigned char *f, int len, const char *iface)
@@ -6472,7 +6450,6 @@ int main(int argc, char **argv)
 	eapol_idle_timer.cb = eapol_idle_cb;
 	uloop_timeout_set(&eapol_idle_timer, 1000);
 	uloop_timeout_set(&eapol_drain_timer, 200);
-	uloop_timeout_set(&auth_drain_timer, 100);
 	static struct uloop_timeout desired_timer;
 	desired_timer.cb = desired_timer_cb;
 	uloop_timeout_set(&desired_timer, 5000);

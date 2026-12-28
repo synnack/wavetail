@@ -409,11 +409,14 @@ static void lb_report_frame(const char *type, int vlan, const uint8_t *buf, size
 {
 	if (!buf || len < 14 || len > 2048) return;
 	static const char hex[] = "0123456789abcdef";
-	size_t cap = len * 2 + 96;
+	size_t cap = len * 2 + 128;
 	char *out = malloc(cap);
 	if (!out) return;
+	/* A batch can sit in the queue for seconds. Timestamp each observation
+	 * on the same monotonic clock as the association notification. */
 	int off = snprintf(out, cap,
-			   "{\"type\":\"%s\",\"vlan\":%d,\"frame\":\"", type, vlan);
+			   "{\"type\":\"%s\",\"vlan\":%d,\"observed_mono_ms\":%llu,\"frame\":\"",
+			   type, vlan, (unsigned long long)lb_now_ms());
 	if (off < 0 || (size_t)off + len * 2 + 3 > cap) {
 		free(out);
 		return;
@@ -1081,6 +1084,16 @@ static void lb_nd_fd_cb(struct uloop_fd *u, unsigned int events)
 		if (mcast_nd)
 			(void)lb_fdb_refresh_throttled(250);
 		ensure_source_local(buf, (size_t)n);
+		/* Only a directed router response can be attributed to one STA.
+		 * Never report the periodic multicast copies as join events. */
+		if (n >= 14 + 40 + 8 && buf[21] == 255 && buf[55] == 0) {
+			if (buf[54] == 133 && lb_mac_is_local_wifi(&g_lb_table, buf + 6))
+				lb_report_frame("rs", lb_vlan_for_mac(buf + 6), buf, (size_t)n);
+			if (buf[54] == 134 && n >= 14 + 40 + 16 && !(buf[0] & 1) &&
+			    buf[38] != 0xff && lb_mac_is_uplink(&g_lb_table, buf + 6) &&
+			    lb_mac_is_local_wifi(&g_lb_table, buf))
+				lb_report_frame("ra", lb_vlan_for_mac(buf), buf, (size_t)n);
+		}
 		size_t olen = 0;
 		if (lb_handle_nd_frame(&g_lb_table, buf, (size_t)n,
 				       out, sizeof(out), &olen, now))

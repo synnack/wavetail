@@ -19,6 +19,23 @@ const TABLE: &str = "51820";
 const PORT: u16 = 51820;
 static CREDENTIALS: Mutex<()> = Mutex::new(());
 
+/// IKE identity of this controller: the CN of its certificate. APs pin it
+/// as the remote ID for controller-keyed transport SAs.
+fn controller_cert_cn_from_pem(pem: &[u8]) -> Result<String, String> {
+    let mut reader = std::io::Cursor::new(pem);
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse controller certificate: {e}"))?;
+    let der = certs.first().ok_or("controller certificate is empty")?;
+    crate::api::cert_cn(der.as_ref()).ok_or_else(|| "controller certificate has no CN".to_string())
+}
+
+fn controller_cert_cn() -> Result<String, String> {
+    let pem = fs::read("/etc/wifictl/pki/controller.crt")
+        .map_err(|e| format!("read controller certificate: {e}"))?;
+    controller_cert_cn_from_pem(&pem)
+}
+
 pub(crate) struct Peer {
     pub name: String,
     pub remote: IpAddr,
@@ -103,9 +120,10 @@ pub(crate) fn exchange(store: &StateStore, cn: &str, body: &[u8], local: IpAddr)
         return Err("no enabled AP transport".into());
     }
     if ipsec && req["mode"] == "ipsec" {
-        // IKE authenticates by certificate; only the endpoint address is
-        // distributed over the mTLS agent connection.
-        return Ok((json!({"endpoint": local}), false));
+        // IKE authenticates by certificate; the AP gets the endpoint and
+        // the controller cert CN it must expect as the remote IKE ID.
+        let id = controller_cert_cn()?;
+        return Ok((json!({"endpoint": local, "id": id}), false));
     }
     if !wg || req["mode"] != "wireguard" { return Err("transport mismatch".into()); }
     let key = req["public_key"].as_str().filter(|s| valid_key(s)).ok_or("invalid public key")?;
@@ -280,6 +298,30 @@ mod tests {
         assert!(rules.contains("rt ipsec exists return"));
         assert!(!rules.contains("tcp"));
         assert!(!guard_rules(&[]).contains("add rule"));
+    }
+
+    #[test]
+    fn controller_cert_cn_comes_from_certificate_subject() {
+        let dir = std::env::temp_dir().join(format!("wifictl-ap-transport-cn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key.pem");
+        let crt = dir.join("cert.pem");
+        let status = Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-keyout", &key.to_string_lossy(), "-out", &crt.to_string_lossy(),
+                "-subj", "/CN=controller-test", "-days", "1",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "openssl test cert generation failed");
+        let pem = fs::read(&crt).unwrap();
+        assert_eq!(controller_cert_cn_from_pem(&pem).unwrap(), "controller-test");
+        assert!(controller_cert_cn_from_pem(b"not a certificate").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
