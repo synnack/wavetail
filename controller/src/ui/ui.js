@@ -52,6 +52,23 @@ function cardNodes(items) {
 function emptyNode(msg) { return mk('div', { class: 'chart-empty' }, msg); }
 
 function status(msg, cls='') { const e=$('status'); e.textContent=msg; e.className=cls; }
+
+// Header badge reflecting whether a candidate (pending) configuration
+// exists. Refreshed cheaply on boot and after every mutation flow; only a
+// diff emptiness check, not the full diff text.
+let pendingBadgeState = null;
+async function refreshPendingBadge(force=false) {
+  try {
+    const r = await api('/v1/ui/config/diff');
+    const has = !!(r.diff && r.diff.trim());
+    if (has !== pendingBadgeState || force) {
+      pendingBadgeState = has;
+      const el = $('pending-badge');
+      if (el) el.classList.toggle('hidden', !has);
+    }
+    return has;
+  } catch(e) { return pendingBadgeState; }
+}
 function showLogin(msg='') {
   $('login-screen').classList.remove('hidden');
   $('app-main').classList.add('hidden');
@@ -103,6 +120,7 @@ async function boot() {
     csrfToken = me.csrf || '';
     showApp();
     applyRoute();
+    refreshPendingBadge(true);
   } catch(e) { showLogin(''); }
 }
 async function login() {
@@ -1026,6 +1044,7 @@ async function selectFloor(id) {
     renderAreaInspector(fp);
     refreshAreaPolygonSelect();
     drawFloor(fp);
+    refreshPendingBadge();
   } catch(e) { status(e.message,'bad'); }
 }
 
@@ -1223,7 +1242,7 @@ async function saveAreaPolygon() {
     areaDraft = []; areaDrawMode = false;
     updateModeButtons(); updateFpHint();
     setPlanMsg('boundary for area ' + name + ' saved (geometry only; use Assign to stage memberships)');
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch (e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
 }
 async function assignAreaPolygon() {
@@ -1237,7 +1256,7 @@ async function assignAreaPolygon() {
     setPlanMsg('area ' + name + ': staged ' + (r.assigned || []).length + ' AP membership(s)'
       + (skipped.length ? ' (not in fleet: ' + skipped.join(', ') + ')' : '')
       + ' — review pending changes to commit');
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch (e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
 }
 function renderAreaInspector(fp) {
@@ -1285,7 +1304,7 @@ async function deleteAreaPolygon() {
       { method: 'DELETE' });
     status('boundary for ' + selectedAreaName + ' removed');
     selectedAreaName = null;
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch (e) { status(e.message, 'bad'); }
 }
 async function importFloor() {
@@ -1323,7 +1342,7 @@ async function importFloor() {
       $('fp-apply-import').classList.remove('hidden');
     } else {
       $('fp-import-result').textContent = 'Imported: scale '+r.scale_source+' ('+r.scale_confidence+' confidence), '+(r.warnings||[]).join('; ');
-      await loadFloorData();
+      await loadFloorData();      refreshPendingBadge();
     }
   } catch(e) { status(e.message,'bad'); }
 }
@@ -1332,7 +1351,7 @@ async function applyImport() {
   try {
     const r = await api('/v1/ui/floorplans/import/apply', {method:'POST', body:JSON.stringify({model:pendingImport})});
     pendingImport = null; $('fp-apply-import').classList.add('hidden'); $('fp-import-preview').replaceChildren();
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     if (r.floors && r.floors.length) { currentFloor = r.floors[0].floor; await loadFloorData(); await selectFloor(currentFloor); }
     status('imported floors applied');
   } catch(e) { status(e.message,'bad'); }
@@ -1471,7 +1490,7 @@ async function createPlannedAp() {
   if (!radios.length) { setPlanMsg('Select at least one planned radio.', true); return status('select at least one planned radio','bad'); }
   try {
     await api('/v1/ui/planned-aps', {method:'POST', body:JSON.stringify({ name, groups: [group], radios })});
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     if ($('fp-ap-select')) $('fp-ap-select').value = name;
     setPlanMsg('Created planned AP ' + name + ' — select it in the AP dropdown and place it on the plan.');
     status('planned AP created: ' + name);
@@ -1483,7 +1502,7 @@ async function deletePlannedAp() {
   try {
     await api('/v1/ui/planned-aps/' + encodeURIComponent(name), {method:'DELETE'});
     selectedAp = null;
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     setPlanMsg('Deleted planned AP ' + name);
     status('planned AP deleted: ' + name);
   } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
@@ -1499,7 +1518,7 @@ async function savePlannedGroup() {
     await api('/v1/ui/planned-aps', {method:'POST', body:JSON.stringify({
       name: planned.name, model: planned.model || null, groups: [group], radios: planned.radios || []
     })});
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     setPlanMsg('Saved group for ' + planned.name + ': ' + group);
     status('planned AP group saved');
   } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
@@ -1513,7 +1532,7 @@ async function assignPlannedAp() {
   try {
     await api('/v1/ui/planned-aps/' + encodeURIComponent(name) + '/assign', {method:'POST', body:JSON.stringify({ to })});
     selectedAp = to;
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     setPlanMsg('Assigned ' + name + ' → ' + to);
     status('assigned planned AP ' + name + ' → ' + to);
   } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
@@ -1536,7 +1555,7 @@ async function updateApAntennaProfile(ap, profileName) {
   try {
     await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/aps/' + encodeURIComponent(ap),
       { method: 'POST', body: JSON.stringify(body) });
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     status('antenna profile for ' + ap + ' set to ' + (profileName || 'default'));
   } catch (e) { status(e.message, 'bad'); }
 }
@@ -1570,7 +1589,7 @@ async function placeApAt(pos) {
   try {
     await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), {method:'POST', body:JSON.stringify(body)});
     placeApMode = false; updateModeButtons();
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     selectedAp = ap; moveApMode = false;
     const fp = floors.find(f => f.floor === currentFloor);
     if (fp) { renderApInspector(fp); drawFloor(fp); }
@@ -1590,7 +1609,7 @@ async function moveApOnPlan(pos) {
   try {
     await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(selectedAp), {method:'POST', body:JSON.stringify(body)});
     moveApMode = false; updateModeButtons();
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     status('AP moved');
     updateFpHint('Moved '+selectedAp+' to '+pos.x.toFixed(1)+', '+pos.y.toFixed(1)+' m');
   } catch(e) { status(e.message,'bad'); }
@@ -1604,7 +1623,7 @@ async function moveApToFloor() {
     await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap)+'/move',
       { method: 'POST', body: JSON.stringify({ to_floor: toFloor }) });
     moveApMode = false; currentFloor = toFloor; selectedAp = ap;
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     status('AP moved to floor ' + toFloor);
     updateFpHint('Moved '+ap+' to floor '+toFloor);
   } catch(e) { status(e.message,'bad'); }
@@ -1615,7 +1634,7 @@ async function returnApToInventory() {
   try {
     await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(ap), { method: 'DELETE' });
     selectedAp = null; moveApMode = false;
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
     status('AP returned to inventory');
     updateFpHint();
   } catch(e) { status(e.message,'bad'); }
@@ -2384,13 +2403,27 @@ function showPendingDiff(diff) {
   document.querySelectorAll('[data-pending-diff]').forEach(el => {
     el.replaceChildren(d ? mk('pre', { class: 'mono' }, d) : mk('div', { class: 'muted' }, 'No pending configuration changes.'));
   });
+  document.querySelectorAll('[data-pending-diff-global]').forEach(el => {
+    el.replaceChildren(d ? mk('pre', { class: 'mono' }, d) : mk('div', { class: 'muted' }, 'No pending configuration changes.'));
+  });
   document.querySelectorAll('[data-commit-controls]').forEach(el => el.classList.toggle('hidden', !d));
+  document.querySelectorAll('[data-commit-controls-global]').forEach(el => el.classList.toggle('hidden', !d));
   document.querySelectorAll('[data-action="commit-candidate"]').forEach(el => { el.disabled = !d; });
+}
+function openPendingPanel() {
+  const el = $('pending-panel');
+  if (el) el.classList.remove('hidden');
+  reviewCommit();
+}
+function closePendingPanel() {
+  const el = $('pending-panel');
+  if (el) el.classList.add('hidden');
 }
 async function reviewCommit() {
   try {
     const r = await api('/v1/ui/config/diff');
     showPendingDiff(r.diff || '');
+    refreshPendingBadge(true);
     status('pending changes loaded');
   } catch(e) { status(e.message,'bad'); }
 }
@@ -2400,8 +2433,10 @@ async function commitCandidate() {
   try {
     const r = await api('/v1/ui/config/commit', {method:'POST', body:JSON.stringify({confirm:true, comment: comment || null})});
     showPendingDiff('');
+    closePendingPanel();
     document.querySelectorAll('[data-commit-comment]').forEach(el => { el.value = ''; });
     status('candidate committed');
+    refreshPendingBadge(true);
     const pre = mk('pre', null, r.status || 'committed');
     $('rf-plan-result').appendChild(pre);
     $('rf-plan-result2').appendChild(pre.cloneNode(true));
@@ -2413,6 +2448,7 @@ async function applyPlan() {
     const r = await api('/v1/ui/rf/apply', {method:'POST', body:JSON.stringify({plan:lastPlan, approve:true})});
     status('candidate updated');
     showPendingDiff(r.diff || '');
+    refreshPendingBadge(true);
   } catch(e) { status(e.message,'bad'); }
 }
 
@@ -2436,7 +2472,7 @@ async function saveArea() {
   try {
     await api('/v1/ui/areas/' + encodeURIComponent(name), {method:'POST', body:JSON.stringify({description: ($('fp-area-desc').value || '').trim() || null})});
     setPlanMsg('area ' + name + ' saved to candidate config');
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch(e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
 }
 async function deleteArea() {
@@ -2446,7 +2482,7 @@ async function deleteArea() {
   try {
     await api('/v1/ui/areas/' + encodeURIComponent(name), {method:'DELETE'});
     setPlanMsg('area ' + name + ' removed (APs unassigned)');
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch(e) { setPlanMsg(e.message, true); status(e.message, 'bad'); }
 }
 async function assignArea() {
@@ -2457,7 +2493,7 @@ async function assignArea() {
   try {
     await api('/v1/ui/aps/' + encodeURIComponent(ap) + '/area', {method:'POST', body:JSON.stringify({area: sel.value})});
     status('area of ' + ap + ' set to ' + (sel.value || '(none)'));
-    await loadFloorData();
+    await loadFloorData();    refreshPendingBadge();
   } catch(e) { status(e.message, 'bad'); }
 }
 
@@ -2483,6 +2519,7 @@ async function toggleBlacklistSta() {
     }
     await renderSta(activeSta);
     await loadBlacklist();
+    refreshPendingBadge();
   } catch(e) { status(e.message, 'bad'); }
 }
 async function loadBlacklist() {
@@ -2509,6 +2546,7 @@ async function addBlacklist() {
     if (reasonEl) reasonEl.value = '';
     status('blacklisted ' + mac);
     await loadBlacklist();
+    refreshPendingBadge();
   } catch(e) { status(e.message, 'bad'); }
 }
 async function unblacklistMac(mac) {
@@ -2516,6 +2554,7 @@ async function unblacklistMac(mac) {
     await api('/v1/ui/sta/' + encodeURIComponent(mac) + '/blacklist', {method:'DELETE', body:'{}'});
     status('removed from blacklist: ' + mac);
     await loadBlacklist();
+    refreshPendingBadge();
     if (activeSta && activeSta.toLowerCase() === String(mac).toLowerCase()) await renderSta(activeSta);
   } catch(e) { status(e.message, 'bad'); }
 }
@@ -2609,6 +2648,8 @@ document.addEventListener('click', ev => {
     case 'delete-wall': deleteWall(el.dataset.wallId); break;
     case 'apply-plan': applyPlan(); break;
     case 'review-commit': reviewCommit(); break;
+    case 'open-pending-panel': openPendingPanel(); break;
+    case 'close-pending-panel': closePendingPanel(); break;
     case 'commit-candidate': commitCandidate(); break;
   }
 });

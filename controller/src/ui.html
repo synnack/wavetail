@@ -17,9 +17,23 @@
     <button data-tab="rf">RF Plan</button>
   </nav>
   <span id="status" class="muted"></span>
+  <span id="pending-badge" class="hidden">
+    <button data-action="open-pending-panel" class="pending-badge-btn">Pending changes — review &amp; commit</button>
+  </span>
   <span id="who"></span>
   <button id="logout-btn" class="hidden" data-action="logout">Logout</button>
 </header>
+<div id="pending-panel" class="pending-panel hidden">
+  <div class="pending-panel-head">
+    <h2>Pending configuration changes</h2>
+    <button data-action="close-pending-panel">Close</button>
+  </div>
+  <div class="muted mt8" data-pending-diff-global></div>
+  <div class="hidden mt8" data-commit-controls-global>
+    <label>commit comment <input class="w220" data-commit-comment placeholder="optional"></label>
+    <button class="primary" data-action="commit-candidate">Commit these changes</button>
+  </div>
+</div>
 <div id="login-screen" class="login-wrap hidden">
   <div class="text-center"><img src="/brand-mark-light.svg" alt="WaveTail" class="login-mark"></div>
   <h2 class="text-center">WaveTail admin login</h2>

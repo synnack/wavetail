@@ -7,6 +7,8 @@ header h1 { font-size:16px; margin:0; color:#fff; }
 header .muted { color:#9fb0c0; }
 header #logout-btn { background:transparent; color:#d7e1ea; border-color:#3d4d5c; }
 header #logout-btn:hover { background:rgba(255,255,255,.08); color:#fff; }
+header .pending-badge-btn { background:#f47721; color:#16212c; border-color:#f47721; font-weight:600; }
+header .pending-badge-btn:hover { background:#ff9550; border-color:#ff9550; }
 nav { display:flex; gap:4px; }
 nav button { background:transparent; color:#b8c7d6; border:1px solid transparent; padding:6px 10px; border-radius:6px; cursor:pointer; }
 nav button:hover { background:rgba(255,255,255,.08); color:#fff; }
@@ -70,6 +72,10 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .login-wrap input { width:100%; padding:8px; }
 .login-wrap button { width:100%; padding:8px; margin-top:12px; }
 .login-error { color:var(--bad); font-size:12px; min-height:16px; margin-top:8px; }
+.pending-panel { position:fixed; top:64px; right:16px; width:min(680px, 90vw); max-height:70vh; overflow:auto; background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; box-shadow:0 8px 28px rgba(16,24,40,.18); z-index:200; }
+.pending-panel h2 { margin:0; color:#102a43; }
+.pending-panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.pending-panel pre { max-height:340px; overflow:auto; font-size:12px; }
 #who { color:#9fb0c0; font-size:12px; margin-left:auto; }
 .m0 { margin:0; }
 .mb8 { margin-bottom:8px; }
