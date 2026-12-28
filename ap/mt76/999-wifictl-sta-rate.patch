@@ -22,7 +22,8 @@ diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
  		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, key);
  
 +	if (!is_8023 && info->flags & IEEE80211_TX_CTL_INJECTED &&
-+	    info->control.rates[0].idx >= 0)
++	    info->control.rates[0].idx >= 0 &&
++	    info->control.rates[0].count > 0)
 +		txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE);
 +
  	if (txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE)) {
@@ -40,7 +41,7 @@ diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
 +		u8 bw = 0, sgi = 0, ldpc = 0, he_ltf = 0;
 +
 +		if (!is_8023 && info->flags & IEEE80211_TX_CTL_INJECTED &&
-+		    tx_rate->idx >= 0) {
++		    tx_rate->idx >= 0 && tx_rate->count > 0) {
 +			if (tx_rate->flags & IEEE80211_TX_RC_VHT_MCS) {
 +				u8 mcs = ieee80211_rate_get_vht_mcs(tx_rate);
 +				u8 nss = ieee80211_rate_get_vht_nss(tx_rate);
