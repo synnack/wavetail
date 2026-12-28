@@ -968,7 +968,7 @@ fn coerce_kdl_value(prop: &str, raw: &str) -> Result<KdlValue, String> {
         "name-server", "subnet-ipv4", "subnet-ipv6", "dhcp-relay",
         "antenna-profile",
         "password-hash", "key-hash", "role", "host", "ca", "cert", "key", "facility",
-        "base-acl", "protocol", "action", "mac", "client-role",
+        "base-acl", "protocol", "action", "mac", "client-role", "json",
     ];
     let int_props = [
         "dtim-period", "vlan-id", "vni", "mtu", "bss-index", "txpower", "channel",
@@ -1403,6 +1403,17 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             }
             let node = ensure_container_node(doc, "api-keys", "api-key", &segs[1], false)?;
             set_kdl_property(node, &segs[2], raw)
+        }
+        "floorplan" => {
+            if segs.len() != 3 || segs[2] != "json" {
+                return Err("usage: set floorplan <id> json <json>".into());
+            }
+            let mut fp: crate::rf::Floorplan = serde_json::from_str(raw)
+                .map_err(|e| format!("floorplan '{}': invalid JSON: {e}", segs[1]))?;
+            fp.floor = segs[1].clone();
+            fp.validate()?;
+            let node = ensure_container_node(doc, "floorplans", "floorplan", &segs[1], false)?;
+            set_kdl_property(node, "json", raw)
         }
         "area" => {
             if segs.len() == 2 {
@@ -1934,6 +1945,22 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
             }
             let node = doc.get_mut("syslog").ok_or("missing syslog node")?;
             remove_kdl_property(node, &segs[1])
+        }
+        "floorplan" => {
+            if segs.len() != 2 {
+                return Err("usage: delete floorplan <id>".into());
+            }
+            let cont = doc.get_mut("floorplans").ok_or("missing floorplans node")?;
+            let children = cont.children_mut().as_mut().ok_or("missing floorplans children")?;
+            let before = children.nodes().len();
+            children.nodes_mut().retain(|n| {
+                !(n.name().value() == "floorplan"
+                    && kdl_node_ident(n).as_deref() == Some(segs[1].as_str()))
+            });
+            if children.nodes().len() == before {
+                return Err(format!("floorplan '{}' not found", segs[1]));
+            }
+            Ok(())
         }
         "area" => {
             if segs.len() < 2 || segs.len() > 3 {

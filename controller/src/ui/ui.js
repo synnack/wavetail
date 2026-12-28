@@ -1566,13 +1566,13 @@ async function selectFloor(id) {
 async function saveFloor() {
   const id = $('fp-floor').value.trim(); if (!id) return status('floor id required','bad');
   const body = {name:$('fp-name').value, width_m:+$('fp-width').value, height_m:+$('fp-height').value, scale_m_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_m:$('fp-z').value===''?null:+$('fp-z').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); status('floor saved'); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); refreshPendingBadge(); status('floor saved'); }
   catch(e) { status(e.message,'bad'); }
 }
 async function saveFloorSettings() {
   if (!currentFloor) return status('select a floor first','bad');
   const body = {default_wall_profile:$('fp-default-profile').value||null, default_wall_attenuation_db:+$('fp-default-att').value, floor_attenuation_db:+$('fp-flooratt').value};
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); status('settings saved'); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor), {method:'POST', body:JSON.stringify(body)}); await selectFloor(currentFloor); refreshPendingBadge(); status('settings saved'); }
   catch(e) { status(e.message,'bad'); }
 }
 
@@ -2123,15 +2123,15 @@ async function updateApAntennaProfile(ap, profileName) {
   } catch (e) { status(e.message, 'bad'); }
 }
 async function overrideWall(id, profile) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); refreshPendingBadge(); }
   catch(e) { status(e.message,'bad'); }
 }
 async function overrideWallAtt(id, val) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({attenuation_db:val===''?null:+val})}); await selectFloor(currentFloor); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({attenuation_db:val===''?null:+val})}); await selectFloor(currentFloor); refreshPendingBadge(); }
   catch(e) { status(e.message,'bad'); }
 }
 async function deleteWall(id) {
-  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); if (selectedWallId === id) selectedWallId = null; await selectFloor(currentFloor); }
+  try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'DELETE'}); if (selectedWallId === id) selectedWallId = null; await selectFloor(currentFloor); refreshPendingBadge(); }
   catch(e) { status(e.message,'bad'); }
 }
 
@@ -2802,7 +2802,7 @@ window.addEventListener('mouseup', ev => {
       antenna_gain_dbi: p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3 };
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(target.ap),
       { method:'POST', body:JSON.stringify(body) })
-      .then(()=>{ status('AP '+target.ap+' moved'); return loadFloorData(); })
+      .then(async ()=>{ status('AP '+target.ap+' moved'); await loadFloorData(); refreshPendingBadge(); })
       .catch(e=>{ status(e.message,'bad'); loadFloorData(); });
   } else if (target.kind === 'vertex') {
     const poly = (fp.areas || []).find(a => a.area === target.area);
@@ -2810,7 +2810,7 @@ window.addEventListener('mouseup', ev => {
     const pts = poly.points.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas',
       { method:'POST', body:JSON.stringify({ area: target.area, points: pts }) })
-      .then(()=>{ status('boundary of '+target.area+' moved'); return loadFloorData(); })
+      .then(async ()=>{ status('boundary of '+target.area+' moved'); await loadFloorData(); refreshPendingBadge(); })
       .catch(e=>{ status(e.message,'bad'); loadFloorData(); });
   } else if (target.kind === 'wall_endpoint' || target.kind === 'wall') {
     const w = (fp.walls || []).find(x => x.id === target.id);
@@ -2821,7 +2821,7 @@ window.addEventListener('mouseup', ev => {
     };
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(target.id),
       { method:'POST', body:JSON.stringify(body) })
-      .then(()=>{ status('wall '+target.id+' moved'); return loadFloorData(); })
+      .then(async ()=>{ status('wall '+target.id+' moved'); await loadFloorData(); refreshPendingBadge(); })
       .catch(e=>{ status(e.message,'bad'); loadFloorData(); });
   }
 });
@@ -2841,7 +2841,7 @@ $('fp-canvas').addEventListener('click', ev => {
       updateModeButtons();
       if (km && +km > 0) {
         api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/scale', {method:'POST', body:JSON.stringify({p1, p2, known_m:+km})})
-          .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
+          .then(()=>selectFloor(currentFloor)).then(()=>refreshPendingBadge()).catch(e=>status(e.message,'bad'));
       } else { drawFloor(fp); updateFpHint(); }
     }
     return;
@@ -2852,7 +2852,7 @@ $('fp-canvas').addEventListener('click', ev => {
       const start = wallPts[0], end = wallPts[1]; wallPts = []; drawWallMode = false;
       updateModeButtons();
       api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls', {method:'POST', body:JSON.stringify({id:'',start,end,profile:null,attenuation_db:null})})
-        .then(()=>selectFloor(currentFloor)).catch(e=>status(e.message,'bad'));
+        .then(()=>selectFloor(currentFloor)).then(()=>refreshPendingBadge()).catch(e=>status(e.message,'bad'));
     }
     return;
   }
@@ -2868,7 +2868,7 @@ $('fp-canvas').addEventListener('click', ev => {
         areaDraft = []; areaDrawMode = false;
         updateModeButtons(); updateFpHint();
         api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas', {method:'POST', body:JSON.stringify({area:name, points:pts})})
-          .then(()=>{ setPlanMsg('boundary for area ' + name + ' saved (geometry only; use Assign to stage memberships)'); return loadFloorData(); })
+          .then(()=>{ setPlanMsg('boundary for area ' + name + ' saved (geometry only; use Assign to stage memberships)'); return loadFloorData(); }).then(()=>refreshPendingBadge())
           .catch(e=>{ status(e.message,'bad'); const fp2 = floors.find(f=>f.floor===currentFloor); if (fp2) drawFloor(fp2); });
       } else {
         status('need at least 3 points for an area','bad');

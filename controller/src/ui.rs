@@ -216,30 +216,32 @@ impl<'a> UiBackend<'a> {
     }
     async fn save_import_model(&self, model: &ImportModel) -> Result<Vec<Floorplan>, String> {
         let site = default_site_name(self).await;
-        match self {
-            UiBackend::Local { store, .. } => floorplan_import::save_model(store, model, &site),
-            UiBackend::Remote { store, .. } => {
-                let mut floors = floorplan_import::floorplans_from_model(model)?;
-                for fp in &mut floors {
-                    if let Some(existing) = floor_map(store).into_iter().find(|x| x.floor == fp.floor) {
-                        fp.ap_placements = existing.ap_placements;
-                        if fp.site.is_empty() { fp.site = existing.site; }
-                    }
-                    if fp.site.is_empty() { fp.site = site.clone(); }
-                    self.set_state(format!("floorplan:{}", fp.floor), "config",
-                        serde_json::to_value(&*fp).map_err(|e| e.to_string())?, None).await?;
-                    self.set_state(format!("floorplan_source:{}", fp.floor), "config",
-                        serde_json::json!({
-                            "format": model.source.format,
-                            "filename": model.source.filename,
-                            "sha256": model.source.sha256,
-                            "parser": model.source.parser,
-                            "warnings": model.source.warnings,
-                        }), None).await?;
-                }
-                Ok(floors)
+        let mut floors = floorplan_import::floorplans_from_model(model)?;
+        for fp in &mut floors {
+            if let Some(existing) = floor_map_backend(self).await.into_iter().find(|x| x.floor == fp.floor) {
+                fp.ap_placements = existing.ap_placements;
+                if fp.site.is_empty() { fp.site = existing.site; }
             }
+            if fp.site.is_empty() { fp.site = site.clone(); }
         }
+        let store = match self {
+            UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => *store,
+        };
+        for fp in &floors {
+            save_floor(self, fp).await?;
+            store.set_local(
+                StateKey::UserField { client: format!("floorplan_source:{}", fp.floor), field: "config".into() },
+                serde_json::json!({
+                    "format": model.source.format,
+                    "filename": model.source.filename,
+                    "sha256": model.source.sha256,
+                    "parser": model.source.parser,
+                    "warnings": model.source.warnings,
+                }),
+                None,
+            );
+        }
+        Ok(floors)
     }
 }
 
@@ -346,12 +348,27 @@ fn profile_map(store: &StateStore) -> HashMap<String, WallProfile> {
     rf::load_wall_profiles(store, now_ms())
 }
 
-fn floor_map(store: &StateStore) -> Vec<Floorplan> {
-    rf::load_floorplans(store, now_ms())
+async fn floor_map_backend(backend: &UiBackend<'_>) -> Vec<Floorplan> {
+    let store = match backend {
+        UiBackend::Local { store, .. } | UiBackend::Remote { store, .. } => *store,
+    };
+    let mut map: HashMap<String, Floorplan> = rf::load_floorplans(store, now_ms())
+        .into_iter()
+        .map(|f| (f.floor.clone(), f))
+        .collect();
+    if let Some(fleet) = current_fleet(backend).await {
+        for (floor, fp) in fleet.floorplans {
+            map.insert(floor, fp);
+        }
+    }
+    let mut out: Vec<Floorplan> = map.into_values().collect();
+    out.sort_by(|a, b| a.floor.cmp(&b.floor));
+    out
 }
 
-fn find_floor(store: &StateStore, floor: &str) -> Result<Floorplan, String> {
-    floor_map(store)
+async fn find_floor_backend(backend: &UiBackend<'_>, floor: &str) -> Result<Floorplan, String> {
+    floor_map_backend(backend)
+        .await
         .into_iter()
         .find(|f| f.floor == floor)
         .ok_or_else(|| format!("unknown floor '{floor}'"))
@@ -385,12 +402,9 @@ async fn default_site_name(backend: &UiBackend<'_>) -> String {
 
 async fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), String> {
     fp.validate()?;
-    backend.set_state(
-        format!("floorplan:{}", fp.floor),
-        "config",
-        serde_json::to_value(fp).map_err(|e| e.to_string())?,
-        None,
-    ).await
+    let json = serde_json::to_string(fp).map_err(|e| e.to_string())?;
+    let id = fp.floor.replace('\\', "\\\\").replace('"', "\\\"");
+    backend.set_path(&format!("floorplan.\"{id}\".json"), &json).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -842,7 +856,7 @@ pub async fn route_ui(
     path: &str,
     body: &[u8],
 ) -> Vec<u8> {
-    route_ui_mode(backend, method, path, body, false).await
+    Box::pin(route_ui_mode(backend, method, path, body, false)).await
 }
 
 /// UI routes for an authenticated session; redacted roles get redacted diffs.
@@ -853,7 +867,7 @@ pub async fn route_ui_for_role(
     body: &[u8],
     redact_diffs: bool,
 ) -> Vec<u8> {
-    route_ui_mode(backend, method, path, body, redact_diffs).await
+    Box::pin(route_ui_mode(backend, method, path, body, redact_diffs)).await
 }
 
 async fn route_ui_mode(
@@ -1146,7 +1160,7 @@ async fn route_ui_mode(
             json_resp("200 OK", &serde_json::json!({"ok": true, "reset": true}))
         }
         ("GET", ["floorplans"]) => {
-            let floors = floor_map(store);
+            let floors = floor_map_backend(backend).await;
             json_resp("200 OK", &serde_json::json!({"floorplans": floors}))
         }
         ("POST", ["floorplans", "import", "apply"]) => {
@@ -1171,7 +1185,7 @@ async fn route_ui_mode(
             if !(0.05..=20.0).contains(&factor) {
                 return err_resp("400 Bad Request", "scale correction factor out of range");
             }
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             fp.width_m *= factor; fp.height_m *= factor;
             for w in &mut fp.walls {
                 w.start.x *= factor; w.start.y *= factor;
@@ -1188,7 +1202,7 @@ async fn route_ui_mode(
         }
         ("GET", ["floorplans", floor, "background"]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
-            match find_floor(store, floor) {
+            match find_floor_backend(backend, floor).await {
                 Ok(fp) => match fp.image_svg.as_deref().and_then(floorplan_import::svg_background) {
                     Some((ct, bytes)) => bytes_resp("200 OK", ct, &bytes),
                     None => err_resp("404 Not Found", "no floorplan background"),
@@ -1198,7 +1212,7 @@ async fn route_ui_mode(
         }
         ("GET", ["floorplans", floor]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
-            match find_floor(store, floor) {
+            match find_floor_backend(backend, floor).await {
                 Ok(fp) => json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default()),
                 Err(e) => err_resp("404 Not Found", e),
             }
@@ -1208,7 +1222,7 @@ async fn route_ui_mode(
             let patch: FloorplanPatch = match parse_json(body) {
                 Ok(p) => p, Err(e) => return err_resp("400 Bad Request", e),
             };
-            let mut fp = match find_floor(store, floor) {
+            let mut fp = match find_floor_backend(backend, floor).await {
                 Ok(existing) => existing,
                 Err(_) => {
                     let Some(w) = patch.width_m else { return err_resp("400 Bad Request", "width_m required for new floorplan"); };
@@ -1260,7 +1274,7 @@ async fn route_ui_mode(
                     Err(e) => return err_resp("400 Bad Request", e),
                 }
             }
-            let mut fp = find_floor(store, floor).ok();
+            let mut fp = find_floor_backend(backend, floor).await.ok();
             if format == "svg" {
                 let data = req.data.as_deref().unwrap_or("");
                 if data.len() > 3_000_000 { return err_resp("400 Bad Request", "SVG too large"); }
@@ -1341,7 +1355,7 @@ async fn route_ui_mode(
         ("POST", ["floorplans", floor, "walls"]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             let mut wall: Wall = match parse_json(body) { Ok(w) => w, Err(e) => return err_resp("400 Bad Request", e) };
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             if wall.id.trim().is_empty() {
                 wall.id = format!("w{}", fp.walls.iter().filter_map(|w| w.id.strip_prefix('w').and_then(|s| s.parse::<u32>().ok())).max().unwrap_or(0) + 1);
             }
@@ -1356,7 +1370,7 @@ async fn route_ui_mode(
         ("POST", ["floorplans", floor, "walls", id]) | ("PUT", ["floorplans", floor, "walls", id]) => {
             if !valid_name(floor) || !valid_name(id) { return err_resp("400 Bad Request", "invalid id"); }
             let patch: serde_json::Value = match parse_json(body) { Ok(v) => v, Err(e) => return err_resp("400 Bad Request", e) };
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             let Some(wall) = fp.walls.iter_mut().find(|w| w.id == *id) else { return err_resp("404 Not Found", "wall not found"); };
             if let Some(profile) = patch.get("profile") {
                 if profile.is_null() { wall.profile = None; } else if let Some(s) = profile.as_str() { wall.profile = Some(s.to_string()); }
@@ -1371,7 +1385,7 @@ async fn route_ui_mode(
         }
         ("DELETE", ["floorplans", floor, "walls", id]) => {
             if !valid_name(floor) || !valid_name(id) { return err_resp("400 Bad Request", "invalid id"); }
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             let before = fp.walls.len();
             fp.walls.retain(|w| w.id != *id);
             if fp.walls.len() == before { return err_resp("404 Not Found", "wall not found"); }
@@ -1383,7 +1397,7 @@ async fn route_ui_mode(
             struct MoveAp { to_floor: String, #[serde(default)] x: Option<f64>, #[serde(default)] y: Option<f64> }
             if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
             let req: MoveAp = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
-            let mut src = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut src = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             let Some(pos) = src.ap_placements.iter().position(|p| p.ap == *ap) else {
                 return err_resp("404 Not Found", "AP not placed on this floor");
             };
@@ -1402,7 +1416,7 @@ async fn route_ui_mode(
                 if let Err(e) = sync_ap_placement_to_config(backend, ap, Some(floor), Some(&placement)).await { return err_resp("400 Bad Request", e); }
                 return json_resp("200 OK", &serde_json::json!({"moved_to": floor, "placement": placement}));
             }
-            let mut dst = match find_floor(store, &req.to_floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut dst = match find_floor_backend(backend, &req.to_floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             dst.ap_placements.retain(|p| p.ap != *ap);
             dst.ap_placements.push(placement.clone());
             if let Err(e) = save_floor(backend, &dst).await { return err_resp("400 Bad Request", e); }
@@ -1414,7 +1428,7 @@ async fn route_ui_mode(
             if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
             let mut placement: ApPlacement = match parse_json(body) { Ok(p) => p, Err(e) => return err_resp("400 Bad Request", e) };
             placement.ap = ap.to_string();
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             if let Some(existing) = fp.ap_placements.iter_mut().find(|p| p.ap == *ap) {
                 *existing = placement.clone();
             } else {
@@ -1423,7 +1437,7 @@ async fn route_ui_mode(
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             // An AP can only live on one floor; placing it here moves it off
             // any other floorplan.
-            for mut other in floor_map(store) {
+            for mut other in floor_map_backend(backend).await {
                 if other.floor.as_str() == *floor { continue; }
                 let before = other.ap_placements.len();
                 other.ap_placements.retain(|p| p.ap != *ap);
@@ -1436,14 +1450,14 @@ async fn route_ui_mode(
         }
         ("DELETE", ["floorplans", floor, "aps", ap]) => {
             if !valid_name(floor) || !valid_name(ap) { return err_resp("400 Bad Request", "invalid id"); }
-            let mut fp = match find_floor(store, floor) { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
+            let mut fp = match find_floor_backend(backend, floor).await { Ok(f) => f, Err(e) => return err_resp("404 Not Found", e) };
             fp.ap_placements.retain(|p| p.ap != *ap);
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             if let Err(e) = sync_ap_placement_to_config(backend, ap, None, None).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
         ("GET", ["rf", "aps"]) => {
-            let floors = floor_map(store);
+            let floors = floor_map_backend(backend).await;
             let fleet = current_fleet(backend).await;
             let aps = gather_ap_inputs(store, &floors, fleet.as_ref());
             let fleet_aps: Vec<serde_json::Value> = crate::users::build_aps(store, now_ms())
@@ -1674,7 +1688,7 @@ async fn route_ui_mode(
                     return err_resp("400 Bad Request", &format!("unknown area '{area}' (create it first)"));
                 }
             }
-            let mut fp = match find_floor(store, floor) {
+            let mut fp = match find_floor_backend(backend, floor).await {
                 Ok(fp) => fp,
                 Err(e) => return err_resp("404 Not Found", &e),
             };
@@ -1686,7 +1700,7 @@ async fn route_ui_mode(
             if !valid_name(floor) || !valid_name(name) {
                 return err_resp("400 Bad Request", "invalid floor or area");
             }
-            let mut fp = match find_floor(store, floor) {
+            let mut fp = match find_floor_backend(backend, floor).await {
                 Ok(fp) => fp,
                 Err(e) => return err_resp("404 Not Found", &e),
             };
@@ -1709,7 +1723,7 @@ async fn route_ui_mode(
             if !fleet.areas.contains_key(&name.to_string()) {
                 return err_resp("400 Bad Request", &format!("unknown area '{name}'"));
             }
-            let fp = match find_floor(store, floor) {
+            let fp = match find_floor_backend(backend, floor).await {
                 Ok(fp) => fp,
                 Err(e) => return err_resp("404 Not Found", &e),
             };
@@ -1763,7 +1777,7 @@ async fn route_ui_mode(
         }
         ("DELETE", ["planned-aps", name]) => {
             if !valid_name(name) { return err_resp("400 Bad Request", "invalid planned AP name"); }
-            for mut fp in floor_map(store) {
+            for mut fp in floor_map_backend(backend).await {
                 let before = fp.ap_placements.len();
                 fp.ap_placements.retain(|p| p.ap != *name);
                 if fp.ap_placements.len() != before {
@@ -1791,7 +1805,7 @@ async fn route_ui_mode(
             let mut moved = 0usize;
             let mut assigned_floor: Option<String> = None;
             let mut assigned_placement: Option<ApPlacement> = None;
-            for mut fp in floor_map(store) {
+            for mut fp in floor_map_backend(backend).await {
                 if fp.ap_placements.iter().any(|p| p.ap == to) {
                     return err_resp("400 Bad Request", format!("AP '{to}' already has a placement"));
                 }
@@ -1823,7 +1837,7 @@ async fn route_ui_mode(
             #[derive(Deserialize)]
             struct SimReq { floor: String, band: String, #[serde(default)] step_m: Option<f64>, #[serde(default)] threshold_dbm: Option<f64>, #[serde(default)] ap: Option<String> }
             let req: SimReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
-            let floors = floor_map(store);
+            let floors = floor_map_backend(backend).await;
             let profiles = profile_map(store);
             let mats = material_map(store);
             let fleet = current_fleet(backend).await;
@@ -1837,7 +1851,7 @@ async fn route_ui_mode(
             #[derive(Deserialize)]
             struct WaveReq { floor: String, band: String, #[serde(default)] step_m: Option<f64>, #[serde(default)] ap: Option<String> }
             let req: WaveReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
-            let floors = floor_map(store);
+            let floors = floor_map_backend(backend).await;
             let profiles = profile_map(store);
             let mats = material_map(store);
             let fleet = current_fleet(backend).await;
@@ -1867,7 +1881,7 @@ async fn route_ui_mode(
                 #[serde(default)] history_days: Option<u32>,
             }
             let req: PlanReq = if body.is_empty() { PlanReq { step_m: None, threshold_dbm: None, allowed_channels: None, history_days: None } } else { match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) } };
-            let floors = floor_map(store);
+            let floors = floor_map_backend(backend).await;
             let profiles = profile_map(store);
             let mats = material_map(store);
             let fleet = current_fleet(backend).await;
@@ -2233,6 +2247,7 @@ ap "ap1" {
         let fleet = tmp.join("fleet.kdl");
         std::fs::write(&fleet, "site \"lab\" {\n}\n").unwrap();
         let mgr = ConfigManager::new(store.clone(), fleet, crate::config::GitConfig { dir: None, mode: crate::config::GitMode::Local, remote: None, branch: "main".into(), push: false, poll_s: 30 });
+        mgr.startup().unwrap();
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10m" height="5m" viewBox="0 0 100 50"><line x1="0" y1="0" x2="100" y2="0"/><line x1="100" y1="0" x2="100" y2="50"/></svg>"#;
         let b64 = {
             const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2255,8 +2270,8 @@ ap "ap1" {
         let model = v.clone();
         let apply = serde_json::json!({"model": model}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/import/apply", apply.as_bytes()).await;
-        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let fp = find_floor(&store, "1").unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let fp = find_floor_backend(&backend, "1").await.unwrap();
         assert_eq!(fp.walls.len(), 2);
         assert!(fp.image_svg.as_ref().unwrap().starts_with("<svg"));
         assert_eq!(fp.width_m, 10.0);
@@ -2266,7 +2281,7 @@ ap "ap1" {
         let scale = serde_json::json!({"p1":{"x":0.0,"y":0.0},"p2":{"x":10.0,"y":0.0},"known_m":20.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/scale", scale.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let fp = find_floor(&store, "1").unwrap();
+        let fp = find_floor_backend(&backend, "1").await.unwrap();
         assert!((fp.width_m - 20.0).abs() < 1e-9);
         assert_eq!(fp.scale_source, "manual_measure");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2315,7 +2330,7 @@ ap "ap1" {
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
         let v = json(&resp);
         assert_eq!(v["placement"]["ap"], "unplaced-ap", "{v}");
-        let fp = find_floor(&store, "0").unwrap();
+        let fp = find_floor_backend(&backend, "0").await.unwrap();
         assert_eq!(fp.ap_placements.len(), 1);
         assert_eq!(fp.ap_placements[0].ap, "unplaced-ap");
         let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
@@ -2329,19 +2344,19 @@ ap "ap1" {
         let mv = serde_json::json!({"to_floor":"1"}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap/move", mv.as_bytes()).await;
         assert_eq!(json(&resp)["moved_to"], "1");
-        assert!(find_floor(&store, "0").unwrap().ap_placements.is_empty());
-        assert_eq!(find_floor(&store, "1").unwrap().ap_placements.len(), 1);
+        assert!(find_floor_backend(&backend, "0").await.unwrap().ap_placements.is_empty());
+        assert_eq!(find_floor_backend(&backend, "1").await.unwrap().ap_placements.len(), 1);
         let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/unplaced-ap", b"").await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        assert!(find_floor(&store, "1").unwrap().ap_placements.is_empty());
+        assert!(find_floor_backend(&backend, "1").await.unwrap().ap_placements.is_empty());
         let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
         assert!(json(&resp)["fleet_aps"].as_array().unwrap().iter().any(|a| a["name"] == "unplaced-ap"));
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/unplaced-ap", body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        assert!(find_floor(&store, "0").unwrap().ap_placements.is_empty(), "placing on floor 1 must remove floor 0 placement");
-        assert_eq!(find_floor(&store, "1").unwrap().ap_placements.len(), 1);
+        assert!(find_floor_backend(&backend, "0").await.unwrap().ap_placements.is_empty(), "placing on floor 1 must remove floor 0 placement");
+        assert_eq!(find_floor_backend(&backend, "1").await.unwrap().ap_placements.len(), 1);
     }
 
     #[tokio::test]
@@ -2399,7 +2414,7 @@ ap "ap1" {
         let assign = serde_json::json!({"to":"ap1"}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps/planned-01/assign", assign.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
-        assert_eq!(find_floor(&store, "1").unwrap().ap_placements[0].ap, "ap1");
+        assert_eq!(find_floor_backend(&backend, "1").await.unwrap().ap_placements[0].ap, "ap1");
         let resp = route_ui(&backend, "GET", "/v1/ui/planned-aps", b"").await;
         assert!(json(&resp)["planned_aps"].as_array().unwrap().is_empty());
         // Long-term history route is available even without ClickHouse.
@@ -2503,6 +2518,48 @@ ap "ap1" {
         assert!(String::from_utf8_lossy(&r).contains("200 OK"));
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"yard","points":[[0,0],[1,1]]}"#).await;
         assert!(String::from_utf8_lossy(&r).contains("400"), "{}", String::from_utf8_lossy(&r));
+    }
+
+    #[tokio::test]
+    async fn floorplan_edits_stage_candidate_and_commit_or_discard() {
+        let (mgr, _dir) = manager("fp-candidate");
+        let store = mgr.store.clone();
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        // Adding and dragging a wall stages a candidate floorplan record.
+        let wall = serde_json::json!({"id":"","start":{"x":1.0,"y":1.0},"end":{"x":5.0,"y":1.0},"profile":null,"attenuation_db":null}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/walls", wall.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let fp = find_floor_backend(&backend, "1").await.unwrap();
+        let wid = fp.walls[0].id.clone();
+        let drag = serde_json::json!({"start":{"x":2.0,"y":1.5},"end":{"x":6.0,"y":2.0}}).to_string();
+        let resp = route_ui(&backend, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), drag.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let fp = find_floor_backend(&backend, "1").await.unwrap();
+        assert!((fp.walls[0].start.x - 2.0).abs() < 1e-6, "wall drag persisted");
+        assert!((fp.walls[0].end.y - 2.0).abs() < 1e-6, "wall drag persisted");
+        let candidate = mgr.candidate_text().expect("floorplan edit must create candidate");
+        assert!(candidate.contains("floorplans {") && candidate.contains("floorplan \"1\""), "{candidate}");
+        let diff = mgr.compare().unwrap();
+        assert!(diff.contains("floorplans") && diff.contains("floorplan \"1\""), "{diff}");
+        // Discard restores the pre-edit floorplan view (no active floorplan).
+        let resp = route_ui(&backend, "POST", "/v1/ui/config/discard", b"{}").await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        assert!(mgr.candidate_text().is_none());
+        assert!(floor_map_backend(&backend).await.iter().all(|f| f.floor != "1"));
+        // Re-stage and commit: active config carries the floorplan and applies it to state.
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        let resp = route_ui(&backend, "POST", "/v1/ui/config/commit", br#"{"confirm":true}"#).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        assert!(mgr.active_text().unwrap().contains("floorplan \"1\""));
+        assert!(find_floor_backend(&backend, "1").await.is_ok());
+        assert!(store.get(
+            &StateKey::UserField { client: "floorplan:1".into(), field: "config".into() },
+            now_ms(),
+        ).is_some(), "commit must publish floorplan to state");
     }
 
     #[tokio::test]
