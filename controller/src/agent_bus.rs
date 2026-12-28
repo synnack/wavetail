@@ -192,26 +192,52 @@ where
     let (rh, mut wh) = tokio::io::split(stream);
     let mut rh = tokio::io::BufReader::new(rh);
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let Ok(first) = encode_msg(&msg) else { break };
-            let mut buf = first;
-            let mut batch = 1usize;
-            while batch < 256 {
-                match rx.try_recv() {
-                    Ok(next) => match encode_msg(&next) {
-                        Ok(frame) => {
-                            buf.extend_from_slice(&frame);
-                            batch += 1;
+        const MAX_BATCH_BYTES: usize = 256 * 1024;
+        let mut carry: Option<Vec<u8>> = None;
+        loop {
+            let first = match carry.take() {
+                Some(frame) => frame,
+                None => {
+                    let Some(msg) = rx.recv().await else { break };
+                    match encode_msg(&msg) {
+                        Ok(frame) => frame,
+                        Err(e) => {
+                            eprintln!("agent-bus: encode response failed: {e}");
+                            break;
                         }
-                        Err(_) => break,
-                    },
-                    Err(_) => break,
+                    }
                 }
+            };
+            let mut buf = first;
+            let mut overflow: Option<Vec<u8>> = None;
+            let mut fatal = false;
+            while buf.len() < MAX_BATCH_BYTES {
+                let next = match rx.try_recv() {
+                    Ok(next) => next,
+                    Err(_) => break,
+                };
+                let frame = match encode_msg(&next) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        eprintln!("agent-bus: encode response failed: {e}");
+                        fatal = true;
+                        break;
+                    }
+                };
+                if buf.len() + frame.len() > MAX_BATCH_BYTES {
+                    overflow = Some(frame);
+                    break;
+                }
+                buf.extend_from_slice(&frame);
             }
             if wh.write_all(&buf).await.is_err() {
                 break;
             }
             if wh.flush().await.is_err() {
+                break;
+            }
+            carry = overflow;
+            if fatal {
                 break;
             }
         }

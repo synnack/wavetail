@@ -11,6 +11,12 @@
  *       Drive N keyed association + EAP conversations over one multiplexed
  *       connection (assoc report, identity, (rounds-1) MD5-style responses),
  *       print DONE lines, exit 0 when all clients completed.
+ *
+ *   agent_bus_e2e --stdio <port> <cert> <key> <ca> <timeout-ms>
+ *       Interactive EAP relay over the real bus client: each stdin line is an
+ *       EAP packet hex string; send it as an 802.11 EAPoL frame via
+ *       /v1/agent/eap and print "FRAME <hex>" for each returned raw frame,
+ *       followed by "END".
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -19,6 +25,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <libubox/uloop.h>
 #include <json-c/json.h>
 #include "agent_bus.h"
@@ -237,8 +246,258 @@ static void ready_cb(struct uloop_timeout *t)
 		storm_send(i, 0);
 }
 
+/* ---- stdio EAP relay mode ---- */
+static struct uloop_fd g_stdin_fd;
+static char g_stdin_buf[16384];
+static size_t g_stdin_len;
+static bool g_stdio_inflight;
+static bool g_stdio_eof;
+static bool g_stdio_failed;
+
+static void stdio_fail(const char *msg)
+{
+	fprintf(stderr, "stdio error: %s\n", msg);
+	fprintf(stdout, "ERROR %s\n", msg);
+	fflush(stdout);
+	g_stdio_failed = true;
+	g_rc = 1;
+	uloop_end();
+}
+
+static void stdio_process_lines(void);
+
+static void stdio_cb(void *ctx, bool ok, const char *status,
+		     const char *body, size_t len)
+{
+	(void)ctx;
+	g_stdio_inflight = false;
+	if (!ok || !body) {
+		stdio_fail(status ? status : "request failed");
+		return;
+	}
+	json_object *root = json_tokener_parse(body);
+	if (!root) {
+		stdio_fail("bad response json");
+		return;
+	}
+	json_object *frames = NULL;
+	if (!json_object_object_get_ex(root, "frames", &frames) || !frames ||
+	    json_object_get_type(frames) != json_type_array) {
+		json_object_put(root);
+		stdio_fail("missing frames");
+		return;
+	}
+	size_t nframes = json_object_array_length(frames);
+	for (size_t i = 0; i < nframes; i++) {
+		json_object *e = json_object_array_get_idx(frames, i);
+		const char *hex = e ? json_object_get_string(e) : NULL;
+		if (!hex) {
+			json_object_put(root);
+			stdio_fail("bad frame entry");
+			return;
+		}
+		printf("FRAME %s\n", hex);
+	}
+	json_object_put(root);
+	printf("END\n");
+	fflush(stdout);
+	if (g_stdio_eof)
+		uloop_end();
+	else
+		stdio_process_lines();
+	(void)len;
+}
+
+static void stdio_send_eap(const char *hex)
+{
+	size_t hlen = strlen(hex);
+	if (hlen == 0 || (hlen & 1) || hlen > 65536) {
+		stdio_fail("bad eap hex length");
+		return;
+	}
+	size_t elen = hlen / 2;
+	unsigned char *eap = malloc(elen);
+	if (!eap) {
+		stdio_fail("oom");
+		return;
+	}
+	for (size_t i = 0; i < elen; i++) {
+		char hi = hex[i * 2], lo = hex[i * 2 + 1];
+		int a = (hi >= '0' && hi <= '9') ? hi - '0' :
+			(hi >= 'a' && hi <= 'f') ? hi - 'a' + 10 :
+			(hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 : -1;
+		int b = (lo >= '0' && lo <= '9') ? lo - '0' :
+			(lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 :
+			(lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : -1;
+		if (a < 0 || b < 0) {
+			free(eap);
+			stdio_fail("bad eap hex digit");
+			return;
+		}
+		eap[i] = (unsigned char)((a << 4) | b);
+	}
+	static const unsigned char client[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x01};
+	static const unsigned char llc[8] = {0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e};
+	size_t mlen = 24 + 8 + 4 + elen;
+	unsigned char *mpdu = malloc(mlen);
+	if (!mpdu) {
+		free(eap);
+		stdio_fail("oom");
+		return;
+	}
+	size_t n = 0;
+	memset(mpdu, 0, 24);
+	mpdu[n++] = 0x08;
+	mpdu[n++] = 0x01;
+	n += 2;
+	for (int i = 0; i < 6; i++) mpdu[n++] = bssid[i];
+	for (int i = 0; i < 6; i++) mpdu[n++] = client[i];
+	for (int i = 0; i < 6; i++) mpdu[n++] = bssid[i];
+	n += 2;
+	memcpy(mpdu + n, llc, 8);
+	n += 8;
+	mpdu[n++] = 2;
+	mpdu[n++] = 0;
+	mpdu[n++] = (unsigned char)((elen >> 8) & 0xff);
+	mpdu[n++] = (unsigned char)(elen & 0xff);
+	memcpy(mpdu + n, eap, elen);
+	n += elen;
+	free(eap);
+
+	char *frame_hex = malloc(n * 2 + 1);
+	if (!frame_hex) {
+		free(mpdu);
+		stdio_fail("oom");
+		return;
+	}
+	static const char hx[] = "0123456789abcdef";
+	for (size_t i = 0; i < n; i++) {
+		frame_hex[i * 2] = hx[(mpdu[i] >> 4) & 0xf];
+		frame_hex[i * 2 + 1] = hx[mpdu[i] & 0xf];
+	}
+	frame_hex[n * 2] = 0;
+	free(mpdu);
+	size_t blen = n * 2 + 256;
+	char *body = malloc(blen);
+	if (!body) {
+		free(frame_hex);
+		stdio_fail("oom");
+		return;
+	}
+	int len = snprintf(body, blen,
+		"{\"src\":\"02:aa:bb:00:00:01\",\"dst\":\"02:aa:bb:00:00:10\",\"iface\":\"w2v5\",\"frame\":\"%s\"}",
+		frame_hex);
+	free(frame_hex);
+	if (len <= 0 || (size_t)len >= blen) {
+		free(body);
+		stdio_fail("body overflow");
+		return;
+	}
+	g_stdio_inflight = true;
+	if (!agent_bus_request("POST", "/v1/agent/eap", body, (size_t)len,
+			       stdio_cb, NULL)) {
+		g_stdio_inflight = false;
+		free(body);
+		stdio_fail("enqueue failed");
+		return;
+	}
+	free(body);
+}
+
+static void stdio_process_lines(void)
+{
+	while (!g_stdio_inflight && !g_stdio_failed) {
+		char *nl = memchr(g_stdin_buf, '\n', g_stdin_len);
+		if (!nl)
+			break;
+		size_t line_len = (size_t)(nl - g_stdin_buf);
+		*nl = 0;
+		char *line = g_stdin_buf;
+		if (line_len && line[line_len - 1] == '\r') {
+			line[line_len - 1] = 0;
+			line_len--;
+		}
+		memmove(g_stdin_buf, nl + 1, g_stdin_len - line_len - 1);
+		g_stdin_len -= line_len + 1;
+		if (line_len == 0)
+			continue;
+		stdio_send_eap(line);
+	}
+}
+
+static void stdio_stdin_cb(struct uloop_fd *u, unsigned int events)
+{
+	(void)u;
+	(void)events;
+	for (;;) {
+		if (g_stdin_len >= sizeof(g_stdin_buf) - 1) {
+			stdio_fail("stdin line too long");
+			return;
+		}
+		ssize_t n = read(0, g_stdin_buf + g_stdin_len,
+				 sizeof(g_stdin_buf) - 1 - g_stdin_len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			stdio_fail("stdin read failed");
+			return;
+		}
+		if (n == 0) {
+			g_stdio_eof = true;
+			uloop_fd_delete(&g_stdin_fd);
+			break;
+		}
+		g_stdin_len += (size_t)n;
+	}
+	g_stdin_buf[g_stdin_len] = 0;
+	stdio_process_lines();
+	if (g_stdio_eof && !g_stdio_inflight && g_stdin_len == 0 && !g_stdio_failed) {
+		g_rc = 0;
+		uloop_end();
+	}
+}
+
+static void stdio_ready_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	if (!agent_bus_ready()) {
+		uloop_timeout_set(t, 1);
+		return;
+	}
+	g_stdin_fd.fd = 0;
+	g_stdin_fd.cb = stdio_stdin_cb;
+	uloop_fd_add(&g_stdin_fd, ULOOP_READ);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && !strcmp(argv[1], "--stdio")) {
+		if (argc != 7) {
+			fprintf(stderr,
+				"usage: %s --stdio port cert key ca timeout_ms\n",
+				argv[0]);
+			return 2;
+		}
+		int port = atoi(argv[2]);
+		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
+		g_timeout_ms = strtoull(argv[6], NULL, 10);
+		if (port <= 0 || !g_timeout_ms)
+			return 2;
+		int fl = fcntl(0, F_GETFL, 0);
+		if (fl >= 0)
+			(void)fcntl(0, F_SETFL, fl | O_NONBLOCK);
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		g_ready_timer.cb = stdio_ready_cb;
+		uloop_timeout_set(&g_ready_timer, 1);
+		uloop_run();
+		uloop_done();
+		return g_stdio_failed ? 1 : g_rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "--storm")) {
 		if (argc != 9) {
 			fprintf(stderr,

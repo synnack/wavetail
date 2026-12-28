@@ -255,12 +255,13 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
         if out.contains_key(&ap) {
             continue;
         }
-        let Some(value) = store
-            .ap_user_fields(&ap, "fleet", at)
-            .into_iter()
-            .find(|(field, _)| field == "fleet")
-            .map(|(_, v)| v)
-        else {
+        let Some(value) = store.get(
+            &StateKey::UserField {
+                client: format!("ap:{ap}"),
+                field: "fleet".into(),
+            },
+            at,
+        ) else {
             continue;
         };
         let floor = value.get("floor").and_then(|v| v.as_str()).unwrap_or("");
@@ -301,25 +302,21 @@ fn are_neighbors(a: &(String, f64, f64, f64), b: &(String, f64, f64, f64)) -> bo
     }
 }
 
-/// Floorplan neighbors of an AP (excluding itself), matching the RF planner's
-/// neighbor rule (same floor <=20 m, adjacent floor <=10 m).
-pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(u64, String), (u64, Vec<String>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let seq = store.config_mutation_seq();
-    let key = (store.instance_id(), ap_cn.to_string());
-    if let Ok(map) = cache.lock() {
-        if let Some((cached_seq, cached)) = map.get(&key) {
-            if *cached_seq == seq {
-                return cached.clone();
-            }
-        }
-    }
-    let pos = ap_positions(store, at);
+/// Cached floorplan AP positions for neighbor computation.
+pub(crate) struct TopologyCache {
+    seq: u64,
+    computed_at: u64,
+    valid_until: Option<u64>,
+    positions: HashMap<String, (String, f64, f64, f64)>,
+}
+
+fn neighbors_from_positions(
+    pos: &HashMap<String, (String, f64, f64, f64)>,
+    ap_cn: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(anchor) = pos.get(ap_cn) {
-        for (name, p) in &pos {
+        for (name, p) in pos {
             if name == ap_cn {
                 continue;
             }
@@ -329,9 +326,34 @@ pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
         }
     }
     out.sort();
-    if let Ok(mut map) = cache.lock() {
+    out
+}
+
+/// Floorplan neighbors of an AP (excluding itself), matching the RF planner's
+/// neighbor rule (same floor <=20 m, adjacent floor <=10 m).
+pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
+    let seq = store.config_mutation_seq();
+    if let Ok(guard) = store.topology_cache.lock() {
+        if let Some(c) = guard.as_ref() {
+            if c.seq == seq
+                && at >= c.computed_at
+                && c.valid_until.map_or(true, |v| at < v)
+            {
+                return neighbors_from_positions(&c.positions, ap_cn);
+            }
+        }
+    }
+    let pos = ap_positions(store, at);
+    let valid_until = store.topology_min_expiry();
+    let out = neighbors_from_positions(&pos, ap_cn);
+    if let Ok(mut guard) = store.topology_cache.lock() {
         if store.config_mutation_seq() == seq {
-            map.insert(key, (seq, out.clone()));
+            *guard = Some(TopologyCache {
+                seq,
+                computed_at: at,
+                valid_until,
+                positions: pos,
+            });
         }
     }
     out
@@ -839,5 +861,53 @@ mod tests {
         // Moving it back must restore the neighbor relation immediately.
         place(&s, "1", 0.0, "ap2", 3.0, 1.0);
         assert_eq!(neighbor_aps(&s, "ap1", now), vec!["ap2".to_string()]);
+    }
+
+    #[test]
+    fn neighbor_cache_honours_floorplan_expiry() {
+        let s = store();
+        profile(&s, "ap1", "w2v5", "ssid", "sae", true, false);
+        profile(&s, "ap2", "w2v5", "ssid", "sae", true, false);
+        bss(&s, "ap1", "w2v5", "02:00:00:00:05:01");
+        bss(&s, "ap2", "w2v5", "02:00:00:00:05:02");
+        let now = crate::now_ms();
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(),
+            site: "s".into(),
+            holes: vec![],
+            name: "1".into(),
+            width_m: 100.0,
+            height_m: 100.0,
+            image_svg: None,
+            scale_m_per_unit: 1.0,
+            scale_source: String::new(),
+            scale_confidence: 1.0,
+            walls: vec![],
+            ap_placements: vec![
+                crate::rf::ApPlacement {
+                    ap: "ap1".into(), x: 1.0, y: 1.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
+                },
+                crate::rf::ApPlacement {
+                    ap: "ap2".into(), x: 2.0, y: 1.0, height_m: 3.0,
+                    facing_deg: None, azimuth_deg: None, elevation_deg: None,
+                    tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None,
+                },
+            ],
+            areas: Vec::new(),
+            default_wall_profile: None,
+            default_wall_attenuation_db: 3.0,
+            floor_attenuation_db: 12.0,
+            z_m: Some(0.0),
+        };
+        s.set_local(
+            StateKey::UserField { client: "floorplan:1".into(), field: "config".into() },
+            serde_json::to_value(&fp).unwrap(),
+            Some(now + 1000),
+        );
+        assert_eq!(neighbor_aps(&s, "ap1", now), vec!["ap2".to_string()]);
+        assert!(neighbor_aps(&s, "ap1", now + 1000).is_empty(),
+            "expired floorplan must not keep cached neighbors");
     }
 }

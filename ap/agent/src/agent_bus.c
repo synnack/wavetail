@@ -75,8 +75,14 @@ struct bus_conn {
 	uint64_t state_at_ms;
 	uint64_t last_ping_ms;
 	uint64_t next_id;
+	uint64_t generation;
 	bool in_drive;
 	bool drive_scheduled;
+	bool reinit_pending;
+	char next_host[256];
+	int next_port;
+	char next_cert[256], next_key[256], next_ca[256];
+	char next_ap_name[128];
 	struct bus_req *pending_head, *pending_tail;
 	struct bus_req *out_head, *out_tail;
 	unsigned char *wbuf;
@@ -138,6 +144,16 @@ static void bus_fail_req(struct bus_req *r, const char *status)
 		r->cb(r->ctx, false, status, NULL, 0);
 	free(r->ctx);
 	bus_free_req(r);
+}
+
+static void bus_fail_list(struct bus_req *r, const char *status)
+{
+	while (r) {
+		struct bus_req *next = r->next;
+		r->next = NULL;
+		bus_fail_req(r, status);
+		r = next;
+	}
 }
 
 static void bus_set_events(struct bus_conn *c, bool want_read, bool want_write)
@@ -288,6 +304,13 @@ static void bus_start_connect(struct bus_conn *c)
 {
 	if (c->state != BUS_CLOSED)
 		return;
+	if (c->in_drive) {
+		/* A failure callback may request a reconnect while bus_drive is
+		 * unwinding; defer to the event loop so we never reenter it. */
+		if (!c->retry_timer.pending)
+			uloop_timeout_set(&c->retry_timer, 0);
+		return;
+	}
 	if (!c->host[0] || c->port <= 0)
 		return;
 	struct addrinfo hints = {0}, *res = NULL;
@@ -298,6 +321,7 @@ static void bus_start_connect(struct bus_conn *c)
 	if (getaddrinfo(c->host, port, &hints, &res) != 0 || !res)
 		return;
 	int fd = -1;
+	bool immediate_connected = false;
 	for (int pass = 0; pass < 2 && fd < 0; pass++) {
 		for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
 			if (ai->ai_family != (pass ? AF_INET : AF_INET6))
@@ -318,8 +342,9 @@ static void bus_start_connect(struct bus_conn *c)
 			if (rc == 0) {
 				fd = sfd;
 				c->fd = fd;
-				c->state = BUS_HANDSHAKE;
+				c->state = BUS_CONNECTING;
 				c->state_at_ms = bus_now_ms();
+				immediate_connected = true;
 				break;
 			}
 			if (errno == EINPROGRESS || errno == EWOULDBLOCK) {
@@ -335,7 +360,7 @@ static void bus_start_connect(struct bus_conn *c)
 	freeaddrinfo(res);
 	if (fd < 0)
 		return;
-	if (c->state == BUS_HANDSHAKE)
+	if (immediate_connected && !c->in_drive)
 		bus_drive(c);
 	else
 		bus_set_events(c, false, true);
@@ -596,6 +621,7 @@ static void bus_handle_frame(struct bus_conn *c, const char *json, size_t len)
 
 static void bus_consume_frames(struct bus_conn *c)
 {
+	uint64_t gen = c->generation;
 	size_t off = 0;
 	while (c->rlen - off >= 4) {
 		size_t flen = (size_t)c->rbuf[off] << 24 |
@@ -609,7 +635,7 @@ static void bus_consume_frames(struct bus_conn *c)
 		if (c->rlen - off < 4 + flen)
 			break;
 		bus_handle_frame(c, (const char *)c->rbuf + off + 4, flen);
-		if (c->state == BUS_CLOSED)
+		if (c->state == BUS_CLOSED || c->generation != gen)
 			return;
 		off += 4 + flen;
 	}
@@ -773,6 +799,17 @@ static void bus_drive(struct bus_conn *c)
 	c->in_drive = false;
 	if (c->state != BUS_CLOSED)
 		bus_set_events(c, want_read, want_write);
+	if (c->reinit_pending) {
+		char host[256], cert[256], key[256], ca[256], ap_name[128];
+		int port = c->next_port;
+		memcpy(host, c->next_host, sizeof(host));
+		memcpy(cert, c->next_cert, sizeof(cert));
+		memcpy(key, c->next_key, sizeof(key));
+		memcpy(ca, c->next_ca, sizeof(ca));
+		memcpy(ap_name, c->next_ap_name, sizeof(ap_name));
+		c->reinit_pending = false;
+		agent_bus_init(c->idx, host, port, cert, key, ca, ap_name);
+	}
 }
 
 static void bus_fd_cb(struct uloop_fd *u, unsigned int events)
@@ -934,7 +971,24 @@ void agent_bus_init(int idx, const char *host, int port,
 	if (idx >= g_bus_n)
 		g_bus_n = idx + 1;
 	struct bus_conn *c = &g_bus[idx];
+	if (c->initialized && c->in_drive) {
+		/* Reinitializing from inside a frame/push callback must not free
+		 * buffers or SSL state still in use by the outer bus_drive. */
+		snprintf(c->next_host, sizeof(c->next_host), "%s", host ? host : "");
+		c->next_port = port;
+		snprintf(c->next_cert, sizeof(c->next_cert), "%s", cert ? cert : "");
+		snprintf(c->next_key, sizeof(c->next_key), "%s", key ? key : "");
+		snprintf(c->next_ca, sizeof(c->next_ca), "%s", ca ? ca : "");
+		snprintf(c->next_ap_name, sizeof(c->next_ap_name), "%s", ap_name ? ap_name : "");
+		c->reinit_pending = true;
+		return;
+	}
+	struct bus_req *old_pending = NULL, *old_out = NULL;
 	if (c->initialized) {
+		old_pending = c->pending_head;
+		old_out = c->out_head;
+		c->pending_head = c->pending_tail = NULL;
+		c->out_head = c->out_tail = NULL;
 		uloop_timeout_cancel(&c->tick_timer);
 		uloop_timeout_cancel(&c->retry_timer);
 		uloop_timeout_cancel(&c->drive_timer);
@@ -949,10 +1003,12 @@ void agent_bus_init(int idx, const char *host, int port,
 		free(c->wbuf);
 		free(c->rbuf);
 	}
+	uint64_t generation = c->generation + 1;
 	memset(c, 0, sizeof(*c));
 	c->idx = idx;
 	c->fd = -1;
 	c->state = BUS_CLOSED;
+	c->generation = generation;
 	snprintf(c->host, sizeof(c->host), "%s", host ? host : "");
 	c->port = port;
 	snprintf(c->cert, sizeof(c->cert), "%s", cert ? cert : "");
@@ -966,6 +1022,10 @@ void agent_bus_init(int idx, const char *host, int port,
 	c->initialized = true;
 	uloop_timeout_set(&c->tick_timer, BUS_TICK_MS);
 	bus_start_connect(c);
+	if (old_pending || old_out) {
+		bus_fail_list(old_pending, "reinitialized");
+		bus_fail_list(old_out, "reinitialized");
+	}
 }
 
 bool agent_bus_ready(void)
@@ -988,7 +1048,7 @@ static char *bus_build_request(uint64_t id, const char *method,
 	for (const char *p = path; *p; p++)
 		if ((unsigned char)*p < 0x20 || *p == '"' || *p == '\\')
 			return NULL;
-	size_t cap = 160 + body_len * 4;
+	size_t cap = strlen(method) + strlen(path) + 128 + body_len * 4 + 4;
 	char *out = malloc(cap);
 	if (!out)
 		return NULL;

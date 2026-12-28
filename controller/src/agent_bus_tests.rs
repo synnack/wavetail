@@ -778,4 +778,631 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             "1024-client assoc+EAP+DHCPv4+RA/NS+DHCPv6 took {total_ms} ms (eap={eap_ms} proxy={proxy_ms}); target < {limit} ms");
         crate::eap_relay::test_reset();
     }
+
+
+    // --- Real EAP method coverage through the C agent bus ---
+    //
+    // The C agent (agent_bus_e2e --stdio) relays raw 802.11 EAPoL frames over
+    // the real mTLS agent bus. The test drives a real EAP method peer
+    // (EAP-TLS, EAP-TTLS/PAP, EAP-TTLS/GTC, EAP-GTC) and a mock RADIUS server
+    // that terminates the method over TLS using rustls.
+
+    use std::io::{BufRead, BufReader as StdBufReader, Read as _, Write as _};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::{ClientConnection, ServerConnection};
+
+    const METHOD_SECRET: &[u8] = b"relay-test-secret";
+    const EAP_GTC: u8 = 6;
+    const EAP_TLS: u8 = 13;
+    const EAP_TTLS: u8 = 21;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EapMethod {
+        Tls,
+        TtlsPap,
+        TtlsGtc,
+        Gtc,
+    }
+
+    trait TlsPump {
+        fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, String>;
+        fn send_app(&mut self, data: &[u8]) -> Result<Vec<u8>, String>;
+        fn read_app(&mut self) -> Vec<u8>;
+        fn handshaking(&self) -> bool;
+    }
+
+    fn pump_tls<C: TlsPump>(c: &mut C, input: &[u8]) -> Result<Vec<u8>, String> {
+        c.feed(input)
+    }
+
+    macro_rules! impl_tls_pump {
+        ($t:ty) => {
+            impl TlsPump for $t {
+                fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
+                    let mut rd = input;
+                    while !rd.is_empty() {
+                        let n = self.read_tls(&mut rd).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    self.process_new_packets().map_err(|e| e.to_string())?;
+                    let mut out = Vec::new();
+                    while self.wants_write() {
+                        self.write_tls(&mut out).map_err(|e| e.to_string())?;
+                    }
+                    Ok(out)
+                }
+                fn send_app(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+                    self.writer().write_all(data).map_err(|e| e.to_string())?;
+                    let mut out = Vec::new();
+                    while self.wants_write() {
+                        self.write_tls(&mut out).map_err(|e| e.to_string())?;
+                    }
+                    Ok(out)
+                }
+                fn read_app(&mut self) -> Vec<u8> {
+                    let mut out = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match self.reader().read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => out.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    out
+                }
+                fn handshaking(&self) -> bool {
+                    self.is_handshaking()
+                }
+            }
+        };
+    }
+    impl_tls_pump!(ClientConnection);
+    impl_tls_pump!(ServerConnection);
+
+    fn eap_packet(code: u8, id: u8, typ: Option<u8>, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![code, id, 0, 0];
+        if let Some(t) = typ {
+            v.push(t);
+        }
+        v.extend_from_slice(data);
+        let len = v.len() as u16;
+        v[2..4].copy_from_slice(&len.to_be_bytes());
+        v
+    }
+
+    fn add_eap_attrs(pkt: &mut crate::radius::Packet, eap: &[u8]) {
+        for chunk in eap.chunks(253) {
+            pkt.add(crate::radius::ATTR_EAP_MESSAGE, chunk.to_vec());
+        }
+    }
+
+    fn finalize_method_response(pkt: &mut crate::radius::Packet, req_auth: &[u8; 16]) {
+        crate::radius::set_message_authenticator(pkt, Some(req_auth), METHOD_SECRET);
+        crate::radius::sign_response_authenticator(pkt, req_auth, METHOD_SECRET);
+    }
+
+    fn method_accept(req: &crate::radius::Packet) -> crate::radius::Packet {
+        let mut resp = crate::radius::Packet {
+            code: crate::radius::ACCESS_ACCEPT,
+            id: req.id,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        resp.add(crate::radius::ATTR_USER_NAME, b"walter".to_vec());
+        add_eap_attrs(&mut resp, &[3, 1, 0, 4]);
+        let recv = vec![0x11u8; 32];
+        let send = vec![0x22u8; 32];
+        crate::radius::replace_mppe_keys(&mut resp, METHOD_SECRET, &req.authenticator, &recv, &send);
+        resp
+    }
+
+    fn send_method_challenge(sock: &UdpSocket, peer: SocketAddr, req: &crate::radius::Packet, eap_req: &[u8]) {
+        let mut ch = crate::radius::Packet {
+            code: crate::radius::ACCESS_CHALLENGE,
+            id: req.id,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        add_eap_attrs(&mut ch, eap_req);
+        ch.add(crate::radius::ATTR_STATE, b"method-state".to_vec());
+        finalize_method_response(&mut ch, &req.authenticator);
+        let _ = sock.send_to(&ch.encode(), peer);
+    }
+
+    fn avp(code: u32, data: &[u8]) -> Vec<u8> {
+        let len = 8 + data.len();
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(&code.to_be_bytes());
+        v.push(0);
+        v.push(((len >> 16) & 0xff) as u8);
+        v.push(((len >> 8) & 0xff) as u8);
+        v.push((len & 0xff) as u8);
+        v.extend_from_slice(data);
+        v
+    }
+
+    fn parse_avps(data: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 8 <= data.len() {
+            let code = u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+            let flags = data[i + 4];
+            let len = ((data[i + 5] as usize) << 16)
+                | ((data[i + 6] as usize) << 8)
+                | data[i + 7] as usize;
+            if len < 8 || i + len > data.len() {
+                break;
+            }
+            let mut off = i + 8;
+            if flags & 0x40 != 0 {
+                off += 4;
+            }
+            if off <= i + len {
+                out.push((code, data[off..i + len].to_vec()));
+            }
+            i += len;
+        }
+        out
+    }
+
+    fn spawn_method_radius(
+        certs: &TestCerts,
+        method: EapMethod,
+        stop: Arc<AtomicBool>,
+    ) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        let addr = srv.local_addr().unwrap();
+        let server_cfg = crate::transport::server_config(&certs.srv_crt, &certs.srv_key, &certs.ca)
+            .expect("eap method tls server config");
+        let h = std::thread::spawn(move || {
+            let mut tls: Option<ServerConnection> = None;
+            let mut buf = [0u8; 8192];
+            while !stop.load(AtomicOrdering::Relaxed) {
+                let (n, peer) = match srv.recv_from(&mut buf) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let req = match crate::radius::Packet::parse(&buf[..n]) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if req.code == 4 {
+                    let mut acc = crate::radius::Packet {
+                        code: 5,
+                        id: req.id,
+                        authenticator: [0; 16],
+                        attrs: Vec::new(),
+                    };
+                    crate::radius::sign_response_authenticator(&mut acc, &req.authenticator, METHOD_SECRET);
+                    let _ = srv.send_to(&acc.encode(), peer);
+                    continue;
+                }
+                if req.code != crate::radius::ACCESS_REQUEST {
+                    continue;
+                }
+                let mut eap = Vec::new();
+                for a in req.get_all(crate::radius::ATTR_EAP_MESSAGE) {
+                    eap.extend_from_slice(a);
+                }
+                if eap.len() < 5 || eap[0] != 2 {
+                    continue;
+                }
+                let eap_id = eap[1];
+                let eap_type = eap[4];
+                let payload = &eap[5..];
+                if eap_type == 1 {
+                    let start = match method {
+                        EapMethod::Tls => eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TLS), &[0x20]),
+                        EapMethod::TtlsPap | EapMethod::TtlsGtc => {
+                            eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &[0x20])
+                        }
+                        EapMethod::Gtc => {
+                            eap_packet(1, eap_id.wrapping_add(1), Some(EAP_GTC), b"Password:")
+                        }
+                    };
+                    send_method_challenge(&srv, peer, &req, &start);
+                    continue;
+                }
+                let accepted = match method {
+                    EapMethod::Gtc => {
+                        eap_type == EAP_GTC && payload == b"secret"
+                    }
+                    EapMethod::Tls => {
+                        if eap_type != EAP_TLS || payload.is_empty() {
+                            false
+                        } else {
+                            let conn = tls.get_or_insert_with(|| {
+                                ServerConnection::new(server_cfg.clone()).unwrap()
+                            });
+                            let out = match pump_tls(conn, &payload[1..]) {
+                                Ok(o) => o,
+                                Err(_) => continue,
+                            };
+                            if conn.handshaking() {
+                                if !out.is_empty() {
+                                    let mut data = vec![0u8];
+                                    data.extend_from_slice(&out);
+                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TLS), &data);
+                                    send_method_challenge(&srv, peer, &req, &ch);
+                                }
+                                continue;
+                            }
+                            true
+                        }
+                    }
+                    EapMethod::TtlsPap => {
+                        if eap_type != EAP_TTLS || payload.is_empty() {
+                            false
+                        } else {
+                            let conn = tls.get_or_insert_with(|| {
+                                ServerConnection::new(server_cfg.clone()).unwrap()
+                            });
+                            let out = match pump_tls(conn, &payload[1..]) {
+                                Ok(o) => o,
+                                Err(_) => continue,
+                            };
+                            if conn.handshaking() {
+                                if !out.is_empty() {
+                                    let mut data = vec![0u8];
+                                    data.extend_from_slice(&out);
+                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
+                                    send_method_challenge(&srv, peer, &req, &ch);
+                                }
+                                continue;
+                            }
+                            let app = conn.read_app();
+                            let avps = parse_avps(&app);
+                            let user = avps.iter().find(|(c, _)| *c == 1).map(|(_, v)| v.as_slice());
+                            let pass = avps.iter().find(|(c, _)| *c == 2).map(|(_, v)| v.as_slice());
+                            user == Some(b"walter") && pass == Some(b"secret")
+                        }
+                    }
+                    EapMethod::TtlsGtc => {
+                        if eap_type != EAP_TTLS || payload.is_empty() {
+                            false
+                        } else {
+                            let conn = tls.get_or_insert_with(|| {
+                                ServerConnection::new(server_cfg.clone()).unwrap()
+                            });
+                            let out = match pump_tls(conn, &payload[1..]) {
+                                Ok(o) => o,
+                                Err(_) => continue,
+                            };
+                            if conn.handshaking() {
+                                if !out.is_empty() {
+                                    let mut data = vec![0u8];
+                                    data.extend_from_slice(&out);
+                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
+                                    send_method_challenge(&srv, peer, &req, &ch);
+                                }
+                                continue;
+                            }
+                            let app = conn.read_app();
+                            let avps = parse_avps(&app);
+                            let inner = avps
+                                .iter()
+                                .find(|(c, _)| *c == 79)
+                                .map(|(_, v)| v.clone());
+                            match inner {
+                                Some(inner_eap) if inner_eap.len() >= 5 && inner_eap[0] == 2 => {
+                                    if inner_eap[4] == 1 {
+                                        let req_eap = eap_packet(
+                                            1,
+                                            inner_eap[1].wrapping_add(1),
+                                            Some(EAP_GTC),
+                                            b"Password:",
+                                        );
+                                        let avp_bytes = avp(79, &req_eap);
+                                        let sent = match conn.send_app(&avp_bytes) {
+                                            Ok(o) => o,
+                                            Err(_) => continue,
+                                        };
+                                        let mut tls_out = out;
+                                        tls_out.extend_from_slice(&sent);
+                                        let mut data = vec![0u8];
+                                        data.extend_from_slice(&tls_out);
+                                        let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
+                                        send_method_challenge(&srv, peer, &req, &ch);
+                                        continue;
+                                    }
+                                    inner_eap[4] == EAP_GTC && &inner_eap[5..] == b"secret"
+                                }
+                                _ => false,
+                            }
+                        }
+                    }
+                };
+                if accepted {
+                    let mut acc = method_accept(&req);
+                    finalize_method_response(&mut acc, &req.authenticator);
+                    let _ = srv.send_to(&acc.encode(), peer);
+                }
+            }
+        });
+        (h, addr)
+    }
+
+    struct StdioHarness {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: StdBufReader<ChildStdout>,
+    }
+
+    impl StdioHarness {
+        fn spawn(harness: &std::path::Path, port: u16, certs: &TestCerts) -> Self {
+            let mut child = Command::new(harness)
+                .args([
+                    "--stdio",
+                    &port.to_string(),
+                    &certs.cli_crt.to_string_lossy(),
+                    &certs.cli_key.to_string_lossy(),
+                    &certs.ca.to_string_lossy(),
+                    "15000",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn stdio harness");
+            let stdin = child.stdin.take().unwrap();
+            let stdout = StdBufReader::new(child.stdout.take().unwrap());
+            Self { child, stdin, stdout }
+        }
+
+        fn exchange(&mut self, eap: &[u8]) -> Vec<Vec<u8>> {
+            let hex: String = eap.iter().map(|b| format!("{b:02x}")).collect();
+            writeln!(self.stdin, "{hex}").unwrap();
+            self.stdin.flush().unwrap();
+            let mut frames = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = self.stdout.read_line(&mut line).unwrap();
+                if n == 0 {
+                    panic!("stdio harness exited before END");
+                }
+                let line = line.trim();
+                if let Some(h) = line.strip_prefix("FRAME ") {
+                    let bytes: Vec<u8> = (0..h.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                        .collect();
+                    frames.push(bytes);
+                } else if line == "END" {
+                    break;
+                } else if let Some(e) = line.strip_prefix("ERROR ") {
+                    panic!("stdio harness error: {e}");
+                }
+            }
+            frames
+        }
+    }
+
+    impl Drop for StdioHarness {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn eap_from_frame(raw: &[u8]) -> Option<Vec<u8>> {
+        if raw.len() < 36 {
+            return None;
+        }
+        if &raw[24..32] != &[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] {
+            return None;
+        }
+        if raw[33] != 0 {
+            return None;
+        }
+        let elen = u16::from_be_bytes([raw[34], raw[35]]) as usize;
+        if raw.len() < 36 + elen {
+            return None;
+        }
+        Some(raw[36..36 + elen].to_vec())
+    }
+
+    fn frame_is_m1(raw: &[u8]) -> bool {
+        raw.len() > 33 && &raw[24..32] == &[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] && raw[33] == 3
+    }
+
+    fn drive_eap_method(
+        h: &mut StdioHarness,
+        certs: &TestCerts,
+        method: EapMethod,
+    ) -> (bool, bool) {
+        let client_cfg = crate::transport::client_config(&certs.cli_crt, &certs.cli_key, &certs.ca)
+            .expect("eap method tls client config");
+        let mut tls: Option<ClientConnection> = None;
+        let mut inner_started = false;
+        let mut last_m1 = false;
+        let mut outgoing = Some(eap_packet(2, 1, Some(1), b"walter"));
+        for _ in 0..40 {
+            let Some(resp) = outgoing.take() else { break };
+            let frames = h.exchange(&resp);
+            last_m1 = frames.iter().any(|f| frame_is_m1(f));
+            let mut eap_req = None;
+            let mut success = false;
+            for f in &frames {
+                if let Some(eap) = eap_from_frame(f) {
+                    if eap.len() >= 4 && eap[0] == 3 {
+                        success = true;
+                    } else if eap.len() >= 5 && eap[0] == 1 {
+                        eap_req = Some(eap);
+                    }
+                }
+            }
+            if success {
+                return (true, last_m1);
+            }
+            let Some(eap) = eap_req else { break };
+            let req_id = eap[1];
+            let typ = eap[4];
+            let payload = &eap[5..];
+            match typ {
+                1 => {
+                    outgoing = Some(eap_packet(2, req_id, Some(1), b"walter"));
+                }
+                EAP_GTC if method == EapMethod::Gtc => {
+                    outgoing = Some(eap_packet(2, req_id, Some(EAP_GTC), b"secret"));
+                }
+                EAP_TLS | EAP_TTLS => {
+                    if payload.is_empty() {
+                        break;
+                    }
+                    let flags = payload[0];
+                    let tls_in = &payload[1..];
+                    let conn = tls.get_or_insert_with(|| {
+                        ClientConnection::new(
+                            client_cfg.clone(),
+                            ServerName::try_from("localhost".to_string()).unwrap(),
+                        )
+                        .unwrap()
+                    });
+                    let mut tls_out = if flags & 0x20 != 0 {
+                        pump_tls(conn, &[]).unwrap()
+                    } else {
+                        pump_tls(conn, tls_in).unwrap()
+                    };
+                    if !conn.handshaking() {
+                        match method {
+                            EapMethod::TtlsPap if !inner_started => {
+                                inner_started = true;
+                                let mut inner = avp(1, b"walter");
+                                inner.extend_from_slice(&avp(2, b"secret"));
+                                let app_out = conn.send_app(&inner).unwrap();
+                                tls_out.extend_from_slice(&app_out);
+                            }
+                            EapMethod::TtlsGtc => {
+                                let app = conn.read_app();
+                                let avps = parse_avps(&app);
+                                let inner_req = avps
+                                    .iter()
+                                    .find(|(c, _)| *c == 79)
+                                    .map(|(_, v)| v.clone());
+                                if !inner_started {
+                                    inner_started = true;
+                                    let inner_id = eap_packet(2, 1, Some(1), b"walter");
+                                    let app_out = conn.send_app(&avp(79, &inner_id)).unwrap();
+                                    tls_out.extend_from_slice(&app_out);
+                                } else if let Some(ir) = inner_req {
+                                    if ir.len() >= 5 && ir[0] == 1 && ir[4] == EAP_GTC {
+                                        let inner_resp =
+                                            eap_packet(2, ir[1], Some(EAP_GTC), b"secret");
+                                        let app_out =
+                                            conn.send_app(&avp(79, &inner_resp)).unwrap();
+                                        tls_out.extend_from_slice(&app_out);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut data = vec![0u8];
+                    data.extend_from_slice(&tls_out);
+                    outgoing = Some(eap_packet(2, req_id, Some(typ), &data));
+                }
+                _ => {
+                    outgoing = None;
+                }
+            }
+        }
+        (false, last_m1)
+    }
+
+    async fn run_real_eap_method(method: EapMethod) {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        setup_eap_store(&store);
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mock, mock_addr) = spawn_method_radius(&certs, method, stop.clone());
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(METHOD_SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let mut h = StdioHarness::spawn(&harness, addr.port(), &certs);
+        let (success, m1) = drive_eap_method(&mut h, &certs, method);
+        drop(h);
+        stop.store(true, AtomicOrdering::Relaxed);
+        mock.join().unwrap();
+        assert!(success, "{method:?} authentication did not complete");
+        assert!(m1, "{method:?}: controller did not emit M1 after Access-Accept");
+        let pmk = store.get(
+            &crate::StateKey::Pmk {
+                client: "02:aa:bb:00:00:01".into(),
+                pmkid: "wifictl-eap".into(),
+            },
+            crate::now_ms(),
+        );
+        assert!(pmk.is_some(), "{method:?}: PMK not captured");
+        crate::eap_relay::test_reset();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_tls() {
+        run_real_eap_method(EapMethod::Tls).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_ttls_pap() {
+        run_real_eap_method(EapMethod::TtlsPap).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_ttls_gtc() {
+        run_real_eap_method(EapMethod::TtlsGtc).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_gtc() {
+        run_real_eap_method(EapMethod::Gtc).await;
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c_agent_bus_e2e_long_path_request_builds_safely() {
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let addr = start_bus_server(store, &certs).await;
+        let path = format!("/v1/state/aps/{}", "a".repeat(128));
+        let body = "x".repeat(200);
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let port = addr.port().to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&harness)
+                .args([&port, &cert, &key, &ca, &path, &body, "5000"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.status.code(), Some(1), "403 should be non-2xx");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("STATUS 403 Forbidden"),
+            "long request prefix/body must serialize cleanly: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

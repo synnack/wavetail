@@ -222,7 +222,6 @@ fn client_relevant_key(key: &StateKey) -> bool {
 /// sequence) and queued for the peer publisher. No consensus / no persistence.
 pub struct StateStore {
     controller_id: String,
-    instance_id: u64,
     map: DashMap<StateKey, StoredValue>,
     seq: AtomicU64,
     pending: Mutex<VecDeque<StateUpdate>>,
@@ -252,14 +251,15 @@ pub struct StateStore {
     /// Client MAC -> PMKID set, so per-client PMK lookups/clears do not scan
     /// every PMK record in the store.
     pmk_ids_by_client: DashMap<String, std::collections::HashSet<String>>,
+    /// Cached floorplan neighbor topology (invalidated by config mutations,
+    /// expiry, and time-based entry expiry).
+    pub(crate) topology_cache: Mutex<Option<crate::ft::TopologyCache>>,
 }
 
 impl StateStore {
     pub fn new(controller_id: impl Into<String>) -> Self {
-        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         Self {
             controller_id: controller_id.into(),
-            instance_id: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             map: DashMap::new(),
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
@@ -276,16 +276,12 @@ impl StateStore {
             floorplan_entries: DashMap::new(),
             pmk_entries: DashMap::new(),
             pmk_ids_by_client: DashMap::new(),
+            topology_cache: Mutex::new(None),
         }
     }
 
     pub fn controller_id(&self) -> &str {
         &self.controller_id
-    }
-
-    /// Unique per live StateStore instance (test/cache isolation).
-    pub fn instance_id(&self) -> u64 {
-        self.instance_id
     }
 
     /// Incremented only when floorplan or AP position state changes.
@@ -429,6 +425,10 @@ impl StateStore {
                 }
             }
             if let StateKey::Pmk { client, pmkid } = &update.key {
+                // Hold the per-client index shard across both inserts so
+                // pmk_keys_for_client sees a consistent key set.
+                let mut ids = self.pmk_ids_by_client.entry(client.clone()).or_default();
+                ids.insert(pmkid.clone());
                 self.pmk_entries.insert(
                     update.key.clone(),
                     StoredValue {
@@ -437,10 +437,6 @@ impl StateStore {
                         expires_at_ms: update.expires_at_ms,
                     },
                 );
-                self.pmk_ids_by_client
-                    .entry(client.clone())
-                    .or_default()
-                    .insert(pmkid.clone());
             }
         }
         should_apply
@@ -561,16 +557,20 @@ impl StateStore {
         out
     }
 
-    fn remove_pmk_index(&self, key: &StateKey) {
+    fn remove_pmk(&self, key: &StateKey) {
         let StateKey::Pmk { client, pmkid } = key else {
             return;
         };
         if let Some(mut ids) = self.pmk_ids_by_client.get_mut(client) {
+            self.pmk_entries.remove(key);
             ids.remove(pmkid);
-            if ids.is_empty() {
-                drop(ids);
-                self.pmk_ids_by_client.remove(client);
+            let empty = ids.is_empty();
+            drop(ids);
+            if empty {
+                self.pmk_ids_by_client.remove_if(client, |_, set| set.is_empty());
             }
+        } else {
+            self.pmk_entries.remove(key);
         }
     }
 
@@ -590,6 +590,27 @@ impl StateStore {
             }
         }
         out
+    }
+
+    /// Earliest expiry among floorplan and AP fleet-position entries that
+    /// feed the neighbor topology cache. None means all are non-expiring.
+    pub(crate) fn topology_min_expiry(&self) -> Option<u64> {
+        let mut min: Option<u64> = None;
+        for entry in self.floorplan_entries.iter() {
+            if let Some(exp) = entry.expires_at_ms {
+                min = Some(min.map_or(exp, |m| m.min(exp)));
+            }
+        }
+        for entry in self.ap_entries.iter() {
+            if let StateKey::UserField { client, field } = entry.key() {
+                if client.starts_with("ap:") && field == "fleet" {
+                    if let Some(exp) = entry.expires_at_ms {
+                        min = Some(min.map_or(exp, |m| m.min(exp)));
+                    }
+                }
+            }
+        }
+        min
     }
 
     /// PMK records for one client (fallback lookup without scanning all state).
@@ -670,13 +691,20 @@ impl StateStore {
             .filter(|e| e.expires_at_ms.map(|x| x <= at_ms).unwrap_or(false))
             .map(|e| e.key().clone())
             .collect();
+        let topology_changed = keys.iter().any(|k| matches!(k,
+            StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet")));
         for k in &keys {
             self.map.remove(k);
             self.ap_entries.remove(k);
             self.dhcp_entries.remove(k);
             self.floorplan_entries.remove(k);
-            self.pmk_entries.remove(k);
-            self.remove_pmk_index(k);
+            if matches!(k, StateKey::Pmk { .. }) {
+                self.remove_pmk(k);
+            } else {
+                self.pmk_entries.remove(k);
+            }
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -684,6 +712,9 @@ impl StateStore {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+        }
+        if topology_changed {
+            self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
         }
         keys.len()
     }
@@ -827,12 +858,19 @@ impl StateStore {
                 }
             })
             .collect();
+        let topology_changed = keys.iter().any(|k| matches!(k,
+            StateKey::UserField { client, field }
+                if client.starts_with("floorplan:")
+                    || (client.starts_with("ap:") && field == "fleet")));
         for k in &keys {
             self.map.remove(k);
             self.ap_entries.remove(k);
             self.floorplan_entries.remove(k);
-            self.pmk_entries.remove(k);
-            self.remove_pmk_index(k);
+            if matches!(k, StateKey::Pmk { .. }) {
+                self.remove_pmk(k);
+            } else {
+                self.pmk_entries.remove(k);
+            }
             if client_relevant_key(k) {
                 self.client_entries.remove(k);
                 self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -840,6 +878,9 @@ impl StateStore {
                     self.acl_mutation_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+        }
+        if topology_changed {
+            self.config_mutation_seq.fetch_add(1, Ordering::SeqCst);
         }
         keys.len()
     }
@@ -1211,5 +1252,53 @@ mod state_tests {
         s.set_local(k2.clone(), json!("ap-bb"), None);
         assert_eq!(s.get(&k1, 0), Some(json!("ap-aa")));
         assert_eq!(s.get(&k2, 0), Some(json!("ap-bb")));
+    }
+
+    #[test]
+    fn pmk_client_index_tracks_updates_expiry_and_stale_cleanup() {
+        let s = StateStore::new("a");
+        let mac = "02:00:00:00:00:01";
+        let k1 = StateKey::Pmk { client: mac.into(), pmkid: "ssid1".into() };
+        let k2 = StateKey::Pmk { client: mac.into(), pmkid: "ssid2".into() };
+        let now = crate::now_ms();
+        s.set_local(k1.clone(), json!({"pmk": "aa"}), Some(now + 500));
+        s.set_local(k2.clone(), json!({"pmk": "bb"}), None);
+        assert_eq!(s.pmk_keys_for_client(mac, now).len(), 2);
+        assert_eq!(s.pmk_updates_for_client(mac, now).len(), 2);
+        // Expiry removes the entry from both the value map and the index.
+        s.expire(now + 500);
+        let keys = s.pmk_keys_for_client(mac, now);
+        assert_eq!(keys, vec![k2.clone()]);
+        assert_eq!(s.pmk_updates_for_client(mac, now).len(), 1);
+        // Updating an existing key keeps it indexed.
+        s.set_local(k2.clone(), json!({"pmk": "cc"}), None);
+        assert_eq!(s.pmk_keys_for_client(mac, now), vec![k2.clone()]);
+        // Stale-client sweep removes the last key and its index entry.
+        s.set_local(
+            StateKey::UserField { client: mac.into(), field: "last_seen".into() },
+            json!(1),
+            None,
+        );
+        s.expire_stale_clients(now + 1000, 10);
+        assert!(s.pmk_keys_for_client(mac, now + 1000).is_empty());
+        assert!(s.pmk_ids_by_client.get(mac).is_none());
+    }
+
+    #[test]
+    fn topology_expiry_and_removal_bump_config_seq() {
+        let s = StateStore::new("a");
+        let fp = StateKey::UserField { client: "floorplan:1".into(), field: "config".into() };
+        s.set_local(fp.clone(), json!({}), Some(1000));
+        let fleet = StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() };
+        s.set_local(fleet.clone(), json!({}), Some(2000));
+        assert_eq!(s.topology_min_expiry(), Some(1000));
+        let seq = s.config_mutation_seq();
+        s.expire(1000);
+        assert!(s.config_mutation_seq() > seq, "floorplan expiry invalidates topology");
+        assert_eq!(s.topology_min_expiry(), Some(2000));
+        let seq = s.config_mutation_seq();
+        s.expire(2000);
+        assert!(s.config_mutation_seq() > seq, "fleet position expiry invalidates topology");
+        assert_eq!(s.topology_min_expiry(), None);
     }
 }
