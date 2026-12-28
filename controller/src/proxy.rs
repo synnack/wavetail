@@ -512,6 +512,11 @@ impl ProxyEngine {
         if !self.should_proxy_client(client) {
             return None;
         }
+        // A client probing/resolving its own address must not receive a
+        // ProxyARP reply that loops back to itself.
+        if req.sender_mac == client.mac {
+            return None;
+        }
         // Preserve the target's real MAC in the reply.
         Some(build_arp_reply(&req, client.mac))
     }
@@ -528,6 +533,11 @@ impl ProxyEngine {
         let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
         if let Some(client) = self.client_for_ip(target) {
             if !self.should_proxy_client(client) {
+                return None;
+            }
+            // Do not proxy a client's own NS (including DAD probes) back to
+            // itself; that looks like a duplicate address to the client.
+            if requester_mac == client.mac {
                 return None;
             }
             return Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac));
@@ -687,6 +697,11 @@ mod tests {
         let req = arp_req(wired, [10, 0, 0, 1], [10, 0, 0, 10]);
         let reply = e.handle_arp(&req).expect("owner should answer");
         assert_eq!(&reply[6..12], &[0x02, 0, 0, 0, 0, 1]);
+        // ARP probe/self-request from the client itself must not be proxied
+        // back to that same client.
+        assert!(e.handle_arp(&arp_req(
+            [0x02, 0, 0, 0, 0, 1], [10, 0, 0, 10], [10, 0, 0, 10]
+        )).is_none(), "self-ARP must not loop back");
         // Unknown target: no proxy reply.
         let req_unknown = arp_req(wired, [10, 0, 0, 1], [10, 0, 0, 99]);
         assert!(e.handle_arp(&req_unknown).is_none());
@@ -722,6 +737,9 @@ mod tests {
         assert_eq!(&na[6..12], &[0x02, 0, 0, 0, 0, 0x99]);
         let target_unknown = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x98];
         assert!(e.handle_nd_ns(&make_ns(req_mac, src, target_unknown)).is_none());
+        // DAD NS (unspecified source) must not be answered by the proxy.
+        assert!(e.handle_nd_ns(&make_ns([0x02, 0, 0, 0, 0, 0x99], [0u8; 16], target)).is_none(),
+                "DAD NS must not trigger a ProxyNA carrying the target's own MAC");
     }
 
     #[test]
