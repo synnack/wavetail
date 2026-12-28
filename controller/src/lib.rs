@@ -482,6 +482,27 @@ impl StateStore {
         out
     }
 
+    /// AP-scoped field keys whose field name starts with `field_prefix`.
+    /// Iterates only the AP index, never the full client state.
+    pub fn ap_user_field_keys(&self, field_prefix: &str, at_ms: u64) -> Vec<StateKey> {
+        let mut out = Vec::new();
+        for entry in self.ap_entries.iter() {
+            let StateKey::UserField { client, field } = entry.key() else {
+                continue;
+            };
+            if !client.starts_with("ap:") || !field.starts_with(field_prefix) {
+                continue;
+            }
+            if let Some(exp) = entry.expires_at_ms {
+                if exp <= at_ms {
+                    continue;
+                }
+            }
+            out.push(entry.key().clone());
+        }
+        out
+    }
+
     /// Distinct AP names present in AP-scoped state.
     pub fn ap_names(&self) -> Vec<String> {
         let mut out = Vec::new();

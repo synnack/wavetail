@@ -2086,16 +2086,31 @@ mod eap_relay_tests {
         sessions: usize,
         rounds_per_session: usize,
         delay_us: u64,
-    ) -> (std::thread::JoinHandle<()>, SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (std::thread::JoinHandle<()>, SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         use std::collections::HashMap;
         use std::net::UdpSocket;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
         use std::time::Duration;
 
-        const READERS: usize = 16;
+        const READERS: usize = 128;
+        let _ = sessions;
 
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A 1024-client burst can exceed the default ~212 KiB UDP receive
+        // buffer; a dropped Access-Request would stall that conversation on
+        // the exchange timeout (seconds) and distort the storm measurement.
+        let rcvbuf: libc::c_int = 4 * 1024 * 1024;
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::setsockopt(
+                srv.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+            );
+        }
         srv.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let addr = srv.local_addr().unwrap();
         struct MockState {
@@ -2216,26 +2231,24 @@ mod eap_relay_tests {
                 }
             }));
         }
-        // Coordinator: wait until every session completed (or 30 s bail-out),
-        // then stop the reader pool.
+        // Coordinator: serve until the test stops the mock after every
+        // conversation (including accounting) completed.
+        let stop_flag = stop.clone();
         let h = std::thread::spawn(move || {
-            // Generous: the coordinator must never starve the mock before the
-            // relay's own timeouts do. Under heavy box load (parallel builds,
-            // 1024 test threads + 16 readers competing) 30 s has proven too
-            // tight; the test's own hang guard is the elapsed-time assert.
+            // Keep serving accounting requests until the test explicitly stops
+            // the mock after all conversations (including accounting) finish.
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            while done_count.load(Ordering::Relaxed) < sessions {
+            while !stop.load(Ordering::Relaxed) {
                 if std::time::Instant::now() >= deadline {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            stop.store(true, Ordering::Relaxed);
             for j in joins {
                 let _ = j.join();
             }
         });
-        (h, addr, peak_open)
+        (h, addr, peak_open, stop_flag)
     }
 
     /// Storm driver: `clients` concurrent threads, each running a full
@@ -2329,13 +2342,14 @@ mod eap_relay_tests {
 
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let store = store();
-        let (mock, mock_addr, _peak) = spawn_concurrent_radius(CLIENTS, ROUNDS, 0);
+        let (mock, mock_addr, _peak, stop) = spawn_concurrent_radius(CLIENTS, ROUNDS, 0);
         // Exchange timeout is a hang guard, not a latency assertion: under a
         // full parallel test run (other suites compete for the blocking
         // pool) 5 s proved too tight on the shared dev box.
         install_cfg_timeout(mock_addr, Duration::from_secs(30));
 
         let (elapsed, failures) = drive_reauth_storm(store.clone(), CLIENTS, ROUNDS, 0x01).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         mock.join().unwrap();
 
         assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
@@ -2370,12 +2384,13 @@ mod eap_relay_tests {
 
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let store = store();
-        let (mock, mock_addr, peak_open) = spawn_concurrent_radius(CLIENTS, ROUNDS, DELAY_US);
+        let (mock, mock_addr, peak_open, stop) = spawn_concurrent_radius(CLIENTS, ROUNDS, DELAY_US);
         // Exchange timeout is a hang guard, not a latency assertion: on the
         // shared dev box (parallel builds at load 20+) 10 s proved too tight.
         install_cfg_timeout(mock_addr, Duration::from_secs(30));
 
         let (elapsed, failures) = drive_reauth_storm(store.clone(), CLIENTS, ROUNDS, 0x02).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         mock.join().unwrap();
 
         assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
@@ -2387,6 +2402,18 @@ mod eap_relay_tests {
             peak_open.load(std::sync::atomic::Ordering::Relaxed) > 1,
             "conversations never overlapped at the mock — exchanges are serializing"
         );
-        let _ = elapsed; // reported, not asserted: load-dependent on a shared box
+        // Production (release) target: 1024 x 6 round trips inside 1 s.
+        // Debug builds pay ~20x unoptimized crypto cost in the relay/mock;
+        // keep a tight-but-non-flaky bound there.
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(2)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert!(
+            elapsed < limit,
+            "1024-client storm took {:?}; target is < 1 s for 1024 x 6 round trips",
+            elapsed
+        );
     }
 }

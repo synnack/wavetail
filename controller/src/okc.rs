@@ -121,18 +121,7 @@ fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option
 
 fn clear_client(store: &StateStore, client_s: &str, at: u64) {
     let prefix = format!("{PMKSA_PREFIX}{client_s}:");
-    let keys: Vec<StateKey> = store
-        .snapshot(at)
-        .into_iter()
-        .filter_map(|u| match &u.key {
-            StateKey::UserField { client, field }
-                if client.starts_with("ap:") && field.starts_with(&prefix) =>
-            {
-                Some(u.key)
-            }
-            _ => None,
-        })
-        .collect();
+    let keys = store.ap_user_field_keys(&prefix, at);
     for key in keys {
         store.set_local(key, serde_json::Value::Null, None);
     }
@@ -141,19 +130,16 @@ fn clear_client(store: &StateStore, client_s: &str, at: u64) {
 fn prune(store: &StateStore, client_s: &str, keep: &HashSet<(String, String)>, at: u64) {
     let prefix = format!("{PMKSA_PREFIX}{client_s}:");
     let mut remove = Vec::new();
-    for u in store.snapshot(at) {
-        let StateKey::UserField { client, field } = &u.key else {
+    for key in store.ap_user_field_keys(&prefix, at) {
+        let StateKey::UserField { client, field } = &key else {
             continue;
         };
         let Some(ap_cn) = client.strip_prefix("ap:") else {
             continue;
         };
-        if !field.starts_with(&prefix) {
-            continue;
-        }
         let iface = field.strip_prefix(&prefix).unwrap_or("").to_string();
         if !keep.contains(&(ap_cn.to_string(), iface)) {
-            remove.push(u.key);
+            remove.push(key);
         }
     }
     for key in remove {

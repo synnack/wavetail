@@ -6076,44 +6076,37 @@ pub fn find_ap_profile_details(
             .and_then(|rest| rest.split('-').next())
             .map(|n| format!("default_radio{n}"))
     });
-    let ap_key = format!("ap:{ap_cn}");
     let mut fallback = None;
-    for u in store.snapshot(at_ms) {
-        if let StateKey::UserField { client, field } = &u.key {
-            if client != &ap_key || !field.starts_with("profile:") {
-                continue;
+    for (_field, value) in store.ap_user_fields(ap_cn, "profile:", at_ms) {
+        let Some(ssid) = value.get("ssid").and_then(|v| v.as_str()).map(String::from)
+        else {
+            continue;
+        };
+        let Some(key) = value.get("key").and_then(|v| v.as_str()).map(String::from)
+        else {
+            continue;
+        };
+        let enc = value
+            .get("encryption")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let psks = crate::fleet::profile_private_psks(&value);
+        let entry = (ssid, key, enc, psks);
+        if let Some(iface) = iface {
+            if value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
+                || value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
+            {
+                return Some(entry);
             }
-            let Some(ssid) = u.value.get("ssid").and_then(|v| v.as_str()).map(String::from)
-            else {
-                continue;
-            };
-            let Some(key) = u.value.get("key").and_then(|v| v.as_str()).map(String::from)
-            else {
-                continue;
-            };
-            let enc = u
-                .value
-                .get("encryption")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let psks = crate::fleet::profile_private_psks(&u.value);
-            let entry = (ssid, key, enc, psks);
-            if let Some(iface) = iface {
-                if u.value.get("ifname").and_then(|v| v.as_str()) == Some(iface)
-                    || u.value.get("ifaces").and_then(|v| v.as_str()) == Some(iface)
-                {
-                    return Some(entry);
-                }
+        }
+        if let Some(want) = &want {
+            if value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()) {
+                return Some(entry);
             }
-            if let Some(want) = &want {
-                if u.value.get("ifaces").and_then(|v| v.as_str()) == Some(want.as_str()) {
-                    return Some(entry);
-                }
-            }
-            if fallback.is_none() {
-                fallback = Some(entry);
-            }
+        }
+        if fallback.is_none() {
+            fallback = Some(entry);
         }
     }
     fallback
