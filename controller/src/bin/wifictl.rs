@@ -1897,13 +1897,28 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         return None;
     }
     events.sort_by_key(|&(_, t)| t);
+    const BAR: usize = 40;
     let mut out = format!(
-        "  timeline (since association, target <1s, first {}s)\n",
+        "  timeline (since association · target <1s · window {}s)\n",
         CONNECT_WINDOW_MS / 1000,
     );
+    let prefix = " ".repeat(4 + 16 + 1);
+    let mut labels = vec![b' '; BAR];
+    for (pos, text) in [(0, "0ms"), (8, "250ms"), (18, "500ms"), (28, "750ms"), (38, "1s")] {
+        labels[pos..pos + text.len()].copy_from_slice(text.as_bytes());
+    }
+    out.push_str(&format!("{prefix}{}\n", String::from_utf8(labels).unwrap()));
+    out.push_str(&format!(
+        "{prefix}├{}┼{}┼{}┼{}┤\n",
+        "─".repeat(9),
+        "─".repeat(9),
+        "─".repeat(9),
+        "─".repeat(8),
+    ));
     for (label, t) in events {
-        let pos = (t.min(1000) * 40 / 1000) as usize;
-        let tick = if t < 1000 { "┼" } else { "▶" };
+        let pos = (t.min(1000) as usize * (BAR - 1)) / 1000;
+        let marker = if t < 1000 { "●" } else { "▶" };
+        let bar = format!("{}{marker}", "─".repeat(pos));
         let late = if t < 1000 {
             ""
         } else if t <= CONNECT_WINDOW_MS {
@@ -1911,7 +1926,12 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         } else {
             " (late)"
         };
-        out.push_str(&format!("    {label:<15} {}{tick} {t}ms{late}\n", "─".repeat(pos)));
+        let when = if t <= CONNECT_WINDOW_MS {
+            format!("{t}ms")
+        } else {
+            fmt_dur(t)
+        };
+        out.push_str(&format!("    {label:<16} {bar} {when}{late}\n"));
     }
     Some(out)
 }
@@ -3790,14 +3810,14 @@ ap "ap1" {
         assert!(tl.contains("target <1s"), "{tl}");
         assert!(tl.contains("1000ms (>=1s)"), "{tl}");
         let lines: Vec<&str> = tl.lines().collect();
-        assert_eq!(lines.len(), 6, "{tl}"); // header + assoc/auth/dhcp start/ack/rs
+        assert_eq!(lines.len(), 8, "{tl}"); // header + axis + assoc/auth/dhcp start/ack/rs
         // dhcpv6 and ra phases absent: no rows for them.
         assert!(!tl.contains("dhcpv6"), "{tl}");
         assert!(!tl.contains("\n    ra"), "{tl}");
         // assoc is at offset 0: its tick is the leftmost. (Match the row,
         // not the header, which contains "association".)
         let assoc_line = lines.iter().find(|l| l.starts_with("    assoc")).unwrap();
-        assert!(assoc_line.contains("┼"), "{assoc_line}");
+        assert!(assoc_line.contains("● 0ms"), "{assoc_line}");
         // A stale event from before the association (state raced a
         // re-assoc) is dropped, not drawn at a negative offset. With no
         // remaining events there is no timeline at all.
@@ -3819,10 +3839,10 @@ ap "ap1" {
             "rs_ms": 1090, "ra_ms": 1999, "dhcpv6_reply_ms": 1091,
         });
         let tl = user_detail_timeline(&u).unwrap();
-        let milestones: Vec<_> = tl.lines().skip(1)
+        let milestones: Vec<_> = tl.lines().skip(3)
             .map(|l| l.trim().split("  ").next().unwrap()).collect();
         assert_eq!(milestones, ["assoc", "auth", "authorized", "rs", "dhcpv6 reply", "dhcpv4 start", "ra", "dhcpv4 ack"]);
-        assert!(tl.contains("┼ 999ms\n"), "{tl}");
+        assert!(tl.contains("● 999ms\n"), "{tl}");
         assert!(tl.contains("▶ 1001ms (>=1s)"), "{tl}");
     }
 
@@ -3838,7 +3858,7 @@ ap "ap1" {
         });
         let d = render_user_detail(&u, assoc + 1_200_000);
         assert!(d.contains("timeline (since association"), "{d}");
-        assert!(d.contains("131766ms (late)") && d.contains("911384ms (late)"), "{d}");
+        assert!(d.contains("2m11s (late)") && d.contains("15m11s (late)"), "{d}");
         assert!(!d.contains("no auth, DHCP or RS timing observed"), "{d}");
         assert!(!d.contains("timings"), "{d}");
         let unsolicited = serde_json::json!({"assoc_ms": assoc, "ra_ms": assoc + 200});
@@ -3861,7 +3881,7 @@ ap "ap1" {
         });
         let d = render_user_detail(&incomplete, assoc + 40_000);
         assert!(d.contains("first ipv6") && d.contains("991ms"), "{d}");
-        assert!(d.contains("dhcpv4 ack") && d.contains("31000ms (late)"), "{d}");
+        assert!(d.contains("dhcpv4 ack") && d.contains("31.00s (late)"), "{d}");
         assert!(!d.contains("dhcpv4 handshake"), "{d}");
         assert!(d.contains("initial timing unavailable"), "{d}");
     }
