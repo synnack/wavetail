@@ -1097,8 +1097,7 @@ async fn route_ui_mode(
             if !valid_name(mac) { return err_resp("400 Bad Request", "invalid mac"); }
             let range = query_param(query, "range").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900);
             let limit = query_param(query, "limit").and_then(|v| v.parse::<u64>().ok()).unwrap_or(2000);
-            let detail = crate::telemetry::sta_detail(store, mac, range, limit).await;
-            let mut v = serde_json::to_value(detail).unwrap_or_default();
+            let detail = crate::telemetry::sta_detail(store, mac, range, limit).await;            let mut v = serde_json::to_value(detail).unwrap_or_default();
             let entry = crate::users::blacklist_entry_for(store, mac, now_ms());
             if let Some(o) = v.as_object_mut() {
                 o.insert("blacklisted".into(), serde_json::json!(entry.is_some()));
@@ -1485,6 +1484,56 @@ async fn route_ui_mode(
                 a.get("name").and_then(|v| v.as_str()).unwrap_or("").cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
             });
             json_resp("200 OK", &serde_json::json!({"aps": aps, "fleet_aps": fleet_aps, "planned_aps": planned_aps, "groups": groups, "areas": areas}))
+        }
+        ("GET", ["mdns", "inventory"]) => {
+            // Passive mDNS inventory with per-area device whitelist status.
+            // Enriched on the UI path so the view can show, for each observed
+            // device, whether it is approved (whitelisted) and in which
+            // lookup-areas — the raw /v1/state/mdns stays policy-free.
+            let fleet = current_fleet(backend).await;
+            let at = now_ms();
+            let mut devices = crate::mdns::snapshot_json(store, at);
+            if let Some(list) = devices.get_mut("devices").and_then(|d| d.as_array_mut()) {
+                let fleet_ref = fleet.as_ref();
+                for d in list.iter_mut() {
+                    let mac = d.get("mac").and_then(|m| m.as_str()).unwrap_or("");
+                    let entry = fleet_ref
+                        .and_then(|f| f.mdns_devices.values().find(|x| x.mac.eq_ignore_ascii_case(mac)));
+                    let (approved, lookup_areas, allowed_services) = match entry {
+                        Some(e) => (true, e.lookup_areas.clone(), Some(e.services.clone())),
+                        None => (false, Vec::new(), None),
+                    };
+                    let area = d.get("area").and_then(|a| a.as_str()).map(String::from);
+                    let in_policy_area = match (fleet_ref, area.as_deref()) {
+                        (Some(f), Some(a)) => f.areas.contains_key(a),
+                        _ => false,
+                    };
+                    d["approved"] = serde_json::json!(approved);
+                    d["lookup_areas"] = serde_json::json!(lookup_areas);
+                    d["services_allowed"] = serde_json::json!(allowed_services);
+                    d["area_known"] = serde_json::json!(in_policy_area);
+                    if let Some(a) = &area { d["area"] = serde_json::json!(a); }
+                }
+                // Area filter: ?area=<name> keeps only devices observed in
+                // that area (or approved for it as a lookup area).
+                if let Some(want) = query_param(query, "area").filter(|w| !w.is_empty()) {
+                    list.retain(|d| {
+                        let dev_area = d.get("area").and_then(|a| a.as_str()).unwrap_or("");
+                        let lookup = d.get("lookup_areas").and_then(|l| l.as_array());
+                        dev_area == want
+                            || lookup.map(|l| l.iter().any(|v| v.as_str() == Some(want.as_str()))).unwrap_or(false)
+                    });
+                }
+                // Service filter: ?service=_ipp._tcp
+                if let Some(want) = query_param(query, "service").filter(|w| !w.is_empty()) {
+                    list.retain(|d| {
+                        d.get("services").and_then(|s| s.as_array())
+                            .map(|svcs| svcs.iter().any(|s| s.get("service").and_then(|x| x.as_str()) == Some(want.as_str())))
+                            .unwrap_or(false)
+                    });
+                }
+            }
+            json_resp("200 OK", &devices)
         }
         ("GET", ["areas"]) => {
             let fleet = current_fleet(backend).await;

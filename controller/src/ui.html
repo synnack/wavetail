@@ -116,6 +116,16 @@
       </div>
       <div class="scroll"><table id="blacklist-table"></table></div>
     </div>
+    <div class="panel">
+      <h2>mDNS inventory</h2>
+      <div class="toolbar mb8">
+        <label>area <select id="mdns-area-filter" data-change="mdns-filter"><option value="">all areas</option></select></label>
+        <label>service <input id="mdns-service-filter" class="w160" placeholder="_ipp._tcp" aria-label="mDNS service filter"></label>
+        <button data-action="mdns-refresh">Refresh</button>
+        <span id="mdns-note" class="muted"></span>
+      </div>
+      <div class="scroll"><table id="mdns-table"></table></div>
+    </div>
     <div id="sta-detail" class="hidden">
       <div class="toolbar">
         <button data-action="sta-back">← Back to clients</button>

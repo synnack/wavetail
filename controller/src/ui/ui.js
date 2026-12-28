@@ -649,6 +649,60 @@ let clientsTotal = {};   // mode -> total clients server-side (may exceed cache)
 function initClientsTab() {
   setClientsMode(clientsMode, { fresh: false });
   loadBlacklist();
+  loadMdnsInventory();
+}
+
+// --- mDNS inventory: one table with area/service filters. Data comes from
+// /v1/ui/mdns/inventory (passive observations + whitelist status); the
+// filters are server-side for area, client-side for service substring.
+let mdnsCache = null;
+
+async function loadMdnsInventory() {
+  const note = $('mdns-note');
+  const area = $('mdns-area-filter') ? $('mdns-area-filter').value : '';
+  const svc = $('mdns-service-filter') ? $('mdns-service-filter').value.trim() : '';
+  const params = new URLSearchParams();
+  if (area) params.set('area', area);
+  if (svc) params.set('service', svc);
+  try {
+    const d = await api('/v1/ui/mdns/inventory' + (params.toString() ? '?' + params.toString() : ''));
+    mdnsCache = d;
+    drawMdnsInventory(d);
+  } catch(e) { if (note) note.textContent = e.message; }
+}
+
+function mdnsServiceList(dev) {
+  return (dev.services || []).map(s => {
+    const instances = (s.instances || []).slice(0, 2).join(', ');
+    return s.service + (instances ? ' (' + instances + ')' : '');
+  });
+}
+
+function drawMdnsInventory(d) {
+  const note = $('mdns-note');
+  const devices = d.devices || [];
+  if (note) note.textContent = devices.length ? (devices.length + ' device(s)') : 'no mDNS devices observed';
+  // Populate the area filter once from the fleet areas (renderAreaControls
+  // maintains the same list on the floorplan tab; here only when empty).
+  const areaSel = $('mdns-area-filter');
+  if (areaSel && areaSel.options.length <= 1 && areas.length) {
+    areaSel.appendChild(mk('option', { value: 'none' }, '(no area)'));
+    areas.forEach(a => areaSel.appendChild(mk('option', { value: a.name }, a.name)));
+  }
+  const rows = devices.map(dev => {
+    const approved = dev.approved;
+    const badge = mk('span', { class: approved ? 'ok' : 'bad' }, approved ? 'approved' : 'unapproved');
+    return [
+      dev.mac, dev.ip || '-', fmtVlan(dev.vlan), dev.area || '-', badge,
+      mdnsServiceList(dev).join(', ') || '-',
+      dev.last_seen_ms ? new Date(dev.last_seen_ms).toISOString() : '-',
+    ];
+  });
+  table($('mdns-table'),
+    ['MAC','IP','VLAN','Area','Whitelist','Services','Last seen'],
+    rows,
+    (i, row) => gotoSta(row[0]),
+    { sortable: true, defaultSort: 0, maxRows: ROW_CAP });
 }
 
 async function setClientsMode(mode, opts={}) {
@@ -2513,6 +2567,7 @@ document.addEventListener('click', ev => {
     case 'toggle-blacklist-sta': toggleBlacklistSta(); break;
     case 'add-blacklist': addBlacklist(); break;
     case 'refresh-blacklist': loadBlacklist(); break;
+    case 'mdns-refresh': loadMdnsInventory(); break;
     case 'unblacklist-mac': unblacklistMac(el.dataset.mac); break;
     case 'clients-mode': setClientsMode(el.dataset.mode, {fresh:true}); break;
     case 'clients-refresh': loadClientsView(); break;
@@ -2582,6 +2637,7 @@ document.addEventListener('change', ev => {
     case 'open-sta': renderSta(activeSta); break;
     case 'load-profile-editor': loadProfileEditor(); break;
     case 'rf-band': refreshRfApOptions(); { const fp = floors.find(f => f.floor === currentFloor); if (fp) drawFloor(fp); } break;
+    case 'mdns-filter': loadMdnsInventory(); break;
     case 'wall-profile': overrideWall(el.dataset.wallId, el.value); break;
     case 'wall-atten': overrideWallAtt(el.dataset.wallId, el.value); break;
     case 'ap-profile': {
