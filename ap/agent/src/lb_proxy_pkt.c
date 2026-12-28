@@ -811,8 +811,8 @@ int lb_handle_arp_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	const struct lb_binding *b = lb_lookup_v4(t, tpa, now);
 	if (!b || !lb_mac_is_local_wifi(t, b->mac))
 		return 0;
-	if (!memcmp(b->mac, sha, 6) && !memcmp(spa, tpa, 4))
-		return 0;
+	if (!memcmp(b->mac, sha, 6))
+		return 0; /* client resolving/probing its own address */
 	if (!lb_mac_valid_unicast(sha))
 		return 0;
 	size_t n = lb_build_arp_reply(out, outlen, sha, b->mac, tpa, sha, spa);

@@ -743,6 +743,40 @@ mod tests {
     }
 
     #[test]
+    fn proxyarp_and_proxynd_do_not_loop_back_to_sender() {
+        let mut e = ProxyEngine::new("controller0", vec!["controller0".into()], 1000);
+        let client_mac = [0x02, 0, 0, 0, 0, 0x99];
+        e.register_client(ClientBinding {
+            mac: client_mac,
+            ip: "10.0.0.10".parse().unwrap(),
+            ap: "ap1".into(),
+            owner: "controller0".into(),
+            vlan: None,
+            band: None,
+        });
+        e.register_client(ClientBinding {
+            mac: client_mac,
+            ip: "2001:db8::99".parse().unwrap(),
+            ap: "ap1".into(),
+            owner: "controller0".into(),
+            vlan: None,
+            band: None,
+        });
+        e.set_upstream_health("controller0", true);
+        // Client ARP probe/self-request: no ProxyARP reply to itself.
+        assert!(e.handle_arp(&arp_req(client_mac, [10, 0, 0, 10], [10, 0, 0, 10])).is_none());
+        // Client NS for its own IPv6 (including DAD source ::): no ProxyNA.
+        let target = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(e.handle_nd_ns(&make_ns(client_mac, ll, target)).is_none());
+        assert!(e.handle_nd_ns(&make_ns(client_mac, [0u8; 16], target)).is_none());
+        // Another requester still gets the proxy replies.
+        let other = [0x02, 0, 0, 0, 0, 0xaa];
+        assert!(e.handle_arp(&arp_req(other, [10, 0, 0, 1], [10, 0, 0, 10])).is_some());
+        assert!(e.handle_nd_ns(&make_ns(other, ll, target)).is_some());
+    }
+
+    #[test]
     fn ra_relay_is_exact_unicast_copy_and_expires() {
         let mut e = ProxyEngine::new("controller0", vec!["controller0".into()], 1000);
         let ra = make_ra(1800);

@@ -374,6 +374,10 @@ int main(void)
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
 	assert(lb_lookup_v4(&t, client_ip, now) != NULL);
 
+	/* Client ARP probe/request for its own address must not loop back. */
+	assert(build_arp_req(buf, client_mac, client_ip, client_ip) == 42);
+	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 0);
+
 	/* Wired ARP request for known wireless client gets unicast proxy reply. */
 	assert(build_arp_req(buf, wired_mac, wired_ip, client_ip) == 42);
 	assert(lb_handle_arp_frame(&t, buf, 42, out, sizeof(out), &olen, now) == 1);
@@ -451,6 +455,11 @@ int main(void)
 			    client_global, 1, client_mac);
 	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
 	assert(lb_lookup_v6(&t, client_global, now) != NULL);
+
+	/* Client NS for its own address (non-DAD) must not loop back. */
+	n = build_nd(buf, 135, client_mac, client_ll, sn_dst,
+		     client_global, 1, client_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
 
 	/* Client RS learns link-local binding. */
 	n = build_nd(buf, 133, client_mac, client_ll, sn_dst, NULL, 1, client_mac);
