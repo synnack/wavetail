@@ -1185,6 +1185,23 @@ async fn route_inner(
                             accepted += 1;
                         }
                     }
+                    "arp" | "nd" => {
+                        let macb = if ty == "arp" {
+                            crate::proxy_io::valid_arp_sender_frame(&frame)
+                        } else {
+                            crate::proxy_io::valid_client_nd_timing_frame(&frame)
+                        };
+                        let Some(macb) = macb else { continue };
+                        let mac = crate::splitmac::mac_str(&macb);
+                        if let Some(t) = observed(&mac) {
+                            crate::users::record_first_ts(
+                                store, &mac,
+                                if ty == "arp" { "first_arp_at" } else { "first_nd_at" },
+                                t,
+                            );
+                            accepted += 1;
+                        }
+                    }
                     "mdns" => {
                         if frame.len() < 14 { continue; }
                         let mut macb = [0u8; 6];
@@ -3793,6 +3810,69 @@ ap "a1" {
         let row = &crate::users::build_users(&store, now_ms())[0];
         assert_eq!(row.ra_delay_ms, Some(50));
         assert_eq!(row.rs_to_ra_ms, Some(30));
+    }
+
+    #[tokio::test]
+    async fn local_breakout_first_arp_and_nd_events_are_first_only() {
+        let store = StateStore::new("ctl");
+        let mac = "02:00:00:00:00:55";
+        let macb = crate::ha::parse_mac(mac).unwrap();
+        let assoc = serde_json::json!({
+            "mac":mac, "vlan":100, "new_assoc":true, "assoc_mono_ms":5000, "sent_mono_ms":5300,
+        }).to_string();
+        route(&store, "POST", "/v1/agent/client", assoc.as_bytes(), false, Some("ap1"), None).await;
+        let mut arp = [0u8; 42];
+        arp[0..6].copy_from_slice(&[0xff; 6]);
+        arp[6..12].copy_from_slice(&macb);
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[14..16].copy_from_slice(&1u16.to_be_bytes());
+        arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[18] = 6; arp[19] = 4;
+        arp[20..22].copy_from_slice(&1u16.to_be_bytes());
+        arp[22..28].copy_from_slice(&macb);
+        arp[28..32].copy_from_slice(&[10, 0, 100, 50]);
+        arp[38..42].copy_from_slice(&[10, 0, 100, 1]);
+        let arp_hex: String = arp.iter().map(|b| format!("{b:02x}")).collect();
+        let mut bad_arp = arp;
+        bad_arp[11] ^= 1;
+        let bad_arp_hex: String = bad_arp.iter().map(|b| format!("{b:02x}")).collect();
+        let target = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let src = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut ns = vec![0u8; 14 + 40 + 32];
+        ns[0..6].copy_from_slice(&[0x33, 0x33, 0xff, target[13], target[14], target[15]]);
+        ns[6..12].copy_from_slice(&macb);
+        ns[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        ns[14] = 0x60;
+        ns[18..20].copy_from_slice(&32u16.to_be_bytes());
+        ns[20] = 58; ns[21] = 255;
+        ns[22..38].copy_from_slice(&src);
+        let dst = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target[13], target[14], target[15]];
+        ns[38..54].copy_from_slice(&dst);
+        ns[54] = 135;
+        ns[62..78].copy_from_slice(&target);
+        ns[78] = 1; ns[79] = 1;
+        ns[80..86].copy_from_slice(&macb);
+        let csum = crate::ha::icmpv6_checksum(&src, &dst, &ns[54..86]);
+        ns[56..58].copy_from_slice(&csum.to_be_bytes());
+        let ns_hex: String = ns.iter().map(|b| format!("{b:02x}")).collect();
+        let batch = serde_json::json!([
+            {"type":"arp","vlan":100,"observed_mono_ms":5050,"frame":bad_arp_hex},
+            {"type":"arp","vlan":100,"observed_mono_ms":5100,"frame":arp_hex},
+            {"type":"nd","vlan":100,"observed_mono_ms":5200,"frame":ns_hex},
+        ]).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", batch.as_bytes(), false, Some("ap1"), None).await;
+        let row = &crate::users::build_users(&store, now_ms())[0];
+        let assoc_at = row.assoc_ms.unwrap();
+        assert_eq!(row.first_arp_ms, Some(assoc_at + 100));
+        assert_eq!(row.first_nd_ms, Some(assoc_at + 200));
+        let later = serde_json::json!([
+            {"type":"arp","vlan":100,"observed_mono_ms":5500,"frame":arp_hex},
+            {"type":"nd","vlan":100,"observed_mono_ms":5600,"frame":ns_hex},
+        ]).to_string();
+        route(&store, "POST", "/v1/agent/fingerprint", later.as_bytes(), false, Some("ap1"), None).await;
+        let row = &crate::users::build_users(&store, now_ms())[0];
+        assert_eq!(row.first_arp_ms, Some(assoc_at + 100));
+        assert_eq!(row.first_nd_ms, Some(assoc_at + 200));
     }
 
     #[tokio::test]

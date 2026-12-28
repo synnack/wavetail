@@ -1881,6 +1881,18 @@ impl TimelineEvent {
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     let offset = |key: &str| timeline_offset(u, key);
     let mut events = vec![TimelineEvent::Point("assoc", 0)];
+    let eap_start = offset("eap_start_ms");
+    let eap_auth = offset("eap_auth_ms");
+    match (eap_start, eap_auth) {
+        (Some(s), Some(e)) if s <= e => events.push(TimelineEvent::Span("eap", s, e)),
+        (Some(s), Some(e)) => {
+            events.push(TimelineEvent::Point("eap start", s));
+            events.push(TimelineEvent::Point("eap auth", e));
+        }
+        (Some(s), None) => events.push(TimelineEvent::Point("eap start", s)),
+        (None, Some(e)) => events.push(TimelineEvent::Point("eap auth", e)),
+        _ => {}
+    }
     let auth = offset("auth_at_ms");
     let authorized = offset("authorized_at_ms");
     match (auth, authorized) {
@@ -1947,7 +1959,12 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         (None, Some(e)) => events.push(TimelineEvent::Point("ra (no rs)", e)),
         _ => {}
     }
-    for (label, key) in [("first ipv4", "first_ipv4_ms"), ("first ipv6", "first_ipv6_ms")] {
+    for (label, key) in [
+        ("first arp", "first_arp_ms"),
+        ("first nd", "first_nd_ms"),
+        ("first ipv4", "first_ipv4_ms"),
+        ("first ipv6", "first_ipv6_ms"),
+    ] {
         if let Some(t) = offset(key) {
             events.push(TimelineEvent::Point(label, t));
         }
@@ -3920,6 +3937,21 @@ ap "ap1" {
         assert!(tl.contains("90-999ms (909ms)"), "{tl}");
         assert!(tl.contains("100-1001ms (901ms) (>=1s)"), "{tl}");
         assert!(tl.contains("91ms"), "{tl}");
+    }
+
+    #[test]
+    fn timeline_shows_eap_span_and_optional_first_l3_activity() {
+        let u = serde_json::json!({
+            "assoc_ms": 1000, "eap_start_ms": 1100, "eap_auth_ms": 1400,
+            "first_arp_ms": 1500, "first_nd_ms": 1600,
+        });
+        let tl = user_detail_timeline(&u).unwrap();
+        assert!(tl.contains("eap") && tl.contains("100-400ms (300ms)"), "{tl}");
+        assert!(tl.contains("first arp") && tl.contains("500ms"), "{tl}");
+        assert!(tl.contains("first nd") && tl.contains("600ms"), "{tl}");
+        let psk = serde_json::json!({"assoc_ms": 1000, "authorized_at_ms": 1050});
+        let tl = user_detail_timeline(&psk).unwrap();
+        assert!(!tl.contains("eap") && !tl.contains("first arp") && !tl.contains("first nd"), "{tl}");
     }
 
     #[test]

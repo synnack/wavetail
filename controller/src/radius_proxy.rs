@@ -112,10 +112,15 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 }
             }
             if let Some(mac) = calling_mac {
-                if packet.get(crate::radius::ATTR_STATE).is_none() && packet.has_eap_message() {
+                if packet.has_eap_message() {
                     let client = crate::splitmac::mac_str(&mac);
-                    crate::users::clear_radius_vlan(&proxy.store, &client);
-                    crate::users::clear_client_role(&proxy.store, &client);
+                    crate::users::record_first_ts(
+                        &proxy.store, &client, "eap_start_at", crate::now_ms(),
+                    );
+                    if packet.get(crate::radius::ATTR_STATE).is_none() {
+                        crate::users::clear_radius_vlan(&proxy.store, &client);
+                        crate::users::clear_client_role(&proxy.store, &client);
+                    }
                 }
             }
             let req_auth = packet.authenticator;
@@ -607,6 +612,18 @@ mod tests {
         let acc_before = metric_value(&store, "wifictl_radius_access_accepts_total");
         let req = make_request(7, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("response");
+        assert!(store.get(
+            &crate::StateKey::UserField {
+                client: "aa:bb:cc:dd:ee:ff".into(), field: "eap_start_at".into(),
+            },
+            crate::now_ms(),
+        ).is_some(), "EAP Access-Request must record EAP start");
+        assert!(store.get(
+            &crate::StateKey::UserField {
+                client: "aa:bb:cc:dd:ee:ff".into(), field: "eap_auth_at".into(),
+            },
+            crate::now_ms(),
+        ).is_some(), "Access-Accept must record EAP completion");
         assert!(metric_value(&store, "wifictl_radius_access_requests_total") >= req_before + 1);
         assert!(metric_value(&store, "wifictl_radius_access_accepts_total") >= acc_before + 1);
         task.await.unwrap();

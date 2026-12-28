@@ -207,7 +207,8 @@ fn client_relevant_key(key: &StateKey) -> bool {
                     | "dhcpv4_xid" | "dhcpv4_start" | "dhcpv4_offer" | "dhcpv4_ack" | "dhcpv4_nak" | "dhcpv4_requests"
                     | "dhcpv6_xid" | "dhcpv6_start" | "dhcpv6_adv" | "dhcpv6_reply" | "dhcpv6_nolease" | "dhcpv6_requests"
                     | "rs" | "ra" | "rs_count" | "local_rs"
-                    | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
+                    | "eap_start_at" | "eap_auth_at" | "auth_method" | "auth_at_ms" | "auth_failures"
+                    | "first_arp_at" | "first_nd_at"
                     | "last_disconnect" | "disconnect_count" | "fast_reconnects"
                     | "session_reset" | "client_role"
                     | "oui_vendor" | "mac_randomized" | "dhcp_fingerprint" | "dhcpv6_fingerprint" | "mdns_fingerprint"
@@ -1048,6 +1049,7 @@ mod state_tests {
         for field in [
             "assoc_clock", "authorized_at_ms", "pending_auth",
             "dhcpv4_xid", "dhcpv6_xid", "local_rs",
+            "eap_start_at", "eap_auth_at", "first_arp_at", "first_nd_at",
         ] {
             let before = s.client_mutation_seq();
             s.set_local(

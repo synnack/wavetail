@@ -63,6 +63,7 @@ static void eapol_activate_iface(const char *iface);
 static void eapol_deactivate_if_idle(const char *iface);
 static void eapol_idle_cb(struct uloop_timeout *timer);
 static uint64_t now_ms(void);
+void agent_fp_observe(const char *json);
 static void flush_fp_events(void);
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
 		       bool force, bool new_assoc, bool ft, unsigned akm, uint64_t event_ms);
@@ -89,8 +90,15 @@ static void relay_wifictl_auth(const char *ifname, const char *mac, const char *
 static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
-static struct { char iface[32]; char mac[18]; } g_seen_clients[MAX_SEEN_CLIENTS];
+static struct { char iface[32]; char mac[18]; unsigned char l3_reported; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
+
+static void seen_client_reset_l3(const char *mac)
+{
+	for (int i = 0; i < g_seen_clients_n; i++)
+		if (!strcasecmp(g_seen_clients[i].mac, mac))
+			g_seen_clients[i].l3_reported = 0;
+}
 
 static void seen_client_forget(const char *iface, const char *mac)
 {
@@ -118,6 +126,7 @@ static void seen_client_add(const char *iface, const char *mac)
 		 sizeof(g_seen_clients[0].iface), "%s", iface);
 	snprintf(g_seen_clients[g_seen_clients_n].mac,
 		 sizeof(g_seen_clients[0].mac), "%s", mac);
+	g_seen_clients[g_seen_clients_n].l3_reported = 0;
 	g_seen_clients_n++;
 }
 
@@ -316,6 +325,7 @@ static void assoc_schedule_post(const char *ifname, const char *mac)
 	snprintf(cmac, sizeof(cmac), "%02x:%02x:%02x:%02x:%02x:%02x",
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	seen_client_add(ifname, cmac);
+	seen_client_reset_l3(cmac);
 	/* Drop duplicate pending entries for the same (ifname, client). */
 	for (int i = 0; i < g_pending_assoc_n; i++) {
 		if (!strcmp(g_pending_assoc[i].ifname, ifname) &&
@@ -3552,6 +3562,44 @@ static const struct sock_filter nd_bpf[] = {
 };
 static const unsigned int nd_bpf_len = sizeof(nd_bpf) / sizeof(nd_bpf[0]);
 
+static void report_first_l3(const char *type, const char *mac,
+			    const unsigned char *buf, int n, unsigned char bit)
+{
+	if (!g_cfg.controller_count || n <= 0 || n > 2048)
+		return;
+	unsigned char *seen = NULL;
+	for (int i = 0; i < g_seen_clients_n; i++) {
+		if (!strcasecmp(g_seen_clients[i].mac, mac)) {
+			seen = &g_seen_clients[i].l3_reported;
+			break;
+		}
+	}
+	if (!seen || (*seen & bit))
+		return;
+	*seen |= bit;
+	size_t cap = (size_t)n * 2 + 128;
+	char *out = malloc(cap);
+	if (!out)
+		return;
+	static const char hex[] = "0123456789abcdef";
+	int off = snprintf(out, cap,
+			   "{\"type\":\"%s\",\"observed_mono_ms\":%llu,\"frame\":\"",
+			   type, (unsigned long long)now_ms());
+	if (off < 0 || (size_t)off + (size_t)n * 2 + 3 > cap) {
+		free(out);
+		return;
+	}
+	for (int i = 0; i < n; i++) {
+		out[off++] = hex[buf[i] >> 4];
+		out[off++] = hex[buf[i] & 0x0f];
+	}
+	out[off++] = '"';
+	out[off++] = '}';
+	out[off] = 0;
+	agent_fp_observe(out);
+	free(out);
+}
+
 /* Parse an Ethernet ARP frame; record sender protocol/hardware addr. */
 static void arp_snoop_frame(const unsigned char *buf, int n)
 {
@@ -3559,6 +3607,7 @@ static void arp_snoop_frame(const unsigned char *buf, int n)
 	if (!arp_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
 	if (!snoop_mac_is_associated(mac)) return;
 	if (snoop_mac_in_list(mac, g_local_mac_ptrs, g_local_macs_n)) return;
+	report_first_l3("arp", mac, buf, n, 1);
 	if (ip_excluded(addr)) return;
 	snoop_record(g_v4_snoop, &g_v4_snoop_n, SNOOP_MAX_V4, SNOOP_MAX_V4_PER_MAC,
 		     mac, addr, time(NULL));
@@ -3571,6 +3620,7 @@ static void nd_snoop_frame(const unsigned char *buf, int n)
 	if (!nd_parse_frame(buf, n, mac, sizeof(mac), addr, sizeof(addr))) return;
 	if (!snoop_mac_is_associated(mac)) return;
 	if (snoop_mac_in_list(mac, g_local_mac_ptrs, g_local_macs_n)) return;
+	report_first_l3("nd", mac, buf, n, 2);
 	snoop_record(g_v6_snoop, &g_v6_snoop_n, SNOOP_MAX_V6, SNOOP_MAX_V6_PER_MAC,
 		     mac, addr, time(NULL));
 }

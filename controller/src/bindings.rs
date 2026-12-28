@@ -1092,6 +1092,10 @@ fn binding_snooper_ignores_ap_local_macs() {
         agent.matches("snoop_mac_is_associated(mac)").count() >= 2,
         "snooper must only report associated client MACs (not AP/controller/router MACs)"
     );
+    assert!(agent.contains("report_first_l3(\"arp\"") &&
+            agent.contains("report_first_l3(\"nd\"") &&
+            agent.contains("seen_client_reset_l3(cmac)"),
+            "first ARP/ND readiness events must be reported once per association");
 }
 
 #[test]

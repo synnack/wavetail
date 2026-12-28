@@ -724,6 +724,66 @@ pub(crate) fn valid_dhcpv6_timing_frame(
     }
 }
 
+pub(crate) fn valid_arp_sender_frame(frame: &[u8]) -> Option<[u8; 6]> {
+    let l3 = if frame.len() >= 42 && frame[12..14] == [0x08, 0x06] {
+        14
+    } else if frame.len() >= 46 && frame[12..14] == [0x81, 0x00]
+        && frame[16..18] == [0x08, 0x06]
+    {
+        18
+    } else {
+        return None;
+    };
+    let arp = &frame[l3..];
+    if arp.len() < 28
+        || u16::from_be_bytes([arp[0], arp[1]]) != 1
+        || u16::from_be_bytes([arp[2], arp[3]]) != 0x0800
+        || arp[4] != 6 || arp[5] != 4
+        || !matches!(u16::from_be_bytes([arp[6], arp[7]]), 1 | 2)
+    {
+        return None;
+    }
+    let mac: [u8; 6] = arp[8..14].try_into().ok()?;
+    if mac == [0; 6] || (mac[0] & 1) != 0 || frame[6..12] != mac {
+        return None;
+    }
+    Some(mac)
+}
+
+pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
+    let l3 = if frame.len() >= 14 + 40 + 8 && frame[12..14] == [0x86, 0xdd] {
+        14
+    } else if frame.len() >= 18 + 40 + 8 && frame[12..14] == [0x81, 0x00]
+        && frame[16..18] == [0x86, 0xdd]
+    {
+        18
+    } else {
+        return None;
+    };
+    let mac: [u8; 6] = frame[6..12].try_into().ok()?;
+    if mac == [0; 6] || (mac[0] & 1) != 0 {
+        return None;
+    }
+    let ip6 = &frame[l3..];
+    if ip6[0] >> 4 != 6 || ip6[6] != 58 || ip6[7] != 255 {
+        return None;
+    }
+    let plen = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
+    if plen < 8 || plen > ip6.len().saturating_sub(40) {
+        return None;
+    }
+    let icmp = &ip6[40..40 + plen];
+    if !matches!(icmp[0], 135 | 136) || icmp[1] != 0 {
+        return None;
+    }
+    let src: [u8; 16] = ip6[8..24].try_into().ok()?;
+    let dst: [u8; 16] = ip6[24..40].try_into().ok()?;
+    if crate::ha::icmpv6_checksum(&src, &dst, icmp) != 0 {
+        return None;
+    }
+    Some(mac)
+}
+
 pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: &[u8; 6]) -> bool {
     if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
         return false;
@@ -1201,7 +1261,9 @@ fn is_client_dhcpv6_type(t: u8) -> bool {
     matches!(t, 1 | 3 | 4 | 5 | 6 | 11)
 }
 
-fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16) {
+fn record_tunnel_binding(
+    shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16, now: u64,
+) {
     let store = match shared.lock().unwrap().store.clone() {
         Some(store) => store,
         None => return,
@@ -1214,6 +1276,9 @@ fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], etherty
         return;
     };
     if ethertype == ETH_P_ARP {
+        if let Some(macb) = valid_arp_sender_frame(clean) {
+            crate::users::record_first_ts(&store, &crate::splitmac::mac_str(&macb), "first_arp_at", now);
+        }
         if clean.len() < 14 + 28 { return; }
         let a = &clean[14..];
         if u16::from_be_bytes([a[0], a[1]]) != 1 ||
@@ -1226,6 +1291,9 @@ fn record_tunnel_binding(shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], etherty
         crate::fingerprint::record_mac(&store, [clean[6], clean[7], clean[8], clean[9], clean[10], clean[11]]);
         crate::bindings::record_client_addr(&store, &mac, "ipv4", &ip.to_string(), expires);
     } else if ethertype == ETH_P_IPV6 {
+        if let Some(macb) = valid_client_nd_timing_frame(clean) {
+            crate::users::record_first_ts(&store, &crate::splitmac::mac_str(&macb), "first_nd_at", now);
+        }
         if clean.len() < 14 + 40 + 8 { return; }
         let ip6 = &clean[14..];
         if ip6[0] >> 4 != 6 || ip6[6] != 58 { return; }
@@ -1255,7 +1323,7 @@ pub(crate) fn handle_tunnel_frame(
     } else {
         0
     };
-    record_tunnel_binding(shared, &clean, ethertype);
+    record_tunnel_binding(shared, &clean, ethertype, now);
     if clean.len() >= 12 {
         let mut src_mac = [0u8; 6];
         src_mac.copy_from_slice(&clean[6..12]);

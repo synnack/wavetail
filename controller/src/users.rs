@@ -32,7 +32,8 @@ pub const SESSION_TIMING_FIELDS: &[&str] = &[
     "dhcpv4_start", "dhcpv4_offer", "dhcpv4_ack", "dhcpv4_nak", "dhcpv4_requests",
     "dhcpv6_start", "dhcpv6_adv", "dhcpv6_reply", "dhcpv6_nolease", "dhcpv6_requests",
     "rs", "ra", "rs_count", "local_rs",
-    "eap_auth_at", "auth_method", "auth_at_ms",
+    "eap_start_at", "eap_auth_at", "auth_method", "auth_at_ms",
+    "first_arp_at", "first_nd_at",
     "first_ipv4", "first_ipv6",
     // Set by kick/reauth/blacklist so the client leaves the active user table
     // immediately; cleared when a fresh association resets session telemetry.
@@ -371,6 +372,10 @@ pub struct UserRow {
     pub last_seen_ms: Option<u64>,
     pub auth_method: Option<String>,
     pub auth_at_ms: Option<u64>,
+    pub eap_start_ms: Option<u64>,
+    pub eap_auth_ms: Option<u64>,
+    pub first_arp_ms: Option<u64>,
+    pub first_nd_ms: Option<u64>,
     /// Actual hostapd port transition, distinct from controller key verification.
     pub authorized_at_ms: Option<u64>,
     pub auth_latency_ms: Option<u64>,
@@ -598,6 +603,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let rs_ms = current("rs");
         let ra_ms = response(rs_ms, "ra");
         let auth_at_ms = current("auth_at_ms");
+        let eap_start_ms = current("eap_start_at");
+        let eap_auth_ms = current("eap_auth_at");
+        let first_arp_ms = current("first_arp_at");
+        let first_nd_ms = current("first_nd_at");
         let authorized_at_ms = current("authorized_at_ms");
         let dhcpv4_requests = dhcpv4_start_ms.and(num_field("dhcpv4_requests"));
         let dhcpv6_requests = dhcpv6_start_ms.and(num_field("dhcpv6_requests"));
@@ -719,6 +728,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             last_seen_ms: num_field("last_seen"),
             auth_method: str_field("auth_method"),
             auth_at_ms,
+            eap_start_ms,
+            eap_auth_ms,
+            first_arp_ms,
+            first_nd_ms,
             authorized_at_ms,
             auth_latency_ms,
             last_disconnect_ms,
@@ -1537,6 +1550,35 @@ mod tests {
         record_auth(&store, mac, "ap1", "4wh", roam + 420);
         record_association(&store, mac, "ap2", roam + 600, Some((7_350, 7_600)), None);
         assert_eq!(build_users(&store, roam + 600)[0].auth_latency_ms, None);
+    }
+
+    #[test]
+    fn timing_records_eap_start_and_first_l3_once() {
+        let store = StateStore::new("controller0");
+        let mac = "02:00:00:00:00:77";
+        let now = crate::now_ms();
+        let assoc = now - 1_000;
+        put(&store, mac, "ap", json!("ap1"));
+        put(&store, mac, "assoc_at", json!(assoc));
+        record_first_ts(&store, mac, "eap_start_at", assoc + 100);
+        record_first_ts(&store, mac, "eap_start_at", assoc + 200);
+        record_first_ts(&store, mac, "eap_auth_at", assoc + 400);
+        record_first_ts(&store, mac, "first_arp_at", assoc + 450);
+        record_first_ts(&store, mac, "first_arp_at", assoc + 460);
+        record_first_ts(&store, mac, "first_nd_at", assoc + 500);
+        let row = &build_users(&store, now)[0];
+        assert_eq!(row.eap_start_ms, Some(assoc + 100));
+        assert_eq!(row.eap_auth_ms, Some(assoc + 400));
+        assert_eq!(row.first_arp_ms, Some(assoc + 450));
+        assert_eq!(row.first_nd_ms, Some(assoc + 500));
+        let next = now + 2_000;
+        reset_session_telemetry(&store, mac, next);
+        put(&store, mac, "assoc_at", json!(next));
+        let row = &build_users(&store, next)[0];
+        assert_eq!(row.eap_start_ms, None);
+        assert_eq!(row.eap_auth_ms, None);
+        assert_eq!(row.first_arp_ms, None);
+        assert_eq!(row.first_nd_ms, None);
     }
 
     #[test]

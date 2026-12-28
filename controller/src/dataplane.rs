@@ -1026,6 +1026,11 @@ pub(crate) fn handle_raw_eapol_frame(
     if crate::users::is_client_blacklisted(&store, &splitmac::mac_str(&ta), crate::now_ms()) {
         return Ok(true);
     }
+    if matches!(typ, 0 | 1) {
+        crate::users::record_first_ts(
+            &store, &splitmac::mac_str(&ta), "eap_start_at", crate::now_ms(),
+        );
+    }
     let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&store, &ra);
     match typ {
         1 => {
@@ -2179,6 +2184,32 @@ mod tests {
         assert_eq!(out[0].len(), 64);
         assert_eq!(&out[0][12..16], &[0x81, 0x00, 0x00, 0x64]);
         assert_eq!(&out[0][16..18], &0x0800u16.to_be_bytes());
+    }
+
+    #[test]
+    fn raw_eapol_start_records_eap_start_once() {
+        let store = Arc::new(StateStore::new("eap-start"));
+        let client = [0x02, 0, 0, 0, 0, 1];
+        let bssid = [0x02, 0, 0, 0, 0, 2];
+        let now = crate::now_ms();
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "assoc_at".into() },
+            serde_json::json!(now - 1_000),
+            None,
+        );
+        let mut raw = vec![0u8; 24 + 8 + 4];
+        raw[0] = 0x08; raw[1] = 0x01; // ToDS data
+        raw[4..10].copy_from_slice(&bssid);
+        raw[10..16].copy_from_slice(&client);
+        raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+        raw[32..36].copy_from_slice(&[2, 1, 0, 0]); // EAPOL-Start
+        assert!(handle_raw_eapol_frame(store.clone(), &raw).unwrap());
+        let key = StateKey::UserField {
+            client: "02:00:00:00:00:01".into(), field: "eap_start_at".into(),
+        };
+        let first = store.get(&key, crate::now_ms()).expect("EAP start recorded");
+        assert!(handle_raw_eapol_frame(store.clone(), &raw).unwrap());
+        assert_eq!(store.get(&key, crate::now_ms()), Some(first));
     }
 
 }

@@ -790,9 +790,13 @@ fn invalid_dhcp_and_nd_checksums_do_not_set_join_timing() {
     let mut bad_rs = rs_frame(mac, client_ll(1));
     bad_rs[14 + 40 + 2] ^= 1;
     let _ = sim.client("tun100", 100, &bad_rs);
+    let target = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut bad_ns = ns_frame(mac, client_ll(1), target);
+    bad_ns[14 + 40 + 2] ^= 1;
+    let _ = sim.client("tun100", 100, &bad_ns);
     for field in [
         "dhcpv4_start", "dhcpv4_requests", "dhcpv6_start", "dhcpv6_requests",
-        "rs", "rs_count",
+        "rs", "rs_count", "first_arp_at", "first_nd_at",
     ] {
         assert_eq!(
             store.get(&StateKey::UserField { client: client.into(), field: field.into() }, sim.now),
@@ -801,8 +805,42 @@ fn invalid_dhcp_and_nd_checksums_do_not_set_join_timing() {
         );
     }
     let _ = sim.client("tun100", 100, &rs_frame(mac, client_ll(1)));
+    let _ = sim.client("tun100", 100, &ns_frame(mac, client_ll(1), target));
     let row = &crate::users::build_users(&store, sim.now)[0];
     assert_eq!(row.rs_delay_ms, Some(100));
+    assert_eq!(row.first_nd_ms, Some(base + 100));
+}
+
+#[test]
+fn first_arp_and_nd_are_recorded_once_per_association() {
+    let store = Arc::new(StateStore::new("controller0"));
+    let client = "02:00:00:00:00:01";
+    let mac = mac_bytes(client);
+    set_client(&store, client, "ap1", 100);
+    let base = crate::now_ms();
+    crate::users::record_association(&store, client, "ap1", base, None, None);
+    let mut sim = Sim::new("controller0", &["controller0"], &[(100, "router0")], store.clone());
+    sim.now = base + 100;
+    let _ = sim.client("tun100", 100, &arp_request(mac, [10, 0, 100, 50], [10, 0, 100, 1]));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.first_arp_ms, Some(base + 100));
+    sim.now = base + 200;
+    let _ = sim.client("tun100", 100, &arp_request(mac, [10, 0, 100, 51], [10, 0, 100, 1]));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.first_arp_ms, Some(base + 100));
+    let target = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    sim.now = base + 300;
+    let _ = sim.client("tun100", 100, &ns_frame(mac, client_ll(1), target));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.first_nd_ms, Some(base + 300));
+    sim.now = base + 400;
+    let _ = sim.client("tun100", 100, &ns_frame(mac, client_ll(1), target));
+    let row = &crate::users::build_users(&store, sim.now)[0];
+    assert_eq!(row.first_nd_ms, Some(base + 300));
+    crate::users::record_association(&store, client, "ap1", base + 1_000, None, None);
+    let row = &crate::users::build_users(&store, base + 1_000)[0];
+    assert_eq!(row.first_arp_ms, None);
+    assert_eq!(row.first_nd_ms, None);
 }
 
 #[test]
