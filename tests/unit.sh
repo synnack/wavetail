@@ -122,6 +122,154 @@ eq(fmtBandChan(null,5,80), "? - Ch 5 @ 80 MHz");
 eq(fmtBandChan(null,null,null), "-");
 eq(fmtBandChan("6g",null,160), "6g @ 160 MHz");
 '
+echo "== UI STA timeline/timings/detail parity with wifictl =="
+node <<'NODEEOF'
+const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
+function fn(name) {
+  const m = src.match(new RegExp("function " + name + "[\\s\\S]*?\\n\\}"));
+  if (!m) throw new Error("missing function " + name);
+  return m[0];
+}
+function constant(name) {
+  const m = src.match(new RegExp("const " + name + " = [^;]+;"));
+  if (!m) throw new Error("missing constant " + name);
+  return m[0];
+}
+for (const c of ["STA_CONNECT_WINDOW_MS", "STA_TIMELINE_TARGET_MS"]) eval(constant(c).replace(/^const /, "var "));
+for (const f of [
+  "fmtDurMs", "fmtAgoMs", "staNum", "staOffset", "staJoinOffset",
+  "staTimelineEvents", "staTimelineRows", "staTimings", "staFingerprints",
+  "staDetailRows", "fmtBandChan", "fmtDevice",
+]) eval(fn(f));
+const eq = (a, b, msg) => { if (a !== b) throw new Error((msg || "") + " " + JSON.stringify(a) + " != " + JSON.stringify(b)); };
+const has = (hay, needle, msg) => { if (!hay.includes(needle)) throw new Error((msg || "missing") + " " + needle + " in " + JSON.stringify(hay)); };
+
+// Timeline phases, ordering and late clamping match wifictl sta.
+const tl = staTimelineEvents({
+  assoc_ms: 1000, auth_at_ms: 1010, authorized_at_ms: 1025,
+  dhcpv4_start_ms: 1100, dhcpv4_ack_ms: 2001,
+  rs_ms: 1090, ra_ms: 1999, dhcpv6_reply_ms: 1091,
+});
+eq(tl.map(e => e.label).join(","), "assoc,auth,rs→ra,dhcpv6 reply,dhcpv4");
+const rows = staTimelineRows({
+  assoc_ms: 1000, auth_at_ms: 1010, authorized_at_ms: 1025,
+  dhcpv4_start_ms: 1100, dhcpv4_ack_ms: 2001,
+  rs_ms: 1090, ra_ms: 1999, dhcpv6_reply_ms: 1091,
+});
+has(rows.map(r => r.when + r.late), "10-25ms (15ms)");
+has(rows.map(r => r.when + r.late), "90-999ms (909ms)");
+has(rows.map(r => r.when + r.late), "100-1001ms (901ms) (>=1s)");
+has(rows.map(r => r.when + r.late), "91ms");
+
+// Missing phases omitted; stale events dropped; no assoc -> no timeline.
+const minimal = staTimelineEvents({
+  assoc_ms: 95000, auth_at_ms: 95100, dhcpv4_start_ms: 95200,
+  dhcpv4_ack_ms: 95300, rs_ms: 96000,
+});
+eq(minimal.map(e => e.label).join(","), "assoc,auth,dhcpv4,rs");
+if (staTimelineEvents({ assoc_ms: 99000, auth_at_ms: 10000 }) !== null) throw new Error("stale timeline");
+if (staTimelineEvents({ mac: "02:00:00:00:00:44" }) !== null) throw new Error("no assoc timeline");
+eq(staTimelineRows({ assoc_ms: 1000, ra_ms: 1200 })[1].label, "ra (no rs)");
+
+// EAP and first L3 activity spans/points.
+const eap = staTimelineRows({
+  assoc_ms: 1000, eap_start_ms: 1100, eap_auth_ms: 1400,
+  first_arp_ms: 1500, first_nd_ms: 1600,
+});
+has(eap.map(r => r.label + ":" + r.when), "eap:100-400ms (300ms)");
+has(eap.map(r => r.label + ":" + r.when), "first arp:500ms");
+has(eap.map(r => r.label + ":" + r.when), "first nd:600ms");
+const psk = staTimelineRows({ assoc_ms: 1000, authorized_at_ms: 1050 });
+eq(psk.map(r => r.label).join(","), "assoc,authorized");
+
+// Late DHCP is drawn late; timings stay inside the 30s join window.
+const assoc = 1798420296656;
+const late = staTimelineRows({
+  assoc_ms: assoc, dhcpv4_start_ms: assoc + 911285,
+  dhcpv4_offer_ms: assoc + 911285, dhcpv4_ack_ms: assoc + 911384,
+  dhcpv4_requests: 2, dhcpv4_handshake_ms: 99,
+  dhcpv4_start_delay_ms: 911285, dhcpv4_done_delay_ms: 911384,
+  ra_ms: assoc + 131766, ra_delay_ms: 131766,
+});
+has(late.map(r => r.label + ":" + r.when + r.late), "dhcpv4:911285-911384ms (99ms) (late)");
+has(late.map(r => r.label + ":" + r.when + r.late), "dhcpv4 offer:15m11s (late)");
+const lateTimings = staTimings({
+  assoc_ms: assoc, dhcpv4_start_ms: assoc + 911285,
+  dhcpv4_ack_ms: assoc + 911384, dhcpv4_requests: 2,
+  dhcpv4_handshake_ms: 99, dhcpv4_start_delay_ms: 911285,
+  dhcpv4_done_delay_ms: 911384, ra_ms: assoc + 131766, ra_delay_ms: 131766,
+});
+eq(lateTimings.length, 0);
+const join = staTimings({
+  assoc_ms: assoc + 906485, authorized_at_ms: assoc + 906561,
+  dhcpv4_start_ms: assoc + 911285, dhcpv4_ack_ms: assoc + 911384,
+  dhcpv4_handshake_ms: 99,
+});
+has(join.map(r => r[0] + ":" + r[1]), "dhcpv4 handshake:99ms");
+has(staTimelineRows({
+  assoc_ms: assoc + 906485, authorized_at_ms: assoc + 906561,
+  dhcpv4_start_ms: assoc + 911285, dhcpv4_ack_ms: assoc + 911384,
+}).map(r => r.when + r.late), "4800-4899ms (99ms) (>=1s)");
+
+// Summary rows mirror wifictl sta, including band/channel formatting.
+const now = 10000;
+const detail = staDetailRows({ now_ms: now, blacklisted: false }, {
+  mac: "02:00:00:00:00:11", user: "alice", outer_identity: "alice@corp",
+  owner: "controller0", vendor: "Apple, Inc.", device_vendor: "Apple, Inc.",
+  ssid: "wifictl-gre-5g", ap: "ap1", band: "2g", channel: 1, channel_width_mhz: 40,
+  vlan: 102, ipv4: "10.0.100.10", ipv6: "2001:db8::10", suite: "GCMP-256",
+  auth_method: "sae", auth_failures: 1, assoc_ms: now - 1250,
+  auth_at_ms: now - 1205, disconnect_count: 3, last_disconnect_reason: 15,
+  last_disconnect_ms: now - 2000, fast_reconnects: 2,
+  trouble: ["dhcpv4_retries", "roam_flap"], device_type: "phone",
+  device_model_name: "iPhone 14 Pro", device_os: "iOS 17",
+  device_confidence: "high", device_evidence: ["mdns", "dhcpv4"],
+  mac_randomized: false, blacklisted: false,
+  fingerprints: {
+    dhcpv4: { option55: [1, 3, 6], vendor_class: "android-dhcp-14" },
+    mdns: { models: ["iPhone15,2"], instances: ["Alice iPhone"] },
+  },
+});
+const map = Object.fromEntries(detail);
+eq(map.user, "alice");
+eq(map["outer identity"], "alice@corp");
+eq(map.vendor, "Apple, Inc.");
+eq(map.band, "2g - Ch 1 @ 40 MHz");
+eq(map.device, "phone (iPhone 14 Pro)");
+eq(map.session, "ssid=wifictl-gre-5g ap=ap1 vlan=102");
+eq(map.addresses, "10.0.100.10 · 2001:db8::10");
+eq(map.auth, "sae, 45ms to auth");
+eq(map.associated, "1.25s ago");
+eq(map.disconnects, "3 (last reason 15, 2.00s ago)");
+eq(map.trouble, "dhcpv4_retries, roam_flap");
+eq(map["last seen"], undefined);
+has(detail.map(r => r[0]), "evidence");
+const bare = Object.fromEntries(staDetailRows({ now_ms: now }, { mac: "02:00:00:00:00:22" }));
+eq(bare.user, "-");
+eq(bare.band, "-");
+eq(bare.auth, "initial timing unavailable");
+eq(bare.trouble, "-");
+eq(bare.disconnects, "-");
+if (bare.vendor !== undefined || bare.evidence !== undefined) throw new Error("bare row extra fields");
+const both = Object.fromEntries(staDetailRows({ now_ms: now }, {
+  vendor: "Xiaomi Communications", device_vendor: "Apple, Inc.",
+}));
+eq(both["vendor (oui)"], "Xiaomi Communications");
+eq(both["vendor (db)"], "Apple, Inc.");
+const fps = staFingerprints({
+  fingerprints: {
+    dhcpv4: { option55: [1, 3, 6], vendor_class: "android-dhcp-14" },
+    dhcpv6: { option16: [1, 2] },
+    mdns: { models: ["iPhone15,2"], hostnames: ["alice.local"] },
+  },
+});
+eq(fps.map(r => r[0]).join(","), "dhcpv4 opt55,dhcpv4 v-c class,dhcpv6,mdns models,mdns hostnames");
+eq(fps[0][1], "1,3,6");
+if (!src.includes("function renderStaTimeline") || !src.includes("sta-timeline-svg") ||
+    !src.includes("svgEl('svg'")) throw new Error("SVG timeline renderer missing");
+if (!src.includes("renderKeyValueTable($('sta-summary'), staDetailRows(d, u))")) throw new Error("pruned STA summary not wired");
+console.log("STA timeline/timings/detail tests OK");
+NODEEOF
 echo "== UI VLAN name formatter =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

@@ -271,6 +271,340 @@ function fmtVlan(v, names) {
   return n ? n + ' (' + key + ')' : key;
 }
 
+const STA_CONNECT_WINDOW_MS = 30000;
+const STA_TIMELINE_TARGET_MS = 1000;
+
+function fmtDurMs(ms) {
+  if (ms < 1000) return ms + 'ms';
+  if (ms < 60000) return (ms / 1000).toFixed(2) + 's';
+  return Math.floor(ms / 60000) + 'm' + String(Math.floor((ms % 60000) / 1000)).padStart(2, '0') + 's';
+}
+
+function fmtAgoMs(now, t) {
+  return fmtDurMs(Math.max(0, now - t)) + ' ago';
+}
+
+function staNum(v) {
+  return (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+}
+
+function staOffset(u, key) {
+  const assoc = staNum(u && u.assoc_ms);
+  const t = staNum(u && u[key]);
+  if (assoc == null || t == null || t < assoc) return null;
+  return t - assoc;
+}
+
+function staJoinOffset(u, key) {
+  const o = staOffset(u, key);
+  return (o != null && o <= STA_CONNECT_WINDOW_MS) ? o : null;
+}
+
+// Same association-relative phases as `wifictl show clients sta`. Late
+// observations keep their row and clamp at the right edge of the 1s axis.
+function staTimelineEvents(u) {
+  if (staNum(u && u.assoc_ms) == null) return null;
+  const off = k => staOffset(u, k);
+  const events = [{ type: 'point', label: 'assoc', start: 0, end: 0 }];
+  const pushPoints = (start, startLabel, end, endLabel) => {
+    if (start != null) events.push({ type: 'point', label: startLabel, start, end: start });
+    if (end != null) events.push({ type: 'point', label: endLabel, start: end, end });
+  };
+  const pushSpan = (label, s, e, startLabel, endLabel) => {
+    if (s != null && e != null && s <= e) {
+      events.push({ type: 'span', label, start: s, end: e });
+    } else {
+      pushPoints(s, startLabel || label, e, endLabel || label);
+    }
+  };
+  const eapStart = off('eap_start_ms');
+  const eapAuth = off('eap_auth_ms');
+  pushSpan('eap', eapStart, eapAuth, 'eap start', 'eap auth');
+  const auth = off('auth_at_ms');
+  const authorized = off('authorized_at_ms');
+  pushSpan('auth', auth, authorized, 'auth', 'authorized');
+  const dhcp4Start = off('dhcpv4_start_ms');
+  const dhcp4Ack = off('dhcpv4_ack_ms');
+  const dhcp4Nak = off('dhcpv4_nak_ms');
+  const dhcp4End = dhcp4Ack ?? dhcp4Nak;
+  if (dhcp4Start != null && dhcp4End != null && dhcp4Start <= dhcp4End) {
+    events.push({ type: 'span', label: 'dhcpv4', start: dhcp4Start, end: dhcp4End });
+  } else {
+    if (dhcp4Start != null) events.push({ type: 'point', label: 'dhcpv4 start', start: dhcp4Start, end: dhcp4Start });
+    if (dhcp4End != null) {
+      events.push({ type: 'point', label: dhcp4Ack != null ? 'dhcpv4 ack' : 'dhcpv4 nak', start: dhcp4End, end: dhcp4End });
+    }
+  }
+  const offer = off('dhcpv4_offer_ms');
+  if (offer != null) events.push({ type: 'point', label: 'dhcpv4 offer', start: offer, end: offer });
+  if (dhcp4Nak != null && dhcp4Ack != null) {
+    events.push({ type: 'point', label: 'dhcpv4 nak', start: dhcp4Nak, end: dhcp4Nak });
+  }
+  const dhcp6Start = off('dhcpv6_start_ms');
+  const dhcp6Reply = off('dhcpv6_reply_ms');
+  const dhcp6Nolease = off('dhcpv6_nolease_ms');
+  const dhcp6End = dhcp6Reply ?? dhcp6Nolease;
+  if (dhcp6Start != null && dhcp6End != null && dhcp6Start <= dhcp6End) {
+    events.push({ type: 'span', label: 'dhcpv6', start: dhcp6Start, end: dhcp6End });
+  } else {
+    if (dhcp6Start != null) events.push({ type: 'point', label: 'dhcpv6 start', start: dhcp6Start, end: dhcp6Start });
+    if (dhcp6End != null) {
+      events.push({ type: 'point', label: dhcp6Reply != null ? 'dhcpv6 reply' : 'dhcpv6 no lease', start: dhcp6End, end: dhcp6End });
+    }
+  }
+  const adv = off('dhcpv6_adv_ms');
+  if (adv != null) events.push({ type: 'point', label: 'dhcpv6 adv', start: adv, end: adv });
+  if (dhcp6Nolease != null && dhcp6Reply != null) {
+    events.push({ type: 'point', label: 'dhcpv6 no lease', start: dhcp6Nolease, end: dhcp6Nolease });
+  }
+  const rs = off('rs_ms');
+  const ra = off('ra_ms');
+  if (rs != null && ra != null && rs <= ra) {
+    events.push({ type: 'span', label: 'rs→ra', start: rs, end: ra });
+  } else {
+    if (rs != null) events.push({ type: 'point', label: 'rs', start: rs, end: rs });
+    if (ra != null) events.push({ type: 'point', label: 'ra (no rs)', start: ra, end: ra });
+  }
+  for (const [label, key] of [
+    ['first arp', 'first_arp_ms'],
+    ['first nd', 'first_nd_ms'],
+    ['first ipv4', 'first_ipv4_ms'],
+    ['first ipv6', 'first_ipv6_ms'],
+  ]) {
+    const t = off(key);
+    if (t != null) events.push({ type: 'point', label, start: t, end: t });
+  }
+  if (events.length < 2) return null;
+  events.sort((a, b) => a.start - b.start);
+  return events;
+}
+
+function staTimelineRows(u) {
+  const events = staTimelineEvents(u);
+  if (!events) return null;
+  return events.map(e => {
+    const late = e.type === 'point'
+      ? (e.start < STA_TIMELINE_TARGET_MS ? '' : e.start <= STA_CONNECT_WINDOW_MS ? ' (>=1s)' : ' (late)')
+      : (e.end < STA_TIMELINE_TARGET_MS ? '' : e.end <= STA_CONNECT_WINDOW_MS ? ' (>=1s)' : ' (late)');
+    const when = e.type === 'point'
+      ? (e.start <= STA_CONNECT_WINDOW_MS ? e.start + 'ms' : fmtDurMs(e.start))
+      : e.start + '-' + e.end + 'ms (' + fmtDurMs(e.end - e.start) + ')';
+    return { ...e, when, late };
+  });
+}
+
+function staTimings(u) {
+  const n = k => staNum(u && u[k]);
+  const out = [];
+  for (const [label, key, start, end] of [
+    ['ipv4', 'ipv4_ms', 'first_ipv4_ms', null],
+    ['ipv6', 'ipv6_ms', 'first_ipv6_ms', null],
+    ['dhcpv4 requests', 'dhcpv4_requests', 'dhcpv4_start_ms', null],
+    ['dhcpv4 start delay', 'dhcpv4_start_delay_ms', 'dhcpv4_start_ms', null],
+    ['dhcpv4 done delay', 'dhcpv4_done_delay_ms', 'dhcpv4_start_ms', 'dhcpv4_ack_ms'],
+    ['dhcpv4 handshake', 'dhcpv4_handshake_ms', 'dhcpv4_start_ms', 'dhcpv4_ack_ms'],
+    ['dhcpv6 requests', 'dhcpv6_requests', 'dhcpv6_start_ms', null],
+    ['dhcpv6 start delay', 'dhcpv6_start_delay_ms', 'dhcpv6_start_ms', null],
+    ['dhcpv6 done delay', 'dhcpv6_done_delay_ms', 'dhcpv6_start_ms', 'dhcpv6_reply_ms'],
+    ['dhcpv6 handshake', 'dhcpv6_handshake_ms', 'dhcpv6_start_ms', 'dhcpv6_reply_ms'],
+    ['rs count', 'rs_count', 'rs_ms', null],
+    ['rs delay', 'rs_delay_ms', 'rs_ms', null],
+    ['ra delay', 'ra_delay_ms', 'rs_ms', 'ra_ms'],
+    ['rs to ra', 'rs_to_ra_ms', 'rs_ms', 'ra_ms'],
+  ]) {
+    const v = n(key);
+    if (v == null) continue;
+    const t = staJoinOffset(u, start);
+    if (t == null) continue;
+    if (end) {
+      const done = staJoinOffset(u, end);
+      if (done == null || done < t) continue;
+    }
+    const isCount = key.endsWith('requests') || key === 'rs_count';
+    if (!isCount && v > STA_CONNECT_WINDOW_MS) continue;
+    out.push([label, isCount ? String(v) : fmtDurMs(v)]);
+  }
+  return out;
+}
+
+function staFingerprints(u) {
+  const out = [];
+  const f = u && u.fingerprints;
+  const d4 = f && f.dhcpv4;
+  if (d4) {
+    const prl = Array.isArray(d4.option55)
+      ? d4.option55.filter(x => typeof x === 'number').map(String).join(',')
+      : '';
+    if (prl) out.push(['dhcpv4 opt55', prl]);
+    if (typeof d4.vendor_class === 'string' && d4.vendor_class) out.push(['dhcpv4 v-c class', d4.vendor_class]);
+  }
+  const d6 = f && f.dhcpv6;
+  if (d6 && typeof d6 === 'object' && !Array.isArray(d6)) {
+    const parts = [];
+    for (const [k, v] of Object.entries(d6)) {
+      let val = null;
+      if (typeof v === 'string' && v) val = v;
+      else if (Array.isArray(v) && v.length) {
+        const joined = v.filter(x => typeof x === 'number').map(String).join(',');
+        if (joined) val = joined;
+      }
+      if (val != null) parts.push(k + '=' + val);
+      if (parts.length >= 4) break;
+    }
+    if (parts.length) out.push(['dhcpv6', parts.join(' ')]);
+  }
+  const mdns = f && f.mdns;
+  if (mdns) {
+    for (const [label, key] of [
+      ['mdns models', 'models'],
+      ['mdns instances', 'instances'],
+      ['mdns services', 'services'],
+      ['mdns hostnames', 'hostnames'],
+      ['mdns txt', 'txt'],
+    ]) {
+      const arr = Array.isArray(mdns[key]) ? mdns[key].filter(x => typeof x === 'string') : [];
+      const joined = arr.join(', ');
+      if (joined) out.push([label, joined]);
+    }
+  }
+  return out;
+}
+
+function staDetailRows(d, u) {
+  const s = k => (typeof u[k] === 'string' ? u[k] : null);
+  const n = k => staNum(u[k]);
+  const now = staNum(d.now_ms) ?? 0;
+  const rows = [];
+  const add = (label, value) => rows.push([label, value]);
+  add('user', s('user') ?? '-');
+  add('outer identity', s('outer_identity') ?? '-');
+  add('owner', s('owner') ?? '-');
+  const blacklisted = !!(d.blacklisted || u.blacklisted);
+  add('blacklisted', blacklisted ? 'yes' : 'no');
+  if (s('client_role')) add('client role', s('client_role'));
+  if (typeof u.mac_randomized === 'boolean') add('mac randomized', u.mac_randomized ? 'yes' : 'no');
+  const oui = s('vendor');
+  const db = s('device_vendor');
+  if (oui && db && oui === db) add('vendor', oui);
+  else if (oui && db) { add('vendor (oui)', oui); add('vendor (db)', db); }
+  else if (oui) add('vendor', oui);
+  else if (db) add('vendor (db)', db);
+  if (n('last_seen_ms') != null) add('last seen', fmtAgoMs(now, n('last_seen_ms')));
+  add('band', fmtBandChan(u.band, u.channel, u.channel_width_mhz));
+  const ty = s('device_type') ?? '-';
+  const model = s('device_model_name') ?? s('device_model');
+  add('device', model ? ty + ' (' + model + ')' : ty);
+  for (const [label, key] of [
+    ['device os', 'device_os'],
+    ['device db', 'device_db'],
+    ['confidence', 'device_confidence'],
+  ]) {
+    if (s(key)) add(label, s(key));
+  }
+  const evidence = Array.isArray(u.device_evidence) ? u.device_evidence.filter(x => typeof x === 'string') : [];
+  if (evidence.length) add('evidence', evidence.join(', '));
+  const conflicts = Array.isArray(u.device_conflicts) ? u.device_conflicts.filter(x => typeof x === 'string') : [];
+  if (conflicts.length) add('conflicts', conflicts.join(', '));
+  add('session', 'ssid=' + (s('ssid') ?? '-') + ' ap=' + (s('ap') ?? '-') + ' vlan=' + (n('vlan') ?? '-'));
+  add('addresses', (s('ipv4') ?? '-') + ' · ' + (s('ipv6') ?? '-'));
+  if (s('suite')) add('pairwise suite', s('suite'));
+  if (s('tk')) add('tk', s('tk'));
+  const authAt = staJoinOffset(u, 'auth_at_ms');
+  const authorizedAt = staJoinOffset(u, 'authorized_at_ms');
+  const authTime = authAt != null ? authAt + 'ms to auth'
+    : authorizedAt != null ? authorizedAt + 'ms to port authorization' : null;
+  const method = s('auth_method');
+  let auth;
+  if (method && authTime) auth = method + ', ' + authTime;
+  else if (method) auth = method + ', initial timing unavailable';
+  else if (authTime) auth = authTime;
+  else auth = 'initial timing unavailable';
+  add('auth', auth);
+  if (n('auth_failures') != null) add('auth failures', String(n('auth_failures')));
+  const trouble = Array.isArray(u.trouble) ? u.trouble.filter(x => typeof x === 'string') : [];
+  add('trouble', trouble.length ? trouble.join(', ') : '-');
+  const dc = n('disconnect_count');
+  let disconnects = '-';
+  if (dc != null) {
+    const reason = n('last_disconnect_reason');
+    const at = n('last_disconnect_ms');
+    if (reason != null && at != null) disconnects = dc + ' (last reason ' + reason + ', ' + fmtAgoMs(now, at) + ')';
+    else if (reason != null) disconnects = dc + ' (last reason ' + reason + ')';
+    else disconnects = String(dc);
+  }
+  add('disconnects', disconnects);
+  if (n('fast_reconnects') != null) add('fast reconnects', String(n('fast_reconnects')));
+  if (n('assoc_ms') != null) add('associated', fmtAgoMs(now, n('assoc_ms')));
+  for (const [label, key] of [
+    ['last dhcpv4 ack', 'dhcpv4_ack_ms'],
+    ['last dhcpv6 reply', 'dhcpv6_reply_ms'],
+    ['last ra', 'ra_ms'],
+    ['last auth', 'auth_at_ms'],
+  ]) {
+    const t = n(key), a = n('assoc_ms');
+    if (t != null && a != null && t < a) add(label, fmtAgoMs(now, t));
+  }
+  return rows;
+}
+
+function renderKeyValueTable(el, rows) {
+  const tbody = mk('tbody');
+  for (const [k, v] of rows) {
+    tbody.appendChild(mk('tr', null, mk('th', null, k), mk('td', null, v)));
+  }
+  el.replaceChildren(mk('table', null, tbody));
+}
+
+function renderStaTimeline(el, u) {
+  const rows = staTimelineRows(u);
+  if (!rows) {
+    el.replaceChildren(mk('div', { class: 'muted' },
+      staNum(u.assoc_ms) != null ? 'no auth, DHCP or RS timing observed' : 'association time unavailable'));
+    return;
+  }
+  const rowH = 26, top = 30, left = 180, plotW = 560, rightX = left + plotW + 14;
+  const width = 1040, height = top + rows.length * rowH + 8;
+  const x = t => left + Math.min(t, STA_TIMELINE_TARGET_MS) / STA_TIMELINE_TARGET_MS * plotW;
+  const svg = svgEl('svg', {
+    class: 'sta-timeline-svg', viewBox: '0 0 ' + width + ' ' + height,
+    role: 'img', 'aria-label': 'Connection timeline since association',
+  });
+  for (const [ms, label, anchor] of [[0, '0ms', 'start'], [250, '250ms', 'middle'], [500, '500ms', 'middle'], [750, '750ms', 'middle'], [1000, '1s', 'end']]) {
+    const gx = x(ms);
+    svg.appendChild(svgEl('line', { class: 'sta-tl-grid', x1: gx, y1: top - 8, x2: gx, y2: height - 4 }));
+    svg.appendChild(svgEl('text', { class: 'sta-tl-axis', x: gx, y: 12, 'text-anchor': anchor, text: label }));
+  }
+  rows.forEach((row, i) => {
+    const y = top + i * rowH + 14;
+    svg.appendChild(svgEl('text', { class: 'sta-tl-label', x: 8, y: y + 4, text: row.label }));
+    svg.appendChild(svgEl('line', { class: 'sta-tl-track', x1: left, y1: y, x2: left + plotW, y2: y }));
+    const point = (px, late) => late
+      ? svgEl('path', { class: 'sta-tl-late', d: 'M ' + (px - 5) + ' ' + (y - 5) + ' L ' + (px + 5) + ' ' + y + ' L ' + (px - 5) + ' ' + (y + 5) + ' Z' })
+      : svgEl('circle', { class: 'sta-tl-point', cx: px, cy: y, r: 4.5 });
+    if (row.type === 'point') {
+      const late = row.start >= STA_TIMELINE_TARGET_MS;
+      const px = late ? left + plotW - 5 : x(row.start);
+      svg.appendChild(point(px, late));
+    } else {
+      let sx, ex;
+      if (row.start >= STA_TIMELINE_TARGET_MS) {
+        sx = left + plotW - 26;
+        ex = left + plotW - 5;
+      } else {
+        sx = x(row.start);
+        ex = row.end >= STA_TIMELINE_TARGET_MS ? left + plotW - 5 : x(row.end);
+      }
+      if (ex > sx) {
+        svg.appendChild(svgEl('line', { class: 'sta-tl-span', x1: sx, y1: y, x2: ex, y2: y }));
+      }
+      svg.appendChild(point(sx, false));
+      svg.appendChild(point(ex, row.end >= STA_TIMELINE_TARGET_MS));
+    }
+    svg.appendChild(svgEl('text', { class: 'sta-tl-time', x: rightX, y: y + 4, text: row.when + row.late }));
+  });
+  el.replaceChildren(svg);
+}
+
 function locateNoteText(fix) {
   if (!fix) return '';
   const where = fix.coarse ? ' near serving AP on floor ' : ' on floor ';
@@ -998,59 +1332,41 @@ async function renderSta(mac) {
   $('sta-detail').classList.remove('hidden');
   $('sta-title').textContent = 'STA ' + mac;
   $('sta-summary').replaceChildren(mk('span', { class: 'muted' }, 'Loading…'));
+  $('sta-timeline').replaceChildren();
+  $('sta-timings').replaceChildren();
+  $('sta-fingerprints').replaceChildren();
   $('sta-cards').replaceChildren();
   try {
     const range = $('sta-range') ? ($('sta-range').value || 21600) : 21600;
     const d = await api('/v1/ui/sta/' + encodeURIComponent(mac) + '?range=' + encodeURIComponent(range) + '&limit=5000');
     const u = d.user || {};
-    const bl = d.blacklist || null;
     activeStaBlacklisted = !!(d.blacklisted || u.blacklisted);
     const blBtn = $('sta-blacklist-btn');
     if (blBtn) {
       blBtn.textContent = activeStaBlacklisted ? 'Unblacklist' : 'Blacklist';
       blBtn.classList.toggle('danger', activeStaBlacklisted);
     }
-    // Summary: identity + timing fields that appear nowhere else in this
-    // view (the cards and the clients table carry the rest).
-    const summaryTable = mk('table');
-    const tbody = mk('tbody');
-    Object.entries({
-      mac: d.mac, user: u.user, outer_identity: u.outer_identity, ssid: u.ssid, band: fmtBandChan(u.band, u.channel, u.channel_width_mhz),
-      vlan: fmtVlan(u.vlan, d.vlan_names || vlanNames), ipv4: u.ipv4, ipv6: u.ipv6, ap: u.ap, owner: u.owner, suite: u.suite,
-      assoc_ms: u.assoc_ms, ipv4_ms: u.ipv4_ms, ipv6_ms: u.ipv6_ms,
-      vendor: u.vendor, device_vendor: u.device_vendor,
-      device_type: u.device_type, device_model: u.device_model, device_model_name: u.device_model_name,
-      device_os: u.device_os, device_db: u.device_db,
-      device_confidence: u.device_confidence,
-      device_conflicts: (u.device_conflicts && u.device_conflicts.length) ? u.device_conflicts.join('; ') : null,
-      device_evidence: (u.device_evidence && u.device_evidence.length) ? u.device_evidence.join(', ') : null,
-      mac_randomized: u.mac_randomized,
-      dhcpv4_fingerprint: u.fingerprints && u.fingerprints.dhcpv4 ? JSON.stringify(u.fingerprints.dhcpv4) : null,
-      dhcpv6_fingerprint: u.fingerprints && u.fingerprints.dhcpv6 ? JSON.stringify(u.fingerprints.dhcpv6) : null,
-      mdns_fingerprint: u.fingerprints && u.fingerprints.mdns ? JSON.stringify(u.fingerprints.mdns) : null,
-      auth_method: u.auth_method, auth_latency_ms: u.auth_latency_ms,
-      blacklisted: activeStaBlacklisted ? 'yes' : 'no',
-      blacklist_reason: bl && bl.reason ? bl.reason : null,
-      last_disconnect_reason: u.last_disconnect_reason,
-      disconnect_count: u.disconnect_count, fast_reconnects: u.fast_reconnects,
-      health: d.health ? (d.health.status + ((d.health.reasons && d.health.reasons.length) ? ' (' + d.health.reasons.join(', ') + ')' : '')) : null,
-      dhcpv4_start_delay_ms: u.dhcpv4_start_delay_ms,
-      dhcpv4_done_delay_ms: u.dhcpv4_done_delay_ms,
-      dhcpv4_handshake_ms: u.dhcpv4_handshake_ms,
-      dhcpv6_start_delay_ms: u.dhcpv6_start_delay_ms,
-      dhcpv6_done_delay_ms: u.dhcpv6_done_delay_ms,
-      dhcpv6_handshake_ms: u.dhcpv6_handshake_ms,
-      rs_delay_ms: u.rs_delay_ms,
-      rs_to_ra_ms: u.rs_to_ra_ms,
-      trouble: (u.trouble && u.trouble.length) ? u.trouble.join(', ') : null,
-    }).forEach(([k, v]) => {
-      const td = mk('td');
-      if (k === 'ap' && v) td.appendChild(mk('span', { class: 'ap-link', 'data-action': 'open-ap', 'data-ap': v }, v));
-      else td.textContent = v ?? '-';
-      tbody.appendChild(mk('tr', null, mk('th', null, k), td));
-    });
-    summaryTable.appendChild(tbody);
-    $('sta-summary').replaceChildren(summaryTable);
+    // Same human-readable fields as `wifictl show clients sta`; the full
+    // timeline is drawn as SVG in its own panel and timings/fingerprints
+    // use compact tables.
+    renderKeyValueTable($('sta-summary'), staDetailRows(d, u));
+    renderStaTimeline($('sta-timeline'), u);
+    const timings = staTimings(u);
+    const timingsPanel = $('sta-timings').parentElement;
+    if (timings.length) {
+      timingsPanel.classList.remove('hidden');
+      renderKeyValueTable($('sta-timings'), timings);
+    } else {
+      timingsPanel.classList.add('hidden');
+    }
+    const fps = staFingerprints(u);
+    const fpsPanel = $('sta-fingerprints').parentElement;
+    if (fps.length) {
+      fpsPanel.classList.remove('hidden');
+      renderKeyValueTable($('sta-fingerprints'), fps);
+    } else {
+      fpsPanel.classList.add('hidden');
+    }
 
     const telemetry = d.telemetry || [];
     const latestByMetric = {};

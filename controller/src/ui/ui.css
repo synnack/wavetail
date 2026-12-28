@@ -141,3 +141,14 @@ pre { white-space:pre-wrap; word-break:break-word; background:#f8fafc; padding:8
 .fp-coverage { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
 .fp-coverage > summary { cursor:pointer; color:var(--accent); font-weight:600; }
 .fp-coverage[open] > summary { margin-bottom:8px; }
+
+/* STA association timeline (SVG) */
+.sta-timeline-svg { width:100%; max-width:1040px; height:auto; display:block; background:#fff; border:1px solid var(--line); border-radius:6px; }
+.sta-tl-grid { stroke:#e7ecf2; stroke-width:1; }
+.sta-tl-axis { fill:var(--muted); font-size:11px; }
+.sta-tl-track { stroke:#d6dde6; stroke-width:2; }
+.sta-tl-label { fill:var(--fg); font-size:12px; }
+.sta-tl-time { fill:var(--muted); font-size:11px; font-family:ui-monospace,monospace; }
+.sta-tl-point { fill:var(--accent); }
+.sta-tl-span { stroke:var(--accent); stroke-width:3; }
+.sta-tl-late { fill:var(--warn); }

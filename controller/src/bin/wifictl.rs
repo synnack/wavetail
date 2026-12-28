@@ -1841,6 +1841,21 @@ fn detail_line(out: &mut String, label: &str, value: String) {
     out.push_str(&format!("  {label:<18} {value}\n"));
 }
 
+/// Band with channel and width when known: `2g - Ch 1 @ 40 MHz`.
+fn fmt_band_chan(band: Option<&str>, channel: Option<u64>, width_mhz: Option<u64>) -> String {
+    if band.is_none() && channel.is_none() {
+        return "-".into();
+    }
+    let mut out = band.unwrap_or("?").to_string();
+    if let Some(ch) = channel {
+        out.push_str(&format!(" - Ch {ch}"));
+    }
+    if let Some(width) = width_mhz {
+        out.push_str(&format!(" @ {width} MHz"));
+    }
+    out
+}
+
 /// Duration in human form: `45ms`, `1.20s`, `2m05s`.
 fn fmt_dur(ms: u64) -> String {
     if ms < 1000 {
@@ -2187,6 +2202,11 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
             s("ap").unwrap_or_else(|| dash.clone()),
             n("vlan").map(|v| v.to_string()).unwrap_or_else(|| dash.clone()),
         ),
+        &mut out,
+    );
+    line(
+        "band",
+        fmt_band_chan(s("band").as_deref(), n("channel"), n("channel_width_mhz")),
         &mut out,
     );
     line(
@@ -3806,6 +3826,9 @@ ap "ap1" {
             "device_vendor": "Apple, Inc.",
             "ssid": "wifictl-gre-5g",
             "ap": "ap1",
+            "band": "2g",
+            "channel": 1,
+            "channel_width_mhz": 40,
             "vlan": 102,
             "ipv4": "10.0.100.10",
             "ipv6": "2001:db8::10",
@@ -3853,6 +3876,7 @@ ap "ap1" {
         assert!(d.contains("phone (iPhone 14 Pro)"), "{d}");
         assert!(d.contains("iOS 17"), "{d}");
         assert!(d.contains("ssid=wifictl-gre-5g ap=ap1 vlan=102"), "{d}");
+        assert!(d.contains("band               2g - Ch 1 @ 40 MHz"), "{d}");
         assert!(d.contains("10.0.100.10 · 2001:db8::10"), "{d}");
         // Auth latency as a human duration, not a bare ms count.
         assert!(d.contains("sae, 45ms to auth"), "{d}");
@@ -3892,6 +3916,15 @@ ap "ap1" {
         }), 10_000);
         assert!(both.contains("vendor (oui)       Xiaomi Communications"), "{both}");
         assert!(both.contains("vendor (db)        Apple, Inc."), "{both}");
+    }
+
+    #[test]
+    fn formats_band_and_channel() {
+        assert_eq!(fmt_band_chan(Some("2g"), Some(1), Some(40)), "2g - Ch 1 @ 40 MHz");
+        assert_eq!(fmt_band_chan(Some("5g"), Some(36), None), "5g - Ch 36");
+        assert_eq!(fmt_band_chan(Some("2g"), None, None), "2g");
+        assert_eq!(fmt_band_chan(None, Some(5), Some(80)), "? - Ch 5 @ 80 MHz");
+        assert_eq!(fmt_band_chan(None, None, None), "-");
     }
 
     #[test]
