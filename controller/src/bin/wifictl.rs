@@ -1979,7 +1979,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         let (label, bar, when, late) = match event {
             TimelineEvent::Point(label, t) => {
                 let p = pos(t);
-                let marker = if t < 1000 { "●" } else { "▶" };
+                let marker = "●";
                 let bar = format!("{}{marker}", " ".repeat(p));
                 let late = if t < 1000 { "" } else if t <= CONNECT_WINDOW_MS { " (>=1s)" } else { " (late)" };
                 let when = if t <= CONNECT_WINDOW_MS { format!("{t}ms") } else { fmt_dur(t) };
@@ -1988,7 +1988,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
             TimelineEvent::Span(label, start, end) => {
                 let sp = pos(start);
                 let ep = pos(end);
-                let end_marker = if end < 1000 { "●" } else { "▶" };
+                let end_marker = "●";
                 let bar = if start >= 1000 {
                     format!("{}●─{}", " ".repeat(BAR - 3), end_marker)
                 } else if ep > sp {
