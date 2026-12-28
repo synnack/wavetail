@@ -1313,6 +1313,9 @@ function renderApInspector(fp) {
     el.replaceChildren(head, detail);
     return;
   }
+  const profileSel = mk('select', { id: 'fp-insp-profile', 'data-change': 'ap-insp-profile', 'data-ap': p.ap });
+  [['', '(default)'], ['ceiling-omni', 'Ceiling omni'], ['omni', 'Omni'], ['wall-panel', 'Wall panel'], ['directional', 'Directional']]
+    .forEach(([value, label]) => profileSel.appendChild(mk('option', { value, selected: (p.antenna_profile || '') === value }, label)));
   const otherFloors = floors.filter(f => f.floor !== fp.floor);
   const moveBtn = mk('button', { 'data-action': 'move-ap-on-plan' }, moveApMode ? 'Cancel moving' : 'Move on plan');
   const floorSel = mk('select', { id: 'fp-move-floor' });
@@ -1336,6 +1339,7 @@ function renderApInspector(fp) {
     else grpSel.appendChild(mk('option', { value: '' }, '(no groups)'));
     const grpBtn = mk('button', { 'data-action': 'save-planned-group', disabled: plannedGroups.length === 0 }, 'Save group');
     const controls = mk('div', { class: 'fp-wall-controls' },
+      mk('label', null, 'antenna ', profileSel),
       moveBtn, mk('label', null, 'floor ', floorSel), floorBtn,
       mk('label', null, 'group ', grpSel), grpBtn,
       mk('label', null, 'assign ', assignSel), assignBtn, delBtn);
@@ -1349,6 +1353,7 @@ function renderApInspector(fp) {
   if (curArea && !areas.some(a => a.name === curArea)) areaSel.appendChild(mk('option', { value: curArea, selected: true }, curArea));
   const areaBtn = mk('button', { 'data-action': 'assign-area', 'data-ap': p.ap }, 'Save area');
   const controls = mk('div', { class: 'fp-wall-controls' },
+    mk('label', null, 'antenna ', profileSel),
     moveBtn, mk('label', null, 'floor ', floorSel), floorBtn,
     mk('label', null, 'area ', areaSel), areaBtn, invBtn);
   el.replaceChildren(head, detail, controls);
@@ -1426,6 +1431,28 @@ async function assignPlannedAp() {
     setPlanMsg('Assigned ' + name + ' → ' + to);
     status('assigned planned AP ' + name + ' → ' + to);
   } catch(e) { setPlanMsg(e.message, true); status(e.message,'bad'); }
+}
+async function updateApAntennaProfile(ap, profileName) {
+  if (!fpEditMode) return status('click Edit floorplan to modify', 'bad');
+  const fp = floors.find(f => f.floor === currentFloor);
+  const p = fp && (fp.ap_placements || []).find(x => x.ap === ap);
+  if (!p) return;
+  const prof = profileName ? ANTENNA_PROFILES[profileName] : null;
+  const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
+  const body = {
+    x: p.x, y: p.y, height_m: p.height_m,
+    antenna_profile: profileName || null,
+    azimuth_deg: az,
+    elevation_deg: prof ? prof.elevation : (p.elevation_deg != null ? p.elevation_deg : -90),
+    tx_power_dbm: p.tx_power_dbm,
+    antenna_gain_dbi: prof ? prof.gain : (p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3),
+  };
+  try {
+    await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/aps/' + encodeURIComponent(ap),
+      { method: 'POST', body: JSON.stringify(body) });
+    await loadFloorData();
+    status('antenna profile for ' + ap + ' set to ' + (profileName || 'default'));
+  } catch (e) { status(e.message, 'bad'); }
 }
 async function overrideWall(id, profile) {
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify({profile:profile||null})}); await selectFloor(currentFloor); }
@@ -2466,6 +2493,7 @@ document.addEventListener('change', ev => {
       }
       break;
     }
+    case 'ap-insp-profile': updateApAntennaProfile(el.dataset.ap, el.value); break;
   }
 });
 const lp = $('login-pass');

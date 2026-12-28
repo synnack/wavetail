@@ -2435,6 +2435,15 @@ ap "ap1" {
         assert_eq!(ap.tx_power_dbm, Some(17.0));
         assert_eq!(ap.antenna_gain_dbi, Some(4.0));
         assert_eq!(ap.antenna_profile.as_deref(), Some("wall-panel"));
+        // Updating an existing placement's antenna profile must sync to config.
+        let update = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":30.0,"elevation_deg":0.0,"tx_power_dbm":17.0,"antenna_gain_dbi":8.0,"antenna_profile":"directional"}).to_string();
+        let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", update.as_bytes()).await;
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
+        let cf = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
+        let ap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
+        assert_eq!(ap.antenna_profile.as_deref(), Some("directional"));
+        assert_eq!(ap.azimuth, Some(30.0));
+        assert_eq!(ap.antenna_gain_dbi, Some(8.0));
         // Returning to inventory clears the fleet placement fields.
         let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/ap1", b"").await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
