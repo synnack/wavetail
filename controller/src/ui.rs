@@ -1515,21 +1515,19 @@ async fn route_ui_mode(
                 for d in list.iter_mut() {
                     let mac = d.get("mac").and_then(|m| m.as_str()).unwrap_or("");
                     let vlan = d.get("vlan").and_then(|v| v.as_u64());
-                    let entry = fleet_ref
-                        .and_then(|f| f.mdns_devices.values().find(|x| x.mac.eq_ignore_ascii_case(mac)));
-                    // Approval is per (MAC, VLAN): entries are VLAN-bound
-                    // (mDNS is a single-VLAN L2 protocol), so a device
-                    // whitelisted on VLAN 5 is not approved on its VLAN 105
-                    // observation row. A legacy entry with no vlans is
-                    // unrestricted and approves every row.
-                    let row_vlan = vlan.and_then(|v| u16::try_from(v).ok());
+                    let entry = fleet_ref.and_then(|f| {
+                        // Entries are isolated per (MAC, VLAN): match the
+                        // entry bound to this row's VLAN exactly; a legacy
+                        // entry with no vlan is unrestricted and matches
+                        // every row.
+                        let row_vlan = vlan.and_then(|v| u16::try_from(v).ok());
+                        f.mdns_devices.values()
+                            .find(|x| x.mac.eq_ignore_ascii_case(mac) && x.vlan == row_vlan)
+                            .or_else(|| f.mdns_devices.values()
+                                .find(|x| x.mac.eq_ignore_ascii_case(mac) && x.vlan.is_none()))
+                    });
                     let (approved, lookup_areas, allowed_services) = match entry {
-                        Some(e) => (
-                            e.vlans.is_empty()
-                                || row_vlan.map(|v| e.vlans.contains(&v)).unwrap_or(false),
-                            e.lookup_areas.clone(),
-                            Some(e.services.clone()),
-                        ),
+                        Some(e) => (true, e.lookup_areas.clone(), Some(e.services.clone())),
                         None => (false, Vec::new(), None),
                     };
                     let area = d.get("area").and_then(|a| a.as_str()).map(String::from);
@@ -2247,17 +2245,27 @@ ap "ap1" {
                 None,
             );
         }
-        // Whitelisted, bound to VLAN 5 only: lobby area + the device entry.
+        // Two entries for the same MAC — one per VLAN, with DIFFERENT
+        // lookup areas — must stay fully isolated.
         let base = std::fs::read_to_string(&mgr.fleet_path).unwrap();
         let staged = crate::config::set_config_path(&base, "area.lobby", "").unwrap();
+        let staged = crate::config::set_config_path(&staged, "area.warehouse", "").unwrap();
         let staged = crate::config::set_config_path(
-            &staged, "mdns-device.printer.mac", "AA:BB:CC:DD:EE:FF").unwrap();
+            &staged, "mdns-device.printer-v5.mac", "AA:BB:CC:DD:EE:FF").unwrap();
         let staged = crate::config::set_config_path(
-            &staged, "mdns-device.printer.lookup-area", "lobby").unwrap();
+            &staged, "mdns-device.printer-v5.lookup-area", "lobby").unwrap();
         let staged = crate::config::set_config_path(
-            &staged, "mdns-device.printer.service", "_ipp._tcp").unwrap();
+            &staged, "mdns-device.printer-v5.service", "_ipp._tcp").unwrap();
         let staged = crate::config::set_config_path(
-            &staged, "mdns-device.printer.vlan", "5").unwrap();
+            &staged, "mdns-device.printer-v5.vlan", "5").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer-v105.mac", "AA:BB:CC:DD:EE:FF").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer-v105.lookup-area", "warehouse").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer-v105.service", "_ipp._tcp").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer-v105.vlan", "105").unwrap();
         mgr.load_override(&staged).unwrap();
         mgr.commit("test", None, None).unwrap();
 

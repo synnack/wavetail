@@ -2129,9 +2129,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
         lookup_areas.dedup();
         services.sort();
         services.dedup();
-        vlans.sort();
-        vlans.dedup();
-        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services, vlans }).is_some() {
+        if mdns_devices.insert(name.clone(), MdnsDeviceConfig { mac, lookup_areas, services, vlan }).is_some() {
             return Err(format!("duplicate mdns-device '{name}'"));
         }
     }
@@ -2252,7 +2250,7 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
             push_stmt_str(&mut cc, "mac", &d.mac);
             for a in &d.lookup_areas { push_stmt_str(&mut cc, "lookup-area", a); }
             for svc in &d.services { push_stmt_str(&mut cc, "service", svc); }
-            for v in &d.vlans { push_stmt_str(&mut cc, "vlan", &v.to_string()); }
+            if let Some(v) = d.vlan { push_stmt_str(&mut cc, "vlan", &v.to_string()); }
             n.set_children(cc);
             rc.nodes_mut().push(n);
         }
@@ -3107,9 +3105,10 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 .collect();
             devs.sort_by(|a, b| a.mac.cmp(&b.mac));
             for d in devs {
-                // An entry with no VLAN restriction is reachable from every
-                // VLAN, so emit an empty list (unrestricted).
-                let dev_vlans = d.vlans.clone();
+                // The entry's single VLAN, as a one-element list for the AP
+                // policy record; a legacy entry (no vlan) emits an empty
+                // list = unrestricted.
+                let dev_vlans: Vec<u16> = d.vlan.into_iter().collect();
                 ap_mdns_devices.push(serde_json::json!({
                     "mac": d.mac,
                     "services": d.services,
@@ -4058,8 +4057,9 @@ ap "other-ap" {
         assert_eq!(d.lookup_areas, vec!["lobby"]);
         assert_eq!(d.services, vec!["_ipp._tcp"]);
         // No vlan statement in the source: unbound (legacy entry), renders
-        // back without a vlan line. New entries from the UI always carry it.
-        assert!(d.vlans.is_empty());
+        // back without a vlan line. New entries from the UI always carry
+        // exactly one vlan.
+        assert!(d.vlan.is_none());
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("mdns-devices {"), "{rendered}");
         assert!(rendered.contains("lookup-area lobby"), "{rendered}");
@@ -4108,12 +4108,21 @@ ap "other-ap" {
         // Lookup area is mandatory and must exist.
         let bad_area = parse_kdl(&kdl.replace("lookup-area \"lobby\"", "lookup-area \"nowhere\"")).unwrap();
         assert!(crate::config::validate_fleet(&bad_area).unwrap_err().contains("unknown lookup-area"));
-        // Duplicate MACs are rejected.
+        // Duplicate (MAC, VLAN) pairs are rejected; the same MAC on a
+        // different VLAN is a separate identity and must be accepted.
         let dup_mac = parse_kdl(&kdl.replace("ap \"other-ap\"", "ap \"other-ap\"").replace(
             "mdns-device \"printer\" {",
             "mdns-device \"printer2\" {\n        mac \"AA:BB:CC:DD:EE:FF\"\n        lookup-area \"lobby\"\n        service \"_http._tcp\"\n    }\n    mdns-device \"printer\" {",
         )).unwrap();
         assert!(crate::config::validate_fleet(&dup_mac).unwrap_err().contains("duplicate MAC"));
+        let two_vlans = kdl.replace(
+            "mdns-device \"printer\" {",
+            "mdns-device \"printer-v105\" {\n        mac \"AA:BB:CC:DD:EE:FF\"\n        vlan 105\n        lookup-area \"warehouse\"\n        service \"_http._tcp\"\n    }\n    mdns-device \"printer\" {",
+        ).replace("        lookup-area \"lobby\"\n        service \"_IPP._TCP.local\"", "        vlan 5\n        lookup-area \"lobby\"\n        service \"_IPP._TCP.local\"");
+        let two_fleet = parse_kdl(&two_vlans).unwrap();
+        crate::config::validate_fleet(&two_fleet).unwrap();
+        assert_eq!(two_fleet.mdns_devices["printer"].vlan, Some(5));
+        assert_eq!(two_fleet.mdns_devices["printer-v105"].vlan, Some(105));
     }
 
     #[test]

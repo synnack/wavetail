@@ -218,8 +218,18 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             crate::mdns::canonical_service(svc)
                 .map_err(|e| format!("mdns-device '{name}': {e}"))?;
         }
-        if !mdns_macs.insert(d.mac.to_ascii_lowercase()) {
-            return Err(format!("mdns-device '{name}': duplicate MAC '{}'", d.mac));
+        // One entry per (MAC, VLAN): the same MAC on two VLANs is two
+        // separate mDNS identities, so the key includes the bound VLAN. A
+        // legacy entry (no vlan) claims the MAC for every VLAN and may not
+        // coexist with any other entry for it.
+        let key = match d.vlan {
+            Some(v) => format!("{}@{v}", d.mac.to_ascii_lowercase()),
+            None => d.mac.to_ascii_lowercase(),
+        };
+        if !mdns_macs.insert(key.clone()) {
+            return Err(format!(
+                "mdns-device '{name}': duplicate MAC '{}' for the same VLAN (one entry per device + vlan)",
+                d.mac));
         }
     }
     let check_site_ref = |owner: &str, site: &Option<String>| -> Result<(), String> {
@@ -1451,6 +1461,17 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                             .map_err(|_| format!("mdns-device '{}': invalid vlan '{value}'", segs[1]))?;
                         if !(1..=4094).contains(&v) {
                             return Err(format!("mdns-device '{}': vlan {v} out of range", segs[1]));
+                        }
+                        // One VLAN per entry: the same MAC on another VLAN is
+                        // a separate identity with its own entry name.
+                        if let Some(existing) = node.children().and_then(|c| c.nodes().iter()
+                            .find(|n| n.name().value() == "vlan")
+                            .and_then(|n| n.get(0)).and_then(|v| v.as_string())) {
+                            if existing != value {
+                                return Err(format!(
+                                    "mdns-device '{}': already bound to vlan {existing}; use a separate entry per device + vlan",
+                                    segs[1]));
+                            }
                         }
                     }
                     let children = ensure_children(node);
@@ -4736,13 +4757,17 @@ mod blacklist_config_tests {
         // MAC must parse.
         let badmac = set_config_path(&base, "mdns-device.x.mac", "nope").unwrap_err();
         assert!(badmac.contains("mac"), "{badmac}");
-        // VLAN binding: set once, idempotent on repeat, delete removes only
-        // the vlan line. Junk and out-of-range are rejected. (The KDL writer
-        // quotes numeric-looking strings, so match the quoted form.)
+        // VLAN binding: one entry per (device, VLAN) — the same MAC on
+        // another VLAN is a separate identity with its own entry. Set is
+        // idempotent for the same value; a different value is an error.
+        // Junk and out-of-range are rejected. (The KDL writer quotes
+        // numeric-looking strings, so match the quoted form.)
         let vtext = set_config_path(&trimmed, "mdns-device.printer-1.vlan", "105").unwrap();
         assert!(vtext.contains("vlan \"105\""), "{vtext}");
         let vtext = set_config_path(&vtext, "mdns-device.printer-1.vlan", "105").unwrap();
         assert_eq!(vtext.matches("vlan \"105\"").count(), 1, "{vtext}");
+        let conflict = set_config_path(&vtext, "mdns-device.printer-1.vlan", "106").unwrap_err();
+        assert!(conflict.contains("already bound to vlan 105"), "{conflict}");
         let novlan = delete_config_path(&vtext, "mdns-device.printer-1.vlan.105").unwrap();
         assert!(!novlan.contains("vlan 105"), "{novlan}");
         assert!(novlan.contains("mdns-device printer-1"), "{novlan}");

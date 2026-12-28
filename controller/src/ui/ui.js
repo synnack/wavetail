@@ -1043,7 +1043,11 @@ async function mdnsToggleApprove(el) {
   const mac = el.dataset.mac;
   const name = el.dataset.name;
   const approved = el.dataset.approved === '1';
-  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
+  // Rows are (MAC, VLAN) observations; entries are isolated per pair, so
+  // look the row's own record up by both.
+  const vlan = el.dataset.vlan != null && el.dataset.vlan !== '' ? Number(el.dataset.vlan) : null;
+  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac &&
+    (x.vlan == null ? vlan == null : Number(x.vlan) === vlan));
   if (approved) {
     // Removal is a single, easily reversible action — no confirmation.
     try {
@@ -1066,14 +1070,15 @@ function openMdnsWhitelistDialog(mac, name, dev) {
   box.appendChild(mk('h2', null, 'Whitelist ' + mac));
   box.appendChild(mk('p', { class: 'muted' },
     'Clients in every checked area will be able to look this device up. ' +
-    'Uncheck what should not see it. The device was observed on VLAN ' +
-    (dev ? (dev.vlans || [dev.vlan]).join(', ') : '?') + '.'));
+    'Uncheck what should not see it. This entry is for VLAN ' +
+    (dev && dev.vlan != null ? dev.vlan : '?') +
+    '; the same device on another VLAN gets its own separate entry.'));
   const servicesText = (dev ? mdnsServiceList(dev) : []).join(', ') || '(no services announced yet)';
   box.appendChild(mk('p', null, mk('b', null, 'Services: '), servicesText));
 
   const areaBox = mk('div', { class: 'mdns-area-picker', id: 'mdns-dialog-areas' });
   if (areas.length > 8) areaBox.classList.add('mdns-area-picker-collapsible');
-  const seenVlans = new Set((dev && dev.vlans ? dev.vlans : (dev ? [dev.vlan] : [])).filter(v => v != null));
+  const seenVlans = new Set(dev && dev.vlan != null ? [dev.vlan] : []);
   // Global escape hatch: no lookup areas at all. The fleet publishes the
   // entry to every AP; the warning is the consent.
   const globalLabel = mk('label', { class: 'mdns-area-row mdns-global-row' });
@@ -1109,6 +1114,7 @@ function openMdnsWhitelistDialog(mac, name, dev) {
     class: 'primary',
     'data-action': 'mdns-whitelist-confirm',
     'data-mac': mac, 'data-name': name,
+    'data-vlan': dev && dev.vlan != null ? dev.vlan : '',
   }, 'Whitelist'));
   btnRow.appendChild(mk('button', { 'data-action': 'mdns-dialog-cancel' }, 'Cancel'));
   box.appendChild(btnRow);
@@ -1134,7 +1140,10 @@ function areasOverlapVlan(area, seenVlans) {
 
 async function mdnsWhitelistConfirm(btn) {
   const mac = btn.dataset.mac, name = btn.dataset.name;
-  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
+  const rowVlan = btn.dataset.vlan != null && btn.dataset.vlan !== '' ? Number(btn.dataset.vlan) : null;
+  // Entries are isolated per (MAC, VLAN): match the row's own record.
+  const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac &&
+    (x.vlan == null ? rowVlan == null : Number(x.vlan) === rowVlan));
   const global = !!document.querySelector('#mdns-dialog-global:checked');
   const picked = [...document.querySelectorAll('#mdns-dialog-areas input[type=checkbox][data-area]:checked')]
     .map(cb => cb.dataset.area);
@@ -1151,9 +1160,9 @@ async function mdnsWhitelistConfirm(btn) {
     for (const a of picked) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a})});
     }
-    // The entry is VLAN-bound: mDNS is a single-VLAN L2 protocol, so the
-    // device is only ever looked up on the VLAN it was observed on.
-    if (dev && dev.vlan) {
+    // The entry is bound to the row's VLAN: mDNS is a single-VLAN L2
+    // protocol, and the same MAC on another VLAN gets its own entry.
+    if (dev && dev.vlan != null) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.vlan', value: String(dev.vlan)})});
     }
     for (const s of dev.services) {
@@ -1192,6 +1201,7 @@ function drawMdnsInventory(d) {
     const toggle = mk('button', {
       'data-action': 'mdns-toggle-approve',
       'data-mac': dev.mac,
+      'data-vlan': dev.vlan,
       'data-name': devName,
       'data-approved': approved ? '1' : '0',
       title: approved ? 'Remove the whitelist entry' : 'Whitelist: pick lookup areas in the dialog',
@@ -1270,10 +1280,12 @@ async function mdnsAreaToggle(cb) {
   } catch(e) { status(e.message, 'bad'); }
 }
 
-// Deterministic device name for the whitelist key: derived from the MAC so
-// re-observing the same device maps onto the same fleet entry.
+// Deterministic device name for the whitelist key: derived from the MAC
+// plus the observation VLAN — the same MAC on two VLANs is two separate
+// mDNS identities with fully isolated entries (areas, services).
 function mdnsDeviceName(dev) {
-  return 'mdns-' + String(dev.mac || '').toLowerCase().replace(/:/g, '-');
+  return 'mdns-' + String(dev.mac || '').toLowerCase().replace(/:/g, '-') +
+    (dev && dev.vlan != null ? '-v' + dev.vlan : '');
 }
 
 async function setClientsMode(mode, opts={}) {

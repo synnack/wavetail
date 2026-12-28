@@ -472,24 +472,19 @@ impl ProxyEngine {
     pub fn should_proxy_mac(&self, mac: &[u8; 6]) -> Option<bool> {
         self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
-    fn mdns_device_allows(pol: &MdnsPolicy, mac: &[u8; 6], services: &[String]) -> bool {
-        let Some(allowed) = pol.devices.get(mac) else { return false };
-        if services.is_empty() { return false; }
-        services.iter().any(|s| allowed.contains(s))
-    }
-
-    /// Device check including the VLAN gate: the target AP's policy must
-    /// list the device for the VLAN the target clients share. Devices with
-    /// no VLAN restriction pass for any VLAN.
-    fn mdns_device_allows_on_vlan(
-        pol: &MdnsPolicy, mac: &[u8; 6], services: &[String], target_vlan: u16,
+    fn mdns_device_allows(
+        pol: &MdnsPolicy, mac: &[u8; 6], vlan: Option<u16>, services: &[String],
     ) -> bool {
-        let Some(allowed) = pol.devices.get(mac) else { return false };
-        if let Some(vlans) = pol.devices_vlans.get(mac) {
-            if !vlans.is_empty() && !vlans.contains(&target_vlan) { return false; }
-        }
         if services.is_empty() { return false; }
-        services.iter().any(|s| allowed.contains(s))
+        // Exact (MAC, VLAN) entry first; a legacy unrestricted entry (None)
+        // is the fallback for any VLAN.
+        if let Some(allowed) = pol.devices.get(&(*mac, vlan)) {
+            return services.iter().any(|s| allowed.contains(s));
+        }
+        if let Some(allowed) = pol.devices.get(&(*mac, None)) {
+            return services.iter().any(|s| allowed.contains(s));
+        }
+        false
     }
 
     fn mdns_any_device_allows(pol: &MdnsPolicy, services: &[String]) -> bool {
@@ -513,14 +508,16 @@ impl ProxyEngine {
     }
 
     /// mDNS policy: announcements/responses from a wireless whitelisted
-    /// device to wireless clients in areas that allow looking it up.
+    /// device to wireless clients in areas that allow looking it up. The
+    /// device entry must match the source's VLAN (they share it by the
+    /// filter above).
     pub fn mdns_wireless_device_targets(&self, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
         if !self.should_proxy_client(src) { return Vec::new(); }
         self.by_mac.values()
             .filter(|b| b.mac != src.mac && b.vlan == src.vlan && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
-                .map(|p| p.whitelist_active && Self::mdns_device_allows(p, src_mac, services))
+                .map(|p| p.whitelist_active && Self::mdns_device_allows(p, src_mac, src.vlan, services))
                 .unwrap_or(false))
             .map(|b| b.mac)
             .collect()
@@ -542,16 +539,14 @@ impl ProxyEngine {
     }
 
     /// mDNS policy: wired -> wireless targets on a VLAN, per target radio or
-    /// per whitelisted device/service/area/VLAN. A whitelisted device entry
-    /// carries the VLANs it may be looked up from (its `vlans` list); a
-    /// target AP's policy matches only if the device is allowed on the VLAN
-    /// that AP's clients share.
+    /// per whitelisted device/service/area. The device entry must be bound
+    /// to this VLAN (or be a legacy unrestricted entry).
     pub fn mdns_wired_to_wireless_targets(&self, vlan: u16, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         self.by_mac.values()
             .filter(|b| b.mac != *src_mac && b.vlan == Some(vlan) && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
                 .map(|p| if p.whitelist_active {
-                    Self::mdns_device_allows_on_vlan(p, src_mac, services, vlan)
+                    Self::mdns_device_allows(p, src_mac, Some(vlan), services)
                 } else {
                     p.wired_allows(b.band.as_deref())
                 })
