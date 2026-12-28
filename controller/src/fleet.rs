@@ -3098,7 +3098,12 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             let mut devs: Vec<&MdnsDeviceConfig> = fleet
                 .mdns_devices
                 .values()
-                .filter(|d| d.lookup_areas.iter().any(|a| a == area))
+                .filter(|d| {
+                    // An entry with no lookup areas is global: published to
+                    // every AP (the UI consent dialog warns campus-wide
+                    // exposure before staging one).
+                    d.lookup_areas.is_empty() || d.lookup_areas.iter().any(|a| a == area)
+                })
                 .collect();
             devs.sort_by(|a, b| a.mac.cmp(&b.mac));
             for d in devs {
@@ -4075,6 +4080,21 @@ ap "other-ap" {
         assert_eq!(ap1["mdns_device_macs"], serde_json::json!(["aa:bb:cc:dd:ee:ff"]));
         let ap2 = store.get(&StateKey::UserField { client: "ap:other-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(ap2["mdns_devices"], serde_json::json!([]));
+
+        // A global entry (no lookup-area lines) is published to every AP.
+        let global_kdl = kdl.replace("        lookup-area \"lobby\"\n", "");
+        let global_fleet = parse_kdl(&global_kdl).unwrap();
+        assert!(global_fleet.mdns_devices["printer"].lookup_areas.is_empty());
+        let global_store = Arc::new(StateStore::new("test-global"));
+        seed_ap_info(&global_store);
+        apply_fleet(&global_fleet, &global_store).unwrap();
+        for ap in ["test-ap", "other-ap"] {
+            let rec = global_store.get(
+                &StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                crate::now_ms(),
+            ).unwrap();
+            assert_eq!(rec["mdns_devices"][0]["mac"], "aa:bb:cc:dd:ee:ff", "{ap}");
+        }
         // served_vlans: the AP's resolved SSID profile VLANs, exposed for the
         // UI's area/VLAN pre-check map. test-ap serves none (profile "p" has
         // no vlan), which is also a valid map entry.

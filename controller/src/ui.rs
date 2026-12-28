@@ -1517,8 +1517,19 @@ async fn route_ui_mode(
                     let vlan = d.get("vlan").and_then(|v| v.as_u64());
                     let entry = fleet_ref
                         .and_then(|f| f.mdns_devices.values().find(|x| x.mac.eq_ignore_ascii_case(mac)));
+                    // Approval is per (MAC, VLAN): entries are VLAN-bound
+                    // (mDNS is a single-VLAN L2 protocol), so a device
+                    // whitelisted on VLAN 5 is not approved on its VLAN 105
+                    // observation row. A legacy entry with no vlans is
+                    // unrestricted and approves every row.
+                    let row_vlan = vlan.and_then(|v| u16::try_from(v).ok());
                     let (approved, lookup_areas, allowed_services) = match entry {
-                        Some(e) => (true, e.lookup_areas.clone(), Some(e.services.clone())),
+                        Some(e) => (
+                            e.vlans.is_empty()
+                                || row_vlan.map(|v| e.vlans.contains(&v)).unwrap_or(false),
+                            e.lookup_areas.clone(),
+                            Some(e.services.clone()),
+                        ),
                         None => (false, Vec::new(), None),
                     };
                     let area = d.get("area").and_then(|a| a.as_str()).map(String::from);
@@ -2217,6 +2228,53 @@ ap "ap1" {
         assert_eq!(hit["clients_total"], 2, "total stays exact even when filtered");
         let miss = json(&route_ui(&backend, "GET", "/v1/ui/overview?q=nomatch", b"").await);
         assert_eq!(miss["users"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn mdns_inventory_approval_is_per_vlan_row() {
+        let (mgr, _dir) = manager("mdnsinv");
+        let store = Arc::new(StateStore::new("controller0"));
+        let now = crate::now_ms();
+        // The printer observed on VLAN 5 and on VLAN 105.
+        for vlan in [5u16, 105] {
+            store.set_local(
+                StateKey::UserField { client: format!("mdns:vlan:{vlan}"), field: "devices".into() },
+                serde_json::json!({"devices": {"aa:bb:cc:dd:ee:ff": {
+                    "mac": "aa:bb:cc:dd:ee:ff", "vlan": vlan,
+                    "first_seen_ms": now, "last_seen_ms": now,
+                    "services": {"_ipp._tcp": {"instances": [], "hostnames": [], "txt": [], "last_seen_ms": now}},
+                }}}),
+                None,
+            );
+        }
+        // Whitelisted, bound to VLAN 5 only: lobby area + the device entry.
+        let base = std::fs::read_to_string(&mgr.fleet_path).unwrap();
+        let staged = crate::config::set_config_path(&base, "area.lobby", "").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer.mac", "AA:BB:CC:DD:EE:FF").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer.lookup-area", "lobby").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer.service", "_ipp._tcp").unwrap();
+        let staged = crate::config::set_config_path(
+            &staged, "mdns-device.printer.vlan", "5").unwrap();
+        mgr.load_override(&staged).unwrap();
+        mgr.commit("test", None, None).unwrap();
+
+        let backend = UiBackend::Local { store: &store, config: &mgr };
+        let inv = json(&route_ui(&backend, "GET", "/v1/ui/mdns/inventory", b"").await);
+        let rows: Vec<&serde_json::Value> = inv["devices"].as_array().unwrap()
+            .iter().filter(|d| d["mac"] == "aa:bb:cc:dd:ee:ff").collect();
+        assert_eq!(rows.len(), 2, "both observations present: {rows:?}");
+        for r in rows {
+            let approved = r["approved"].as_bool().unwrap();
+            let vlan = r["vlan"].as_u64().unwrap();
+            if vlan == 5 {
+                assert!(approved, "vlan 5 row must be approved: {r}");
+            } else {
+                assert!(!approved, "vlan 105 row must not be approved: {r}");
+            }
+        }
     }
 
     #[tokio::test]

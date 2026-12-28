@@ -1074,6 +1074,20 @@ function openMdnsWhitelistDialog(mac, name, dev) {
   const areaBox = mk('div', { class: 'mdns-area-picker', id: 'mdns-dialog-areas' });
   if (areas.length > 8) areaBox.classList.add('mdns-area-picker-collapsible');
   const seenVlans = new Set((dev && dev.vlans ? dev.vlans : (dev ? [dev.vlan] : [])).filter(v => v != null));
+  // Global escape hatch: no lookup areas at all. The fleet publishes the
+  // entry to every AP; the warning is the consent.
+  const globalLabel = mk('label', { class: 'mdns-area-row mdns-global-row' });
+  const globalCb = mk('input', { type: 'checkbox', id: 'mdns-dialog-global' });
+  globalCb.addEventListener('change', () => {
+    const warn = document.getElementById('mdns-dialog-global-warning');
+    if (warn) warn.textContent = globalCb.checked
+      ? 'Global: every client on this campus can look this device up.'
+      : '';
+  });
+  globalLabel.appendChild(globalCb);
+  globalLabel.appendChild(document.createTextNode('All areas (global)'));
+  areaBox.appendChild(globalLabel);
+  areaBox.appendChild(mk('div', { class: 'muted', id: 'mdns-dialog-global-warning' }));
   for (const a of areas) {
     const label = mk('label', { class: 'mdns-area-row' });
     const cb = mk('input', { type: 'checkbox', 'data-area': a.name });
@@ -1121,16 +1135,19 @@ function areasOverlapVlan(area, seenVlans) {
 async function mdnsWhitelistConfirm(btn) {
   const mac = btn.dataset.mac, name = btn.dataset.name;
   const dev = ((mdnsCache && mdnsCache.devices) || []).find(x => x.mac === mac);
+  const global = !!document.querySelector('#mdns-dialog-global:checked');
   const picked = [...document.querySelectorAll('#mdns-dialog-areas input[type=checkbox][data-area]:checked')]
     .map(cb => cb.dataset.area);
   const errEl = document.querySelector('#mdns-dialog-backdrop .login-error');
-  if (!picked.length) { errEl.textContent = 'Pick at least one area.'; return; }
+  if (!global && !picked.length) { errEl.textContent = 'Pick at least one area (or tick "All areas (global)").'; return; }
   if (!dev || !dev.services || !dev.services.length) {
     errEl.textContent = 'This device has announced no services yet — nothing to allow. Whitelist it later once it announces.';
     return;
   }
   try {
     await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.mac', value: mac})});
+    // Global = no lookup-area lines at all; the fleet publishes the entry
+    // to every AP. Otherwise stage exactly the picked areas.
     for (const a of picked) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: a})});
     }
@@ -1143,7 +1160,8 @@ async function mdnsWhitelistConfirm(btn) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.service', value: s.service})});
     }
     document.getElementById('mdns-dialog-backdrop')?.remove();
-    status('whitelisted ' + mac + ' in ' + picked.join(', ') + ' (candidate)');
+    status(global ? 'whitelisted ' + mac + ' globally (candidate)'
+                  : 'whitelisted ' + mac + ' in ' + picked.join(', ') + ' (candidate)');
     await refreshPendingBadge();
     await loadMdnsInventory();
   } catch(e) { errEl.textContent = e.message; }
@@ -1185,7 +1203,8 @@ function drawMdnsInventory(d) {
       mk('summary', null,
         (dev.lookup_areas && dev.lookup_areas.length)
           ? dev.lookup_areas.join(', ')
-          : '(none)'));    const search = mk('input', {
+          : (approved ? '(all areas — global)' : '(none)')));
+    const search = mk('input', {
       type: 'search',
       class: 'mdns-area-search',
       placeholder: 'filter areas…',
@@ -1228,6 +1247,17 @@ function drawMdnsInventory(d) {
 async function mdnsAreaToggle(cb) {
   const mac = cb.dataset.mac, name = cb.dataset.name, area = cb.dataset.area;
   const on = cb.checked;
+  // Unchecking the last lookup area widens the entry to global (visible
+  // campus-wide) — that is a consent decision, so ask first.
+  if (!on) {
+    const left = document.querySelectorAll(
+      'input[data-action="mdns-area-toggle"][data-mac="' + CSS.escape(mac) + '"]:checked').length;
+    if (!left && !window.confirm('No lookup areas left for ' + mac +
+        ' — the entry becomes global (visible campus-wide). Continue?')) {
+      cb.checked = true;
+      return;
+    }
+  }
   try {
     if (on) {
       await api('/v1/ui/config/set', {method:'POST', body: JSON.stringify({path: 'mdns-device.' + name + '.lookup-area', value: area})});
