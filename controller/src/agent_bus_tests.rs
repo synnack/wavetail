@@ -2545,4 +2545,79 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     async fn c_agent_bus_e2e_eap_gtc_storm() {
         run_real_eap_method_storm(EapMethod::Gtc, 8).await;
     }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eapol_route_m2_authorize() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let client = [0x02u8, 0, 0, 0, 0, 0x31];
+        let bssid = [0x02u8, 0, 0, 0, 0, 0x32];
+        let ssid = "wifictl-eapol-route";
+        let pass = "hunter2";
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": ssid, "encryption": "psk2", "key": pass}),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let now = crate::now_ms();
+        assert!(crate::ptk::handle_assoc_keyed(&store, "ap1", &client, "w2v5", now).is_some());
+        let anonce_hex = store.get(
+            &crate::StateKey::UserField {
+                client: format!("eapol:{}", crate::splitmac::mac_str(&client)),
+                field: "m1".into(),
+            },
+            now,
+        ).unwrap()["anonce"].as_str().unwrap().to_string();
+        let mut anonce = [0u8; 32];
+        for (i, ch) in anonce_hex.as_bytes().chunks(2).enumerate() {
+            anonce[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap();
+        }
+        let pmk = crate::ptk::pmk_from_psk(pass, ssid);
+        let snonce = [7u8; 32];
+        let ptk = crate::ptk::derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
+        let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
+        let rsn_ie = [
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x0c, 0x00,
+        ];
+        let eth = crate::ptk::build_eapol_key(
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), &bssid, &client,
+        );
+        let eapol = &eth[14..];
+        let frame_hex: String = eapol.iter().map(|b| format!("{b:02x}")).collect();
+        let body = serde_json::json!({
+            "src": crate::splitmac::mac_str(&client),
+            "dst": crate::splitmac::mac_str(&bssid),
+            "iface": "w2v5",
+            "frame": frame_hex,
+        }).to_string();
+        let (st, resp) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/eapol", &body).await;
+        assert_eq!(st, "200 OK");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["authorize"][0]["method"], "4wh", "{v}");
+        let tk = store.get(
+            &crate::StateKey::UserField {
+                client: crate::splitmac::mac_str(&client),
+                field: "tk".into(),
+            },
+            crate::now_ms(),
+        ).unwrap();
+        assert_eq!(tk["kck_verified"], true);
+    }
 }
