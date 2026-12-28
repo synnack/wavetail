@@ -209,16 +209,10 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
         if crate::ha::parse_mac(&d.mac).is_err() {
             return Err(format!("mdns-device '{name}': invalid mac '{}'", d.mac));
         }
-        if d.lookup_areas.is_empty() {
-            return Err(format!("mdns-device '{name}': at least one lookup-area required"));
-        }
         for a in &d.lookup_areas {
             if !fleet.areas.contains_key(a) {
                 return Err(format!("mdns-device '{name}': unknown lookup-area '{a}'"));
             }
-        }
-        if d.services.is_empty() {
-            return Err(format!("mdns-device '{name}': at least one service required"));
         }
         for svc in &d.services {
             crate::mdns::canonical_service(svc)
@@ -1426,8 +1420,9 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
             // set mdns-device <name> mac <mac>
             // set mdns-device <name> lookup-area <area>   (append; idempotent)
             // set mdns-device <name> service <svc>        (append; idempotent)
+            // set mdns-device <name> vlan <vlan>          (append; idempotent)
             if segs.len() != 3 {
-                return Err("usage: set mdns-device <name> mac|lookup-area|service <value>".into());
+                return Err("usage: set mdns-device <name> mac|lookup-area|service|vlan <value>".into());
             }
             let node = ensure_container_node(doc, "mdns-devices", "mdns-device", &segs[1], false)?;
             match (segs[2].as_str(), raw) {
@@ -1435,10 +1430,17 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     crate::ha::parse_mac(mac).map_err(|e| format!("mac '{mac}': {e}"))?;
                     set_kdl_property(node, "mac", mac)
                 }
-                (prop @ ("lookup-area" | "service"), value) => {
+                (prop @ ("lookup-area" | "service" | "vlan"), value) => {
                     if prop == "service" {
                         crate::mdns::canonical_service(value)
                             .map_err(|e| format!("service '{value}': {e}"))?;
+                    }
+                    if prop == "vlan" {
+                        let v: u16 = value.parse()
+                            .map_err(|_| format!("mdns-device '{}': invalid vlan '{value}'", segs[1]))?;
+                        if !(1..=4094).contains(&v) {
+                            return Err(format!("mdns-device '{}': vlan {v} out of range", segs[1]));
+                        }
                     }
                     let children = ensure_children(node);
                     let duplicate = children.nodes().iter().any(|n| {
@@ -1453,7 +1455,7 @@ fn set_kdl_path_inner(doc: &mut KdlDocument, segs: &[String], raw: &str) -> Resu
                     Ok(())
                 }
                 (other, _) => Err(format!(
-                    "usage: set mdns-device <name> mac|lookup-area|service <value> (unknown property '{other}')"
+                    "usage: set mdns-device <name> mac|lookup-area|service|vlan <value> (unknown property '{other}')"
                 )),
             }
         }
@@ -1980,8 +1982,8 @@ fn delete_kdl_path_inner(doc: &mut KdlDocument, segs: &[String]) -> Result<(), S
                 return Ok(());
             }
             let prop = segs[2].as_str();
-            if prop != "lookup-area" && prop != "service" {
-                return Err("usage: delete mdns-device <name> lookup-area|service <value>".into());
+            if prop != "lookup-area" && prop != "service" && prop != "vlan" {
+                return Err("usage: delete mdns-device <name> lookup-area|service|vlan <value>".into());
             }
             let value = segs[3..].join(".");
             let node = find_container_node_mut(doc, "mdns-devices", "mdns-device", &segs[1])
@@ -4659,6 +4661,14 @@ mod blacklist_config_tests {
     #[test]
     fn mdns_device_paths_set_delete_render_and_validate() {
         let base = "site \"lab\" {\n}\nareas {\n    area lobby {\n    }\n}\n";
+        // Whitelist without any lookup-area yet is valid: the device exists,
+        // is not reachable from any area until one is added. Services are
+        // also optional at creation.
+        let text = set_config_path(base, "mdns-device.printer-1.mac", "AA:BB:CC:DD:EE:01").unwrap();
+        let fleet0 = fleet::parse_kdl(&text).unwrap();
+        validate_fleet(&fleet0).unwrap();
+        assert!(fleet0.mdns_devices["printer-1"].lookup_areas.is_empty());
+        assert!(fleet0.mdns_devices["printer-1"].services.is_empty());
         // Create with mac, lookup-area and services.
         let text = set_config_path(base, "mdns-device.printer-1.mac", "AA:BB:CC:DD:EE:01").unwrap();
         assert!(text.contains("mdns-device printer-1"), "{text}");
@@ -4699,6 +4709,23 @@ mod blacklist_config_tests {
         // MAC must parse.
         let badmac = set_config_path(&base, "mdns-device.x.mac", "nope").unwrap_err();
         assert!(badmac.contains("mac"), "{badmac}");
+        // VLAN binding: set once, idempotent on repeat, delete removes only
+        // the vlan line. Junk and out-of-range are rejected. (The KDL writer
+        // quotes numeric-looking strings, so match the quoted form.)
+        let vtext = set_config_path(&trimmed, "mdns-device.printer-1.vlan", "105").unwrap();
+        assert!(vtext.contains("vlan \"105\""), "{vtext}");
+        let vtext = set_config_path(&vtext, "mdns-device.printer-1.vlan", "105").unwrap();
+        assert_eq!(vtext.matches("vlan \"105\"").count(), 1, "{vtext}");
+        let novlan = delete_config_path(&vtext, "mdns-device.printer-1.vlan.105").unwrap();
+        assert!(!novlan.contains("vlan 105"), "{novlan}");
+        assert!(novlan.contains("mdns-device printer-1"), "{novlan}");
+        let junkvlan = set_config_path(&base, "mdns-device.x.vlan", "http").unwrap_err();
+        assert!(junkvlan.contains("invalid vlan"), "{junkvlan}");
+        let bigvlan = set_config_path(&base, "mdns-device.x.vlan", "4095").unwrap_err();
+        assert!(bigvlan.contains("out of range"), "{bigvlan}");
+        // The rendered set-commands reproduce the vlan line.
+        let cmds = render_set_commands(&vtext).unwrap();
+        assert!(cmds.contains("set mdns-device printer-1 vlan 105"), "{cmds}");
     }
 
     #[test]

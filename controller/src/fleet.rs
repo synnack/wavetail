@@ -26,6 +26,9 @@ pub struct FleetConfig {
     /// Named client policy roles assigned by RADIUS Filter-Id.
     pub client_roles: HashMap<String, ClientRoleConfig>,
     pub aps: Vec<ApConfig>,
+    /// Floorplan geometry (walls, area polygons, AP placements) staged in
+    /// fleet.kdl so floorplan edits participate in the candidate/commit flow.
+    pub floorplans: HashMap<String, crate::rf::Floorplan>,
 }
 
 /// A controller physical interface attached to a VLAN in br100.
@@ -1784,6 +1787,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     let mut root_mdns_device_nodes = Vec::new();
     let mut blacklist: HashMap<String, BlacklistConfig> = HashMap::new();
     let mut client_roles: HashMap<String, ClientRoleConfig> = HashMap::new();
+    let mut floorplans: HashMap<String, crate::rf::Floorplan> = HashMap::new();
     let mut root_client_role_nodes = Vec::new();
     let mut aps = Vec::new();
     let mut root_ap_nodes = Vec::new();
@@ -1860,6 +1864,32 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                             }
                         }
                         areas.insert(name, AreaConfig { description });
+                    }
+                }
+            }
+            "floorplans" => {
+                if let Some(children) = node.children() {
+                    for child in children.nodes() {
+                        if child.name().value() != "floorplan" {
+                            return Err(format!("floorplans: unknown child node '{}'", child.name().value()));
+                        }
+                        let id = node_arg_string(child, 0)
+                            .ok_or("floorplan missing id argument")?;
+                        if id.trim().is_empty() {
+                            return Err("floorplan id must not be empty".into());
+                        }
+                        if floorplans.contains_key(&id) {
+                            return Err(format!("duplicate floorplan '{id}'"));
+                        }
+                        let json = child.children()
+                            .and_then(|c| c.nodes().iter().find(|n| n.name().value() == "json"))
+                            .and_then(|n| node_arg_string(n, 0))
+                            .ok_or_else(|| format!("floorplan '{id}': json value required"))?;
+                        let mut fp: crate::rf::Floorplan = serde_json::from_str(&json)
+                            .map_err(|e| format!("floorplan '{id}': invalid JSON: {e}"))?;
+                        fp.floor = id.clone();
+                        fp.validate().map_err(|e| format!("floorplan '{id}': {e}"))?;
+                        floorplans.insert(id, fp);
                     }
                 }
             }
@@ -2114,7 +2144,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
     for node in root_ap_nodes {
         aps.push(parse_ap_node(node)?);
     }
-    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, client_roles, aps })
+    Ok(FleetConfig { sites, syslog, ui_users, api_keys, radio_profiles, ssid_profiles, vlans, groups, areas, mdns_devices, blacklist, client_roles, aps, floorplans })
 }
 
 fn push_stmt(doc: &mut KdlDocument, name: &str, value: KdlValue) {
@@ -2188,6 +2218,26 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         areas_node.set_children(ac);
         doc.nodes_mut().push(areas_node);
     }
+
+    if !fleet.floorplans.is_empty() {
+        let mut names: Vec<&String> = fleet.floorplans.keys().collect();
+        names.sort();
+        let mut cont = KdlNode::new("floorplans");
+        let mut cd = KdlDocument::new();
+        for floor in names {
+            let mut n = KdlNode::new("floorplan");
+            n.push(KdlEntry::new(KdlValue::from(floor.as_str())));
+            let mut cc = KdlDocument::new();
+            let json = serde_json::to_string(&fleet.floorplans[floor])
+                .map_err(|e| format!("floorplan '{floor}' serialize: {e}"))?;
+            push_stmt_str(&mut cc, "json", &json);
+            n.set_children(cc);
+            cd.nodes_mut().push(n);
+        }
+        cont.set_children(cd);
+        doc.nodes_mut().push(cont);
+    }
+
 
     if !fleet.mdns_devices.is_empty() {
         let mut names: Vec<&String> = fleet.mdns_devices.keys().collect();
@@ -2796,6 +2846,18 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         }
     }
 
+    // Publish floorplan geometry from config into state for UI/RF/proxy use.
+    for (floor, fp) in &fleet.floorplans {
+        store.set_local(
+            StateKey::UserField {
+                client: format!("floorplan:{floor}"),
+                field: "config".into(),
+            },
+            serde_json::to_value(fp).map_err(|e| format!("floorplan '{floor}': {e}"))?,
+            None,
+        );
+    }
+
     // Reconcile the declarative blacklist with runtime enforcement state.
     {
         let desired: HashMap<String, Option<String>> = fleet
@@ -3050,6 +3112,24 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
                 }));
             }
         }
+        // VLANs this AP serves, from its resolved SSID profile bindings —
+        // the per-AP VLAN-to-area map the mDNS UI uses to pre-check the
+        // consent dialog for the VLANs a device was observed on. Computed
+        // before the entry because json! does not accept block expressions.
+        let resolved_for_vlans = resolve_ap(&fleet, ap, &discovered_radios)
+            .map_err(|e| format!("ap {}: {e}", ap.name))?;
+        let mut served_vlans: Vec<u64> = Vec::new();
+        for b in &resolved_for_vlans.bindings {
+            if let Some(p) = fleet.ssid_profiles.get(&b.profile) {
+                if let Some(v) = p.vlan {
+                    let v = v as u64;
+                    if !served_vlans.contains(&v) { served_vlans.push(v); }
+                }
+            }
+        }
+        served_vlans.sort_unstable();
+        served_vlans.dedup();
+
         // Store the fleet-level AP record (identity + effective policy, not hardware)
         let ap_entry = serde_json::json!({
             "groups": ap.groups,
@@ -3066,6 +3146,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
             "beacon_all_clients": eff_beacon_all,
             "steer_btm": eff_steer.unwrap_or(true),
             "area": ap.area,
+            "served_vlans": served_vlans,
             "uci": eff_uci,
             "mdns_wireless_to_wired": eff_mdns_w2wired.unwrap_or(false),
             "mdns_wired_to_wireless": {
@@ -3099,8 +3180,7 @@ pub fn apply_fleet(fleet: &FleetConfig, store: &StateStore) -> Result<usize, Str
         );
 
         // Resolve and store per-interface profiles
-        let resolved = resolve_ap(&fleet, ap, &discovered_radios)
-            .map_err(|e| format!("ap {}: {e}", ap.name))?;
+        let resolved = resolved_for_vlans;
         let keep_ifaces: std::collections::HashSet<&str> =
             resolved.bindings.iter().map(|b| b.iface.as_str()).collect();
         let stale_profiles: Vec<StateKey> = store
@@ -3995,6 +4075,10 @@ ap "other-ap" {
         assert_eq!(ap1["mdns_device_macs"], serde_json::json!(["aa:bb:cc:dd:ee:ff"]));
         let ap2 = store.get(&StateKey::UserField { client: "ap:other-ap".into(), field: "fleet".into() }, now).unwrap();
         assert_eq!(ap2["mdns_devices"], serde_json::json!([]));
+        // served_vlans: the AP's resolved SSID profile VLANs, exposed for the
+        // UI's area/VLAN pre-check map. test-ap serves none (profile "p" has
+        // no vlan), which is also a valid map entry.
+        let _ = ap1["served_vlans"].as_array().expect("served_vlans present");
 
         // Service list is optional at parse time: a device may be whitelisted
         // before it announces anything. It becomes reachable only once both
