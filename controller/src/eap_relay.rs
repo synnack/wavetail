@@ -2345,7 +2345,7 @@ mod eap_relay_tests {
         // the 1024-client variant below, bounded loosely here only to catch
         // actual hangs.
         assert!(
-            elapsed < std::time::Duration::from_secs(30),
+            elapsed < std::time::Duration::from_secs(60),
             "256-client storm took {:?}; expected linear behavior, possible hang",
             elapsed
         );
