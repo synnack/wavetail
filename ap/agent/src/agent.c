@@ -89,6 +89,8 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 static void relay_wifictl_auth(const char *ifname, const char *mac, const char *frame_hex);
 static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
+static void apply_client_action_push(const char *body);
+static void apply_blacklist_push(const char *body);
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; unsigned char l3_reported; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
@@ -423,6 +425,14 @@ static bool agent_push_cb(const char *path, const char *body, size_t body_len)
 	(void)body_len;
 	if (path && !strcmp(path, "/v1/agent/authorize") && body) {
 		run_authorize(body);
+		return true;
+	}
+	if (path && !strcmp(path, "/v1/agent/client_action") && body) {
+		apply_client_action_push(body);
+		return true;
+	}
+	if (path && !strcmp(path, "/v1/agent/blacklist") && body) {
+		apply_blacklist_push(body);
 		return true;
 	}
 	return false;
@@ -5656,6 +5666,55 @@ static void list_bans_cb(struct ubus_request *req, int type, struct blob_attr *m
 	}
 }
 
+struct ban_has_ctx {
+	const char *mac;
+	bool found;
+};
+
+static void ban_has_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	(void)type;
+	if (!req || !msg)
+		return;
+	enum { BANS_CLIENTS, __BANS_MAX };
+	static const struct blobmsg_policy p[__BANS_MAX] = {
+		[BANS_CLIENTS] = { .name = "clients", .type = BLOBMSG_TYPE_ARRAY },
+	};
+	struct blob_attr *tb[__BANS_MAX] = {0};
+	blobmsg_parse(p, __BANS_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
+	struct ban_has_ctx *ctx = req->priv;
+	if (!ctx || !tb[BANS_CLIENTS])
+		return;
+	struct blob_attr *attr;
+	int rem;
+	blobmsg_for_each_attr(attr, tb[BANS_CLIENTS], rem) {
+		if (blobmsg_type(attr) != BLOBMSG_TYPE_STRING)
+			continue;
+		char cmac[18];
+		if (!client_policy_mac(blobmsg_get_string(attr), cmac))
+			continue;
+		if (!strcmp(cmac, ctx->mac)) {
+			ctx->found = true;
+			return;
+		}
+	}
+}
+
+/* Only clear a ban on BSSes that actually have one: hostapd's del_client
+ * also disassociates a currently connected station, so calling it
+ * unconditionally on every BSS would flap clients that are not banned
+ * (e.g. the serving BSS after unblacklisting). */
+static bool iface_has_ban(uint32_t iface_id, const char *cmac)
+{
+	if (!g_ubus || !iface_id || !cmac)
+		return false;
+	struct ban_has_ctx ctx = { .mac = cmac, .found = false };
+	if (ubus_invoke(g_ubus, iface_id, "list_bans", NULL, ban_has_cb,
+			&ctx, 100) != 0)
+		return true;
+	return ctx.found;
+}
+
 /* On first contact after agent restart, hostapd may still hold bans from a
  * previous agent lifetime, including MACs unblacklisted while the agent was
  * down. Query each BSS's ban list and clear entries not in the desired set. */
@@ -5771,8 +5830,9 @@ static void run_blacklist(json_object *root)
 			ap->applied_at = now;
 	}
 	/* Clear bans for entries removed from the controller blacklist on
-	 * every current BSS (not just previously-applied masks, so an iface
-	 * reorder/restart cannot strand a ban). Retry next poll on failure. */
+	 * every current BSS that actually has the ban (not just previously-
+	 * applied masks, so an iface reorder/restart cannot strand a ban).
+	 * Retry next poll on failure. */
 	int w = 0;
 	for (int i = 0; i < g_blacklist_n; i++) {
 		if (!keep[i]) {
@@ -5780,6 +5840,10 @@ static void run_blacklist(json_object *root)
 			bool cleared = true;
 			uint64_t mask = ap->iface_mask;
 			for (int j = 0; j < g_iface_count && j < 64; j++) {
+				if (!iface_has_ban(g_ifaces[j].id, ap->mac)) {
+					mask &= ~(1ULL << j);
+					continue;
+				}
 				if (del_client_ubus(g_ifaces[j].id, ap->mac, 3, false, 0, true) == 0)
 					mask &= ~(1ULL << j);
 				else
@@ -5798,18 +5862,148 @@ static void run_blacklist(json_object *root)
 	reconcile_existing_bans();
 }
 
+static void blacklist_apply_now(const char *mac, bool banned)
+{
+	char cmac[18];
+	if (!client_policy_mac(mac, cmac))
+		return;
+	ensure_policy_ifaces();
+	if (g_iface_count <= 0)
+		return;
+	time_t now = time(NULL);
+	if (banned) {
+		blacklist_desired_add(cmac);
+		int slot = -1;
+		for (int j = 0; j < g_blacklist_n; j++) {
+			if (!strcmp(g_blacklist_applied[j].mac, cmac)) {
+				slot = j;
+				break;
+			}
+		}
+		if (slot < 0) {
+			if (g_blacklist_n >= MAX_BLACKLIST)
+				return;
+			slot = g_blacklist_n++;
+			memset(&g_blacklist_applied[slot], 0,
+			       sizeof(g_blacklist_applied[slot]));
+			snprintf(g_blacklist_applied[slot].mac,
+				 sizeof(g_blacklist_applied[slot].mac), "%s", cmac);
+		}
+		struct blacklist_applied *ap = &g_blacklist_applied[slot];
+		uint64_t applied = ap->iface_mask;
+		for (int j = 0; j < g_iface_count && j < 64; j++) {
+			if (del_client_ubus(g_ifaces[j].id, cmac, 3, true,
+					    CLIENT_POLICY_BAN_TIME_MS, true) == 0)
+				applied |= (1ULL << j);
+			else
+				applied &= ~(1ULL << j);
+		}
+		ap->iface_mask = applied;
+		uint64_t current = 0;
+		for (int j = 0; j < g_iface_count && j < 64; j++)
+			current |= (1ULL << j);
+		if (applied == current)
+			ap->applied_at = now;
+		return;
+	}
+	/* Unban: clear only BSSes that actually hold the ban, so a connected
+	 * station on an unbanned BSS is not disassociated by del_client. */
+	uint64_t remaining = 0;
+	for (int j = 0; j < g_iface_count && j < 64; j++) {
+		if (!iface_has_ban(g_ifaces[j].id, cmac))
+			continue;
+		if (del_client_ubus(g_ifaces[j].id, cmac, 3, false, 0, true) != 0)
+			remaining |= (1ULL << j);
+	}
+	int w = 0;
+	for (int i = 0; i < g_blacklist_n; i++) {
+		if (!strcmp(g_blacklist_applied[i].mac, cmac)) {
+			if (!remaining)
+				continue;
+			g_blacklist_applied[i].iface_mask = remaining;
+			g_blacklist_applied[i].applied_at = 0;
+		}
+		if (w != i)
+			g_blacklist_applied[w] = g_blacklist_applied[i];
+		w++;
+	}
+	g_blacklist_n = w;
+}
+
+static void apply_blacklist_push(const char *body)
+{
+	if (!body)
+		return;
+	json_object *root = json_tokener_parse(body);
+	if (!root)
+		return;
+	json_object *mo = NULL, *bo = NULL;
+	if (json_object_object_get_ex(root, "mac", &mo) &&
+	    json_object_object_get_ex(root, "banned", &bo) &&
+	    json_object_get_type(mo) == json_type_string &&
+	    json_object_get_type(bo) == json_type_boolean)
+		blacklist_apply_now(json_object_get_string(mo),
+				    json_object_get_boolean(bo) != 0);
+	json_object_put(root);
+}
+
+static struct { char mac[18]; long long seq; } g_client_action_last[MAX_BLACKLIST];
+static int g_client_action_last_n;
+static int g_client_action_last_next;
+
+/* Apply one kick/reauth action immediately (from the desired poll or a bus
+ * push). Shared dedup state keeps the two paths from firing twice. */
+static bool client_action_apply(const char *mac, const char *action, long long seq)
+{
+	char cmac[18];
+	if (!client_policy_mac(mac, cmac))
+		return false;
+	bool reauth = !strcmp(action, "reauth");
+	if (!reauth && strcmp(action, "kick"))
+		return false;
+	ensure_policy_ifaces();
+	if (g_iface_count <= 0)
+		return false;
+	int slot = -1;
+	for (int j = 0; j < g_client_action_last_n; j++) {
+		if (!strcmp(g_client_action_last[j].mac, cmac)) {
+			slot = j;
+			break;
+		}
+	}
+	if (slot >= 0 && g_client_action_last[slot].seq == seq)
+		return true;
+	bool all_ok = true;
+	for (int j = 0; j < g_iface_count; j++) {
+		if (reauth)
+			pmksa_del_ubus(g_ifaces[j].id, cmac);
+		if (del_client_ubus(g_ifaces[j].id, cmac, reauth ? 2 : 3,
+				    true, 0, false) != 0)
+			all_ok = false;
+	}
+	if (!all_ok)
+		return false;
+	if (slot < 0) {
+		if (g_client_action_last_n < MAX_BLACKLIST)
+			slot = g_client_action_last_n++;
+		else {
+			slot = g_client_action_last_next;
+			g_client_action_last_next = (g_client_action_last_next + 1) % MAX_BLACKLIST;
+		}
+	}
+	snprintf(g_client_action_last[slot].mac,
+		 sizeof(g_client_action_last[slot].mac), "%s", cmac);
+	g_client_action_last[slot].seq = seq;
+	fprintf(stderr, "%s %s\n", reauth ? "reauth" : "kick", cmac);
+	return true;
+}
+
 static void run_client_actions(json_object *root)
 {
 	json_object *arr;
 	if (!root || !json_object_object_get_ex(root, "client_actions", &arr) ||
 	    json_object_get_type(arr) != json_type_array)
 		return;
-	ensure_policy_ifaces();
-	if (g_iface_count <= 0)
-		return;
-	static struct { char mac[18]; long long seq; } last[MAX_BLACKLIST];
-	static int last_n;
-	static int last_next;
 	size_t n = json_object_array_length(arr);
 	for (size_t i = 0; i < n; i++) {
 		json_object *e = json_object_array_get_idx(arr, i);
@@ -5822,46 +6016,30 @@ static void run_client_actions(json_object *root)
 		    json_object_get_type(ao) != json_type_string ||
 		    json_object_get_type(seqo) != json_type_int)
 			continue;
-		const char *mac = json_object_get_string(mo);
-		const char *action = json_object_get_string(ao);
-		char cmac[18];
-		if (!client_policy_mac(mac, cmac))
-			continue;
-		bool reauth = !strcmp(action, "reauth");
-		if (!reauth && strcmp(action, "kick"))
-			continue;
-		long long seq = json_object_get_int64(seqo);
-		int slot = -1;
-		for (int j = 0; j < last_n; j++) {
-			if (!strcmp(last[j].mac, cmac)) {
-				slot = j;
-				break;
-			}
-		}
-		if (slot >= 0 && last[slot].seq == seq)
-			continue;
-		bool all_ok = true;
-		for (int j = 0; j < g_iface_count; j++) {
-			if (reauth)
-				pmksa_del_ubus(g_ifaces[j].id, cmac);
-			if (del_client_ubus(g_ifaces[j].id, cmac, reauth ? 2 : 3,
-					    true, 0, false) != 0)
-				all_ok = false;
-		}
-		if (!all_ok)
-			continue;
-		if (slot < 0) {
-			if (last_n < MAX_BLACKLIST)
-				slot = last_n++;
-			else {
-				slot = last_next;
-				last_next = (last_next + 1) % MAX_BLACKLIST;
-			}
-		}
-		snprintf(last[slot].mac, sizeof(last[slot].mac), "%s", cmac);
-		last[slot].seq = seq;
-		fprintf(stderr, "%s %s\n", reauth ? "reauth" : "kick", cmac);
+		(void)client_action_apply(json_object_get_string(mo),
+					  json_object_get_string(ao),
+					  json_object_get_int64(seqo));
 	}
+}
+
+static void apply_client_action_push(const char *body)
+{
+	if (!body)
+		return;
+	json_object *root = json_tokener_parse(body);
+	if (!root)
+		return;
+	json_object *mo = NULL, *ao = NULL, *seqo = NULL;
+	if (json_object_object_get_ex(root, "mac", &mo) &&
+	    json_object_object_get_ex(root, "action", &ao) &&
+	    json_object_object_get_ex(root, "seq", &seqo) &&
+	    json_object_get_type(mo) == json_type_string &&
+	    json_object_get_type(ao) == json_type_string &&
+	    json_object_get_type(seqo) == json_type_int)
+		(void)client_action_apply(json_object_get_string(mo),
+					  json_object_get_string(ao),
+					  json_object_get_int64(seqo));
+	json_object_put(root);
 }
 
 #define AGENT_FP_QUEUE_MAX 64

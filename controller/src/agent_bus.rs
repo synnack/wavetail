@@ -131,6 +131,16 @@ pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
     registry().lock().ok()?.get(cn).cloned()
 }
 
+/// Push a control event to every currently connected AP agent. Offline APs
+/// catch up from the desired-state poll on reconnect.
+pub fn push_to_agents(store: &crate::StateStore, path: &str, body: &[u8]) {
+    for ap in store.ap_names() {
+        if let Some(handle) = agent_by_cn(&ap) {
+            let _ = handle.push(next_id(), path.to_string(), body.to_vec());
+        }
+    }
+}
+
 /// Monotonic id source for pushes (ids correlate within one connection).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

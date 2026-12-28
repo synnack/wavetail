@@ -1117,6 +1117,8 @@ pub(crate) fn blacklist_client(
     store.set_local(key, value, None);
     invalidate_client_sessions(store, &mac, at_ms);
     mark_client_withdrawn(store, &mac, at_ms);
+    let push = serde_json::json!({"mac": mac, "banned": true}).to_string();
+    crate::agent_bus::push_to_agents(store, "/v1/agent/blacklist", push.as_bytes());
     Ok(BlacklistEntry {
         mac,
         reason,
@@ -1133,6 +1135,16 @@ pub(crate) fn unblacklist_client(store: &StateStore, mac: &str, at_ms: u64) -> R
     // Drop any still-pending kick so unblacklisting is not immediately
     // followed by a stale action delivered to a late-reconnecting AP.
     store.set_local(action_key(&mac), serde_json::Value::Null, None);
+    // A client that remained associated (or whose kick was not delivered)
+    // must become visible again immediately; waiting for another association
+    // would leave the active table empty after unblacklisting.
+    store.set_local(
+        StateKey::UserField { client: mac.to_string(), field: "session_reset".into() },
+        serde_json::Value::Null,
+        None,
+    );
+    let push = serde_json::json!({"mac": mac, "banned": false}).to_string();
+    crate::agent_bus::push_to_agents(store, "/v1/agent/blacklist", push.as_bytes());
     Ok(existed)
 }
 
@@ -1169,6 +1181,8 @@ pub(crate) fn queue_client_action(
         }),
         Some(at_ms.saturating_add(CLIENT_ACTION_TTL_MS)),
     );
+    let push = serde_json::json!({"mac": mac, "action": action, "seq": seq}).to_string();
+    crate::agent_bus::push_to_agents(store, "/v1/agent/client_action", push.as_bytes());
     Ok(())
 }
 
@@ -2032,6 +2046,27 @@ mod session_withdrawal_tests {
             let rows = build_users(&store, now + 1000);
             assert!(rows.iter().any(|r| r.mac == mac), "{action}: row must return after reassociation");
         }
+    }
+
+    #[test]
+    fn unblacklist_restores_active_client_visibility() {
+        let store = StateStore::new("controller0");
+        let now = crate::now_ms();
+        let mac = "02:00:00:00:00:a2";
+        seed_active(&store, mac, now);
+        blacklist_client(&store, mac, Some("test"), "tester", now).unwrap();
+        assert!(build_users(&store, now).is_empty(), "blacklist hides the active client");
+        assert!(unblacklist_client(&store, mac, now + 1).unwrap());
+        let rows = build_users(&store, now + 2);
+        assert!(rows.iter().any(|r| r.mac == mac && !r.blacklisted),
+                "unblacklisting must make a still-active client visible again");
+        assert!(matches!(
+            store.get(
+                &StateKey::UserField { client: mac.into(), field: "session_reset".into() },
+                now + 3,
+            ),
+            Some(serde_json::Value::Null)
+        ), "unblacklist must tombstone session_reset for HA/persistence");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::agent_bus::{agent_by_cn, read_msg, serve_session, write_msg, AgentBusMessage, PROTO};
+    use crate::agent_bus::{agent_by_cn, push_to_agents, read_msg, serve_session, write_msg, AgentBusMessage, PROTO};
     use crate::StateStore;
     use std::sync::Arc;
     use tokio::io::{AsyncRead, AsyncWrite};
@@ -151,6 +151,42 @@ mod tests {
             AgentBusMessage::Push { id: 7, path: "/v1/agent/authorize".into(), body: b"{}".to_vec() },
             "push delivered through the registry handle"
         );
+    }
+
+    #[tokio::test]
+    async fn push_to_agents_delivers_client_policy_events() {
+        const CN: &str = "ap-1-policy-push";
+        let (client, server) = connect_pair().await;
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "fleet".into() },
+            serde_json::json!({}),
+            None,
+        );
+        tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        assert!(agent_by_cn(CN).is_some(), "agent registered after hello");
+
+        let body = br#"{"mac":"02:00:00:00:00:01","action":"reauth","seq":42}"#;
+        push_to_agents(&store, "/v1/agent/client_action", body);
+        match read_from(&mut c).await {
+            AgentBusMessage::Push { path, body: got, .. } => {
+                assert_eq!(path, "/v1/agent/client_action");
+                assert_eq!(got, body.to_vec());
+            }
+            other => panic!("expected client_action push, got {other:?}"),
+        }
+        let body = br#"{"mac":"02:00:00:00:00:01","banned":true}"#;
+        push_to_agents(&store, "/v1/agent/blacklist", body);
+        match read_from(&mut c).await {
+            AgentBusMessage::Push { path, body: got, .. } => {
+                assert_eq!(path, "/v1/agent/blacklist");
+                assert_eq!(got, body.to_vec());
+            }
+            other => panic!("expected blacklist push, got {other:?}"),
+        }
     }
 
 /// 300 concurrent EAP requests through the bus against a silent upstream:

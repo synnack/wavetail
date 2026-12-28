@@ -674,6 +674,8 @@ fn controller_keyed_uci_layer_is_wired() {
             patch.contains("ieee802_1x_new_station(hapd, sta);") &&
             patch.contains("wpa_auth_sta_associated(hapd->wpa_auth, sta->wpa_sm);"),
             "hostapd_new_assoc_sta must skip its own 802.1X/4WH state machine for keyed BSSes");
+    assert!(patch.contains("hostapd_ubus_notify(hapd, \"assoc\", sta->addr)"),
+            "hostapd must emit an individual per-client assoc ubus event so the controller starts M1 immediately");
     // Both downlink entry points (netdev TX and gretap rx_handler) must strip
     // the Ethernet header before xmit_frame parses the 802.11 header.
     let mt76 = include_str!("../../ap/mt76/999-wifictl-nokey.patch");
@@ -1461,11 +1463,27 @@ fn client_blacklist_and_kick_reauth_are_wired() {
         "run_blacklist", "run_client_actions", "del_client", "wifictl_pmksa_del",
         "CLIENT_POLICY_BAN_TIME_MS", "CLIENT_POLICY_REBAN_S", "client_policy_mac",
         "ban_time", "list_bans", "reconcile_existing_bans",
+        "ban_has_cb", "iface_has_ban",
         "policy_on_iface_reconf", "g_blacklist_force_reapply", "iface_cache_merge",
         "!strcmp(key, \"blacklist\")", "!strcmp(key, \"client_actions\")",
     ] {
         assert!(agent.contains(m), "agent client policy wiring missing: {m}");
     }
+    for m in [
+        "/v1/agent/client_action", "/v1/agent/blacklist",
+        "apply_client_action_push", "apply_blacklist_push",
+        "client_action_apply", "blacklist_apply_now",
+    ] {
+        assert!(agent.contains(m), "agent push client policy handler missing: {m}");
+    }
+    let users = include_str!("users.rs");
+    assert!(users.contains("push_to_agents(store, \"/v1/agent/client_action\"") &&
+            users.contains("push_to_agents(store, \"/v1/agent/blacklist\""),
+            "controller must push kick/reauth/blacklist changes over the agent bus");
+    let unban = agent.find("Clear bans for entries removed").expect("unban loop");
+    let unban_end = agent[unban..].find("g_blacklist_n = w;").map(|o| unban + o).unwrap_or(agent.len());
+    assert!(agent[unban..unban_end].contains("iface_has_ban(g_ifaces[j].id, ap->mac)"),
+            "unblacklisting must clear bans only on BSSes that have one, not del_client every BSS");
     let header = include_str!("../../ap/agent/src/client_policy.h");
     assert!(header.contains("client_policy_mac") &&
             header.contains("client_policy_reban_due") &&

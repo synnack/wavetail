@@ -104,6 +104,18 @@ diff --git a/src/ap/drv_callbacks.c b/src/ap/drv_callbacks.c
  		if (ie == NULL || ielen == 0) {
  #ifdef CONFIG_WPS
  			if (hapd->conf->wps_state) {
+@@ -984,6 +992,11 @@
+ 
+ 	hostapd_new_assoc_sta(hapd, sta, !new_assoc);
+ 
++	/* wifictl: emit an individual per-client association event so the
++	 * controller can start controller-keyed handshakes immediately
++	 * instead of waiting for a periodic get_clients poll. */
++	hostapd_ubus_notify(hapd, "assoc", sta->addr);
++
+ 	ieee802_1x_notify_port_enabled(sta->eapol_sm, 1);
+ 
+ #ifdef CONFIG_P2P
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
