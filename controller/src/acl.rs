@@ -716,6 +716,7 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
             if base == ACL_OUTBOUND_ONLY {
                 body.push_str("        ip frag-off & 0x1fff != 0 drop\n");
                 body.push_str("        tcp flags & (syn|ack) == syn drop\n");
+                body.push_str("        meta l4proto tcp accept\n");
                 body.push_str("        udp dport @allowed_ephemeral_udp accept\n");
                 body.push_str("        meta l4proto icmp accept\n");
                 body.push_str("        meta l4proto icmpv6 accept\n");
@@ -1017,6 +1018,8 @@ mod tests {
         assert!(txt.contains("map role_out") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_in"), "{txt}");
         assert!(txt.contains("map role_in") && txt.contains("aa:bb:cc:dd:ee:ff : goto role_0_out"), "{txt}");
         assert!(txt.contains("tcp dport 5986"), "{txt}");
+        assert!(txt.contains("tcp flags & (syn|ack) == syn drop"), "{txt}");
+        assert!(txt.contains("meta l4proto tcp accept"), "{txt}");
         assert!(txt.contains("ether saddr vmap @role_in"), "{txt}");
     }
 }
