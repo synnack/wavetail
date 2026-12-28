@@ -2413,4 +2413,153 @@ pub(crate) mod eap_relay_tests {
             elapsed
         );
     }
+
+
+    #[test]
+    fn accounting_storm_start_interim_stop_signed_and_complete() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 128;
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let acct_addr = srv.local_addr().unwrap();
+        srv.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let counts = Arc::new(std::sync::Mutex::new([0usize; 3])); // start, interim, stop
+        let counts_srv = counts.clone();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((n, peer)) = srv.recv_from(&mut buf) else { continue };
+                let Ok(req) = Packet::parse(&buf[..n]) else { continue };
+                if req.code != ACCOUNTING_REQUEST {
+                    continue;
+                }
+                assert_eq!(req.get_string(ATTR_USER_NAME).as_deref().map(|s| s.len()), Some(17));
+                let status = req
+                    .get(ATTR_ACCT_STATUS_TYPE)
+                    .and_then(|v| v.try_into().ok())
+                    .map(u32::from_be_bytes)
+                    .unwrap_or(0);
+                {
+                    let mut c = counts_srv.lock().unwrap();
+                    match status {
+                        1 => c[0] += 1,
+                        3 => c[1] += 1,
+                        2 => c[2] += 1,
+                        _ => {}
+                    }
+                }
+                let mut resp = Packet {
+                    code: ACCOUNTING_RESPONSE,
+                    id: req.id,
+                    authenticator: [0; 16],
+                    attrs: Vec::new(),
+                };
+                sign_response_authenticator(&mut resp, &req.authenticator, SECRET);
+                let _ = srv.send_to(&resp.encode(), peer);
+            }
+        });
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let cfg = EapRelayConfig {
+            upstream: dead,
+            acct_upstream: acct_addr,
+            secret: Arc::new(SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: Duration::from_secs(2),
+        };
+        init(cfg);
+        let store = store();
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap2".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&BSSID)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({"ifaces": "default_radio0", "ifname": "w2v5",
+                               "ssid": "wifictl-eap", "encryption": "wpa2", "key": ""}),
+            None,
+        );
+        let now = crate::now_ms();
+        for i in 0..N {
+            let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            store.set_local(
+                crate::StateKey::UserField { client: mac.clone(), field: "tk".into() },
+                serde_json::json!({
+                    "kck_verified": true,
+                    "aa": crate::splitmac::mac_str(&BSSID),
+                    "at_ms": now,
+                }),
+                None,
+            );
+            store.set_local(
+                crate::StateKey::UserField { client: mac.clone(), field: "last_seen".into() },
+                serde_json::json!(now),
+                Some(now + 3_600_000),
+            );
+            store.set_local(
+                crate::StateKey::UserField { client: mac, field: "ap".into() },
+                serde_json::json!("ap2"),
+                Some(now + 3_600_000),
+            );
+        }
+        assert_eq!(accounting_tick(&store, now), N, "Start for every live keyed client");
+        assert_eq!(accounting_tick(&store, now + 300_001), N, "Interim after interval");
+        // Remove live TKs: all open sessions must get Stop.
+        for i in 0..N {
+            let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            store.set_local(
+                crate::StateKey::UserField { client: mac, field: "tk".into() },
+                serde_json::json!({"kck_verified": false, "at_ms": now + 300_002}),
+                None,
+            );
+        }
+        assert_eq!(accounting_tick(&store, now + 300_002), N, "Stop for every dead session");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(*counts.lock().unwrap(), [N, N, N]);
+        for i in 0..N {
+            let mac = format!("02:aa:bb:00:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff);
+            let acct = store.get(
+                &crate::StateKey::UserField { client: mac, field: "acct".into() },
+                now + 300_002,
+            ).expect("acct record");
+            assert_eq!(acct["open"], false, "session closed after Stop");
+        }
+    }
+
+
+    /// Controller throughput contract: 40k RADIUS EAP exchanges/s per
+    /// controller (1024 clients x 6 rounds = 6144 exchanges in <154 ms).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn reauth_storm_40k_radius_exchanges_per_second() {
+        const CLIENTS: usize = 1024;
+        const ROUNDS: usize = 6;
+        const DELAY_US: u64 = 500;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = store();
+        let iterations = if cfg!(debug_assertions) { 1 } else { 3 };
+        let mut times = Vec::new();
+        for _ in 0..iterations {
+            let (mock, mock_addr, _peak, stop) =
+                spawn_concurrent_radius(CLIENTS, ROUNDS, DELAY_US);
+            install_cfg_timeout(mock_addr, Duration::from_secs(2));
+            let (elapsed, failures) =
+                drive_reauth_storm(store.clone(), CLIENTS, ROUNDS, 0x03).await;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            mock.join().unwrap();
+            assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+            times.push(elapsed);
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        let rate = (CLIENTS * ROUNDS) as f64 / median.as_secs_f64();
+        if cfg!(debug_assertions) {
+            assert!(median < Duration::from_secs(2),
+                    "40k storm debug median {median:?} ({rate:.0}/s)");
+        } else {
+            assert!(median < Duration::from_millis(154),
+                    "40k RADIUS exchanges/s contract failed: median {median:?} = {rate:.0}/s");
+        }
+    }
 }

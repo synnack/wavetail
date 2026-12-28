@@ -25,7 +25,7 @@
 //! path (EAP is idempotent at every step).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -114,17 +114,17 @@ pub enum AgentBusMessage {
 #[derive(Clone)]
 pub struct AgentHandle {
     pub ap: String,
+    controller_id: String,
     tx: mpsc::Sender<AgentBusMessage>,
 }
 
 impl AgentHandle {
-    /// Queue a push for this agent. Returns false only when the connection
-    /// is gone; callers treat that as "agent offline, its next poll/
-    /// reconnect will catch up" — the bus never blocks a controller task.
+    /// Queue a push for this agent. Returns false when the connection is
+    /// gone or its queue is full; the push remains queued for reconnect.
     pub fn push(&self, id: u64, path: String, body: Vec<u8>) -> bool {
-        self.tx
-            .try_send(AgentBusMessage::Push { id, path, body })
-            .is_ok()
+        let msg = AgentBusMessage::Push { id, path, body };
+        remember_push(&self.controller_id, &self.ap, &msg);
+        self.tx.try_send(msg).is_ok()
     }
 }
 
@@ -132,6 +132,71 @@ static REGISTRY: std::sync::OnceLock<Mutex<HashMap<(String, String), AgentHandle
 
 fn registry() -> &'static Mutex<HashMap<(String, String), AgentHandle>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Unacknowledged pushes per (controller_id, AP). Kept until the agent
+/// acknowledges with a Response carrying the push id, so reconnects resend
+/// pushes that were sent but not confirmed.
+const MAX_PENDING_PUSHES_PER_AP: usize = 512;
+static PENDING_PUSHES: std::sync::OnceLock<
+    Mutex<HashMap<(String, String), VecDeque<AgentBusMessage>>>,
+> = std::sync::OnceLock::new();
+
+fn pending_pushes() -> &'static Mutex<HashMap<(String, String), VecDeque<AgentBusMessage>>> {
+    PENDING_PUSHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_push(controller_id: &str, ap: &str, msg: &AgentBusMessage) {
+    if let Ok(mut map) = pending_pushes().lock() {
+        let q = map.entry((controller_id.to_string(), ap.to_string())).or_default();
+        if q.len() >= MAX_PENDING_PUSHES_PER_AP {
+            q.pop_front();
+        }
+        q.push_back(msg.clone());
+    }
+}
+
+fn drain_pending_pushes(controller_id: &str, ap: &str, tx: &mpsc::Sender<AgentBusMessage>) {
+    let msgs: Vec<AgentBusMessage> = pending_pushes()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(controller_id.to_string(), ap.to_string())).cloned())
+        .map(|q| q.into_iter().collect())
+        .unwrap_or_default();
+    for msg in msgs {
+        if tx.try_send(msg).is_err() {
+            break;
+        }
+    }
+}
+
+fn ack_push(controller_id: &str, ap: &str, id: u64) {
+    if let Ok(mut map) = pending_pushes().lock() {
+        let key = (controller_id.to_string(), ap.to_string());
+        let mut empty = false;
+        if let Some(q) = map.get_mut(&key) {
+            q.retain(|m| !matches!(m, AgentBusMessage::Push { id: mid, .. } if *mid == id));
+            empty = q.is_empty();
+        }
+        if empty {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Queue a push even when the agent is offline. Delivery is retried on the
+/// next connection until the agent acknowledges it.
+pub fn queue_push(controller_id: &str, ap: &str, path: &str, body: &[u8]) -> bool {
+    let msg = AgentBusMessage::Push {
+        id: next_id(),
+        path: path.to_string(),
+        body: body.to_vec(),
+    };
+    remember_push(controller_id, ap, &msg);
+    if let Some(handle) = agent_by_cn_for(controller_id, ap) {
+        let _ = handle.tx.try_send(msg);
+    }
+    true
 }
 
 /// Look up an agent's push channel by CN (any controller; test helper).
@@ -157,9 +222,7 @@ pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
 /// catch up from the desired-state poll on reconnect.
 pub fn push_to_agents(store: &crate::StateStore, path: &str, body: &[u8]) {
     for ap in store.ap_names() {
-        if let Some(handle) = agent_by_cn_for(store.controller_id(), &ap) {
-            let _ = handle.push(next_id(), path.to_string(), body.to_vec());
-        }
+        queue_push(store.controller_id(), &ap, path, body);
     }
 }
 
@@ -198,9 +261,14 @@ where
         .map(|mut m| {
             m.insert(
                 key.clone(),
-                AgentHandle { ap: ap.clone(), tx: tx.clone() },
+                AgentHandle {
+                    ap: ap.clone(),
+                    controller_id: controller_id.clone(),
+                    tx: tx.clone(),
+                },
             )
         });
+    drain_pending_pushes(&controller_id, &ap, &tx);
     struct RegistryGuard {
         key: (String, String),
         tx: mpsc::Sender<AgentBusMessage>,
@@ -335,8 +403,11 @@ where
             }
             // Frames only the agent sends from its side or that we never
             // emit twice per connection are ignored.
+            AgentBusMessage::Response { id, .. } => {
+                ack_push(&controller_id, &ap, id);
+            }
             AgentBusMessage::Hello { .. } | AgentBusMessage::BusPong => {}
-            AgentBusMessage::Response { .. } | AgentBusMessage::Push { .. } => {}
+            AgentBusMessage::Push { .. } => {}
         }
     }
     drop(tx);

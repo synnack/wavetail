@@ -31,6 +31,7 @@
 #include <libubox/uloop.h>
 #include <json-c/json.h>
 #include "agent_bus.h"
+#include "lb_proxy_pkt.h"
 
 static int g_rc = 4;
 static uint64_t g_start_ms;
@@ -64,6 +65,7 @@ static void single_cb(void *ctx, bool ok, const char *status,
 
 /* ---- storm mode ---- */
 static int g_clients, g_rounds, g_completed;
+static int g_storm_tag;
 static int g_failed;
 static const char bssid[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10};
 static const char *storm_ifaces[3] = {"w2v5", "w5v5", "w6v5"};
@@ -150,8 +152,8 @@ static void storm_send(int idx, int round)
 	if (round == 0) {
 		char body[300];
 		int blen = snprintf(body, sizeof(body),
-			"{\"mac\":\"02:02:bb:00:%02x:%02x\",\"vlan\":100,\"band\":\"2g\",\"iface\":\"%s\",\"authorized\":false,\"new_assoc\":true}",
-			(idx >> 8) & 0xff, idx & 0xff, siface);
+			"{\"mac\":\"02:02:bb:%02x:%02x:%02x\",\"vlan\":100,\"band\":\"2g\",\"iface\":\"%s\",\"authorized\":false,\"new_assoc\":true}",
+			g_storm_tag & 0xff, (idx >> 8) & 0xff, idx & 0xff, siface);
 		if (blen <= 0 || blen >= (int)sizeof(body)) {
 			g_failed++;
 			uloop_end();
@@ -180,7 +182,8 @@ static void storm_send(int idx, int round)
 	n += 2; /* duration */
 	for (int i = 0; i < 6; i++) mpdu[n++] = sbssid[i]; /* addr1 = BSSID */
 	mpdu[n++] = 0x02; mpdu[n++] = 0x02; mpdu[n++] = 0xbb;
-	mpdu[n++] = 0x00; mpdu[n++] = (unsigned char)((idx >> 8) & 0xff);
+	mpdu[n++] = (unsigned char)(g_storm_tag & 0xff);
+	mpdu[n++] = (unsigned char)((idx >> 8) & 0xff);
 	mpdu[n++] = (unsigned char)(idx & 0xff);
 	for (int i = 0; i < 6; i++) mpdu[n++] = sbssid[i]; /* addr3 */
 	n += 2; /* seq */
@@ -214,8 +217,8 @@ static void storm_send(int idx, int round)
 
 	char body[1400];
 	int blen = snprintf(body, sizeof(body),
-		"{\"src\":\"02:02:bb:00:%02x:%02x\",\"dst\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"iface\":\"%s\",\"frame\":\"%s\"}",
-		(idx >> 8) & 0xff, idx & 0xff,
+		"{\"src\":\"02:02:bb:%02x:%02x:%02x\",\"dst\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"iface\":\"%s\",\"frame\":\"%s\"}",
+		g_storm_tag & 0xff, (idx >> 8) & 0xff, idx & 0xff,
 		sbssid[0], sbssid[1], sbssid[2], sbssid[3], sbssid[4], sbssid[5],
 		siface, frame_hex);
 	if (blen <= 0 || blen >= (int)sizeof(body)) {
@@ -258,6 +261,7 @@ static struct uloop_fd g_stdin_fd;
 static char g_stdin_buf[16384];
 static size_t g_stdin_len;
 static bool g_stdio_inflight;
+static int g_stdio_tag = 1;
 static bool g_stdio_eof;
 static bool g_stdio_failed;
 
@@ -343,7 +347,7 @@ static void stdio_send_eap(const char *hex)
 		}
 		eap[i] = (unsigned char)((a << 4) | b);
 	}
-	static const unsigned char client[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x01};
+	unsigned char client[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, (unsigned char)(g_stdio_tag & 0xff)};
 	static const unsigned char llc[8] = {0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e};
 	size_t mlen = 24 + 8 + 4 + elen;
 	unsigned char *mpdu = malloc(mlen);
@@ -392,8 +396,8 @@ static void stdio_send_eap(const char *hex)
 		return;
 	}
 	int len = snprintf(body, blen,
-		"{\"src\":\"02:aa:bb:00:00:01\",\"dst\":\"02:aa:bb:00:00:10\",\"iface\":\"w2v5\",\"frame\":\"%s\"}",
-		frame_hex);
+		"{\"src\":\"02:aa:bb:00:00:%02x\",\"dst\":\"02:aa:bb:00:00:10\",\"iface\":\"w2v5\",\"frame\":\"%s\"}",
+		g_stdio_tag & 0xff, frame_hex);
 	free(frame_hex);
 	if (len <= 0 || (size_t)len >= blen) {
 		free(body);
@@ -512,8 +516,182 @@ static void push_wait_ready_cb(struct uloop_timeout *t)
 	fflush(stdout);
 }
 
+/* ---- local-breakout mDNS policy from desired state ---- */
+static void put16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)(v & 0xff);
+}
+
+static size_t build_mdns_frame(uint8_t *b, const uint8_t src_mac[6], int response)
+{
+	memset(b, 0, 512);
+	b[0] = 0x01; b[1] = 0x00; b[2] = 0x5e; b[3] = 0; b[4] = 0; b[5] = 0xfb;
+	memcpy(b + 6, src_mac, 6);
+	b[12] = 0x08; b[13] = 0x00;
+	uint8_t *ip = b + 14;
+	ip[0] = 0x45; ip[8] = 64; ip[9] = 17;
+	uint8_t *udp = ip + 20;
+	put16(udp, 5353); put16(udp + 2, 5353);
+	uint8_t *dns = udp + 8;
+	dns[2] = response ? 0x84 : 0x00; dns[3] = 0;
+	dns[4] = 0; dns[5] = 1;
+	dns[6] = 0; dns[7] = response ? 1 : 0;
+	size_t off = 12;
+	const char *parts[3] = {"_ipp", "_tcp", "local"};
+	for (int i = 0; i < 3; i++) {
+		size_t l = strlen(parts[i]);
+		dns[off++] = (uint8_t)l;
+		memcpy(dns + off, parts[i], l); off += l;
+	}
+	dns[off++] = 0;
+	dns[off++] = 0; dns[off++] = 12; dns[off++] = 0; dns[off++] = 1;
+	if (response) {
+		dns[off++] = 0xc0; dns[off++] = 12;
+		dns[off++] = 0; dns[off++] = 12; dns[off++] = 0; dns[off++] = 1;
+		dns[off++] = 0; dns[off++] = 0; dns[off++] = 0; dns[off++] = 120;
+		size_t rdlen_at = off; off += 2;
+		size_t rstart = off;
+		const char *inst = "Kyocera";
+		dns[off++] = (uint8_t)strlen(inst);
+		memcpy(dns + off, inst, strlen(inst)); off += strlen(inst);
+		dns[off++] = 0xc0; dns[off++] = 12;
+		put16(dns + rdlen_at, (uint16_t)(off - rstart));
+	}
+	size_t dlen = off;
+	put16(udp + 4, (uint16_t)(8 + dlen));
+	put16(ip + 2, (uint16_t)(20 + 8 + dlen));
+	return 14 + 20 + 8 + dlen;
+}
+
+static bool safe_mdns_mac(const char *s)
+{
+	if (!s || strlen(s) != 17) return false;
+	for (int i = 0; i < 17; i++) {
+		if (i % 3 == 2) {
+			if (s[i] != ':') return false;
+		} else if (!((s[i] >= '0' && s[i] <= '9') ||
+			     (s[i] >= 'a' && s[i] <= 'f') ||
+			     (s[i] >= 'A' && s[i] <= 'F'))) return false;
+	}
+	return true;
+}
+
+static bool safe_mdns_service(const char *s)
+{
+	if (!s || s[0] != '_' || strlen(s) < 6 || strlen(s) > 31) return false;
+	for (const char *p = s; *p; p++)
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
+		      (*p >= 'A' && *p <= 'Z') || *p == '_' || *p == '-' || *p == '.'))
+			return false;
+	return true;
+}
+
+static void mdns_policy_cb(void *ctx, bool ok, const char *status,
+			   const char *body, size_t len)
+{
+	(void)ctx;
+	(void)status;
+	(void)len;
+	if (!ok || !body) {
+		g_rc = 1;
+		uloop_end();
+		return;
+	}
+	json_object *root = json_tokener_parse(body);
+	if (!root) {
+		g_rc = 1;
+		uloop_end();
+		return;
+	}
+	struct lb_mdns_policy pol;
+	lb_mdns_policy_reset(&pol);
+	json_object *active_obj = NULL, *arr = NULL;
+	bool active = json_object_object_get_ex(root, "mdns_whitelist_active", &active_obj) &&
+		      active_obj && json_object_get_boolean(active_obj);
+	char line[512];
+	snprintf(line, sizeof(line), "active %d", active ? 1 : 0);
+	lb_mdns_policy_parse_line(&pol, line);
+	if (json_object_object_get_ex(root, "mdns_devices", &arr) &&
+	    json_object_get_type(arr) == json_type_array) {
+		size_t n = json_object_array_length(arr);
+		for (size_t i = 0; i < n && i < 64; i++) {
+			json_object *d = json_object_array_get_idx(arr, i);
+			if (!d || json_object_get_type(d) != json_type_object) continue;
+			json_object *mo = NULL, *so = NULL;
+			if (!json_object_object_get_ex(d, "mac", &mo) || !mo ||
+			    json_object_get_type(mo) != json_type_string) continue;
+			const char *mac = json_object_get_string(mo);
+			if (!safe_mdns_mac(mac)) continue;
+			if (!json_object_object_get_ex(d, "services", &so) || !so ||
+			    json_object_get_type(so) != json_type_array) continue;
+			snprintf(line, sizeof(line), "device %s", mac);
+			size_t m = json_object_array_length(so);
+			for (size_t j = 0; j < m && j < 32; j++) {
+				json_object *s = json_object_array_get_idx(so, j);
+				const char *svc = s ? json_object_get_string(s) : NULL;
+				if (safe_mdns_service(svc)) {
+					strncat(line, " ", sizeof(line) - strlen(line) - 1);
+					strncat(line, svc, sizeof(line) - strlen(line) - 1);
+				}
+			}
+			lb_mdns_policy_parse_line(&pol, line);
+		}
+	}
+	json_object_put(root);
+	uint8_t dev[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+	uint8_t client[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x01};
+	uint8_t frame[512];
+	char svcs[16][32];
+	int nsvc = 0;
+	bool is_resp = false;
+	size_t flen = build_mdns_frame(frame, dev, 1);
+	bool ok_parse = lb_mdns_services(frame, flen, &is_resp, svcs, 16, &nsvc) &&
+			is_resp && nsvc == 1 && !strcmp(svcs[0], "_ipp._tcp");
+	bool allow_dev = ok_parse && lb_mdns_policy_allows(&pol, dev, svcs, nsvc, true);
+	flen = build_mdns_frame(frame, client, 0);
+	nsvc = 0;
+	bool ok_q = lb_mdns_services(frame, flen, &is_resp, svcs, 16, &nsvc) &&
+		    !is_resp && nsvc == 1 && !strcmp(svcs[0], "_ipp._tcp");
+	bool allow_query = ok_q && lb_mdns_policy_allows(&pol, client, svcs, nsvc, false);
+	bool deny_unknown = lb_mdns_policy_allows(&pol, (uint8_t[6]){1,2,3,4,5,6},
+						  (char[1][32]){{"_ipp._tcp"}}, 1, true);
+	bool good = ok_parse && ok_q && allow_dev && allow_query && !deny_unknown;
+	printf("MDNS_POLICY %s active=%d devices=%d allow_dev=%d allow_query=%d deny_unknown=%d\n",
+	       good ? "OK" : "FAIL", active ? 1 : 0, pol.ndevices,
+	       allow_dev ? 1 : 0, allow_query ? 1 : 0, deny_unknown ? 1 : 0);
+	fflush(stdout);
+	g_rc = good ? 0 : 1;
+	uloop_end();
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && !strcmp(argv[1], "--mdns-policy")) {
+		if (argc != 7) {
+			fprintf(stderr,
+				"usage: %s --mdns-policy port cert key ca timeout_ms\n",
+				argv[0]);
+			return 2;
+		}
+		int port = atoi(argv[2]);
+		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
+		g_timeout_ms = strtoull(argv[6], NULL, 10);
+		if (port <= 0 || !g_timeout_ms)
+			return 2;
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		if (!agent_bus_request("GET", "/v1/agent/desired", "", 0,
+				       mdns_policy_cb, NULL)) {
+			fprintf(stderr, "enqueue failed\n");
+			return 3;
+		}
+		uloop_run();
+		uloop_done();
+		return g_rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "--request")) {
 		if (argc != 10) {
 			fprintf(stderr,
@@ -593,15 +771,16 @@ int main(int argc, char **argv)
 		return g_rc;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "--stdio")) {
-		if (argc != 7) {
+		if (argc != 7 && argc != 8) {
 			fprintf(stderr,
-				"usage: %s --stdio port cert key ca timeout_ms\n",
+				"usage: %s --stdio port cert key ca timeout_ms [tag]\n",
 				argv[0]);
 			return 2;
 		}
 		int port = atoi(argv[2]);
 		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
 		g_timeout_ms = strtoull(argv[6], NULL, 10);
+		g_stdio_tag = argc == 8 ? atoi(argv[7]) : 1;
 		if (port <= 0 || !g_timeout_ms)
 			return 2;
 		int fl = fcntl(0, F_GETFL, 0);
@@ -618,9 +797,9 @@ int main(int argc, char **argv)
 		return g_stdio_failed ? 1 : g_rc;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "--storm")) {
-		if (argc != 9) {
+		if (argc != 9 && argc != 10) {
 			fprintf(stderr,
-				"usage: %s --storm port cert key ca clients rounds timeout_ms\n",
+				"usage: %s --storm port cert key ca clients rounds timeout_ms [tag]\n",
 				argv[0]);
 			return 2;
 		}
@@ -629,6 +808,7 @@ int main(int argc, char **argv)
 		g_clients = atoi(argv[6]);
 		g_rounds = atoi(argv[7]);
 		g_timeout_ms = strtoull(argv[8], NULL, 10);
+		g_storm_tag = argc == 10 ? atoi(argv[9]) : 0;
 		if (port <= 0 || g_clients <= 0 || g_rounds <= 0 || !g_timeout_ms)
 			return 2;
 		uloop_init();

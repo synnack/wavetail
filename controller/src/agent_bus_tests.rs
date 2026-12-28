@@ -376,6 +376,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                     "-o", out.to_str()?,
                     root.join("ap/agent/tests/agent_bus_e2e.c").to_str()?,
                     root.join("ap/agent/src/agent_bus.c").to_str()?,
+                    root.join("ap/agent/src/lb_proxy_pkt.c").to_str()?,
                     host.join("lib/libjson-c.a").to_str()?,
                     host.join("lib/libubox.a").to_str()?,
                     host.join("lib/libssl.a").to_str()?,
@@ -410,6 +411,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         assert!(st.success(), "openssl {:?} failed", args);
     }
 
+    #[derive(Clone)]
     struct TestCerts {
         ca: std::path::PathBuf,
         srv_crt: std::path::PathBuf,
@@ -536,8 +538,8 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         run_harness_request(harness, "POST", port, certs, path, body).await
     }
 
-    async fn run_harness_storm(harness: &std::path::Path, port: u16, certs: &TestCerts,
-                               clients: usize, rounds: usize, timeout_ms: u64)
+    async fn run_harness_storm_tag(harness: &std::path::Path, port: u16, certs: &TestCerts,
+                                   clients: usize, rounds: usize, timeout_ms: u64, tag: u8)
         -> (std::process::ExitStatus, String, String)
     {
         let harness = harness.to_path_buf();
@@ -547,12 +549,20 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new(harness)
                 .args(["--storm", &port.to_string(), &cert, &key, &ca,
-                       &clients.to_string(), &rounds.to_string(), &timeout_ms.to_string()])
+                       &clients.to_string(), &rounds.to_string(), &timeout_ms.to_string(),
+                       &tag.to_string()])
                 .output()
                 .unwrap()
         }).await.unwrap();
         (out.status, String::from_utf8_lossy(&out.stdout).to_string(),
          String::from_utf8_lossy(&out.stderr).to_string())
+    }
+
+    async fn run_harness_storm(harness: &std::path::Path, port: u16, certs: &TestCerts,
+                               clients: usize, rounds: usize, timeout_ms: u64)
+        -> (std::process::ExitStatus, String, String)
+    {
+        run_harness_storm_tag(harness, port, certs, clients, rounds, timeout_ms, 0).await
     }
 
     fn setup_eap_store(store: &StateStore) {
@@ -984,19 +994,6 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         resp
     }
 
-    fn send_method_challenge(sock: &UdpSocket, peer: SocketAddr, req: &crate::radius::Packet, eap_req: &[u8]) {
-        let mut ch = crate::radius::Packet {
-            code: crate::radius::ACCESS_CHALLENGE,
-            id: req.id,
-            authenticator: [0; 16],
-            attrs: Vec::new(),
-        };
-        add_eap_attrs(&mut ch, eap_req);
-        ch.add(crate::radius::ATTR_STATE, b"method-state".to_vec());
-        finalize_method_response(&mut ch, &req.authenticator);
-        let _ = sock.send_to(&ch.encode(), peer);
-    }
-
     fn avp(code: u32, data: &[u8]) -> Vec<u8> {
         let len = 8 + data.len();
         let mut v = Vec::with_capacity(len);
@@ -1033,179 +1030,288 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         out
     }
 
+    fn send_method_challenge(
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        req: &crate::radius::Packet,
+        eap_req: &[u8],
+        state: &[u8],
+    ) {
+        let mut ch = crate::radius::Packet {
+            code: crate::radius::ACCESS_CHALLENGE,
+            id: req.id,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        add_eap_attrs(&mut ch, eap_req);
+        ch.add(crate::radius::ATTR_STATE, state.to_vec());
+        finalize_method_response(&mut ch, &req.authenticator);
+        let _ = sock.send_to(&ch.encode(), peer);
+    }
+
+    fn send_method_reject(sock: &UdpSocket, peer: SocketAddr, req: &crate::radius::Packet) {
+        let mut rej = crate::radius::Packet {
+            code: crate::radius::ACCESS_REJECT,
+            id: req.id,
+            authenticator: [0; 16],
+            attrs: Vec::new(),
+        };
+        add_eap_attrs(&mut rej, &[4, 1, 0, 4]);
+        finalize_method_response(&mut rej, &req.authenticator);
+        let _ = sock.send_to(&rej.encode(), peer);
+    }
+
+    #[derive(Default)]
+    struct MethodServerSession {
+        tls: Option<ServerConnection>,
+        inner_started: bool,
+    }
+
     fn spawn_method_radius(
         certs: &TestCerts,
         method: EapMethod,
         stop: Arc<AtomicBool>,
     ) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        spawn_method_radius_multi(certs, method, 1, stop)
+    }
+
+    fn spawn_method_radius_multi(
+        certs: &TestCerts,
+        method: EapMethod,
+        clients: usize,
+        stop: Arc<AtomicBool>,
+    ) -> (std::thread::JoinHandle<()>, SocketAddr) {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::atomic::AtomicU32;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
         let addr = srv.local_addr().unwrap();
         let server_cfg = crate::transport::server_config(&certs.srv_crt, &certs.srv_key, &certs.ca)
             .expect("eap method tls server config");
-        let h = std::thread::spawn(move || {
-            let mut tls: Option<ServerConnection> = None;
-            let mut buf = [0u8; 8192];
-            while !stop.load(AtomicOrdering::Relaxed) {
-                let (n, peer) = match srv.recv_from(&mut buf) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let req = match crate::radius::Packet::parse(&buf[..n]) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                if req.code == 4 {
-                    let mut acc = crate::radius::Packet {
-                        code: 5,
-                        id: req.id,
-                        authenticator: [0; 16],
-                        attrs: Vec::new(),
+        let state = Arc::new(std::sync::Mutex::new(StdHashMap::<[u8; 4], MethodServerSession>::new()));
+        let next_tag = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const READERS: usize = 4;
+        let mut readers = Vec::new();
+        for _ in 0..READERS {
+            let sock = srv.try_clone().unwrap();
+            let state = state.clone();
+            let next_tag = next_tag.clone();
+            let done = done.clone();
+            let stop = stop.clone();
+            let server_cfg = server_cfg.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while !stop.load(AtomicOrdering::Relaxed) {
+                    let (n, peer) = match sock.recv_from(&mut buf) {
+                        Ok(r) => r,
+                        Err(_) => continue,
                     };
-                    crate::radius::sign_response_authenticator(&mut acc, &req.authenticator, METHOD_SECRET);
-                    let _ = srv.send_to(&acc.encode(), peer);
-                    continue;
-                }
-                if req.code != crate::radius::ACCESS_REQUEST {
-                    continue;
-                }
-                let mut eap = Vec::new();
-                for a in req.get_all(crate::radius::ATTR_EAP_MESSAGE) {
-                    eap.extend_from_slice(a);
-                }
-                if eap.len() < 5 || eap[0] != 2 {
-                    continue;
-                }
-                let eap_id = eap[1];
-                let eap_type = eap[4];
-                let payload = &eap[5..];
-                if eap_type == 1 {
-                    let start = match method {
-                        EapMethod::Tls => eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TLS), &[0x20]),
-                        EapMethod::TtlsPap | EapMethod::TtlsGtc => {
-                            eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &[0x20])
-                        }
+                    let req = match crate::radius::Packet::parse(&buf[..n]) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    if req.code == 4 {
+                        let mut acc = crate::radius::Packet {
+                            code: 5,
+                            id: req.id,
+                            authenticator: [0; 16],
+                            attrs: Vec::new(),
+                        };
+                        crate::radius::sign_response_authenticator(&mut acc, &req.authenticator, METHOD_SECRET);
+                        let _ = sock.send_to(&acc.encode(), peer);
+                        continue;
+                    }
+                    if req.code != crate::radius::ACCESS_REQUEST {
+                        continue;
+                    }
+                    let mut eap = Vec::new();
+                    for a in req.get_all(crate::radius::ATTR_EAP_MESSAGE) {
+                        eap.extend_from_slice(a);
+                    }
+                    if eap.len() < 5 || eap[0] != 2 {
+                        continue;
+                    }
+                    let eap_id = eap[1];
+                    let eap_type = eap[4];
+                    let payload = &eap[5..];
+                    let existing_tag: Option<[u8; 4]> = req
+                        .get(crate::radius::ATTR_STATE)
+                        .and_then(|s| s.try_into().ok());
+                    let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let tag: [u8; 4] = match existing_tag {
+                        Some(t) => t,
+                        None => next_tag.fetch_add(1, AtomicOrdering::Relaxed).to_be_bytes(),
+                    };
+                    if eap_type == 1 && existing_tag.is_none() {
+                        map.insert(tag, MethodServerSession::default());
+                        let start = match method {
+                            EapMethod::Tls => eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TLS), &[0x20]),
+                            EapMethod::TtlsPap | EapMethod::TtlsGtc => {
+                                eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &[0x20])
+                            }
+                            EapMethod::Gtc => {
+                                eap_packet(1, eap_id.wrapping_add(1), Some(EAP_GTC), b"Password:")
+                            }
+                        };
+                        drop(map);
+                        send_method_challenge(&sock, peer, &req, &start, &tag);
+                        continue;
+                    }
+                    let session = map.entry(tag).or_default();
+                    enum Outcome {
+                        Challenge(Vec<u8>),
+                        Accept,
+                        Reject,
+                    }
+                    let outcome = match method {
                         EapMethod::Gtc => {
-                            eap_packet(1, eap_id.wrapping_add(1), Some(EAP_GTC), b"Password:")
+                            if eap_type == EAP_GTC && payload == b"secret" {
+                                Outcome::Accept
+                            } else {
+                                Outcome::Reject
+                            }
+                        }
+                        EapMethod::Tls => {
+                            if eap_type != EAP_TLS || payload.is_empty() {
+                                Outcome::Reject
+                            } else {
+                                let conn = session.tls.get_or_insert_with(|| {
+                                    ServerConnection::new(server_cfg.clone()).unwrap()
+                                });
+                                match pump_tls(conn, &payload[1..]) {
+                                    Err(_) => Outcome::Reject,
+                                    Ok(out) => {
+                                        if conn.handshaking() {
+                                            let mut data = vec![0u8];
+                                            data.extend_from_slice(&out);
+                                            Outcome::Challenge(eap_packet(
+                                                1, eap_id.wrapping_add(1), Some(EAP_TLS), &data,
+                                            ))
+                                        } else {
+                                            Outcome::Accept
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EapMethod::TtlsPap => {
+                            if eap_type != EAP_TTLS || payload.is_empty() {
+                                Outcome::Reject
+                            } else {
+                                let conn = session.tls.get_or_insert_with(|| {
+                                    ServerConnection::new(server_cfg.clone()).unwrap()
+                                });
+                                match pump_tls(conn, &payload[1..]) {
+                                    Err(_) => Outcome::Reject,
+                                    Ok(out) => {
+                                        if conn.handshaking() {
+                                            let mut data = vec![0u8];
+                                            data.extend_from_slice(&out);
+                                            Outcome::Challenge(eap_packet(
+                                                1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data,
+                                            ))
+                                        } else {
+                                            let app = conn.read_app();
+                                            let avps = parse_avps(&app);
+                                            let user = avps.iter().find(|(c, _)| *c == 1).map(|(_, v)| v.as_slice());
+                                            let pass = avps.iter().find(|(c, _)| *c == 2).map(|(_, v)| v.as_slice());
+                                            if user == Some(b"walter") && pass == Some(b"secret") {
+                                                Outcome::Accept
+                                            } else {
+                                                Outcome::Reject
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EapMethod::TtlsGtc => {
+                            if eap_type != EAP_TTLS || payload.is_empty() {
+                                Outcome::Reject
+                            } else {
+                                let conn = session.tls.get_or_insert_with(|| {
+                                    ServerConnection::new(server_cfg.clone()).unwrap()
+                                });
+                                match pump_tls(conn, &payload[1..]) {
+                                    Err(_) => Outcome::Reject,
+                                    Ok(out) => {
+                                        if conn.handshaking() {
+                                            let mut data = vec![0u8];
+                                            data.extend_from_slice(&out);
+                                            Outcome::Challenge(eap_packet(
+                                                1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data,
+                                            ))
+                                        } else {
+                                            let app = conn.read_app();
+                                            let avps = parse_avps(&app);
+                                            let inner = avps.iter().find(|(c, _)| *c == 79).map(|(_, v)| v.clone());
+                                            match inner {
+                                                Some(inner_eap) if inner_eap.len() >= 5 && inner_eap[0] == 2 => {
+                                                    if inner_eap[4] == 1 {
+                                                        let req_eap = eap_packet(
+                                                            1,
+                                                            inner_eap[1].wrapping_add(1),
+                                                            Some(EAP_GTC),
+                                                            b"Password:",
+                                                        );
+                                                        let sent = conn.send_app(&avp(79, &req_eap)).unwrap_or_default();
+                                                        let mut tls_out = out;
+                                                        tls_out.extend_from_slice(&sent);
+                                                        let mut data = vec![0u8];
+                                                        data.extend_from_slice(&tls_out);
+                                                        Outcome::Challenge(eap_packet(
+                                                            1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data,
+                                                        ))
+                                                    } else if inner_eap[4] == EAP_GTC && &inner_eap[5..] == b"secret" {
+                                                        Outcome::Accept
+                                                    } else {
+                                                        Outcome::Reject
+                                                    }
+                                                }
+                                                _ => Outcome::Reject,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     };
-                    send_method_challenge(&srv, peer, &req, &start);
-                    continue;
+                    match outcome {
+                        Outcome::Challenge(ch) => {
+                            drop(map);
+                            send_method_challenge(&sock, peer, &req, &ch, &tag);
+                        }
+                        Outcome::Accept => {
+                            map.remove(&tag);
+                            drop(map);
+                            let mut acc = method_accept(&req);
+                            finalize_method_response(&mut acc, &req.authenticator);
+                            let _ = sock.send_to(&acc.encode(), peer);
+                            let d = done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                            if d >= clients {
+                                stop.store(true, AtomicOrdering::Relaxed);
+                            }
+                        }
+                        Outcome::Reject => {
+                            map.remove(&tag);
+                            drop(map);
+                            send_method_reject(&sock, peer, &req);
+                        }
+                    }
                 }
-                let accepted = match method {
-                    EapMethod::Gtc => {
-                        eap_type == EAP_GTC && payload == b"secret"
-                    }
-                    EapMethod::Tls => {
-                        if eap_type != EAP_TLS || payload.is_empty() {
-                            false
-                        } else {
-                            let conn = tls.get_or_insert_with(|| {
-                                ServerConnection::new(server_cfg.clone()).unwrap()
-                            });
-                            let out = match pump_tls(conn, &payload[1..]) {
-                                Ok(o) => o,
-                                Err(_) => continue,
-                            };
-                            if conn.handshaking() {
-                                if !out.is_empty() {
-                                    let mut data = vec![0u8];
-                                    data.extend_from_slice(&out);
-                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TLS), &data);
-                                    send_method_challenge(&srv, peer, &req, &ch);
-                                }
-                                continue;
-                            }
-                            true
-                        }
-                    }
-                    EapMethod::TtlsPap => {
-                        if eap_type != EAP_TTLS || payload.is_empty() {
-                            false
-                        } else {
-                            let conn = tls.get_or_insert_with(|| {
-                                ServerConnection::new(server_cfg.clone()).unwrap()
-                            });
-                            let out = match pump_tls(conn, &payload[1..]) {
-                                Ok(o) => o,
-                                Err(_) => continue,
-                            };
-                            if conn.handshaking() {
-                                if !out.is_empty() {
-                                    let mut data = vec![0u8];
-                                    data.extend_from_slice(&out);
-                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
-                                    send_method_challenge(&srv, peer, &req, &ch);
-                                }
-                                continue;
-                            }
-                            let app = conn.read_app();
-                            let avps = parse_avps(&app);
-                            let user = avps.iter().find(|(c, _)| *c == 1).map(|(_, v)| v.as_slice());
-                            let pass = avps.iter().find(|(c, _)| *c == 2).map(|(_, v)| v.as_slice());
-                            user == Some(b"walter") && pass == Some(b"secret")
-                        }
-                    }
-                    EapMethod::TtlsGtc => {
-                        if eap_type != EAP_TTLS || payload.is_empty() {
-                            false
-                        } else {
-                            let conn = tls.get_or_insert_with(|| {
-                                ServerConnection::new(server_cfg.clone()).unwrap()
-                            });
-                            let out = match pump_tls(conn, &payload[1..]) {
-                                Ok(o) => o,
-                                Err(_) => continue,
-                            };
-                            if conn.handshaking() {
-                                if !out.is_empty() {
-                                    let mut data = vec![0u8];
-                                    data.extend_from_slice(&out);
-                                    let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
-                                    send_method_challenge(&srv, peer, &req, &ch);
-                                }
-                                continue;
-                            }
-                            let app = conn.read_app();
-                            let avps = parse_avps(&app);
-                            let inner = avps
-                                .iter()
-                                .find(|(c, _)| *c == 79)
-                                .map(|(_, v)| v.clone());
-                            match inner {
-                                Some(inner_eap) if inner_eap.len() >= 5 && inner_eap[0] == 2 => {
-                                    if inner_eap[4] == 1 {
-                                        let req_eap = eap_packet(
-                                            1,
-                                            inner_eap[1].wrapping_add(1),
-                                            Some(EAP_GTC),
-                                            b"Password:",
-                                        );
-                                        let avp_bytes = avp(79, &req_eap);
-                                        let sent = match conn.send_app(&avp_bytes) {
-                                            Ok(o) => o,
-                                            Err(_) => continue,
-                                        };
-                                        let mut tls_out = out;
-                                        tls_out.extend_from_slice(&sent);
-                                        let mut data = vec![0u8];
-                                        data.extend_from_slice(&tls_out);
-                                        let ch = eap_packet(1, eap_id.wrapping_add(1), Some(EAP_TTLS), &data);
-                                        send_method_challenge(&srv, peer, &req, &ch);
-                                        continue;
-                                    }
-                                    inner_eap[4] == EAP_GTC && &inner_eap[5..] == b"secret"
-                                }
-                                _ => false,
-                            }
-                        }
-                    }
-                };
-                if accepted {
-                    let mut acc = method_accept(&req);
-                    finalize_method_response(&mut acc, &req.authenticator);
-                    let _ = srv.send_to(&acc.encode(), peer);
+            }));
+        }
+        let h = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !stop.load(AtomicOrdering::Relaxed) {
+                if std::time::Instant::now() >= deadline {
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for j in readers {
+                let _ = j.join();
             }
         });
         (h, addr)
@@ -1219,6 +1325,10 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     impl StdioHarness {
         fn spawn(harness: &std::path::Path, port: u16, certs: &TestCerts) -> Self {
+            Self::spawn_with_tag(harness, port, certs, 1)
+        }
+
+        fn spawn_with_tag(harness: &std::path::Path, port: u16, certs: &TestCerts, tag: u8) -> Self {
             let mut child = Command::new(harness)
                 .args([
                     "--stdio",
@@ -1227,6 +1337,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                     &certs.cli_key.to_string_lossy(),
                     &certs.ca.to_string_lossy(),
                     "15000",
+                    &tag.to_string(),
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1944,5 +2055,492 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         assert_eq!(pm["pmk"], pmk.iter().map(|b| format!("{b:02x}")).collect::<String>());
         assert!(pm["pmkid"].as_str().is_some_and(|s| s.len() == 32), "{v}");
         assert_eq!(pm["akmp"], crate::ft_keys::WPA_KEY_MGMT_IEEE8021X);
+    }
+
+
+    #[tokio::test]
+    async fn push_offline_queue_ack_and_reconnect_redelivery() {
+        const CN: &str = "ap-push-reliability";
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "fleet".into() },
+            serde_json::json!({}),
+            None,
+        );
+        // Push while the agent is offline: queued until a connection arrives.
+        crate::agent_bus::push_to_agents(&store, "/v1/agent/authorize", b"{\"n\":1}");
+
+        let (client, server) = connect_pair().await;
+        let srv = tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        let first = read_from(&mut c).await;
+        let id1 = match &first {
+            AgentBusMessage::Push { id, path, body } => {
+                assert_eq!(path, "/v1/agent/authorize");
+                assert_eq!(body, b"{\"n\":1}");
+                *id
+            }
+            other => panic!("expected queued push, got {other:?}"),
+        };
+        // Drop the connection without acknowledging: reconnect must resend.
+        drop(c);
+        let _ = srv.await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (client, server) = connect_pair().await;
+        let _srv2 = tokio::spawn(serve_session(server, store.clone(), CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        let again = read_from(&mut c).await;
+        match again {
+            AgentBusMessage::Push { id, path, body } => {
+                assert_eq!(id, id1, "redelivered with the same id");
+                assert_eq!(path, "/v1/agent/authorize");
+                assert_eq!(body, b"{\"n\":1}");
+            }
+            other => panic!("expected redelivered push, got {other:?}"),
+        }
+        write_to(
+            &mut c,
+            &AgentBusMessage::Response { id: id1, status: "200 OK".into(), body: Vec::new() },
+        )
+        .await;
+        // A second online push rejected with 404 must also be cleared.
+        crate::agent_bus::push_to_agents(&store, "/v1/agent/blacklist", b"{\"n\":2}");
+        let second = read_from(&mut c).await;
+        let id2 = match second {
+            AgentBusMessage::Push { id, path, .. } => {
+                assert_eq!(path, "/v1/agent/blacklist");
+                id
+            }
+            other => panic!("expected online push, got {other:?}"),
+        };
+        write_to(
+            &mut c,
+            &AgentBusMessage::Response { id: id2, status: "404 Not Found".into(), body: Vec::new() },
+        )
+        .await;
+        write_to(&mut c, &AgentBusMessage::BusPing).await;
+        assert_eq!(read_from(&mut c).await, AgentBusMessage::BusPong);
+        drop(c);
+
+        // Reconnect again: both acknowledged pushes must be gone.
+        let (client, server) = connect_pair().await;
+        let _srv3 = tokio::spawn(serve_session(server, store, CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+        write_to(&mut c, &AgentBusMessage::BusPing).await;
+        assert_eq!(read_from(&mut c).await, AgentBusMessage::BusPong, "no stale push after ack");
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_remaining_agent_routes_over_bus() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let mac = "02:00:00:00:00:55";
+        let bssid = [0x02u8, 0, 0, 0, 0, 0x20];
+        store.set_local(
+            crate::StateKey::UserField { client: "ha".into(), field: "controllers".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "pair".into() },
+            serde_json::json!(["controller0", "controller1"]),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"area": "lobby"}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"w2v5": crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5", "ssid": "rt",
+                "encryption": "psk2", "key": "hunter2", "ft": true,
+                "controller_keyed": true, "vlan": 5,
+            }),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        // Binding / HA owner selection.
+        let body = serde_json::json!({
+            "mac": mac, "ap_ip": "10.0.0.5", "ipv4": "10.0.100.5",
+        }).to_string();
+        let (st, resp) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/binding", &body).await;
+        assert_eq!(st, "200 OK");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["mac"], mac, "{v}");
+        assert!(v["owner"].as_str().is_some(), "{v}");
+        let ips = store.get(
+            &crate::StateKey::UserField { client: mac.into(), field: "ipv4".into() },
+            crate::now_ms(),
+        ).expect("bound ipv4 recorded");
+        assert!(ips.as_array().unwrap().iter().any(|v| v == "10.0.100.5"), "{ips}");
+        // BSS inventory and beacon reports.
+        let inv = serde_json::json!([{
+            "ifname": "w5", "bssid": "02:00:00:00:20:01", "ssid": "rt",
+            "op_class": 115, "channel": 36,
+        }]).to_string();
+        let (st, resp) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/bss-inventory", &inv).await;
+        assert_eq!(st, "200 OK");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&resp).unwrap()["bss"], 1);
+        let beacon = serde_json::json!({
+            "ifname": "w5", "client": mac,
+            "reports": [{"bssid": "02:00:00:00:20:01", "rcpi": 70}],
+        }).to_string();
+        let (st, resp) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/beacon-report", &beacon).await;
+        assert_eq!(st, "200 OK");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&resp).unwrap()["obs"], 1);
+        // Ops report and AP info.
+        let ops = serde_json::json!({
+            "link": {"iface": "eth0", "carrier": true, "speed_mbps": 1000, "mtu": 1500},
+            "mtu_path": 1500, "mtu_expected": 9000,
+            "probes": [{"vlan": 5, "probe": "dhcp", "ok": true, "offered_ip": "10.0.0.5"}],
+        }).to_string();
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/ops", &ops).await;
+        assert_eq!(st, "200 OK");
+        assert_eq!(store.get(
+            &crate::StateKey::UserField { client: "ap:ap1".into(), field: "mtu_probe".into() },
+            crate::now_ms(),
+        ).unwrap()["degraded"], true);
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/ap-info", r#"{"radios":[]}"#).await;
+        assert_eq!(st, "200 OK");
+        assert!(store.get(
+            &crate::StateKey::UserField { client: "ap:ap1".into(), field: "ap_info".into() },
+            crate::now_ms(),
+        ).is_some());
+        // BFD state.
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/bfd", r#"{"peer":"10.0.0.5","up":true}"#).await;
+        assert_eq!(st, "200 OK");
+        assert_eq!(store.get(
+            &crate::StateKey::UserField { client: "ap:ap1".into(), field: "bfd:controller0".into() },
+            crate::now_ms(),
+        ), Some(serde_json::json!(true)));
+        // Target-BSS TK and XXKey reports.
+        let tk = serde_json::json!({
+            "mac": mac, "iface": "w2v5", "tk": "ab".repeat(16),
+            "suite": "gcmp", "aa": crate::splitmac::mac_str(&bssid), "ft": true,
+        }).to_string();
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/tk", &tk).await;
+        assert_eq!(st, "200 OK");
+        assert_eq!(crate::splitmac::lookup_tk(&store, mac, crate::now_ms()).unwrap().aa, bssid);
+        let xx = serde_json::json!({
+            "mac": mac, "iface": "w2v5", "xxkey": "55".repeat(32),
+        }).to_string();
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/xxkey", &xx).await;
+        assert_eq!(st, "200 OK");
+        // Disconnect report.
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/disconnect",
+                                          &serde_json::json!({"mac":mac,"reason":3,"iface":"w2v5"}).to_string()).await;
+        assert_eq!(st, "200 OK");
+        assert!(store.get(
+            &crate::StateKey::UserField { client: mac.into(), field: "last_disconnect".into() },
+            crate::now_ms(),
+        ).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_offline_push_delivered_on_connect() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({}),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        // Queue before any agent connection exists.
+        crate::agent_bus::push_to_agents(&store, "/v1/agent/blacklist", br#"{"mac":"02:00:00:00:00:99","banned":true}"#);
+        let mut h = StdioHarness::spawn_push_wait(&harness, addr.port(), &certs);
+        let mut got_push = false;
+        for _ in 0..3 {
+            let line = h.read_line();
+            if line.starts_with("PUSH /v1/agent/blacklist ") {
+                assert!(line.contains(r#""banned":true"#), "{line}");
+                got_push = true;
+                break;
+            }
+        }
+        assert!(got_push, "queued offline push was not delivered on connect");
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_mdns_local_breakout_policy_pipeline() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let dev_s = "aa:bb:cc:dd:ee:ff";
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({
+                "area": "lobby",
+                "mdns_whitelist_active": true,
+                "mdns_device_macs": [dev_s],
+                "mdns_devices": [{"mac": dev_s, "services": ["_ipp._tcp"]}],
+            }),
+            None,
+        );
+        let addr = start_bus_server(store, &certs).await;
+        let harness_path = harness.clone();
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let port = addr.port().to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&harness_path)
+                .args(["--mdns-policy", &port, &cert, &key, &ca, "5000"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "mdns policy harness failed: {stdout} {}",
+                String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("MDNS_POLICY OK"), "{stdout}");
+    }
+
+
+    #[test]
+    fn c_agent_bus_e2e_dual_controller_storm() {
+      let rt = tokio::runtime::Builder::new_multi_thread()
+          .worker_threads(8)
+          .max_blocking_threads(4096)
+          .enable_all()
+          .build()
+          .unwrap();
+      rt.block_on(async {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        const CLIENTS: usize = 768;
+        const ROUNDS: usize = 6;
+        let certs = make_certs();
+        let store0 = Arc::new(StateStore::new("controller0"));
+        let store1 = Arc::new(StateStore::new("controller1"));
+        setup_eap_store_radios(&store0);
+        setup_eap_store_radios(&store1);
+        let addr0 = start_bus_server(store0.clone(), &certs).await;
+        let addr1 = start_bus_server(store1.clone(), &certs).await;
+        let (mock, mock_addr, _peak, stop) =
+            crate::eap_relay::eap_relay_tests::spawn_concurrent_radius(CLIENTS * 2, ROUNDS, 500);
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(b"relay-test-secret".to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let h0 = run_harness_storm_tag(&harness, addr0.port(), &certs, CLIENTS, ROUNDS, 15_000, 0);
+        let h1 = run_harness_storm_tag(&harness, addr1.port(), &certs, CLIENTS, ROUNDS, 15_000, 1);
+        let ((st0, out0, err0), (st1, out1, err1)) = tokio::join!(h0, h1);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.join().unwrap();
+        assert!(st0.success(), "controller0 storm failed: {st0:?} {err0}");
+        assert!(st1.success(), "controller1 storm failed: {st1:?} {err1}");
+        let limit = if cfg!(debug_assertions) { 5000 } else { 1000 };
+        for (name, out, tag) in [("controller0", &out0, 0u8), ("controller1", &out1, 1u8)] {
+            let done = out.lines().find_map(|l| l.strip_prefix("DONE ")).expect("DONE line");
+            assert!(done.contains(&format!("completed={CLIENTS}")), "{name}: {done}");
+            let ms: u64 = done.split("elapsed_ms=").nth(1).unwrap().trim().parse().unwrap();
+            assert!(ms < limit, "{name} storm took {ms} ms; target < {limit} ms ({done})");
+            let _ = tag;
+        }
+        // Both controllers captured PMKs for their own client sets.
+        for (store, tag) in [(store0, 0u8), (store1, 1u8)] {
+            for i in 0..CLIENTS {
+                let mac = format!("02:02:bb:{tag:02x}:{:02x}:{:02x}",
+                                  (i >> 8) & 0xff, i & 0xff);
+                assert!(store.get(
+                    &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                    crate::now_ms(),
+                ).is_some(), "missing PMK on controller{tag} for client {i}");
+            }
+        }
+        crate::eap_relay::test_reset();
+      });
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn sae_ppsk_concurrent_auth_storm() {
+        let _g = crate::eap_relay::test_lock();
+        const CLIENTS: usize = 32;
+        let store = Arc::new(StateStore::new("controller0"));
+        let ap = [0x02u8, 0, 0, 0, 0, 0x82];
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "keyed_bss".into() },
+            serde_json::json!({"phy0-ap0": crate::splitmac::mac_str(&ap)}),
+            None,
+        );
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "phy0-ap0",
+                "ssid": "ppsk-sae", "encryption": "wpa3-sae", "key": "fallback-pass",
+                "controller_keyed": true,
+                "private_psks": [{"name": "alice", "key": "alice-pass"}],
+            }),
+            None,
+        );
+        let mut tasks = Vec::new();
+        for i in 0..CLIENTS {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                let client = [0x02u8, 0, 0, 0, (i >> 8) as u8, i as u8];
+                let mac = crate::splitmac::mac_str(&client);
+                let mut c = crate::sae::TestSaeClient::new(ap, client, "ppsk-sae", b"alice-pass", true);
+                let body = |frame: &[u8]| {
+                    let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+                    serde_json::json!({"mac": mac, "iface": "phy0-ap0", "frame": hex}).to_string()
+                };
+                let resp = crate::api::route(
+                    &store, "POST", "/v1/agent/auth", body(&c.commit_frame()).as_bytes(),
+                    false, Some("ap1"), None,
+                ).await;
+                let text = String::from_utf8_lossy(&resp);
+                assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+                let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+                let f1: Vec<u8> = (0..v["frame"].as_str().unwrap().len() / 2)
+                    .map(|j| u8::from_str_radix(&v["frame"].as_str().unwrap()[j*2..j*2+2], 16).unwrap())
+                    .collect();
+                c.absorb_server_commit(&f1).unwrap();
+                let resp = crate::api::route(
+                    &store, "POST", "/v1/agent/auth", body(&c.confirm_frame(1)).as_bytes(),
+                    false, Some("ap1"), None,
+                ).await;
+                let text = String::from_utf8_lossy(&resp);
+                assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+                let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+                let f2: Vec<u8> = (0..v["frame"].as_str().unwrap().len() / 2)
+                    .map(|j| u8::from_str_radix(&v["frame"].as_str().unwrap()[j*2..j*2+2], 16).unwrap())
+                    .collect();
+                assert!(c.verify_server_confirm(&f2, 1), "client {i} SAE confirm");
+                assert!(store.get(
+                    &crate::StateKey::Pmk { client: mac, pmkid: "ppsk-sae".into() },
+                    crate::now_ms(),
+                ).is_some(), "client {i} PMK missing");
+            }));
+        }
+        let start = std::time::Instant::now();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let elapsed = start.elapsed();
+        eprintln!("SAE_PPSK_STORM {CLIENTS} clients in {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 5 }),
+                "SAE/PPSK storm took {elapsed:?}");
+    }
+
+
+    async fn run_real_eap_method_storm(method: EapMethod, clients: usize) {
+        let _g = crate::eap_relay::test_lock();
+        crate::eap_relay::test_reset();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        setup_eap_store(&store);
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mock, mock_addr) =
+            spawn_method_radius_multi(&certs, method, clients, stop.clone());
+        crate::eap_relay::init(crate::eap_relay::EapRelayConfig {
+            upstream: mock_addr,
+            acct_upstream: mock_addr,
+            secret: Arc::new(METHOD_SECRET.to_vec()),
+            nas_identifier: "test-nas".into(),
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let mut tasks = Vec::new();
+        for tag in 1..=clients as u8 {
+            let harness = harness.clone();
+            let certs_c = certs.clone();
+            let port = addr.port();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let mut h = StdioHarness::spawn_with_tag(&harness, port, &certs_c, tag);
+                let res = drive_eap_method(&mut h, &certs_c, method);
+                drop(h);
+                (tag, res)
+            }));
+        }
+        let start = std::time::Instant::now();
+        for t in tasks {
+            let (tag, (success, m1)) = t.await.unwrap();
+            assert!(success, "{method:?} client {tag} did not complete");
+            assert!(m1, "{method:?} client {tag}: missing M1 after Accept");
+        }
+        let elapsed = start.elapsed();
+        stop.store(true, AtomicOrdering::Relaxed);
+        mock.join().unwrap();
+        for tag in 1..=clients as u8 {
+            let mac = format!("02:aa:bb:00:00:{tag:02x}");
+            assert!(store.get(
+                &crate::StateKey::Pmk { client: mac, pmkid: "wifictl-eap".into() },
+                crate::now_ms(),
+            ).is_some(), "{method:?} client {tag}: PMK not captured");
+        }
+        let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 20 } else { 5 });
+        assert!(elapsed < limit, "{method:?} {clients}-client storm took {elapsed:?}");
+        crate::eap_relay::test_reset();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_tls_storm() {
+        run_real_eap_method_storm(EapMethod::Tls, 8).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_ttls_gtc_storm() {
+        run_real_eap_method_storm(EapMethod::TtlsGtc, 8).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_eap_gtc_storm() {
+        run_real_eap_method_storm(EapMethod::Gtc, 8).await;
     }
 }

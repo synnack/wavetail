@@ -1140,3 +1140,103 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
             "fleet-scale unknown-client lookup took {:?}, want <5ms", elapsed);
     assert!(resp["pmksa"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_okc_and_keyed_ft_pmksa_distribution_storm() {
+    let _eap_lock = crate::eap_relay::test_lock();
+    let now = crate::now_ms();
+    let pmk = [0x44u8; 32];
+    let xxkey = [0x77u8; 32];
+    // OKC: 256 concurrent clients distributing PMKSA to neighbor AP2.
+    {
+        let store = StateStore::new("okc-storm");
+        set_profile(&store, AP1, "wpa2", "", false, true, false);
+        set_profile(&store, AP2, "wpa2", "", false, true, false);
+        place_aps(&store);
+        for (ap, bssid) in [(AP1, &BSSID1), (AP2, &BSSID2)] {
+            let body = json!([{ "ifname": IFACE, "mac": mac_str(bssid) }]);
+            call(&store, ap, "POST", "/v1/agent/bss", &body).await;
+        }
+        const N: usize = 256;
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let store = &store;
+                let pmk = &pmk;
+                scope.spawn(move || {
+                    for i in (t..N).step_by(8) {
+                        let mac = format!("02:00:00:00:{:02x}:{:02x}", (i >> 8) as u8, i as u8);
+                        store.set_local(
+                            StateKey::Pmk { client: mac.clone(), pmkid: SSID.into() },
+                            json!({"pmk": hex(pmk), "msk": ""}),
+                            None,
+                        );
+                        store.set_local(
+                            StateKey::UserField { client: mac.clone(), field: "ap".into() },
+                            json!(AP1),
+                            None,
+                        );
+                        store.set_local(
+                            StateKey::UserField { client: mac.clone(), field: "iface".into() },
+                            json!(IFACE),
+                            None,
+                        );
+                        crate::okc::on_pmk_available(store, &mac, now);
+                    }
+                });
+            }
+        });
+        for i in 0..N {
+            let mac = format!("02:00:00:00:{:02x}:{:02x}", (i >> 8) as u8, i as u8);
+            let pm = crate::okc::pmksa_for_target(&store, AP2, IFACE, &mac, now)
+                .unwrap_or_else(|| panic!("missing OKC PMKSA for {mac}"));
+            assert_eq!(pm["pmk"], hex(&pmk), "{pm}");
+            assert_eq!(pm["iface"], IFACE, "{pm}");
+        }
+    }
+    // Keyed FT: 128 concurrent clients preload XXKey PMKSA on neighbor AP2.
+    {
+        let store = StateStore::new("ft-storm");
+        set_profile(&store, AP1, "wpa2", "", true, true, true);
+        set_profile(&store, AP2, "wpa2", "", true, true, true);
+        place_aps(&store);
+        for (ap, bssid) in [(AP1, &BSSID1), (AP2, &BSSID2)] {
+            let body = json!([{ "ifname": IFACE, "mac": mac_str(bssid) }]);
+            call(&store, ap, "POST", "/v1/agent/bss", &body).await;
+            call(&store, ap, "POST", "/v1/agent/keyed", &body).await;
+        }
+        const N: usize = 128;
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let store = &store;
+                let xxkey = &xxkey;
+                scope.spawn(move || {
+                    for i in (t..N).step_by(8) {
+                        let mac = format!("02:01:00:00:{:02x}:{:02x}", (i >> 8) as u8, i as u8);
+                        store.set_local(
+                            StateKey::UserField { client: mac.clone(), field: "ap".into() },
+                            json!(AP1),
+                            None,
+                        );
+                        store.set_local(
+                            StateKey::UserField { client: mac.clone(), field: "iface".into() },
+                            json!(IFACE),
+                            None,
+                        );
+                        store.set_local(
+                            StateKey::UserField { client: mac.clone(), field: "ft_xxkey".into() },
+                            json!({"ssid": SSID, "xxkey": hex(xxkey), "ap": AP1, "iface": IFACE}),
+                            None,
+                        );
+                        crate::okc::update_keyed_pmksa(store, &mac, now);
+                    }
+                });
+            }
+        });
+        for i in 0..N {
+            let mac = format!("02:01:00:00:{:02x}:{:02x}", (i >> 8) as u8, i as u8);
+            let pm = crate::okc::pmksa_for_target(&store, AP2, IFACE, &mac, now)
+                .unwrap_or_else(|| panic!("missing FT PMKSA for {mac}"));
+            assert_eq!(pm["pmk"], hex(&xxkey), "{pm}");
+        }
+    }
+}
