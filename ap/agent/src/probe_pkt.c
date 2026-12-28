@@ -1,6 +1,11 @@
 #include "probe_pkt.h"
 #include <string.h>
 
+#define PROBE_MAC_LOCAL_UNICAST 0x02
+#define PROBE_MAC_PREFIX_1 0x57
+#define PROBE_AP_TAG_FNV_OFFSET 2166136261u
+#define PROBE_AP_TAG_FNV_PRIME 16777619u
+
 long probe_elapsed_ms(const struct timespec *start, const struct timespec *now)
 {
 	long ms = (now->tv_sec - start->tv_sec) * 1000L +
@@ -20,6 +25,26 @@ enum {
 	DHCP_CLIENT_PORT = 68,
 	BPF_ACCEPT_SNAPLEN = 0xffff,
 };
+
+uint16_t probe_ap_tag(const uint8_t hw[6])
+{
+	uint32_t hash = PROBE_AP_TAG_FNV_OFFSET;
+	for (int i = 0; i < 6; i++) {
+		hash ^= hw[i];
+		hash *= PROBE_AP_TAG_FNV_PRIME;
+	}
+	return (uint16_t)((hash >> 16) ^ hash);
+}
+
+void probe_build_client_mac(uint8_t mac[6], uint16_t ap_tag, uint16_t vlan)
+{
+	mac[0] = PROBE_MAC_LOCAL_UNICAST;
+	mac[1] = PROBE_MAC_PREFIX_1;
+	mac[2] = (uint8_t)(ap_tag >> 8);
+	mac[3] = (uint8_t)ap_tag;
+	mac[4] = (uint8_t)(vlan >> 8);
+	mac[5] = (uint8_t)vlan;
+}
 
 int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap)
 {

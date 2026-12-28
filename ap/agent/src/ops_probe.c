@@ -86,6 +86,19 @@ static int iface_index(const char *iface)
 	return idx;
 }
 
+static int iface_hwaddr(const char *iface, uint8_t hw[6])
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) return 0;
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
+	int ok = ioctl(fd, SIOCGIFHWADDR, &ifr) == 0;
+	if (ok) memcpy(hw, ifr.ifr_hwaddr.sa_data, 6);
+	close(fd);
+	return ok;
+}
+
 static void attach_udp_bpf(int fd)
 {
 	struct sock_filter code[16];
@@ -114,7 +127,10 @@ static int dhcp_probe_iface(const char *iface, int vlan, uint8_t offered[4],
 		close(fd);
 		return 0;
 	}
-	uint8_t mac[6] = { 0x02, 0x57, 0x49, 0x46, (uint8_t)(vlan >> 8), (uint8_t)vlan };
+	uint8_t hw[6];
+	if (!iface_hwaddr(iface, hw)) { close(fd); return 0; }
+	uint8_t mac[6];
+	probe_build_client_mac(mac, probe_ap_tag(hw), (uint16_t)vlan);
 	uint32_t xid = (uint32_t)time(NULL) ^ ((uint32_t)vlan << 16) ^ (uint32_t)getpid();
 	uint8_t frame[400];
 	int flen = probe_build_dhcp_discover(frame, sizeof(frame), mac, xid);

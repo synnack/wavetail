@@ -33,4 +33,10 @@ long probe_elapsed_ms(const struct timespec *start, const struct timespec *now);
 /* Build the kernel filter for DHCPv4 server replies (IPv4 UDP dport 68). */
 int probe_build_dhcp_reply_bpf(struct sock_filter *out, size_t cap);
 
+/* Per-AP identity tag derived from the interface MAC. */
+uint16_t probe_ap_tag(const uint8_t hw[6]);
+
+/* Locally administered probe client MAC unique per AP and VLAN. */
+void probe_build_client_mac(uint8_t mac[6], uint16_t ap_tag, uint16_t vlan);
+
 #endif

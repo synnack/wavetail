@@ -119,6 +119,22 @@ int main(void)
 	struct timespec t_b = { .tv_sec = 2, .tv_nsec = 250000000 };
 	assert(probe_elapsed_ms(&t_a, &t_b) == 750);
 	assert(probe_elapsed_ms(&t_b, &t_a) == 0);
+
+	/* Probe MACs must be locally administered, unicast, VLAN-scoped and
+	 * distinct per AP so multiple APs do not collide on the L2 segment. */
+	uint8_t hw_a[6] = { 0x6c, 0x63, 0xf8, 0x51, 0xd9, 0x51 };
+	uint8_t hw_b[6] = { 0x80, 0xaf, 0xca, 0xe4, 0x19, 0xd9 };
+	uint16_t tag_a = probe_ap_tag(hw_a);
+	uint16_t tag_b = probe_ap_tag(hw_b);
+	assert(tag_a != tag_b);
+	uint8_t mac_a[6], mac_b[6], mac_vlan[6];
+	probe_build_client_mac(mac_a, tag_a, 5);
+	probe_build_client_mac(mac_b, tag_b, 5);
+	probe_build_client_mac(mac_vlan, tag_a, 0x0102);
+	assert((mac_a[0] & 1) == 0 && (mac_a[0] & 2) == 2);
+	assert(memcmp(mac_a, mac_b, 6) != 0);
+	assert(mac_a[4] == 0 && mac_a[5] == 5);
+	assert(mac_vlan[4] == 1 && mac_vlan[5] == 2);
 	printf("probe packet tests OK\n");
 	return 0;
 }
