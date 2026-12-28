@@ -3776,6 +3776,18 @@ ap "a1" {
         assert_eq!(row.rs_delay_ms, Some(20));
         assert_eq!(row.ra_delay_ms, None);
         assert!(!row.trouble.iter().any(|t| t == "rs_timeout"));
+        let mut bad_ra = event(5040, true, false);
+        let hex = bad_ra["frame"].as_str().unwrap().to_string();
+        let mut bytes: Vec<u8> = hex.as_bytes().chunks_exact(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+        bytes[54 + 2] ^= 1;
+        bad_ra["frame"] = serde_json::Value::String(
+            bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        );
+        route(&store, "POST", "/v1/agent/fingerprint",
+            serde_json::json!([bad_ra]).to_string().as_bytes(), false, Some("ap1"), None).await;
+        assert_eq!(crate::users::build_users(&store, now_ms())[0].ra_delay_ms, None);
         let batch = serde_json::json!([event(5050, true, false), event(5100, true, false)]).to_string();
         route(&store, "POST", "/v1/agent/fingerprint", batch.as_bytes(), false, Some("ap1"), None).await;
         let row = &crate::users::build_users(&store, now_ms())[0];
