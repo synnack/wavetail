@@ -1756,3 +1756,27 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     assert!(ap_tmpl.contains("bus_port = 7446"),
             "AP agent config must point at the controller agent bus port");
 }
+
+#[test]
+fn controller_deploys_restart_serially_with_a_gap() {
+    let site = include_str!("../../ansible/site.yml");
+    let ctrl_end = site.find("- name: AP configuration").unwrap_or(site.len());
+    let ctrl_play = &site[..ctrl_end];
+    assert!(ctrl_play.contains("hosts: controllers") &&
+            ctrl_play.contains("serial: 1") &&
+            ctrl_play.contains("any_errors_fatal: true"),
+            "controller play must deploy one controller at a time");
+    let handlers = include_str!("../../ansible/roles/wifictl/handlers/main.yml");
+    let start = handlers.find("- name: Restart wifictl-controller").expect("controller restart handler");
+    let end = handlers[start + 1..]
+        .find("\n- name:")
+        .map(|o| start + 1 + o)
+        .unwrap_or(handlers.len());
+    let body = &handlers[start..end];
+    assert!(body.contains("throttle: 1"),
+            "controller restart handler must serialize across hosts");
+    assert!(body.contains("systemctl restart wifictl-controller") &&
+            body.contains("sleep 35") &&
+            body.contains("groups['controllers'] | length"),
+            "controller restarts must wait at least 35 seconds between controllers");
+}
