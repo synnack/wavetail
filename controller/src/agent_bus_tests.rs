@@ -498,9 +498,16 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         (addr, handles)
     }
 
-    async fn run_harness_single(harness: &std::path::Path, port: u16, certs: &TestCerts,
-                                path: &str, body: &str) -> (String, String) {
+    async fn run_harness_request(
+        harness: &std::path::Path,
+        method: &str,
+        port: u16,
+        certs: &TestCerts,
+        path: &str,
+        body: &str,
+    ) -> (String, String) {
         let harness = harness.to_path_buf();
+        let method = method.to_string();
         let cert = certs.cli_crt.to_string_lossy().to_string();
         let key = certs.cli_key.to_string_lossy().to_string();
         let ca = certs.ca.to_string_lossy().to_string();
@@ -508,7 +515,8 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let body = body.to_string();
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new(harness)
-                .args([&port.to_string(), &cert, &key, &ca, &path, &body, "5000"])
+                .args(["--request", &method, &port.to_string(), &cert, &key, &ca,
+                       &path, &body, "5000"])
                 .output()
                 .unwrap()
         }).await.unwrap();
@@ -521,6 +529,11 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let body = text.lines().find_map(|l| l.strip_prefix("BODY "))
             .unwrap_or("").to_string();
         (status, body)
+    }
+
+    async fn run_harness_single(harness: &std::path::Path, port: u16, certs: &TestCerts,
+                                path: &str, body: &str) -> (String, String) {
+        run_harness_request(harness, "POST", port, certs, path, body).await
     }
 
     async fn run_harness_storm(harness: &std::path::Path, port: u16, certs: &TestCerts,
@@ -1758,5 +1771,178 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         crate::agent_bus::push_to_agents(&store0, "/v1/agent/authorize", b"{\"controller\":0}");
         let line0 = h.read_line();
         assert!(line0.contains("\"controller\":0"), "controller0 push after reconnect: {line0}");
+    }
+
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_desired_mdns_policy_and_local_breakout_fingerprint() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let mac = [0x02u8, 0, 0, 0, 0, 0x55];
+        let mac_s = crate::splitmac::mac_str(&mac);
+        let dev_s = "02:00:00:00:00:99";
+        let dev_mac = crate::ha::parse_mac(dev_s).unwrap();
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({
+                "area": "lobby",
+                "mdns_whitelist_active": true,
+                "mdns_device_macs": [dev_s],
+                "mdns_devices": [{"mac": dev_s, "services": ["_ipp._tcp"]}],
+            }),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        // Association through the real C agent bus records the AP clock.
+        let assoc = serde_json::json!({
+            "mac": mac_s, "vlan": 100, "new_assoc": true,
+            "assoc_mono_ms": 5000, "sent_mono_ms": 5300,
+        }).to_string();
+        let (st, _) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                          "/v1/agent/client", &assoc).await;
+        assert_eq!(st, "200 OK");
+        // Local-breakout observations delivered by the agent's fingerprint
+        // batching path over the bus.
+        let ll = crate::proxy_integration_tests::client_ll(1);
+        let rs = crate::proxy_integration_tests::rs_frame(mac, ll);
+        let rs_hex: String = rs.iter().map(|b| format!("{b:02x}")).collect();
+        let batch = serde_json::json!([
+            {"type":"rs","vlan":100,"observed_mono_ms":5050,"frame":rs_hex}
+        ]).to_string();
+        let (st, body) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/fingerprint", &batch).await;
+        assert_eq!(st, "200 OK");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["accepted"], 1, "{v}");
+        let rows = crate::users::build_users(&store, crate::now_ms());
+        assert_eq!(rows[0].rs_delay_ms, Some(50), "local breakout RS timing recorded");
+        // mDNS local-breakout frame observation feeds the controller mDNS table
+        // and device fingerprint.
+        let ipp = crate::proxy_integration_tests::mdns_dns_frame(
+            dev_mac, "_ipp._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"),
+        );
+        let ipp_hex: String = ipp.iter().map(|b| format!("{b:02x}")).collect();
+        let mdns_batch = serde_json::json!([
+            {"type":"mdns","vlan":100,"frame":ipp_hex}
+        ]).to_string();
+        let (st, body) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/fingerprint", &mdns_batch).await;
+        assert_eq!(st, "200 OK");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["accepted"], 1, "{v}");
+        let fp = store.get(
+            &crate::StateKey::UserField { client: dev_s.into(), field: "mdns_fingerprint".into() },
+            crate::now_ms(),
+        ).expect("mDNS device fingerprint recorded");
+        assert!(fp["services"].as_array().unwrap().iter().any(|s| s == "_ipp._tcp"), "{fp}");
+        let snap = crate::mdns::snapshot_json(&store, crate::now_ms());
+        assert_eq!(snap["devices"][0]["services"][0]["service"], "_ipp._tcp", "{snap}");
+        // Desired-state response over the real C agent bus carries the
+        // effective mDNS local-breakout whitelist and queued client action.
+        crate::users::queue_client_action(&store, &mac_s, "reauth", "test", crate::now_ms()).unwrap();
+        let (st, body) = run_harness_request(&harness, "GET", addr.port(), &certs,
+                                             "/v1/agent/desired", "").await;
+        assert_eq!(st, "200 OK");
+        let desired: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(desired["mdns_whitelist_active"], true, "{desired}");
+        assert_eq!(desired["mdns_devices"][0]["mac"], dev_s, "{desired}");
+        assert_eq!(desired["mdns_devices"][0]["services"], serde_json::json!(["_ipp._tcp"]));
+        assert_eq!(desired["client_actions"][0]["action"], "reauth", "{desired}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_blacklist_and_client_action_pushes() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({}),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let mut h = StdioHarness::spawn_push_wait(&harness, addr.port(), &certs);
+        assert_eq!(h.read_line(), "READY");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::agent_bus::agent_by_cn_for("controller0", "ap1").is_none() {
+            assert!(std::time::Instant::now() < deadline, "agent not registered");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mac = "02:00:00:00:00:70";
+        let now = crate::now_ms();
+        crate::users::blacklist_client(&store, mac, Some("lost"), "test", now).unwrap();
+        let line = h.read_line();
+        assert!(line.starts_with("PUSH /v1/agent/blacklist "), "{line}");
+        assert!(line.contains(r#""mac":"02:00:00:00:00:70""#) && line.contains(r#""banned":true"#), "{line}");
+        crate::users::queue_client_action(&store, mac, "reauth", "test", now + 1).unwrap();
+        let line = h.read_line();
+        assert!(line.starts_with("PUSH /v1/agent/client_action "), "{line}");
+        assert!(line.contains(r#""action":"reauth""#), "{line}");
+        crate::users::unblacklist_client(&store, mac, now + 2).unwrap();
+        let line = h.read_line();
+        assert!(line.starts_with("PUSH /v1/agent/blacklist "), "{line}");
+        assert!(line.contains(r#""banned":false"#), "{line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c_agent_bus_e2e_on_demand_pmksa_get() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let ssid = "roam-ssid";
+        let iface = "w2v5";
+        let bssid = [0x02u8, 0, 0, 0, 0, 0xa2];
+        let client = [0x02u8, 0, 0, 0, 0, 0x77];
+        let client_s = crate::splitmac::mac_str(&client);
+        for ap in ["ap1", "ap2"] {
+            store.set_local(
+                crate::StateKey::UserField { client: format!("ap:{ap}"), field: "profile:default_radio0".into() },
+                serde_json::json!({
+                    "ifaces": "default_radio0", "ifname": iface,
+                    "profile_name": ssid, "ssid": ssid,
+                    "encryption": "wpa2", "key": "", "okc": true,
+                }),
+                None,
+            );
+            store.set_local(
+                crate::StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
+                serde_json::json!({}),
+                None,
+            );
+        }
+        store.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "bss_map".into() },
+            serde_json::json!({iface: crate::splitmac::mac_str(&bssid)}),
+            None,
+        );
+        let pmk = [0x44u8; 32];
+        store.set_local(
+            crate::StateKey::Pmk { client: client_s.clone(), pmkid: ssid.into() },
+            serde_json::json!({"pmk": pmk.iter().map(|b| format!("{b:02x}")).collect::<String>(), "msk": ""}),
+            None,
+        );
+        let addr = start_bus_server(store.clone(), &certs).await;
+        let body = serde_json::json!({"mac": client_s, "iface": iface}).to_string();
+        let (st, resp) = run_harness_request(&harness, "POST", addr.port(), &certs,
+                                             "/v1/agent/pmksa/get", &body).await;
+        assert_eq!(st, "200 OK");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let pm = &v["pmksa"];
+        assert_eq!(pm["pmk"], pmk.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert!(pm["pmkid"].as_str().is_some_and(|s| s.len() == 32), "{v}");
+        assert_eq!(pm["akmp"], crate::ft_keys::WPA_KEY_MGMT_IEEE8021X);
     }
 }

@@ -514,6 +514,32 @@ static void push_wait_ready_cb(struct uloop_timeout *t)
 
 int main(int argc, char **argv)
 {
+	if (argc >= 2 && !strcmp(argv[1], "--request")) {
+		if (argc != 10) {
+			fprintf(stderr,
+				"usage: %s --request method port cert key ca path body timeout_ms\n",
+				argv[0]);
+			return 2;
+		}
+		const char *method = argv[2];
+		int port = atoi(argv[3]);
+		const char *cert = argv[4], *key = argv[5], *ca = argv[6];
+		const char *path = argv[7], *body = argv[8];
+		g_timeout_ms = strtoull(argv[9], NULL, 10);
+		if (port <= 0 || !g_timeout_ms)
+			return 2;
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_init(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		if (!agent_bus_request(method, path, body, strlen(body), single_cb, NULL)) {
+			fprintf(stderr, "enqueue failed\n");
+			return 3;
+		}
+		uloop_run();
+		uloop_done();
+		return g_rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "--push-wait")) {
 		if (argc != 7) {
 			fprintf(stderr,

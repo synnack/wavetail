@@ -1314,7 +1314,7 @@ fn ownership_announcements_are_not_repeated_and_only_cover_present_families() {
     assert!(no_wired.clear().is_empty(), "missing wired VLAN port must skip announcement");
 }
 
-fn mdns_dns_frame(src_mac: [u8; 6], service: &str, instance: Option<&str>, host: Option<&str>) -> Vec<u8> {
+pub(crate) fn mdns_dns_frame(src_mac: [u8; 6], service: &str, instance: Option<&str>, host: Option<&str>) -> Vec<u8> {
     let mut frame = vec![0u8; 14 + 20 + 8];
     frame[0..6].copy_from_slice(&[0x01, 0x00, 0x5e, 0, 0, 0xfb]);
     frame[6..12].copy_from_slice(&src_mac);
