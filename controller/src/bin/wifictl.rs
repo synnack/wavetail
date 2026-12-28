@@ -3838,9 +3838,9 @@ ap "ap1" {
         assert!(d.contains("last reason 15,"), "{d}");
         // The timeline: association-anchored, to scale, human durations.
         assert!(d.contains("timeline (since association"), "{d}");
-        assert!(d.contains("assoc"), "{d}");
-        assert!(d.contains("┼"), "{d}");
-        assert!(d.contains("dhcpv4 ack"), "{d}");
+        assert!(d.contains("assoc") && d.contains("● 0ms"), "{d}");
+        assert!(d.contains("dhcpv4") && d.contains("90-210ms (120ms)"), "{d}");
+        assert!(d.contains("rs→ra") && d.contains("325-400ms (75ms)"), "{d}");
         // Durations get units; counters stay bare.
         assert!(d.contains(&format!("    {:<16} {}", "dhcpv4 start delay", "40ms")), "{d}");
         assert!(d.contains("rs to ra"), "{d}");
