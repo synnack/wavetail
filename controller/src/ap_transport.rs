@@ -83,19 +83,6 @@ fn credential(name: &str, generate: impl FnOnce() -> Result<String, String>) -> 
     }
 }
 
-pub(crate) fn psk(name: &str) -> Result<String, String> {
-    if !crate::tunnel_state::safe_ipsec_name(name) { return Err("invalid AP name".into()); }
-    let key = credential(&format!("ike-{name}.key"), || {
-        let mut bytes = [0; 32];
-        SystemRandom::new().fill(&mut bytes).map_err(|_| "random IKE secret")?;
-        Ok(crate::dp_protocol::hex_encode(&bytes))
-    })?;
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid IKE secret".into());
-    }
-    Ok(key)
-}
-
 fn private_key() -> Result<String, String> {
     let key = credential("wireguard.key", || run("wg", &["genkey"], None))?;
     if !valid_key(key.trim()) { return Err("invalid WireGuard key".into()); }
@@ -116,7 +103,9 @@ pub(crate) fn exchange(store: &StateStore, cn: &str, body: &[u8], local: IpAddr)
         return Err("no enabled AP transport".into());
     }
     if ipsec && req["mode"] == "ipsec" {
-        return Ok((json!({"endpoint": local, "psk": psk(cn)?}), false));
+        // IKE authenticates by certificate; only the endpoint address is
+        // distributed over the mTLS agent connection.
+        return Ok((json!({"endpoint": local}), false));
     }
     if !wg || req["mode"] != "wireguard" { return Err("transport mismatch".into()); }
     let key = req["public_key"].as_str().filter(|s| valid_key(s)).ok_or("invalid public key")?;

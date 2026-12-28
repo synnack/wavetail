@@ -118,7 +118,10 @@ eq(fmtVlan("none", {}), "none");
 console.log("fmtVlan tests OK");
 '
 echo "== UI locate note formatter =="
-node -e '
+# Fed via stdin: the script contains nested quotes a shell -e argument
+# would mangle (the goto('/floorplan/') check lost its quotes and could
+# never match).
+node <<'NODEEOF'
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");
 const m = src.match(/function locateNoteText\(fix\)[\s\S]*?\n\}/);
 if (!m) throw new Error("locateNoteText missing");
@@ -132,7 +135,7 @@ if (!src.includes("serving AP location")) throw new Error("coarse locate fallbac
 if (!src.includes("goto('/floorplan/' + encodeURIComponent(r.fix.floor))")) throw new Error("locate auto-floorplan navigation missing");
 if (!src.includes("locateFix.region")) throw new Error("wall-aware locate region drawing missing");
 console.log("locateNoteText tests OK");
-'
+NODEEOF
 echo "== UI chart gap-splitting (pathWithGaps) =="
 node -e '
 const src = require("fs").readFileSync("controller/src/ui/ui.js","utf8");

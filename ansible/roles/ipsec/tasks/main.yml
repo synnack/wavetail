@@ -12,13 +12,18 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: Create swanctl drop-in directory
+- name: Create swanctl directories
   ansible.builtin.file:
-    path: /etc/swanctl/conf.d
+    path: "{{ item }}"
     state: directory
     owner: root
     group: root
     mode: "0750"
+  loop:
+    - /etc/swanctl/conf.d
+    - /etc/swanctl/x509
+    - /etc/swanctl/private
+    - /etc/swanctl/x509ca
 
 - name: Enable and start strongSwan swanctl
   ansible.builtin.systemd_service:

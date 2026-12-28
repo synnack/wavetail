@@ -3,16 +3,16 @@
 
 int main(void)
 {
-	const char *psk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-	const char *pub = "BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqA=";
+	const char *pub = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPA=";
+	const char *other_pub = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPM=";
 	assert(transport_peer_valid("2001:db8::7", pub, true));
-	assert(transport_peer_valid("192.0.2.1", psk, false));
-	assert(!transport_peer_valid("192.0.2.1", pub, false));
-	assert(!transport_peer_valid("192.0.2.1", psk, true));
-	assert(!transport_peer_valid("192.0.2.1;exit", psk, false));
+	assert(transport_peer_valid("2001:db8::7", other_pub, true));
+	/* IKE authenticates by certificate: the ipsec reply carries no key. */
+	assert(transport_peer_valid("192.0.2.1", NULL, false));
+	assert(transport_peer_valid("192.0.2.1", "-", false));
+	assert(!transport_peer_valid("192.0.2.1;exit", NULL, false));
 	assert(!transport_peer_valid("2001:db8::7", "ABC\n[Peer]", true));
-	assert(!transport_peer_valid("2001:db8::7", NULL, false));
-	assert(!transport_peer_valid(NULL, psk, false));
+	assert(!transport_peer_valid(NULL, NULL, false));
 	assert(!transport_peer_valid("2001:db8::7", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", true));
 	return 0;
 }

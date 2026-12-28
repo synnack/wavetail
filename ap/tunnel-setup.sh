@@ -578,8 +578,34 @@ l2tun_dev() {
 }
 
 # Agent supplies validated peer records over a private descriptor.
+# Both directory roots are overridable so tests can run hermetically.
+install_ipsec_certs() {
+    local pki_dir="${WIFICTL_PKI_DIR:-/etc/wifictl/pki}"
+    local swanctl_dir="${WIFICTL_SWANCTL_DIR:-/etc/swanctl}"
+    # The swanctl credentials are symlinks into the agent PKI: a renewed
+    # certificate is picked up by the next load-all with nothing extra to
+    # keep in sync. All three files exist on an enrolled AP (agent mTLS).
+    [ -r "$pki_dir/ap.crt" ] || return 1
+    [ -r "$pki_dir/ap.key" ] || return 1
+    [ -r "$pki_dir/ca.crt" ] || return 1
+    mkdir -p "$swanctl_dir/x509" "$swanctl_dir/private" "$swanctl_dir/x509ca" || return 1
+    local pair src dst
+    for pair in "ap.crt:x509/ap.crt" "ap.key:private/ap.key" "ca.crt:x509ca/ca.crt"; do
+        src="${pair%%:*}"
+        dst="$swanctl_dir/${pair#*:}"
+        [ "$(readlink "$dst" 2>/dev/null)" = "$pki_dir/$src" ] && continue
+        rm -f "$dst"
+        ln -s "$pki_dir/$src" "$dst" || return 1
+    done
+}
+
 ipsec_config() {
     local ctl secret src apts ctlts i=0 req
+    # IKE authenticates with the AP certificate against the CA in x509ca;
+    # only the controller pins the AP identity (its cert SAN), so no IDs
+    # are configured here. The `secret` field is a PSK-era leftover,
+    # always "-" now, and ignored.
+    install_ipsec_certs || return 1
     echo "connections {"
     while read -r ctl secret; do
         src=$(detect_underlay_ip "$ctl")
@@ -598,12 +624,11 @@ ipsec_config() {
     keyingtries = 0
     dpd_delay = 20s
     local {
-      auth = psk
-      id = $src
+      auth = pubkey
+      certs = ap.crt
     }
     remote {
-      auth = psk
-      id = $ctl
+      auth = pubkey
     }
     children {
       gre-$i {
@@ -629,13 +654,9 @@ ipsec_config() {
     }
   }
 CONF
-        printf '  ike-%s {\n    id-1 = %s\n    secret = 0x%s\n  }\n' "$i" "$ctl" "$secret" >> "$secrets" || return 1
         i=$((i+1))
     done
     [ "$i" -gt 0 ] || return 1
-    echo "}"
-    echo "secrets {"
-    cat "$secrets" || return 1
     echo "}"
 }
 
@@ -697,8 +718,7 @@ NFT
         umask 077
         mkdir -p /etc/swanctl/conf.d /var/ipsec /var/swanctl || exit 1
         tmp=$(mktemp /var/run/wifictl-ipsec.XXXXXX) || exit 1
-        secrets="$tmp.secrets"
-        trap 'rm -f "$tmp" "$secrets"' EXIT
+        trap 'rm -f "$tmp"' EXIT
         ipsec_config > "$tmp" || exit 1
         exec </dev/null
         if ! cmp -s "$tmp" "$ipsec_file"; then

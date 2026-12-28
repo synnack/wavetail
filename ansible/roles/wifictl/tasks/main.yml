@@ -210,7 +210,7 @@
       ProtectSystem=strict
       ProtectHome=true
       PrivateTmp=true
-      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl/conf.d /etc/radvd.conf
+      ReadWritePaths=/etc/wifictl /var/lib/wifictl/fleet /var/lib/wifictl/floorplans /etc/swanctl /etc/radvd.conf
 
       [Install]
       WantedBy=multi-user.target

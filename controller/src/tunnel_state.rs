@@ -214,13 +214,15 @@ fn ipsec_ts(ip: std::net::IpAddr) -> String {
 }
 
 /// Render the controller-side strongSwan transport-mode config for every AP
-/// whose fleet desired state has ap-ipsec enabled. The AP side renders its
-/// matching ctl-0/ctl-1 config via tunnel-setup ipsec-config.
-fn render_ipsec_config(peers: &[transport::Peer], psk: impl Fn(&str) -> Result<String, String>)
-    -> Result<String, String>
-{
+/// whose fleet desired state has ap-ipsec enabled. IKE authenticates with
+/// the same certificates every other AP↔controller channel uses (agent
+/// mTLS, telemetry): the controller presents controller.crt, the AP is
+/// pinned to its own cert identity by name, both validated against the CA
+/// in /etc/swanctl/x509ca. No PSKs are generated or distributed. The AP
+/// side renders its matching ctl-0/ctl-1 config via tunnel-setup
+/// ipsec-config.
+fn render_ipsec_config(peers: &[transport::Peer]) -> Result<String, String> {
     let mut out = String::from("connections {\n");
-    let mut secrets = String::new();
     for peer in peers.iter().filter(|p| !p.wireguard) {
         let name = &peer.name;
         if !safe_ipsec_name(name) { return Err("invalid IPsec AP name".into()); }
@@ -233,12 +235,12 @@ fn render_ipsec_config(peers: &[transport::Peer], psk: impl Fn(&str) -> Result<S
     mobike = no
     dpd_delay = 20s
     local {{
-      auth = psk
-      id = {local}
+      auth = pubkey
+      certs = controller.crt
     }}
     remote {{
-      auth = psk
-      id = {remote}
+      auth = pubkey
+      id = {name}
     }}
     children {{
 "));
@@ -259,12 +261,48 @@ fn render_ipsec_config(peers: &[transport::Peer], psk: impl Fn(&str) -> Result<S
 ", ipsec_ts(local), ipsec_ts(remote)));
         }
         out.push_str("    }\n  }\n");
-        secrets.push_str(&format!("  ike-{name} {{\n    id-1 = {remote}\n    secret = 0x{}\n  }}\n", psk(name)?));
     }
-    out.push_str("}\nsecrets {\n");
-    out.push_str(&secrets);
     out.push_str("}\n");
     Ok(out)
+}
+
+/// Install the swanctl credentials as symlinks into the PKI the controller
+/// already maintains: a renewed certificate is picked up by the next
+/// load-all with nothing extra to keep in sync. Also removes the per-AP
+/// IKE PSK files a PSK-era deploy generated — they are dead credentials
+/// once IKE is cert-based.
+fn install_ipsec_certs() -> Result<(), String> {
+    let material = [
+        ("/etc/wifictl/pki/controller.crt", "/etc/swanctl/x509/controller.crt"),
+        ("/etc/wifictl/pki/controller.key", "/etc/swanctl/private/controller.key"),
+        ("/etc/wifictl/pki/ca.crt", "/etc/swanctl/x509ca/ca.crt"),
+    ];
+    for (src, _) in material {
+        if !std::path::Path::new(src).exists() {
+            return Err(format!("missing {src}"));
+        }
+    }
+    for dir in ["/etc/swanctl/x509", "/etc/swanctl/private", "/etc/swanctl/x509ca"] {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {dir}: {e}"))?;
+    }
+    for (src, dst) in material {
+        let want = std::path::Path::new(src);
+        let cur = std::fs::read_link(dst).ok();
+        if cur.as_deref() != Some(want) {
+            let _ = std::fs::remove_file(dst);
+            std::os::unix::fs::symlink(src, dst)
+                .map_err(|e| format!("link {dst}: {e}"))?;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/etc/wifictl/transport") {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with("ike-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_ipsec_conn_names(content: &str) -> Vec<String> {
@@ -299,9 +337,10 @@ fn write_ipsec_config(content: &str) -> Result<Option<String>, String> {
 /// `load-all` is a swanctl operation: the CLI parses the drop-ins and
 /// submits credentials and connection definitions over VICI.
 fn apply_ipsec_config(peers: &[transport::Peer]) -> Result<(), String> {
-    let content = render_ipsec_config(peers, transport::psk)?;
+    let content = render_ipsec_config(peers)?;
     let names = parse_ipsec_conn_names(&content);
     if names.is_empty() && !std::path::Path::new(SWANCTL_CONF).exists() { return Ok(()); }
+    install_ipsec_certs()?;
     let old = write_ipsec_config(&content)?;
     if old.is_none() && names.is_empty() { return Ok(()); }
     if !charon_alive() { return Err("IPsec: charon unavailable".into()); }
@@ -1348,7 +1387,7 @@ mod tests {
         let cfg = render_ipsec_config(&[
             peer("ap1", "2001:db8::43", "2001:db8::44"),
             peer("ap2", "10.0.0.43", "10.0.0.44"),
-        ], |_| Ok("ab".repeat(32))).unwrap();
+        ]).unwrap();
         assert!(cfg.contains("  ap-ap1 {"), "{cfg}");
         assert!(cfg.contains("  ap-ap2 {"), "{cfg}");
         assert!(cfg.contains("vxlan-ap1 {"), "{cfg}");
@@ -1357,9 +1396,16 @@ mod tests {
         assert!(cfg.contains("local_ts = 10.0.0.44/32"), "{cfg}");
         assert!(cfg.contains("remote_ts = [2001:db8::43]/128[udp/4789]"), "{cfg}");
         assert!(cfg.contains("local_ts = 10.0.0.44/32[47]"), "{cfg}");
-        assert!(cfg.contains("secret = 0xabab"), "{cfg}");
+        // IKE authenticates with the fleet PKI: pubkey on both sides, the
+        // controller presents controller.crt, the AP is pinned by name, and
+        // no PSK exists anywhere in the config.
+        assert!(cfg.contains("auth = pubkey"), "{cfg}");
+        assert!(cfg.contains("certs = controller.crt"), "{cfg}");
+        assert!(cfg.contains("id = ap1"), "{cfg}");
+        assert!(!cfg.contains("auth = psk"), "{cfg}");
+        assert!(!cfg.contains("secret"), "{cfg}");
         assert!(!cfg.contains("%any"));
-        assert!(render_ipsec_config(&[peer("bad name", "10.0.0.45", "10.0.0.44")], |_| unreachable!()).is_err());
+        assert!(render_ipsec_config(&[peer("bad name", "10.0.0.45", "10.0.0.44")]).is_err());
         let names = parse_ipsec_conn_names(&cfg);
         assert_eq!(names, vec!["ap-ap1".to_string(), "ap-ap2".to_string()]);
     }
@@ -1370,6 +1416,9 @@ mod tests {
         assert!(ipsec_role.contains("strongswan"), "ipsec role must install strongSwan");
         assert!(!ipsec_role.contains("wifictl.conf"), "IPsec connections are generated by wifictl");
         assert!(!ipsec_role.contains("ap_ipsec"), "IPsec policy belongs in fleet config");
+        // The role provisions the swanctl credential directories; the
+        // controller symlinks the PKI into them itself.
+        assert!(ipsec_role.contains("/etc/swanctl/x509ca"), "ipsec role must create the swanctl credential dirs");
         let ap_role = include_str!("../../ansible/roles/ap/tasks/main.yml");
         assert!(ap_role.contains("strongswan-default"), "AP packages must be installed for current fleet");
         assert!(ap_role.contains("ap_ipsec | default(true)"),
@@ -1377,7 +1426,20 @@ mod tests {
         let example = include_str!("../../ansible/inventory.yml.example");
         assert!(example.contains("ap_ipsec"), "inventory example must document the legacy package gate");
         let wifictl_role = include_str!("../../ansible/roles/wifictl/tasks/main.yml");
-        assert!(wifictl_role.contains("/etc/swanctl/conf.d"), "controller unit must allow writing swanctl config");
+        assert!(wifictl_role.contains("/etc/swanctl"), "controller unit must allow writing the swanctl tree");
+        assert!(!wifictl_role.contains("/etc/swanctl/conf.d "),
+                "the unit grants the whole /etc/swanctl tree (certs are installed too)");
+        // The AP helper authenticates IKE with the same certificates the
+        // agent uses for mTLS — no PSK may survive in its config path.
+        let ts = include_str!("../../ap/tunnel-setup.sh");
+        assert!(ts.contains("certs = ap.crt"), "AP IKE must present ap.crt");
+        assert!(ts.contains("install_ipsec_certs"), "AP must install the swanctl credential symlinks");
+        let ipsec_cfg = ts.split("ipsec_config()").nth(1).unwrap()
+            .split("\ninstall_ipsec_certs").next().unwrap();
+        assert!(!ipsec_cfg.contains("auth = psk"), "ipsec_config must not fall back to PSK");
+        // And the controller installs its own credentials before load-all.
+        let ts_src = include_str!("tunnel_state.rs");
+        assert!(ts_src.contains("install_ipsec_certs"), "controller must install swanctl credentials");
     }
 
     #[test]
