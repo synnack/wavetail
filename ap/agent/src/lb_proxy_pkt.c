@@ -849,14 +849,12 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	if (has_lladdr) {
 		if (!unspecified)
 			lb_learn_v6(t, src6, eth_src, now);
-		else
-			lb_learn_v6(t, target6, eth_src, now); /* DAD */
+		else if (!lb_lookup_v6(t, target6, now))
+			lb_learn_v6(t, target6, eth_src, now); /* DAD of unbound addr */
 	} else if (!unspecified) {
 		lb_learn_v6(t, src6, eth_src, now);
 	}
-	if (unspecified) /* DAD NS: no proxy reply */
-		return 0;
-	if (!lb_ipv6_valid_unicast(src6))
+	if (!unspecified && !lb_ipv6_valid_unicast(src6))
 		return 0;
 	if (!lb_ipv6_valid_unicast(target6) || lb_ip_is_local(t, AF_INET6, target6))
 		return 0;
@@ -866,8 +864,10 @@ int lb_handle_nd_frame(struct lb_table *t, const uint8_t *buf, size_t len,
 	if (!lb_mac_valid_unicast(eth_src))
 		return 0;
 	if (!memcmp(b->mac, eth_src, 6))
-		return 0;
-	size_t n = lb_build_na(out, outlen, eth_src, b->mac, target6, src6, target6);
+		return 0; /* self NS/DAD must not loop back */
+	const uint8_t all_nodes[16] = {0xff,0x02,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+	const uint8_t *na_dst = unspecified ? all_nodes : src6;
+	size_t n = lb_build_na(out, outlen, eth_src, b->mac, target6, na_dst, target6);
 	if (!n)
 		return 0;
 	*out_len = n;

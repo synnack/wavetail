@@ -456,6 +456,13 @@ int main(void)
 	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 0);
 	assert(lb_lookup_v6(&t, client_global, now) != NULL);
 
+	/* Another host's DAD probe for the client's address is proxied. */
+	n = build_nd(buf, 135, wired_mac, unspec, sn_dst,
+		     client_global, 1, wired_mac);
+	assert(lb_handle_nd_frame(&t, buf, n, out, sizeof(out), &olen, now) == 1);
+	assert(!memcmp(out, wired_mac, 6));
+	assert(!memcmp(out + 6, client_mac, 6));
+
 	/* Client NS for its own address (non-DAD) must not loop back. */
 	n = build_nd(buf, 135, client_mac, client_ll, sn_dst,
 		     client_global, 1, client_mac);

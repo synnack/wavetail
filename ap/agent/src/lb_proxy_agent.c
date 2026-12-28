@@ -1347,19 +1347,16 @@ static void lb_mdns_fd_cb(struct uloop_fd *u, unsigned int events)
 			if (!g_mdns_policy.active) {
 				if (is_local)
 					lb_send_tx(g_uplink_ifindex, buf, (size_t)n);
-				lb_send_local_clients(buf, (size_t)n, is_local ? src : NULL);
+				lb_send_local_clients(buf, (size_t)n, src);
 			}
 			continue;
 		}
 		lb_report_frame("mdns", lb_vlan_for_mac(src), buf, (size_t)n);
 		if (!lb_mdns_policy_allows(&g_mdns_policy, src, services, nservices, is_response))
 			continue;
-		if (is_local) {
+		if (is_local)
 			lb_send_tx(g_uplink_ifindex, buf, (size_t)n);
-			lb_send_local_clients(buf, (size_t)n, src);
-		} else {
-			lb_send_local_clients(buf, (size_t)n, NULL);
-		}
+		lb_send_local_clients(buf, (size_t)n, src);
 	}
 }
 

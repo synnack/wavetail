@@ -1490,11 +1490,17 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     let caps = sim.client("tun1", 100, &m);
     assert!(caps.iter().any(|(i, f)| i == "router0" && &f[6..12] == &mac1));
     assert!(caps.iter().any(|(i, f)| i == "tun2" && &f[0..6] == &mac2));
+    assert!(!caps.iter().any(|(i, _)| i == "tun1"),
+            "mDNS wireless relay must not loop back to the sender");
     // Wired -> wireless only for 5g target (mac1), not 2g target (mac2).
     let wired_m = mdns_frame([0x02, 0, 0, 0, 0, 0xfe], mdns_dst, 5353);
     let caps = sim.router(100, &wired_m);
     assert!(caps.iter().any(|(i, f)| i == "tun1" && &f[0..6] == &mac1));
     assert!(!caps.iter().any(|(i, _)| i == "tun2"));
+    // Wired mDNS sourced by a client MAC must not be relayed back to it.
+    let caps = sim.router(100, &mdns_frame(mac1, mdns_dst, 5353));
+    assert!(!caps.iter().any(|(i, _)| i == "tun1"),
+            "mDNS wired relay must not loop back to the source client");
     // SSDP (port 1900) is never relayed.
     let ssdp = mdns_frame(mac1, [0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa], 1900);
     assert!(sim.client("tun1", 100, &ssdp).is_empty());

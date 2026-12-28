@@ -491,7 +491,7 @@ impl ProxyEngine {
     /// per whitelisted device/service/area.
     pub fn mdns_wired_to_wireless_targets(&self, vlan: u16, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         self.by_mac.values()
-            .filter(|b| b.vlan == Some(vlan) && self.should_proxy_client(b))
+            .filter(|b| b.mac != *src_mac && b.vlan == Some(vlan) && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
                 .map(|p| if p.whitelist_active {
                     Self::mdns_device_allows(p, src_mac, services)
@@ -531,6 +531,9 @@ impl ProxyEngine {
             m
         });
         let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
+        // DAD NS uses source ::; its NA destination is all-nodes multicast.
+        let all_nodes = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst_ipv6 = if ns.src_ipv6 == [0u8; 16] { all_nodes } else { ns.src_ipv6 };
         if let Some(client) = self.client_for_ip(target) {
             if !self.should_proxy_client(client) {
                 return None;
@@ -540,7 +543,7 @@ impl ProxyEngine {
             if requester_mac == client.mac {
                 return None;
             }
-            return Some(build_nd_na(&ns.target_ipv6, client.mac, &ns.src_ipv6, requester_mac));
+            return Some(build_nd_na(&ns.target_ipv6, client.mac, &dst_ipv6, requester_mac));
         }
         // Proxy ND for the genuine upstream router's cached link-local
         // address so clients can resolve their default router without
@@ -550,7 +553,10 @@ impl ProxyEngine {
         }
         let now = crate::now_ms();
         let router = self.ra_cache.router_by_ipv6(&ns.target_ipv6, now)?;
-        Some(build_nd_na(&ns.target_ipv6, router.router_mac, &ns.src_ipv6, requester_mac))
+        if requester_mac == router.router_mac {
+            return None;
+        }
+        Some(build_nd_na(&ns.target_ipv6, router.router_mac, &dst_ipv6, requester_mac))
     }
 
     /// Snoop a genuine RA from the upstream side; returns the cached entry
@@ -740,6 +746,10 @@ mod tests {
         // DAD NS (unspecified source) must not be answered by the proxy.
         assert!(e.handle_nd_ns(&make_ns([0x02, 0, 0, 0, 0, 0x99], [0u8; 16], target)).is_none(),
                 "DAD NS must not trigger a ProxyNA carrying the target's own MAC");
+        // A different host's DAD probe for the client's address is answered.
+        let dad_other = e.handle_nd_ns(&make_ns(req_mac, [0u8; 16], target))
+            .expect("other host DAD probe should be proxied");
+        assert_eq!(&dad_other[6..12], &[0x02, 0, 0, 0, 0, 0x99]);
     }
 
     #[test]
