@@ -609,20 +609,22 @@ l2tun_dev() {
 install_ipsec_certs() {
     local pki_dir="${WIFICTL_PKI_DIR:-/etc/wifictl/pki}"
     local swanctl_dir="${WIFICTL_SWANCTL_DIR:-/etc/swanctl}"
-    # The swanctl credentials are symlinks into the agent PKI: a renewed
-    # certificate is picked up by the next load-all with nothing extra to
-    # keep in sync. All three files exist on an enrolled AP (agent mTLS).
+    # The swanctl credentials are *copies* of the agent PKI (not symlinks —
+    # AppArmor confines /usr/sbin/swanctl to /etc/swanctl/** and denies
+    # resolving links into /etc/wifictl/**). Content-compared, so a renewed
+    # certificate is re-copied on the next apply. All three files exist on
+    # an enrolled AP (agent mTLS).
     [ -r "$pki_dir/ap.crt" ] || return 1
     [ -r "$pki_dir/ap.key" ] || return 1
     [ -r "$pki_dir/ca.crt" ] || return 1
     mkdir -p "$swanctl_dir/x509" "$swanctl_dir/private" "$swanctl_dir/x509ca" || return 1
     local pair src dst
     for pair in "ap.crt:x509/ap.crt" "ap.key:private/ap.key" "ca.crt:x509ca/ca.crt"; do
-        src="${pair%%:*}"
+        src="$pki_dir/${pair%%:*}"
         dst="$swanctl_dir/${pair#*:}"
-        [ "$(readlink "$dst" 2>/dev/null)" = "$pki_dir/$src" ] && continue
-        rm -f "$dst"
-        ln -s "$pki_dir/$src" "$dst" || return 1
+        cmp -s "$src" "$dst" 2>/dev/null && continue
+        cat "$src" > "$dst" || return 1
+        chmod 600 "$dst" || return 1
     done
 }
 

@@ -266,11 +266,13 @@ fn render_ipsec_config(peers: &[transport::Peer]) -> Result<String, String> {
     Ok(out)
 }
 
-/// Install the swanctl credentials as symlinks into the PKI the controller
-/// already maintains: a renewed certificate is picked up by the next
-/// load-all with nothing extra to keep in sync. Also removes the per-AP
-/// IKE PSK files a PSK-era deploy generated — they are dead credentials
-/// once IKE is cert-based.
+/// Install the swanctl credentials as *copies* of the PKI files (not
+/// symlinks — AppArmor confines /usr/sbin/swanctl to /etc/swanctl/** and
+/// denies resolving links into /etc/wifictl/**, which wedged the reconcile
+/// loop). A changed source file is re-copied by comparing content, so a
+/// renewed certificate is still picked up on the next reconcile. Also
+/// removes the per-AP IKE PSK files a PSK-era deploy generated — they are
+/// dead credentials once IKE is cert-based.
 fn install_ipsec_certs() -> Result<(), String> {
     let material = [
         ("/etc/wifictl/pki/controller.crt", "/etc/swanctl/x509/controller.crt"),
@@ -286,12 +288,15 @@ fn install_ipsec_certs() -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {dir}: {e}"))?;
     }
     for (src, dst) in material {
-        let want = std::path::Path::new(src);
-        let cur = std::fs::read_link(dst).ok();
-        if cur.as_deref() != Some(want) {
-            let _ = std::fs::remove_file(dst);
-            std::os::unix::fs::symlink(src, dst)
-                .map_err(|e| format!("link {dst}: {e}"))?;
+        let same = (|| -> Option<bool> {
+            let cur = std::fs::read(dst).ok()?;
+            let want = std::fs::read(src).ok()?;
+            Some(cur == want)
+        })()
+        .unwrap_or(false);
+        if !same {
+            let content = std::fs::read(src).map_err(|e| format!("read {src}: {e}"))?;
+            std::fs::write(dst, content).map_err(|e| format!("write {dst}: {e}"))?;
         }
     }
     if let Ok(entries) = std::fs::read_dir("/etc/wifictl/transport") {

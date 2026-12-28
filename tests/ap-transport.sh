@@ -52,10 +52,10 @@ grep -Fq 'id = CN=controller1.synnack.net' "$tmp/conf"
 grep -Fq 'certs = ap.crt' "$tmp/conf"
 if grep -Fq 'auth = psk' "$tmp/conf"; then exit 1; fi
 if grep -Eq 'secret|id-1' "$tmp/conf"; then exit 1; fi
-# Credentials are symlinks into the (test) PKI, all three installed.
-[ "$(readlink "$tmp/swan/x509/ap.crt")" = "$tmp/pki/ap.crt" ]
-[ "$(readlink "$tmp/swan/private/ap.key")" = "$tmp/pki/ap.key" ]
-[ "$(readlink "$tmp/swan/x509ca/ca.crt")" = "$tmp/pki/ca.crt" ]
+# Credentials are content-copies of the (test) PKI, all three installed.
+cmp -s "$tmp/pki/ap.crt" "$tmp/swan/x509/ap.crt"
+cmp -s "$tmp/pki/ap.key" "$tmp/swan/private/ap.key"
+cmp -s "$tmp/pki/ca.crt" "$tmp/swan/x509ca/ca.crt"
 for id in 18000 18001 18002 18003; do
     grep -Fq "reqid = $id" "$tmp/conf"
 done
