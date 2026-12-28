@@ -121,7 +121,7 @@
 - name: Ensure AP VXLAN userspace and kernel packages are installed
   ansible.builtin.raw: |
     set -e
-    for p in kmod-vxlan ip-full ip-bridge; do
+    for p in kmod-vxlan ip-full ip-bridge kmod-nft-bridge; do
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
 
@@ -142,7 +142,7 @@
 - name: Ensure AP strongSwan packages are installed
   ansible.builtin.raw: |
     set -e
-    for p in strongswan-default strongswan-swanctl strongswan-mod-kdf strongswan-mod-gcm; do
+    for p in strongswan-default strongswan-swanctl strongswan-mod-kdf strongswan-mod-gcm strongswan-mod-openssl; do
       apk info -e "$p" >/dev/null 2>&1 || apk add --no-cache "$p"
     done
     # Prefer the ARMv8 crypto-extension driver (rfc4106-gcm-aes-ce) for ESP
