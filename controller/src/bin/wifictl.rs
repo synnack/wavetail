@@ -1862,41 +1862,100 @@ fn timeline_offset(u: &serde_json::Value, field: &str) -> Option<u64> {
     u.get(field)?.as_u64()?.checked_sub(assoc)
 }
 
-/// Keep the first second readable even when a phase takes several retries.
+enum TimelineEvent {
+    Point(&'static str, u64),
+    Span(&'static str, u64, u64),
+}
+
+impl TimelineEvent {
+    fn start(&self) -> u64 {
+        match self {
+            TimelineEvent::Point(_, t) => *t,
+            TimelineEvent::Span(_, start, _) => *start,
+        }
+    }
+}
+
+/// Keep the first second readable and show both endpoints and duration for
+/// each handshake phase, relative to association.
 fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     let offset = |key: &str| timeline_offset(u, key);
-    let mut events = vec![("assoc", 0)];
-    for (label, key, start) in [
-        ("auth", "auth_at_ms", None),
-        ("authorized", "authorized_at_ms", None),
-        ("dhcpv4 start", "dhcpv4_start_ms", None),
-        ("dhcpv4 offer", "dhcpv4_offer_ms", Some("dhcpv4_start_ms")),
-        ("dhcpv4 ack", "dhcpv4_ack_ms", Some("dhcpv4_start_ms")),
-        ("dhcpv4 nak", "dhcpv4_nak_ms", Some("dhcpv4_start_ms")),
-        ("dhcpv6 start", "dhcpv6_start_ms", None),
-        ("dhcpv6 adv", "dhcpv6_adv_ms", Some("dhcpv6_start_ms")),
-        ("dhcpv6 reply", "dhcpv6_reply_ms", Some("dhcpv6_start_ms")),
-        ("dhcpv6 no lease", "dhcpv6_nolease_ms", Some("dhcpv6_start_ms")),
-        ("rs", "rs_ms", None),
-        ("ra", "ra_ms", Some("rs_ms")),
-        ("first ipv4", "first_ipv4_ms", None),
-        ("first ipv6", "first_ipv6_ms", None),
-    ] {
-        let Some(t) = offset(key) else { continue };
-        let started = start.and_then(|s| offset(s));
-        if started.is_none_or(|s| s <= t) {
-            let label = if start == Some("rs_ms") && started.is_none() {
-                "ra (no rs)"
-            } else {
-                label
-            };
-            events.push((label, t));
+    let mut events = vec![TimelineEvent::Point("assoc", 0)];
+    let auth = offset("auth_at_ms");
+    let authorized = offset("authorized_at_ms");
+    match (auth, authorized) {
+        (Some(s), Some(e)) if s <= e => events.push(TimelineEvent::Span("auth", s, e)),
+        (Some(s), Some(e)) => {
+            events.push(TimelineEvent::Point("auth", s));
+            events.push(TimelineEvent::Point("authorized", e));
+        }
+        (Some(s), None) => events.push(TimelineEvent::Point("auth", s)),
+        (None, Some(e)) => events.push(TimelineEvent::Point("authorized", e)),
+        _ => {}
+    }
+    let dhcp4_start = offset("dhcpv4_start_ms");
+    let dhcp4_end = offset("dhcpv4_ack_ms").or_else(|| offset("dhcpv4_nak_ms"));
+    match (dhcp4_start, dhcp4_end) {
+        (Some(s), Some(e)) if s <= e => events.push(TimelineEvent::Span("dhcpv4", s, e)),
+        _ => {
+            if let Some(t) = dhcp4_start { events.push(TimelineEvent::Point("dhcpv4 start", t)); }
+            if let Some(t) = dhcp4_end {
+                let label = if offset("dhcpv4_ack_ms").is_some() {
+                    "dhcpv4 ack"
+                } else {
+                    "dhcpv4 nak"
+                };
+                events.push(TimelineEvent::Point(label, t));
+            }
+        }
+    }
+    if let Some(offer) = offset("dhcpv4_offer_ms").filter(|t| Some(*t) != dhcp4_start) {
+        events.push(TimelineEvent::Point("dhcpv4 offer", offer));
+    }
+    if let (Some(nak), Some(_ack)) = (offset("dhcpv4_nak_ms"), offset("dhcpv4_ack_ms")) {
+        events.push(TimelineEvent::Point("dhcpv4 nak", nak));
+    }
+    let dhcp6_start = offset("dhcpv6_start_ms");
+    let dhcp6_end = offset("dhcpv6_reply_ms").or_else(|| offset("dhcpv6_nolease_ms"));
+    match (dhcp6_start, dhcp6_end) {
+        (Some(s), Some(e)) if s <= e => events.push(TimelineEvent::Span("dhcpv6", s, e)),
+        _ => {
+            if let Some(t) = dhcp6_start { events.push(TimelineEvent::Point("dhcpv6 start", t)); }
+            if let Some(t) = dhcp6_end {
+                let label = if offset("dhcpv6_reply_ms").is_some() {
+                    "dhcpv6 reply"
+                } else {
+                    "dhcpv6 no lease"
+                };
+                events.push(TimelineEvent::Point(label, t));
+            }
+        }
+    }
+    if let Some(adv) = offset("dhcpv6_adv_ms").filter(|t| Some(*t) != dhcp6_start) {
+        events.push(TimelineEvent::Point("dhcpv6 adv", adv));
+    }
+    if let (Some(nolease), Some(_reply)) =
+        (offset("dhcpv6_nolease_ms"), offset("dhcpv6_reply_ms"))
+    {
+        events.push(TimelineEvent::Point("dhcpv6 no lease", nolease));
+    }
+    let rs = offset("rs_ms");
+    let ra = offset("ra_ms");
+    match (rs, ra) {
+        (Some(s), Some(e)) if s <= e => events.push(TimelineEvent::Span("rs→ra", s, e)),
+        (Some(s), None) => events.push(TimelineEvent::Point("rs", s)),
+        (None, Some(e)) => events.push(TimelineEvent::Point("ra (no rs)", e)),
+        _ => {}
+    }
+    for (label, key) in [("first ipv4", "first_ipv4_ms"), ("first ipv6", "first_ipv6_ms")] {
+        if let Some(t) = offset(key) {
+            events.push(TimelineEvent::Point(label, t));
         }
     }
     if events.len() < 2 {
         return None;
     }
-    events.sort_by_key(|&(_, t)| t);
+    events.sort_by_key(|e| e.start());
     const BAR: usize = 40;
     let mut out = format!(
         "  timeline (since association · target <1s · window {}s)\n",
@@ -1915,21 +1974,34 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
         "─".repeat(9),
         "─".repeat(8),
     ));
-    for (label, t) in events {
-        let pos = (t.min(1000) as usize * (BAR - 1)) / 1000;
-        let marker = if t < 1000 { "●" } else { "▶" };
-        let bar = format!("{}{marker}", "─".repeat(pos));
-        let late = if t < 1000 {
-            ""
-        } else if t <= CONNECT_WINDOW_MS {
-            " (>=1s)"
-        } else {
-            " (late)"
-        };
-        let when = if t <= CONNECT_WINDOW_MS {
-            format!("{t}ms")
-        } else {
-            fmt_dur(t)
+    let pos = |t: u64| (t.min(1000) as usize * (BAR - 1)) / 1000;
+    for event in events {
+        let (label, bar, when, late) = match event {
+            TimelineEvent::Point(label, t) => {
+                let p = pos(t);
+                let marker = if t < 1000 { "●" } else { "▶" };
+                let bar = format!("{}{marker}", "─".repeat(p));
+                let late = if t < 1000 { "" } else if t <= CONNECT_WINDOW_MS { " (>=1s)" } else { " (late)" };
+                let when = if t <= CONNECT_WINDOW_MS { format!("{t}ms") } else { fmt_dur(t) };
+                (label, bar, when, late)
+            }
+            TimelineEvent::Span(label, start, end) => {
+                let sp = pos(start);
+                let ep = pos(end);
+                let end_marker = if end < 1000 { "●" } else { "▶" };
+                let bar = if start >= 1000 {
+                    format!("{}●─{}", "─".repeat(BAR - 3), end_marker)
+                } else if ep > sp {
+                    format!("{}{}{}{}", " ".repeat(sp), "●", "─".repeat(ep - sp - 1), end_marker)
+                } else if sp <= BAR - 3 {
+                    format!("{}{}─{}", " ".repeat(sp), "●", end_marker)
+                } else {
+                    format!("{}●─{}", "─".repeat(BAR - 3), end_marker)
+                };
+                let late = if end < 1000 { "" } else if end <= CONNECT_WINDOW_MS { " (>=1s)" } else { " (late)" };
+                let when = format!("{start}-{end}ms ({})", fmt_dur(end - start));
+                (label, bar, when, late)
+            }
         };
         out.push_str(&format!("    {label:<16} {bar} {when}{late}\n"));
     }
@@ -3810,7 +3882,7 @@ ap "ap1" {
         assert!(tl.contains("target <1s"), "{tl}");
         assert!(tl.contains("1000ms (>=1s)"), "{tl}");
         let lines: Vec<&str> = tl.lines().collect();
-        assert_eq!(lines.len(), 8, "{tl}"); // header + axis + assoc/auth/dhcp start/ack/rs
+        assert_eq!(lines.len(), 7, "{tl}"); // header + axis + assoc/auth/dhcpv4/rs
         // dhcpv6 and ra phases absent: no rows for them.
         assert!(!tl.contains("dhcpv6"), "{tl}");
         assert!(!tl.contains("\n    ra"), "{tl}");
@@ -3818,6 +3890,8 @@ ap "ap1" {
         // not the header, which contains "association".)
         let assoc_line = lines.iter().find(|l| l.starts_with("    assoc")).unwrap();
         assert!(assoc_line.contains("● 0ms"), "{assoc_line}");
+        assert!(tl.contains("dhcpv4") && tl.contains("200-300ms (100ms)"), "{tl}");
+        assert!(tl.contains("1000ms (>=1s)"), "{tl}");
         // A stale event from before the association (state raced a
         // re-assoc) is dropped, not drawn at a negative offset. With no
         // remaining events there is no timeline at all.
@@ -3841,9 +3915,11 @@ ap "ap1" {
         let tl = user_detail_timeline(&u).unwrap();
         let milestones: Vec<_> = tl.lines().skip(3)
             .map(|l| l.trim().split("  ").next().unwrap()).collect();
-        assert_eq!(milestones, ["assoc", "auth", "authorized", "rs", "dhcpv6 reply", "dhcpv4 start", "ra", "dhcpv4 ack"]);
-        assert!(tl.contains("● 999ms\n"), "{tl}");
-        assert!(tl.contains("▶ 1001ms (>=1s)"), "{tl}");
+        assert_eq!(milestones, ["assoc", "auth", "rs→ra", "dhcpv6 reply", "dhcpv4"]);
+        assert!(tl.contains("10-25ms (15ms)"), "{tl}");
+        assert!(tl.contains("90-999ms (909ms)"), "{tl}");
+        assert!(tl.contains("100-1001ms (901ms) (>=1s)"), "{tl}");
+        assert!(tl.contains("91ms"), "{tl}");
     }
 
     #[test]
@@ -3858,7 +3934,7 @@ ap "ap1" {
         });
         let d = render_user_detail(&u, assoc + 1_200_000);
         assert!(d.contains("timeline (since association"), "{d}");
-        assert!(d.contains("2m11s (late)") && d.contains("15m11s (late)"), "{d}");
+        assert!(d.contains("2m11s (late)") && d.contains("911285-911384ms (99ms) (late)"), "{d}");
         assert!(!d.contains("no auth, DHCP or RS timing observed"), "{d}");
         assert!(!d.contains("timings"), "{d}");
         let unsolicited = serde_json::json!({"assoc_ms": assoc, "ra_ms": assoc + 200});
@@ -3873,7 +3949,7 @@ ap "ap1" {
         });
         let d = render_user_detail(&join, assoc + 1_200_000);
         assert!(d.contains("76ms to port authorization"), "{d}");
-        assert!(d.contains("4800ms (>=1s)") && d.contains("4899ms (>=1s)"), "{d}");
+        assert!(d.contains("4800-4899ms (99ms) (>=1s)"), "{d}");
         assert!(d.contains("dhcpv4 handshake 99ms"), "{d}");
         let incomplete = serde_json::json!({
             "assoc_ms": assoc, "dhcpv4_start_ms": assoc + 29_000, "dhcpv4_ack_ms": assoc + 31_000,
@@ -3881,7 +3957,7 @@ ap "ap1" {
         });
         let d = render_user_detail(&incomplete, assoc + 40_000);
         assert!(d.contains("first ipv6") && d.contains("991ms"), "{d}");
-        assert!(d.contains("dhcpv4 ack") && d.contains("31.00s (late)"), "{d}");
+        assert!(d.contains("29000-31000ms (2.00s) (late)"), "{d}");
         assert!(!d.contains("dhcpv4 handshake"), "{d}");
         assert!(d.contains("initial timing unavailable"), "{d}");
     }
