@@ -446,6 +446,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     }
 
     async fn start_bus_server(store: Arc<StateStore>, certs: &TestCerts) -> std::net::SocketAddr {
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap1");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(
@@ -473,6 +474,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         store: Arc<StateStore>,
         certs: &TestCerts,
     ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
+        crate::agent_bus::clear_pending_pushes(store.controller_id(), "ap1");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(

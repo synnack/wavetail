@@ -170,6 +170,13 @@ fn drain_pending_pushes(controller_id: &str, ap: &str, tx: &mpsc::Sender<AgentBu
     }
 }
 
+#[cfg(test)]
+pub(crate) fn clear_pending_pushes(controller_id: &str, ap: &str) {
+    if let Ok(mut map) = pending_pushes().lock() {
+        map.remove(&(controller_id.to_string(), ap.to_string()));
+    }
+}
+
 fn ack_push(controller_id: &str, ap: &str, id: u64) {
     if let Ok(mut map) = pending_pushes().lock() {
         let key = (controller_id.to_string(), ap.to_string());
