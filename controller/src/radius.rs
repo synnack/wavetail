@@ -136,6 +136,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Packet {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn parse(data: &[u8]) -> Result<Self, String> {
         if data.len() < RADIUS_HEADER_LEN || data.len() > RADIUS_MAX_PACKET_LEN {
             return Err("bad radius packet length".into());
@@ -229,6 +232,9 @@ impl Packet {
 
     /// Parse Filter-Id (RFC 2865 attr 11) as the client-role name. Multiple
     /// identical values are accepted; conflicting/empty/non-UTF8 values fail.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn filter_id(&self) -> Result<Option<String>, String> {
         let vals = self.get_all(ATTR_FILTER_ID);
         if vals.is_empty() {
@@ -274,6 +280,9 @@ impl Packet {
     /// RADIUS, if any. Malformed, incomplete, conflicting, or tag-mismatched
     /// tunnel attributes fail closed with an error. No VLAN assignment yields
     /// `Ok(None)` (the caller falls back to the profile's static VLAN).
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn tunnel_vlan(&self) -> Result<Option<u16>, String> {
         parse_tunnel_vlan(self)
     }
@@ -317,6 +326,9 @@ fn parse_tunnel_group_id_value(v: &[u8]) -> Result<(u8, u16), String> {
     Ok((tag, id as u16))
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn parse_tunnel_vlan(packet: &Packet) -> Result<Option<u16>, String> {
     let mut entries: std::collections::BTreeMap<u8, TunnelAttrs> = std::collections::BTreeMap::new();
     let mut saw_any = false;
@@ -507,6 +519,7 @@ pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16],
     constant_time_eq(&got, &expected)
 }
 
+#[allow(clippy::items_after_statements)]
 fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
     out.push(typ);
     out.push((value.len() + 2) as u8);
@@ -516,6 +529,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 /// Build an Access-Request wire packet with its Message-Authenticator set,
 /// without allocating a Packet or attribute vectors.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::items_after_statements)]
 #[must_use] pub fn encode_access_request(
     id: u8,
     authenticator: [u8; 16],
@@ -703,6 +717,9 @@ fn mppe_decrypt(secret: &[u8], request_auth: &[u8; 16], salt: &[u8], cipher: &[u
 }
 
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn decrypt_user_password(
     encrypted: &[u8],
     secret: &[u8],
@@ -769,6 +786,9 @@ pub fn decrypt_user_password(
     out
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn decrypt_mppe_key(
     attr_value: &[u8],
     secret: &[u8],
@@ -903,6 +923,9 @@ fn remove_ms_mppe_keys(packet: &mut Packet) {
 
 type MskPair = (Vec<u8>, Vec<u8>);
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn extract_msk(
     packet: &Packet,
     secret: &[u8],
@@ -928,6 +951,9 @@ pub fn extract_msk(
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn replace_mppe_keys(
     packet: &mut Packet,
     secret: &[u8],
@@ -1105,6 +1131,9 @@ pub struct CapturedPmk {
     pub xxkey: Option<[u8; 32]>,
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn capture_pmk_from_accept(
     packet: &Packet,
     request: &Packet,
@@ -1116,6 +1145,9 @@ pub fn capture_pmk_from_accept(
     capture_pmk_from_accept_raw(packet, &raw, secret, request_auth, store)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn capture_pmk_from_accept_raw(
     packet: &Packet,
     request_raw: &[u8],
@@ -1127,6 +1159,9 @@ pub fn capture_pmk_from_accept_raw(
     capture_pmk_from_accept_wire(&packet_raw, request_raw, secret, request_auth, store)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn capture_pmk_from_accept_wire(
     packet_raw: &[u8],
     request_raw: &[u8],
@@ -1314,6 +1349,9 @@ fn capture_pmk_from_msk(
 /// for a client, stored in live state (synced to the peer controller) and
 /// usable for session timelines. Returns the status type when a record was
 /// written.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn accounting_presence(
     packet: &Packet,
     store: &Arc<StateStore>,

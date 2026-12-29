@@ -158,6 +158,9 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 ///   * `ToDS` 802.11 data: XOR of addr2 (Ethernet offsets 14+10..14+15);
 ///   * `FromDS` 802.11 data: XOR of addr1 (Ethernet offsets 14+4..14+9);
 ///   * otherwise shard 0.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
     let shards = shards.max(1);
     let mut out: Vec<SockFilter> = Vec::new();
@@ -261,6 +264,9 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 /// Attach a classic-BPF fanout program to an `AF_PACKET` socket. On kernels
 /// without `PACKET_FANOUT_CBPF` support this returns false and the caller can
 /// fall back to a per-socket accept filter.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn attach_packet_fanout_cbpf(
     fd: libc::c_int,
     fanout_id: u16,
@@ -307,6 +313,9 @@ pub fn attach_packet_fanout_cbpf(
 }
 
 /// Per-socket accept filter fallback: accept only frames whose shard matches.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn attach_accept_filter(fd: libc::c_int, shards: u32, shard: u32) -> std::io::Result<()> {
     let mut prog = build_fanout_cbpf(shards);
     // Replace the final MOD/RET pair with comparison + accept/reject.
@@ -342,6 +351,7 @@ mod tests {
     use super::*;
 
     /// Tiny classic-BPF evaluator covering the opcodes used by our program.
+    #[allow(clippy::many_single_char_names)]
     fn eval(prog: &[SockFilter], packet: &[u8]) -> u32 {
         let mut a: u32 = 0;
         let mut x: u32 = 0;

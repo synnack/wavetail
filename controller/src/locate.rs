@@ -54,6 +54,7 @@ const OBS_STORE_TTL_MS: u64 = 700_000;
 
 /// Outer radius covering the ±shadowing range around an RSSI distance
 /// estimate, floored at 2 m and capped at 40 m like the lateration fix.
+#[allow(clippy::too_many_lines)]
 #[must_use] pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
     let factor = 10f64.powf(SHADOWING_DB / (10.0 * PATH_LOSS_EXPONENT));
     (distance_m * factor).clamp(MIN_FIX_RADIUS_M, MAX_FIX_RADIUS_M)
@@ -96,9 +97,12 @@ pub struct Anchor {
 /// Laterate from observations. `anchors` maps BSSID (lowercase) to
 /// (floor, x, y, `eirp_dbm`). Needs >= 2 anchors for a fix; the radius
 /// reflects residual fit (>= 3) or a distance-based heuristic (2).
+#[allow(clippy::similar_names)]
+#[allow(clippy::many_single_char_names)]
+#[allow(clippy::too_many_lines)]
 #[must_use] pub fn laterate(
     obs: &[Observation],
-    anchors: &HashMap<String, (String, f64, f64, f64)>,
+    anchors: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
 ) -> Option<Fix> {
     let mut pts: Vec<(f64, f64, f64, String)> = Vec::new(); // x, y, dist, bssid
     let mut floors: HashMap<&str, f64> = HashMap::new(); // floor -> weight
@@ -251,6 +255,8 @@ pub struct Anchor {
 /// AP→cell segment. The likelihood is compared with the measured RCPI; cells
 /// within Δχ² = 2.30 (≈1σ for 2D position) of the best fit form a non-circular
 /// uncertainty region constrained by the floorplan walls.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix> {
     if obs.is_empty() {
         return None;
@@ -556,7 +562,7 @@ mod tests {
         40.0 + 30.0 * d_m.max(1.0).log10() * 3.0 / 3.0 // 40 dB @1m, 30/decade
     }
 
-    fn obs_for(anchors: &HashMap<String, (String, f64, f64, f64)>, x: f64, y: f64) -> Vec<Observation> {
+    fn obs_for(anchors: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>, x: f64, y: f64) -> Vec<Observation> {
         anchors
             .iter()
             .map(|(bssid, (_, ax, ay, eirp))| {
@@ -570,10 +576,10 @@ mod tests {
 
     #[test]
     fn rcpi_conversion() {
-        assert_eq!(rcpi_to_dbm(0), -110.0);
-        assert_eq!(rcpi_to_dbm(140), -40.0);
-        assert_eq!(rcpi_to_dbm(220), 0.0); // RCPI saturates at 220
-        assert_eq!(rcpi_to_dbm(255), 0.0); // clamped into range
+        crate::assert_f64_eq!(rcpi_to_dbm(0), -110.0);
+        crate::assert_f64_eq!(rcpi_to_dbm(140), -40.0);
+        crate::assert_f64_eq!(rcpi_to_dbm(220), 0.0); // RCPI saturates at 220
+        crate::assert_f64_eq!(rcpi_to_dbm(255), 0.0); // clamped into range
     }
 
     #[test]
@@ -704,9 +710,9 @@ mod range_tests {
 
     #[test]
     fn rssi_outer_radius_has_floor_and_cap() {
-        assert_eq!(rssi_outer_radius_m(0.5), 2.0);
+        crate::assert_f64_eq!(rssi_outer_radius_m(0.5), 2.0);
         let r = rssi_outer_radius_m(10.0);
         assert!((15.0..16.0).contains(&r), "{r}");
-        assert_eq!(rssi_outer_radius_m(100.0), 40.0);
+        crate::assert_f64_eq!(rssi_outer_radius_m(100.0), 40.0);
     }
 }

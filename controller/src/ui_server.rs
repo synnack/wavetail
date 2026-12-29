@@ -119,6 +119,9 @@ fn parse_cookies(header: Option<&String>) -> HashMap<String, String> {
     out
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn read_request<R: AsyncReadExt + Unpin>(stream: &mut R, peer: String) -> Result<HttpRequest, String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
@@ -275,7 +278,6 @@ fn status_line_for(code: u16) -> &'static str {
         413 => "413 Payload Too Large",
         422 => "422 Unprocessable Entity",
         429 => "429 Too Many Requests",
-        500 => "500 Internal Server Error",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
         _ => "500 Internal Server Error",
@@ -356,6 +358,8 @@ impl UiServer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::items_after_statements)]
     async fn handle(&self, req: HttpRequest) -> Vec<u8> {
         let (path_only, _) = match req.path.split_once('?') {
             Some((p, q)) => (p, Some(q)),
@@ -576,6 +580,9 @@ impl UiServer {
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_ui_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,

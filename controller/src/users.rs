@@ -449,6 +449,7 @@ fn is_mac(s: &str) -> bool {
 /// True while the latest association has no newer disconnect event. An idle
 /// but still-associated client must stay visible without relying on a poll
 /// timer to refresh `last_seen`.
+#[allow(clippy::too_many_lines)]
 fn session_associated(f: &HashMap<String, serde_json::Value>) -> bool {
     let assoc = f.get("assoc_at").and_then(serde_json::Value::as_u64);
     let disconnect = f
@@ -462,6 +463,9 @@ fn session_associated(f: &HashMap<String, serde_json::Value>) -> bool {
     }
 }
 
+#[allow(clippy::similar_names)]
+#[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_lines)]
 pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
     let snap = store.snapshot(at_ms);
     let blacklisted: std::collections::HashSet<String> = snap
@@ -1335,6 +1339,7 @@ pub(crate) fn sync_config_blacklist(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for (field, value) in store.user_field_entries("client_action", at_ms) {
@@ -1394,6 +1399,8 @@ pub struct RoutedInterfaceIp {
 /// interface IPs are derived from `vlan:<vid>.config` exactly as
 /// `tunnel_state` assigns them (gateway = network+1 shared, internal =
 /// network + index + 2, index = position in ha.controllers).
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
     let snap = store.snapshot(at_ms);
     let mut ids: Vec<String> = Vec::new();

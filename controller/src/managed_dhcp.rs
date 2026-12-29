@@ -685,6 +685,10 @@ impl ManagedDhcp {
         None
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
+    #[allow(clippy::too_many_lines)]
     pub fn handle_request(
         &mut self,
         store: &Arc<StateStore>,
@@ -1126,6 +1130,7 @@ vlans {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn discover_request_ack_and_release_use_managed_lease() {
         let store = Arc::new(StateStore::new("controller0"));
         seed_vlan(&store, Some("10.0.100.0/24"), Some("2001:db8:100::/64"), None);

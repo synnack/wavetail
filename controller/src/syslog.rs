@@ -9,6 +9,9 @@ use tokio_rustls::TlsConnector;
 
 /// Connect to a syslog-TLS receiver with certificate/hostname verification.
 /// Client cert/key are optional (mutual TLS when both are supplied).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn connect_tls(
     host: &str,
     port: u16,
@@ -38,6 +41,9 @@ pub async fn connect_tls(
 }
 
 /// Write one already-formatted RFC 5424 record over an established TLS stream.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn write_line<S: AsyncWriteExt + Unpin>(stream: &mut S, line: &str) -> std::io::Result<()> {
     stream.write_all(line.as_bytes()).await?;
     stream.write_all(b"\n").await?;

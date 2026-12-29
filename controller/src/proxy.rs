@@ -47,7 +47,9 @@ fn nd_reply_destination(ns: &NdNeighborSolicitation) -> [u8; IPV6_ADDR_LEN] {
     }
 }
 
-fn is_self_request(requester_mac: &[u8; ETHERNET_ADDR_LEN], owner_mac: &[u8; ETHERNET_ADDR_LEN]) -> bool {
+fn is_self_request(requester_mac: impl std::borrow::Borrow<[u8; ETHERNET_ADDR_LEN]>, owner_mac: impl std::borrow::Borrow<[u8; ETHERNET_ADDR_LEN]>) -> bool {
+        let owner_mac = std::borrow::Borrow::<[u8; ETHERNET_ADDR_LEN]>::borrow(&owner_mac);
+        let requester_mac = std::borrow::Borrow::<[u8; ETHERNET_ADDR_LEN]>::borrow(&requester_mac);
     requester_mac == owner_mac
 }
 
@@ -146,6 +148,7 @@ impl ProxyEngine {
 
     /// Refresh bindings, controller topology, client ownership, and upstream
     /// Full resync from targeted field indexes (startup / rare topology change).
+    #[allow(clippy::too_many_lines)]
     pub fn sync_from_store(&mut self, store: &crate::StateStore) {
         let now = crate::now_ms();
         if let Some(v) = store.get(
@@ -484,7 +487,8 @@ impl ProxyEngine {
             .insert(controller.to_string(), healthy);
     }
 
-    pub fn register_client(&mut self, binding: ClientBinding) {
+    pub fn register_client(&mut self, binding: impl std::borrow::Borrow<ClientBinding>) {
+        let binding = binding.borrow();
         let own = ClientOwnership {
             mac: binding.mac,
             ap: binding.ap.clone(),
@@ -593,8 +597,9 @@ impl ProxyEngine {
         self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
     fn mdns_device_allows(
-        pol: &MdnsPolicy, mac: &[u8; 6], vlan: Option<u16>, services: &[String],
+        pol: &MdnsPolicy, mac: impl std::borrow::Borrow<[u8; 6]>, vlan: Option<u16>, services: &[String],
     ) -> bool {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
         if services.is_empty() { return false; }
         // Exact (MAC, VLAN) entry first; a legacy unrestricted entry (None)
         // is the fallback for any VLAN.
@@ -679,7 +684,7 @@ impl ProxyEngine {
         let req = parse_arp_request(frame)?;
         let target = IpAddr::from(req.target_ip);
         let client = self.client_for_ip(target)?;
-        if !self.should_proxy_client(client) || is_self_request(&req.sender_mac, &client.mac) {
+        if !self.should_proxy_client(client) || is_self_request(req.sender_mac, client.mac) {
             return None;
         }
         // Preserve the target's real MAC in the reply.
@@ -694,7 +699,7 @@ impl ProxyEngine {
         let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
         let reply_dst = nd_reply_destination(&ns);
         if let Some(client) = self.client_for_ip(target) {
-            if !self.should_proxy_client(client) || is_self_request(&requester_mac, &client.mac) {
+            if !self.should_proxy_client(client) || is_self_request(requester_mac, client.mac) {
                 return None;
             }
             return Some(build_nd_na(&ns.target_ipv6, client.mac, &reply_dst, requester_mac));
@@ -707,7 +712,7 @@ impl ProxyEngine {
         }
         let now = crate::now_ms();
         let router = self.ra_cache.router_by_ipv6(&ns.target_ipv6, now)?;
-        if is_self_request(&requester_mac, &router.router_mac) {
+        if is_self_request(requester_mac, router.router_mac) {
             return None;
         }
         Some(build_nd_na(&ns.target_ipv6, router.router_mac, &reply_dst, requester_mac))

@@ -198,7 +198,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         .dataplane_shards
         .unwrap_or_else(|| cores.saturating_sub(1).max(1))
         .clamp(1, cores.max(1));
-    if let Err(e) = wavetail_core::dp_supervisor::spawn(store.clone(), shards).await {
+    if let Err(e) = wavetail_core::dp_supervisor::spawn(store.clone(), shards) {
         eprintln!("dp supervisor unavailable ({e}); falling back to in-process dataplane");
         wavetail_core::dataplane::spawn(store.clone());
     }
@@ -379,7 +379,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
             timeout: proxy.timeout,
         };
         wavetail_core::eap_relay::init(relay_cfg);
-        wavetail_core::eap_relay::warm_up().await;
+        wavetail_core::eap_relay::warm_up();
         wavetail_core::eap_relay::spawn_accounting(store.clone());
         if let Some(listen) = cfg.radius_listen.clone() {
             let addr: SocketAddr = listen.parse()?;
@@ -423,7 +423,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         // shutdown left AdminDown in bfdd's runtime config.
         {
             let lan_ip = wavetail_core::tunnel_state::discover_lan_ip().unwrap_or_default();
-            for ap_ip in wavetail_core::tunnel_state::known_ap_endpoints(&store).await {
+            for ap_ip in wavetail_core::tunnel_state::known_ap_endpoints(&store) {
                 if ap_ip == lan_ip { continue; }
                 let script = format!("conf t\nbfd\n peer {ap_ip}\n no shutdown\nend\n");
                 let _ = std::process::Command::new("vtysh")
@@ -602,7 +602,7 @@ pub async fn graceful_shutdown_with_env(
     //    itself and originates its own Type-2 routes; ours withdraw on the
     //    next evpn::sync.
     let lan_ip = lan_ip_of().unwrap_or_default();
-    for ap_ip in wavetail_core::tunnel_state::known_ap_endpoints(store).await {
+    for ap_ip in wavetail_core::tunnel_state::known_ap_endpoints(store) {
         if ap_ip == lan_ip { continue; }
         ap_admin_down(&ap_ip);
         trace.admin_downed.push(ap_ip);

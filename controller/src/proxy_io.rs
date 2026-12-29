@@ -698,8 +698,9 @@ pub(crate) fn valid_dhcpv4_timing_frame(frame: &[u8], msg: &crate::ha::DhcpV4Mes
 }
 
 pub(crate) fn valid_dhcpv6_timing_frame(
-    frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: &[u8; 6],
+    frame: &[u8], msg: &crate::ha::DhcpV6Message, client_mac: impl std::borrow::Borrow<[u8; 6]>,
 ) -> bool {
+        let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
     if frame.len() < ETH_HDR_LEN + IPV6_HDR_LEN + UDP_HDR_LEN
         || frame[12..14] != ETH_P_IPV6.to_be_bytes()
     {
@@ -849,7 +850,8 @@ pub(crate) fn valid_client_nd_timing_frame(frame: &[u8]) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: &[u8; 6]) -> bool {
+pub(crate) fn valid_nd_timing_frame(frame: &[u8], reply: bool, mac: impl std::borrow::Borrow<[u8; 6]>) -> bool {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     if frame.len() < 14 + 40 + 8 || frame[12..14] != [0x86, 0xdd] {
         return false;
     }
@@ -1086,6 +1088,7 @@ fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
 /// the frame unchanged) when the frame is not a parseable DHCP request,
 /// the option would not fit, or a relay upstream already tagged it
 /// (RFC 3046 §2.1: never add a second).
+#[allow(clippy::similar_names)]
 fn insert_dhcpv4_option82(frame: &[u8], circuit_id: &str, remote_id: &str) -> Option<Vec<u8>> {
     if frame.len() < 14 + 20 + 8 + 240 {
         return None;
@@ -1207,6 +1210,7 @@ fn strip_dhcpv4_option82(frame: &[u8]) -> Option<Vec<u8>> {
 /// analogue — servers that don't consume it ignore unknown options
 /// harmlessly. Returns None for unparseable frames or if the message
 /// already carries one. `frame` must be un-VLAN-tagged.
+#[allow(clippy::similar_names)]
 fn insert_dhcpv6_interface_id(frame: &[u8], interface_id: &str) -> Option<Vec<u8>> {
     if frame.len() < 14 + 40 + 8 + 4 {
         return None;
@@ -1282,6 +1286,7 @@ fn record_dhcpv4_reply_lease(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn record_tunnel_binding(
     shared: &Arc<Mutex<ProxyShared>>, clean: &[u8], ethertype: u16, now: u64,
 ) {
@@ -1327,6 +1332,7 @@ fn record_tunnel_binding(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_tunnel_frame(
     iface: &str,
     vlan: u16,
@@ -1532,7 +1538,7 @@ pub(crate) fn handle_tunnel_frame(
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                         crate::fingerprint::record_mac(&store, mac);
                         crate::fingerprint::record_dhcpv6(&store, &mac_s, &msg);
-                        if valid_dhcpv6_timing_frame(&clean, &msg, &mac) {
+                        if valid_dhcpv6_timing_frame(&clean, &msg, mac) {
                             crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
                         }
                         // DHCPv6 analogue of option 82: Interface-ID (option
@@ -1603,7 +1609,7 @@ pub(crate) fn handle_tunnel_frame(
     }
     if clean.len() >= 12 && icmpv6_type(&clean) == Some(133) {
         let client_mac: [u8; 6] = clean[6..12].try_into().unwrap();
-        if valid_nd_timing_frame(&clean, false, &client_mac) {
+        if valid_nd_timing_frame(&clean, false, client_mac) {
             if let Some(store) = shared.lock().unwrap().store.clone() {
                 let mac_s = crate::splitmac::mac_str(&client_mac);
                 crate::users::record_rs(&store, &mac_s, vlan, now, !rs_replies.is_empty());
@@ -1629,6 +1635,7 @@ pub(crate) fn handle_tunnel_frame(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_wired_frame(
     vlan: u16,
     frame: &[u8],
@@ -1715,7 +1722,7 @@ pub(crate) fn handle_wired_frame(
                             if let Some(store) = shared.lock().unwrap().store.clone() {
                                 let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                                if valid_dhcpv6_timing_frame(&clean, &msg, &mac) {
+                                if valid_dhcpv6_timing_frame(&clean, &msg, mac) {
                                     crate::users::record_dhcpv6_timing(&store, &mac_s, vlan, &msg, now);
                                 }
                             }
@@ -1779,13 +1786,17 @@ fn sync_port_worker(
 }
 
 fn worker(
-    iface: String,
+    iface: impl AsRef<str>,
     iface_index: i32,
-    port_vlan: Arc<AtomicU16>,
+    port_vlan: impl std::borrow::Borrow<Arc<AtomicU16>>,
     is_wired: bool,
-    engine: Arc<Mutex<ProxyEngine>>,
-    shared: Arc<Mutex<ProxyShared>>,
+    engine: impl std::borrow::Borrow<Arc<Mutex<ProxyEngine>>>,
+    shared: impl std::borrow::Borrow<Arc<Mutex<ProxyShared>>>,
 ) {
+        let iface = iface.as_ref();
+        let port_vlan = port_vlan.borrow();
+        let engine = engine.borrow();
+        let shared = shared.borrow();
     let Some(fd) = open_packet_socket(iface_index) else {
         eprintln!("proxy: cannot open AF_PACKET on '{iface}'");
         return;
@@ -1795,14 +1806,14 @@ fn worker(
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
         if rc < 0 {
-            if ifindex(&iface) != Some(iface_index) {
+            if ifindex(iface) != Some(iface_index) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         if rc == 0 {
-            if ifindex(&iface) != Some(iface_index) {
+            if ifindex(iface) != Some(iface_index) {
                 break;
             }
             continue;
@@ -1829,21 +1840,21 @@ fn worker(
             continue;
         }
         let frame = &buf[..n as usize];
-        if !worker_accepts_frame(&iface, is_wired, sll.sll_pkttype, frame) {
+        if !worker_accepts_frame(iface, is_wired, sll.sll_pkttype, frame) {
             continue;
         }
         let vlan = frame_vlan(frame, port_vlan.load(Ordering::Relaxed));
         let now = crate::now_ms();
         if is_wired {
-            handle_wired_frame(vlan, frame, now, &engine, &shared);
+            handle_wired_frame(vlan, frame, now, engine, shared);
         } else {
             handle_tunnel_frame(
-                &iface,
+                iface,
                 vlan,
                 frame,
                 now,
-                &engine,
-                &shared,
+                engine,
+                shared,
                 sll.sll_pkttype == libc::PACKET_OUTGOING,
             );
         }
@@ -1851,7 +1862,9 @@ fn worker(
 }
 
 /// Emit due exact-copy RAs toward wireless clients via their tunnel port.
-fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
+fn ra_sender(engine: impl std::borrow::Borrow<Arc<Mutex<ProxyEngine>>>, shared: impl std::borrow::Borrow<Arc<Mutex<ProxyShared>>>) {
+        let shared = shared.borrow();
+        let engine = engine.borrow();
     loop {
         let now = crate::now_ms();
         let due = {
@@ -1870,7 +1883,10 @@ fn ra_sender(engine: Arc<Mutex<ProxyEngine>>, shared: Arc<Mutex<ProxyShared>>) {
     }
 }
 
-pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<ProxyShared>>, store: Arc<StateStore>) {
+pub(crate) fn relay_receiver(sock: impl std::borrow::Borrow<Arc<std::net::UdpSocket>>, shared: impl std::borrow::Borrow<Arc<Mutex<ProxyShared>>>, store: impl std::borrow::Borrow<Arc<StateStore>>) {
+        let store = store.borrow();
+        let shared = shared.borrow();
+        let sock = sock.borrow();
     let mut buf = vec![0u8; 4096];
     loop {
         match sock.recv_from(&mut buf) {
@@ -1879,11 +1895,11 @@ pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<P
                 let now = crate::now_ms();
                 let out = {
                     let mut sh = shared.lock().unwrap();
-                    sh.managed_dhcp.handle_relay_reply(&store, &buf[..n], server_ip, now)
+                    sh.managed_dhcp.handle_relay_reply(store, &buf[..n], server_ip, now)
                 };
                 let Some((vlan, mac, frame)) = out else { continue; };
                 if let Some(msg) = ha::parse_dhcpv4(&frame) {
-                    record_dhcpv4_reply_lease(&store, &frame, &msg, vlan, now);
+                    record_dhcpv4_reply_lease(store, &frame, &msg, vlan, now);
                 }
                 if let Some(clean) = rewrite_dhcpv4_reply(&frame, mac) {
                     let iface = shared.lock().unwrap().client_ifaces.get(&(vlan, mac)).cloned();
@@ -1901,7 +1917,8 @@ pub(crate) fn relay_receiver(sock: Arc<std::net::UdpSocket>, shared: Arc<Mutex<P
     }
 }
 
-fn supervisor(store: Arc<StateStore>, controller_id: String) {
+fn supervisor(store: impl std::borrow::Borrow<Arc<StateStore>>, controller_id: String) {
+        let store = store.borrow();
     let engine = Arc::new(Mutex::new(ProxyEngine::new(
         controller_id,
         Vec::new(),
@@ -1946,12 +1963,12 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         }
         let (changed, ra_keys, full) = store.take_proxy_dirty();
         if full {
-            engine.lock().unwrap().sync_from_store(&store);
+            engine.lock().unwrap().sync_from_store(store);
         } else if !changed.is_empty() || !ra_keys.is_empty() {
             engine
                 .lock()
                 .unwrap()
-                .apply_client_changes(&store, &changed, &ra_keys, crate::now_ms());
+                .apply_client_changes(store, &changed, &ra_keys, crate::now_ms());
         }
         if full || !changed.is_empty() || !ra_keys.is_empty() {
             emit_ownership_announcements(&engine, &shared);
@@ -1959,7 +1976,7 @@ fn supervisor(store: Arc<StateStore>, controller_id: String) {
         {
             let now = crate::now_ms();
             let mut sh = shared.lock().unwrap();
-            sh.managed_dhcp.sync_periodic(&store, now);
+            sh.managed_dhcp.sync_periodic(store, now);
         }
         solicit_missing_vlans(&shared, &mut solicited_vlans);
         for (name, vlan, is_wired) in bridge_ports() {

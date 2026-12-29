@@ -29,6 +29,7 @@ fn rdtsc() -> u64 {
 
 const FLEET_KDL: &str = include_str!("../../tests/fixtures/fleet.kdl");
 
+#[allow(clippy::similar_names)]
 fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
     // Warm up caches / branch predictors and calibrate iteration count.
     f();
@@ -98,6 +99,7 @@ fn fixture_tk(suite: &str) -> splitmac::TkEntry {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn fixture_store() -> Arc<StateStore> {
     let store = Arc::new(StateStore::new("bench"));
     let aa = "6e:63:f8:51:d9:52";
@@ -118,6 +120,11 @@ fn fixture_store() -> Arc<StateStore> {
 }
 
 /// Run all local controller benchmarks.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 pub fn run() {
     // Ramp the CPU out of idle before the first measurement.
     let spin_until = Instant::now() + Duration::from_millis(300);
@@ -347,7 +354,7 @@ pub fn run() {
     active_ifaces.insert("gre-eth1.102".to_string(), 8);
     measure("dataplane::target_ifindices learned", 0, || {
         black_box(dataplane::target_ifindices(
-            &sta,
+            sta,
             &client_ifaces,
             &active_ifaces,
         ));
@@ -361,10 +368,10 @@ pub fn run() {
         black_box(splitmac::list_tks(&store, now));
     });
     measure("dataplane::downlink_recipients unicast", 0, || {
-        black_box(dataplane::downlink_recipients(&store, &sta, now));
+        black_box(dataplane::downlink_recipients(&store, sta, now));
     });
     measure("dataplane::downlink_recipients multicast", 0, || {
-        black_box(dataplane::downlink_recipients(&store, &[0xff; 6], now));
+        black_box(dataplane::downlink_recipients(&store, [0xff; 6], now));
     });
 
     // --- State store ---

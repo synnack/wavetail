@@ -178,7 +178,7 @@ pub fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, Stri
 fn is_neighbor(
     a: (&str, f64, f64),
     b: (&str, f64, f64),
-    floor_z: &HashMap<String, f64>,
+    floor_z: &HashMap<String, f64, impl std::hash::BuildHasher>,
 ) -> bool {
     let dz = (floor_z.get(a.0).copied().unwrap_or(0.0)
         - floor_z.get(b.0).copied().unwrap_or(0.0))
@@ -200,8 +200,8 @@ fn is_neighbor(
 pub fn desired_neighbors(
     store: &StateStore,
     ap: &str,
-    positions: &HashMap<String, (String, f64, f64)>, // ap → (floor, x, y)
-    floor_z: &HashMap<String, f64>,
+    positions: &HashMap<String, (String, f64, f64), impl std::hash::BuildHasher>, // ap → (floor, x, y)
+    floor_z: &HashMap<String, f64, impl std::hash::BuildHasher>,
     at: u64,
 ) -> HashMap<String, Vec<NeighborEntry>> {
     let Some(&(ref my_floor, mx, my)) = positions.get(ap) else {
@@ -264,8 +264,8 @@ pub fn desired_neighbors(
 pub fn desired_neighbors_json(
     store: &StateStore,
     ap: &str,
-    positions: &HashMap<String, (String, f64, f64)>,
-    floor_z: &HashMap<String, f64>,
+    positions: &HashMap<String, (String, f64, f64), impl std::hash::BuildHasher>,
+    floor_z: &HashMap<String, f64, impl std::hash::BuildHasher>,
     at: u64,
 ) -> HashMap<String, Vec<serde_json::Value>> {
     desired_neighbors(store, ap, positions, floor_z, at)

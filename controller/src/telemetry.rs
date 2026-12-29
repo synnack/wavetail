@@ -11,10 +11,16 @@ use std::sync::RwLock;
 
 static CLICKHOUSE_URL: RwLock<Option<String>> = RwLock::new(None);
 
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn set_clickhouse_url(url: Option<String>) {
     *CLICKHOUSE_URL.write().unwrap() = url;
 }
 
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn clickhouse_url() -> Option<String> {
     CLICKHOUSE_URL.read().unwrap().clone()
 }
@@ -51,6 +57,7 @@ pub struct Overview {
 /// list (and search) lives in the Clients tab, which filters server-side.
 const OVERVIEW_USER_CAP: usize = 1000;
 
+#[allow(clippy::too_many_lines)]
 pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
     let aps = crate::users::build_aps(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -852,6 +859,7 @@ fn parse_clients_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
     Ok(by_t.into_iter().map(|(t_ms, value)| TimePoint { t_ms, value }).collect())
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u64) -> ApDetail {
     let ov = overview(store, at_ms);
     let mut status_reasons = Vec::new();
@@ -1195,6 +1203,7 @@ fn rank_worst_clients(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> DashboardData {
     let ov = overview(store, at_ms);
     let users = crate::users::build_users(store, at_ms);
@@ -1481,6 +1490,7 @@ struct HealthMetrics {
     telemetry_seen: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 fn evaluate_client_health(m: &HealthMetrics, state_trouble: &[String]) -> ClientHealth {
     let mut reasons: Vec<String> = Vec::new();
     let mut bad = false;
@@ -1775,6 +1785,7 @@ fn parse_log_rows(text: &str) -> Result<Vec<StaLogRow>, String> {
 /// Aggregate raw station metric rows into dashboard points, computing
 /// goodput from counter deltas (bytes/s -> bits/s) and preserving signal,
 /// expected throughput, retry/failure and airtime values.
+#[allow(clippy::too_many_lines)]
 fn build_goodput_series(rows: &[(i64, String, f64)]) -> Vec<TelemetryPoint> {
     #[derive(Default)]
     struct Bucket {
@@ -2083,6 +2094,7 @@ pub fn estimate_goodput(
 
 /// Latest serving-AP RSSI for a client from the telemetry backend, if any.
 /// Prefers the averaged metric; used only for coarse locate range estimates.
+#[allow(clippy::too_many_lines)]
 pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     let url = clickhouse_url()?;
     let m = ch_escape(mac);
@@ -2112,6 +2124,8 @@ pub async fn latest_station_signal(mac: &str) -> Option<f64> {
     avg.or(raw)
 }
 
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);
@@ -2432,6 +2446,9 @@ fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<cra
 }
 /// Long-term per-channel noise and not-ours airtime utilisation from survey
 /// telemetry. Returns an empty list when no `ClickHouse` backend is configured.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn rf_channel_observations(days: u32) -> Result<Vec<crate::rf::ChannelObservation>, String> {
     let Some(url) = clickhouse_url() else { return Ok(Vec::new()); };
     let (noise_q, airtime_q) = channel_history_queries(days);
@@ -2523,9 +2540,9 @@ mod tests {
     #[test]
     fn goodput_estimate_models_overhead_and_multi_client_contention() {
         let one = estimate_goodput(Some(100_000_000.0), Some(50_000_000.0), Some(90_000_000.0), Some(25.0), Some("5g"), 1);
-        assert_eq!(one.available_airtime_pct, 75.0);
-        assert_eq!(one.contention_factor, 1.0);
-        assert_eq!(one.usable_airtime_pct, 75.0);
+        crate::assert_f64_eq!(one.available_airtime_pct, 75.0);
+        crate::assert_f64_eq!(one.contention_factor, 1.0);
+        crate::assert_f64_eq!(one.usable_airtime_pct, 75.0);
         assert!(one.preamble_us > 0.0 && one.backoff_us > 0.0 && one.sifs_us > 0.0);
         assert!(one.protocol_efficiency_downlink.unwrap() < 1.0);
         assert_eq!(one.driver_expected_bps, Some(90_000_000.0));
@@ -2547,7 +2564,7 @@ mod tests {
         assert!(busy.effective_competing_clients > 7.0);
         assert!(busy.usable_airtime_pct < 10.0);
         let full = estimate_goodput(Some(100_000_000.0), None, None, None, Some("5g"), 1);
-        assert_eq!(full.available_airtime_pct, 100.0);
+        crate::assert_f64_eq!(full.available_airtime_pct, 100.0);
         assert!(full.protocol_efficiency_downlink.unwrap() < 1.0);
         assert!(full.estimated_downlink_bps.unwrap() < 100_000_000.0);
     }
@@ -2625,8 +2642,8 @@ mod tests {
         ]);
         assert!((v[0].value - 101.1 * 100.0 / 255.0).abs() < 1e-9);
         assert!((v[1].value - 100.0).abs() < 1e-9);
-        assert_eq!(v[2].value, 87.5);
-        assert_eq!(v[3].value, 0.0);
+        crate::assert_f64_eq!(v[2].value, 87.5);
+        crate::assert_f64_eq!(v[3].value, 0.0);
         let max = v.iter().map(|p| p.value).fold(0.0, f64::max);
         assert!(max <= 100.0, "axis can no longer stretch past 100: {max}");
     }
@@ -2696,7 +2713,7 @@ mod tests {
         let chans = top_channels(&metrics, false, 10);
         assert!(chans.iter().any(|c| c.band == "5g" && c.channel == 36 && c.hosts == 2));
         let series = parse_time_series_rows(r#"{"t_ms":1000,"v":0.5}"#).unwrap();
-        assert_eq!(series[0].value, 0.5);
+        crate::assert_f64_eq!(series[0].value, 0.5);
         let mut m = std::collections::HashMap::new();
         m.insert("2g".to_string(), 2); m.insert("5g".to_string(), 3);
         let pie = pie_from_counts(m);
@@ -2736,17 +2753,17 @@ mod tests {
 
     #[test]
     fn airtime_255_normalization_to_percent() {
-        assert_eq!(normalize_airtime_pct(255.0), 100.0);
+        crate::assert_f64_eq!(normalize_airtime_pct(255.0), 100.0);
         assert!((normalize_airtime_pct(127.5) - 50.0).abs() < 1e-9);
-        assert_eq!(normalize_airtime_pct(12.5), 12.5);
-        assert_eq!(normalize_airtime_pct(-5.0), 0.0);
+        crate::assert_f64_eq!(normalize_airtime_pct(12.5), 12.5);
+        crate::assert_f64_eq!(normalize_airtime_pct(-5.0), 0.0);
         let rows = parse_interfaces_rows(
             r#"{"host":"ap1","device":"w5v0","channel":36,"freq":5180,"airtime":255,"noise":-90}"#,
         ).unwrap();
-        assert_eq!(rows[0].airtime, 100.0);
+        crate::assert_f64_eq!(rows[0].airtime, 100.0);
         let r = parse_radio_series_rows(r#"{"t_ms":60000,"device":"w5v100","v":255}"#).unwrap();
         let series = aggregate_radio_series(r, true);
-        assert_eq!(series[0].points[0].value, 100.0);
+        crate::assert_f64_eq!(series[0].points[0].value, 100.0);
     }
 
     #[test]
@@ -2759,14 +2776,14 @@ mod tests {
         let noise = aggregate_radio_series(r.clone(), false);
         assert_eq!(noise.len(), 2);
         assert!(noise.iter().all(|s| !s.device.contains('v')));
-        assert_eq!(noise.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -88.0);
+        crate::assert_f64_eq!(noise.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -88.0);
         let airtime = aggregate_radio_series(r, true);
-        assert_eq!(airtime.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -86.0);
+        crate::assert_f64_eq!(airtime.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -86.0);
         let c = parse_clients_series_rows(r#"{"t_ms":60000,"device":"w5v100","v":2}
 {"t_ms":60000,"device":"w2v5","v":1}
 {"t_ms":120000,"device":"w5v100","v":3}"#).unwrap();
-        assert_eq!(c[0].value, 3.0);
-        assert_eq!(c[1].value, 3.0);
+        crate::assert_f64_eq!(c[0].value, 3.0);
+        crate::assert_f64_eq!(c[1].value, 3.0);
         assert!(ap_radio_series_query("ap1", "wlan_active_channel_noise_dbm", 3600).contains("host = 'ap1'"));
     }
 
@@ -2848,10 +2865,10 @@ mod tests {
         assert_eq!(series.len(), 2);
         let corp = series.iter().find(|s| s.ssid == "corp").unwrap();
         assert_eq!(corp.points.len(), 2);
-        assert_eq!(corp.points[0].value, 2.0);
-        assert_eq!(corp.points[1].value, 3.0);
+        crate::assert_f64_eq!(corp.points[0].value, 2.0);
+        crate::assert_f64_eq!(corp.points[1].value, 3.0);
         let guest = series.iter().find(|s| s.ssid == "guest").unwrap();
-        assert_eq!(guest.points[0].value, 1.0);
+        crate::assert_f64_eq!(guest.points[0].value, 1.0);
     }
 
     #[test]

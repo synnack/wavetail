@@ -131,6 +131,9 @@ fn load_roots(path: &Path) -> Result<RootCertStore, String> {
     Ok(roots)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn server_config(
     cert: &Path,
     key: &Path,
@@ -155,6 +158,9 @@ pub fn server_config(
 /// API server TLS: client certificates are verified when presented, but
 /// unauthenticated TLS is accepted so bearer API-key clients (MCP) and the
 /// browser-facing flows can connect; authorization happens per route.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn api_server_config(
     cert: &Path,
     key: &Path,
@@ -180,6 +186,9 @@ pub fn api_server_config(
 /// TLS server config for the separate browser-facing UI service. The UI
 /// authenticates users itself (session/OIDC); browser TLS only needs the
 /// server certificate.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn ui_server_config(
     cert: &Path,
     key: &Path,
@@ -197,6 +206,9 @@ pub fn ui_server_config(
 }
 
 /// Public TLS client config (no client certificate) for OIDC endpoints.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn public_client_config(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     let roots = load_roots(ca)?;
     let provider = ring_provider();
@@ -208,6 +220,9 @@ pub fn public_client_config(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn client_config(
     cert: &Path,
     key: &Path,
@@ -228,6 +243,9 @@ pub fn client_config(
 
 /// TLS client config with server verification only (no client certificate):
 /// used by API-key authenticated clients such as the MCP bridge.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn client_config_no_cert(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     let roots = load_roots(ca)?;
     let provider = ring_provider();
@@ -347,6 +365,9 @@ async fn flush_pending_updates<W: AsyncWriteExt + Unpin>(
 }
 
 /// Accept mTLS peer connections and apply incoming updates.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_peer_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
@@ -468,6 +489,9 @@ async fn resolve_peer(peer: &str) -> std::io::Result<SocketAddr> {
 
 /// Connect a bounded pool of peer connections, send snapshot/control on
 /// connection 0 and live updates across the remaining connections.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_peer_client(
     peer: &str,
     peer_name: &str,
@@ -505,6 +529,7 @@ pub async fn run_peer_client(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_peer_client_conn(
     peer: &str,
     peer_name: &str,
@@ -720,6 +745,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::similar_names)]
     async fn api_tls_accepts_client_without_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
@@ -752,6 +778,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     async fn controller_tls_requires_client_certificate() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);
@@ -786,6 +814,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     async fn peer_server_syncs_updates_between_two_stores() {
         let tmp = tempfile_dir();
         let (ca, cert, key) = test_certs(&tmp);

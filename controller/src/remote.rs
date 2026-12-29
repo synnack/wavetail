@@ -57,6 +57,9 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
 }
 
 impl RemoteController {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn new(
         api_url: &str,
         cert: &Path,
@@ -76,6 +79,9 @@ impl RemoteController {
     }
 
     /// Client authenticated by bearer API key instead of a certificate.
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn new_api_key(api_url: &str, ca: &Path, api_key: &str) -> Result<Self, String> {
         validate_http_header("Authorization", &format!("Bearer {api_key}"))?;
         let (host, port, host_header, server_name) = parse_https_url(api_url)?;
@@ -90,6 +96,9 @@ impl RemoteController {
         })
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn request(
         &self,
         method: &str,
@@ -108,6 +117,9 @@ impl RemoteController {
 
     /// Raw request/response used by the UI proxy. Preserves status,
     /// Content-Type and body bytes (including SVG responses).
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn raw_request(
         &self,
         method: &str,
@@ -123,6 +135,7 @@ impl RemoteController {
         .map_err(|_| "controller request timed out".to_string())?
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn send_request(
         &self,
         method: &str,
@@ -241,6 +254,9 @@ impl RemoteController {
         Ok((status, content_type_resp, body_buf))
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn json(
         &self,
         method: &str,
@@ -358,6 +374,9 @@ async fn read_http_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> 
 }
 
 impl HttpClient {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn new(ca_file: Option<&std::path::Path>) -> Result<Self, String> {
         let default_ca = std::path::Path::new("/etc/ssl/certs/ca-certificates.crt");
         let ca = match ca_file {
@@ -378,6 +397,9 @@ impl HttpClient {
         Ok(Self { connector })
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub async fn request(
         &self,
         method: &str,
@@ -390,6 +412,7 @@ impl HttpClient {
             .map_err(|_| "HTTP request timed out".to_string())?
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn request_inner(
         &self,
         method: &str,

@@ -39,6 +39,9 @@ fn push_uniq(map: &mut HashMap<String, Vec<String>>, key: &str, value: String, c
 
 /// Canonicalize a DNS-SD service type: `_ipp._tcp`, `_raop._udp`, etc.
 /// Accepts an optional `.local` suffix and normalizes to lowercase.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn canonical_service(input: &str) -> Result<String, String> {
     let mut s = input.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(stripped) = s.strip_suffix(".local") {

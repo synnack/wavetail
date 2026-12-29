@@ -29,7 +29,7 @@ fn mm_to_m(value: f64) -> f64 {
 }
 
 const C0: f64 = 299_792_458.0;
-const EPS0: f64 = 8.854_187_8128e-12;
+const EPS0: f64 = 8.854_187_812_8e-12;
 const FREQ_2G_HZ: f64 = 2_437_000_000.0;
 const FREQ_5G_HZ: f64 = 5_500_000_000.0;
 const FREQ_6G_HZ: f64 = 6_115_000_000.0;
@@ -42,7 +42,7 @@ pub struct Material {
     /// Real part of the complex refractive index n (dimensionless).
     #[serde(default)]
     pub refractive_index: Option<f64>,
-    /// Power absorption coefficient alpha in Np/m. With n_c = n - j*kappa,
+    /// Power absorption coefficient alpha in Np/m. With `n_c` = n - j*kappa,
     /// kappa = alpha / (2*k0) and intensity decays as exp(-alpha*z).
     #[serde(default)]
     pub absorption_coefficient_np_per_m: Option<f64>,
@@ -50,13 +50,13 @@ pub struct Material {
     #[serde(default)]
     pub conductivity_s_per_m: f64,
     /// Legacy/alternative relative permittivity fields; used only when the
-    /// explicit refractive_index/absorption coefficient pair is absent.
+    /// explicit `refractive_index/absorption` coefficient pair is absent.
     #[serde(default)]
     pub epsilon_r: Option<f64>,
     #[serde(default)]
     pub loss_tangent: Option<f64>,
     /// ITU-R P.2040 frequency-dependent material model:
-    /// epsilon_r' = a * f_GHz^b, sigma = c * f_GHz^d (S/m).
+    /// `epsilon_r`' = a * `f_GHz^b`, sigma = c * `f_GHz^d` (S/m).
     #[serde(default)]
     pub permittivity_a: Option<f64>,
     #[serde(default)]
@@ -192,7 +192,7 @@ fn default_profiles() -> Vec<WallProfile> {
         WallProfile { name: "brick".into(), description: "Solid brick".into(), layers: vec![l("brick", 0.10)], parallel_paths: vec![] },
         WallProfile { name: "concrete".into(), description: "Reinforced concrete".into(), layers: vec![l("concrete", 0.20)], parallel_paths: vec![] },
         WallProfile { name: "glass".into(), description: "Single glazing".into(), layers: vec![l("glass", 0.006)], parallel_paths: vec![] },
-        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.00000002), l("glass", 0.006)], parallel_paths: vec![] },
+        WallProfile { name: "low_e_glazing".into(), description: "Low-e double glazing with metal film".into(), layers: vec![l("glass", 0.006), l("metal_film", 0.000_000_02), l("glass", 0.006)], parallel_paths: vec![] },
         WallProfile { name: "open".into(), description: "Open doorway / no wall".into(), layers: vec![], parallel_paths: vec![] },
     ]
 }
@@ -233,10 +233,13 @@ pub fn load_wall_profiles(store: &StateStore, at_ms: u64) -> HashMap<String, Wal
     out
 }
 
-pub fn default_material_list() -> Vec<Material> { default_materials() }
-pub fn default_profile_list() -> Vec<WallProfile> { default_profiles() }
+#[must_use] pub fn default_material_list() -> Vec<Material> { default_materials() }
+#[must_use] pub fn default_profile_list() -> Vec<WallProfile> { default_profiles() }
 
-pub fn validate_profile(profile: &WallProfile, materials: &HashMap<String, Material>) -> Result<(), String> {
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+pub fn validate_profile(profile: &WallProfile, materials: &HashMap<String, Material, impl std::hash::BuildHasher>) -> Result<(), String> {
     if profile.name.trim().is_empty() {
         return Err("wall profile name required".into());
     }
@@ -278,12 +281,16 @@ pub fn validate_profile(profile: &WallProfile, materials: &HashMap<String, Mater
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::many_single_char_names)]
 pub fn validate_material(m: &Material) -> Result<(), String> {
     if m.id.trim().is_empty() {
         return Err("material id required".into());
     }
     let itu_fields = [m.permittivity_a, m.permittivity_b, m.conductivity_c, m.conductivity_d];
-    if itu_fields.iter().any(|v| v.is_some()) {
+    if itu_fields.iter().any(std::option::Option::is_some) {
         let a = m.permittivity_a.ok_or("permittivity_a required with ITU model")?;
         let b = m.permittivity_b.ok_or("permittivity_b required with ITU model")?;
         let c = m.conductivity_c.ok_or("conductivity_c required with ITU model")?;
@@ -319,7 +326,8 @@ pub fn validate_material(m: &Material) -> Result<(), String> {
 
 /// Evaluate a single series layer stack at one frequency using a multilayer
 /// transmission-line matrix.
-fn wall_response_layers(layers: &[WallLayer], materials: &HashMap<String, Material>, freq_hz: f64) -> WallResponse {
+#[allow(clippy::many_single_char_names)]
+fn wall_response_layers(layers: &[WallLayer], materials: &HashMap<String, Material, impl std::hash::BuildHasher>, freq_hz: f64) -> WallResponse {
     let omega = 2.0 * PI * freq_hz;
     let k0 = omega / C0;
     // identity matrix
@@ -374,10 +382,10 @@ fn wall_response_layers(layers: &[WallLayer], materials: &HashMap<String, Materi
 
 /// Evaluate a wall profile at one frequency using a multilayer
 /// transmission-line matrix. Heterogeneous profiles with parallel paths are
-/// incoherently area-weighted (T = sum f_i T_i, R = sum f_i R_i), which is
+/// incoherently area-weighted (T = sum `f_i` `T_i`, R = sum `f_i` `R_i`), which is
 /// appropriate when the lateral structure (e.g. studs at 600 mm) is large
 /// compared to the wavelength.
-pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material>, freq_hz: f64) -> WallResponse {
+#[must_use] pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material, impl std::hash::BuildHasher>, freq_hz: f64) -> WallResponse {
     if profile.parallel_paths.is_empty() {
         return wall_response_layers(&profile.layers, materials, freq_hz);
     }
@@ -407,7 +415,7 @@ pub fn wall_response(profile: &WallProfile, materials: &HashMap<String, Material
     }
 }
 
-pub fn band_frequency_hz(band: &str) -> Option<f64> {
+#[must_use] pub fn band_frequency_hz(band: &str) -> Option<f64> {
     match band {
         "2g" => Some(FREQ_2G_HZ),
         "5g" => Some(FREQ_5G_HZ),
@@ -416,7 +424,7 @@ pub fn band_frequency_hz(band: &str) -> Option<f64> {
     }
 }
 
-pub fn band_frequency_mhz(band: &str) -> Option<f64> {
+#[must_use] pub fn band_frequency_mhz(band: &str) -> Option<f64> {
     band_frequency_hz(band).map(|f| f / 1e6)
 }
 
@@ -509,7 +517,7 @@ pub enum AntennaProfile {
 }
 
 impl AntennaProfile {
-    pub fn parse(name: &str) -> Option<Self> {
+    #[must_use] pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "ceiling-omni" | "ceiling" => Some(Self::CeilingOmni),
             "omni" => Some(Self::Omni),
@@ -519,7 +527,7 @@ impl AntennaProfile {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    #[must_use] pub fn as_str(self) -> &'static str {
         match self {
             Self::CeilingOmni => "ceiling-omni",
             Self::Omni => "omni",
@@ -528,7 +536,7 @@ impl AntennaProfile {
         }
     }
 
-    pub fn default_gain_dbi(self) -> f64 {
+    #[must_use] pub fn default_gain_dbi(self) -> f64 {
         match self {
             Self::CeilingOmni | Self::Omni => 3.0,
             Self::WallPanel => 6.0,
@@ -536,14 +544,14 @@ impl AntennaProfile {
         }
     }
 
-    pub fn default_elevation_deg(self) -> f64 {
+    #[must_use] pub fn default_elevation_deg(self) -> f64 {
         match self {
             Self::CeilingOmni => -90.0,
             Self::Omni | Self::WallPanel | Self::Directional => 0.0,
         }
     }
 
-    pub fn is_directional(self) -> bool {
+    #[must_use] pub fn is_directional(self) -> bool {
         matches!(self, Self::WallPanel | Self::Directional)
     }
 
@@ -726,7 +734,7 @@ impl<'de> Deserialize<'de> for AreaPolygon {
 
 impl AreaPolygon {
     /// Even-odd ray casting; boundary points count as inside.
-    pub fn contains(&self, x: f64, y: f64) -> bool {
+    #[must_use] pub fn contains(&self, x: f64, y: f64) -> bool {
         let pts = &self.points;
         if pts.len() < 3 {
             return false;
@@ -1010,9 +1018,12 @@ impl<'de> Deserialize<'de> for Floorplan {
 }
 
 impl Floorplan {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn validate(&self) -> Result<(), String> {
         if self.floor.trim().is_empty() { return Err("floor id required".into()); }
-        if self.site.chars().any(|c| c.is_control()) { return Err("invalid floorplan site".into()); }
+        if self.site.chars().any(char::is_control) { return Err("invalid floorplan site".into()); }
         if self.holes.len() > 100 { return Err("too many floor holes".into()); }
         for h in &self.holes {
             if h.points.len() < 3 || h.points.len() > 64 {
@@ -1073,7 +1084,7 @@ impl Floorplan {
             }
             if let Some(name) = &a.antenna_profile {
                 let Some(profile) = AntennaProfile::parse(name) else {
-                    return Err(format!("unknown antenna profile '{}'", name));
+                    return Err(format!("unknown antenna profile '{name}'"));
                 };
                 if profile.is_directional() && a.azimuth_deg.or(a.facing_deg).is_none() {
                     return Err(format!("antenna profile '{}' requires azimuth", profile.as_str()));
@@ -1099,7 +1110,7 @@ impl Floorplan {
     }
 }
 
-pub fn floorplan_key(floor: &str) -> StateKey {
+#[must_use] pub fn floorplan_key(floor: &str) -> StateKey {
     StateKey::UserField { client: format!("floorplan:{floor}"), field: "config".into() }
 }
 
@@ -1121,6 +1132,9 @@ pub fn load_floorplans(store: &StateStore, at_ms: u64) -> Vec<Floorplan> {
     out
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn save_floorplan(store: &StateStore, fp: &Floorplan) -> Result<(), String> {
     fp.validate()?;
     store.set_local(floorplan_key(&fp.floor), serde_json::to_value(fp).map_err(|e| e.to_string())?, None);
@@ -1203,17 +1217,18 @@ fn parse_svg_unitless_px(s: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
+#[allow(clippy::many_single_char_names)]
 fn parse_svg_paint_luminance(s: &str) -> Option<f64> {
     let t = s.trim().to_ascii_lowercase();
     if t.is_empty() || t == "none" || t == "transparent" || t.starts_with("url(") { return None; }
     if let Some(hex) = t.strip_prefix('#') {
         let (r, g, b) = match hex.len() {
             3 => {
-                let p = |i: usize| u8::from_str_radix(&hex[i..i+1].repeat(2), 16).ok().map(|v| v as f64 / 255.0);
+                let p = |i: usize| u8::from_str_radix(&hex[i..=i].repeat(2), 16).ok().map(|v| f64::from(v) / 255.0);
                 (p(0)?, p(1)?, p(2)?)
             }
             6 => {
-                let p = |i: usize| u8::from_str_radix(&hex[i..i+2], 16).ok().map(|v| v as f64 / 255.0);
+                let p = |i: usize| u8::from_str_radix(&hex[i..i+2], 16).ok().map(|v| f64::from(v) / 255.0);
                 (p(0)?, p(2)?, p(4)?)
             }
             _ => return None,
@@ -1250,6 +1265,7 @@ fn add_seg(out: &mut Vec<(Point2, Point2)>, a: Point2, b: Point2) {
     }
 }
 
+#[allow(clippy::many_single_char_names)]
 fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
     let mut segs = Vec::new();
     let tokens: Vec<&str> = d
@@ -1257,7 +1273,7 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
         .filter(|t| !t.is_empty())
         .collect();
     let mut cur = Point2 { x: 0.0, y: 0.0 };
-    let mut start = cur.clone();
+    let mut start = cur;
     let mut i = 0usize;
     let mut cmd = 'M';
     while i < tokens.len() {
@@ -1267,8 +1283,8 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
             cmd = first;
             i += 1;
             if cmd == 'Z' || cmd == 'z' {
-                add_seg(&mut segs, cur.clone(), start.clone());
-                cur = start.clone();
+                add_seg(&mut segs, cur, start);
+                cur = start;
                 continue;
             }
         }
@@ -1287,26 +1303,26 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
                 let Some(y) = next_num(&mut i) else { break };
                 if cmd == 'm' { cur = Point2 { x: cur.x + x, y: cur.y + y }; }
                 else { cur = Point2 { x, y }; }
-                start = cur.clone();
+                start = cur;
                 cmd = if cmd == 'm' { 'l' } else { 'L' };
             }
             'L' | 'l' => {
                 let Some(x) = next_num(&mut i) else { break };
                 let Some(y) = next_num(&mut i) else { break };
                 let n = if cmd == 'l' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             'H' | 'h' => {
                 let Some(x) = next_num(&mut i) else { break };
                 let n = Point2 { x: if cmd == 'h' { cur.x + x } else { x }, y: cur.y };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             'V' | 'v' => {
                 let Some(y) = next_num(&mut i) else { break };
                 let n = Point2 { x: cur.x, y: if cmd == 'v' { cur.y + y } else { y } };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             'C' | 'c' => {
@@ -1315,7 +1331,7 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
                 let Some(x) = next_num(&mut i) else { break };
                 let Some(y) = next_num(&mut i) else { break };
                 let n = if cmd == 'c' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             'Q' | 'q' | 'S' | 's' | 'T' | 't' => {
@@ -1323,7 +1339,7 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
                 let Some(x) = next_num(&mut i) else { break };
                 let Some(y) = next_num(&mut i) else { break };
                 let n = if cmd.is_ascii_lowercase() { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             'A' | 'a' => {
@@ -1331,7 +1347,7 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
                 let Some(x) = next_num(&mut i) else { break };
                 let Some(y) = next_num(&mut i) else { break };
                 let n = if cmd == 'a' { Point2 { x: cur.x + x, y: cur.y + y } } else { Point2 { x, y } };
-                add_seg(&mut segs, cur.clone(), n.clone());
+                add_seg(&mut segs, cur, n);
                 cur = n;
             }
             _ => { i += 1; }
@@ -1344,6 +1360,7 @@ fn parse_path_d(d: &str) -> Vec<(Point2, Point2)> {
 /// Many CAD exports draw walls as dark filled rectangles; use their long-axis
 /// centerline as the RF wall segment and ignore light furniture/annotation
 /// strokes. If no such wall blocks are present, fall back to line/path tracing.
+#[allow(clippy::many_single_char_names)]
 fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Point2, Point2, f64)> {
     let mut filled: Vec<(Point2, Point2, f64)> = Vec::new();
     let mut fallback: Vec<(Point2, Point2)> = Vec::new();
@@ -1373,7 +1390,7 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
                         };
                         let stroke_lum = attr(tag, "stroke").and_then(|v| parse_svg_paint_luminance(&v));
                         let is_background = w >= view.2 * 0.98 && h >= view.3 * 0.98
-                            && fill_lum.map(|l| l > 0.85).unwrap_or(false) && stroke_lum.is_none();
+                            && fill_lum.is_some_and(|l| l > 0.85) && stroke_lum.is_none();
                         if !is_background {
                             if let Some(l) = fill_lum {
                                 if l < 0.45 {
@@ -1397,9 +1414,9 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
                                     let b = Point2 { x: x + w, y };
                                     let c = Point2 { x: x + w, y: y + h };
                                     let d = Point2 { x, y: y + h };
-                                    add_seg(&mut fallback, a.clone(), b.clone());
-                                    add_seg(&mut fallback, b.clone(), c.clone());
-                                    add_seg(&mut fallback, c.clone(), d.clone());
+                                    add_seg(&mut fallback, a, b);
+                                    add_seg(&mut fallback, b, c);
+                                    add_seg(&mut fallback, c, d);
                                     add_seg(&mut fallback, d, a);
                                 }
                             }
@@ -1417,9 +1434,9 @@ fn extract_svg_wall_segments(svg: &str, view: (f64, f64, f64, f64)) -> Vec<(Poin
             }
             "polyline" | "polygon" => {
                 let pts = parse_svg_points_attr(tag);
-                for w in pts.windows(2) { add_seg(&mut fallback, w[0].clone(), w[1].clone()); }
+                for w in pts.windows(2) { add_seg(&mut fallback, w[0], w[1]); }
                 if name == "polygon" && pts.len() > 2 {
-                    add_seg(&mut fallback, pts[pts.len() - 1].clone(), pts[0].clone());
+                    add_seg(&mut fallback, pts[pts.len() - 1], pts[0]);
                 }
             }
             "path" => {
@@ -1461,7 +1478,7 @@ fn merge_collinear_segments(segs: Vec<(Point2, Point2)>) -> Vec<(Point2, Point2)
     let mut groups: Vec<Vec<(Point2, Point2)>> = Vec::new();
     for s in segs {
         let mut placed = false;
-        for g in groups.iter_mut() {
+        for g in &mut groups {
             if same_line(&g[0], &s, 0.05) {
                 g.push(s);
                 placed = true;
@@ -1473,14 +1490,14 @@ fn merge_collinear_segments(segs: Vec<(Point2, Point2)>) -> Vec<(Point2, Point2)
     let mut out = Vec::new();
     for g in groups {
         let (mut min_t, mut max_t) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut pmin, mut pmax) = (g[0].0.clone(), g[0].1.clone());
+        let (mut pmin, mut pmax) = (g[0].0, g[0].1);
         let dir = (g[0].1.x - g[0].0.x, g[0].1.y - g[0].0.y);
         let dl = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
         for (a, b) in &g {
             for p in [*a, *b] {
                 let t = ((p.x - g[0].0.x) * dir.0 + (p.y - g[0].0.y) * dir.1) / dl;
-                if t < min_t { min_t = t; pmin = p.clone(); }
-                if t > max_t { max_t = t; pmax = p.clone(); }
+                if t < min_t { min_t = t; pmin = p; }
+                if t > max_t { max_t = t; pmax = p; }
             }
         }
         add_seg(&mut out, pmin, pmax);
@@ -1515,6 +1532,7 @@ pub struct SvgTrace {
     pub warnings: Vec<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_dimension_text(svg: &str) -> Vec<f64> {
     let mut out = Vec::new();
     let lower = svg.to_ascii_lowercase();
@@ -1543,6 +1561,11 @@ fn scan_dimension_text(svg: &str) -> Vec<f64> {
 
 /// Import an SVG floorplan: extract line geometry, merge collinear walls and
 /// estimate scale from explicit units, viewBox/width-height or dimension text.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Option<f64>, explicit_height_m: Option<f64>) -> Result<SvgTrace, String> {
     let vb = find_svg_viewbox(svg);
     let (view_min_x, view_min_y, view_w, view_h) = if let Some(v) = vb {
@@ -1614,8 +1637,8 @@ pub fn trace_svg(svg: &str, explicit_scale: Option<f64>, explicit_width_m: Optio
             }
         }
     };
-    let width_m = explicit_width_m.unwrap_or_else(|| if view_w > 0.0 { view_w * scale } else { unit_w * scale });
-    let height_m = explicit_height_m.unwrap_or_else(|| if view_h > 0.0 { view_h * scale } else { unit_h * scale });
+    let width_m = explicit_width_m.unwrap_or(if view_w > 0.0 { view_w * scale } else { unit_w * scale });
+    let height_m = explicit_height_m.unwrap_or(if view_h > 0.0 { view_h * scale } else { unit_h * scale });
     if width_m <= 0.0 || height_m <= 0.0 {
         return Err("could not determine floorplan dimensions".into());
     }
@@ -1708,6 +1731,9 @@ pub struct PlannedAp {
     pub radios: Vec<PlannedRadio>,
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn validate_planned_ap(ap: &PlannedAp) -> Result<(), String> {
     if ap.name.trim().is_empty() { return Err("planned AP name required".into()); }
     if ap.radios.is_empty() { return Err("planned AP requires at least one radio".into()); }
@@ -1808,7 +1834,7 @@ pub struct RfSimulation {
     pub frequency_mhz: f64,
     /// Numerical field model used for the per-floor solve.
     pub method: String,
-    /// Total BiCGSTAB iterations across all AP solves.
+    /// Total `BiCGSTAB` iterations across all AP solves.
     pub solver_iterations: usize,
     pub step_m: f64,
     pub cols: usize,
@@ -1852,8 +1878,7 @@ fn inter_floor_loss_db(floorplans: &[Floorplan], source: &Floorplan, target: &Fl
     if si == ti { return 0.0; }
     let (lo, hi) = if si < ti { (si + 1, ti) } else { (ti + 1, si) };
     let mut loss = 0.0;
-    for k in lo..=hi {
-        let slab = ordered[k];
+    for slab in ordered.iter().take(hi + 1).skip(lo) {
         if floor_in_hole(slab, x, y) { continue; }
         loss += slab.floor_attenuation_db.max(0.0);
     }
@@ -1862,7 +1887,7 @@ fn inter_floor_loss_db(floorplans: &[Floorplan], source: &Floorplan, target: &Fl
 
 pub(crate) fn floor_number(fp: &Floorplan) -> f64 {
     if let Some(z) = fp.z_m { return z; }
-    let digits: String = fp.floor.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+    let digits: String = fp.floor.chars().rev().take_while(char::is_ascii_digit).collect::<String>().chars().rev().collect();
     digits.parse::<f64>().unwrap_or(0.0)
 }
 
@@ -1884,7 +1909,7 @@ fn segment_intersect(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
     (o3.abs() < 1e-9 && on(c, d, a)) || (o4.abs() < 1e-9 && on(c, d, b))
 }
 
-fn wall_loss_db(wall: &Wall, fp: &Floorplan, profiles: &HashMap<String, WallProfile>, materials: &HashMap<String, Material>, freq_hz: f64) -> f64 {
+fn wall_loss_db(wall: &Wall, fp: &Floorplan, profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>, materials: &HashMap<String, Material, impl std::hash::BuildHasher>, freq_hz: f64) -> f64 {
     if let Some(db) = wall.attenuation_db { return db; }
     let pname = wall.profile.as_deref().or(fp.default_wall_profile.as_deref());
     if let Some(name) = pname {
@@ -1897,10 +1922,10 @@ fn wall_loss_db(wall: &Wall, fp: &Floorplan, profiles: &HashMap<String, WallProf
 
 /// Total wall attenuation (dB) along a straight path between two points on
 /// the same floor, using the floorplan wall geometry and material profiles.
-pub fn path_wall_loss_db(
+#[must_use] pub fn path_wall_loss_db(
     fp: &Floorplan,
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     from: Point2,
     to: Point2,
     freq_hz: f64,
@@ -1984,8 +2009,8 @@ fn complex_material_n(mat: &Material, freq_hz: f64) -> Cx {
 fn wall_excess_index(
     wall: &Wall,
     fp: &Floorplan,
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     freq_solve_hz: f64,
     freq_actual_hz: f64,
     h: f64,
@@ -2047,8 +2072,8 @@ fn build_eps_grid(
     freq_solve_hz: f64,
     freq_actual_hz: f64,
     fp: &Floorplan,
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     include_walls: bool,
 ) -> Vec<Cx> {
     let k0 = 2.0 * PI * freq_solve_hz / C0;
@@ -2085,11 +2110,12 @@ fn build_eps_grid(
 }
 
 /// Solve (∇² + k0² ε) E = source on a 2D finite-difference grid using
-/// BiCGSTAB with a Jacobi preconditioner. Returns (field, iterations).
+/// `BiCGSTAB` with a Jacobi preconditioner. Returns (field, iterations).
 /// Time-domain FDTD coverage for one AP. The walls and free-space fields are
 /// advanced together with the same source; their time-averaged energy ratio
 /// gives the excess propagation loss from reflections, diffraction and
 /// absorption. The source amplitude cancels in the ratio.
+#[allow(clippy::similar_names)]
 fn fdtd_signals_for_ap(
     wave: &WaveGrid,
     source: usize,
@@ -2102,10 +2128,10 @@ fn fdtd_signals_for_ap(
     }
     let c0 = C0 / 1e9;
     let c2 = (c0 * wave.dt_ns / wave.step_m).powi(2);
-    let coeff_w: Vec<f64> = wave.n2.iter().map(|v| c2 / (*v as f64).max(0.25)).collect();
-    let coeff_f: Vec<f64> = wave.free_n2.iter().map(|v| c2 / (*v as f64).max(0.25)).collect();
-    let damp_w: Vec<f64> = wave.damping.iter().map(|v| (*v as f64).clamp(0.02, 1.0)).collect();
-    let damp_f: Vec<f64> = wave.free_damping.iter().map(|v| (*v as f64).clamp(0.02, 1.0)).collect();
+    let coeff_w: Vec<f64> = wave.n2.iter().map(|v| c2 / f64::from(*v).max(0.25)).collect();
+    let coeff_f: Vec<f64> = wave.free_n2.iter().map(|v| c2 / f64::from(*v).max(0.25)).collect();
+    let damp_w: Vec<f64> = wave.damping.iter().map(|v| f64::from(*v).clamp(0.02, 1.0)).collect();
+    let damp_f: Vec<f64> = wave.free_damping.iter().map(|v| f64::from(*v).clamp(0.02, 1.0)).collect();
     let omega = wave.omega_rad_per_ns;
     let tau = if omega > 1e-9 { 2.0 * PI / omega } else { 1.0 };
     let alpha = 1.0 - (-wave.dt_ns / tau).exp();
@@ -2160,13 +2186,17 @@ fn fdtd_signals_for_ap(
     Ok((signals, wave.max_steps))
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn simulate(
     floor: &str,
     band: &str,
     step_m: f64,
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     aps: &[ApRfInput],
     threshold_dbm: f64,
 ) -> Result<RfSimulation, String> {
@@ -2175,13 +2205,17 @@ pub fn simulate(
 
 /// Simulate a floor and optionally restrict the field to a single AP, which is
 /// useful for inspecting the damped 2D Helmholtz field of one transmitter.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn simulate_with_filter(
     floor: &str,
     band: &str,
     step_m: f64,
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     aps: &[ApRfInput],
     threshold_dbm: f64,
     ap_filter: Option<&str>,
@@ -2198,7 +2232,7 @@ pub fn simulate_with_filter(
     let rows = ((fp.height_m / step).ceil() as usize).clamp(1, 200);
     if cols * rows > 20_000 { return Err("simulation grid too large".into()); }
     let floor_aps: Vec<&ApRfInput> = aps.iter()
-        .filter(|a| a.floor == floor && a.band == band && ap_filter.map_or(true, |f| a.ap == f))
+        .filter(|a| a.floor == floor && a.band == band && ap_filter.is_none_or(|f| a.ap == f))
         .collect();
     let mut points = Vec::with_capacity(cols * rows);
     let mut blind = 0usize;
@@ -2226,7 +2260,7 @@ pub fn simulate_with_filter(
             let mut best: Option<(String, f64)> = None;
             let mut second: Option<(String, f64)> = None;
             let idx = row * cols + col;
-            for ap in aps.iter().filter(|a| a.band == band && ap_filter.map_or(true, |f| a.ap == f)) {
+            for ap in aps.iter().filter(|a| a.band == band && ap_filter.is_none_or(|f| a.ap == f)) {
                 let sig = if let Some(field) = ap_fields.get(&ap.ap) {
                     field[idx]
                 } else {
@@ -2243,14 +2277,14 @@ pub fn simulate_with_filter(
                     }
                     ap.tx_power_dbm + ap.antenna_gain_dbi - loss
                 };
-                if best.as_ref().map(|(_, s)| sig > *s).unwrap_or(true) {
+                if best.as_ref().is_none_or(|(_, s)| sig > *s) {
                     second = best.take();
                     best = Some((ap.ap.clone(), sig));
-                } else if second.as_ref().map(|(_, s)| sig > *s).unwrap_or(true) {
+                } else if second.as_ref().is_none_or(|(_, s)| sig > *s) {
                     second = Some((ap.ap.clone(), sig));
                 }
             }
-            let is_blind = best.as_ref().map(|(_, s)| *s < threshold_dbm).unwrap_or(true);
+            let is_blind = best.as_ref().is_none_or(|(_, s)| *s < threshold_dbm);
             if is_blind { blind += 1; } else { covered += 1; }
             if let Some((ap, sig)) = &best {
                 if let Some(st) = per_ap_stats.get_mut(ap) {
@@ -2329,13 +2363,16 @@ pub struct WaveGrid {
 /// Build a compact time-domain wave grid for UI animation. The effective
 /// wavenumber matches the frequency-domain grid solve so the 0-100 ns animation
 /// resolves propagation, reflections, standing waves and absorption damping.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn build_wave_grid(
     floor: &str,
     band: &str,
     step_m: f64,
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     aps: &[ApRfInput],
     ap_filter: Option<&str>,
 ) -> Result<WaveGrid, String> {
@@ -2385,7 +2422,7 @@ pub fn build_wave_grid(
     let mut sources = Vec::new();
     let mut source_aps = Vec::new();
     let mut source_channels = Vec::new();
-    for ap in aps.iter().filter(|a| a.floor == floor && a.band == band && ap_filter.map_or(true, |f| a.ap == f)) {
+    for ap in aps.iter().filter(|a| a.floor == floor && a.band == band && ap_filter.is_none_or(|f| a.ap == f)) {
         let col = ((ap.x / step).floor() as isize).clamp(1, cols as isize - 2) as usize;
         let row = ((ap.y / step).floor() as isize).clamp(1, rows as isize - 2) as usize;
         sources.push(row * cols + col);
@@ -2484,6 +2521,7 @@ fn regdb() -> &'static RegDb {
     DB.get_or_init(|| parse_regdb(include_str!("regdb/db.txt")))
 }
 
+#[allow(clippy::items_after_statements)]
 fn country_reg(country: Option<&str>) -> &'static CountryReg {
     let db = regdb();
     let code = country.unwrap_or("").trim().to_ascii_uppercase();
@@ -2501,12 +2539,8 @@ fn reg_rule_for_center(country: Option<&str>, center_mhz: f64, width: u32) -> Op
     let mut best: Option<&'static RegRule> = None;
     for rule in &country_reg(country).rules {
         if center_mhz >= rule.start_mhz
-            && center_mhz <= rule.end_mhz
-            && rule.max_bw_mhz + 0.5 >= width as f64
-        {
-            if best.map_or(true, |b| rule.max_eirp_dbm < b.max_eirp_dbm) {
-                best = Some(rule);
-            }
+            && center_mhz <= rule.end_mhz && rule.max_bw_mhz + 0.5 >= f64::from(width) && best.is_none_or(|b| rule.max_eirp_dbm < b.max_eirp_dbm) {
+            best = Some(rule);
         }
     }
     best
@@ -2523,7 +2557,7 @@ fn reg_limit_for_span(country: Option<&str>, low: f64, high: f64, width: u32) ->
     // rules whose max bandwidth is at least half the channel width, taking
     // the strictest EIRP limit and DFS flag.
     if width < 80 { return None; }
-    let half = width as f64 / 2.0;
+    let half = f64::from(width) / 2.0;
     let mut segs: Vec<(f64, f64)> = Vec::new();
     let mut eirp = f64::INFINITY;
     let mut dfs = false;
@@ -2546,7 +2580,7 @@ fn reg_limit_for_span(country: Option<&str>, low: f64, high: f64, width: u32) ->
     if covered + 0.5 >= high { Some((eirp, dfs)) } else { None }
 }
 
-pub fn max_eirp_dbm(band: &str, ch: u32, width: u32, country: Option<&str>) -> Option<f64> {
+#[must_use] pub fn max_eirp_dbm(band: &str, ch: u32, width: u32, country: Option<&str>) -> Option<f64> {
     let (low, high) = channel_occupancy_mhz(band, ch, width, country)?;
     reg_limit_for_span(country, low, high, width).map(|(eirp, _)| eirp)
 }
@@ -2555,7 +2589,7 @@ fn channel_is_dfs(band: &str, ch: u32, width: u32, country: Option<&str>) -> boo
     let Some((low, high)) = channel_occupancy_mhz(band, ch, width, country) else {
         return false;
     };
-    reg_limit_for_span(country, low, high, width).map(|(_, dfs)| dfs).unwrap_or(false)
+    reg_limit_for_span(country, low, high, width).is_some_and(|(_, dfs)| dfs)
 }
 
 fn regulatory_region(country: Option<&str>) -> &'static str {
@@ -2600,7 +2634,7 @@ fn all_regulatory_channels(band: &str, country: Option<&str>) -> Vec<u32> {
     }
 }
 
-pub fn valid_channel_number(band: &str, ch: u32) -> bool {
+#[must_use] pub fn valid_channel_number(band: &str, ch: u32) -> bool {
     match band {
         "2g" => (1..=14).contains(&ch),
         "5g" => [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165].contains(&ch),
@@ -2610,10 +2644,10 @@ pub fn valid_channel_number(band: &str, ch: u32) -> bool {
 }
 
 /// Default planning candidates. All regulatory channels for the region are
-/// returned here; channels_for_ap applies the default ETSI 10-minute CAC
+/// returned here; `channels_for_ap` applies the default ETSI 10-minute CAC
 /// exclusion (channels/blocks overlapping 5600-5650 MHz) unless the AP
 /// explicitly allows them.
-pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
+#[must_use] pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
     let region = regulatory_region(country);
     match band {
         "2g" => match region {
@@ -2629,7 +2663,7 @@ pub fn channels_for_band(band: &str, country: Option<&str>) -> Vec<u32> {
 
 fn htmode_width_mhz(htmode: Option<&str>) -> u32 {
     let h = htmode.unwrap_or("").to_ascii_uppercase();
-    let digits: String = h.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = h.chars().filter(char::is_ascii_digit).collect();
     let w = digits.parse::<u32>().unwrap_or(20);
     if w >= 320 { 320 } else if w >= 160 { 160 } else if w >= 80 { 80 } else if w >= 40 { 40 } else { 20 }
 }
@@ -2641,6 +2675,9 @@ fn channel_width_mhz(ap: &ApRfInput) -> u32 {
 
 /// Validate a manually chosen channel against the regulatory domain and the
 /// AP's configured channel width.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn validate_channel_for_width(
     band: &str, htmode: Option<&str>, country: Option<&str>, ch: u32,
 ) -> Result<(), String> {
@@ -2716,7 +2753,7 @@ fn is_10min_cac_channel(ap: &ApRfInput, ch: u32, width: u32) -> bool {
     high > 5600.0 && low < 5650.0
 }
 
-fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Vec<u32>>>) -> Vec<u32> {
+fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Vec<u32>, std::collections::hash_map::RandomState>>) -> Vec<u32> {
     let width = channel_width_mhz(ap);
     let explicit = override_channels.and_then(|m| m.get(&ap.band)).is_some() || !ap.allowed_channels.is_empty();
     let mut base: Vec<u32> = if let Some(list) = override_channels.and_then(|m| m.get(&ap.band)) {
@@ -2774,7 +2811,7 @@ fn channels_for_ap(ap: &ApRfInput, override_channels: Option<&HashMap<String, Ve
 
 fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
     match band {
-        "2g" => Some(2412.0 + (ch as f64 - 1.0) * 5.0),
+        "2g" => Some(2412.0 + (f64::from(ch) - 1.0) * 5.0),
         "5g" => Some(match ch {
             36 => 5180.0, 40 => 5200.0, 44 => 5220.0, 48 => 5240.0,
             52 => 5260.0, 56 => 5280.0, 60 => 5300.0, 64 => 5320.0,
@@ -2784,7 +2821,7 @@ fn channel_freq_mhz(band: &str, ch: u32) -> Option<f64> {
             149 => 5745.0, 153 => 5765.0, 157 => 5785.0, 161 => 5805.0, 165 => 5825.0,
             _ => return None,
         }),
-        "6g" => Some(5955.0 + ((ch.saturating_sub(1) / 4) as f64) * 20.0),
+        "6g" => Some(5955.0 + f64::from(ch.saturating_sub(1) / 4) * 20.0),
         _ => None,
     }
 }
@@ -2812,8 +2849,8 @@ fn channel_occupancy_mhz(band: &str, ch: u32, width: u32, country: Option<&str>)
     }
     let start = channel_block_start(band, ch, width)?;
     let fs = channel_freq_mhz(band, start)?;
-    let center = fs + (width as f64 - 20.0) / 2.0;
-    Some((center - width as f64 / 2.0, center + width as f64 / 2.0))
+    let center = fs + (f64::from(width) - 20.0) / 2.0;
+    Some((center - f64::from(width) / 2.0, center + f64::from(width) / 2.0))
 }
 
 fn channel_overlap_mhz(
@@ -2926,9 +2963,9 @@ fn history_lookup(observations: &[ChannelObservation]) -> HashMap<(String, u32),
 /// toward observations from the AP itself and nearby APs (area-aware).
 /// Returns `(penalty, worst_noise_dbm, worst_not_ours_pct)`.
 fn channel_history_penalty(
-    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>, impl std::hash::BuildHasher>,
     ap: &ApRfInput,
-    positions: &HashMap<String, (String, f64, f64, f64)>,
+    positions: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
     band: &str, ch: u32, width: u32, country: Option<&str>,
 ) -> (f64, Option<f64>, Option<f64>) {
     let mut subs: Vec<u32> = Vec::new();
@@ -2960,7 +2997,7 @@ fn channel_history_penalty(
             let weight = if o.host.is_empty() || o.host == ap.ap {
                 1.0
             } else if let Some((floor, x, y, z)) = positions.get(&o.host) {
-                let z_ap = positions.get(&ap.ap).map(|p| p.3).unwrap_or(0.0);
+                let z_ap = positions.get(&ap.ap).map_or(0.0, |p| p.3);
                 let dz = z_ap - *z;
                 let d = (((ap.x - x).powi(2) + (ap.y - y).powi(2) + dz * dz).sqrt()).max(0.5);
                 let _ = floor;
@@ -2971,13 +3008,13 @@ fn channel_history_penalty(
             if weight < 0.05 { continue; }
             if let Some(n) = o.noise_dbm {
                 if (-110.0..=-20.0).contains(&n) {
-                    noise = Some(noise.map(|v| v.max(n)).unwrap_or(n));
+                    noise = Some(noise.map_or(n, |v| v.max(n)));
                     noise_pen = noise_pen.max((n + 95.0).max(0.0) * 1.5 * weight);
                 }
             }
             if let Some(u) = o.not_ours_util_pct {
                 let u = u.clamp(0.0, 100.0);
-                util = Some(util.map(|v| v.max(u)).unwrap_or(u));
+                util = Some(util.map_or(u, |v| v.max(u)));
                 util_pen = util_pen.max(u * weight);
             }
         }
@@ -2990,9 +3027,9 @@ fn channel_history_penalty(
 /// the same floor, and intervening floor slabs (respecting floor holes).
 fn ap_pair_attenuation_db(
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
-    floor_z: &HashMap<String, f64>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
+    floor_z: &HashMap<String, f64, impl std::hash::BuildHasher>,
     ap: &ApRfInput,
     other: &ApRfInput,
 ) -> f64 {
@@ -3017,15 +3054,13 @@ fn ap_pair_attenuation_db(
                 Point2 { x: ap.x, y: ap.y }, Point2 { x: other.x, y: other.y }, freq_hz,
             );
         }
-    } else {
-        if let (Some(from_fp), Some(to_fp)) = (
-            floorplans.iter().find(|f| f.floor == ap.floor),
-            floorplans.iter().find(|f| f.floor == other.floor),
-        ) {
-            let mx = (ap.x + other.x) * 0.5;
-            let my = (ap.y + other.y) * 0.5;
-            loss += inter_floor_loss_db(floorplans, from_fp, to_fp, mx, my);
-        }
+    } else if let (Some(from_fp), Some(to_fp)) = (
+        floorplans.iter().find(|f| f.floor == ap.floor),
+        floorplans.iter().find(|f| f.floor == other.floor),
+    ) {
+        let mx = (ap.x + other.x) * 0.5;
+        let my = (ap.y + other.y) * 0.5;
+        loss += inter_floor_loss_db(floorplans, from_fp, to_fp, mx, my);
     }
     loss
 }
@@ -3047,7 +3082,7 @@ fn channel_pair_penalty(
     if ov <= 0.0 {
         return 0.0;
     }
-    let min_width = width.min(ow) as f64;
+    let min_width = f64::from(width.min(ow));
     let full_overlap = ov + 0.5 >= min_width;
     // One frame interfering with one frame (full overlap) is one contention
     // domain; a partial overlap makes one frame interfere with two frames
@@ -3074,9 +3109,9 @@ fn assign_channels_for_band(
     sim_aps: &[ApRfInput],
     before_plan: &[ApRfInput],
     pair_loss_db: &[Vec<f64>],
-    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
-    host_positions: &HashMap<String, (String, f64, f64, f64)>,
-    override_channels: Option<&HashMap<String, Vec<u32>>>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>, impl std::hash::BuildHasher>,
+    host_positions: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
+    override_channels: Option<&HashMap<String, Vec<u32>, std::collections::hash_map::RandomState>>,
     prefer_current: bool,
     forced_first: Option<u32>,
 ) -> Vec<Option<u32>> {
@@ -3123,8 +3158,8 @@ fn channel_assignment_total_score(
     sim_aps: &[ApRfInput],
     before_plan: &[ApRfInput],
     pair_loss_db: &[Vec<f64>],
-    history: &HashMap<(String, u32), Vec<ChannelObservation>>,
-    host_positions: &HashMap<String, (String, f64, f64, f64)>,
+    history: &HashMap<(String, u32), Vec<ChannelObservation>, impl std::hash::BuildHasher>,
+    host_positions: &HashMap<String, (String, f64, f64, f64), impl std::hash::BuildHasher>,
 ) -> f64 {
     let mut total = 0.0;
     for i in 0..band_aps.len() {
@@ -3149,10 +3184,14 @@ fn channel_assignment_total_score(
     total
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn plan_channels_and_power(
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     aps: &[ApRfInput],
     step_m: f64,
     threshold_dbm: f64,
@@ -3160,14 +3199,18 @@ pub fn plan_channels_and_power(
     plan_channels_and_power_with_override(floorplans, profiles, materials, aps, step_m, threshold_dbm, None, &[], 0)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn plan_channels_and_power_with_override(
     floorplans: &[Floorplan],
-    profiles: &HashMap<String, WallProfile>,
-    materials: &HashMap<String, Material>,
+    profiles: &HashMap<String, WallProfile, impl std::hash::BuildHasher>,
+    materials: &HashMap<String, Material, impl std::hash::BuildHasher>,
     aps: &[ApRfInput],
     step_m: f64,
     threshold_dbm: f64,
-    override_channels: Option<&HashMap<String, Vec<u32>>>,
+    override_channels: Option<&HashMap<String, Vec<u32>, std::collections::hash_map::RandomState>>,
     observations: &[ChannelObservation],
     history_days: u32,
 ) -> Result<RfPlan, String> {
@@ -3286,10 +3329,10 @@ pub fn plan_channels_and_power_with_override(
                             // Keep a healthy coverage margin; only penalize
                             // really excessive near-field signal.
                             let weak = sim.points.iter()
-                                .filter(|pt| pt.signal_dbm.map(|s| s < threshold_dbm + 12.0).unwrap_or(true))
+                                .filter(|pt| pt.signal_dbm.is_none_or(|s| s < threshold_dbm + 12.0))
                                 .count() as f64;
                             let hot = sim.points.iter()
-                                .filter(|pt| pt.signal_dbm.map(|s| s > -25.0).unwrap_or(false))
+                                .filter(|pt| pt.signal_dbm.is_some_and(|s| s > -25.0))
                                 .count() as f64;
                             score += weak * 4.0 + hot * 0.02;
                         }
@@ -3331,8 +3374,8 @@ pub fn plan_channels_and_power_with_override(
                 let mut reason = "minimize co-channel overlap and blind spots from floorplan model".to_string();
                 if hist_noise.is_some() || hist_util.is_some() {
                     reason.push_str("; long-term");
-                    if let Some(n) = hist_noise { reason.push_str(&format!(" noise {:.0} dBm", n)); }
-                    if let Some(u) = hist_util { reason.push_str(&format!(", not-ours {:.0}%", u)); }
+                    if let Some(n) = hist_noise { reason.push_str(&format!(" noise {n:.0} dBm")); }
+                    if let Some(u) = hist_util { reason.push_str(&format!(", not-ours {u:.0}%")); }
                 }
                 changes.push(RfChange {
                     ap: new.ap.clone(),
@@ -3486,8 +3529,7 @@ mod tests {
         let dfs_current = vec![mk("a1", 10.0, Some(52)), mk("a2", 14.0, Some(100)), mk("a3", 18.0, Some(132))];
         let plan2 = plan_channels_and_power(&[fp], &profs, &mats, &dfs_current, 4.0, -67.0).unwrap();
         let channels2: Vec<u32> = ["a1", "a2", "a3"].iter().map(|a| {
-            plan2.changes.iter().find(|c| c.ap == *a && c.band == "5g").map(|c| c.recommended_channel)
-                .unwrap_or_else(|| dfs_current.iter().find(|ap| ap.ap == *a).unwrap().channel.unwrap())
+            plan2.changes.iter().find(|c| c.ap == *a && c.band == "5g").map_or_else(|| dfs_current.iter().find(|ap| ap.ap == *a).unwrap().channel.unwrap(), |c| c.recommended_channel)
         }).collect();
         assert!(channels2.contains(&36), "{channels2:?}");
         assert!(channels2.contains(&149), "{channels2:?}");
@@ -3655,8 +3697,8 @@ mod tests {
         assert_eq!(channels_for_ap(&ap_cfg, None), vec![36, 100, 116]);
         let mut ov = HashMap::new(); ov.insert("5g".to_string(), vec![52]);
         assert_eq!(channels_for_ap(&ap80, Some(&ov)), vec![52]);
-        assert_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 40, 80, Some("NL")), 80.0);
-        assert_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 52, 80, Some("NL")), 0.0);
+        crate::assert_f64_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 40, 80, Some("NL")), 80.0);
+        crate::assert_f64_eq!(channel_overlap_mhz("5g", 36, 80, Some("NL"), 52, 80, Some("NL")), 0.0);
         // Greedy plan must not place two HE80 APs on the same 80 MHz block.
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -3673,16 +3715,16 @@ mod tests {
         assert_eq!(ch1_change.htmode.as_deref(), Some("HE80"));
         assert_eq!(ch1_change.channel_width_mhz, 80);
         let ch1 = ch1_change.recommended_channel;
-        let ch2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(40);
-        assert_eq!(channel_overlap_mhz("5g", ch1, 80, Some("NL"), ch2, 80, Some("NL")), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
+        let ch2 = plan.changes.iter().find(|c| c.ap == "a2").map_or(40, |c| c.recommended_channel);
+        crate::assert_f64_eq!(channel_overlap_mhz("5g", ch1, 80, Some("NL"), ch2, 80, Some("NL")), 0.0, "HE80 APs must not share an 80MHz block: {ch1}, {ch2}");
     }
 
     #[test]
     fn channel_plan_override_and_2g40_occupancy() {
         // 2.4 GHz HE40 occupies primary + adjacent 20 MHz channel.
-        assert_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 5, 20, Some("NL")), 20.0);
-        assert_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 9, 20, Some("NL")), 0.0);
-        assert_eq!(channel_overlap_mhz("2g", 9, 40, Some("NL"), 13, 40, Some("NL")), 40.0);
+        crate::assert_f64_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 5, 20, Some("NL")), 20.0);
+        crate::assert_f64_eq!(channel_overlap_mhz("2g", 1, 40, Some("NL"), 9, 20, Some("NL")), 0.0);
+        crate::assert_f64_eq!(channel_overlap_mhz("2g", 9, 40, Some("NL"), 13, 40, Some("NL")), 40.0);
         let ap2g40 = ApRfInput { ap: "a".into(), floor: "1".into(), x: 2.0, y: 2.0, height_m: 3.0,
             azimuth_deg: None, elevation_deg: Some(-90.0), tx_power_dbm: 20.0, antenna_gain_dbi: 3.0, antenna_profile: None,
             band: "2g".into(), channel: None, htmode: Some("HE40".into()), country: Some("NL".into()),
@@ -3767,8 +3809,8 @@ mod tests {
         let obs = vec![ChannelObservation { host: String::new(), band: "5g".into(), channel: 36, frequency_mhz: 5180,
             noise_dbm: Some(-70.0), not_ours_util_pct: Some(50.0), noise_samples: 100, airtime_samples: 100 }];
         let plan = plan_channels_and_power_with_override(&[fp.clone()], &profs, &mats, &aps, 2.0, -67.0, None, &obs, 7).unwrap();
-        let c1 = plan.changes.iter().find(|c| c.ap == "a1").map(|c| c.recommended_channel).unwrap_or(36);
-        let c2 = plan.changes.iter().find(|c| c.ap == "a2").map(|c| c.recommended_channel).unwrap_or(52);
+        let c1 = plan.changes.iter().find(|c| c.ap == "a1").map_or(36, |c| c.recommended_channel);
+        let c2 = plan.changes.iter().find(|c| c.ap == "a2").map_or(52, |c| c.recommended_channel);
         assert_ne!(c1, c2, "neighboring APs must never share a channel");
         // 2.4 GHz power is capped relative to the same AP's 5 GHz power.
         let aps2 = vec![
@@ -3782,8 +3824,8 @@ mod tests {
                 allowed_channels: vec![36, 52] },
         ];
         let plan2 = plan_channels_and_power_with_override(&[fp], &profs, &mats, &aps2, 4.0, -67.0, None, &[], 0).unwrap();
-        let tx2 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "2g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
-        let tx5 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "5g").map(|c| c.recommended_txpower_dbm).unwrap_or(20.0);
+        let tx2 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "2g").map_or(20.0, |c| c.recommended_txpower_dbm);
+        let tx5 = plan2.changes.iter().find(|c| c.ap == "dual" && c.band == "5g").map_or(20.0, |c| c.recommended_txpower_dbm);
         assert!(tx2 <= tx5 - 5.0 + 0.01, "2.4GHz must not dominate 5GHz: tx2={tx2} tx5={tx5}");
     }
 
@@ -3883,6 +3925,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn cross_floor_bleed_counts_slabs_and_uses_floor_holes() {
         let profs: HashMap<String, WallProfile> = default_profiles().into_iter().map(|p| (p.name.clone(), p)).collect();
         let mats: HashMap<String, Material> = default_materials().into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -3998,7 +4041,7 @@ mod tests {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/wavetail-stacked-offices");
         let mut svgs: Vec<_> = std::fs::read_dir(base.join("svg")).unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("svg"))
             .collect();
@@ -4036,7 +4079,7 @@ mod tests {
                 expected_profiles.insert([key[2], key[3], key[0], key[1]], profile);
                 key
             }).collect();
-            got.sort(); want.sort();
+            got.sort_unstable(); want.sort_unstable();
             assert_eq!(got, want, "{} wall centerlines differ from truth", path.display());
             for w in &tr.walls {
                 let key = [
@@ -4058,25 +4101,25 @@ mod tests {
         assert_eq!(AntennaProfile::parse("wall-panel"), Some(AntennaProfile::WallPanel));
         assert_eq!(AntennaProfile::parse("directional"), Some(AntennaProfile::Directional));
         assert_eq!(AntennaProfile::parse("bogus"), None);
-        assert_eq!(AntennaProfile::CeilingOmni.default_gain_dbi(), 3.0);
-        assert_eq!(AntennaProfile::Omni.default_gain_dbi(), 3.0);
-        assert_eq!(AntennaProfile::WallPanel.default_gain_dbi(), 6.0);
-        assert_eq!(AntennaProfile::Directional.default_gain_dbi(), 8.0);
-        assert_eq!(AntennaProfile::WallPanel.default_elevation_deg(), 0.0);
-        assert_eq!(AntennaProfile::CeilingOmni.default_elevation_deg(), -90.0);
+        crate::assert_f64_eq!(AntennaProfile::CeilingOmni.default_gain_dbi(), 3.0);
+        crate::assert_f64_eq!(AntennaProfile::Omni.default_gain_dbi(), 3.0);
+        crate::assert_f64_eq!(AntennaProfile::WallPanel.default_gain_dbi(), 6.0);
+        crate::assert_f64_eq!(AntennaProfile::Directional.default_gain_dbi(), 8.0);
+        crate::assert_f64_eq!(AntennaProfile::WallPanel.default_elevation_deg(), 0.0);
+        crate::assert_f64_eq!(AntennaProfile::CeilingOmni.default_elevation_deg(), -90.0);
 
         // North-facing (azimuth 0): straight ahead is 0 dB, 45° off-axis is
         // attenuated, behind is limited by front-to-back.
         let front = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.0, -1.0, 0.0);
-        let off45 = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.7071, -0.7071, 0.0);
+        let off45 = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2, 0.0);
         let behind = facing_penalty(Some("wall-panel"), Some(0.0), Some(0.0), 0.0, 1.0, 0.0);
         assert!(front < 0.01, "boresight loss {front}");
         assert!((off45 - 3.0).abs() < 0.5, "wall-panel 45° loss {off45}");
         assert!((behind - 20.0).abs() < 0.01, "wall-panel rear loss {behind}");
-        let dir45 = facing_penalty(Some("directional"), Some(0.0), Some(0.0), 0.7071, -0.7071, 0.0);
+        let dir45 = facing_penalty(Some("directional"), Some(0.0), Some(0.0), std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2, 0.0);
         assert!(dir45 > off45 + 5.0, "directional must be narrower: {dir45} vs {off45}");
-        assert_eq!(facing_penalty(Some("omni"), Some(90.0), Some(0.0), 1.0, 0.0, 0.0), 0.0);
-        assert_eq!(facing_penalty(Some("ceiling-omni"), Some(90.0), Some(-90.0), 1.0, 0.0, 0.0), 0.0);
+        crate::assert_f64_eq!(facing_penalty(Some("omni"), Some(90.0), Some(0.0), 1.0, 0.0, 0.0), 0.0);
+        crate::assert_f64_eq!(facing_penalty(Some("ceiling-omni"), Some(90.0), Some(-90.0), 1.0, 0.0, 0.0), 0.0);
 
         let fp = Floorplan {
             floor: "1".into(), site: String::new(), holes: vec![], name: "Ground".into(),
@@ -4132,7 +4175,7 @@ mod tests {
             }];
             let sim = simulate("1", "5g", 1.0, &[fp], &profs, &mats, &aps, -67.0).unwrap();
             assert_eq!(sim.method, "fdtd_2d");
-            assert!(sim.points.iter().all(|p| p.signal_dbm.map(|s| s.is_finite()).unwrap_or(true)), "profile {pname} produced non-finite field");
+            assert!(sim.points.iter().all(|p| p.signal_dbm.is_none_or(f64::is_finite)), "profile {pname} produced non-finite field");
         }
     }
 
@@ -4248,6 +4291,8 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::many_single_char_names)]
     fn fdtd_coverage_matches_helmholtz_solver() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/wavetail-stacked-offices");
         let svg = std::fs::read_to_string(base.join("svg/06-thin-frame.svg")).unwrap();
@@ -4265,10 +4310,10 @@ mod tests {
         let run = |wave: &WaveGrid, src: usize| -> Vec<f64> {
             let n = wave.cols * wave.rows;
             let mut e = vec![0.0f64; n]; let mut prev = vec![0.0f64; n]; let mut next = vec![0.0f64; n];
-            let c0 = 0.299792458_f64;
+            let c0 = 0.299_792_458_f64;
             let c2 = (c0 * wave.dt_ns / wave.step_m).powi(2);
-            let coeff: Vec<f64> = wave.n2.iter().map(|v| c2 / (*v as f64).max(0.25)).collect();
-            let damp: Vec<f64> = wave.damping.iter().map(|v| (*v as f64).clamp(0.02, 1.0)).collect();
+            let coeff: Vec<f64> = wave.n2.iter().map(|v| c2 / f64::from(*v).max(0.25)).collect();
+            let damp: Vec<f64> = wave.damping.iter().map(|v| f64::from(*v).clamp(0.02, 1.0)).collect();
             let mut sum = vec![0.0f64; n]; let mut cnt = 0usize;
             for step in 0..wave.max_steps {
                 let t = step as f64 * wave.dt_ns;
@@ -4315,7 +4360,7 @@ mod tests {
                 corr_x += h; corr_y += best[i]; corr_xx += h*h; corr_yy += best[i]*best[i]; corr_xy += h*best[i];
             }
         }
-        let n = cnt as f64;
+        let n = f64::from(cnt);
         let r = (corr_xy - corr_x*corr_y/n) / (((corr_xx - corr_x*corr_x/n)*(corr_yy - corr_y*corr_y/n)).sqrt().max(1e-9));
         assert!(r > 0.90, "FDTD coverage correlation with Helmholtz too low: {r:.3}");
         assert!(diff_sum / n < 4.0, "FDTD coverage differs from Helmholtz by {:.2} dB average", diff_sum / n);

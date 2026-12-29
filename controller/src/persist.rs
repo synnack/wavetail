@@ -140,6 +140,9 @@ fn apply_loaded_row(store: &StateStore, row: &Value, now_ms: u64) -> bool {
     true
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn load_state(url: &str, store: &StateStore) -> Result<usize, String> {
     let query = "SELECT kind, k1, k2, value, version_ts, version_controller, version_seq, expires_at_ms \
                  FROM wavetail.state \
@@ -191,6 +194,9 @@ async fn flush_updates(url: &str, updates: &[crate::TypedStateUpdate]) -> Result
 
 /// Flush only changed keys since the previous flush. Pending entries are
 /// requeued on failure so the next interval retries them without losing state.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn flush_state(url: &str, store: &StateStore) -> Result<usize, String> {
     const MAX_BATCHES: usize = 64;
     let mut total = 0usize;

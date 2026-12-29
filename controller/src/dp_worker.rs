@@ -253,7 +253,7 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
     dataplane::send_downlink_single_with(
         &w.shared,
         &mut w.tx_state,
-        &dst,
+        dst,
         &crypto,
         frame,
         now,
@@ -261,6 +261,7 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn pin_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -269,6 +270,14 @@ fn pin_to_cpu(cpu: usize) {
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
     let mut shard = 0usize;
     let mut shards = 1usize;

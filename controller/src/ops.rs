@@ -37,6 +37,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(clippy::similar_names)]
 fn format_id_value(subtype: u8, val: &[u8]) -> String {
     match subtype {
         4 if val.len() == 6 => val.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
@@ -61,6 +62,7 @@ pub struct LldpNeighbor {
 
 /// Parse an Ethernet LLDP frame (ethertype 0x88cc). Returns None if the
 /// frame is not LLDP or has no useful identity TLVs.
+#[allow(clippy::similar_names)]
 #[must_use] pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
     if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != 0x88cc {
         return None;
@@ -322,8 +324,9 @@ pub fn record_vlan_probe(
     ok: bool,
     latency_ms: Option<u64>,
     detail: Option<&str>,
-    extra: serde_json::Value,
+    extra: impl std::borrow::Borrow<serde_json::Value>,
 ) {
+        let extra = extra.borrow();
     let now = now_ms();
     let key = StateKey::UserField { client: format!("vlan:{vlan}"), field: "probe".into() };
     let mut obj = store
@@ -506,12 +509,18 @@ struct AgentOpsReport {
 
 /// Handle `POST /v1/agent/ops`: parse LLDP, store link/PoE/MTU, and record
 /// AP local-breakout probe results.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<(), String> {
     let req: AgentOpsReport = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     apply_agent_ops(store, ap_cn, req);
     Ok(())
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn handle_agent_ops_pb(
     store: &StateStore,
     ap_cn: &str,
@@ -967,6 +976,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn dhcp_probe_builder_and_reply_parser() {
         let mac = [0x02, 0x57, 0x49, 0x46, 0, 5];
         let xid = 0x1234_5678;

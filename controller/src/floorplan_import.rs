@@ -269,6 +269,10 @@ fn ext_for(format: &str, filename: &str) -> String {
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::many_single_char_names)]
 pub fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
@@ -299,6 +303,9 @@ pub fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Reject active/external content in imported SVG before it can reach the UI.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn sanitize_svg(svg: &str) -> Result<String, String> {
     if svg.len() > 8 * 1024 * 1024 { return Err("SVG too large".into()); }
     let lower = svg.to_ascii_lowercase();
@@ -365,6 +372,9 @@ fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn validate_model(m: &mut ImportModel) -> Result<(), String> {
     if m.schema_version != 1 { return Err(format!("unsupported floorplan model schema {}", m.schema_version)); }
     if m.floors.is_empty() { return Err("worker returned no floors".into()); }
@@ -492,6 +502,9 @@ fn run_worker_process(input: &Path, out_dir: &Path, format: &str, filename: &str
 }
 
 /// Run an import request through the sandboxed worker.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn import_request(body: &[u8]) -> Result<ImportResult, String> {
     let req: ImportRequest = serde_json::from_slice(body).map_err(|e| format!("invalid import request: {e}"))?;
     let _permit = IMPORT_SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
@@ -616,6 +629,9 @@ fn profile_for_hint(hint: Option<&str>) -> Option<String> {
 
 /// Convert a validated import model into ordinary floorplan records and save
 /// them through the supplied state setter.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, String> {
     let mut validated = model.clone();
     validate_model(&mut validated)?;
@@ -653,6 +669,9 @@ pub fn floorplans_from_model(model: &ImportModel) -> Result<Vec<Floorplan>, Stri
     Ok(out)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn save_model(store: &StateStore, model: &ImportModel, site: &str) -> Result<Vec<Floorplan>, String> {
     let floors = floorplans_from_model(model)?;
     let existing_floors = crate::rf::load_floorplans(store, crate::now_ms());

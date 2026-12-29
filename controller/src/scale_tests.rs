@@ -18,7 +18,8 @@ fn client_mac(index: usize) -> [u8; 6] {
     [0x02, 0xaa, 0xbb, 0x00, (index >> 8) as u8, index as u8]
 }
 
-fn mac_str(mac: &[u8; 6]) -> String {
+fn mac_str(mac: impl std::borrow::Borrow<[u8; 6]>) -> String {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
@@ -48,12 +49,12 @@ fn seed_active_clients(store: &StateStore, now: u64) {
     let tk = serde_json::json!({
         "kck_verified": true,
         "tk": "11".repeat(16),
-        "aa": mac_str(&BSSID),
+        "aa": mac_str(BSSID),
         "suite": "ccmp",
         "at_ms": now,
     });
     for i in 0..ACTIVE_CLIENTS {
-        let mac = mac_str(&client_mac(i));
+        let mac = mac_str(client_mac(i));
         let v4 = format!("10.{}.{}.{}", 100 + (i >> 16), (i >> 8) & 0xff, (i & 0xff) % 254 + 1);
         let v6 = format!("2001:db8:100::{:x}", i + 1);
         let session_id = format!("{:016x}", i + 1);
@@ -78,7 +79,7 @@ fn seed_active_clients(store: &StateStore, now: u64) {
             ("acct", serde_json::json!({
                 "session_id": session_id,
                 "ap": AP_CN,
-                "bssid": mac_str(&BSSID),
+                "bssid": mac_str(BSSID),
                 "ssid": "wavetail-eap",
                 "started_ms": now.saturating_sub(60_000),
                 "base_in": 0,
@@ -131,12 +132,12 @@ fn seed_ap(store: &StateStore) {
     );
     store.set_local(
         crate::StateKey::UserField { client: format!("ap:{AP_CN}"), field: "keyed_bss".into() },
-        serde_json::json!({IFACE: mac_str(&BSSID)}),
+        serde_json::json!({IFACE: mac_str(BSSID)}),
         None,
     );
     store.set_local(
         crate::StateKey::UserField { client: format!("ap:{AP_CN}"), field: "bss_map".into() },
-        serde_json::json!({IFACE: mac_str(&BSSID)}),
+        serde_json::json!({IFACE: mac_str(BSSID)}),
         None,
     );
     store.set_local(
@@ -206,7 +207,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, Duration, Duration) {
     let client = client_mac(index);
-    let mac = mac_str(&client);
+    let mac = mac_str(client);
     let assoc = format!(
         r#"{{"mac":"{mac}","vlan":100,"band":"2g","ssid":"wavetail-eap","iface":"{IFACE}","authorized":false,"new_assoc":true}}"#
     );
@@ -257,6 +258,8 @@ async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, D
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 async fn controller_full_auth_storm_with_80k_active_clients() {
     let _g = crate::eap_relay::test_lock().await;
     crate::eap_relay::test_reset();

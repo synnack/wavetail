@@ -388,6 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn ft_kdf_matches_hostapd_vectors() {
         // Vector computed from hostapd's wpa_derive_pmk_r0/r1/ptk with
         // XXKey = 0x11*32, SSID "ft-ssid", MD 0x1234, R0KH-ID "r0", S0KH 02:..:01.

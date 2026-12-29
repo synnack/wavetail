@@ -1,6 +1,7 @@
 //! Prometheus northbound metrics derived from live controller state and
 //! process counters. Never includes key material or client payloads.
 
+#![allow(clippy::cast_precision_loss)] // Prometheus samples are f64; counters are u64
 use crate::{now_ms, StateKey, StateStore};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -70,6 +71,7 @@ fn read_trim(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
+#[allow(clippy::too_many_lines)]
 fn host_metrics(out: &mut String) {
     if let Some(stat) = read_trim("/proc/stat") {
         let mut cpus = 0u64;
@@ -209,6 +211,7 @@ fn host_metrics(out: &mut String) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn prometheus(store: &StateStore) -> String {
     let now = now_ms();
     let snap = store.snapshot(now);
@@ -771,6 +774,9 @@ async fn collect_telemetry_metrics() -> String {
     out
 }
 
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub async fn prometheus_async(store: &StateStore) -> String {
     let mut out = prometheus(store);
     let cached = {

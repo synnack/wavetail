@@ -204,7 +204,8 @@ thread_local! {
         const { std::cell::RefCell::new([None, None, None, None, None, None, None, None]) };
 }
 
-fn octets_add(client: &[u8; 6], inbound: bool, bytes: usize) {
+fn octets_add(client: impl std::borrow::Borrow<[u8; 6]>, inbound: bool, bytes: usize) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let slot = (client[5] as usize) & OCTET_CACHE_MASK;
     OCTET_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -296,9 +297,10 @@ impl ClientTx {
 /// benchmarks; the dataplane hot loop reads its unified cache directly.
 pub(crate) fn downlink_recipients(
     store: &StateStore,
-    dst: &[u8; 6],
+    dst: impl std::borrow::Borrow<[u8; 6]>,
     at_ms: u64,
 ) -> Vec<([u8; 6], splitmac::ClientCrypto)> {
+        let dst = std::borrow::Borrow::<[u8; 6]>::borrow(&dst);
     if dst[0] & MAC_MULTICAST_BIT != 0 {
         splitmac::list_clients_crypto(store, at_ms)
             .into_iter()
@@ -321,10 +323,11 @@ pub(crate) fn downlink_recipients(
 /// known and still active, send only there; otherwise fall back to every
 /// active split-MAC gre interface (the AP that doesn't own the station drops).
 pub(crate) fn target_ifindices<S1: BuildHasher, S2: BuildHasher>(
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     client_ifaces: &HashMap<[u8; 6], String, S1>,
     active_ifaces: &HashMap<String, i32, S2>,
 ) -> Vec<i32> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     if let Some(name) = client_ifaces.get(client) {
         if let Some(idx) = active_ifaces.get(name) {
             return vec![*idx];
@@ -550,10 +553,11 @@ fn uplink_emit_with_vlan<F: FnMut(&[u8])>(
 
 fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     wire: &[u8],
     send: &mut F,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let gen = shared.iface_gen.load(Ordering::Acquire);
     let cached = TARGET_CACHE.with(|cell| {
         let cache = cell.borrow();
@@ -592,11 +596,13 @@ fn send_prepared_wire_for_client_with<F: FnMut(i32, &[u8])>(
 
 fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
-    client: &[u8; 6],
-    aa: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    aa: impl std::borrow::Borrow<[u8; 6]>,
     raw: &[u8],
     send: &mut F,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let aa = std::borrow::Borrow::<[u8; 6]>::borrow(&aa);
     WIRE_SCRATCH.with(|cell| {
         let mut wire = cell.borrow_mut();
         wire.clear();
@@ -612,12 +618,14 @@ fn send_wire_for_client_with<F: FnMut(i32, &[u8])>(
 #[inline]
 fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
-    client: &[u8; 6],
-    aa: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    aa: impl std::borrow::Borrow<[u8; 6]>,
     raw: &[u8],
     chunk_size: usize,
     send: &mut F,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let aa = std::borrow::Borrow::<[u8; 6]>::borrow(&aa);
     let chunk_size = chunk_size.clamp(1, splitmac::MAX_RAW_CHUNK);
     if raw.len() <= chunk_size || raw.len() > splitmac::MAX_RAW_FRAME {
         send_wire_for_client_with(shared, client, aa, raw, send);
@@ -650,11 +658,13 @@ fn send_raw_chunks_for_client_with<F: FnMut(i32, &[u8])>(
 fn send_wire_for_client(
     shared: &Shared,
     tx_fd: RawFd,
-    client: &[u8; 6],
-    aa: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    aa: impl std::borrow::Borrow<[u8; 6]>,
     raw: &[u8],
     chunk_size: usize,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let aa = std::borrow::Borrow::<[u8; 6]>::borrow(&aa);
     send_raw_chunks_for_client_with(shared, client, aa, raw, chunk_size, &mut |idx, wire| {
         send_wire(tx_fd, idx, wire);
     });
@@ -664,12 +674,13 @@ fn send_wire_for_client(
 pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
     shared: &Shared,
     tx_state: &mut FastMap<[u8; 6], ClientTx>,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     crypto: &splitmac::ClientCrypto,
     eth: &[u8],
     now: u64,
     send: &mut F,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let st = tx_state.entry(*client).or_default();
     let (sc, pn) = st.next(crypto.kind, &crypto.tk, now);
     WIRE_SCRATCH.with(|cell| {
@@ -693,7 +704,7 @@ pub(crate) fn send_downlink_single_with<F: FnMut(i32, &[u8])>(
                     send_raw_chunks_for_client_with(
                         shared,
                         client,
-                        &crypto.aa,
+                        crypto.aa,
                         raw,
                         crypto.raw_chunk_size as usize,
                         send,
@@ -710,11 +721,12 @@ fn send_downlink_single(
     shared: &Shared,
     tx_fd: RawFd,
     tx_state: &mut FastMap<[u8; 6], ClientTx>,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     crypto: &splitmac::ClientCrypto,
     eth: &[u8],
     now: u64,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     send_downlink_single_with(shared, tx_state, client, crypto, eth, now, &mut |idx, wire| {
         send_wire(tx_fd, idx, wire);
     });
@@ -724,11 +736,12 @@ fn send_downlink_amsdu(
     shared: &Shared,
     tx_fd: RawFd,
     tx_state: &mut FastMap<[u8; 6], ClientTx>,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     crypto: &splitmac::ClientCrypto,
     eths: &[Vec<u8>],
     now: u64,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     if eths.len() < 2 {
         if let Some(eth) = eths.first() {
             send_downlink_single(shared, tx_fd, tx_state, client, crypto, eth, now);
@@ -741,7 +754,7 @@ fn send_downlink_amsdu(
     match splitmac::encrypt_downlink_amsdu_for_crypto(crypto, &refs, pn, sc, 0) {
         Ok(raw) if raw.len() <= splitmac::MAX_RAW_FRAME => {
             send_wire_for_client(
-                shared, tx_fd, client, &crypto.aa, &raw, crypto.raw_chunk_size as usize,
+                shared, tx_fd, client, crypto.aa, &raw, crypto.raw_chunk_size as usize,
             );
         }
         Ok(_) => {
@@ -779,7 +792,7 @@ fn flush_downlink_agg(
     now: u64,
 ) {
     if let Some(a) = agg.take() {
-        send_downlink_amsdu(shared, tx_fd, tx_state, &a.client, &a.crypto, &a.frames, now);
+        send_downlink_amsdu(shared, tx_fd, tx_state, a.client, &a.crypto, &a.frames, now);
     }
 }
 
@@ -787,9 +800,10 @@ fn flush_downlink_agg(
 fn lookup_crypto(
     store: &StateStore,
     cache: &mut FastMap<[u8; 6], splitmac::ClientCrypto>,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     now: u64,
 ) -> Option<splitmac::ClientCrypto> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     if let Some(c) = cache.get(client).copied() {
         if now < c.expires_at_ms {
             return Some(c);
@@ -840,7 +854,7 @@ pub(crate) fn prepare_downlink_frame(
         sync_crypto_cache(&shared.store, crypto_cache, now);
         *crypto_seq = seq;
     }
-    let crypto = lookup_crypto(&shared.store, crypto_cache, &dst, now)?;
+    let crypto = lookup_crypto(&shared.store, crypto_cache, dst, now)?;
     Some((dst, crypto))
 }
 
@@ -851,6 +865,7 @@ pub(crate) fn prepare_downlink_frame(
 /// write in production, a mock sink in the perf test).
 #[allow(clippy::too_many_arguments)]
 #[inline]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bool, String>>(
     shared: &Shared,
     frame: &[u8],
@@ -961,7 +976,7 @@ pub(crate) fn process_uplink_frame<F: FnMut(&[u8]), E: FnMut(&[u8]) -> Result<bo
                 local_ifaces.insert(client, ifname.clone());
             }
             for eth in eths {
-                octets_add(&client, true, eth.len());
+                octets_add(client, true, eth.len());
                 uplink_emit_with_vlan(shared, crypto.vlan, &eth, sink);
             }
         }
@@ -1059,29 +1074,30 @@ pub fn send_raw_client_frame(raw_80211: Vec<u8>) {
 /// RADIUS exchange to a worker thread (fully async — a slow upstream never
 /// stalls the packet path) and needs an owned handle to get there.
 pub(crate) fn handle_raw_eapol_frame(
-    store: Arc<StateStore>,
+    store: impl std::borrow::Borrow<Arc<StateStore>>,
     full: &[u8],
 ) -> Result<bool, String> {
+        let store = store.borrow();
     let Some((ta, ra, typ, eapol)) =
         crate::eap_relay::parse_eapol_frame_from_80211(full)
     else {
         return Ok(false);
     };
-    if crate::users::is_client_blacklisted(&store, &splitmac::mac_str(&ta), crate::now_ms()) {
+    if crate::users::is_client_blacklisted(store, &splitmac::mac_str(&ta), crate::now_ms()) {
         return Ok(true);
     }
     if matches!(typ, 0 | 1) {
         crate::users::record_first_ts(
-            &store, &splitmac::mac_str(&ta), "eap_start_at", crate::now_ms(),
+            store, &splitmac::mac_str(&ta), "eap_start_at", crate::now_ms(),
         );
     }
-    let keyed = crate::eap_relay::find_keyed_ap_by_bssid(&store, &ra);
+    let keyed = crate::eap_relay::find_keyed_ap_by_bssid(store, &ra);
     match typ {
         1 => {
             if keyed.is_some() {
                 let client = splitmac::mac_str(&ta);
-                crate::ptk::invalidate_client_handshake(&store, &client);
-                crate::users::clear_radius_vlan(&store, &client);
+                crate::ptk::invalidate_client_handshake(store, &client);
+                crate::users::clear_radius_vlan(store, &client);
                 crate::eap_relay::reset_session(&ta);
                 if let Some(out) = crate::eap_relay::respond_start(&ta, &ra) {
                     send_raw_client_frame(out);
@@ -1104,7 +1120,7 @@ pub(crate) fn handle_raw_eapol_frame(
                 );
                 if !dispatched {
                     for out in crate::eap_relay::submit_blocking(
-                        &store,
+                        store,
                         &ap_cn,
                         &iface,
                         ta,
@@ -1119,7 +1135,7 @@ pub(crate) fn handle_raw_eapol_frame(
         3 => {
             if let Some((ap_cn, iface)) = keyed {
                 let resp = crate::ptk::handle_eapol(
-                    &store,
+                    store,
                     &ap_cn,
                     &ta,
                     &ra,
@@ -1164,6 +1180,10 @@ pub(crate) fn handle_raw_eapol_frame(
     Ok(true)
 }
 
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::too_many_lines)]
 pub fn spawn(store: Arc<StateStore>) {
     let tap_fd = match create_tap() {
         Ok(fd) => fd,
@@ -1504,7 +1524,7 @@ pub fn spawn(store: Arc<StateStore>) {
                         if !candidate {
                             flush_downlink_agg(&shared, tx_fd, &mut tx_state, &mut agg, now);
                             send_downlink_single(
-                                &shared, tx_fd, &mut tx_state, &dst, &crypto, &frame, now,
+                                &shared, tx_fd, &mut tx_state, dst, &crypto, &frame, now,
                             );
                             continue;
                         }
@@ -1611,7 +1631,7 @@ mod tests {
         send_downlink_single_with(
             &shared,
             &mut tx_state,
-            &client,
+            client,
             &crypto,
             &eth,
             now,
@@ -1645,22 +1665,22 @@ mod tests {
             Some(crate::now_ms() + 60_000),
         );
         let now = crate::now_ms();
-        let uni = downlink_recipients(&store, &c1, now);
+        let uni = downlink_recipients(&store, c1, now);
         assert_eq!(uni.len(), 1);
         assert_eq!(uni[0].0, c1);
         assert_eq!(uni[0].1.kind, splitmac::CryptoKind::Ccmp);
-        let bcast = downlink_recipients(&store, &[0xff; 6], now);
+        let bcast = downlink_recipients(&store, [0xff; 6], now);
         assert_eq!(bcast.len(), 3);
         assert_eq!(
             bcast.iter().filter(|(m, _)| *m == open_c).count(),
             1,
             "open client must appear once in the unified map"
         );
-        let open_uni = downlink_recipients(&store, &open_c, now);
+        let open_uni = downlink_recipients(&store, open_c, now);
         assert_eq!(open_uni.len(), 1);
         assert_eq!(open_uni[0].1.kind, splitmac::CryptoKind::Open);
         let unknown = [0x02u8, 0, 0, 0, 0, 0x99];
-        assert!(downlink_recipients(&store, &unknown, now).is_empty());
+        assert!(downlink_recipients(&store, unknown, now).is_empty());
     }
 
     #[test]
@@ -1701,10 +1721,10 @@ mod tests {
             );
             ptk::store_tk(&store, &cmac, aa, "s", true, &tk, &[0x33u8; 16], "ccmp");
         }
-        let bcast = downlink_recipients(&store, &[0xff; 6], now);
+        let bcast = downlink_recipients(&store, [0xff; 6], now);
         assert_eq!(bcast.len(), 1, "only split-MAC clients use raw downlink: {bcast:?}");
         assert_eq!(bcast[0].0, split);
-        assert!(downlink_recipients(&store, &normal, now).is_empty());
+        assert!(downlink_recipients(&store, normal, now).is_empty());
         let mut cache: FastMap<[u8; 6], splitmac::ClientCrypto> = FastMap::default();
         sync_crypto_cache(&store, &mut cache, now);
         assert!(cache.contains_key(&split));
@@ -1735,7 +1755,7 @@ mod tests {
         assert_ne!(cur, seq);
         sync_crypto_cache(&store, &mut cache, now);
         seq = cur;
-        let c = lookup_crypto(&store, &mut cache, &client, now).unwrap();
+        let c = lookup_crypto(&store, &mut cache, client, now).unwrap();
         assert_eq!(c.kind, splitmac::CryptoKind::Open);
         assert_eq!(c.aa, bssid);
 
@@ -1753,7 +1773,7 @@ mod tests {
         let cur = store.crypto_mutation_seq();
         assert_ne!(cur, seq);
         sync_crypto_cache(&store, &mut cache, now);
-        let c = lookup_crypto(&store, &mut cache, &client, now).unwrap();
+        let c = lookup_crypto(&store, &mut cache, client, now).unwrap();
         assert_eq!(c.kind, splitmac::CryptoKind::Gcmp);
         assert_eq!(c.tk, [0x33u8; 16]);
     }
@@ -1769,9 +1789,9 @@ mod tests {
         let mut active = HashMap::new();
         active.insert("gre-43".to_string(), 30);
         active.insert("gre-193".to_string(), 27);
-        assert_eq!(target_ifindices(&aa, &clients, &active), vec![30]);
-        assert_eq!(target_ifindices(&bb, &clients, &active), vec![27, 30]);
-        assert_eq!(target_ifindices(&cc, &clients, &active), vec![27, 30]);
+        assert_eq!(target_ifindices(aa, &clients, &active), vec![30]);
+        assert_eq!(target_ifindices(bb, &clients, &active), vec![27, 30]);
+        assert_eq!(target_ifindices(cc, &clients, &active), vec![27, 30]);
     }
 
     #[test]
@@ -1813,6 +1833,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn keyed_eapol_is_relayed_before_the_tk_decrypt_path() {
         // Unprotected EAPoL frames must reach eap_relay before
         // uplink_client_mac() (which requires the Protected bit), and
@@ -1834,6 +1855,8 @@ mod tests {
 
 
     #[test]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     fn dataplane_full_chain_meets_2_4ghz_line_rate() {
         use crate::bench::perf_tests::{
             best_cycles_per_byte, fast_cpu_candidates, gbps_at_2_4ghz, pin_to_cpu,
@@ -1927,7 +1950,7 @@ mod tests {
             send_downlink_single_with(
                 &shared,
                 &mut ccmp_tx,
-                &dst,
+                dst,
                 &crypto,
                 &ccmp_eth,
                 now,
@@ -1953,7 +1976,7 @@ mod tests {
             send_downlink_single_with(
                 &shared,
                 &mut gcmp_tx,
-                &dst,
+                dst,
                 &crypto,
                 &gcmp_eth,
                 now,
@@ -2054,7 +2077,7 @@ mod tests {
                 send_downlink_single_with(
                     &shared,
                     &mut ccmp_tx,
-                    &dst,
+                    dst,
                     &crypto,
                     &ccmp_eth,
                     now,
@@ -2074,7 +2097,7 @@ mod tests {
                 send_downlink_single_with(
                     &shared,
                     &mut gcmp_tx,
-                    &dst,
+                    dst,
                     &crypto,
                     &gcmp_eth,
                     now,

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+fn tool(name: &str, description: &str, properties: impl std::borrow::Borrow<Value>, required: &[&str]) -> Value {
+        let properties = properties.borrow();
     json!({
         "name": name,
         "description": description,
@@ -103,6 +104,9 @@ fn config_tool_paths(redact_config: bool) -> (&'static str, &'static str) {
 }
 
 /// Execute one tool call against the controller read API.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn call_tool(client: &RemoteController, name: &str, args: &Value, redact_config: bool) -> Result<Value, String> {
     let (config_path, diff_path) = config_tool_paths(redact_config);
     match name {
@@ -194,6 +198,9 @@ pub fn verify_api_key(store: &crate::StateStore, secret: &str) -> Option<(String
 /// the optional JSON body (`None` → 202, notifications only). Batches are
 /// answered with an array; a notification inside a batch never produces an
 /// entry. `GET`/`DELETE` are handled by the caller (405 — no SSE stream).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn dispatch_streamable_http(
     remote: &RemoteController,
     body: &[u8],

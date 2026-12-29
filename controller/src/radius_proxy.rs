@@ -125,6 +125,7 @@ fn invalidate_stale_sessions(
     true
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> {
     let packet = Packet::parse(data).ok()?;
     match packet.code {
@@ -436,6 +437,9 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_udp_proxy(
     listen: SocketAddr,
     proxy: RadiusProxy,
@@ -486,6 +490,9 @@ async fn handle_radsec_conn(
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub async fn run_radsec_proxy(
     listen: SocketAddr,
     acceptor: TlsAcceptor,
@@ -1017,6 +1024,7 @@ mod radsec_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::similar_names)]
     async fn radsec_roundtrip_via_handle_packet() {
         let tmp = std::env::temp_dir().join(format!("radsec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1109,6 +1117,7 @@ mod radsec_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::similar_names)]
     async fn radsec_multiple_frames_and_truncated_frame() {
         let tmp = std::env::temp_dir().join(format!("radsec-multi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

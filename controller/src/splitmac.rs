@@ -131,10 +131,19 @@ impl ChunkReassembler {
         self.partial.retain(|_, p| now_ms.saturating_sub(p.last_ms) <= ttl_ms);
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn push(&mut self, payload: &[u8], now_ms: u64) -> Result<Option<Vec<u8>>, String> {
         self.push_scoped(0, payload, now_ms)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn push_scoped(&mut self, scope: u32, payload: &[u8], now_ms: u64)
         -> Result<Option<Vec<u8>>, String>
     {
@@ -295,6 +304,9 @@ impl ClientCrypto {
     }
 
     #[inline]
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn decrypt_uplink(
         &self,
         raw: &[u8],
@@ -609,6 +621,9 @@ fn split_amsdu_subframes(plaintext: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<
 
 /// Decrypt an uplink raw 802.11 frame using a known TK entry.
 /// Returns (`ethernet_frames`, `client_mac`, tid, pn).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn decrypt_uplink_frames_with_entry(
     raw: &[u8],
     entry: &TkEntry,
@@ -623,6 +638,13 @@ pub fn decrypt_uplink_frames_with_entry(
 
 /// Hot-path protected uplink decrypt. `kind` is already resolved in the
 /// per-client cache; no suite string parsing or state lookup happens here.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::too_many_lines)]
 pub fn decrypt_uplink_frames_with_tk(
     raw: &[u8],
     tk: &[u8; 16],
@@ -737,6 +759,9 @@ pub fn decrypt_uplink_frames_with_tk(
 
 /// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
 /// Returns (`ethernet_frames`, `client_mac`, tid, pn, `tk_hex`).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn decrypt_uplink_frames(
     store: &StateStore,
     raw: &[u8],
@@ -751,6 +776,12 @@ pub fn decrypt_uplink_frames(
 
 /// Convert an unprotected uplink 802.11 data MPDU (open BSS) into Ethernet
 /// frame(s). Returns (frames, `client_mac`, tid).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<ParsedUnprotected, String> {
     if raw.len() < IEEE80211_HDR_LEN {
         return Err("short 802.11 frame".into());
@@ -842,6 +873,12 @@ pub fn decode_open_uplink(
 }
 
 /// Build an unprotected downlink `QoS` 802.11 MPDU for an open BSS client.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_open(
     bssid: &[u8; 6],
     client: &[u8; 6],
@@ -861,6 +898,9 @@ pub fn encrypt_downlink_open(
 /// Hot-path downlink encrypt using the per-client crypto cache entry.
 /// Dispatches once on the cached `CryptoKind`; no store lookup or suite string
 /// parsing is performed per packet.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn encrypt_downlink_for_crypto(
     crypto: &ClientCrypto,
     client: &[u8; 6],
@@ -876,6 +916,9 @@ pub fn encrypt_downlink_for_crypto(
 
 /// Reuse-buffer variant of [`encrypt_downlink_for_crypto`] for the dataplane
 /// hot path (no per-frame heap allocation when `out` retains capacity).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn encrypt_downlink_for_crypto_into(
     crypto: &ClientCrypto,
     client: &[u8; 6],
@@ -891,6 +934,12 @@ pub fn encrypt_downlink_for_crypto_into(
 
 /// Append a freshly built downlink MPDU to `out` (used by the dataplane to
 /// write the 0x88B5 wrapper header and encrypted frame into one buffer).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn append_downlink_for_crypto_into(
     crypto: &ClientCrypto,
     client: &[u8; 6],
@@ -928,6 +977,12 @@ pub fn append_downlink_for_crypto_into(
 }
 
 /// Hot-path A-MSDU encrypt using the per-client crypto cache entry.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_amsdu_for_crypto(
     crypto: &ClientCrypto,
     eths: &[&[u8]],
@@ -965,6 +1020,12 @@ pub fn encrypt_downlink_amsdu_for_crypto(
 /// Encrypt an Ethernet frame for downlink to a specific client using its TK.
 /// `sc` is the full 16-bit 802.11 Sequence Control field (sequence << 4);
 /// `tid` is the `QoS` TID. Returns the raw 802.11 MPDU.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_for_entry(
     entry: &TkEntry,
     eth: &[u8],
@@ -984,6 +1045,12 @@ pub fn encrypt_downlink_for_entry(
 /// broadcast/multicast replication: each client gets a unicast MPDU with its
 /// own PTK instead of a group-addressed GTK frame (the raw split-MAC AP TX
 /// path looks up the station by addr1).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_for_client(
     entry: &TkEntry,
     client: &[u8; 6],
@@ -1010,6 +1077,12 @@ pub fn encrypt_downlink_for_client(
 
 /// Encrypt several Ethernet frames for the same client into one A-MSDU
 /// MPDU. Returns the raw 802.11 MPDU.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_amsdu_for_entry(
     entry: &TkEntry,
     eths: &[&[u8]],
@@ -1040,6 +1113,12 @@ pub fn encrypt_downlink_amsdu_for_entry(
 }
 /// Encrypt an Ethernet frame for downlink to a client. Returns the raw
 /// 802.11 MPDU (the caller wraps it with `wrap_raw_80211`).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn encrypt_downlink_frame(
     store: &StateStore,
     eth: &[u8],
@@ -1527,7 +1606,9 @@ mod tests {
 
     #[test]
     fn open_uplink_is_scoped_to_open_client_and_its_bssid() {
-        fn open_uplink(client: &[u8; 6], bssid: &[u8; 6], payload: &[u8]) -> Vec<u8> {
+        fn open_uplink(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, payload: &[u8]) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
             let mut raw = Vec::new();
             raw.extend_from_slice(&0x0188u16.to_le_bytes()); // ToDS QoS data, unprotected
             raw.extend_from_slice(&[0, 0]);
@@ -1554,7 +1635,7 @@ mod tests {
             serde_json::json!({"bssid": mac_str(&open_bssid)}),
             Some(now + 60_000),
         );
-        let raw = open_uplink(&open_client, &open_bssid, b"open-ok");
+        let raw = open_uplink(open_client, open_bssid, b"open-ok");
         let (frames, got_client, _) = decode_open_uplink(&store, &raw, now)
             .expect("open client on its open BSS")
             .unwrap();
@@ -1562,13 +1643,13 @@ mod tests {
         assert_eq!(&frames[0][14..], b"open-ok");
 
         // Same client on the hidden OWE BSSID in the same VLAN is not open.
-        let raw = open_uplink(&open_client, &owe_bssid, b"wrong-bssid");
+        let raw = open_uplink(open_client, owe_bssid, b"wrong-bssid");
         assert!(decode_open_uplink(&store, &raw, now).is_none());
         assert!(decrypt_uplink_frames(&store, &raw, now).is_err());
 
         // Another client on the same VLAN/AP is not open just because some
         // other client on the VLAN has an open marker.
-        let raw = open_uplink(&other_client, &open_bssid, b"other-client");
+        let raw = open_uplink(other_client, open_bssid, b"other-client");
         assert!(decode_open_uplink(&store, &raw, now).is_none());
         assert!(decrypt_uplink_frames(&store, &raw, now).is_err());
 
@@ -1584,7 +1665,7 @@ mod tests {
             &[0x22u8; 16],
             "ccmp",
         );
-        let raw = open_uplink(&encrypted_client, &owe_bssid, b"plaintext-from-encrypted");
+        let raw = open_uplink(encrypted_client, owe_bssid, b"plaintext-from-encrypted");
         assert!(decode_open_uplink(&store, &raw, now).is_none());
         let crypto = load_client_crypto(&store, &mac_str(&encrypted_client), now).unwrap();
         assert_eq!(crypto.kind, CryptoKind::Ccmp);
@@ -1608,11 +1689,12 @@ mod tests {
             "ccmp",
         );
         assert!(lookup_open(&store, &mac_str(&encrypted_client), now).is_none());
-        let raw = open_uplink(&encrypted_client, &open_bssid, b"stale-open-marker");
+        let raw = open_uplink(encrypted_client, open_bssid, b"stale-open-marker");
         assert!(decode_open_uplink(&store, &raw, now).is_none());
     }
 
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn unified_client_crypto_selects_kind_and_enforces_open_scope() {
         let store = StateStore::new("crypto-kind");
         let now = crate::now_ms();
@@ -1634,7 +1716,9 @@ mod tests {
         assert_eq!(open.aa, bssid);
         assert_eq!(list_clients_crypto(&store, now).len(), 1);
 
-        fn unprotected(client: &[u8; 6], bssid: &[u8; 6], payload: &[u8]) -> Vec<u8> {
+        fn unprotected(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, payload: &[u8]) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
             let mut raw = Vec::new();
             raw.extend_from_slice(&0x0188u16.to_le_bytes());
             raw.extend_from_slice(&[0, 0]);
@@ -1647,12 +1731,12 @@ mod tests {
             raw.extend_from_slice(payload);
             raw
         }
-        let raw = unprotected(&client, &bssid, b"ok");
+        let raw = unprotected(client, bssid, b"ok");
         let (frames, got, _tid, _pn) = open.decrypt_uplink(&raw).unwrap();
         assert_eq!(got, client);
         assert_eq!(&frames[0][14..], b"ok");
         assert_eq!(
-            open.decrypt_uplink(&unprotected(&client, &wrong_bssid, b"x")).unwrap_err(),
+            open.decrypt_uplink(&unprotected(client, wrong_bssid, b"x")).unwrap_err(),
             "open BSSID mismatch"
         );
 

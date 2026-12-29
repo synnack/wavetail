@@ -4,6 +4,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+#[macro_export]
+macro_rules! assert_f64_eq {
+    ($left:expr, $right:expr) => {{
+        let (left, right) = ($left, $right);
+        assert!((left - right).abs() <= 1e-9, "{left} != {right}");
+    }};
+    ($left:expr, $right:expr, $($arg:tt)+) => {{
+        let (left, right) = ($left, $right);
+        assert!((left - right).abs() <= 1e-9, $($arg)+);
+    }};
+}
+
 pub mod sae;
 pub mod api;
 pub mod agent_bus;
@@ -265,6 +278,10 @@ fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 }
 
 impl StateValue {
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
+    #[allow(clippy::too_many_lines)]
     pub fn from_value(key: &StateKey, value: serde_json::Value) -> StateValue {
         match key {
             StateKey::Pmk { .. } => {
@@ -1655,14 +1672,17 @@ impl StateStore {
         self.apply_stored_arc(key_arc, stored, expires_at_ms, queue, track)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_stored_arc(
         &self,
-        key_arc: Arc<StateKey>,
-        stored: StoredValue,
+        key_arc: impl std::borrow::Borrow<Arc<StateKey>>,
+        stored: impl std::borrow::Borrow<StoredValue>,
         expires_at_ms: Option<u64>,
         queue: bool,
         track: bool,
     ) -> bool {
+        let key_arc = key_arc.borrow();
+        let stored = stored.borrow();
         let should_apply = {
             use dashmap::mapref::entry::Entry;
             match self.map.entry(key_arc.clone()) {
@@ -1676,9 +1696,9 @@ impl StateStore {
                 }
                 Entry::Vacant(e) => {
                     e.insert(stored.clone());
-                    self.index_user_key(&key_arc);
-                    self.index_pmk_key(&key_arc);
-                    self.index_pmksa_key(&key_arc);
+                    self.index_user_key(key_arc);
+                    self.index_pmk_key(key_arc);
+                    self.index_pmksa_key(key_arc);
                     true
                 }
             }
@@ -2482,6 +2502,7 @@ impl StateStore {
     /// entries targeting it. Orphaned AP PMKSA/EAPOL entries and GTKs for
     /// BSSIDs no longer present on any AP are pruned as well.
     /// Returns the number of keys removed.
+    #[allow(clippy::too_many_lines)]
     pub fn expire_stale_clients(&self, at_ms: u64, stale_ms: u64) -> usize {
         let mut activities: std::collections::HashMap<String, ClientActivity> = std::collections::HashMap::new();
         let mut assoc_at: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -2668,6 +2689,9 @@ impl StateStore {
     }
 
     /// Drain up to `limit` queued updates for transmission to the peer.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn drain_pending(&self, limit: usize) -> Vec<StateUpdate> {
         let mut q = self.pending.lock().unwrap();
         let n = q.len().min(limit);
@@ -2701,6 +2725,9 @@ impl StateStore {
         self.pending_notify.notified().await;
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn pending_len(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
@@ -2709,6 +2736,9 @@ impl StateStore {
     /// loading state from `ClickHouse` at startup so a restarted controller
     /// re-publishes anything the peer may have missed while it was down.
     /// Harmless for records the peer already has: LWW makes re-delivery a no-op.
+    /// # Panics
+    ///
+    /// Panics if an internal invariant is violated.
     pub fn requeue_all(&self) -> usize {
         let snap = self.snapshot_typed(now_ms());
         let mut q = self.pending.lock().unwrap();
@@ -2974,6 +3004,7 @@ mod state_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn staged_batch_commits_once_dedups_and_indexes_reuse_keys() {
         let s = StateStore::new("batch");
         let now = now_ms();

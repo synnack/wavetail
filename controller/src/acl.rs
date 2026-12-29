@@ -23,6 +23,9 @@ pub enum BaseAcl {
 }
 
 impl BaseAcl {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | ACL_NONE => Ok(BaseAcl::None),
@@ -40,6 +43,9 @@ pub enum Cidr {
 }
 
 impl Cidr {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
     pub fn parse(s: &str) -> Result<Self, String> {
         let (addr, bits) = s.trim().split_once('/').ok_or_else(|| format!("invalid prefix '{s}' (expected CIDR)"))?;
         let bits: u8 = bits.parse().map_err(|_| format!("invalid prefix '{s}': bad prefix length"))?;
@@ -93,6 +99,10 @@ pub struct CompiledAcl {
 }
 
 impl CompiledAcl {
+    /// # Errors
+    ///
+    /// Returns an error when the operation fails or input is invalid.
+    #[allow(clippy::too_many_lines)]
     pub fn compile(cfg: &crate::fleet::ClientRoleConfig) -> Result<Self, String> {
         let base = BaseAcl::parse(&cfg.base_acl)?;
         let mut rules = Vec::with_capacity(cfg.rules.len());
@@ -166,6 +176,7 @@ pub struct PacketInfo {
 }
 
 impl PacketInfo {
+    #[allow(clippy::too_many_lines)]
     #[must_use] pub fn parse(frame: &[u8]) -> Option<Self> {
         const MAX_VLAN_TAGS: usize = 8;
         const ETH_P_QINQ_ALT: u16 = 0x9200;
@@ -304,6 +315,7 @@ impl PacketInfo {
     }
 }
 
+#[allow(clippy::items_after_statements)]
 fn parse_l4(proto: u8, frame: &[u8], l4: usize, end: usize, nonfirst_fragment: bool) -> (Option<u16>, Option<u16>, u8, Option<u8>, bool) {
     if nonfirst_fragment {
         return (None, None, 0, None, false);
@@ -692,6 +704,9 @@ pub fn role_exists(store: &StateStore, name: &str, at: u64) -> bool {
 
 /// Validate a RADIUS-selected role against the profile dynamic-VLAN policy
 /// and return its VLAN override (if any). Unknown roles fail closed.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn validate_role_for_policy(
     store: &StateStore,
     name: &str,
@@ -717,6 +732,7 @@ pub fn validate_role_for_policy(
 }
 
 /// Effective tunnel mode for a client from its AP profile state.
+#[allow(clippy::too_many_lines)]
 pub fn client_tunnel_mode(store: &StateStore, client: &str, at: u64) -> Option<String> {
     let ap = store.get(&StateKey::UserField { client: client.to_string(), field: "ap".into() }, at)?
         .as_str()?.to_string();
@@ -735,6 +751,9 @@ pub fn client_tunnel_mode(store: &StateStore, client: &str, at: u64) -> Option<S
 /// Generate a bridge-family nftables ruleset for restricted clients.
 /// `ap_filter`: if set, only clients associated with that AP (for AP-side
 /// local-breakout enforcement); otherwise all non-split-MAC clients (controller).
+#[allow(clippy::similar_names)]
+#[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_lines)]
 pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Option<String> {
     let snap = store.snapshot(at);
     let mut roles: HashMap<String, crate::fleet::ClientRoleConfig> = HashMap::new();
@@ -965,6 +984,9 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
     Some(out)
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn apply_nft_ruleset(ruleset: Option<&str>) -> Result<(), String> {
     use std::io::Write;
     let mut cmd = std::process::Command::new("nft");
@@ -1012,6 +1034,12 @@ pub fn ensure_controller_tunnel_hairpins() {
 
 /// Reconcile the controller-side bridge ACL table from current state.
 /// No-op table removal when no restricted non-split clients exist.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn reconcile_controller_nft(store: &StateStore, at: u64) -> Result<(), String> {
     enum LastRuleset {
         Unset,

@@ -23,7 +23,8 @@ const CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0x77];
 const BSSID1: [u8; 6] = [0x02, 0, 0, 0, 0, 0xa1];
 const BSSID2: [u8; 6] = [0x02, 0, 0, 0, 0, 0xa2];
 
-fn mac_str(m: &[u8; 6]) -> String {
+fn mac_str(m: impl std::borrow::Borrow<[u8; 6]>) -> String {
+        let m = std::borrow::Borrow::<[u8; 6]>::borrow(&m);
     crate::splitmac::mac_str(m)
 }
 
@@ -115,7 +116,7 @@ async fn assoc(
     akm: Option<u32>,
 ) -> Value {
     let mut body = json!({
-        "mac": mac_str(&CLIENT),
+        "mac": mac_str(CLIENT),
         "vlan": 5,
         "band": "2g",
         "iface": IFACE,
@@ -156,7 +157,9 @@ fn take_injected_eapol() -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn raw_uplink_eapol(client: &[u8; 6], bssid: &[u8; 6], eapol: &[u8]) -> Vec<u8> {
+fn raw_uplink_eapol(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, eapol: &[u8]) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let mut f = vec![0x08, 0x01, 0x00, 0x00]; // data, ToDS, unprotected
     f.extend_from_slice(bssid); // addr1 = RA = BSSID
     f.extend_from_slice(client); // addr2 = TA = client
@@ -176,7 +179,7 @@ fn hmac_sha1_mic(kck: &[u8; 16], frame: &[u8]) -> [u8; 16] {
 }
 
 fn build_m2_for(
-    bssid: &[u8; 6],
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     ver: u8,
     rc: u64,
     snonce: &[u8; 32],
@@ -184,6 +187,7 @@ fn build_m2_for(
     kck: &[u8; 16],
     cmac: bool,
 ) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let mut eth = ptk::build_eapol_key(
         0x0008 | 0x0100 | u16::from(ver),
         16,
@@ -192,7 +196,7 @@ fn build_m2_for(
         key_data,
         None,
         bssid,
-        &CLIENT,
+        CLIENT,
     );
     let eapol = &mut eth[14..];
     let mic = if cmac {
@@ -237,10 +241,11 @@ type FtKeyMaterial = ([u8; 16], [u8; 16], [u8; 16], [u8; 16], [u8; 2]);
 fn ft_key_material(
     xxkey: &[u8],
     r0kh: &str,
-    bssid: &[u8; 6],
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     anonce: &[u8; 32],
     snonce: &[u8; 32],
 ) -> FtKeyMaterial {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let md = crate::ft::mobility_domain(SSID);
     let (r0, r0n) = derive_pmk_r0(xxkey, SSID, &md, r0kh.as_bytes(), &CLIENT).unwrap();
     let (r1, r1n) = derive_pmk_r1(&r0, &r0n, bssid, &CLIENT);
@@ -254,6 +259,7 @@ fn ft_key_material(
     )
 }
 
+#[allow(clippy::similar_names)]
 fn verify_m3(
     eapol: &[u8],
     kck: &[u8; 16],
@@ -262,9 +268,10 @@ fn verify_m3(
     expect_akms: &[u8],
     expect_pmkid: &[u8; 16],
     expect_r0kh: &[u8],
-    expect_r1kh: &[u8; 6],
+    expect_r1kh: impl std::borrow::Borrow<[u8; 6]>,
     expect_sae_rsnxe: bool,
 ) -> Vec<u8> {
+        let expect_r1kh = std::borrow::Borrow::<[u8; 6]>::borrow(&expect_r1kh);
     let ek = EapolKey::parse(eapol).expect("parse M3");
     assert_eq!((ek.key_info & 7) as u8, expect_ver, "M3 descriptor version");
     let mic_ok = if expect_ver == 3 || expect_ver == 0 {
@@ -324,6 +331,7 @@ fn place_aps(store: &StateStore) {
     crate::rf::save_floorplan(store, &fp).unwrap();
 }
 
+#[allow(clippy::similar_names)]
 async fn keyed_ft_initial(
     enc: &str,
     ft_akm: u8,
@@ -350,7 +358,7 @@ async fn keyed_ft_initial(
             "POST",
             "/v1/agent/xxkey",
             &json!({
-                "mac": mac_str(&CLIENT),
+                "mac": mac_str(CLIENT),
                 "iface": IFACE,
                 "xxkey": hex(xxkey),
             }),
@@ -370,12 +378,12 @@ async fn keyed_ft_initial(
     let snonce = [0x22u8; 32];
     let r0kh = crate::ft::keyed_r0kh_id(SSID);
     let (kck, kek, tk, r1n, md) =
-        ft_key_material(xxkey, &r0kh, &BSSID1, &anonce, &snonce);
+        ft_key_material(xxkey, &r0kh, BSSID1, &anonce, &snonce);
     let mut kd = rsn_ie_client(ft_akm, gcmp_only, enc.contains("sae"), Some(&r1n));
     kd.extend_from_slice(&mdie(&md));
     kd.extend_from_slice(&ftie(r0kh.as_bytes(), &BSSID1, None, None));
-    let m2 = build_m2_for(&BSSID1, ver, rc, &snonce, &kd, &kck, true);
-    let raw = raw_uplink_eapol(&CLIENT, &BSSID1, &m2);
+    let m2 = build_m2_for(BSSID1, ver, rc, &snonce, &kd, &kck, true);
+    let raw = raw_uplink_eapol(CLIENT, BSSID1, &m2);
     assert!(
         crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap(),
         "raw M2 handled by controller-keyed path"
@@ -393,10 +401,10 @@ async fn keyed_ft_initial(
         ],
         &r1n,
         r0kh.as_bytes(),
-        &BSSID1,
+        BSSID1,
         enc.contains("sae"),
     );
-    let got = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms())
+    let got = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms())
         .expect("TK stored after FT M2");
     assert_eq!(got.tk, tk);
     assert_eq!(got.aa, BSSID1);
@@ -417,7 +425,7 @@ async fn keyed_ft_roam_assert(
     let snonce2 = [0x55u8; 32];
     let r0kh = crate::ft::keyed_r0kh_id(SSID);
     let (_kck2, _kek2, tk2, r1n2, _md2) =
-        ft_key_material(xxkey, &r0kh, &BSSID2, &anonce2, &snonce2);
+        ft_key_material(xxkey, &r0kh, BSSID2, &anonce2, &snonce2);
     let tk2_hex = hex(&tk2);
     let r = call(
         store,
@@ -425,7 +433,7 @@ async fn keyed_ft_roam_assert(
         "POST",
         "/v1/agent/tk",
         &json!({
-            "mac": mac_str(&CLIENT),
+            "mac": mac_str(CLIENT),
             "iface": IFACE,
             "tk": tk2_hex,
             "suite": "ccmp",
@@ -443,7 +451,7 @@ async fn keyed_ft_roam_assert(
     ).await;
     assert_eq!(r["m1_sent"], false, "authorized FT reassoc must not send M1: {r}");
     assert!(take_injected_eapol().is_empty(), "no M1/M3 on FT reassoc");
-    let got = crate::splitmac::lookup_tk(store, &mac_str(&CLIENT), crate::now_ms())
+    let got = crate::splitmac::lookup_tk(store, &mac_str(CLIENT), crate::now_ms())
         .expect("target TK stored");
     assert_eq!(got.aa, BSSID2, "TK must be bound to target BSSID");
     assert_eq!(got.tk, tk2, "target TK must replace old TK");
@@ -454,7 +462,7 @@ async fn keyed_ft_roam_assert(
         let entries = desired_pmksa(store, cn).await;
         let e = entries
             .iter()
-            .find(|e| e["mac"] == mac_str(&CLIENT) && e["iface"] == IFACE)
+            .find(|e| e["mac"] == mac_str(CLIENT) && e["iface"] == IFACE)
             .unwrap_or_else(|| panic!("missing keyed FT PMKSA on {cn}: {entries:?}"));
         let want = rsn_pmkid(xxkey, bssid, &CLIENT, expect_akmp);
         assert_eq!(e["pmk"], hex(xxkey), "{cn} PMKSA pmk");
@@ -484,6 +492,7 @@ async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
 }
 
 #[tokio::test]
+#[allow(clippy::similar_names)]
 async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let pmk = [0x44u8; 32];
@@ -504,11 +513,11 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let mut msk = pmk.to_vec();
     msk.extend_from_slice(&xxkey);
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
         None,
     );
-    crate::okc::on_pmk_available(&store, &mac_str(&CLIENT), crate::now_ms());
+    crate::okc::on_pmk_available(&store, &mac_str(CLIENT), crate::now_ms());
     // Periodic report after Access-Accept emits the FT M1.
     let r = assoc(&store, AP1, false, false, None, None).await;
     assert_eq!(r["m1_sent"], true, "post-EAP poll sends M1: {r}");
@@ -521,15 +530,15 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     let snonce = [0x22u8; 32];
     let r0kh = crate::ft::keyed_r0kh_id(SSID);
     let (kck, kek, tk, r1n, md) =
-        ft_key_material(&xxkey, &r0kh, &BSSID1, &anonce, &snonce);
+        ft_key_material(&xxkey, &r0kh, BSSID1, &anonce, &snonce);
     let mut kd = rsn_ie_client(AKM_FT_8021X, false, false, Some(&r1n));
     kd.extend_from_slice(&mdie(&md));
     kd.extend_from_slice(&ftie(r0kh.as_bytes(), &BSSID1, None, None));
-    let m2 = build_m2_for(&BSSID1, 3, rc, &snonce, &kd, &kck, true);
+    let m2 = build_m2_for(BSSID1, 3, rc, &snonce, &kd, &kck, true);
     assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
-            &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
+            &raw_uplink_eapol(CLIENT, BSSID1, &m2)
         ).unwrap()
     );
     let frames = take_injected_eapol();
@@ -542,10 +551,10 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
         &[AKM_8021X, AKM_FT_8021X],
         &r1n,
         r0kh.as_bytes(),
-        &BSSID1,
+        BSSID1,
         false,
     );
-    let got = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap();
+    let got = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(got.tk, tk);
     assert_eq!(got.aa, BSSID1);
     // AP2 PMKSA must use the second MSK half (XXKey), not the first-half PMK.
@@ -581,6 +590,7 @@ async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let store = Arc::new(StateStore::new("roam-keyed-okc"));
@@ -592,7 +602,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     let mut msk = pmk.to_vec();
     msk.extend_from_slice(&[0x66u8; 32]);
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
         None,
     );
@@ -614,7 +624,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     let ptk1 = ptk::derive_ptk(&pmk, &BSSID1, &CLIENT, &anonce, &snonce);
     let kck1: [u8; 16] = ptk1[0..16].try_into().unwrap();
     let m2 = build_m2_for(
-        &BSSID1,
+        BSSID1,
         2,
         rc,
         &snonce,
@@ -625,12 +635,12 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
-            &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
+            &raw_uplink_eapol(CLIENT, BSSID1, &m2)
         ).unwrap()
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "standard M3 injected");
-    let old_tk = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms())
+    let old_tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms())
         .unwrap()
         .tk;
     assert_eq!(old_tk, ptk1[32..48]);
@@ -649,7 +659,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     assert_ne!(want1, want2, "PMKID is target-BSSID bound");
     assert_eq!(&kd[6..22], &want2);
     let tomb = store
-        .get(&StateKey::UserField { client: mac_str(&CLIENT), field: "tk".into() }, crate::now_ms())
+        .get(&StateKey::UserField { client: mac_str(CLIENT), field: "tk".into() }, crate::now_ms())
         .unwrap();
     assert_eq!(tomb["kck_verified"], false, "old TK invalidated on roam");
     let anonce = ek.nonce;
@@ -657,7 +667,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     let ptk2 = ptk::derive_ptk(&pmk, &BSSID2, &CLIENT, &anonce, &snonce);
     let kck2: [u8; 16] = ptk2[0..16].try_into().unwrap();
     let m2 = build_m2_for(
-        &BSSID2,
+        BSSID2,
         2,
         rc,
         &snonce,
@@ -668,7 +678,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
     assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
-            &raw_uplink_eapol(&CLIENT, &BSSID2, &m2)
+            &raw_uplink_eapol(CLIENT, BSSID2, &m2)
         ).unwrap()
     );
     let frames = take_injected_eapol();
@@ -680,12 +690,13 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
         &ek3.frame_mic_zeroed,
         &ek3.mic
     ));
-    let new_tk = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap();
+    let new_tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(new_tk.aa, BSSID2);
     assert_eq!(new_tk.tk, ptk2[32..48]);
     assert_ne!(new_tk.tk, old_tk, "new target-BSS TK");
 }
 
+#[allow(clippy::too_many_lines)]
 async fn non_keyed_roam_for_mode(mode: &str) {
     let store = StateStore::new("roam-nonkeyed");
     set_profile(&store, AP1, "wpa2", "", true, true, false);
@@ -705,8 +716,8 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let want_ft_iface = if mode == "local-breakout" { "br-lan" } else { "br100" };
     assert_eq!(p1["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
     assert_eq!(p2["ft_iface"], want_ft_iface, "FT RRB iface for {mode}");
-    assert!(p1["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(&BSSID2))));
-    assert!(p2["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(&BSSID1))));
+    assert!(p1["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(BSSID2))));
+    assert!(p2["r1kh"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains(&mac_str(BSSID1))));
 
     // Initial non-keyed FT-EAP association: monitor reports M1/M2 raw frames.
     let pmk = [0x44u8; 32];
@@ -714,7 +725,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let mut msk = pmk.to_vec();
     msk.extend_from_slice(&xxkey);
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
         None,
     );
@@ -729,8 +740,8 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         "POST",
         "/v1/agent/eapol",
         &json!({
-            "src": mac_str(&BSSID1),
-            "dst": mac_str(&CLIENT),
+            "src": mac_str(BSSID1),
+            "dst": mac_str(CLIENT),
             "iface": IFACE,
             "frame": hex(&m1_body),
         }),
@@ -739,13 +750,13 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let snonce = [0x22u8; 32];
     let r0kh = crate::ft::r0kh_id(AP1, IFACE);
     let (kck, _kek, tk, r1n, md) =
-        ft_key_material(&xxkey, &r0kh, &BSSID1, &anonce, &snonce);
+        ft_key_material(&xxkey, &r0kh, BSSID1, &anonce, &snonce);
     let mut kd = rsn_ie_client(AKM_FT_8021X, false, false, Some(&r1n));
     kd.extend_from_slice(&mdie(&md));
     kd.extend_from_slice(&ftie(r0kh.as_bytes(), &BSSID1, None, None));
-    let m2 = build_m2_for(&BSSID1, 3, 7, &snonce, &kd, &kck, true);
+    let m2 = build_m2_for(BSSID1, 3, 7, &snonce, &kd, &kck, true);
     // Emulate the agent monitor: raw 802.11 M2 -> extract EAPoL -> POST.
-    let raw = raw_uplink_eapol(&CLIENT, &BSSID1, &m2);
+    let raw = raw_uplink_eapol(CLIENT, BSSID1, &m2);
     let (_ta, _ra, _typ, extracted) =
         crate::eap_relay::parse_eapol_frame_from_80211(&raw).unwrap();
     let r = call(
@@ -754,25 +765,25 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         "POST",
         "/v1/agent/eapol",
         &json!({
-            "src": mac_str(&CLIENT),
-            "dst": mac_str(&BSSID1),
+            "src": mac_str(CLIENT),
+            "dst": mac_str(BSSID1),
             "iface": IFACE,
             "frame": hex(&extracted),
         }),
     ).await;
     assert_eq!(r["ok"], true, "non-keyed FT M2 verified: {r}");
     assert_eq!(r["detail"], "ptk derived and tk stored");
-    let got = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap();
+    let got = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(got.aa, BSSID1);
     assert_eq!(got.tk, tk);
 
     // RADIUS PMK capture distributes OKC PMKSA to the neighbor AP2 using the
     // base (non-FT) AKM and target BSSID PMKID.
-    crate::okc::on_pmk_available(&store, &mac_str(&CLIENT), crate::now_ms());
+    crate::okc::on_pmk_available(&store, &mac_str(CLIENT), crate::now_ms());
     let ap2 = desired_pmksa(&store, AP2).await;
     let e = ap2
         .iter()
-        .find(|e| e["mac"] == mac_str(&CLIENT) && e["iface"] == IFACE)
+        .find(|e| e["mac"] == mac_str(CLIENT) && e["iface"] == IFACE)
         .unwrap_or_else(|| panic!("AP2 missing OKC PMKSA: {ap2:?}"));
     let want = rsn_pmkid(&pmk, &BSSID2, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
     assert_eq!(e["pmk"], hex(&pmk));
@@ -792,8 +803,8 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         "POST",
         "/v1/agent/eapol",
         &json!({
-            "src": mac_str(&BSSID2),
-            "dst": mac_str(&CLIENT),
+            "src": mac_str(BSSID2),
+            "dst": mac_str(CLIENT),
             "iface": IFACE,
             "frame": hex(&m1_eth[14..]),
         }),
@@ -802,7 +813,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let ptk2 = ptk::derive_ptk(&pmk, &BSSID2, &CLIENT, &anonce2, &snonce);
     let kck2: [u8; 16] = ptk2[0..16].try_into().unwrap();
     let m2 = build_m2_for(
-        &BSSID2,
+        BSSID2,
         2,
         9,
         &snonce,
@@ -810,7 +821,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         &kck2,
         false,
     );
-    let raw = raw_uplink_eapol(&CLIENT, &BSSID2, &m2);
+    let raw = raw_uplink_eapol(CLIENT, BSSID2, &m2);
     let (_ta, _ra, _typ, extracted) =
         crate::eap_relay::parse_eapol_frame_from_80211(&raw).unwrap();
     let r = call(
@@ -819,14 +830,14 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         "POST",
         "/v1/agent/eapol",
         &json!({
-            "src": mac_str(&CLIENT),
-            "dst": mac_str(&BSSID2),
+            "src": mac_str(CLIENT),
+            "dst": mac_str(BSSID2),
             "iface": IFACE,
             "frame": hex(&extracted),
         }),
     ).await;
     assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
-    let new_tk = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap();
+    let new_tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap();
     assert_eq!(new_tk.aa, BSSID2);
     assert_eq!(new_tk.tk, ptk2[32..48]);
     assert_ne!(new_tk.tk, tk);
@@ -834,7 +845,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     let ap1 = desired_pmksa(&store, AP1).await;
     let back = ap1
         .iter()
-        .find(|e| e["mac"] == mac_str(&CLIENT) && e["iface"] == IFACE)
+        .find(|e| e["mac"] == mac_str(CLIENT) && e["iface"] == IFACE)
         .unwrap_or_else(|| panic!("AP1 missing retargeted OKC PMKSA: {ap1:?}"));
     let want1 = rsn_pmkid(&pmk, &BSSID1, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
     assert_eq!(back["pmkid"], hex(&want1));
@@ -842,6 +853,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
 
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn emulated_non_keyed_ft_and_okc_roam() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     for mode in ["gre-decrypted", "vxlan", "local-breakout"] {
@@ -850,6 +862,7 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let store = StateStore::new("roam-neighbors");
@@ -932,27 +945,27 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
     }
     let pmk = [0x44u8; 32];
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": ""}),
         None,
     );
     store.set_local(
-        StateKey::UserField { client: mac_str(&CLIENT), field: "ap".into() },
+        StateKey::UserField { client: mac_str(CLIENT), field: "ap".into() },
         json!("ap1"),
         None,
     );
     store.set_local(
-        StateKey::UserField { client: mac_str(&CLIENT), field: "iface".into() },
+        StateKey::UserField { client: mac_str(CLIENT), field: "iface".into() },
         json!("w2v5"),
         None,
     );
     let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], false);
-    crate::okc::on_pmk_available(&store, &mac_str(&CLIENT), crate::now_ms());
+    crate::okc::on_pmk_available(&store, &mac_str(CLIENT), crate::now_ms());
     let mut got: Vec<(String, String)> = Vec::new();
     for ap in ["ap1", "ap2", "ap3", "ap4", "ap5", "ap6"] {
         for e in desired_pmksa(&store, ap).await {
-            if e["mac"] == mac_str(&CLIENT) {
+            if e["mac"] == mac_str(CLIENT) {
                 got.push((ap.to_string(), e["iface"].as_str().unwrap_or("").to_string()));
             }
         }
@@ -1005,14 +1018,14 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     }
     let pmk = [0x44u8; 32];
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": ""}),
         None,
     );
     // No desired-state preprovisioning for AP2: client roamed before the next
     // desired poll. The target AP asks the controller key service directly.
     assert!(desired_pmksa(&store, AP2).await.is_empty());
-    let body = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let body = json!({ "mac": mac_str(CLIENT), "iface": IFACE });
     let t0 = std::time::Instant::now();
     let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
     let elapsed = t0.elapsed();
@@ -1036,7 +1049,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     set_profile(&store2, AP1, "wpa2", "", true, true, true);
     set_profile(&store2, AP2, "wpa2", "", true, true, true);
     place_aps(&store2);
-    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(&BSSID2) }]);
+    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(BSSID2) }]);
     call(&store2, AP2, "POST", "/v1/agent/bss", &bss_body).await;
     call(&store2, AP2, "POST", "/v1/agent/keyed", &bss_body).await;
     let ft_pmk = [0x44u8; 32];
@@ -1044,11 +1057,11 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     let mut msk = ft_pmk.to_vec();
     msk.extend_from_slice(&xxkey);
     store2.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&ft_pmk), "msk": hex(&msk)}),
         None,
     );
-    let body_ft = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let body_ft = json!({ "mac": mac_str(CLIENT), "iface": IFACE });
     let t0 = std::time::Instant::now();
     let resp = call(&store2, AP2, "POST", "/v1/agent/pmksa/get", &body_ft).await;
     let elapsed = t0.elapsed();
@@ -1069,7 +1082,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     place_aps(&store3);
     call(&store3, AP2, "POST", "/v1/agent/bss", &bss_body).await;
     store3.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&ft_pmk), "msk": hex(&msk)}),
         None,
     );
@@ -1089,11 +1102,11 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
     set_profile(&store, AP1, "wpa2", "", false, true, false);
     set_profile(&store, AP2, "wpa2", "", false, true, false);
     place_aps(&store);
-    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(&BSSID2) }]);
+    let bss_body = json!([{ "ifname": IFACE, "mac": mac_str(BSSID2) }]);
     call(&store, AP2, "POST", "/v1/agent/bss", &bss_body).await;
     let pmk = [0x44u8; 32];
     store.set_local(
-        StateKey::Pmk { client: mac_str(&CLIENT), pmkid: SSID.into() },
+        StateKey::Pmk { client: mac_str(CLIENT), pmkid: SSID.into() },
         json!({"pmk": hex(&pmk), "msk": ""}),
         None,
     );
@@ -1121,7 +1134,7 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
             None,
         );
     }
-    let body = json!({ "mac": mac_str(&CLIENT), "iface": IFACE });
+    let body = json!({ "mac": mac_str(CLIENT), "iface": IFACE });
     let t0 = std::time::Instant::now();
     let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
     let elapsed = t0.elapsed();
@@ -1140,6 +1153,7 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::items_after_statements)]
 async fn concurrent_okc_and_keyed_ft_pmksa_distribution_storm() {
     let _eap_lock = crate::eap_relay::test_lock().await;
     let now = crate::now_ms();

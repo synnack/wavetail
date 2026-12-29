@@ -21,12 +21,18 @@ pub const MAX_CONTROLLERS: usize = 10;
     (h & 1) as usize
 }
 
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     crate::splitmac::parse_mac(mac).ok_or_else(|| format!("invalid MAC '{mac}'"))
 }
 
 /// Select the active owner for a client source MAC from an AP's controller pair.
 /// Pair order must be identical on the AP and all controllers.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn select_owner<'a>(pair: &'a [String], src_mac: &str) -> Result<&'a str, String> {
     if pair.is_empty() {
         return Err("empty controller pair".into());
@@ -44,6 +50,12 @@ pub fn select_owner<'a>(pair: &'a [String], src_mac: &str) -> Result<&'a str, St
 /// Assign every AP exactly two controllers (or one in single-controller mode)
 /// while balancing terminations across up to 10 controllers. Assignment is
 /// deterministic for a given controller/AP set.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn assign_controller_pairs(
     controllers: &[String],
     aps: &[String],
@@ -122,7 +134,7 @@ pub enum L2DstClass {
 /// Locked policy: unknown unicast must be dropped, never flooded to wireless.
 #[must_use] pub fn should_deliver_l2(
     dst: [u8; 6],
-    known_macs: &HashSet<[u8; 6]>,
+    known_macs: &HashSet<[u8; 6], impl std::hash::BuildHasher>,
 ) -> bool {
     match classify_l2_dst(dst) {
         L2DstClass::Unicast => known_macs.contains(&dst),
@@ -860,7 +872,7 @@ pub enum UpstreamDecision {
 #[must_use] pub fn choose_upstream_proxy(
     owner: &str,
     controllers: &[String],
-    upstream_healthy: &HashMap<String, bool>,
+    upstream_healthy: &HashMap<String, bool, impl std::hash::BuildHasher>,
 ) -> UpstreamDecision {
     if upstream_healthy.get(owner).copied().unwrap_or(true) {
         return UpstreamDecision::Local;

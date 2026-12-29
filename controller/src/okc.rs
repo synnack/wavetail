@@ -335,7 +335,7 @@ fn update_keyed_pmksa_inner(
         store,
         batch,
         client_s,
-        &client_mac,
+        client_mac,
         ap,
         &xxkey,
         &profile.encryption,
@@ -349,13 +349,14 @@ fn write_keyed_pmksa_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
-    client_mac: &[u8; 6],
+    client_mac: impl std::borrow::Borrow<[u8; 6]>,
     _ap: &str,
     xxkey: &[u8],
     encryption: &str,
     targets: &crate::ft::ProfileTargets,
     at: u64,
 ) -> usize {
+        let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
     #[cfg(test)]
     let misc_t0 = crate::eap_relay::thread_cpu_ns();
     let akmp = akmp_for_keyed_ft(encryption);
@@ -485,8 +486,9 @@ pub(crate) fn on_pmk_available_with_keys_staged(
     xxkey: Option<&[u8; 32]>,
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&crate::ft::ProfileTargetResult>,
-    client_mac: &[u8; 6],
+    client_mac: impl std::borrow::Borrow<[u8; 6]>,
 ) {
+        let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
     if crate::users::is_client_blacklisted(store, client_s, at) {
         stage_clear_client(store, batch, client_s, at);
         return;
@@ -537,13 +539,14 @@ fn update_keyed_pmksa_with_targets(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     client_s: &str,
-    client_mac: &[u8; 6],
+    client_mac: impl std::borrow::Borrow<[u8; 6]>,
     ap: &str,
     at: u64,
     known_xxkey: Option<&[u8]>,
     profile: &crate::ft::ProfileInfo,
     targets: &crate::ft::ProfileTargets,
 ) -> usize {
+        let client_mac = std::borrow::Borrow::<[u8; 6]>::borrow(&client_mac);
     let xxkey_owned: Vec<u8>;
     let xxkey: &[u8] = match known_xxkey {
         Some(k) if k.len() == 32 => k,
@@ -817,6 +820,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::similar_names)]
     fn bss(store: &StateStore, ap: &str, iface: &str, mac: &str) {
         let key = StateKey::UserField { client: format!("ap:{ap}"), field: "bss_map".into() };
         let mut map = store

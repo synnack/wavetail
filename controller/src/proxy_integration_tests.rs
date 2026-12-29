@@ -621,6 +621,7 @@ fn dhcp_relay_exchanges_with_fake_external_server() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
@@ -767,6 +768,7 @@ fn client_dhcp_and_rs_timings_are_recorded_and_aggregated() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn invalid_dhcp_and_nd_checksums_do_not_set_join_timing() {
     let store = Arc::new(StateStore::new("controller0"));
     let client = "02:00:00:00:00:01";
@@ -870,6 +872,7 @@ fn late_first_observation_updates_addresses_but_not_join_timing() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn client_fingerprint_is_recorded_from_existing_proxy_frames() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
@@ -1111,6 +1114,7 @@ fn fake_router_ra_otherconfig_and_dhcpv6_success_and_failures() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn fake_router_relays_all_cached_real_routers_exactly() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
@@ -1517,6 +1521,7 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);
@@ -1655,6 +1660,7 @@ fn proxy_start_sends_one_router_solicitation_per_vlan() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn proxyarp_and_proxynd_answer_both_wired_and_tunnel_sides() {
     let store = Arc::new(StateStore::new("controller0"));
     set_store_base(&store, &["controller0", "controller1"]);

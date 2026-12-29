@@ -71,6 +71,7 @@ fn client_flag_severity(flag: &str) -> &'static str {
 }
 
 /// Collect all currently detected problems, ordered most severe first.
+#[allow(clippy::too_many_lines)]
 pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
     let mut out = Vec::new();
     let snap = store.snapshot(at);

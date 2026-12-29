@@ -141,10 +141,10 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
         md_hex: v
             .get("mobility_domain")
             .and_then(|x| x.as_str())
-            .map(std::string::ToString::to_string)
-            .unwrap_or_else(|| mobility_domain_hex(
-                v.get("ssid").and_then(|x| x.as_str()).unwrap_or(""),
-            )),
+            .map_or_else(
+                || mobility_domain_hex(v.get("ssid").and_then(|x| x.as_str()).unwrap_or("")),
+                std::string::ToString::to_string,
+            ),
         dynamic_vlan: crate::fleet::profile_dynamic_vlan_policy(v),
     })
 }
@@ -405,18 +405,26 @@ type TargetCache = Option<(
     std::collections::HashMap<String, std::collections::HashMap<String, Option<Arc<ProfileTargetResult>>>>,
 )>;
 
+enum CachedTarget {
+    Negative,
+    Hit(Arc<ProfileTargetResult>),
+}
+
 fn target_cache_get(
     cache: &std::sync::Mutex<TargetCache>,
     seq: u64,
     ap: &str,
     iface: &str,
-) -> Option<Option<Arc<ProfileTargetResult>>> {
+) -> Option<CachedTarget> {
     let guard = cache.lock().ok()?;
     let (s, map) = guard.as_ref()?;
     if *s != seq {
         return None;
     }
-    map.get(ap)?.get(iface).cloned()
+    Some(match map.get(ap)?.get(iface)?.clone() {
+        Some(r) => CachedTarget::Hit(r),
+        None => CachedTarget::Negative,
+    })
 }
 
 fn target_cache_put(
@@ -424,7 +432,7 @@ fn target_cache_put(
     seq: u64,
     ap: &str,
     iface: &str,
-    value: &Option<Arc<ProfileTargetResult>>,
+    value: Option<&Arc<ProfileTargetResult>>,
 ) {
     let Ok(mut guard) = cache.lock() else { return };
     if guard.as_ref().is_none_or(|(s, _)| *s != seq) {
@@ -433,7 +441,7 @@ fn target_cache_put(
     if let Some((_, map)) = guard.as_mut() {
         map.entry(ap.to_string())
             .or_default()
-            .insert(iface.to_string(), value.clone());
+            .insert(iface.to_string(), value.cloned());
     }
 }
 
@@ -447,7 +455,10 @@ pub(crate) fn okc_targets(
 ) -> Option<ProfileTargetResult> {
     let seq = store.config_mutation_seq();
     if let Some(hit) = target_cache_get(&store.okc_target_cache, seq, ap_cn, iface) {
-        return hit.map(|r| (r.0.clone(), r.1.clone()));
+        return match hit {
+            CachedTarget::Negative => None,
+            CachedTarget::Hit(r) => Some((r.0.clone(), r.1.clone())),
+        };
     }
     let result = (|| {
         let profile = Arc::new(find_profile(store, ap_cn, iface, at)?);
@@ -480,7 +491,7 @@ pub(crate) fn okc_targets(
         Some((profile, Arc::new(targets)))
     })();
     let cached = result.as_ref().map(|(p, t)| Arc::new((p.clone(), t.clone())));
-    target_cache_put(&store.okc_target_cache, seq, ap_cn, iface, &cached);
+    target_cache_put(&store.okc_target_cache, seq, ap_cn, iface, cached.as_ref());
     result
 }
 
@@ -495,7 +506,10 @@ pub(crate) fn keyed_targets(
 ) -> Option<ProfileTargetResult> {
     let seq = store.config_mutation_seq();
     if let Some(hit) = target_cache_get(&store.keyed_target_cache, seq, ap_cn, iface) {
-        return hit.map(|r| (r.0.clone(), r.1.clone()));
+        return match hit {
+            CachedTarget::Negative => None,
+            CachedTarget::Hit(r) => Some((r.0.clone(), r.1.clone())),
+        };
     }
     let result = (|| {
         let profile = Arc::new(find_profile(store, ap_cn, iface, at)?);
@@ -525,7 +539,7 @@ pub(crate) fn keyed_targets(
         Some((profile, Arc::new(targets)))
     })();
     let cached = result.as_ref().map(|(p, t)| Arc::new((p.clone(), t.clone())));
-    target_cache_put(&store.keyed_target_cache, seq, ap_cn, iface, &cached);
+    target_cache_put(&store.keyed_target_cache, seq, ap_cn, iface, cached.as_ref());
     result
 }
 
@@ -761,6 +775,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::similar_names)]
     fn bss(store: &StateStore, ap: &str, iface: &str, mac: &str) {
         let key = StateKey::UserField {
             client: format!("ap:{ap}"),

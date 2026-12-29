@@ -30,7 +30,8 @@ struct CtrlState {
     acl_clients: HashMap<String, String>,
 }
 
-fn crypto_entry(mac: &[u8; 6], c: &splitmac::ClientCrypto) -> CryptoEntry {
+fn crypto_entry(mac: impl std::borrow::Borrow<[u8; 6]>, c: &splitmac::ClientCrypto) -> CryptoEntry {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     CryptoEntry {
         mac: splitmac::mac_str(mac),
         kind: match c.kind {
@@ -55,7 +56,7 @@ fn crypto_snapshots(store: &StateStore, shards: usize) -> Vec<HashMap<[u8; 6], C
             continue;
         }
         let s = shard_for_mac(&mac, shards);
-        out[s].insert(mac, crypto_entry(&mac, &c));
+        out[s].insert(mac, crypto_entry(mac, &c));
     }
     out
 }
@@ -385,15 +386,26 @@ async fn handle_conn(
 /// Start the shard worker processes and the control-plane supervisor.
 /// `shards` is clamped to the number of online CPUs; one CPU is left for the
 /// control plane when possible.
-pub async fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
-    spawn_with_socket(store, shards, None).await
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+pub fn spawn(store: Arc<StateStore>, shards: usize) -> Result<(), String> {
+    spawn_with_socket(store, shards, None)
 }
 
-pub async fn spawn_with_socket(
-    store: Arc<StateStore>,
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::too_many_lines)]
+pub fn spawn_with_socket(
+    store: impl std::borrow::Borrow<Arc<StateStore>>,
     shards: usize,
     socket_path: Option<String>,
 ) -> Result<(), String> {
+        let store = store.borrow();
     let bin = worker_binary().ok_or_else(|| "wavetail-dp-worker binary not found".to_string())?;
     let cpus = online_cpus();
     let shards = shards.max(1).min(cpus.len().max(1));
@@ -409,8 +421,8 @@ pub async fn spawn_with_socket(
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    let crypto = crypto_snapshots(&store, shards);
-    let (acl_roles, acl_clients) = acl_snapshot(&store, crate::now_ms());
+    let crypto = crypto_snapshots(store, shards);
+    let (acl_roles, acl_clients) = acl_snapshot(store, crate::now_ms());
     let ifaces = scan_active_ifaces();
     let active_ifaces: Arc<RwLock<FastMap<String, i32>>> = Arc::new(RwLock::new(FastMap::default()));
     {
@@ -553,7 +565,7 @@ pub async fn spawn_with_socket(
                         let s = shard_for_mac(&mac, shards);
                         let entry = if splitmac::client_is_splitmac(&store, &mac_s, now_ms) {
                             splitmac::load_client_crypto(&store, &mac_s, now_ms)
-                                .map(|c| crypto_entry(&mac, &c))
+                                .map(|c| crypto_entry(mac, &c))
                         } else {
                             None
                         };

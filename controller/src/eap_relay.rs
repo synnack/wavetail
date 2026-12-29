@@ -281,7 +281,8 @@ fn generations() -> &'static DashMap<[u8; 6], u64> {
     GENERATIONS.get_or_init(DashMap::new)
 }
 
-fn generation_of(client: &[u8; 6]) -> u64 {
+fn generation_of(client: impl std::borrow::Borrow<[u8; 6]>) -> u64 {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     generations().get(client).map_or(0, |v| *v)
 }
 
@@ -440,7 +441,9 @@ type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)
 
 /// Build an `EAPoL` Ethernet frame (dst, src, 0x888e, EAP packet). Also used
 /// by `ptk::handle_assoc_keyed` for the initial EAP-Request/Identity.
-pub(crate) fn eapol_frame(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<u8> {
+pub(crate) fn eapol_frame(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, eap: &[u8]) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     // Build the 802.11 data MPDU directly (FromDS, unprotected) instead of
     // allocating an Ethernet frame and copying it into a second buffer.
     let mut f = Vec::with_capacity(24 + 8 + 4 + eap.len());
@@ -549,7 +552,7 @@ fn deliver_eap_completion(completion: EapCompletion, frames: Vec<Vec<u8>>) {
             for frame in frames {
                 crate::dataplane::send_raw_client_frame(frame);
             }
-            async_inflight_remove(&client);
+            async_inflight_remove(client);
             #[cfg(test)]
             {
                 ASYNC_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -703,7 +706,8 @@ fn reset_slot_pool() {
     }
 }
 
-fn client_slot_hash(client: &[u8; 6]) -> usize {
+fn client_slot_hash(client: impl std::borrow::Borrow<[u8; 6]>) -> usize {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let mut h = 0x9e37_79b9_7f4a_7c15_u64;
     for &b in client {
         h ^= u64::from(b);
@@ -712,11 +716,13 @@ fn client_slot_hash(client: &[u8; 6]) -> usize {
     h as usize
 }
 
-fn client_worker(client: &[u8; 6]) -> usize {
+fn client_worker(client: impl std::borrow::Borrow<[u8; 6]>) -> usize {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     client_slot_hash(client) % REACTOR_WORKERS
 }
 
-fn alloc_reactor_slot(client: &[u8; 6]) -> Option<(usize, u8)> {
+fn alloc_reactor_slot(client: impl std::borrow::Borrow<[u8; 6]>) -> Option<(usize, u8)> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let mut pools = slot_pool().lock().ok()?;
     let hash = client_slot_hash(client);
     let worker = hash % REACTOR_WORKERS;
@@ -740,7 +746,8 @@ fn release_reactor_slot(sock: usize, id: u8) {
     }
 }
 
-fn reactor_slot_for(cfg: &EapRelayConfig, client: &[u8; 6]) -> Option<(usize, u8)> {
+fn reactor_slot_for(cfg: &EapRelayConfig, client: impl std::borrow::Borrow<[u8; 6]>) -> Option<(usize, u8)> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let guard = REACTOR.lock().ok()?;
     #[cfg(test)]
     if guard.as_ref().is_none() {
@@ -778,7 +785,7 @@ fn wake_reactor(inner: &ReactorQueue) {
 }
 
 fn enqueue_fused_eap(job: FusedEapJob) -> Result<(), FusedEapJob> {
-    let worker = client_worker(&job.client);
+    let worker = client_worker(job.client);
     let Ok(guard) = REACTOR.lock() else { return Err(job) };
     let Some(handle) = guard.as_ref() else { return Err(job) };
     let Some(inner) = handle.workers.get(worker) else { return Err(job) };
@@ -808,6 +815,7 @@ fn fail_reactor_slot(slots: &ReactorSlots, slot: usize, err: String) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_reactor(cfg: &EapRelayConfig) {
     use std::os::fd::FromRawFd;
     let upstream = cfg.upstream;
@@ -1019,6 +1027,8 @@ fn prepare_fused_eap_job(
     })
 }
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let mut sockets = Vec::with_capacity(REACTOR_SOCKETS_PER_WORKER);
@@ -1628,7 +1638,8 @@ fn new_session_socket(cfg: &EapRelayConfig) -> Result<SessionSock, String> {
 /// Drop a client's session socket (error/reset): close it rather than
 /// pooling so a late datagram from the abandoned conversation cannot leak
 /// into the next one.
-fn drop_session_socket(client: &[u8; 6]) {
+fn drop_session_socket(client: impl std::borrow::Borrow<[u8; 6]>) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     session_socks().remove(client);
 }
 
@@ -1636,7 +1647,8 @@ fn drop_session_socket(client: &[u8; 6]) {
 /// to the idle pool after draining any stale datagrams. Steady-state
 /// reauthentication storms then reuse sockets instead of doing
 /// bind+connect+epoll-register per authentication.
-fn release_session_socket(client: &[u8; 6]) {
+fn release_session_socket(client: impl std::borrow::Borrow<[u8; 6]>) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let Some((_, (target, sock))) = session_socks().remove(client) else { return };
     let mut buf = [0u8; 4096];
     loop {
@@ -1656,7 +1668,8 @@ fn release_session_socket(client: &[u8; 6]) {
 /// Fetch-or-create the per-session upstream socket for a client. The socket
 /// lives for the whole EAP conversation (`FreeRADIUS` keys it by source port)
 /// and is pooled on terminal outcomes or closed on errors / config reload.
-fn session_socket_arc(cfg: &EapRelayConfig, client: &[u8; 6]) -> Result<SessionSock, String> {
+fn session_socket_arc(cfg: &EapRelayConfig, client: impl std::borrow::Borrow<[u8; 6]>) -> Result<SessionSock, String> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     if let Some(existing) = session_socks().get(client) {
         if existing.0 == cfg.upstream {
             return Ok(existing.1.clone());
@@ -1785,7 +1798,7 @@ async fn exchange_one(
 
 /// Drop any queued datagrams on all session sockets (stale responses from a
 /// previous controller run or timed-out exchange).
-async fn drain_upstream(_cfg: &EapRelayConfig) {
+fn drain_upstream(_cfg: &EapRelayConfig) {
     let sockets: Vec<SessionSock> = session_socks().iter().map(|e| e.value().1.clone()).collect();
     let mut buf = [0u8; 4096];
     for sock in sockets {
@@ -1802,7 +1815,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-fn write_mac_colon_array(out: &mut [u8; 17], mac: &[u8; 6]) {
+fn write_mac_colon_array(out: &mut [u8; 17], mac: impl std::borrow::Borrow<[u8; 6]>) {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     for (i, &b) in mac.iter().enumerate() {
         if i > 0 {
             out[i * 3 - 1] = b':';
@@ -1812,7 +1826,8 @@ fn write_mac_colon_array(out: &mut [u8; 17], mac: &[u8; 6]) {
     }
 }
 
-fn push_mac_colon(out: &mut Vec<u8>, mac: &[u8; 6]) {
+fn push_mac_colon(out: &mut Vec<u8>, mac: impl std::borrow::Borrow<[u8; 6]>) {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     for (i, &b) in mac.iter().enumerate() {
         if i > 0 {
             out.push(b':');
@@ -1822,13 +1837,15 @@ fn push_mac_colon(out: &mut Vec<u8>, mac: &[u8; 6]) {
     }
 }
 
-fn mac_colon_bytes(mac: &[u8; 6]) -> Vec<u8> {
+fn mac_colon_bytes(mac: impl std::borrow::Borrow<[u8; 6]>) -> Vec<u8> {
+        let mac = std::borrow::Borrow::<[u8; 6]>::borrow(&mac);
     let mut out = Vec::with_capacity(17);
     push_mac_colon(&mut out, mac);
     out
 }
 
-fn called_station_bytes(bssid: &[u8; 6], ssid: &str) -> Vec<u8> {
+fn called_station_bytes(bssid: impl std::borrow::Borrow<[u8; 6]>, ssid: &str) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let mut out = Vec::with_capacity(18 + ssid.len());
     push_mac_colon(&mut out, bssid);
     out.push(b':');
@@ -1842,8 +1859,8 @@ fn called_station_bytes(bssid: &[u8; 6], ssid: &str) -> Vec<u8> {
 /// Public for tests: `test_access_request` wraps it with a secret.
 #[allow(clippy::too_many_arguments)]
 fn build_access_request(
-    client: &[u8; 6],
-    bssid: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     ssid: &str,
     user_name: &str,
     eap: &[u8],
@@ -1852,6 +1869,8 @@ fn build_access_request(
     secret: &[u8],
     id: u8,
 ) -> Result<Packet, String> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let mut p = Packet {
         code: crate::radius::ACCESS_REQUEST,
         id,
@@ -1930,6 +1949,7 @@ struct EapPrepared {
     handle_t0: u64,
 }
 
+#[allow(clippy::too_many_lines)]
 fn prepare_eap_response(
     store: &StateStore,
     ap_cn: &str,
@@ -1944,7 +1964,7 @@ fn prepare_eap_response(
     let handle_t0 = thread_cpu_ns();
     let now = crate::now_ms();
     let mut client_s_buf = [0u8; 17];
-    write_mac_colon_array(&mut client_s_buf, &client);
+    write_mac_colon_array(&mut client_s_buf, client);
     let client_s = std::str::from_utf8(&client_s_buf).expect("mac ascii");
     let eap_hash = fnv1a(eap);
     let blacklisted_now = |at: u64| {
@@ -1955,7 +1975,7 @@ fn prepare_eap_response(
     if blacklisted_now(now) {
         return None;
     }
-    let gen_before = generation_of(&client);
+    let gen_before = generation_of(client);
 
     let session = sessions().get(&client).map(|s| s.clone());
     let state = session.as_ref().and_then(|s| s.state.as_deref());
@@ -1993,7 +2013,7 @@ fn prepare_eap_response(
     let reactor_slot = if is_replay {
         None
     } else {
-        reactor_slot_for(&cfg, &client)
+        reactor_slot_for(&cfg, client)
     };
     let id = reactor_slot.map_or_else(next_radius_id, |(_, id)| id);
     // Client retransmitting the same EAP-Response? Replay the identical
@@ -2055,6 +2075,8 @@ fn prepare_eap_response(
         reactor_slot,
     ))
 }
+#[allow(clippy::similar_names)]
+#[allow(clippy::too_many_lines)]
 fn complete_eap_response(
     store: &StateStore,
     store_owned: Option<&Arc<StateStore>>,
@@ -2081,7 +2103,7 @@ fn complete_eap_response(
         ..
     } = prep;
     let mut client_s_buf = [0u8; 17];
-    write_mac_colon_array(&mut client_s_buf, &client);
+    write_mac_colon_array(&mut client_s_buf, client);
     let client_s = std::str::from_utf8(&client_s_buf).expect("mac ascii");
     let blacklisted_now = |at: u64| {
         store
@@ -2149,8 +2171,8 @@ fn complete_eap_response(
         ACCESS_CHALLENGE => {
             // A blacklist/reauth/new-association reset may have happened while
             // the RADIUS exchange was in flight: do not continue the session.
-            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
-                drop_session_socket(&client);
+            if blacklisted_now(crate::now_ms()) || generation_of(client) != gen_before {
+                drop_session_socket(client);
                 sessions().remove(&client);
                 return Vec::new();
             }
@@ -2176,11 +2198,11 @@ fn complete_eap_response(
                     }),
                 );
             }
-            vec![eapol_frame(&client, &bssid, &eap_out)]
+            vec![eapol_frame(client, bssid, &eap_out)]
         }
         ACCESS_ACCEPT => {
             // Conversation complete: the session socket goes with it.
-            release_session_socket(&client);
+            release_session_socket(client);
             #[cfg(test)]
             let pol_t0 = thread_cpu_ns();
             let accept_profile = crate::ft::profile_for(store, ap_cn, iface, now);
@@ -2246,7 +2268,7 @@ fn complete_eap_response(
                 } else {
                     1
                 };
-                return vec![eapol_frame(&client, &bssid, &[4, id, 0, 4])];
+                return vec![eapol_frame(client, bssid, &[4, id, 0, 4])];
             }
             let mut batch = store.batch();
             crate::users::stage_client_role(&mut batch, client_s, role_name.as_deref());
@@ -2273,7 +2295,7 @@ fn complete_eap_response(
                 #[cfg(test)]
                 ACC_PMK_NS.fetch_add(thread_cpu_ns().saturating_sub(pmk_t0), std::sync::atomic::Ordering::Relaxed);
             }
-            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+            if blacklisted_now(crate::now_ms()) || generation_of(client) != gen_before {
                 crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
                 return Vec::new();
             }
@@ -2290,7 +2312,7 @@ fn complete_eap_response(
                     );
                 }
             }
-            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+            if blacklisted_now(crate::now_ms()) || generation_of(client) != gen_before {
                 crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
                 return Vec::new();
             }
@@ -2321,7 +2343,7 @@ fn complete_eap_response(
                         c.xxkey.as_ref(),
                         accept_profile.as_ref(),
                         keyed_targets.as_ref(),
-                        &client,
+                        client,
                     );
                 } else {
                     crate::okc::on_pmk_available_staged(store, &mut batch, client_s, now);
@@ -2336,7 +2358,7 @@ fn complete_eap_response(
             // EAP cleanly (required by PEAP/TTLS and more robust than
             // relying on the EAPOL-Key lower-layer-success shortcut).
             if !eap_out.is_empty() {
-                out.push(eapol_frame(&client, &bssid, &eap_out));
+                out.push(eapol_frame(client, bssid, &eap_out));
             }
             #[cfg(test)]
             let skip_m1 = skip_accept_step("EAP_SKIP_M1");
@@ -2350,7 +2372,7 @@ fn complete_eap_response(
                         store,
                         &mut batch,
                         ap_cn,
-                        &client,
+                        client,
                         iface,
                         now,
                         &c.pmk,
@@ -2367,7 +2389,7 @@ fn complete_eap_response(
                 #[cfg(test)]
                 ACC_M1_NS.fetch_add(thread_cpu_ns().saturating_sub(m1_t0), std::sync::atomic::Ordering::Relaxed);
             }
-            if blacklisted_now(crate::now_ms()) || generation_of(&client) != gen_before {
+            if blacklisted_now(crate::now_ms()) || generation_of(client) != gen_before {
                 crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
                 return Vec::new();
             }
@@ -2392,7 +2414,7 @@ fn complete_eap_response(
                             now,
                             ssid.to_string(),
                         ),
-                        None => open_acct_session_nowait(store, ap_cn, &client, &bssid, now, &ssid),
+                        None => open_acct_session_nowait(store, ap_cn, client, bssid, now, &ssid),
                     }
                 }
                 #[cfg(test)]
@@ -2405,7 +2427,7 @@ fn complete_eap_response(
                 return Vec::new();
             };
             let req_pkt = Packet::parse(&encoded).ok();
-            release_session_socket(&client);
+            release_session_socket(client);
             sessions().remove(&client);
             let policy = crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, iface, now);
             crate::users::clear_client_role(store, client_s);
@@ -2441,7 +2463,7 @@ fn complete_eap_response(
                 let id = if eap.len() >= 2 { eap[1] } else { 1 };
                 eap_out = vec![4, id, 0, 4]; // EAP-Failure
             }
-            vec![eapol_frame(&client, &bssid, &eap_out)]
+            vec![eapol_frame(client, bssid, &eap_out)]
         }
         _ => Vec::new(),
     };
@@ -2548,7 +2570,8 @@ static ASYNC_INFLIGHT_COUNT: std::sync::atomic::AtomicUsize =
 /// dropped — degradation, not failure.
 const ASYNC_MAX_INFLIGHT: usize = 4096;
 
-fn async_inflight_remove(client: &[u8; 6]) {
+fn async_inflight_remove(client: impl std::borrow::Borrow<[u8; 6]>) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     if let Some(inflight) = ASYNC_INFLIGHT.get() {
         if inflight.remove(client).is_some() {
             ASYNC_INFLIGHT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -2567,13 +2590,14 @@ fn async_inflight_remove(client: &[u8; 6]) {
 /// covers it). Returns false only when no Tokio runtime handle is available
 /// (caller may process inline).
 pub fn submit_async(
-    store: Arc<StateStore>,
+    store: impl std::borrow::Borrow<Arc<StateStore>>,
     ap_cn: String,
     iface: String,
     client: [u8; 6],
     bssid: [u8; 6],
     eap: Vec<u8>,
 ) -> bool {
+        let store = store.borrow();
     let inflight = ASYNC_INFLIGHT.get_or_init(DashSet::new);
     loop {
         let cur = ASYNC_INFLIGHT_COUNT.load(std::sync::atomic::Ordering::Acquire);
@@ -2610,7 +2634,7 @@ pub fn submit_async(
         Err(job) => job,
     };
     let Some(handle) = runtime_handle() else {
-        async_inflight_remove(&client);
+        async_inflight_remove(client);
         return false;
     };
     handle.spawn(async move {
@@ -2627,13 +2651,16 @@ pub fn submit_async(
         for frame in out {
             crate::dataplane::send_raw_client_frame(frame);
         }
-        async_inflight_remove(&job.client);
+        async_inflight_remove(job.client);
     });
     true
 }
 
 /// Blocking wrapper for sync callers with no Tokio runtime handle (unit
 /// tests / early startup). Production paths spawn onto the runtime instead.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn submit_blocking(
     store: &StateStore,
     ap_cn: &str,
@@ -2656,9 +2683,9 @@ pub fn submit_blocking(
 }
 
 /// Drain stale upstream datagrams (call from main before serving traffic).
-pub async fn warm_up() {
+pub fn warm_up() {
     if let Some(cfg) = configured() {
-        drain_upstream(&cfg).await;
+        drain_upstream(&cfg);
     }
 }
 
@@ -2667,6 +2694,9 @@ pub async fn warm_up() {
 /// EAP-Message longer than 253 bytes is fragmented across attributes).
 /// Public for tests: `test_access_request` wraps it with a fixed identity.
 #[allow(clippy::too_many_arguments)]
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn test_access_request(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -2703,8 +2733,8 @@ fn acct_key(client: &str) -> StateKey {
 
 fn build_accounting_packet(
     cfg: &EapRelayConfig,
-    client: &[u8; 6],
-    bssid: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     ssid: &str,
     session: &AcctSession,
     status_type: u32,
@@ -2713,6 +2743,8 @@ fn build_accounting_packet(
     out_octets: u64,
     id: u8,
 ) -> Result<Packet, String> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let elapsed_s = ((crate::now_ms().saturating_sub(session.started_ms)) / 1000) as u32;
     let mut p = Packet {
         code: ACCOUNTING_REQUEST,
@@ -2834,7 +2866,7 @@ fn store_session(
     store: &StateStore,
     client: &str,
     ap_cn: &str,
-    bssid: &[u8; 6],
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     ssid: &str,
     s: &AcctSession,
     in_o: u64,
@@ -2843,6 +2875,7 @@ fn store_session(
     terminate: Option<&'static str>,
     now: u64,
 ) {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let session_time_s = (now.saturating_sub(s.started_ms)) / 1000;
     // Generous TTL (48h) so a long RADIUS outage cannot accumulate unbounded
     // open-session rows; interim updates refresh it via this same path.
@@ -2942,7 +2975,7 @@ fn spawn_accounting_session(
         let _permit = permit;
         #[cfg(test)]
         let t0 = thread_cpu_ns();
-        open_acct_session_with_profile(&store, &ap_cn, &client, &bssid, now, &ssid);
+        open_acct_session_with_profile(&store, &ap_cn, client, bssid, now, &ssid);
         #[cfg(test)]
         ACCT_TASK_NS.fetch_add(thread_cpu_ns().saturating_sub(t0), std::sync::atomic::Ordering::Relaxed);
     });
@@ -2951,11 +2984,13 @@ fn spawn_accounting_session(
 fn open_acct_session_with_profile(
     store: &StateStore,
     ap_cn: &str,
-    client: &[u8; 6],
-    bssid: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     now: u64,
     ssid: &str,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let Some(cfg) = configured() else { return };
     let client_s = crate::splitmac::mac_str(client);
     let now_v = store.get(&acct_key(&client_s), now);
@@ -3022,11 +3057,13 @@ fn open_acct_session_with_profile(
 fn open_acct_session_nowait(
     store: &StateStore,
     ap_cn: &str,
-    client: &[u8; 6],
-    bssid: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     now: u64,
     ssid: &str,
 ) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let Some(cfg) = configured() else { return };
     let client_s = crate::splitmac::mac_str(client);
     let now_v = store.get(&acct_key(&client_s), now);
@@ -3060,6 +3097,7 @@ fn send_acct_nowait(cfg: &EapRelayConfig, pkt: &Packet) -> bool {
     send_acct_encoded_nowait(cfg, &pkt.encode())
 }
 
+#[allow(clippy::too_many_lines)]
 fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
     use std::cell::RefCell;
     thread_local! {
@@ -3104,6 +3142,8 @@ fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
 /// One accounting sweep over live keyed clients: Start for new sessions,
 /// Interim (timing + octet deltas) for live ones, Stop for dead ones.
 /// Returns the number of RADIUS packets sent.
+#[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_lines)]
 pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
     let Some(cfg) = configured() else { return 0 };
     let mut sent = 0;
@@ -3216,14 +3256,14 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let (in_o, out_o) =
             (cur_in.saturating_sub(session.base_in), cur_out.saturating_sub(session.base_out));
         let Ok(pkt) = build_accounting_packet(
-            &cfg, &l.mac, &l.bssid, &session.ssid, &session, ACCT_STATUS_INTERIM_UPDATE, None, in_o, out_o,
+            &cfg, l.mac, l.bssid, &session.ssid, &session, ACCT_STATUS_INTERIM_UPDATE, None, in_o, out_o,
             next_radius_id(),
         ) else {
             continue;
         };
         if send_acct(&cfg, &pkt).await {
             store_session(
-                store, client_s, &l.ap_cn, &l.bssid, &session.ssid, &session, in_o, out_o,
+                store, client_s, &l.ap_cn, l.bssid, &session.ssid, &session, in_o, out_o,
                 true, None, now_v,
             );
             sent += 1;
@@ -3263,7 +3303,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let out_o = cur_out.saturating_sub(session.base_out);
         let Ok(client_mac) = crate::ha::parse_mac(client) else { continue };
         let Ok(pkt) = build_accounting_packet(
-            &cfg, &client_mac, &bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
+            &cfg, client_mac, bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
             next_radius_id(),
         ) else {
             continue;
@@ -3271,7 +3311,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         if send_acct(&cfg, &pkt).await {
             let ap_cn = u.value.get("ap").and_then(|s| s.as_str()).unwrap_or("").to_string();
             store_session(
-                store, client, &ap_cn, &bssid, ssid, &session, in_o, out_o, false,
+                store, client, &ap_cn, bssid, ssid, &session, in_o, out_o, false,
                 Some("Idle Timeout"), now,
             );
             sent += 1;
@@ -3434,11 +3474,11 @@ pub(crate) mod eap_relay_tests {
     #[test]
     fn reset_session_advances_generation_to_cancel_inflight_exchange() {
         let c = [0x02, 0xaa, 0xbb, 0x00, 0x00, 0x7f];
-        let g0 = generation_of(&c);
+        let g0 = generation_of(c);
         reset_session(&c);
-        assert_eq!(generation_of(&c), g0.wrapping_add(1));
+        assert_eq!(generation_of(c), g0.wrapping_add(1));
         reset_session(&c);
-        assert_eq!(generation_of(&c), g0.wrapping_add(2));
+        assert_eq!(generation_of(c), g0.wrapping_add(2));
     }
 
     #[test]
@@ -3689,17 +3729,17 @@ pub(crate) mod eap_relay_tests {
         let cfg = mkcfg();
         // Same target: one session socket per client, reused across calls.
         let a = {
-            let g = session_socket_arc(&cfg, &CLIENT).unwrap();
+            let g = session_socket_arc(&cfg, CLIENT).unwrap();
             g.local_addr().unwrap()
         };
         let b = {
-            let g = session_socket_arc(&cfg, &CLIENT).unwrap();
+            let g = session_socket_arc(&cfg, CLIENT).unwrap();
             g.local_addr().unwrap()
         };
         assert_eq!(a, b);
         // A second client gets its own socket (independent conversations).
         let b2 = {
-            let g = session_socket_arc(&cfg, &[0x02, 0, 0, 0, 0, 9]).unwrap();
+            let g = session_socket_arc(&cfg, [0x02, 0, 0, 0, 0, 9]).unwrap();
             g.local_addr().unwrap()
         };
         assert_ne!(a, b2);
@@ -3707,13 +3747,13 @@ pub(crate) mod eap_relay_tests {
         let srv2 = UdpSocket::bind("127.0.0.1:0").unwrap();
         let cfg2 = EapRelayConfig { upstream: srv2.local_addr().unwrap(), ..mkcfg() };
         let c = {
-            let g = session_socket_arc(&cfg2, &CLIENT).unwrap();
+            let g = session_socket_arc(&cfg2, CLIENT).unwrap();
             g.local_addr().unwrap()
         };
         assert_ne!(a, c);
         // ...and back again.
         let d = {
-            let g = session_socket_arc(&cfg, &CLIENT).unwrap();
+            let g = session_socket_arc(&cfg, CLIENT).unwrap();
             g.local_addr().unwrap()
         };
         assert_ne!(c, d);
@@ -3923,6 +3963,7 @@ pub(crate) mod eap_relay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::similar_names)]
     async fn access_reject_relays_eap_failure() {
         let _g = TEST_LOCK.lock().await;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4207,6 +4248,7 @@ pub(crate) mod eap_relay_tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn mock_send_batches(
         sockets: &[std::net::UdpSocket],
         out: Vec<Vec<(Vec<u8>, SocketAddr)>>,
@@ -4263,16 +4305,23 @@ pub(crate) mod eap_relay_tests {
         }
     }
 
+    #[allow(clippy::items_after_statements)]
+    #[allow(clippy::too_many_lines)]
     fn mock_radius_worker(
-        sockets: Vec<std::net::UdpSocket>,
-        state: std::sync::Arc<std::sync::Mutex<MockRadiusState>>,
-        done_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        peak_open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        sockets: impl AsRef<[std::net::UdpSocket]>,
+        state: impl std::borrow::Borrow<std::sync::Arc<std::sync::Mutex<MockRadiusState>>>,
+        done_count: impl std::borrow::Borrow<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        peak_open: impl std::borrow::Borrow<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        stop: impl std::borrow::Borrow<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         rounds_per_session: usize,
         delay_us: u64,
         others: Vec<std::thread::JoinHandle<()>>,
     ) {
+        let sockets = sockets.as_ref();
+        let state = state.borrow();
+        let done_count = done_count.borrow();
+        let peak_open = peak_open.borrow();
+        let stop = stop.borrow();
         use std::cmp::Reverse;
         use std::collections::{BinaryHeap, VecDeque};
         use std::os::fd::AsRawFd;
@@ -4280,7 +4329,7 @@ pub(crate) mod eap_relay_tests {
         use std::time::{Duration, Instant};
         #[cfg(test)]
         let mock_cpu0 = thread_cpu_ns();
-        for sock in &sockets {
+        for sock in sockets {
             sock.set_nonblocking(true).expect("mock socket nonblocking");
         }
         let mut pfds: Vec<libc::pollfd> = sockets
@@ -4398,7 +4447,7 @@ pub(crate) mod eap_relay_tests {
                     #[cfg(test)]
                     let proc_t0 = Instant::now();
                     let processed = mock_process_datagram(
-                        &data, &state, &done_count, &peak_open, rounds_per_session,
+                        &data, state, done_count, peak_open, rounds_per_session,
                     );
                     #[cfg(test)]
                     {
@@ -4416,7 +4465,7 @@ pub(crate) mod eap_relay_tests {
                 }
                 #[cfg(test)]
                 let send_t0 = Instant::now();
-                mock_send_batches(&sockets, out);
+                mock_send_batches(sockets, out);
                 #[cfg(test)]
                 MOCK_SEND_NS.fetch_add(send_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 continue;
@@ -4435,7 +4484,7 @@ pub(crate) mod eap_relay_tests {
                     }
                     #[cfg(test)]
                     let send_t0 = Instant::now();
-                    mock_send_batches(&sockets, out);
+                    mock_send_batches(sockets, out);
                     #[cfg(test)]
                     MOCK_SEND_NS.fetch_add(send_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     continue;
@@ -4490,6 +4539,7 @@ pub(crate) mod eap_relay_tests {
         sock.into()
     }
 
+    #[allow(clippy::similar_names)]
     pub(crate) fn spawn_concurrent_radius(
         sessions: usize,
         rounds_per_session: usize,
@@ -4688,6 +4738,8 @@ pub(crate) mod eap_relay_tests {
     /// structural proof: the mock observes conversations *open at the same
     /// time*, which strict serialization makes impossible.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::items_after_statements)]
     async fn reauth_storm_1024_clients_6_rounds() {
         const CLIENTS: usize = 1024;
         const ROUNDS: usize = 6;
@@ -4729,6 +4781,8 @@ pub(crate) mod eap_relay_tests {
 
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::items_after_statements)]
     async fn accounting_storm_start_interim_stop_signed_and_complete() {
         let _g = TEST_LOCK.lock().await;
         const N: usize = 128;

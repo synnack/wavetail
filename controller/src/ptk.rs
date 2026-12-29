@@ -30,6 +30,9 @@ const CIPHER_SUITE_GCMP: u8 = 8;
 const RSN_IE_MIN_LEN: usize = 8;
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
     // 802.11i PRF-512: T0||T1||T2||T3 with HMAC-SHA1 counter i = 0..=3
     // appended after the data (hostapd sha1_prf starts counter at 0).
@@ -53,6 +56,7 @@ const RSN_IE_MIN_LEN: usize = 8;
 /// PTK = PRF-512(PMK, "Pairwise key expansion",
 ///                Min(AA,SPA) || Max(AA,SPA) || Min(ANonce,SNonce) || Max(ANonce,SNonce))
 /// Layout: KCK(0..16) KEK(16..32) TK(32..48).
+#[allow(clippy::similar_names)]
 #[must_use] pub fn derive_ptk(
     pmk: &[u8],
     aa: &[u8; 6],
@@ -82,6 +86,9 @@ const RSN_IE_MIN_LEN: usize = 8;
 }
 
 /// WPA2 PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096 iterations, 32 bytes).
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn pmk_from_psk(passphrase: &str, ssid: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     ring::pbkdf2::derive(
@@ -199,6 +206,7 @@ impl EapolKey {
 
 /// 802.11 KDF-SHA256 (hostapd `sha256_prf_bits)`: HMAC-SHA256 over
 /// `counter_le16` || label || data || `length_bits_le16`.
+#[allow(clippy::similar_names)]
 pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pmk);
     let length_le = ((out.len() as u16) * 8).to_le_bytes();
@@ -219,6 +227,7 @@ pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
 }
 
 /// PTK derivation using HMAC-SHA-256 for WPA3/WPA2-SHA256 AKMs.
+#[allow(clippy::similar_names)]
 #[must_use] pub fn derive_ptk_sha256(
     pmk: &[u8],
     aa: &[u8; 6],
@@ -267,6 +276,9 @@ fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
 }
 
 /// AES-128-CMAC (RFC 4493), used by WPA2/WPA3-SHA256 EAPOL-Key MICs.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn aes_cmac(kck: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     use aes::cipher::{BlockEncrypt, KeyInit};
     use aes::{Aes128, Block};
@@ -323,6 +335,9 @@ fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
 }
 
 /// Verify the KCK MIC of an EAPoL-Key frame (MIC field must be zeroed).
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
     let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("hmac key");
     mac.update(frame_mic_zeroed);
@@ -338,6 +353,7 @@ fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
 /// CCMP header: PN (6) + key id byte; MIC 8 bytes appended after the payload.
 /// AAD per 802.11-2016 Table 12-6 for `QoS` data without A4 (len 24 + 2-byte prefix).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::cast_ptr_alignment)] // _mm_loadu_si128/_mm_storeu_si128 accept unaligned pointers
 #[cfg(target_arch = "x86_64")]
 mod aesni {
     use core::arch::asm;
@@ -397,6 +413,7 @@ mod aesni {
 
     /// Encrypt one 16-byte AES block.
     #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn aes_encrypt_block(key: &Key, block: [u8; 16]) -> [u8; 16] {
         let keys = &key.0;
         let x = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
@@ -410,6 +427,7 @@ mod aesni {
     /// CBC-MAC is serial, so interleaving the independent CTR chain lets the
     /// out-of-order core hide the CTR AES work in the CBC-MAC latency slots.
     #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ccmp_crypt_raw(
         key: &Key,
         nonce: &[u8; 13],
@@ -531,6 +549,7 @@ mod aesni {
     /// independent CBC-MAC/CTR chains to hide AES-NI latency. `len` must be
     /// a multiple of 16; returns the four 8-byte MICs.
     #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ccmp_encrypt_batch4_in_place(
         keys: &[Key; 4],
         nonces: &[[u8; 13]; 4],
@@ -759,6 +778,7 @@ mod aesni {
     }
 
     #[target_feature(enable = "pclmulqdq,ssse3")]
+    #[allow(clippy::many_single_char_names)]
     unsafe fn ghash_update_blocks(
         mut state: __m128i,
         blocks: *const u8,
@@ -865,6 +885,7 @@ mod aesni {
     }
 
     #[target_feature(enable = "pclmulqdq,ssse3")]
+    #[allow(clippy::similar_names)]
     pub(super) unsafe fn ghash_pclmul(
         powers: &GcmPowers,
         aad: &[u8],
@@ -1009,12 +1030,14 @@ mod aesni {
     }
 
     #[inline]
+    #[allow(clippy::too_many_lines)]
     unsafe fn xor_lanes(v: __m256i) -> __m128i {
         _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))
     }
 
     /// AES-GCM CTR using 256-bit VAES (two blocks per instruction).
     #[target_feature(enable = "aes,avx,avx2")]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn gcm_ctr_xor_vaes_from(
         key: &Key,
         nonce: &[u8; 12],
@@ -1273,6 +1296,8 @@ mod aesni {
 
     /// GHASH using 256-bit VPCLMULQDQ (two block products per instruction).
     #[target_feature(enable = "avx,avx2")]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn ghash_vpclmul(
         powers: &GcmPowers,
         aad: &[u8],
@@ -1382,6 +1407,7 @@ mod aesni {
 
     /// AES-GCM CTR keystream (counter starts at 2), `src`/`dst` may alias.
     #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn gcm_ctr_xor_raw_from(
         key: &Key,
         nonce: &[u8; 12],
@@ -1544,6 +1570,7 @@ mod aesni {
 
     #[inline]
     #[target_feature(enable = "avx,avx2")]
+    #[allow(clippy::too_many_lines)]
     unsafe fn ghash_8blocks_vpclmul(
         state: __m128i,
         b: *const u8,
@@ -1592,6 +1619,8 @@ mod aesni {
     /// Fused AES-GCM CTR + GHASH using 256-bit VAES/VPCLMUL over 128-byte
     /// chunks so AES and CLMUL work overlap in the out-of-order window.
     #[target_feature(enable = "aes,avx,avx2")]
+    #[allow(clippy::similar_names)]
+    #[allow(clippy::too_many_lines)]
     pub(super) unsafe fn gcm_crypt_vaes(
         key: &Key,
         powers: &GcmPowers,
@@ -1833,12 +1862,15 @@ fn have_vaes_vpclmul() -> bool {
 
 fn ccmp_aad_encrypt(
     fc: u16,
-    a2: &[u8; 6],
+    a2: impl std::borrow::Borrow<[u8; 6]>,
     qos_tid: u8,
-    a1: &[u8; 6],
-    a3: &[u8; 6],
+    a1: impl std::borrow::Borrow<[u8; 6]>,
+    a3: impl std::borrow::Borrow<[u8; 6]>,
     sc: u16,
 ) -> [u8; 26] {
+        let a2 = std::borrow::Borrow::<[u8; 6]>::borrow(&a2);
+        let a1 = std::borrow::Borrow::<[u8; 6]>::borrow(&a1);
+        let a3 = std::borrow::Borrow::<[u8; 6]>::borrow(&a3);
     // 802.11-2016 CCMP AAD: 2-byte length || masked FC || A1 || A2 || A3 ||
     // masked SC || QoS control.
     let len_a: u16 = 24;
@@ -1862,12 +1894,15 @@ fn ccmp_aad_encrypt(
 
 fn gcmp_aad_encrypt(
     fc: u16,
-    a2: &[u8; 6],
+    a2: impl std::borrow::Borrow<[u8; 6]>,
     qos_tid: u8,
-    a1: &[u8; 6],
-    a3: &[u8; 6],
+    a1: impl std::borrow::Borrow<[u8; 6]>,
+    a3: impl std::borrow::Borrow<[u8; 6]>,
     sc: u16,
 ) -> [u8; 24] {
+        let a2 = std::borrow::Borrow::<[u8; 6]>::borrow(&a2);
+        let a1 = std::borrow::Borrow::<[u8; 6]>::borrow(&a1);
+        let a3 = std::borrow::Borrow::<[u8; 6]>::borrow(&a3);
     // GCMP AAD is the masked 802.11 header without CCMP's 2-byte length
     // prefix: FC || A1 || A2 || A3 || masked SC || QoS control (if QoS).
     let mut mask_fc = fc & !0x3800;
@@ -1887,7 +1922,8 @@ fn gcmp_aad_encrypt(
     aad
 }
 
-fn ccmp_nonce(qos_tid: u8, a2: &[u8; 6], pn: u64) -> [u8; 13] {
+fn ccmp_nonce(qos_tid: u8, a2: impl std::borrow::Borrow<[u8; 6]>, pn: u64) -> [u8; 13] {
+        let a2 = std::borrow::Borrow::<[u8; 6]>::borrow(&a2);
     let mut nonce = [0u8; 13];
     nonce[0] = qos_tid;
     nonce[1..7].copy_from_slice(a2);
@@ -2051,6 +2087,9 @@ fn ccmp_encrypt_crypto_generic(
 
 /// Decrypt a protected 802.11 `QoS` data frame (3-address, CCMP-128).
 /// Returns the decrypted LLC/SNAP payload if the MIC verifies.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
     ccmp_decrypt_pn(tk, frame).map(|(pt, _pn)| pt)
 }
@@ -2230,6 +2269,9 @@ fn ccmp_decrypt_crypto_generic(tk: &[u8; 16], p: &CcmpFrame<'_>) -> Result<Vec<u
 }
 
 /// Like [`ccmp_decrypt`], also returning the 48-bit PN for replay checks.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'static str> {
     let p = parse_ccmp_frame(frame)?;
     let pt = ccmp_decrypt_crypto(tk, &p)?;
@@ -2238,6 +2280,9 @@ pub fn ccmp_decrypt_pn(tk: &[u8; 16], frame: &[u8]) -> Result<(Vec<u8>, u64), &'
 
 /// Decrypt a protected CCMP frame directly into `out` (must hold at least the
 /// ciphertext length). Returns the 48-bit PN after MIC verification.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn ccmp_decrypt_pn_into(
     tk: &[u8; 16],
     frame: &[u8],
@@ -2435,6 +2480,9 @@ pub fn write_downlink_frame_qos_into(
 /// subframes straight into the final frame buffer (no intermediate plaintext
 /// Vec/copy).
 #[allow(clippy::too_many_arguments)]
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn build_downlink_frame_amsdu_eths_qos(
     tk: &[u8; 16],
     pn: u64,
@@ -2530,7 +2578,8 @@ pub fn build_downlink_frame_amsdu_eths_qos(
     Ok(frame)
 }
 /// GCMP nonce: A2 (6) || PN (6), 96 bits, as used by AES-GCM.
-fn gcmp_nonce(a2: &[u8; 6], pn: u64) -> [u8; 12] {
+fn gcmp_nonce(a2: impl std::borrow::Borrow<[u8; 6]>, pn: u64) -> [u8; 12] {
+        let a2 = std::borrow::Borrow::<[u8; 6]>::borrow(&a2);
     let mut nonce = [0u8; 12];
     nonce[..6].copy_from_slice(a2);
     nonce[6..12].copy_from_slice(&pn.to_be_bytes()[2..8]);
@@ -2538,6 +2587,7 @@ fn gcmp_nonce(a2: &[u8; 6], pn: u64) -> [u8; 12] {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::items_after_statements)]
 fn gcmp_encrypt_in_place_aesni(
     tk: &[u8; 16],
     nonce: &[u8; 12],
@@ -2646,6 +2696,7 @@ fn gcmp_encrypt_in_place_generic(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::items_after_statements)]
 fn gcmp_decrypt_raw_aesni(
     tk: &[u8; 16],
     nonce: &[u8; 12],
@@ -2819,8 +2870,8 @@ fn parse_gcmp_frame(frame: &[u8]) -> Result<GcmpFrame<'_>, &'static str> {
         | (u64::from(pn1) << 8)
         | u64::from(pn0);
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
-    let nonce = gcmp_nonce(&a2, pn);
-    let aad_full = gcmp_aad_encrypt(fc, &a2, tid, &a1, &a3, sc);
+    let nonce = gcmp_nonce(a2, pn);
+    let aad_full = gcmp_aad_encrypt(fc, a2, tid, a1, a3, sc);
     let aad_len = if qos { 24 } else { 22 };
     let ct = &frame[hdr_len + 8..frame.len() - 16];
     let mic = &frame[frame.len() - 16..];
@@ -2828,6 +2879,9 @@ fn parse_gcmp_frame(frame: &[u8]) -> Result<GcmpFrame<'_>, &'static str> {
 }
 
 /// Decrypt a GCMP frame directly into `out` (>= ciphertext length). Returns PN.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
 pub fn gcmp_decrypt_pn_into(
     tk: &[u8; 16],
     frame: &[u8],
@@ -3049,6 +3103,12 @@ pub(crate) fn bench_gcm_ghash(tk: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] 
 /// `wpa_supplicant`'s `wpa_supplicant_decrypt_key_data` expects on the wire for
 /// descriptor version >= 2: the *entire* Key Data blob (all KDEs) is wrapped,
 /// not just the GTK inside the KDE.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     use cipher::{BlockEncrypt, KeyInit};
     if plaintext.is_empty() || plaintext.len() % 8 != 0 {
@@ -3084,6 +3144,12 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String>
 
 /// Inverse of [`aes_key_wrap`] (RFC 3394 unwrap, integrity-checked by the
 /// final A == `0xa6a6_a6a6_a6a6_a6a6` test).
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String> {
     use cipher::{BlockDecrypt, KeyInit};
     if wrapped.len() < 16 || (wrapped.len() - 8) % 8 != 0 {
@@ -3118,6 +3184,9 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
 /// Generate a fresh 128-bit GTK (CCMP-128). In controller-keyed mode the
 /// controller is the group key holder: it generates, rotates on client-leave,
 /// and delivers it KEK-wrapped in M3 exactly like `wpa_auth` would.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
 #[must_use] pub fn generate_gtk() -> [u8; 16] {
     use ring::rand::SecureRandom;
     let mut g = [0u8; 16];
@@ -3280,9 +3349,11 @@ pub(crate) fn build_eapol_key(
     nonce: &[u8; 32],
     key_data: &[u8],
     kck: Option<&[u8]>,
-    dst: &[u8; 6],
-    src: &[u8; 6],
+    dst: impl std::borrow::Borrow<[u8; 6]>,
+    src: impl std::borrow::Borrow<[u8; 6]>,
 ) -> Vec<u8> {
+        let dst = std::borrow::Borrow::<[u8; 6]>::borrow(&dst);
+        let src = std::borrow::Borrow::<[u8; 6]>::borrow(&src);
     let body_len = 1 + 2 + 2 + 8 + 32 + 16 + 8 + 8 + 16 + 2 + key_data.len();
     let mut e = Vec::with_capacity(4 + body_len);
     e.push(2); // EAPOL version 2001
@@ -3357,13 +3428,15 @@ pub(crate) fn build_eapol_key(
 /// (avoids the intermediate KDE, Ethernet and 802.11 frame allocations on the
 /// EAP accept hot path).
 fn build_eapol_m1_pmkid_80211(
-    client: &[u8; 6],
-    bssid: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
+    bssid: impl std::borrow::Borrow<[u8; 6]>,
     anonce: &[u8; 32],
     replay_counter: u64,
     descriptor_ver: u8,
     pmkid: Option<&[u8; 16]>,
 ) -> Vec<u8> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
     let kde_len = if pmkid.is_some() { 22usize } else { 0 };
     let body_len = 1 + 2 + 2 + 8 + 32 + 16 + 8 + 8 + 16 + 2 + kde_len;
     let mut f = Vec::with_capacity(24 + 8 + 4 + body_len);
@@ -3400,6 +3473,10 @@ fn build_eapol_m1_pmkid_80211(
 /// RSN IE + GTK KDE (+ extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped
 /// Key Data (KEK = the client's PTK KEK).
 #[allow(clippy::too_many_arguments)]
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::similar_names)]
 pub fn build_eapol_m3(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3422,6 +3499,10 @@ pub fn build_eapol_m3(
 /// Same as [`build_eapol_m3`] with an explicit OWE MIC choice: OWE uses
 /// descriptor version 0 with HMAC-SHA256-128 instead of AES-128-CMAC.
 #[allow(clippy::too_many_arguments)]
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+#[allow(clippy::similar_names)]
 pub fn build_eapol_m3_mic(
     client: &[u8; 6],
     bssid: &[u8; 6],
@@ -3637,11 +3718,12 @@ pub fn handle_assoc_keyed(
 /// the M1 state record into the caller's accept batch instead of a separate
 /// state write.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     store: &StateStore,
     batch: &mut crate::StateBatch<'_>,
     ap_cn: &str,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     iface: &str,
     at: u64,
     pmk: &[u8; 32],
@@ -3650,6 +3732,7 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
     known_profile: Option<&std::sync::Arc<crate::ft::ProfileInfo>>,
     known_targets: Option<&std::sync::Arc<crate::ft::ProfileTargets>>,
 ) -> Option<Vec<u8>> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     handle_assoc_keyed_inner(
         store,
         ap_cn,
@@ -3667,10 +3750,13 @@ pub(crate) fn handle_assoc_keyed_with_pmk_staged(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::similar_names)]
+#[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_lines)]
 fn handle_assoc_keyed_inner(
     store: &StateStore,
     ap_cn: &str,
-    client: &[u8; 6],
+    client: impl std::borrow::Borrow<[u8; 6]>,
     iface: &str,
     _at: u64,
     known_pmk: Option<&[u8; 32]>,
@@ -3681,6 +3767,7 @@ fn handle_assoc_keyed_inner(
     known_not_blacklisted: bool,
     batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Option<Vec<u8>> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
     let now = crate::now_ms();
     let bssid = match known_bssid {
         Some(b) => b,
@@ -3731,7 +3818,7 @@ fn handle_assoc_keyed_inner(
         // there is nothing to derive from yet.
         if let Some(p) = lookup_radius_pmk(store, client_s, ssid, now) { p } else {
             let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
-            return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
+            return Some(crate::eap_relay::eapol_frame(client, bssid, &eap));
         }
     };
     let assoc_akm = store
@@ -3767,7 +3854,7 @@ fn handle_assoc_keyed_inner(
     if let Some((anonce, rc, at_ms)) = existing_m1 {
         if at_ms > 0 && now.saturating_sub(at_ms) < 5_000 {
             return Some(build_eapol_m1_pmkid_80211(
-                client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
+                client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
             ));
         }
     }
@@ -3811,7 +3898,7 @@ fn handle_assoc_keyed_inner(
         store.set_m1_record(client_s, m1_record, Some(now + 300_000));
     }
     Some(build_eapol_m1_pmkid_80211(
-        client, &bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
+        client, bssid, &anonce, rc, descriptor_ver, okc_pmkid.as_ref(),
     ))
 }
 
@@ -3895,6 +3982,7 @@ mod keyed_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn m3_mic_verifies_and_gtk_survives_wrap_unwrap() {
         let client = [0x02, 0, 0, 0, 0, 1];
         let bssid = [0x02, 0, 0, 0, 0, 2];
@@ -3997,7 +4085,9 @@ mod eap_relay_tests {
         ]
     }
 
-    fn eapol_80211(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<u8> {
+    fn eapol_80211(client: impl std::borrow::Borrow<[u8; 6]>, bssid: impl std::borrow::Borrow<[u8; 6]>, eap: &[u8]) -> Vec<u8> {
+        let bssid = std::borrow::Borrow::<[u8; 6]>::borrow(&bssid);
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
         let mut f = vec![0x08u8, 0x01]; // ToDS data (fc bit 0x0100)
         f.extend_from_slice(&[0u8; 2]); // duration
         f.extend_from_slice(bssid); // addr1
@@ -4017,7 +4107,7 @@ mod eap_relay_tests {
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
         let eap = eap_identity_resp(3, "wilco@example.org");
-        let raw = eapol_80211(&client, &bssid, &eap);
+        let raw = eapol_80211(client, bssid, &eap);
         let (ta, ra, got) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         assert_eq!(ta, client);
         assert_eq!(ra, bssid);
@@ -4117,6 +4207,7 @@ mod eap_relay_tests {
         }
     }
 
+    #[allow(clippy::items_after_statements)]
     pub fn spawn_mock_radius(secret: &[u8]) -> MockRadius {
         use std::net::UdpSocket;
         let secret = secret.to_vec();
@@ -4226,6 +4317,8 @@ mod eap_relay_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::items_after_statements)]
     fn mock_radius_responds_directly() {
         let secret = b"testing123".to_vec();
         let mock = spawn_mock_radius(&secret);
@@ -4246,6 +4339,7 @@ mod eap_relay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn full_enterprise_keyed_flow() {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
@@ -4289,7 +4383,7 @@ mod eap_relay_tests {
 
         // 2. Client EAP-Response/Identity -> Access-Challenge comes back.
         let eap_resp = eap_identity_resp(1, "user@example.org");
-        let raw = eapol_80211(&client, &bssid, &eap_resp);
+        let raw = eapol_80211(client, bssid, &eap_resp);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "one EAP-Request relayed back");
@@ -4313,7 +4407,7 @@ mod eap_relay_tests {
         // 3. Client EAP-Response/MD5 (with State) -> Access-Accept: PMK
         //    captured, M1 triggered, accounting Start sent.
         let eap_md5: Vec<u8> = vec![2, 2, 0, 12, 4, 1, 2, 3, 4, 5, 6, 7];
-        let raw = eapol_80211(&client, &bssid, &eap_md5);
+        let raw = eapol_80211(client, bssid, &eap_md5);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "M1 emitted on accept");
@@ -4369,8 +4463,8 @@ mod eap_relay_tests {
             &snonce,
             &min_rsn_ie(4, 1),
             Some(&kck),
-            &bssid,
-            &client,
+            bssid,
+            client,
         );
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
@@ -4425,7 +4519,7 @@ mod eap_relay_tests {
         //    byte-identical RADIUS replay (server dedupes).
         let rclient = [0x02u8, 0, 0, 0, 0, 4];
         let retrans_eap = eap_identity_resp(1, "retransmit@example.org");
-        let raw = eapol_80211(&rclient, &bssid, &retrans_eap);
+        let raw = eapol_80211(rclient, bssid, &retrans_eap);
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap.clone()).await;
         let first_len;
@@ -4450,7 +4544,7 @@ mod eap_relay_tests {
 
         // 7. Reject: upstream refuses → no frames, no TK, no M1 state.
         let xs = "02:00:00:00:00:05";
-        let raw = eapol_80211(&[0x02u8, 0, 0, 0, 0, 5], &bssid, &eap_identity_resp(1, "rejectme"));
+        let raw = eapol_80211([0x02u8, 0, 0, 0, 0, 5], bssid, &eap_identity_resp(1, "rejectme"));
         let (ta, ra, eap) = crate::eap_relay::parse_eapol_from_80211(&raw).unwrap();
         let out = crate::eap_relay::submit(&store, cn, "phy0-ap0", ta, ra, eap).await;
         assert_eq!(out.len(), 1, "reject produces EAP-Failure");
@@ -4538,6 +4632,7 @@ mod identity_lifecycle_tests {
     /// PSK association must set USER/OUTER-ID to the STA MAC, and must NOT
     /// inherit an identity recorded while the client was on another BSS.
     #[test]
+    #[allow(clippy::similar_names)]
     fn psk_handshake_resets_identity_to_sta_mac() {
         let store = StateStore::new("psk-ident");
         let client = "02:00:00:00:00:42";
@@ -4580,7 +4675,7 @@ mod identity_lifecycle_tests {
         let snonce = [9u8; 32];
         let ptk = derive_ptk(&pmk, &bssid, &client_mac, &anonce, &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client_mac);
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client_mac);
         let r = handle_eapol(&store, "ap1", &client_mac, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
         // Identity is now the STA MAC, both flavors.
@@ -4642,7 +4737,7 @@ mod identity_lifecycle_tests {
         );
         let ptk = derive_ptk(&[0x5au8; 32], &bssid, &client_mac, &anonce, &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
-        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client_mac);
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client_mac);
         let r = handle_eapol(&store, "ap1", &client_mac, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
         let id = store
@@ -4684,6 +4779,7 @@ mod tests {
     /// Debug: dump the server-side KCK + M2 for the live-hardware inputs so
     /// the python client frame can be diffed byte by byte.
     #[test]
+    #[allow(clippy::similar_names)]
     fn dump_m2_bytes_for_live_diff() {
         let pmk = pmk_from_psk("wavetail-lab-test-key", "wavetail-keyed-2g");
         let client = [0x02u8, 0, 0, 0, 0, 0x42];
@@ -4698,7 +4794,7 @@ mod tests {
         let kck: [u8; 16] = ptk[..16].try_into().unwrap();
         let hex: String = crate::dp_protocol::hex_encode(&ptk[..16]);
         println!("SERVER_KCK {hex}");
-        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client);
+        let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client);
         let hex2: String = crate::dp_protocol::hex_encode(&m2[14..]);
         println!("SERVER_M2 {hex2}");
     }
@@ -4706,6 +4802,7 @@ mod tests {
     /// Interop: PTK must match the standard 802.11i PRF-512 (HMAC-SHA1,
     /// counter 0..=3), computed independently here like every real client.
     #[test]
+    #[allow(clippy::similar_names)]
     fn ptk_matches_standard_prf512() {
         let pmk = [[0x5au8; 16], [0x5bu8; 16]].concat();
         let pmk: [u8; 32] = pmk.try_into().unwrap();
@@ -4740,6 +4837,7 @@ mod tests {
     /// (EAP-TLS PMK + `ANonce` from the controller's M1). The KCK MIC must
     /// verify with the derived PTK; this catches PRF counter/ordering bugs.
     #[test]
+    #[allow(clippy::similar_names)]
     fn real_wpa2_m2_mic_verifies() {
         let pmk: [u8; 32] = [
             0x49, 0x21, 0x9a, 0xec, 0x17, 0xf7, 0xbf, 0x96,
@@ -4919,6 +5017,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn keyed_m2_yields_m3_and_gtk_state() {
         let store = StateStore::new("m3-test");
         let cn = "ap2";
@@ -4966,8 +5065,8 @@ mod tests {
             &snonce,
             &rsn_ie(4, 1),
             Some(&kck),
-            &bssid,
-            &client,
+            bssid,
+            client,
         );
         let r = handle_eapol(&store, cn, &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored");
@@ -5001,6 +5100,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn m3_wraps_gtk_and_igtk_together() {
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -5032,6 +5132,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn unkeyed_m2_does_not_materialize_gtk() {        let store = StateStore::new("shadow-test");
         let client = [0x02u8, 0, 0, 0, 0, 1];
         let bssid = [0x02u8, 0, 0, 0, 0, 2];
@@ -5061,7 +5162,7 @@ mod tests {
         let ptk = derive_ptk(&pmk, &bssid, &client, &[7u8; 32], &snonce);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
         let m2 = build_eapol_key(
-            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client,
+            0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), bssid, client,
         );
         let r = handle_eapol(&store, "ap1", &client, &bssid, &m2[14..], Some("phy0-ap0")).unwrap();
         assert!(r.get("gtk").is_none(), "shadow mode must not emit gtk: {r}");
@@ -5101,6 +5202,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn mic_roundtrip() {
         let pmk = [0x33u8; 32];
         let aa = [0x02u8, 0, 0, 0, 0, 1];
@@ -5317,6 +5419,7 @@ fn parse_pmk_hex(hex: &str) -> Option<[u8; 32]> {
 /// Resolve a RADIUS-captured PMK for an EAP client. Hostapd's
 /// Called-Station-ID may omit the SSID (stored under pmkid=""), so try the
 /// exact SSID, then the empty-SSID record, then any live PMK for the client.
+#[allow(clippy::too_many_lines)]
 fn lookup_radius_pmk(
     store: &StateStore,
     client: &str,
@@ -5351,6 +5454,7 @@ fn lookup_radius_pmk(
 }
 
 /// Result payload for the eapol endpoint.
+#[allow(clippy::too_many_lines)]
 fn report(ok: bool, detail: &str) -> serde_json::Value {
     serde_json::json!({ "ok": ok, "detail": detail })
 }
@@ -5359,6 +5463,15 @@ fn report(ok: bool, detail: &str) -> serde_json::Value {
 /// - M1 (from AP): remember (bssid=src, anonce, spa=dst)
 /// - M2 (from client): look up the PMK, verify the KCK MIC, derive the PTK,
 ///   store the TK.
+/// # Errors
+///
+/// Returns an error when the operation fails or input is invalid.
+/// # Panics
+///
+/// Panics if an internal invariant is violated.
+#[allow(clippy::similar_names)]
+#[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_lines)]
 pub fn handle_eapol(
     store: &StateStore,
     ap_cn: &str,
@@ -6081,8 +6194,8 @@ mod gcmp_tests {
             let pn = 0x0123_4567_89ab_u64;
             let sc = 0x120u16;
             let tid = 3u8;
-            let nonce = gcmp_nonce(&a2, pn);
-            let aad = gcmp_aad_encrypt(0x4288, &a2, tid, &a1, &a3, sc);
+            let nonce = gcmp_nonce(a2, pn);
+            let aad = gcmp_aad_encrypt(0x4288, a2, tid, a1, a3, sc);
             let fast = gcmp_encrypt(&tk, pn, &a2, tid, &a1, &a3, sc, &pt);
             let mut slow = vec![0u8; 8 + pt.len() + 16];
             let be = pn.to_be_bytes();
@@ -6270,6 +6383,7 @@ mod eap_pmk_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn sha256_ptk_matches_reference_and_mic_roundtrip() {
         let pmk = [0x33u8; 32];
         let aa = [0x02u8, 0, 0, 0, 0, 1];
@@ -6301,7 +6415,8 @@ mod enterprise_eap_tests {
     const BSSID: [u8; 6] = [0x66, 0x63, 0xf8, 0x51, 0xd9, 0x52];
     const CLIENT: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
 
-    fn mac_str(m: &[u8; 6]) -> String {
+    fn mac_str(m: impl std::borrow::Borrow<[u8; 6]>) -> String {
+        let m = std::borrow::Borrow::<[u8; 6]>::borrow(&m);
         format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 m[0], m[1], m[2], m[3], m[4], m[5])
     }
@@ -6362,13 +6477,14 @@ mod enterprise_eap_tests {
             None,
         );
         store.set_local(
-            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: ssid.into() },
+            StateKey::Pmk { client: mac_str(CLIENT), pmkid: ssid.into() },
             serde_json::json!({"pmk": hex(pmk)}),
             Some(now + 60_000),
         );
         store
     }
 
+    #[allow(clippy::similar_names)]
     fn run_handshake(profile_enc: &str, descriptor_ver: u16, pairwise: u8,
                      akm: u8, expect_suite: &str) {
         let pmk = [0x33u8; 32];
@@ -6399,7 +6515,7 @@ mod enterprise_eap_tests {
                               Some("w5v102_1")).unwrap();
         assert_eq!(r2["ok"], true, "{r2}");
         assert_eq!(r2["detail"], "ptk derived and tk stored");
-        let tk = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms())
+        let tk = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms())
             .expect("TK stored");
         assert_eq!(tk.tk, ptk[32..48]);
         assert_eq!(tk.suite, expect_suite);
@@ -6425,6 +6541,7 @@ mod enterprise_eap_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn duplicate_and_stale_eapol_m2_handling() {
         let pmk = [0x33u8; 32];
         let anonce = [0x11u8; 32];
@@ -6442,11 +6559,11 @@ mod enterprise_eap_tests {
         m2[81..97].copy_from_slice(&mic);
         let r2 = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2, Some("w5v102_1")).unwrap();
         assert_eq!(r2["ok"], true, "{r2}");
-        let tk1 = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap().tk;
+        let tk1 = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap().tk;
         // Duplicate M2 is harmless and keeps the same TK.
         let r2b = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &m2, Some("w5v102_1")).unwrap();
         assert_eq!(r2b["ok"], true, "{r2b}");
-        let tk2 = crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).unwrap().tk;
+        let tk2 = crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).unwrap().tk;
         assert_eq!(tk1, tk2);
         // New M1 rotates ANonce; replaying the old M2 must fail MIC verification.
         let m1b = eapol_key(0x0088 | 2, &[0x44u8; 32], &[]);
@@ -6478,6 +6595,7 @@ mod enterprise_eap_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn psk_profile_ignores_stale_radius_pmk_for_same_client() {
         let store = StateStore::new("test");
         let now = crate::now_ms();
@@ -6499,7 +6617,7 @@ mod enterprise_eap_tests {
         );
         // Stale PMK from an earlier EAP SSID on the same client MAC.
         store.set_local(
-            StateKey::Pmk { client: mac_str(&CLIENT), pmkid: ssid.into() },
+            StateKey::Pmk { client: mac_str(CLIENT), pmkid: ssid.into() },
             serde_json::json!({"pmk": hex(&[0x44u8; 32])}),
             Some(now + 60_000),
         );
@@ -6522,6 +6640,7 @@ mod enterprise_eap_tests {
     }
 
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn group_key_handshake_does_not_overwrite_ptk_m1_or_store_tk() {
         let pmk = [0x33u8; 32];
         let store = setup_store("wpa3", "wavetail-eap-gre-5g", &pmk);
@@ -6532,7 +6651,7 @@ mod enterprise_eap_tests {
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["detail"], "eapol noted (not M1/M2)");
         let m1_key = StateKey::UserField {
-            client: format!("eapol:{}", mac_str(&CLIENT)),
+            client: format!("eapol:{}", mac_str(CLIENT)),
             field: "m1".into(),
         };
         assert!(store.get(&m1_key, now).is_none(),
@@ -6544,7 +6663,7 @@ mod enterprise_eap_tests {
         let r = handle_eapol(&store, "ap1", &CLIENT, &BSSID, &gm2,
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["detail"], "eapol noted (not M1/M2)");
-        assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), now).is_none());
+        assert!(crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), now).is_none());
     }
 
     #[test]
@@ -6562,7 +6681,7 @@ mod enterprise_eap_tests {
                              Some("w5v102_1")).unwrap();
         assert_eq!(r["ok"], false);
         assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)");
-        assert!(crate::splitmac::lookup_tk(&store, &mac_str(&CLIENT), crate::now_ms()).is_none());
+        assert!(crate::splitmac::lookup_tk(&store, &mac_str(CLIENT), crate::now_ms()).is_none());
     }
 }
 
@@ -6570,6 +6689,7 @@ mod enterprise_eap_tests {
 mod socket_lifecycle_tests {
     // Verify the mock answers a CONNECTED-socket sender (as the relay now is).
     #[test]
+    #[allow(clippy::items_after_statements)]
     fn mock_answers_connected_sender() {
         let secret = b"testing123".to_vec();
         let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
@@ -6596,6 +6716,7 @@ mod socket_lifecycle_tests {
 mod socket_lifecycle_tests2 {
     // Relay-path integration: submit through handle_eap_response and watch both sides.
     #[tokio::test]
+    #[allow(clippy::items_after_statements)]
     async fn relay_exchange_with_mock() {
         let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
@@ -6705,8 +6826,8 @@ mod ft_controller_tests {
             snonce,
             kd,
             None,
-            &BSSID,
-            &CLIENT,
+            BSSID,
+            CLIENT,
         );
         let eapol = &mut eth[14..];
         let mic = if ver == 3 || ver == 0 {
@@ -6933,6 +7054,7 @@ mod ft_controller_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn keyed_enhanced_open_uses_owe_akm_and_hmac_sha256() {
         let rsn = keyed_rsn_ie_for("enhanced-open", false, None);
         let info = crate::ft_keys::parse_rsn_ie(&rsn).unwrap();
@@ -6980,8 +7102,8 @@ mod ft_controller_tests {
             &snonce,
             &rsn,
             None,
-            &BSSID,
-            &CLIENT,
+            BSSID,
+            CLIENT,
         );
         let eapol = &mut eth[14..];
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &kck);
@@ -7032,6 +7154,7 @@ mod ft_controller_tests {
     }
 
     #[test]
+    #[allow(clippy::similar_names)]
     fn keyed_okc_m1_advertises_target_pmkid_and_m2_verifies() {
         let s = setup("wpa2", true, false, "");
         let now = crate::now_ms();
@@ -7191,11 +7314,14 @@ mod private_psk_keyed_tests {
         s
     }
 
-    fn trigger_m1(store: &StateStore, client: &[u8; 6]) {
+    fn trigger_m1(store: &StateStore, client: impl std::borrow::Borrow<[u8; 6]>) {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
         let _ = handle_assoc_keyed(store, AP, client, IFACE, crate::now_ms()).expect("M1");
     }
 
-    fn m2_with_key(store: &StateStore, client: &[u8; 6], key: &str) -> Vec<u8> {
+    #[allow(clippy::similar_names)]
+    fn m2_with_key(store: &StateStore, client: impl std::borrow::Borrow<[u8; 6]>, key: &str) -> Vec<u8> {
+        let client = std::borrow::Borrow::<[u8; 6]>::borrow(&client);
         let client_s = mac_str(client);
         let now = crate::now_ms();
         let anonce_hex = store
@@ -7221,7 +7347,7 @@ mod private_psk_keyed_tests {
             &snonce,
             &rsn_ie(),
             Some(&kck),
-            &BSSID,
+            BSSID,
             client,
         );
         m2[14..].to_vec()
@@ -7231,8 +7357,8 @@ mod private_psk_keyed_tests {
     fn keyed_wpa2_psk_selects_mac_bound_unbound_and_fallback_keys() {
         let store = setup();
         let alice = [0x02, 0, 0, 0, 0, 1];
-        trigger_m1(&store, &alice);
-        let m2 = m2_with_key(&store, &alice, "alice-pass");
+        trigger_m1(&store, alice);
+        let m2 = m2_with_key(&store, alice, "alice-pass");
         let r = handle_eapol(&store, AP, &alice, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
         let at = crate::now_ms();
@@ -7247,8 +7373,8 @@ mod private_psk_keyed_tests {
 
         // Unbound named PPSK works for any MAC and carries its own VLAN.
         let other = [0x02, 0, 0, 0, 0, 2];
-        trigger_m1(&store, &other);
-        let m2 = m2_with_key(&store, &other, "named-pass");
+        trigger_m1(&store, other);
+        let m2 = m2_with_key(&store, other, "named-pass");
         let r = handle_eapol(&store, AP, &other, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
         assert_eq!(
@@ -7261,8 +7387,8 @@ mod private_psk_keyed_tests {
 
         // Shared fallback key still works and leaves no PPSK name/role.
         let fallback = [0x02, 0, 0, 0, 0, 3];
-        trigger_m1(&store, &fallback);
-        let m2 = m2_with_key(&store, &fallback, "fallback-pass");
+        trigger_m1(&store, fallback);
+        let m2 = m2_with_key(&store, fallback, "fallback-pass");
         let r = handle_eapol(&store, AP, &fallback, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
         assert!(store
@@ -7278,8 +7404,8 @@ mod private_psk_keyed_tests {
     fn keyed_wpa2_psk_rejects_wrong_key() {
         let store = setup();
         let client = [0x02, 0, 0, 0, 0, 9];
-        trigger_m1(&store, &client);
-        let m2 = m2_with_key(&store, &client, "wrong-pass");
+        trigger_m1(&store, client);
+        let m2 = m2_with_key(&store, client, "wrong-pass");
         let r = handle_eapol(&store, AP, &client, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "kck mic mismatch (wrong pmk or nonces)", "{r}");
         let failures = store
