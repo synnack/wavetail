@@ -3908,9 +3908,7 @@ fn handle_assoc_keyed_inner(
     // Replay counter: monotonic per client, +1 per EAPoL-Key message sent.
     // The value is persisted by M3; M1 only needs the next value and records
     // it in the m1 state record (saves a second state write per accept).
-    let tx_rc = store
-        .user_field_u64(&client_s, "tx_replay", "", now)
-        .unwrap_or(0);
+    let tx_rc = store.eapol_tx_replay(&client_s, now).unwrap_or(0);
     let m1_rc = existing_m1.map(|(_, rc, _)| rc).unwrap_or(0);
     let rc = tx_rc.max(m1_rc) + 1;
     // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path

@@ -748,6 +748,11 @@ pub struct StateStore {
     /// on the hot path (crypto, ACL, ...). Values stay in `map`; this index
     /// only avoids scanning all client fields to find one field.
     field_keys: FastMap<String, FastMap<String, ()>>,
+    /// Field name -> client id -> canonical Arc<StateKey>. Lets hot getters
+    /// and repeated setters avoid allocating client/field Strings just to
+    /// probe the main map. EAPOL-scoped keys (`eapol:<mac>`) are indexed under
+    /// `eapol:<field>` keyed by the bare MAC.
+    field_key_index: FastMap<String, FastMap<String, Arc<StateKey>>>,
     /// Coalesced client-MAC change sets for incremental consumers. Each
     /// consumer drains its own set; no full-state snapshot per request.
     crypto_dirty: Mutex<HashSet<String>>,
@@ -818,6 +823,7 @@ impl StateStore {
             pmk_ids_by_client: FastMap::with_hasher(FastBuild::default()),
             control_entries: FastMap::with_hasher(FastBuild::default()),
             field_keys: FastMap::with_hasher(FastBuild::default()),
+            field_key_index: FastMap::with_hasher(FastBuild::default()),
             crypto_dirty: Mutex::new(HashSet::new()),
             acl_dirty: Mutex::new(HashSet::new()),
             acl_roles_dirty: AtomicBool::new(false),
@@ -860,6 +866,17 @@ impl StateStore {
         queue: bool,
         track: bool,
     ) -> bool {
+        self.apply_new_local_arc(Arc::new(key), value, expires_at_ms, queue, track)
+    }
+
+    fn apply_new_local_arc(
+        &self,
+        key_arc: Arc<StateKey>,
+        value: StateValue,
+        expires_at_ms: Option<u64>,
+        queue: bool,
+        track: bool,
+    ) -> bool {
         #[cfg(test)]
         let t0 = crate::eap_relay::thread_cpu_ns();
         let version = Version {
@@ -867,7 +884,7 @@ impl StateStore {
             controller_id: self.controller_id.clone(),
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
         };
-        let applied = self.apply_local(key, value, version, expires_at_ms, queue, track);
+        let applied = self.apply_local_arc(key_arc, value, version, expires_at_ms, queue, track);
         #[cfg(test)]
         if queue && track {
             crate::eap_relay::STATE_WRITE_NS.fetch_add(
@@ -877,6 +894,39 @@ impl StateStore {
             crate::eap_relay::STATE_WRITES.fetch_add(1, Ordering::Relaxed);
         }
         applied
+    }
+
+    fn hot_user_key(&self, field: &str, client: &str) -> Option<Arc<StateKey>> {
+        self.field_key_index
+            .get(field)?
+            .get(client)
+            .map(|e| e.value().clone())
+    }
+
+    fn index_user_key(&self, key_arc: &Arc<StateKey>) {
+        let StateKey::UserField { client, field } = key_arc.as_ref() else {
+            return;
+        };
+        let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
+            (format!("eapol:{field}"), raw)
+        } else {
+            (field.clone(), client.as_str())
+        };
+        self.field_key_index
+            .entry(idx_field)
+            .or_default()
+            .insert(idx_client.to_string(), key_arc.clone());
+    }
+
+    fn remove_user_key_index(&self, client: &str, field: &str) {
+        let (idx_field, idx_client) = if let Some(raw) = client.strip_prefix("eapol:") {
+            (format!("eapol:{field}"), raw.to_string())
+        } else {
+            (field.to_string(), client.to_string())
+        };
+        if let Some(inner) = self.field_key_index.get(&idx_field) {
+            inner.remove(&idx_client);
+        }
     }
 
     /// Like `set_local`, but returns the produced update (used by state API
@@ -953,9 +1003,19 @@ impl StateStore {
         record: IdentityRecord,
         expires_at_ms: Option<u64>,
     ) -> bool {
+        let value = StateValue::Identity(record);
+        if let Some(key) = self.hot_user_key("identity", client) {
+            if let Some(existing) = self.map.get(&key) {
+                if existing.value.as_ref() == &value {
+                    return false;
+                }
+            }
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return true;
+        }
         self.set_state_if_changed(
             StateKey::UserField { client: client.to_string(), field: "identity".into() },
-            StateValue::Identity(record),
+            value,
             expires_at_ms,
         )
     }
@@ -975,9 +1035,14 @@ impl StateStore {
     }
 
     pub fn set_eap_auth_at(&self, client: &str, at_ms: u64, expires_at_ms: Option<u64>) {
+        let value = StateValue::EapAuthAt(at_ms);
+        if let Some(key) = self.hot_user_key("eap_auth_at", client) {
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return;
+        }
         self.set_state_local(
             StateKey::UserField { client: client.to_string(), field: "eap_auth_at".into() },
-            StateValue::EapAuthAt(at_ms),
+            value,
             expires_at_ms,
         );
     }
@@ -985,10 +1050,7 @@ impl StateStore {
     /// Direct M1 record read without materializing JSON/hex on the accept
     /// hot path. Returns (anonce, rc, at_ms).
     pub fn m1_lookup(&self, client: &str, at_ms: u64) -> Option<([u8; 32], u64, u64)> {
-        let key = StateKey::UserField {
-            client: format!("eapol:{client}"),
-            field: "m1".into(),
-        };
+        let key = self.hot_user_key("eapol:m1", client)?;
         let entry = self.map.get(&key)?;
         if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
             return None;
@@ -1015,17 +1077,36 @@ impl StateStore {
     }
 
     pub fn set_m1_record(&self, client: &str, record: M1Record, expires_at_ms: Option<u64>) {
+        let value = StateValue::M1(record);
+        if let Some(key) = self.hot_user_key("eapol:m1", client) {
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return;
+        }
         self.set_state_local(
             StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
-            StateValue::M1(record),
+            value,
             expires_at_ms,
         );
     }
 
+    pub fn eapol_tx_replay(&self, client: &str, at_ms: u64) -> Option<u64> {
+        let key = self.hot_user_key("eapol:tx_replay", client)?;
+        let entry = self.map.get(&key)?;
+        if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
+            return None;
+        }
+        entry.value.as_u64()
+    }
+
     pub fn set_tx_replay(&self, client: &str, rc: u64, expires_at_ms: Option<u64>) {
+        let value = StateValue::TxReplay(rc);
+        if let Some(key) = self.hot_user_key("eapol:tx_replay", client) {
+            self.apply_new_local_arc(key, value, expires_at_ms, true, true);
+            return;
+        }
         self.set_state_local(
             StateKey::UserField { client: format!("eapol:{client}"), field: "tx_replay".into() },
-            StateValue::TxReplay(rc),
+            value,
             expires_at_ms,
         );
     }
@@ -1187,10 +1268,7 @@ impl StateStore {
         outer_identity: &str,
         at_ms: u64,
     ) -> bool {
-        let key = StateKey::UserField {
-            client: client.to_string(),
-            field: "identity".into(),
-        };
+        let Some(key) = self.hot_user_key("identity", client) else { return false };
         let Some(entry) = self.map.get(&key) else { return false };
         if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
             return false;
@@ -1209,7 +1287,7 @@ impl StateStore {
         sub: &str,
         at_ms: u64,
     ) -> Option<bool> {
-        let key = StateKey::UserField { client: client.to_string(), field: field.to_string() };
+        let key = self.hot_user_key(field, client)?;
         let entry = self.map.get(&key)?;
         if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
             return None;
@@ -1224,7 +1302,7 @@ impl StateStore {
         sub: &str,
         at_ms: u64,
     ) -> Option<u64> {
-        let key = StateKey::UserField { client: client.to_string(), field: field.to_string() };
+        let key = self.hot_user_key(field, client)?;
         let entry = self.map.get(&key)?;
         if entry.expires_at_ms.map(|e| e <= at_ms).unwrap_or(false) {
             return None;
@@ -1298,7 +1376,18 @@ impl StateStore {
         queue: bool,
         track: bool,
     ) -> bool {
-        let key_arc = Arc::new(key);
+        self.apply_local_arc(Arc::new(key), value, version, expires_at_ms, queue, track)
+    }
+
+    fn apply_local_arc(
+        &self,
+        key_arc: Arc<StateKey>,
+        value: StateValue,
+        version: Version,
+        expires_at_ms: Option<u64>,
+        queue: bool,
+        track: bool,
+    ) -> bool {
         let stored = StoredValue {
             value: Arc::new(value),
             version: Arc::new(version),
@@ -1317,6 +1406,7 @@ impl StateStore {
                 }
                 Entry::Vacant(e) => {
                     e.insert(stored.clone());
+                    self.index_user_key(&key_arc);
                     true
                 }
             }
@@ -1468,6 +1558,7 @@ impl StateStore {
 
     fn remove_key_indexes(&self, key: &StateKey) {
         if let StateKey::UserField { client, field } = key {
+            self.remove_user_key_index(client, field);
             if let Some(ap) = client.strip_prefix("ap:") {
                 if field.starts_with("profile:") {
                     let old = self
