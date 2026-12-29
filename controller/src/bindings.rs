@@ -641,6 +641,10 @@ fn controller_keyed_uci_layer_is_wired() {
             "UCI option for the patched hostapd not written");
     assert!(src.contains("delete wireless.%s.wifictl_controller_keyed"),
             "legacy pre-rename UCI option must be removed when applying the wavetail option");
+    let br100_early = src.find("ip link show br100").expect("early br100 ensure");
+    let wifi_reconf = src.rfind("uci commit wireless && wifi reconf").expect("wifi reconf");
+    assert!(br100_early < wifi_reconf,
+            "br100 must exist before wifi reconf so hostapd's 802.11r RRB socket on ft_iface=br100 can open");
     assert!(src.contains("wavetail_keyed_bssids"),
             "mt76 keyed BSSID module param not written");
     assert!(src.contains("keyed ⊆ raw"), "keyed BSSes must ride the raw split-MAC path");

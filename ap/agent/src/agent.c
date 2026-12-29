@@ -4988,6 +4988,11 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *device = json_get_string(pf, "device");
 		if (device && safe_ifaces(device)) apply_radio_opts(device, pf);
 	}
+	/* hostapd opens its 802.11r RRB socket on ft_iface (br100) during
+	 * wifi reconf; create the client bridge before reconf, then
+	 * tunnel-setup multi reconciles its tunnel/VLAN ports below. */
+	(void)system("ip link show br100 >/dev/null 2>&1 || "
+		     "{ ip link add br100 type bridge && ip link set br100 up; }");
 	if (system("uci commit wireless && wifi reconf") != 0) {
 		fprintf(stderr, "multi wifi reload failed\n");
 		return -1;
