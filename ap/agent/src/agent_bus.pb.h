@@ -36,6 +36,8 @@ typedef struct _wifictl_Push {
     uint64_t id;
     char path[256];
     pb_bytes_array_t *body;
+    /* 0 = legacy JSON body, 1 = typed protobuf payload. */
+    uint32_t body_format;
 } wifictl_Push;
 
 typedef struct _wifictl_BusPing {
@@ -149,6 +151,224 @@ typedef struct _wifictl_AuthResponse {
     wifictl_AuthResponse_frame_t frame;
 } wifictl_AuthResponse;
 
+/* Remaining fixed agent API payloads (body_format = 1). */
+typedef struct _wifictl_PmksaGetRequest {
+    char mac[18];
+    char iface[32];
+} wifictl_PmksaGetRequest;
+
+typedef PB_BYTES_ARRAY_T(32) wifictl_PmksaInfo_pmk_t;
+typedef PB_BYTES_ARRAY_T(16) wifictl_PmksaInfo_pmkid_t;
+typedef struct _wifictl_PmksaInfo {
+    char iface[32];
+    char mac[18];
+    wifictl_PmksaInfo_pmk_t pmk;
+    wifictl_PmksaInfo_pmkid_t pmkid;
+    uint32_t akmp;
+    uint32_t expires_s;
+} wifictl_PmksaInfo;
+
+typedef struct _wifictl_PmksaGetResponse {
+    bool ok;
+    bool found;
+    bool has_pmksa;
+    wifictl_PmksaInfo pmksa;
+} wifictl_PmksaGetResponse;
+
+typedef PB_BYTES_ARRAY_T(16) wifictl_TkReport_tk_t;
+typedef struct _wifictl_TkReport {
+    char mac[18];
+    char iface[32];
+    wifictl_TkReport_tk_t tk;
+    char suite[8];
+    char aa[18];
+    bool ft;
+} wifictl_TkReport;
+
+typedef PB_BYTES_ARRAY_T(32) wifictl_XxkeyReport_xxkey_t;
+typedef struct _wifictl_XxkeyReport {
+    char mac[18];
+    char iface[32];
+    wifictl_XxkeyReport_xxkey_t xxkey;
+} wifictl_XxkeyReport;
+
+typedef struct _wifictl_DisconnectReport {
+    char mac[18];
+    char iface[32];
+    uint32_t reason;
+} wifictl_DisconnectReport;
+
+typedef struct _wifictl_BfdReport {
+    char peer[64];
+    bool up;
+} wifictl_BfdReport;
+
+typedef struct _wifictl_BeaconObs {
+    char bssid[18];
+    uint32_t rcpi;
+    uint32_t rsni;
+} wifictl_BeaconObs;
+
+typedef struct _wifictl_BeaconReport {
+    char iface[32];
+    char client[18];
+    pb_size_t reports_count;
+    wifictl_BeaconObs reports[32];
+} wifictl_BeaconReport;
+
+typedef PB_BYTES_ARRAY_T(2048) wifictl_FingerprintEvent_frame_t;
+typedef struct _wifictl_FingerprintEvent {
+    char type[16];
+    uint32_t vlan;
+    bool has_observed_mono_ms;
+    uint64_t observed_mono_ms;
+    wifictl_FingerprintEvent_frame_t frame;
+} wifictl_FingerprintEvent;
+
+typedef struct _wifictl_FingerprintReport {
+    pb_size_t events_count;
+    wifictl_FingerprintEvent events[16];
+} wifictl_FingerprintReport;
+
+typedef struct _wifictl_KeyedBssEntry {
+    char ifname[32];
+    char mac[18];
+} wifictl_KeyedBssEntry;
+
+typedef struct _wifictl_KeyedBssList {
+    pb_size_t entries_count;
+    wifictl_KeyedBssEntry entries[64];
+} wifictl_KeyedBssList;
+
+typedef struct _wifictl_BssList {
+    pb_size_t entries_count;
+    wifictl_KeyedBssEntry entries[64];
+} wifictl_BssList;
+
+typedef struct _wifictl_BssInventoryEntry {
+    char ifname[32];
+    char bssid[18];
+    char ssid[33];
+    uint32_t op_class;
+    uint32_t channel;
+} wifictl_BssInventoryEntry;
+
+typedef struct _wifictl_BssInventoryList {
+    pb_size_t entries_count;
+    wifictl_BssInventoryEntry entries[64];
+} wifictl_BssInventoryList;
+
+typedef struct _wifictl_AuthorizePush {
+    pb_size_t authorize_count;
+    wifictl_AuthorizeAction authorize[64];
+} wifictl_AuthorizePush;
+
+typedef struct _wifictl_ClientActionPush {
+    char mac[18];
+    char action[16];
+    uint64_t seq;
+} wifictl_ClientActionPush;
+
+typedef struct _wifictl_BlacklistPush {
+    char mac[18];
+    bool banned;
+} wifictl_BlacklistPush;
+
+typedef struct _wifictl_GenericResponse {
+    bool ok;
+    char ignored[32];
+    uint32_t count;
+    bool m1_sent;
+} wifictl_GenericResponse;
+
+typedef struct _wifictl_OpsLink {
+    char iface[32];
+    bool carrier;
+    uint32_t speed_mbps;
+    uint32_t mtu;
+} wifictl_OpsLink;
+
+typedef struct _wifictl_OpsProbe {
+    uint32_t vlan;
+    char probe[16];
+    bool ok;
+    bool has_latency_ms;
+    uint64_t latency_ms;
+    char detail[128];
+    char offered_ip[64];
+    pb_size_t dns_servers_count;
+    char dns_servers[8][64];
+    char resolved_ip[64];
+} wifictl_OpsProbe;
+
+typedef PB_BYTES_ARRAY_T(2048) wifictl_OpsReport_lldp_frame_t;
+typedef struct _wifictl_OpsReport {
+    wifictl_OpsReport_lldp_frame_t lldp_frame;
+    bool has_link;
+    wifictl_OpsLink link;
+    bool has_mtu_path;
+    uint32_t mtu_path;
+    bool has_mtu_expected;
+    uint32_t mtu_expected;
+    pb_size_t probes_count;
+    wifictl_OpsProbe probes[16];
+} wifictl_OpsReport;
+
+typedef struct _wifictl_ApInfoIface {
+    char iface[64];
+    char ssid[64];
+    char encryption[32];
+    char disabled[8];
+} wifictl_ApInfoIface;
+
+typedef struct _wifictl_ApInfoRadio {
+    char phy[16];
+    char driver[32];
+    char device[64];
+    char uci_section[32];
+    char band[8];
+    char channel_mhz[16];
+    char width_mhz[16];
+    pb_size_t ifaces_count;
+    wifictl_ApInfoIface ifaces[16];
+} wifictl_ApInfoRadio;
+
+typedef struct _wifictl_ApInfoReport {
+    char model[128];
+    char board[128];
+    char target[128];
+    char arch[32];
+    uint64_t mem_kb;
+    pb_size_t radios_count;
+    wifictl_ApInfoRadio radios[8];
+    bool floorplan_assigned;
+} wifictl_ApInfoReport;
+
+typedef struct _wifictl_StateSetRequest {
+    char client[128];
+    char field[64];
+    char value[262144];
+    uint64_t ttl_ms;
+} wifictl_StateSetRequest;
+
+typedef struct _wifictl_TransportRequest {
+    char mode[16];
+    char public_key[64];
+} wifictl_TransportRequest;
+
+typedef struct _wifictl_TransportResponse {
+    char endpoint[64];
+    char id[64];
+    char public_key[64];
+} wifictl_TransportResponse;
+
+typedef PB_BYTES_ARRAY_T(262144) wifictl_DesiredState_payload_t;
+/* Dynamic desired-state payload (JSON bytes carried inside the protobuf
+ frame; the AP/controller transport itself is raw delimited protobuf). */
+typedef struct _wifictl_DesiredState {
+    wifictl_DesiredState_payload_t payload;
+} wifictl_DesiredState;
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -158,7 +378,7 @@ extern "C" {
 #define wifictl_Hello_init_default               {"", 0}
 #define wifictl_Request_init_default             {0, "", "", NULL, 0}
 #define wifictl_Response_init_default            {0, "", NULL}
-#define wifictl_Push_init_default                {0, "", NULL}
+#define wifictl_Push_init_default                {0, "", NULL, 0}
 #define wifictl_BusPing_init_default             {0}
 #define wifictl_BusPong_init_default             {0}
 #define wifictl_AgentBusMessage_init_default     {0, {wifictl_Hello_init_default}}
@@ -173,10 +393,40 @@ extern "C" {
 #define wifictl_ClientResponse_init_default      {0, "", "", 0, 0}
 #define wifictl_BindingResponse_init_default     {0, 0, "", "", "", "", 0, ""}
 #define wifictl_AuthResponse_init_default        {0, {0, {0}}}
+#define wifictl_PmksaGetRequest_init_default     {"", ""}
+#define wifictl_PmksaInfo_init_default           {"", "", {0, {0}}, {0, {0}}, 0, 0}
+#define wifictl_PmksaGetResponse_init_default    {0, 0, false, wifictl_PmksaInfo_init_default}
+#define wifictl_TkReport_init_default            {"", "", {0, {0}}, "", "", 0}
+#define wifictl_XxkeyReport_init_default         {"", "", {0, {0}}}
+#define wifictl_DisconnectReport_init_default    {"", "", 0}
+#define wifictl_BfdReport_init_default           {"", 0}
+#define wifictl_BeaconObs_init_default           {"", 0, 0}
+#define wifictl_BeaconReport_init_default        {"", "", 0, {wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default, wifictl_BeaconObs_init_default}}
+#define wifictl_FingerprintEvent_init_default    {"", 0, false, 0, {0, {0}}}
+#define wifictl_FingerprintReport_init_default   {0, {wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default, wifictl_FingerprintEvent_init_default}}
+#define wifictl_KeyedBssEntry_init_default       {"", ""}
+#define wifictl_KeyedBssList_init_default        {0, {wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default}}
+#define wifictl_BssList_init_default             {0, {wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default, wifictl_KeyedBssEntry_init_default}}
+#define wifictl_BssInventoryEntry_init_default   {"", "", "", 0, 0}
+#define wifictl_BssInventoryList_init_default    {0, {wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default, wifictl_BssInventoryEntry_init_default}}
+#define wifictl_AuthorizePush_init_default       {0, {wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default, wifictl_AuthorizeAction_init_default}}
+#define wifictl_ClientActionPush_init_default    {"", "", 0}
+#define wifictl_BlacklistPush_init_default       {"", 0}
+#define wifictl_GenericResponse_init_default     {0, "", 0, 0}
+#define wifictl_OpsLink_init_default             {"", 0, 0, 0}
+#define wifictl_OpsProbe_init_default            {0, "", 0, false, 0, "", "", 0, {"", "", "", "", "", "", "", ""}, ""}
+#define wifictl_OpsReport_init_default           {{0, {0}}, false, wifictl_OpsLink_init_default, false, 0, false, 0, 0, {wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default, wifictl_OpsProbe_init_default}}
+#define wifictl_ApInfoIface_init_default         {"", "", "", ""}
+#define wifictl_ApInfoRadio_init_default         {"", "", "", "", "", "", "", 0, {wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default, wifictl_ApInfoIface_init_default}}
+#define wifictl_ApInfoReport_init_default        {"", "", "", "", 0, 0, {wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default, wifictl_ApInfoRadio_init_default}, 0}
+#define wifictl_StateSetRequest_init_default     {"", "", "", 0}
+#define wifictl_TransportRequest_init_default    {"", ""}
+#define wifictl_TransportResponse_init_default   {"", "", ""}
+#define wifictl_DesiredState_init_default        {{0, {0}}}
 #define wifictl_Hello_init_zero                  {"", 0}
 #define wifictl_Request_init_zero                {0, "", "", NULL, 0}
 #define wifictl_Response_init_zero               {0, "", NULL}
-#define wifictl_Push_init_zero                   {0, "", NULL}
+#define wifictl_Push_init_zero                   {0, "", NULL, 0}
 #define wifictl_BusPing_init_zero                {0}
 #define wifictl_BusPong_init_zero                {0}
 #define wifictl_AgentBusMessage_init_zero        {0, {wifictl_Hello_init_zero}}
@@ -191,6 +441,36 @@ extern "C" {
 #define wifictl_ClientResponse_init_zero         {0, "", "", 0, 0}
 #define wifictl_BindingResponse_init_zero        {0, 0, "", "", "", "", 0, ""}
 #define wifictl_AuthResponse_init_zero           {0, {0, {0}}}
+#define wifictl_PmksaGetRequest_init_zero        {"", ""}
+#define wifictl_PmksaInfo_init_zero              {"", "", {0, {0}}, {0, {0}}, 0, 0}
+#define wifictl_PmksaGetResponse_init_zero       {0, 0, false, wifictl_PmksaInfo_init_zero}
+#define wifictl_TkReport_init_zero               {"", "", {0, {0}}, "", "", 0}
+#define wifictl_XxkeyReport_init_zero            {"", "", {0, {0}}}
+#define wifictl_DisconnectReport_init_zero       {"", "", 0}
+#define wifictl_BfdReport_init_zero              {"", 0}
+#define wifictl_BeaconObs_init_zero              {"", 0, 0}
+#define wifictl_BeaconReport_init_zero           {"", "", 0, {wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero, wifictl_BeaconObs_init_zero}}
+#define wifictl_FingerprintEvent_init_zero       {"", 0, false, 0, {0, {0}}}
+#define wifictl_FingerprintReport_init_zero      {0, {wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero, wifictl_FingerprintEvent_init_zero}}
+#define wifictl_KeyedBssEntry_init_zero          {"", ""}
+#define wifictl_KeyedBssList_init_zero           {0, {wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero}}
+#define wifictl_BssList_init_zero                {0, {wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero, wifictl_KeyedBssEntry_init_zero}}
+#define wifictl_BssInventoryEntry_init_zero      {"", "", "", 0, 0}
+#define wifictl_BssInventoryList_init_zero       {0, {wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero, wifictl_BssInventoryEntry_init_zero}}
+#define wifictl_AuthorizePush_init_zero          {0, {wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero, wifictl_AuthorizeAction_init_zero}}
+#define wifictl_ClientActionPush_init_zero       {"", "", 0}
+#define wifictl_BlacklistPush_init_zero          {"", 0}
+#define wifictl_GenericResponse_init_zero        {0, "", 0, 0}
+#define wifictl_OpsLink_init_zero                {"", 0, 0, 0}
+#define wifictl_OpsProbe_init_zero               {0, "", 0, false, 0, "", "", 0, {"", "", "", "", "", "", "", ""}, ""}
+#define wifictl_OpsReport_init_zero              {{0, {0}}, false, wifictl_OpsLink_init_zero, false, 0, false, 0, 0, {wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero, wifictl_OpsProbe_init_zero}}
+#define wifictl_ApInfoIface_init_zero            {"", "", "", ""}
+#define wifictl_ApInfoRadio_init_zero            {"", "", "", "", "", "", "", 0, {wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero, wifictl_ApInfoIface_init_zero}}
+#define wifictl_ApInfoReport_init_zero           {"", "", "", "", 0, 0, {wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero, wifictl_ApInfoRadio_init_zero}, 0}
+#define wifictl_StateSetRequest_init_zero        {"", "", "", 0}
+#define wifictl_TransportRequest_init_zero       {"", ""}
+#define wifictl_TransportResponse_init_zero      {"", "", ""}
+#define wifictl_DesiredState_init_zero           {{0, {0}}}
 
 /* Field tags (for use in manual encoding/decoding) */
 #define wifictl_Hello_ap_tag                     1
@@ -206,6 +486,7 @@ extern "C" {
 #define wifictl_Push_id_tag                      1
 #define wifictl_Push_path_tag                    2
 #define wifictl_Push_body_tag                    3
+#define wifictl_Push_body_format_tag             4
 #define wifictl_AgentBusMessage_hello_tag        1
 #define wifictl_AgentBusMessage_request_tag      2
 #define wifictl_AgentBusMessage_response_tag     3
@@ -262,6 +543,108 @@ extern "C" {
 #define wifictl_BindingResponse_upstream_tag     8
 #define wifictl_AuthResponse_ok_tag              1
 #define wifictl_AuthResponse_frame_tag           2
+#define wifictl_PmksaGetRequest_mac_tag          1
+#define wifictl_PmksaGetRequest_iface_tag        2
+#define wifictl_PmksaInfo_iface_tag              1
+#define wifictl_PmksaInfo_mac_tag                2
+#define wifictl_PmksaInfo_pmk_tag                3
+#define wifictl_PmksaInfo_pmkid_tag              4
+#define wifictl_PmksaInfo_akmp_tag               5
+#define wifictl_PmksaInfo_expires_s_tag          6
+#define wifictl_PmksaGetResponse_ok_tag          1
+#define wifictl_PmksaGetResponse_found_tag       2
+#define wifictl_PmksaGetResponse_pmksa_tag       3
+#define wifictl_TkReport_mac_tag                 1
+#define wifictl_TkReport_iface_tag               2
+#define wifictl_TkReport_tk_tag                  3
+#define wifictl_TkReport_suite_tag               4
+#define wifictl_TkReport_aa_tag                  5
+#define wifictl_TkReport_ft_tag                  6
+#define wifictl_XxkeyReport_mac_tag              1
+#define wifictl_XxkeyReport_iface_tag            2
+#define wifictl_XxkeyReport_xxkey_tag            3
+#define wifictl_DisconnectReport_mac_tag         1
+#define wifictl_DisconnectReport_iface_tag       2
+#define wifictl_DisconnectReport_reason_tag      3
+#define wifictl_BfdReport_peer_tag               1
+#define wifictl_BfdReport_up_tag                 2
+#define wifictl_BeaconObs_bssid_tag              1
+#define wifictl_BeaconObs_rcpi_tag               2
+#define wifictl_BeaconObs_rsni_tag               3
+#define wifictl_BeaconReport_iface_tag           1
+#define wifictl_BeaconReport_client_tag          2
+#define wifictl_BeaconReport_reports_tag         3
+#define wifictl_FingerprintEvent_type_tag        1
+#define wifictl_FingerprintEvent_vlan_tag        2
+#define wifictl_FingerprintEvent_observed_mono_ms_tag 3
+#define wifictl_FingerprintEvent_frame_tag       4
+#define wifictl_FingerprintReport_events_tag     1
+#define wifictl_KeyedBssEntry_ifname_tag         1
+#define wifictl_KeyedBssEntry_mac_tag            2
+#define wifictl_KeyedBssList_entries_tag         1
+#define wifictl_BssList_entries_tag              1
+#define wifictl_BssInventoryEntry_ifname_tag     1
+#define wifictl_BssInventoryEntry_bssid_tag      2
+#define wifictl_BssInventoryEntry_ssid_tag       3
+#define wifictl_BssInventoryEntry_op_class_tag   4
+#define wifictl_BssInventoryEntry_channel_tag    5
+#define wifictl_BssInventoryList_entries_tag     1
+#define wifictl_AuthorizePush_authorize_tag      1
+#define wifictl_ClientActionPush_mac_tag         1
+#define wifictl_ClientActionPush_action_tag      2
+#define wifictl_ClientActionPush_seq_tag         3
+#define wifictl_BlacklistPush_mac_tag            1
+#define wifictl_BlacklistPush_banned_tag         2
+#define wifictl_GenericResponse_ok_tag           1
+#define wifictl_GenericResponse_ignored_tag      2
+#define wifictl_GenericResponse_count_tag        3
+#define wifictl_GenericResponse_m1_sent_tag      4
+#define wifictl_OpsLink_iface_tag                1
+#define wifictl_OpsLink_carrier_tag              2
+#define wifictl_OpsLink_speed_mbps_tag           3
+#define wifictl_OpsLink_mtu_tag                  4
+#define wifictl_OpsProbe_vlan_tag                1
+#define wifictl_OpsProbe_probe_tag               2
+#define wifictl_OpsProbe_ok_tag                  3
+#define wifictl_OpsProbe_latency_ms_tag          4
+#define wifictl_OpsProbe_detail_tag              5
+#define wifictl_OpsProbe_offered_ip_tag          6
+#define wifictl_OpsProbe_dns_servers_tag         7
+#define wifictl_OpsProbe_resolved_ip_tag         8
+#define wifictl_OpsReport_lldp_frame_tag         1
+#define wifictl_OpsReport_link_tag               2
+#define wifictl_OpsReport_mtu_path_tag           3
+#define wifictl_OpsReport_mtu_expected_tag       4
+#define wifictl_OpsReport_probes_tag             5
+#define wifictl_ApInfoIface_iface_tag            1
+#define wifictl_ApInfoIface_ssid_tag             2
+#define wifictl_ApInfoIface_encryption_tag       3
+#define wifictl_ApInfoIface_disabled_tag         4
+#define wifictl_ApInfoRadio_phy_tag              1
+#define wifictl_ApInfoRadio_driver_tag           2
+#define wifictl_ApInfoRadio_device_tag           3
+#define wifictl_ApInfoRadio_uci_section_tag      4
+#define wifictl_ApInfoRadio_band_tag             5
+#define wifictl_ApInfoRadio_channel_mhz_tag      6
+#define wifictl_ApInfoRadio_width_mhz_tag        7
+#define wifictl_ApInfoRadio_ifaces_tag           8
+#define wifictl_ApInfoReport_model_tag           1
+#define wifictl_ApInfoReport_board_tag           2
+#define wifictl_ApInfoReport_target_tag          3
+#define wifictl_ApInfoReport_arch_tag            4
+#define wifictl_ApInfoReport_mem_kb_tag          5
+#define wifictl_ApInfoReport_radios_tag          6
+#define wifictl_ApInfoReport_floorplan_assigned_tag 7
+#define wifictl_StateSetRequest_client_tag       1
+#define wifictl_StateSetRequest_field_tag        2
+#define wifictl_StateSetRequest_value_tag        3
+#define wifictl_StateSetRequest_ttl_ms_tag       4
+#define wifictl_TransportRequest_mode_tag        1
+#define wifictl_TransportRequest_public_key_tag  2
+#define wifictl_TransportResponse_endpoint_tag   1
+#define wifictl_TransportResponse_id_tag         2
+#define wifictl_TransportResponse_public_key_tag 3
+#define wifictl_DesiredState_payload_tag         1
 
 /* Struct field encoding specification for nanopb */
 #define wifictl_Hello_FIELDLIST(X, a) \
@@ -289,7 +672,8 @@ X(a, POINTER,  SINGULAR, BYTES,    body,              3)
 #define wifictl_Push_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT64,   id,                1) \
 X(a, STATIC,   SINGULAR, STRING,   path,              2) \
-X(a, POINTER,  SINGULAR, BYTES,    body,              3)
+X(a, POINTER,  SINGULAR, BYTES,    body,              3) \
+X(a, STATIC,   SINGULAR, UINT32,   body_format,       4)
 #define wifictl_Push_CALLBACK NULL
 #define wifictl_Push_DEFAULT NULL
 
@@ -414,6 +798,239 @@ X(a, STATIC,   SINGULAR, BYTES,    frame,             2)
 #define wifictl_AuthResponse_CALLBACK NULL
 #define wifictl_AuthResponse_DEFAULT NULL
 
+#define wifictl_PmksaGetRequest_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             2)
+#define wifictl_PmksaGetRequest_CALLBACK NULL
+#define wifictl_PmksaGetRequest_DEFAULT NULL
+
+#define wifictl_PmksaInfo_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             1) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               2) \
+X(a, STATIC,   SINGULAR, BYTES,    pmk,               3) \
+X(a, STATIC,   SINGULAR, BYTES,    pmkid,             4) \
+X(a, STATIC,   SINGULAR, UINT32,   akmp,              5) \
+X(a, STATIC,   SINGULAR, UINT32,   expires_s,         6)
+#define wifictl_PmksaInfo_CALLBACK NULL
+#define wifictl_PmksaInfo_DEFAULT NULL
+
+#define wifictl_PmksaGetResponse_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BOOL,     ok,                1) \
+X(a, STATIC,   SINGULAR, BOOL,     found,             2) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  pmksa,             3)
+#define wifictl_PmksaGetResponse_CALLBACK NULL
+#define wifictl_PmksaGetResponse_DEFAULT NULL
+#define wifictl_PmksaGetResponse_pmksa_MSGTYPE wifictl_PmksaInfo
+
+#define wifictl_TkReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             2) \
+X(a, STATIC,   SINGULAR, BYTES,    tk,                3) \
+X(a, STATIC,   SINGULAR, STRING,   suite,             4) \
+X(a, STATIC,   SINGULAR, STRING,   aa,                5) \
+X(a, STATIC,   SINGULAR, BOOL,     ft,                6)
+#define wifictl_TkReport_CALLBACK NULL
+#define wifictl_TkReport_DEFAULT NULL
+
+#define wifictl_XxkeyReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             2) \
+X(a, STATIC,   SINGULAR, BYTES,    xxkey,             3)
+#define wifictl_XxkeyReport_CALLBACK NULL
+#define wifictl_XxkeyReport_DEFAULT NULL
+
+#define wifictl_DisconnectReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             2) \
+X(a, STATIC,   SINGULAR, UINT32,   reason,            3)
+#define wifictl_DisconnectReport_CALLBACK NULL
+#define wifictl_DisconnectReport_DEFAULT NULL
+
+#define wifictl_BfdReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   peer,              1) \
+X(a, STATIC,   SINGULAR, BOOL,     up,                2)
+#define wifictl_BfdReport_CALLBACK NULL
+#define wifictl_BfdReport_DEFAULT NULL
+
+#define wifictl_BeaconObs_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   bssid,             1) \
+X(a, STATIC,   SINGULAR, UINT32,   rcpi,              2) \
+X(a, STATIC,   SINGULAR, UINT32,   rsni,              3)
+#define wifictl_BeaconObs_CALLBACK NULL
+#define wifictl_BeaconObs_DEFAULT NULL
+
+#define wifictl_BeaconReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             1) \
+X(a, STATIC,   SINGULAR, STRING,   client,            2) \
+X(a, STATIC,   REPEATED, MESSAGE,  reports,           3)
+#define wifictl_BeaconReport_CALLBACK NULL
+#define wifictl_BeaconReport_DEFAULT NULL
+#define wifictl_BeaconReport_reports_MSGTYPE wifictl_BeaconObs
+
+#define wifictl_FingerprintEvent_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   type,              1) \
+X(a, STATIC,   SINGULAR, UINT32,   vlan,              2) \
+X(a, STATIC,   OPTIONAL, UINT64,   observed_mono_ms,   3) \
+X(a, STATIC,   SINGULAR, BYTES,    frame,             4)
+#define wifictl_FingerprintEvent_CALLBACK NULL
+#define wifictl_FingerprintEvent_DEFAULT NULL
+
+#define wifictl_FingerprintReport_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  events,            1)
+#define wifictl_FingerprintReport_CALLBACK NULL
+#define wifictl_FingerprintReport_DEFAULT NULL
+#define wifictl_FingerprintReport_events_MSGTYPE wifictl_FingerprintEvent
+
+#define wifictl_KeyedBssEntry_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   ifname,            1) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               2)
+#define wifictl_KeyedBssEntry_CALLBACK NULL
+#define wifictl_KeyedBssEntry_DEFAULT NULL
+
+#define wifictl_KeyedBssList_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  entries,           1)
+#define wifictl_KeyedBssList_CALLBACK NULL
+#define wifictl_KeyedBssList_DEFAULT NULL
+#define wifictl_KeyedBssList_entries_MSGTYPE wifictl_KeyedBssEntry
+
+#define wifictl_BssList_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  entries,           1)
+#define wifictl_BssList_CALLBACK NULL
+#define wifictl_BssList_DEFAULT NULL
+#define wifictl_BssList_entries_MSGTYPE wifictl_KeyedBssEntry
+
+#define wifictl_BssInventoryEntry_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   ifname,            1) \
+X(a, STATIC,   SINGULAR, STRING,   bssid,             2) \
+X(a, STATIC,   SINGULAR, STRING,   ssid,              3) \
+X(a, STATIC,   SINGULAR, UINT32,   op_class,          4) \
+X(a, STATIC,   SINGULAR, UINT32,   channel,           5)
+#define wifictl_BssInventoryEntry_CALLBACK NULL
+#define wifictl_BssInventoryEntry_DEFAULT NULL
+
+#define wifictl_BssInventoryList_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  entries,           1)
+#define wifictl_BssInventoryList_CALLBACK NULL
+#define wifictl_BssInventoryList_DEFAULT NULL
+#define wifictl_BssInventoryList_entries_MSGTYPE wifictl_BssInventoryEntry
+
+#define wifictl_AuthorizePush_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  authorize,         1)
+#define wifictl_AuthorizePush_CALLBACK NULL
+#define wifictl_AuthorizePush_DEFAULT NULL
+#define wifictl_AuthorizePush_authorize_MSGTYPE wifictl_AuthorizeAction
+
+#define wifictl_ClientActionPush_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, STRING,   action,            2) \
+X(a, STATIC,   SINGULAR, UINT64,   seq,               3)
+#define wifictl_ClientActionPush_CALLBACK NULL
+#define wifictl_ClientActionPush_DEFAULT NULL
+
+#define wifictl_BlacklistPush_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mac,               1) \
+X(a, STATIC,   SINGULAR, BOOL,     banned,            2)
+#define wifictl_BlacklistPush_CALLBACK NULL
+#define wifictl_BlacklistPush_DEFAULT NULL
+
+#define wifictl_GenericResponse_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BOOL,     ok,                1) \
+X(a, STATIC,   SINGULAR, STRING,   ignored,           2) \
+X(a, STATIC,   SINGULAR, UINT32,   count,             3) \
+X(a, STATIC,   SINGULAR, BOOL,     m1_sent,           4)
+#define wifictl_GenericResponse_CALLBACK NULL
+#define wifictl_GenericResponse_DEFAULT NULL
+
+#define wifictl_OpsLink_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             1) \
+X(a, STATIC,   SINGULAR, BOOL,     carrier,           2) \
+X(a, STATIC,   SINGULAR, UINT32,   speed_mbps,        3) \
+X(a, STATIC,   SINGULAR, UINT32,   mtu,               4)
+#define wifictl_OpsLink_CALLBACK NULL
+#define wifictl_OpsLink_DEFAULT NULL
+
+#define wifictl_OpsProbe_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   vlan,              1) \
+X(a, STATIC,   SINGULAR, STRING,   probe,             2) \
+X(a, STATIC,   SINGULAR, BOOL,     ok,                3) \
+X(a, STATIC,   OPTIONAL, UINT64,   latency_ms,        4) \
+X(a, STATIC,   SINGULAR, STRING,   detail,            5) \
+X(a, STATIC,   SINGULAR, STRING,   offered_ip,        6) \
+X(a, STATIC,   REPEATED, STRING,   dns_servers,       7) \
+X(a, STATIC,   SINGULAR, STRING,   resolved_ip,       8)
+#define wifictl_OpsProbe_CALLBACK NULL
+#define wifictl_OpsProbe_DEFAULT NULL
+
+#define wifictl_OpsReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BYTES,    lldp_frame,        1) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  link,              2) \
+X(a, STATIC,   OPTIONAL, UINT32,   mtu_path,          3) \
+X(a, STATIC,   OPTIONAL, UINT32,   mtu_expected,      4) \
+X(a, STATIC,   REPEATED, MESSAGE,  probes,            5)
+#define wifictl_OpsReport_CALLBACK NULL
+#define wifictl_OpsReport_DEFAULT NULL
+#define wifictl_OpsReport_link_MSGTYPE wifictl_OpsLink
+#define wifictl_OpsReport_probes_MSGTYPE wifictl_OpsProbe
+
+#define wifictl_ApInfoIface_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   iface,             1) \
+X(a, STATIC,   SINGULAR, STRING,   ssid,              2) \
+X(a, STATIC,   SINGULAR, STRING,   encryption,        3) \
+X(a, STATIC,   SINGULAR, STRING,   disabled,          4)
+#define wifictl_ApInfoIface_CALLBACK NULL
+#define wifictl_ApInfoIface_DEFAULT NULL
+
+#define wifictl_ApInfoRadio_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   phy,               1) \
+X(a, STATIC,   SINGULAR, STRING,   driver,            2) \
+X(a, STATIC,   SINGULAR, STRING,   device,            3) \
+X(a, STATIC,   SINGULAR, STRING,   uci_section,       4) \
+X(a, STATIC,   SINGULAR, STRING,   band,              5) \
+X(a, STATIC,   SINGULAR, STRING,   channel_mhz,       6) \
+X(a, STATIC,   SINGULAR, STRING,   width_mhz,         7) \
+X(a, STATIC,   REPEATED, MESSAGE,  ifaces,            8)
+#define wifictl_ApInfoRadio_CALLBACK NULL
+#define wifictl_ApInfoRadio_DEFAULT NULL
+#define wifictl_ApInfoRadio_ifaces_MSGTYPE wifictl_ApInfoIface
+
+#define wifictl_ApInfoReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   model,             1) \
+X(a, STATIC,   SINGULAR, STRING,   board,             2) \
+X(a, STATIC,   SINGULAR, STRING,   target,            3) \
+X(a, STATIC,   SINGULAR, STRING,   arch,              4) \
+X(a, STATIC,   SINGULAR, UINT64,   mem_kb,            5) \
+X(a, STATIC,   REPEATED, MESSAGE,  radios,            6) \
+X(a, STATIC,   SINGULAR, BOOL,     floorplan_assigned,   7)
+#define wifictl_ApInfoReport_CALLBACK NULL
+#define wifictl_ApInfoReport_DEFAULT NULL
+#define wifictl_ApInfoReport_radios_MSGTYPE wifictl_ApInfoRadio
+
+#define wifictl_StateSetRequest_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   client,            1) \
+X(a, STATIC,   SINGULAR, STRING,   field,             2) \
+X(a, STATIC,   SINGULAR, STRING,   value,             3) \
+X(a, STATIC,   SINGULAR, UINT64,   ttl_ms,            4)
+#define wifictl_StateSetRequest_CALLBACK NULL
+#define wifictl_StateSetRequest_DEFAULT NULL
+
+#define wifictl_TransportRequest_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   mode,              1) \
+X(a, STATIC,   SINGULAR, STRING,   public_key,        2)
+#define wifictl_TransportRequest_CALLBACK NULL
+#define wifictl_TransportRequest_DEFAULT NULL
+
+#define wifictl_TransportResponse_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   endpoint,          1) \
+X(a, STATIC,   SINGULAR, STRING,   id,                2) \
+X(a, STATIC,   SINGULAR, STRING,   public_key,        3)
+#define wifictl_TransportResponse_CALLBACK NULL
+#define wifictl_TransportResponse_DEFAULT NULL
+
+#define wifictl_DesiredState_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BYTES,    payload,           1)
+#define wifictl_DesiredState_CALLBACK NULL
+#define wifictl_DesiredState_DEFAULT NULL
+
 extern const pb_msgdesc_t wifictl_Hello_msg;
 extern const pb_msgdesc_t wifictl_Request_msg;
 extern const pb_msgdesc_t wifictl_Response_msg;
@@ -432,6 +1049,36 @@ extern const pb_msgdesc_t wifictl_EapResponse_msg;
 extern const pb_msgdesc_t wifictl_ClientResponse_msg;
 extern const pb_msgdesc_t wifictl_BindingResponse_msg;
 extern const pb_msgdesc_t wifictl_AuthResponse_msg;
+extern const pb_msgdesc_t wifictl_PmksaGetRequest_msg;
+extern const pb_msgdesc_t wifictl_PmksaInfo_msg;
+extern const pb_msgdesc_t wifictl_PmksaGetResponse_msg;
+extern const pb_msgdesc_t wifictl_TkReport_msg;
+extern const pb_msgdesc_t wifictl_XxkeyReport_msg;
+extern const pb_msgdesc_t wifictl_DisconnectReport_msg;
+extern const pb_msgdesc_t wifictl_BfdReport_msg;
+extern const pb_msgdesc_t wifictl_BeaconObs_msg;
+extern const pb_msgdesc_t wifictl_BeaconReport_msg;
+extern const pb_msgdesc_t wifictl_FingerprintEvent_msg;
+extern const pb_msgdesc_t wifictl_FingerprintReport_msg;
+extern const pb_msgdesc_t wifictl_KeyedBssEntry_msg;
+extern const pb_msgdesc_t wifictl_KeyedBssList_msg;
+extern const pb_msgdesc_t wifictl_BssList_msg;
+extern const pb_msgdesc_t wifictl_BssInventoryEntry_msg;
+extern const pb_msgdesc_t wifictl_BssInventoryList_msg;
+extern const pb_msgdesc_t wifictl_AuthorizePush_msg;
+extern const pb_msgdesc_t wifictl_ClientActionPush_msg;
+extern const pb_msgdesc_t wifictl_BlacklistPush_msg;
+extern const pb_msgdesc_t wifictl_GenericResponse_msg;
+extern const pb_msgdesc_t wifictl_OpsLink_msg;
+extern const pb_msgdesc_t wifictl_OpsProbe_msg;
+extern const pb_msgdesc_t wifictl_OpsReport_msg;
+extern const pb_msgdesc_t wifictl_ApInfoIface_msg;
+extern const pb_msgdesc_t wifictl_ApInfoRadio_msg;
+extern const pb_msgdesc_t wifictl_ApInfoReport_msg;
+extern const pb_msgdesc_t wifictl_StateSetRequest_msg;
+extern const pb_msgdesc_t wifictl_TransportRequest_msg;
+extern const pb_msgdesc_t wifictl_TransportResponse_msg;
+extern const pb_msgdesc_t wifictl_DesiredState_msg;
 
 /* Defines for backwards compatibility with code written before nanopb-0.4.0 */
 #define wifictl_Hello_fields &wifictl_Hello_msg
@@ -452,27 +1099,87 @@ extern const pb_msgdesc_t wifictl_AuthResponse_msg;
 #define wifictl_ClientResponse_fields &wifictl_ClientResponse_msg
 #define wifictl_BindingResponse_fields &wifictl_BindingResponse_msg
 #define wifictl_AuthResponse_fields &wifictl_AuthResponse_msg
+#define wifictl_PmksaGetRequest_fields &wifictl_PmksaGetRequest_msg
+#define wifictl_PmksaInfo_fields &wifictl_PmksaInfo_msg
+#define wifictl_PmksaGetResponse_fields &wifictl_PmksaGetResponse_msg
+#define wifictl_TkReport_fields &wifictl_TkReport_msg
+#define wifictl_XxkeyReport_fields &wifictl_XxkeyReport_msg
+#define wifictl_DisconnectReport_fields &wifictl_DisconnectReport_msg
+#define wifictl_BfdReport_fields &wifictl_BfdReport_msg
+#define wifictl_BeaconObs_fields &wifictl_BeaconObs_msg
+#define wifictl_BeaconReport_fields &wifictl_BeaconReport_msg
+#define wifictl_FingerprintEvent_fields &wifictl_FingerprintEvent_msg
+#define wifictl_FingerprintReport_fields &wifictl_FingerprintReport_msg
+#define wifictl_KeyedBssEntry_fields &wifictl_KeyedBssEntry_msg
+#define wifictl_KeyedBssList_fields &wifictl_KeyedBssList_msg
+#define wifictl_BssList_fields &wifictl_BssList_msg
+#define wifictl_BssInventoryEntry_fields &wifictl_BssInventoryEntry_msg
+#define wifictl_BssInventoryList_fields &wifictl_BssInventoryList_msg
+#define wifictl_AuthorizePush_fields &wifictl_AuthorizePush_msg
+#define wifictl_ClientActionPush_fields &wifictl_ClientActionPush_msg
+#define wifictl_BlacklistPush_fields &wifictl_BlacklistPush_msg
+#define wifictl_GenericResponse_fields &wifictl_GenericResponse_msg
+#define wifictl_OpsLink_fields &wifictl_OpsLink_msg
+#define wifictl_OpsProbe_fields &wifictl_OpsProbe_msg
+#define wifictl_OpsReport_fields &wifictl_OpsReport_msg
+#define wifictl_ApInfoIface_fields &wifictl_ApInfoIface_msg
+#define wifictl_ApInfoRadio_fields &wifictl_ApInfoRadio_msg
+#define wifictl_ApInfoReport_fields &wifictl_ApInfoReport_msg
+#define wifictl_StateSetRequest_fields &wifictl_StateSetRequest_msg
+#define wifictl_TransportRequest_fields &wifictl_TransportRequest_msg
+#define wifictl_TransportResponse_fields &wifictl_TransportResponse_msg
+#define wifictl_DesiredState_fields &wifictl_DesiredState_msg
 
 /* Maximum encoded size of messages (where known) */
 /* wifictl_Request_size depends on runtime parameters */
 /* wifictl_Response_size depends on runtime parameters */
 /* wifictl_Push_size depends on runtime parameters */
 /* wifictl_AgentBusMessage_size depends on runtime parameters */
-#define WIFICTL_AGENT_BUS_PB_H_MAX_SIZE          wifictl_EapResponse_size
+#define WIFICTL_AGENT_BUS_PB_H_MAX_SIZE          wifictl_StateSetRequest_size
+#define wifictl_ApInfoIface_size                 172
+#define wifictl_ApInfoRadio_size                 2991
+#define wifictl_ApInfoReport_size                24388
 #define wifictl_AuthReport_size                  551
 #define wifictl_AuthResponse_size                517
 #define wifictl_AuthorizeAction_size             36
+#define wifictl_AuthorizePush_size               2432
+#define wifictl_BeaconObs_size                   31
+#define wifictl_BeaconReport_size                1108
+#define wifictl_BfdReport_size                   67
 #define wifictl_BindingReport_size               177
 #define wifictl_BindingResponse_size             359
+#define wifictl_BlacklistPush_size               21
+#define wifictl_BssInventoryEntry_size           98
+#define wifictl_BssInventoryList_size            6400
+#define wifictl_BssList_size                     3456
 #define wifictl_BusPing_size                     0
 #define wifictl_BusPong_size                     0
+#define wifictl_ClientActionPush_size            47
 #define wifictl_ClientAssocReport_size           229
 #define wifictl_ClientResponse_size              99
+#define wifictl_DesiredState_size                262148
+#define wifictl_DisconnectReport_size            58
 #define wifictl_EapReport_size                   1044
 #define wifictl_EapResponse_size                 4122
 #define wifictl_EapolReport_size                 570
 #define wifictl_EapolResponse_size               371
+#define wifictl_FingerprintEvent_size            2085
+#define wifictl_FingerprintReport_size           33408
+#define wifictl_GenericResponse_size             43
 #define wifictl_Hello_size                       136
+#define wifictl_KeyedBssEntry_size               52
+#define wifictl_KeyedBssList_size                3456
+#define wifictl_OpsLink_size                     47
+#define wifictl_OpsProbe_size                    816
+#define wifictl_OpsReport_size                   15216
+#define wifictl_PmksaGetRequest_size             52
+#define wifictl_PmksaGetResponse_size            122
+#define wifictl_PmksaInfo_size                   116
+#define wifictl_StateSetRequest_size             262353
+#define wifictl_TkReport_size                    100
+#define wifictl_TransportRequest_size            82
+#define wifictl_TransportResponse_size           195
+#define wifictl_XxkeyReport_size                 86
 
 #ifdef __cplusplus
 } /* extern "C" */

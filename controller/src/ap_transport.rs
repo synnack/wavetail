@@ -137,6 +137,61 @@ pub(crate) fn exchange(store: &StateStore, cn: &str, body: &[u8], local: IpAddr)
     Ok((json!({"endpoint": local, "public_key": public.trim()}), changed))
 }
 
+/// Typed protobuf transport exchange used by the raw agent bus.
+pub(crate) fn exchange_pb(
+    store: &StateStore,
+    cn: &str,
+    req: &crate::agent_bus_pb::TransportRequest,
+    local: IpAddr,
+) -> Result<(crate::agent_bus_pb::TransportResponse, bool), String> {
+    let client = format!("ap:{cn}");
+    let fleet = store.get(&field(&client, "fleet"), now_ms()).ok_or("unknown AP")?;
+    let ipsec = fleet["ap_ipsec"] == true;
+    let wg = fleet["ap_wireguard"] == true;
+    if !crate::tunnel_state::safe_ipsec_name(cn) || ipsec == wg {
+        return Err("no enabled AP transport".into());
+    }
+    let endpoint = local.to_string();
+    if ipsec && req.mode == "ipsec" {
+        let id = controller_cert_cn()?;
+        return Ok((
+            crate::agent_bus_pb::TransportResponse {
+                endpoint,
+                id,
+                public_key: String::new(),
+            },
+            false,
+        ));
+    }
+    if !wg || req.mode != "wireguard" {
+        return Err("transport mismatch".into());
+    }
+    if !valid_key(&req.public_key) {
+        return Err("invalid public key".into());
+    }
+    let public = run("wg", &["pubkey"], Some(&private_key()?))?;
+    if public.trim() == req.public_key || !valid_key(public.trim()) {
+        return Err("invalid WG peer".into());
+    }
+    let k = field(&client, "wireguard_public_key");
+    let changed = store
+        .get(&k, now_ms())
+        .and_then(|v| v.as_str().map(String::from))
+        .as_deref()
+        != Some(req.public_key.as_str());
+    if changed {
+        store.set_local(k, json!(req.public_key), None);
+    }
+    Ok((
+        crate::agent_bus_pb::TransportResponse {
+            endpoint,
+            id: String::new(),
+            public_key: public.trim().to_string(),
+        },
+        changed,
+    ))
+}
+
 pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>, String> {
     let mut out = Vec::new();
     let mut endpoints = BTreeSet::new();

@@ -1140,8 +1140,12 @@ pub(crate) fn blacklist_client(
     store.set_local(key, value, None);
     invalidate_client_sessions(store, &mac, at_ms);
     mark_client_withdrawn(store, &mac, at_ms);
-    let push = serde_json::json!({"mac": mac, "banned": true}).to_string();
-    crate::agent_bus::push_to_agents(store, "/v1/agent/blacklist", push.as_bytes());
+    let msg = crate::agent_bus_pb::BlacklistPush { mac: mac.clone(), banned: true };
+    crate::agent_bus::push_pb_to_agents(
+        store,
+        "/v1/agent/blacklist",
+        prost::Message::encode_to_vec(&msg),
+    );
     Ok(BlacklistEntry {
         mac,
         reason,
@@ -1166,8 +1170,12 @@ pub(crate) fn unblacklist_client(store: &StateStore, mac: &str, at_ms: u64) -> R
         serde_json::Value::Null,
         None,
     );
-    let push = serde_json::json!({"mac": mac, "banned": false}).to_string();
-    crate::agent_bus::push_to_agents(store, "/v1/agent/blacklist", push.as_bytes());
+    let msg = crate::agent_bus_pb::BlacklistPush { mac: mac.clone(), banned: false };
+    crate::agent_bus::push_pb_to_agents(
+        store,
+        "/v1/agent/blacklist",
+        prost::Message::encode_to_vec(&msg),
+    );
     Ok(existed)
 }
 
@@ -1204,8 +1212,16 @@ pub(crate) fn queue_client_action(
         }),
         Some(at_ms.saturating_add(CLIENT_ACTION_TTL_MS)),
     );
-    let push = serde_json::json!({"mac": mac, "action": action, "seq": seq}).to_string();
-    crate::agent_bus::push_to_agents(store, "/v1/agent/client_action", push.as_bytes());
+    let msg = crate::agent_bus_pb::ClientActionPush {
+        mac: mac.clone(),
+        action: action.to_string(),
+        seq,
+    };
+    crate::agent_bus::push_pb_to_agents(
+        store,
+        "/v1/agent/client_action",
+        prost::Message::encode_to_vec(&msg),
+    );
     Ok(())
 }
 

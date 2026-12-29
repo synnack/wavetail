@@ -18,13 +18,19 @@
  */
 typedef void (*agent_bus_cb_t)(void *ctx, bool ok, const char *status,
 			       const char *body, size_t body_len);
-typedef bool (*agent_bus_push_cb_t)(const char *path, const char *body,
-				    size_t body_len);
+typedef bool (*agent_bus_push_cb_t)(const char *path, uint32_t body_format,
+				    const char *body, size_t body_len);
 
 void agent_bus_set_push_handler(agent_bus_push_cb_t cb);
 void agent_bus_init(int idx, const char *host, int port,
 		    const char *cert, const char *key, const char *ca,
 		    const char *ap_name);
+/* Initialize a bounded pool of persistent connections for one controller.
+ * Spreading requests over the pool prevents one lost TCP segment from
+ * head-of-line blocking unrelated EAP/auth traffic. */
+void agent_bus_init_pool(int controller_idx, const char *host, int port,
+			 const char *cert, const char *key, const char *ca,
+			 const char *ap_name);
 bool agent_bus_request(const char *method, const char *path,
 		       const char *body, size_t body_len,
 		       agent_bus_cb_t cb, void *ctx);

@@ -82,3 +82,63 @@ path.
 - To reach 40k full auth/s, the remaining per-exchange handler work and
   kernel UDP overhead need roughly another 2x reduction (or parallel reactor
   workers if the control-plane CPU budget allows).
+
+## Tonight's optimization TODO
+
+Status update: raw delimited protobuf frames (`pb_encode_delimited` /
+`pb_decode_delimited`) now replace the bus 4-byte length framing and all
+agent HTTP/HTTPS calls (`https_request` removed); the AP agent uses a bounded
+4-connection pool per controller and the controller registry keeps multiple
+handles per (controller, AP). Fixed-schema endpoints and pushes are typed
+protobuf. Desired-state still carries JSON bytes inside the `DesiredState`
+protobuf wrapper and is the main remaining payload-schema migration.
+
+### 1. Finish protobuf migration (in progress)
+- Replace all AP/controller HTTP/HTTPS JSON calls with raw delimited protobuf
+  frames (`pb_encode_delimited` / `pb_decode_delimited` in C, prost
+  `encode_length_delimited` / `decode_length_delimited` in Rust) on the
+  persistent TLS agent bus.
+- Already migrated to typed protobuf: bus envelope, EAP, EAPOL, client
+  association, binding, auth, pmksa/get, tk, xxkey, disconnect, bfd,
+  beacon-report, fingerprint, keyed, bss, bss-inventory, and controller
+  authorize/client_action/blacklist pushes.
+- Still to migrate off HTTPS/JSON: desired-state poll (largest remaining item),
+  ops report, ap-info report, pstore `/v1/state/set`, transport bootstrap, and
+  remove the binding HTTPS fallback / `https_request` from the agent.
+- Keep the legacy JSON route available internally for tests/UI until the
+  agent-side migration is complete.
+
+### 2. Multiple bus connections per controller
+- Add a bounded pool of persistent TLS bus connections per controller on the
+  AP (e.g. 4 connections/controller, configurable if needed) so one TCP stream
+  loss/stall cannot head-of-line block EAP, auth, or telemetry.
+- Route requests round-robin / least-outstanding across ready connections;
+  keep per-connection request ids and pending/outstanding queues.
+- Controller bus registry must hold multiple handles per (controller, AP)
+  instead of overwriting the previous connection; pushes/acks must tolerate
+  multiple handles.
+- Add tests: concurrent requests spread across connections; one connection
+  stalled/dropped while another continues; push/ack with multiple handles.
+
+### 3. Fuse EAP exchange handling with reactor/bus writer (preserve routing)
+- Keep the same method/path routing table, authorization, validation, and
+  typed handlers.
+- Move EAP build/send/recv/verify/accept into the bounded reactor path and hand
+  final EAP frames directly to the bus writer, avoiding per-exchange Tokio task
+  wakeups in the production bus path.
+- Must remain bounded (<4 workers) and must not introduce per-request threads,
+  forks, or blocking timers.
+
+### 4. Remaining CPU cuts toward 40k full auths/s
+- Remove `StateKey` String allocations on hot lookups (client-keyed secondary
+  index / interned keys) for `user_field_bool/u64`, `identity_matches`,
+  `m1_lookup`, `set_m1_record`, role updates, etc.
+- Coalesce/batch state writes and peer-pending queue pushes; evaluate folding
+  `eap_auth_at` into PMK state if schema/peer compatibility allows.
+- Pass known accept context (BSSID, profile/targets, blacklist state) into the
+  M1 path to skip redundant lookups.
+- Revisit RADIUS MD5/HMAC cost (software MD5 vs faster implementation) if
+  needed after I/O and scheduling cuts.
+- Re-measure with an external RADIUS server or clarify whether 40k target
+  means full 6-round auths/s or RADIUS exchanges/s; loopback kernel I/O is
+  ~40-45 ms of controller CPU for 12k exchanges on this host.

@@ -32,6 +32,7 @@
 #include <json-c/json.h>
 #include "agent_bus.h"
 #include "agent_bus.pb.h"
+#include <pb_decode.h>
 #include "lb_proxy_pkt.h"
 
 static int g_rc = 4;
@@ -488,8 +489,40 @@ static bool g_dual_wait;
 static bool g_dual_ready_printed;
 static struct uloop_timeout g_dual_ready_timer;
 
-static bool dual_push_cb(const char *path, const char *body, size_t len)
+static bool dual_push_cb(const char *path, uint32_t body_format, const char *body, size_t len)
 {
+	if (body_format == 1 && path && body) {
+		pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, len);
+		if (!strcmp(path, "/v1/agent/authorize")) {
+			wifictl_AuthorizePush msg = wifictl_AuthorizePush_init_zero;
+			if (pb_decode(&stream, wifictl_AuthorizePush_fields, &msg)) {
+				printf("PUSH %s {\"authorize\":[", path);
+				for (pb_size_t i = 0; i < msg.authorize_count; i++)
+					printf("%s{\"mac\":\"%s\",\"method\":\"%s\"}",
+					       i ? "," : "", msg.authorize[i].mac,
+					       msg.authorize[i].method);
+				printf("]}\n");
+				fflush(stdout);
+				return true;
+			}
+		} else if (!strcmp(path, "/v1/agent/blacklist")) {
+			wifictl_BlacklistPush msg = wifictl_BlacklistPush_init_zero;
+			if (pb_decode(&stream, wifictl_BlacklistPush_fields, &msg)) {
+				printf("PUSH %s {\"mac\":\"%s\",\"banned\":%s}\n",
+				       path, msg.mac, msg.banned ? "true" : "false");
+				fflush(stdout);
+				return true;
+			}
+		} else if (!strcmp(path, "/v1/agent/client_action")) {
+			wifictl_ClientActionPush msg = wifictl_ClientActionPush_init_zero;
+			if (pb_decode(&stream, wifictl_ClientActionPush_fields, &msg)) {
+				printf("PUSH %s {\"mac\":\"%s\",\"action\":\"%s\",\"seq\":%llu}\n",
+				       path, msg.mac, msg.action, (unsigned long long)msg.seq);
+				fflush(stdout);
+				return true;
+			}
+		}
+	}
 	printf("PUSH %s %.*s\n", path ? path : "", (int)len, body ? body : "");
 	fflush(stdout);
 	return true;
@@ -742,6 +775,23 @@ int main(int argc, char **argv)
 		uloop_run();
 		uloop_done();
 		return g_rc;
+	}
+	if (argc == 7 && !strcmp(argv[1], "--pool-wait")) {
+		int port = atoi(argv[2]);
+		const char *cert = argv[3], *key = argv[4], *ca = argv[5];
+		g_timeout_ms = strtoull(argv[6], NULL, 10);
+		if (port <= 0 || !g_timeout_ms)
+			return 2;
+		g_dual_wait = true;
+		uloop_init();
+		g_timeout.cb = timeout_cb;
+		uloop_timeout_set(&g_timeout, (int)g_timeout_ms);
+		agent_bus_init_pool(0, "127.0.0.1", port, cert, key, ca, "ap1");
+		g_dual_ready_timer.cb = push_wait_ready_cb;
+		uloop_timeout_set(&g_dual_ready_timer, 1);
+		uloop_run();
+		uloop_done();
+		return g_dual_ready_printed ? 0 : g_rc;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "--push-wait")) {
 		if (argc != 7) {

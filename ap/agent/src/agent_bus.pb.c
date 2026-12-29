@@ -6,6 +6,13 @@
 #error Regenerate this file with the current version of nanopb generator.
 #endif
 
+
+/* The following messages exceed 64kB in size: wifictl_StateSetRequest, wifictl_DesiredState */
+
+/* The PB_FIELD_32BIT compilation option must be defined to support messages that exceed 64 kB in size. */
+#ifndef PB_FIELD_32BIT
+#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: wifictl_StateSetRequest, wifictl_DesiredState
+#endif
 PB_BIND(wifictl_Hello, wifictl_Hello, AUTO)
 
 
@@ -58,6 +65,96 @@ PB_BIND(wifictl_BindingResponse, wifictl_BindingResponse, 2)
 
 
 PB_BIND(wifictl_AuthResponse, wifictl_AuthResponse, 2)
+
+
+PB_BIND(wifictl_PmksaGetRequest, wifictl_PmksaGetRequest, AUTO)
+
+
+PB_BIND(wifictl_PmksaInfo, wifictl_PmksaInfo, AUTO)
+
+
+PB_BIND(wifictl_PmksaGetResponse, wifictl_PmksaGetResponse, AUTO)
+
+
+PB_BIND(wifictl_TkReport, wifictl_TkReport, AUTO)
+
+
+PB_BIND(wifictl_XxkeyReport, wifictl_XxkeyReport, AUTO)
+
+
+PB_BIND(wifictl_DisconnectReport, wifictl_DisconnectReport, AUTO)
+
+
+PB_BIND(wifictl_BfdReport, wifictl_BfdReport, AUTO)
+
+
+PB_BIND(wifictl_BeaconObs, wifictl_BeaconObs, AUTO)
+
+
+PB_BIND(wifictl_BeaconReport, wifictl_BeaconReport, 2)
+
+
+PB_BIND(wifictl_FingerprintEvent, wifictl_FingerprintEvent, 2)
+
+
+PB_BIND(wifictl_FingerprintReport, wifictl_FingerprintReport, 4)
+
+
+PB_BIND(wifictl_KeyedBssEntry, wifictl_KeyedBssEntry, AUTO)
+
+
+PB_BIND(wifictl_KeyedBssList, wifictl_KeyedBssList, 2)
+
+
+PB_BIND(wifictl_BssList, wifictl_BssList, 2)
+
+
+PB_BIND(wifictl_BssInventoryEntry, wifictl_BssInventoryEntry, AUTO)
+
+
+PB_BIND(wifictl_BssInventoryList, wifictl_BssInventoryList, 4)
+
+
+PB_BIND(wifictl_AuthorizePush, wifictl_AuthorizePush, 2)
+
+
+PB_BIND(wifictl_ClientActionPush, wifictl_ClientActionPush, AUTO)
+
+
+PB_BIND(wifictl_BlacklistPush, wifictl_BlacklistPush, AUTO)
+
+
+PB_BIND(wifictl_GenericResponse, wifictl_GenericResponse, AUTO)
+
+
+PB_BIND(wifictl_OpsLink, wifictl_OpsLink, AUTO)
+
+
+PB_BIND(wifictl_OpsProbe, wifictl_OpsProbe, 2)
+
+
+PB_BIND(wifictl_OpsReport, wifictl_OpsReport, 4)
+
+
+PB_BIND(wifictl_ApInfoIface, wifictl_ApInfoIface, AUTO)
+
+
+PB_BIND(wifictl_ApInfoRadio, wifictl_ApInfoRadio, 2)
+
+
+PB_BIND(wifictl_ApInfoReport, wifictl_ApInfoReport, 4)
+
+
+PB_BIND(wifictl_StateSetRequest, wifictl_StateSetRequest, 4)
+
+
+PB_BIND(wifictl_TransportRequest, wifictl_TransportRequest, AUTO)
+
+
+PB_BIND(wifictl_TransportResponse, wifictl_TransportResponse, AUTO)
+
+
+PB_BIND(wifictl_DesiredState, wifictl_DesiredState, 4)
 
 
 

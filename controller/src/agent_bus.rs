@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 /// Frame cap, shared with the peer wire.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-/// Encode one length-prefixed protobuf frame.
+/// Encode one delimited protobuf frame (varint length + message).
 pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
     use pb::agent_bus_message::Kind;
     let proto = pb::AgentBusMessage {
@@ -69,18 +69,22 @@ pub(crate) fn encode_msg(msg: &AgentBusMessage) -> std::io::Result<Vec<u8>> {
                 id: *id,
                 path: path.clone(),
                 body: body.clone(),
+                body_format: 0,
+            }),
+            AgentBusMessage::PushPb { id, path, body } => Kind::Push(pb::Push {
+                id: *id,
+                path: path.clone(),
+                body: body.clone(),
+                body_format: 1,
             }),
             AgentBusMessage::BusPing => Kind::Ping(pb::BusPing {}),
             AgentBusMessage::BusPong => Kind::Pong(pb::BusPong {}),
         }),
     };
-    let body = proto.encode_to_vec();
-    if body.len() > MAX_FRAME {
+    let out = proto.encode_length_delimited_to_vec();
+    if out.len() > MAX_FRAME + 10 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(&body);
     Ok(out)
 }
 
@@ -92,13 +96,31 @@ pub(crate) async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentBusMe
 }
 
 pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<AgentBusMessage>> {
-    let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut len = 0usize;
+    let mut shift = 0u32;
+    let mut got_header = false;
+    for _ in 0..10 {
+        let mut b = [0u8; 1];
+        match r.read_exact(&mut b).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        len |= ((b[0] & 0x7f) as usize).checked_shl(shift).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame length")
+        })?;
+        if b[0] & 0x80 == 0 {
+            got_header = true;
+            break;
+        }
+        shift += 7;
+        if shift >= usize::BITS {
+            break;
+        }
     }
-    let len = u32::from_be_bytes(len_buf) as usize;
+    if !got_header {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame length"));
+    }
     if len > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame too large: {len}")));
     }
@@ -131,11 +153,13 @@ pub(crate) async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result
             status: r.status,
             body: r.body,
         },
-        Some(Kind::Push(p)) => AgentBusMessage::Push {
-            id: p.id,
-            path: p.path,
-            body: p.body,
-        },
+        Some(Kind::Push(p)) => {
+            if p.body_format == 1 {
+                AgentBusMessage::PushPb { id: p.id, path: p.path, body: p.body }
+            } else {
+                AgentBusMessage::Push { id: p.id, path: p.path, body: p.body }
+            }
+        }
         Some(Kind::Ping(_)) => AgentBusMessage::BusPing,
         Some(Kind::Pong(_)) => AgentBusMessage::BusPong,
         None => {
@@ -185,6 +209,8 @@ pub enum AgentBusMessage {
     /// steering). The agent replies with a Response carrying the push's id
     /// so delivery is acknowledged and push survives reconnects.
     Push { id: u64, path: String, body: Vec<u8> },
+    /// Hot-path push with a typed protobuf body (body_format = 1).
+    PushPb { id: u64, path: String, body: Vec<u8> },
     /// Keepalive; answered with BusPong.
     BusPing,
     BusPong,
@@ -206,11 +232,18 @@ impl AgentHandle {
         remember_push(&self.controller_id, &self.ap, &msg);
         self.tx.try_send(msg).is_ok()
     }
+
+    pub fn push_pb(&self, id: u64, path: String, body: Vec<u8>) -> bool {
+        let msg = AgentBusMessage::PushPb { id, path, body };
+        remember_push(&self.controller_id, &self.ap, &msg);
+        self.tx.try_send(msg).is_ok()
+    }
 }
 
-static REGISTRY: std::sync::OnceLock<Mutex<HashMap<(String, String), AgentHandle>>> = std::sync::OnceLock::new();
+static REGISTRY: std::sync::OnceLock<Mutex<HashMap<(String, String), Vec<AgentHandle>>>> =
+    std::sync::OnceLock::new();
 
-fn registry() -> &'static Mutex<HashMap<(String, String), AgentHandle>> {
+fn registry() -> &'static Mutex<HashMap<(String, String), Vec<AgentHandle>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -286,14 +319,35 @@ pub fn queue_push(controller_id: &str, ap: &str, path: &str, body: &[u8]) -> boo
     true
 }
 
+pub fn queue_push_pb(controller_id: &str, ap: &str, path: &str, body: Vec<u8>) -> bool {
+    let msg = AgentBusMessage::PushPb {
+        id: next_id(),
+        path: path.to_string(),
+        body,
+    };
+    remember_push(controller_id, ap, &msg);
+    if let Some(handle) = agent_by_cn_for(controller_id, ap) {
+        let _ = handle.tx.try_send(msg);
+    }
+    true
+}
+
 /// Look up an agent's push channel by CN (any controller; test helper).
 pub fn agent_by_cn(cn: &str) -> Option<AgentHandle> {
     registry()
         .lock()
         .ok()?
         .values()
-        .find(|h| h.ap == cn)
-        .cloned()
+        .find_map(|hs| hs.iter().find(|h| h.ap == cn).cloned())
+}
+
+#[cfg(test)]
+pub(crate) fn agent_conn_count(controller_id: &str, cn: &str) -> usize {
+    registry()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(controller_id.to_string(), cn.to_string())).map(|v| v.len()))
+        .unwrap_or(0)
 }
 
 /// Look up an agent's push channel for a specific controller instance.
@@ -302,7 +356,7 @@ pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
         .lock()
         .ok()?
         .get(&(controller_id.to_string(), cn.to_string()))
-        .cloned()
+        .and_then(|hs| hs.first().cloned())
 }
 
 /// Push a control event to every currently connected AP agent. Offline APs
@@ -310,6 +364,12 @@ pub fn agent_by_cn_for(controller_id: &str, cn: &str) -> Option<AgentHandle> {
 pub fn push_to_agents(store: &crate::StateStore, path: &str, body: &[u8]) {
     for ap in store.ap_names() {
         queue_push(store.controller_id(), &ap, path, body);
+    }
+}
+
+pub fn push_pb_to_agents(store: &crate::StateStore, path: &str, body: Vec<u8>) {
+    for ap in store.ap_names() {
+        queue_push_pb(store.controller_id(), &ap, path, body.clone());
     }
 }
 
@@ -324,8 +384,20 @@ pub fn next_id() -> u64 {
 /// transport (the TLS stream in production, a duplex pipe in tests);
 /// `cn` is the authenticated agent identity (extracted from the TLS peer
 /// certificate by the accept loop) and `hello_ap` must match it.
-pub async fn serve_session<S>(mut stream: S, store: Arc<crate::StateStore>, cn: String, is_admin: bool)
+pub async fn serve_session<S>(stream: S, store: Arc<crate::StateStore>, cn: String, is_admin: bool)
 where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_session_ctx(stream, store, cn, is_admin, None).await
+}
+
+pub(crate) async fn serve_session_ctx<S>(
+    mut stream: S,
+    store: Arc<crate::StateStore>,
+    cn: String,
+    is_admin: bool,
+    local_ip: Option<std::net::IpAddr>,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     // Handshake: the agent's first frame must be Hello naming itself.
@@ -346,14 +418,11 @@ where
         .lock()
         .ok()
         .map(|mut m| {
-            m.insert(
-                key.clone(),
-                AgentHandle {
-                    ap: ap.clone(),
-                    controller_id: controller_id.clone(),
-                    tx: tx.clone(),
-                },
-            )
+            m.entry(key.clone()).or_default().push(AgentHandle {
+                ap: ap.clone(),
+                controller_id: controller_id.clone(),
+                tx: tx.clone(),
+            });
         });
     drain_pending_pushes(&controller_id, &ap, &tx);
     struct RegistryGuard {
@@ -363,7 +432,12 @@ where
     impl Drop for RegistryGuard {
         fn drop(&mut self) {
             if let Ok(mut m) = registry().lock() {
-                if m.get(&self.key).map(|h| h.tx.same_channel(&self.tx)).unwrap_or(false) {
+                let mut empty = false;
+                if let Some(handles) = m.get_mut(&self.key) {
+                    handles.retain(|h| !h.tx.same_channel(&self.tx));
+                    empty = handles.is_empty();
+                }
+                if empty {
                     m.remove(&self.key);
                 }
             }
@@ -494,7 +568,7 @@ where
                 let inflight = inflight.clone();
                 tokio::spawn(async move {
                     let out = crate::api::route_proto(
-                        &store, &method, &path, &body, is_admin, Some(&cn), None,
+                        &store, &method, &path, &body, is_admin, Some(&cn), None, local_ip,
                     ).await;
                     let (status, body) = split_status(&out);
                     inflight.fetch_sub(1, Ordering::AcqRel);
@@ -507,7 +581,7 @@ where
                 ack_push(&controller_id, &ap, id);
             }
             AgentBusMessage::Hello { .. } | AgentBusMessage::BusPong => {}
-            AgentBusMessage::Push { .. } => {}
+            AgentBusMessage::Push { .. } | AgentBusMessage::PushPb { .. } => {}
         }
     }
     drop(tx);
@@ -545,6 +619,7 @@ pub async fn run_bus_server(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     loop {
         let (tcp, _) = listener.accept().await?;
+        let local_ip = tcp.local_addr().ok().map(|a| a.ip());
         let acceptor = acceptor.clone();
         let store = store.clone();
         tokio::spawn(async move {
@@ -561,7 +636,7 @@ pub async fn run_bus_server(
             let is_admin = cn.starts_with("controller");
             let (r, w) = tokio::io::split(tls);
             let joined = FramedStream::new(r, w);
-            serve_session(joined, store, cn, is_admin).await;
+            serve_session_ctx(joined, store, cn, is_admin, local_ip).await;
         });
     }
 }

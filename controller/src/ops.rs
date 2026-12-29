@@ -507,6 +507,53 @@ struct AgentOpsReport {
 /// AP local-breakout probe results.
 pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<(), String> {
     let req: AgentOpsReport = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    apply_agent_ops(store, ap_cn, req)
+}
+
+pub fn handle_agent_ops_pb(
+    store: &StateStore,
+    ap_cn: &str,
+    req: &crate::agent_bus_pb::OpsReport,
+) -> Result<(), String> {
+    let lldp_frame = if req.lldp_frame.is_empty() {
+        None
+    } else {
+        Some(crate::dp_protocol::hex_encode(&req.lldp_frame))
+    };
+    let link = req.link.as_ref().map(|l| LinkReport {
+        iface: (!l.iface.is_empty()).then(|| l.iface.clone()),
+        carrier: Some(l.carrier),
+        speed_mbps: Some(l.speed_mbps),
+        mtu: Some(l.mtu),
+    });
+    let probes = req
+        .probes
+        .iter()
+        .map(|p| AgentProbe {
+            vlan: p.vlan.min(u16::MAX as u32) as u16,
+            probe: p.probe.clone(),
+            ok: p.ok,
+            latency_ms: p.latency_ms,
+            detail: (!p.detail.is_empty()).then(|| p.detail.clone()),
+            offered_ip: (!p.offered_ip.is_empty()).then(|| p.offered_ip.clone()),
+            dns_servers: p.dns_servers.clone(),
+            resolved_ip: (!p.resolved_ip.is_empty()).then(|| p.resolved_ip.clone()),
+        })
+        .collect();
+    apply_agent_ops(
+        store,
+        ap_cn,
+        AgentOpsReport {
+            lldp_frame,
+            link,
+            mtu_path: req.mtu_path,
+            mtu_expected: req.mtu_expected,
+            probes,
+        },
+    )
+}
+
+fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Result<(), String> {
     let now = now_ms();
     if let Some(hex) = req.lldp_frame.as_deref() {
         if let Some(raw) = hex_decode(hex) {

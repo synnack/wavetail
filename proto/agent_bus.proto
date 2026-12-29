@@ -28,6 +28,8 @@ message Push {
   uint64 id = 1;
   string path = 2;
   bytes body = 3;
+  // 0 = legacy JSON body, 1 = typed protobuf payload.
+  uint32 body_format = 4;
 }
 
 message BusPing {}
@@ -126,4 +128,199 @@ message BindingResponse {
 message AuthResponse {
   bool ok = 1;
   bytes frame = 2;
+}
+
+// Remaining fixed agent API payloads (body_format = 1).
+message PmksaGetRequest {
+  string mac = 1;
+  string iface = 2;
+}
+
+message PmksaInfo {
+  string iface = 1;
+  string mac = 2;
+  bytes pmk = 3;
+  bytes pmkid = 4;
+  uint32 akmp = 5;
+  uint32 expires_s = 6;
+}
+
+message PmksaGetResponse {
+  bool ok = 1;
+  bool found = 2;
+  PmksaInfo pmksa = 3;
+}
+
+message TkReport {
+  string mac = 1;
+  string iface = 2;
+  bytes tk = 3;
+  string suite = 4;
+  string aa = 5;
+  bool ft = 6;
+}
+
+message XxkeyReport {
+  string mac = 1;
+  string iface = 2;
+  bytes xxkey = 3;
+}
+
+message DisconnectReport {
+  string mac = 1;
+  string iface = 2;
+  uint32 reason = 3;
+}
+
+message BfdReport {
+  string peer = 1;
+  bool up = 2;
+}
+
+message BeaconObs {
+  string bssid = 1;
+  uint32 rcpi = 2;
+  uint32 rsni = 3;
+}
+
+message BeaconReport {
+  string iface = 1;
+  string client = 2;
+  repeated BeaconObs reports = 3;
+}
+
+message FingerprintEvent {
+  string type = 1;
+  uint32 vlan = 2;
+  optional uint64 observed_mono_ms = 3;
+  bytes frame = 4;
+}
+
+message FingerprintReport {
+  repeated FingerprintEvent events = 1;
+}
+
+message KeyedBssEntry {
+  string ifname = 1;
+  string mac = 2;
+}
+
+message KeyedBssList {
+  repeated KeyedBssEntry entries = 1;
+}
+
+message BssList {
+  repeated KeyedBssEntry entries = 1;
+}
+
+message BssInventoryEntry {
+  string ifname = 1;
+  string bssid = 2;
+  string ssid = 3;
+  uint32 op_class = 4;
+  uint32 channel = 5;
+}
+
+message BssInventoryList {
+  repeated BssInventoryEntry entries = 1;
+}
+
+message AuthorizePush {
+  repeated AuthorizeAction authorize = 1;
+}
+
+message ClientActionPush {
+  string mac = 1;
+  string action = 2;
+  uint64 seq = 3;
+}
+
+message BlacklistPush {
+  string mac = 1;
+  bool banned = 2;
+}
+
+message GenericResponse {
+  bool ok = 1;
+  string ignored = 2;
+  uint32 count = 3;
+  bool m1_sent = 4;
+}
+
+message OpsLink {
+  string iface = 1;
+  bool carrier = 2;
+  uint32 speed_mbps = 3;
+  uint32 mtu = 4;
+}
+
+message OpsProbe {
+  uint32 vlan = 1;
+  string probe = 2;
+  bool ok = 3;
+  optional uint64 latency_ms = 4;
+  string detail = 5;
+  string offered_ip = 6;
+  repeated string dns_servers = 7;
+  string resolved_ip = 8;
+}
+
+message OpsReport {
+  bytes lldp_frame = 1;
+  optional OpsLink link = 2;
+  optional uint32 mtu_path = 3;
+  optional uint32 mtu_expected = 4;
+  repeated OpsProbe probes = 5;
+}
+
+message ApInfoIface {
+  string iface = 1;
+  string ssid = 2;
+  string encryption = 3;
+  string disabled = 4;
+}
+
+message ApInfoRadio {
+  string phy = 1;
+  string driver = 2;
+  string device = 3;
+  string uci_section = 4;
+  string band = 5;
+  string channel_mhz = 6;
+  string width_mhz = 7;
+  repeated ApInfoIface ifaces = 8;
+}
+
+message ApInfoReport {
+  string model = 1;
+  string board = 2;
+  string target = 3;
+  string arch = 4;
+  uint64 mem_kb = 5;
+  repeated ApInfoRadio radios = 6;
+  bool floorplan_assigned = 7;
+}
+
+message StateSetRequest {
+  string client = 1;
+  string field = 2;
+  string value = 3;
+  uint64 ttl_ms = 4;
+}
+
+message TransportRequest {
+  string mode = 1;
+  string public_key = 2;
+}
+
+message TransportResponse {
+  string endpoint = 1;
+  string id = 2;
+  string public_key = 3;
+}
+
+// Dynamic desired-state payload (JSON bytes carried inside the protobuf
+// frame; the AP/controller transport itself is raw delimited protobuf).
+message DesiredState {
+  bytes payload = 1;
 }

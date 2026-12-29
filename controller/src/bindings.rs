@@ -473,7 +473,7 @@ fn agent_sniffs_eapol_on_multiple_radios() {
     assert!(src.contains("/etc/wifictl/bss.runtime"), "eapol must read desired-state BSS table");
     assert!(src.contains("strtok_r(list, \",\""), "comma-separated eapol iface parse missing");
     assert!(src.contains("eapol_open_monitor"), "per-radio monitor helper missing");
-    assert!(src.contains(r#"\"iface\":\"%s\""#), "eapol report must include reporting iface");
+    assert!(src.contains("wifictl_EapolReport"), "eapol report must include reporting iface");
     assert!(src.contains("eapol_attach_filter"), "monitor socket filter missing");
     assert!(src.contains("SO_ATTACH_FILTER"), "monitor socket must filter in kernel");
     assert!(src.contains("0x888e"), "EAPoL ethertype filter missing");
@@ -626,7 +626,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("IPV6_V6ONLY"), "dual-stack BFD v6 socket must be v6only");
     assert!(src.contains("IPV6_UNICAST_HOPS"), "IPv6 BFD hop limit missing");
     assert!(src.contains("inet_pton(AF_INET6"), "IPv6 TLS IP verification missing");
-    assert!(src.contains("hostport[0] == '['"), "bracketed IPv6 URL parse missing");
+    assert!(src.contains("if (h[0] == '[')"), "bracketed IPv6 URL parse missing");
 }
 
 #[test]
@@ -1153,9 +1153,12 @@ fn binding_snoop_module_is_sized_for_per_radio_scale() {
     // Connection reuse: the agent pools per-URL TLS connections (one
     // handshake instead of one per request) and the controller answers
     // multiple requests per connection.
-    for marker in ["struct pooled_conn", "pool_find", "Connection: keep-alive", "read_http_body"] {
-        assert!(agent.contains(marker), "agent https connection reuse missing: {marker}");
+    for marker in ["BUS_CONNS_PER_CONTROLLER", "agent_bus_init_pool", "pb_encode_delimited",
+                   "pb_decode_delimited"] {
+        assert!(agent.contains(marker) || include_str!("../../ap/agent/src/agent_bus.c").contains(marker),
+                "agent protobuf multi-connection bus missing: {marker}");
     }
+    assert!(!agent.contains("https_request"), "agent must not use HTTP/HTTPS for its API");
     let api_src = include_str!("../src/api.rs");
     for marker in ["Connection: keep-alive", "KEEP_ALIVE_IDLE", "fn route_one"] {
         assert!(api_src.contains(marker), "controller keep-alive support missing: {marker}");
@@ -1344,12 +1347,17 @@ fn controller_keyed_ft_and_okc_are_wired() {
 }
 
 #[test]
-fn agent_https_request_accepts_null_out_len() {
+fn agent_bus_uses_raw_delimited_protobuf_frames_without_http() {
     let agent = include_str!("../../ap/agent/src/agent.c");
-    assert!(agent.contains("if (out_len) *out_len = strlen(resp_body);"),
-            "https_request callers such as report_ap_info pass NULL out_len");
+    let bus = include_str!("../../ap/agent/src/agent_bus.c");
+    assert!(agent.contains("pb_encode_delimited") && agent.contains("pb_decode_delimited"),
+            "agent must use raw delimited protobuf frames");
+    assert!(bus.contains("pb_encode_delimited") && bus.contains("pb_decode_delimited"),
+            "agent bus framing must be delimited protobuf");
+    assert!(!agent.contains("https_request") && !agent.contains("HTTP/1.1"),
+            "agent must not speak HTTP/HTTPS");
     assert!(agent.contains("setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY"),
-            "agent HTTPS sockets must disable Nagle for low-latency key lookups");
+            "agent bus sockets must disable Nagle for low-latency key lookups");
 }
 
 #[test]
@@ -1509,8 +1517,9 @@ fn client_blacklist_and_kick_reauth_are_wired() {
             lib_src.contains("!associated && at_ms.saturating_sub"),
             "expiry must preserve associated clients until a real disconnect event");
     let users = include_str!("users.rs");
-    assert!(users.contains("push_to_agents(store, \"/v1/agent/client_action\"") &&
-            users.contains("push_to_agents(store, \"/v1/agent/blacklist\""),
+    assert!(users.contains("push_pb_to_agents(") &&
+            users.contains("\"/v1/agent/client_action\"") &&
+            users.contains("\"/v1/agent/blacklist\""),
             "controller must push kick/reauth/blacklist changes over the agent bus");
     let unban = agent.find("Clear bans for entries removed").expect("unban loop");
     let unban_end = agent[unban..].find("g_blacklist_n = w;").map(|o| unban + o).unwrap_or(agent.len());
@@ -1725,7 +1734,7 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     let makefile = include_str!("../../ap/agent/Makefile");
     let build_pkg = include_str!("../../ap/build-package.sh");
     for marker in [
-        "agent_bus_init", "agent_bus_request", "agent_bus_request_to",
+        "agent_bus_init", "agent_bus_request", "agent_bus_request_pb",
         "/v1/agent/auth", "/v1/agent/eapol", "/v1/agent/pmksa/get",
     ] {
         assert!(agent.contains(marker), "agent bus wiring missing: {marker}");

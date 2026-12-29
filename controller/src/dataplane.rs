@@ -1090,18 +1090,26 @@ pub(crate) fn handle_raw_eapol_frame(
                 }
                 // Push the authorize action immediately over the async agent
                 // bus instead of waiting for the next desired-state poll.
-                if resp
-                    .get("authorize")
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-                {
-                    if let Ok(body) = serde_json::to_vec(&resp) {
-                        crate::agent_bus::queue_push(
+                if let Some(arr) = resp.get("authorize").and_then(|v| v.as_array()) {
+                    let authorize: Vec<crate::agent_bus_pb::AuthorizeAction> = arr
+                        .iter()
+                        .filter_map(|e| {
+                            let mac = e.get("mac")?.as_str()?.to_string();
+                            let method = e
+                                .get("method")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(crate::agent_bus_pb::AuthorizeAction { mac, method })
+                        })
+                        .collect();
+                    if !authorize.is_empty() {
+                        let msg = crate::agent_bus_pb::AuthorizePush { authorize };
+                        crate::agent_bus::queue_push_pb(
                             store.controller_id(),
                             &ap_cn,
                             "/v1/agent/authorize",
-                            &body,
+                            prost::Message::encode_to_vec(&msg),
                         );
                     }
                 }

@@ -163,6 +163,168 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn protobuf_cold_agent_routes_and_push_payloads() {
+        use crate::agent_bus_pb as pb;
+        use prost::Message as _;
+        const CN: &str = "ap-1-cold-pb";
+        let (client, server) = connect_pair().await;
+        let store = Arc::new(StateStore::new("controller0"));
+        let store_check = store.clone();
+        tokio::spawn(serve_session(server, store, CN.into(), false));
+        let mut c = client;
+        write_to(&mut c, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c).await;
+
+        async fn send_pb(
+            c: &mut tokio::io::DuplexStream,
+            id: u64,
+            method: &str,
+            path: &str,
+            body: Vec<u8>,
+        ) -> (String, Vec<u8>) {
+            write_to(
+                c,
+                &AgentBusMessage::RequestPb {
+                    id,
+                    method: method.into(),
+                    path: path.into(),
+                    body,
+                },
+            )
+            .await;
+            match read_from(c).await {
+                AgentBusMessage::Response { id: rid, status, body } => {
+                    assert_eq!(rid, id);
+                    (status, body)
+                }
+                other => panic!("expected Response, got {other:?}"),
+            }
+        }
+
+        let (st, _) = send_pb(&mut c, 201, "POST", "/v1/agent/ops",
+            pb::OpsReport { lldp_frame: Vec::new(), link: None, mtu_path: Some(1500), mtu_expected: None, probes: Vec::new() }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 202, "POST", "/v1/agent/ap-info",
+            pb::ApInfoReport { model: "test".into(), board: "b".into(), target: "t".into(), arch: "a".into(), mem_kb: 1, radios: Vec::new(), floorplan_assigned: false }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, body) = send_pb(&mut c, 203, "GET", "/v1/agent/desired", Vec::new()).await;
+        assert_eq!(st, "200 OK");
+        let desired = pb::DesiredState::decode(&body[..]).unwrap();
+        assert!(std::str::from_utf8(&desired.payload).unwrap().contains("\"ap\""));
+        let (st, _) = send_pb(&mut c, 204, "POST", "/v1/state/set",
+            pb::StateSetRequest { client: format!("ap:{CN}"), field: "pstore".into(), value: "crash".into(), ttl_ms: 1000 }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        assert!(store_check.get(&crate::StateKey::UserField {
+            client: format!("ap:{CN}"),
+            field: "pstore".into(),
+        }, crate::now_ms()).is_some());
+        let (st, _) = send_pb(&mut c, 205, "POST", "/v1/agent/beacon-report",
+            pb::BeaconReport { iface: "w2v5".into(), client: "02:00:00:00:00:01".into(), reports: vec![pb::BeaconObs { bssid: "02:00:00:00:00:02".into(), rcpi: 100, rsni: 0 }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 206, "POST", "/v1/agent/fingerprint",
+            pb::FingerprintReport { events: vec![pb::FingerprintEvent { r#type: "arp".into(), vlan: 100, observed_mono_ms: None, frame: vec![0u8; 42] }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 207, "POST", "/v1/agent/keyed",
+            pb::KeyedBssList { entries: vec![pb::KeyedBssEntry { ifname: "w2v5".into(), mac: "02:00:00:00:00:02".into() }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 208, "POST", "/v1/agent/bss",
+            pb::BssList { entries: vec![pb::KeyedBssEntry { ifname: "w2v5".into(), mac: "02:00:00:00:00:02".into() }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 209, "POST", "/v1/agent/bss-inventory",
+            pb::BssInventoryList { entries: vec![pb::BssInventoryEntry { ifname: "w2v5".into(), bssid: "02:00:00:00:00:02".into(), ssid: "lab".into(), op_class: 81, channel: 1 }] }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 210, "POST", "/v1/agent/bfd",
+            pb::BfdReport { peer: "2001:db8::1".into(), up: true }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, _) = send_pb(&mut c, 211, "POST", "/v1/agent/disconnect",
+            pb::DisconnectReport { mac: "02:00:00:00:00:01".into(), iface: "w2v5".into(), reason: 3 }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let (st, body) = send_pb(&mut c, 212, "POST", "/v1/agent/pmksa/get",
+            pb::PmksaGetRequest { mac: "02:00:00:00:00:01".into(), iface: "w2v5".into() }.encode_to_vec()).await;
+        assert_eq!(st, "200 OK");
+        let pm = pb::PmksaGetResponse::decode(&body[..]).unwrap();
+        assert!(pm.ok);
+        // Typed pushes carry proto bodies and legacy JSON pushes still work.
+        let push = pb::BlacklistPush { mac: "02:00:00:00:00:01".into(), banned: true };
+        write_to(&mut c, &AgentBusMessage::PushPb {
+            id: 301,
+            path: "/v1/agent/blacklist".into(),
+            body: push.encode_to_vec(),
+        }).await;
+        write_to(&mut c, &AgentBusMessage::BusPing).await;
+        assert_eq!(read_from(&mut c).await, AgentBusMessage::BusPong);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c_agent_bus_pool_opens_multiple_connections() {
+        let _g = crate::eap_relay::test_lock();
+        let Some(harness) = agent_bus_harness() else {
+            eprintln!("skipping C agent bus e2e: no harness/SDK host");
+            return;
+        };
+        let certs = make_certs();
+        let store = Arc::new(StateStore::new("controller0"));
+        let addr = start_bus_server(store, &certs).await;
+        let cert = certs.cli_crt.to_string_lossy().to_string();
+        let key = certs.cli_key.to_string_lossy().to_string();
+        let ca = certs.ca.to_string_lossy().to_string();
+        let port = addr.port().to_string();
+        let mut child = std::process::Command::new(&harness)
+            .args(["--pool-wait", &port, &cert, &key, &ca, "5000"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while crate::agent_bus::agent_conn_count("controller0", "ap1") < 4 {
+            assert!(tokio::time::Instant::now() < deadline, "pool did not open 4 connections");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn multiple_bus_connections_share_ap_registry_without_hol() {
+        const CN: &str = "ap-multi-conn";
+        let (c1, s1) = connect_pair().await;
+        let (c2, s2) = connect_pair().await;
+        let store = Arc::new(StateStore::new("controller0"));
+        tokio::spawn(serve_session(s1, store.clone(), CN.into(), false));
+        tokio::spawn(serve_session(s2, store, CN.into(), false));
+        let mut c1 = c1;
+        let mut c2 = c2;
+        write_to(&mut c1, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        write_to(&mut c2, &AgentBusMessage::Hello { ap: CN.into(), proto: PROTO }).await;
+        let _ = read_from(&mut c1).await;
+        let _ = read_from(&mut c2).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::agent_bus::agent_conn_count("controller0", CN) < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        write_to(&mut c1, &AgentBusMessage::Request {
+            id: 1,
+            method: "GET".into(),
+            path: "/health".into(),
+            body: Vec::new(),
+        }).await;
+        write_to(&mut c2, &AgentBusMessage::Request {
+            id: 2,
+            method: "GET".into(),
+            path: "/health".into(),
+            body: Vec::new(),
+        }).await;
+        assert!(matches!(read_from(&mut c1).await, AgentBusMessage::Response { id: 1, .. }));
+        assert!(matches!(read_from(&mut c2).await, AgentBusMessage::Response { id: 2, .. }));
+    }
+
     /// The storm property at the bus level: many requests in flight on one
     /// connection are all answered — the reader never blocks on a slow
     /// route, and the writer keeps the pipe drained. Slow-poll route

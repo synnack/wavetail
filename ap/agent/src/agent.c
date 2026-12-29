@@ -57,6 +57,7 @@
 #include "agent_bus.h"
 #include "agent_bus.pb.h"
 #include <pb_decode.h>
+#include <pb_encode.h>
 static volatile int g_bindings_dirty;
 static struct ubus_context *g_ubus;
 static void controller_host_from_url(const char *url, char *out, size_t outlen);
@@ -92,6 +93,26 @@ static void policy_on_iface_reconf(void);
 static void ensure_policy_ifaces(void);
 static void apply_client_action_push(const char *body);
 static void apply_blacklist_push(const char *body);
+static void blacklist_apply_now(const char *mac, bool banned);
+static bool client_action_apply(const char *mac, const char *action, long long seq);
+static int hex_encode(const unsigned char *in, int n, char *out, int outsz);
+static int hex_nibble(char c);
+static int hex_to_bytes(const char *hex, unsigned char *out, size_t cap)
+{
+	if (!hex || !out)
+		return -1;
+	size_t hlen = strlen(hex);
+	if (hlen % 2 || hlen / 2 > cap)
+		return -1;
+	for (size_t i = 0; i < hlen / 2; i++) {
+		int hi = hex_nibble(hex[i * 2]);
+		int lo = hex_nibble(hex[i * 2 + 1]);
+		if (hi < 0 || lo < 0)
+			return -1;
+		out[i] = (unsigned char)((hi << 4) | lo);
+	}
+	return (int)(hlen / 2);
+}
 #define MAX_SEEN_CLIENTS AP_MAX_STAS
 static struct { char iface[32]; char mac[18]; unsigned char l3_reported; } g_seen_clients[MAX_SEEN_CLIENTS];
 static int g_seen_clients_n;
@@ -427,18 +448,46 @@ static void assoc_bus_cb_pb(void *ctx, bool ok, const char *status,
 		authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
 }
 
-static bool agent_push_cb(const char *path, const char *body, size_t body_len)
+static bool agent_push_cb(const char *path, uint32_t body_format,
+			  const char *body, size_t body_len)
 {
-	(void)body_len;
-	if (path && !strcmp(path, "/v1/agent/authorize") && body) {
+	if (!path || !body)
+		return false;
+	if (body_format == 1) {
+		pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+		if (!strcmp(path, "/v1/agent/authorize")) {
+			wifictl_AuthorizePush msg = wifictl_AuthorizePush_init_zero;
+			if (!pb_decode(&stream, wifictl_AuthorizePush_fields, &msg))
+				return false;
+			for (pb_size_t i = 0; i < msg.authorize_count; i++)
+				authorize_client(msg.authorize[i].mac, msg.authorize[i].method);
+			return true;
+		}
+		if (!strcmp(path, "/v1/agent/client_action")) {
+			wifictl_ClientActionPush msg = wifictl_ClientActionPush_init_zero;
+			if (!pb_decode(&stream, wifictl_ClientActionPush_fields, &msg))
+				return false;
+			(void)client_action_apply(msg.mac, msg.action, (long long)msg.seq);
+			return true;
+		}
+		if (!strcmp(path, "/v1/agent/blacklist")) {
+			wifictl_BlacklistPush msg = wifictl_BlacklistPush_init_zero;
+			if (!pb_decode(&stream, wifictl_BlacklistPush_fields, &msg))
+				return false;
+			blacklist_apply_now(msg.mac, msg.banned);
+			return true;
+		}
+		return false;
+	}
+	if (!strcmp(path, "/v1/agent/authorize")) {
 		run_authorize(body);
 		return true;
 	}
-	if (path && !strcmp(path, "/v1/agent/client_action") && body) {
+	if (!strcmp(path, "/v1/agent/client_action")) {
 		apply_client_action_push(body);
 		return true;
 	}
-	if (path && !strcmp(path, "/v1/agent/blacklist") && body) {
+	if (!strcmp(path, "/v1/agent/blacklist")) {
 		apply_blacklist_push(body);
 		return true;
 	}
@@ -1693,55 +1742,14 @@ static uint64_t fnv1a(const char *s)
 	return h;
 }
 
-/* ---- HTTPS with connection reuse ----
- * https_request is called many times per cycle (desired state, bindings,
- * association, EAPoL relay). A fresh TCP + TLS handshake plus a PEM
- * re-load per call costs ~30ms of AP CPU each; connections are therefore
- * kept open per controller URL and reused. Caller-visible behavior is
- * unchanged: any failure drops the pooled connection and the request is
- * retried once on a fresh connection, so results are identical, only
- * faster. The agent is single-threaded, so the pool needs no locking.
- * Responses are framed by Content-Length (our controller always sends it);
- * a response without one is EOF-delimited and closes the connection. */
-#define POOL_MAX 4
-struct pooled_conn {
-	char url[256];
-	SSL_CTX *ctx; /* NULL = free slot */
-	SSL *ssl;
-	int fd;
-	time_t last_use;
-};
-static struct pooled_conn g_pool[POOL_MAX];
-
-static void pool_close(int idx)
+static uint64_t fnv1a_mix(uint64_t h, const void *p, size_t n)
 {
-	struct pooled_conn *pc = &g_pool[idx];
-	if (!pc->ctx) return;
-	SSL_free(pc->ssl);
-	close(pc->fd);
-	SSL_CTX_free(pc->ctx);
-	memset(pc, 0, sizeof(*pc));
-}
-
-static int pool_find(const char *url)
-{
-	for (int i = 0; i < POOL_MAX; i++)
-		if (g_pool[i].ctx && !strcmp(g_pool[i].url, url))
-			return i;
-	return -1;
-}
-
-/* Slot for a new connection: a free one, else the least-recently-used. */
-static int pool_slot(void)
-{
-	int oldest = -1;
-	for (int i = 0; i < POOL_MAX; i++) {
-		if (!g_pool[i].ctx) return i;
-		if (oldest < 0 || g_pool[i].last_use < g_pool[oldest].last_use)
-			oldest = i;
+	const unsigned char *b = p;
+	for (size_t i = 0; i < n; i++) {
+		h ^= b[i];
+		h *= 1099511628211ULL;
 	}
-	pool_close(oldest);
-	return oldest;
+	return h;
 }
 
 static SSL_CTX *make_client_ctx(const char *ca, const char *cert, const char *key)
@@ -1777,7 +1785,7 @@ static int tcp_connect_bounded(const char *host, const char *port)
 		if (ai->ai_family != (pass ? AF_INET : AF_INET6)) continue;
 		int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 		if (sfd < 0) continue;
-		/* Small HTTPS header/body writes must not wait on Nagle +
+		/* Small bus writes must not wait on Nagle +
 		 * delayed-ACK (~40ms) per request. */
 		int nodelay = 1;
 		setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -1842,173 +1850,203 @@ static SSL *tls_client_setup(SSL_CTX *ctx, int fd, const char *host)
 	return ssl;
 }
 
-/* Read one response framed by Content-Length (the connection stays usable),
- * or, if the response carries no Content-Length header, until EOF (the
- * connection is then considered closed). Returns a malloc'd body or NULL. */
-static char *read_http_body(SSL *ssl, int *reuse_ok)
+static bool ssl_write_all(SSL *ssl, const void *buf, size_t len)
 {
-	size_t cap = 4096, len = 0;
-	char *raw = malloc(cap);
-	if (!raw) return NULL;
-	size_t body_start = 0, need = 0;
-	int have_headers = 0, have_need = 0, no_len = 0;
-	*reuse_ok = 0;
-	for (;;) {
-		if (have_need && len >= body_start + need) { *reuse_ok = 1; break; }
-		if (len + 1024 + 1 > cap) {
-			size_t ncap = cap * 2;
-			char *grown = realloc(raw, ncap);
-			if (!grown) break;
-			raw = grown; cap = ncap;
-		}
-		int n = SSL_read(ssl, raw + len, (int)(cap - len - 1));
-		if (n <= 0) {
-			/* EOF-delimited body: complete only when the response
-			 * had no Content-Length (that shape is EOF-terminated). */
-			if (no_len && have_headers) break;
-			free(raw);
-			return NULL;
-		}
-		len += (size_t)n;
-		raw[len] = 0;
-		if (!have_headers) {
-			char *hdr_end = strstr(raw, "\r\n\r\n");
-			if (hdr_end) {
-				have_headers = 1;
-				body_start = (size_t)(hdr_end - raw) + 4;
-				if (strncmp(raw, "HTTP/1.1 200", 12) != 0 && strncmp(raw, "HTTP/1.0 200", 12) != 0) {
-					free(raw);
-					return NULL;
-				}
-				char hcopy[1024];
-				size_t hlen = body_start < sizeof(hcopy) ? body_start : sizeof(hcopy) - 1;
-				memcpy(hcopy, raw, hlen);
-				hcopy[hlen] = 0;
-				for (char *q = hcopy; *q; q++) *q = (char)tolower((unsigned char)*q);
-				char *cl = strstr(hcopy, "content-length:");
-				if (cl) {
-					need = (size_t)strtoul(cl + 15, NULL, 10);
-					have_need = 1;
-				} else {
-					no_len = 1;
-				}
-			}
-		}
-		if (len > 256 * 1024) { free(raw); return NULL; }
-	}
-	raw[body_start + need] = 0;
-	char *resp_body = strdup(raw + body_start);
-	free(raw);
-	return resp_body;
-}
-
-static bool https_parse_url(const char *url, char host[256], char port[16],
-			    char hostport[256])
-{
-	if (strncmp(url, "https://", 8) != 0)
-		return false;
-	const char *p = url + 8;
-	const char *slash = strchr(p, '/');
-	if (slash) {
-		size_t n = (size_t)(slash - p);
-		if (n >= 256) return false;
-		memcpy(hostport, p, n);
-		hostport[n] = 0;
-	} else {
-		snprintf(hostport, 256, "%s", p);
-	}
-	snprintf(port, 16, "443");
-	if (hostport[0] == '[') {
-		char *end = strchr(hostport, ']');
-		if (!end) return false;
-		size_t n = (size_t)(end - (hostport + 1));
-		if (n >= 256) return false;
-		memcpy(host, hostport + 1, n);
-		host[n] = 0;
-		if (end[1] == ':')
-			snprintf(port, 16, "%s", end + 2);
-		else if (end[1] != 0)
+	const unsigned char *p = buf;
+	while (len > 0) {
+		int n = SSL_write(ssl, p, len > INT_MAX ? INT_MAX : (int)len);
+		if (n <= 0)
 			return false;
-	} else {
-		snprintf(host, 256, "%s", hostport);
-		char *colon = strrchr(host, ':');
-		if (colon) {
-			snprintf(port, 16, "%s", colon + 1);
-			*colon = 0;
-		}
+		p += n;
+		len -= (size_t)n;
 	}
 	return true;
 }
 
-static int pool_acquire(const char *url, const char *host, const char *port,
-			const char *cert, const char *key, const char *ca)
+static bool ssl_read_exact(SSL *ssl, void *buf, size_t len)
 {
-	int idx = pool_find(url);
-	if (idx >= 0 && !g_pool[idx].ssl) idx = -1;
-	if (idx < 0) {
-		idx = pool_slot();
-		struct pooled_conn *npc = &g_pool[idx];
-		pool_close(idx);
-		npc->ctx = make_client_ctx(ca, cert, key);
-		if (!npc->ctx) return -1;
-		npc->fd = tcp_connect_bounded(host, port);
-		if (npc->fd < 0) { pool_close(idx); return -1; }
-		npc->ssl = tls_client_setup(npc->ctx, npc->fd, host);
-		if (!npc->ssl) { pool_close(idx); return -1; }
-		snprintf(npc->url, sizeof(npc->url), "%s", url);
+	unsigned char *p = buf;
+	while (len > 0) {
+		int n = SSL_read(ssl, p, len > INT_MAX ? INT_MAX : (int)len);
+		if (n <= 0)
+			return false;
+		p += n;
+		len -= (size_t)n;
 	}
-	return idx;
+	return true;
 }
 
-/* Establish/pool the TLS connection before sampling event send time. */
-static bool https_preconnect(const char *url, const char *cert, const char *key,
-			     const char *ca)
+static bool ssl_read_delimited(SSL *ssl, unsigned char **out, size_t *out_len)
 {
-	char host[256], port[16], hostport[256];
-	if (!https_parse_url(url, host, port, hostport))
+	unsigned char hdr[10];
+	size_t hlen = 0, flen = 0;
+	unsigned shift = 0;
+	bool done = false;
+	while (hlen < sizeof(hdr)) {
+		if (!ssl_read_exact(ssl, &hdr[hlen], 1))
+			return false;
+		unsigned char b = hdr[hlen++];
+		flen |= (size_t)(b & 0x7f) << shift;
+		if (!(b & 0x80)) {
+			done = true;
+			break;
+		}
+		shift += 7;
+	}
+	if (!done || flen > 16u * 1024u * 1024u)
 		return false;
-	return pool_acquire(url, host, port, cert, key, ca) >= 0;
+	unsigned char *buf = malloc(hlen + flen);
+	if (!buf)
+		return false;
+	memcpy(buf, hdr, hlen);
+	if (flen && !ssl_read_exact(ssl, buf + hlen, flen)) {
+		free(buf);
+		return false;
+	}
+	*out = buf;
+	*out_len = hlen + flen;
+	return true;
 }
 
-static char *https_request(const char *url, const char *method, const char *path,
-			   const char *req_body, size_t body_len,
-			   const char *cert, const char *key, const char *ca, size_t *out_len)
+/* Synchronous raw delimited-protobuf request on a dedicated TLS connection.
+ * Used only for control-plane bootstrap/poll paths (desired, transport,
+ * pstore); EAP/auth traffic uses the non-blocking multi-connection pool. */
+static bool bus_sync_request(int controller_idx, const char *method,
+			     const char *path, const void *req_msg,
+			     const pb_msgdesc_t *req_fields, void *resp_msg,
+			     const pb_msgdesc_t *resp_fields)
 {
-	char host[256], port[16], hostport[256];
-	if (!https_parse_url(url, host, port, hostport))
-		return NULL;
-	/* Two attempts: reuse the pooled connection; on any failure rebuild
-	 * it once and retry. Preserves old behavior for unreachable
-	 * controllers (bounded work, then fail) while never losing a request
-	 * to a stale pooled connection. */
-	for (int attempt = 0; attempt < 2; attempt++) {
-		int idx = pool_acquire(url, host, port, cert, key, ca);
-		if (idx < 0) return NULL;
-		struct pooled_conn *pc = &g_pool[idx];
-		char req[1024];
-		int rlen = snprintf(req, sizeof(req),
-			"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
-			method, path, hostport, body_len);
-		if (rlen < 0 || rlen >= (int)sizeof(req) ||
-		    SSL_write(pc->ssl, req, rlen) != rlen ||
-		    (body_len && SSL_write(pc->ssl, req_body, (int)body_len) != (int)body_len)) {
-			fprintf(stderr, "tls write failed: %s\n", host);
-			pool_close(idx);
-			continue;
-		}
-		int reuse_ok = 0;
-		char *resp_body = read_http_body(pc->ssl, &reuse_ok);
-		if (!resp_body) {
-			fprintf(stderr, "tls read failed: %s\n", host);
-			pool_close(idx);
-			continue;
-		}
-		pc->last_use = time(NULL);
-		if (!reuse_ok) pool_close(idx);
-		if (out_len) *out_len = strlen(resp_body);
-		return resp_body;
+	if (controller_idx < 0 || controller_idx >= g_cfg.controller_count ||
+	    !method || !path)
+		return false;
+	char host[256];
+	controller_host_from_url(g_cfg.controllers[controller_idx], host, sizeof(host));
+	if (!host[0])
+		return false;
+	char port[16];
+	snprintf(port, sizeof(port), "%d", g_cfg.bus_port > 0 ? g_cfg.bus_port : 7446);
+	SSL_CTX *ctx = make_client_ctx(g_cfg.ca, g_cfg.cert, g_cfg.key);
+	if (!ctx)
+		return false;
+	int fd = tcp_connect_bounded(host, port);
+	if (fd < 0) {
+		SSL_CTX_free(ctx);
+		return false;
 	}
-	return NULL;
+	SSL *ssl = tls_client_setup(ctx, fd, host);
+	if (!ssl) {
+		close(fd);
+		SSL_CTX_free(ctx);
+		return false;
+	}
+	bool ok = false;
+	unsigned char *frame = NULL;
+	size_t flen = 0;
+	unsigned char *rframe = NULL;
+	size_t rlen = 0;
+	wifictl_AgentBusMessage hello = wifictl_AgentBusMessage_init_zero;
+	hello.which_kind = wifictl_AgentBusMessage_hello_tag;
+	snprintf(hello.kind.hello.ap, sizeof(hello.kind.hello.ap), "%s", agent_ap_name());
+	hello.kind.hello.proto = 1;
+	size_t hsize = 0;
+	if (!pb_get_encoded_size(&hsize, wifictl_AgentBusMessage_fields, &hello))
+		goto out;
+	frame = malloc(hsize + 10);
+	if (!frame)
+		goto out;
+	pb_ostream_t hs = pb_ostream_from_buffer(frame, hsize + 10);
+	if (!pb_encode_delimited(&hs, wifictl_AgentBusMessage_fields, &hello) ||
+	    !ssl_write_all(ssl, frame, hs.bytes_written))
+		goto out;
+	free(frame); frame = NULL;
+	if (!ssl_read_delimited(ssl, &rframe, &rlen))
+		goto out;
+	wifictl_AgentBusMessage hresp = wifictl_AgentBusMessage_init_zero;
+	pb_istream_t hrs = pb_istream_from_buffer(rframe, rlen);
+	bool hok = pb_decode_delimited(&hrs, wifictl_AgentBusMessage_fields, &hresp) &&
+		   hresp.which_kind == wifictl_AgentBusMessage_hello_tag;
+	pb_release(wifictl_AgentBusMessage_fields, &hresp);
+	free(rframe); rframe = NULL;
+	if (!hok)
+		goto out;
+
+	unsigned char *req_body = NULL;
+	size_t req_body_len = 0;
+	if (req_msg && req_fields) {
+		if (!pb_get_encoded_size(&req_body_len, req_fields, req_msg))
+			goto out;
+		req_body = malloc(req_body_len ? req_body_len : 1);
+		if (!req_body)
+			goto out;
+		pb_ostream_t ros = pb_ostream_from_buffer(req_body, req_body_len);
+		if (!pb_encode(&ros, req_fields, req_msg)) {
+			free(req_body);
+			goto out;
+		}
+		req_body_len = ros.bytes_written;
+	}
+	static uint64_t sync_id;
+	wifictl_AgentBusMessage req = wifictl_AgentBusMessage_init_zero;
+	req.which_kind = wifictl_AgentBusMessage_request_tag;
+	req.kind.request.id = ++sync_id;
+	snprintf(req.kind.request.method, sizeof(req.kind.request.method), "%s", method);
+	snprintf(req.kind.request.path, sizeof(req.kind.request.path), "%s", path);
+	req.kind.request.body_format = req_body ? 1 : 0;
+	pb_bytes_array_t *ba = NULL;
+	if (req_body_len) {
+		ba = malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(req_body_len));
+		if (!ba) {
+			free(req_body);
+			goto out;
+		}
+		ba->size = (pb_size_t)req_body_len;
+		memcpy(ba->bytes, req_body, req_body_len);
+		req.kind.request.body = ba;
+	}
+	free(req_body);
+	size_t rsize = 0;
+	if (!pb_get_encoded_size(&rsize, wifictl_AgentBusMessage_fields, &req)) {
+		free(ba);
+		goto out;
+	}
+	frame = malloc(rsize + 10);
+	if (!frame) {
+		free(ba);
+		goto out;
+	}
+	pb_ostream_t rs = pb_ostream_from_buffer(frame, rsize + 10);
+	bool encoded = pb_encode_delimited(&rs, wifictl_AgentBusMessage_fields, &req);
+	free(ba);
+	if (!encoded || !ssl_write_all(ssl, frame, rs.bytes_written))
+		goto out;
+	free(frame); frame = NULL;
+	if (!ssl_read_delimited(ssl, &rframe, &rlen))
+		goto out;
+	wifictl_AgentBusMessage resp = wifictl_AgentBusMessage_init_zero;
+	pb_istream_t rrs = pb_istream_from_buffer(rframe, rlen);
+	if (!pb_decode_delimited(&rrs, wifictl_AgentBusMessage_fields, &resp)) {
+		pb_release(wifictl_AgentBusMessage_fields, &resp);
+		goto out;
+	}
+	if (resp.which_kind == wifictl_AgentBusMessage_response_tag &&
+	    !strncmp(resp.kind.response.status, "200", 3)) {
+		if (!resp_fields || !resp_msg) {
+			ok = true;
+		} else if (resp.kind.response.body) {
+			pb_istream_t bstream = pb_istream_from_buffer(
+				resp.kind.response.body->bytes,
+				resp.kind.response.body->size);
+			ok = pb_decode(&bstream, resp_fields, resp_msg);
+		}
+	}
+	pb_release(wifictl_AgentBusMessage_fields, &resp);
+out:
+	free(frame);
+	free(rframe);
+	SSL_free(ssl);
+	close(fd);
+	SSL_CTX_free(ctx);
+	return ok;
 }
 
 static bool safe_ifaces(const char *s)
@@ -2734,7 +2772,7 @@ struct pmksa_req_ctx {
 static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
 			   const char *body, size_t body_len)
 {
-	(void)status; (void)body_len;
+	(void)status;
 	struct pmksa_req_ctx *ctx = vctx;
 	if (!ctx)
 		return;
@@ -2748,51 +2786,40 @@ static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
 		}
 	}
 	if (pending_idx < 0)
-		return; /* forgotten or reset while request was in flight */
+		return;
 	g_ondemand_pending[pending_idx] =
 		g_ondemand_pending[--g_ondemand_pending_n];
-	if (!ok || !body)
+	if (!ok || !body || !body_len)
 		return;
-	json_object *root = json_tokener_parse(body);
-	if (!root)
+	wifictl_PmksaGetResponse msg = wifictl_PmksaGetResponse_init_zero;
+	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)body, body_len);
+	if (!pb_decode(&stream, wifictl_PmksaGetResponse_fields, &msg))
 		return;
-	json_object *pm = NULL;
-	if (json_object_object_get_ex(root, "pmksa", &pm) && pm &&
-	    json_object_get_type(pm) == json_type_object) {
-		const char *pmk = json_get_string(pm, "pmk");
-		const char *pmkid = json_get_string(pm, "pmkid");
-		const char *pif = json_get_string(pm, "iface");
-		json_object *o = NULL;
-		int akmp = 1, expires = 43200;
-		if (json_object_object_get_ex(pm, "akmp", &o) && o)
-			akmp = json_object_get_int(o);
-		if (json_object_object_get_ex(pm, "expires_s", &o) && o)
-			expires = json_object_get_int(o);
-		if (expires <= 0 || expires > 86400)
-			expires = 43200;
-		if (akmp <= 0)
-			akmp = 1;
-		bool hex_ok = pmk && strlen(pmk) == 64 &&
-			      pmkid && strlen(pmkid) == 32 &&
-			      (!pif || !strcmp(pif, ctx->ifname));
-		if (hex_ok) {
-			for (const char *p = pmk; *p; p++)
-				if (!isxdigit((unsigned char)*p)) hex_ok = false;
-			for (const char *p = pmkid; *p; p++)
-				if (!isxdigit((unsigned char)*p)) hex_ok = false;
-		}
-		if (hex_ok && pmksa_add_ubus(ctx->ifname, ctx->cmac, pmk, pmkid,
-					     akmp, expires)) {
-			if (g_ondemand_pmksa_n < AP_MAX_STAS) {
-				struct ondemand_pmksa *e =
-					&g_ondemand_pmksa[g_ondemand_pmksa_n++];
-				snprintf(e->iface, sizeof(e->iface), "%s", ctx->ifname);
-				snprintf(e->mac, sizeof(e->mac), "%s", ctx->cmac);
-				snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
-			}
+	if (!msg.ok || !msg.found || !msg.has_pmksa)
+		return;
+	const wifictl_PmksaInfo *pm = &msg.pmksa;
+	char pmk[65], pmkid[33];
+	if (pm->pmk.size != 32 || pm->pmkid.size != 16)
+		return;
+	if (hex_encode(pm->pmk.bytes, (int)pm->pmk.size, pmk, sizeof(pmk)) < 0 ||
+	    hex_encode(pm->pmkid.bytes, (int)pm->pmkid.size, pmkid, sizeof(pmkid)) < 0)
+		return;
+	if (pm->iface[0] && strcmp(pm->iface, ctx->ifname))
+		return;
+	int akmp = (int)pm->akmp;
+	int expires = (int)pm->expires_s;
+	if (expires <= 0 || expires > 86400)
+		expires = 43200;
+	if (akmp <= 0)
+		akmp = 1;
+	if (pmksa_add_ubus(ctx->ifname, ctx->cmac, pmk, pmkid, akmp, expires)) {
+		if (g_ondemand_pmksa_n < AP_MAX_STAS) {
+			struct ondemand_pmksa *e = &g_ondemand_pmksa[g_ondemand_pmksa_n++];
+			snprintf(e->iface, sizeof(e->iface), "%s", ctx->ifname);
+			snprintf(e->mac, sizeof(e->mac), "%s", ctx->cmac);
+			snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
 		}
 	}
-	json_object_put(root);
 }
 
 /* On-demand PMKSA lookup from the controller key service. Called on probe,
@@ -2823,11 +2850,9 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	}
 	if (g_ondemand_pmksa_n + g_ondemand_pending_n >= AP_MAX_STAS)
 		return;
-	char body[256];
-	int blen = snprintf(body, sizeof(body),
-			    "{\"mac\":\"%s\",\"iface\":\"%s\"}", cmac, ifname);
-	if (blen <= 0 || blen >= (int)sizeof(body))
-		return;
+	wifictl_PmksaGetRequest msg = wifictl_PmksaGetRequest_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
+	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
 	struct pmksa_req_ctx *ctx = calloc(1, sizeof(*ctx));
 	if (!ctx)
 		return;
@@ -2845,8 +2870,9 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	snprintf(pe->iface, sizeof(pe->iface), "%s", ifname);
 	snprintf(pe->mac, sizeof(pe->mac), "%s", cmac);
 	pe->token = ctx->token;
-	if (!agent_bus_request("POST", "/v1/agent/pmksa/get", body, (size_t)blen,
-			       fetch_pmksa_cb, ctx)) {
+	if (!agent_bus_request_pb("POST", "/v1/agent/pmksa/get", &msg,
+				  wifictl_PmksaGetRequest_fields,
+				  fetch_pmksa_cb, ctx)) {
 		/* bus took ownership of ctx; remove pending marker */
 		for (int j = 0; j < g_ondemand_pending_n; j++) {
 			if (g_ondemand_pending[j].token == pe->token) {
@@ -2918,13 +2944,18 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 {
 	if (!ifname || !safe_ft_token(ifname) || !mac || !tk || !suite || !aa)
 		return;
-	char body[360];
-	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"tk\":\"%s\",\"suite\":\"%s\",\"aa\":\"%s\",\"ft\":%s}",
-			 mac, ifname, tk, suite, aa, ft ? "true" : "false");
-	if (n <= 0 || n >= (int)sizeof(body))
+	wifictl_TkReport msg = wifictl_TkReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	snprintf(msg.suite, sizeof(msg.suite), "%s", suite);
+	snprintf(msg.aa, sizeof(msg.aa), "%s", aa);
+	msg.ft = ft;
+	int tlen = hex_to_bytes(tk, msg.tk.bytes, sizeof(msg.tk.bytes));
+	if (tlen < 0)
 		return;
-	if (!agent_bus_request("POST", "/v1/agent/tk", body, (size_t)n, NULL, NULL))
+	msg.tk.size = (pb_size_t)tlen;
+	if (!agent_bus_request_pb("POST", "/v1/agent/tk", &msg,
+				  wifictl_TkReport_fields, NULL, NULL))
 		fprintf(stderr, "keyed tk bus enqueue failed for %s on %s\n", mac, ifname);
 }
 
@@ -2981,12 +3012,15 @@ static void report_sta_pmk(const char *iface, const char *mac)
 		for (const char *p = pmk; *p; p++)
 			if (!isxdigit((unsigned char)*p)) ok = false;
 	if (ok) {
-		char body[256];
-		int n = snprintf(body, sizeof(body),
-				 "{\"mac\":\"%s\",\"iface\":\"%s\",\"xxkey\":\"%s\"}",
-				 mac, iface, pmk);
-		if (n > 0 && n < (int)sizeof(body))
-			agent_bus_request("POST", "/v1/agent/xxkey", body, (size_t)n, NULL, NULL);
+		wifictl_XxkeyReport msg = wifictl_XxkeyReport_init_zero;
+		snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+		snprintf(msg.iface, sizeof(msg.iface), "%s", iface);
+		int klen = hex_to_bytes(pmk, msg.xxkey.bytes, sizeof(msg.xxkey.bytes));
+		if (klen == 32) {
+			msg.xxkey.size = (pb_size_t)klen;
+			agent_bus_request_pb("POST", "/v1/agent/xxkey", &msg,
+					     wifictl_XxkeyReport_fields, NULL, NULL);
+		}
 	}
 	json_object_put(root);
 }
@@ -3008,13 +3042,12 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 		 m[0], m[1], m[2], m[3], m[4], m[5]);
 	seen_client_forget(ifname, cmac);
 	(void)take_pending_assoc(ifname, cmac);
-	char body[256];
-	int n = snprintf(body, sizeof(body),
-			 "{\"mac\":\"%s\",\"iface\":\"%s\",\"reason\":%u}",
-			 cmac, ifname, reason);
-	if (n <= 0 || n >= (int)sizeof(body))
-		return;
-	agent_bus_request("POST", "/v1/agent/disconnect", body, (size_t)n, NULL, NULL);
+	wifictl_DisconnectReport msg = wifictl_DisconnectReport_init_zero;
+	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
+	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	msg.reason = reason;
+	agent_bus_request_pb("POST", "/v1/agent/disconnect", &msg,
+			     wifictl_DisconnectReport_fields, NULL, NULL);
 }
 
 static void assoc_bus_cb(void *ctx, bool ok, const char *status,
@@ -3114,18 +3147,16 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 
 static void post_bfd_state(const char *ip, bool up)
 {
-	char body[256];
-	int n = snprintf(body, sizeof(body), "{\"peer\":\"%s\",\"up\":%s}",
-			 ip, up ? "true" : "false");
-	if (n <= 0 || n >= (int)sizeof(body))
-		return;
+	wifictl_BfdReport msg = wifictl_BfdReport_init_zero;
+	snprintf(msg.peer, sizeof(msg.peer), "%s", ip);
+	msg.up = up;
 	for (int i = 0; i < g_cfg.controller_count; i++)
-		agent_bus_request_to(i, "POST", "/v1/agent/bfd", body, (size_t)n,
-				     NULL, NULL);
+		agent_bus_request_pb_to(i, "POST", "/v1/agent/bfd", &msg,
+					wifictl_BfdReport_fields, NULL, NULL);
 }
 
-/// Extract the controller host from an https://[v6]:port/... or
-/// https://host:port/... URL. IPv6 literals are returned without brackets.
+/// Extract the controller host from a configured controller URL
+/// (https://[v6]:port/... or https://host:port/...).
 static void controller_host_from_url(const char *url, char *out, size_t outlen)
 {
 	out[0] = 0;
@@ -3250,7 +3281,8 @@ static struct {
  * helper on an unlinked descriptor, outside argv, logs and desired state. */
 static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 {
-	char req[128] = "{\"mode\":\"ipsec\"}";
+	wifictl_TransportRequest req = wifictl_TransportRequest_init_zero;
+	snprintf(req.mode, sizeof(req.mode), "%s", wg ? "wireguard" : "ipsec");
 	if (wg) {
 		char key[64] = "";
 		FILE *pub = popen("/usr/sbin/tunnel-setup wg-pubkey", "r");
@@ -3258,7 +3290,7 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 		bool ok = fgets(key, sizeof(key), pub) != NULL;
 		key[strcspn(key, "\r\n")] = 0;
 		if (pclose(pub) || !ok || strlen(key) != 44) return -1;
-		snprintf(req, sizeof(req), "{\"mode\":\"wireguard\",\"public_key\":\"%s\"}", key);
+		snprintf(req.public_key, sizeof(req.public_key), "%s", key);
 	}
 	char path[] = "/var/run/wifictl-peer.XXXXXX";
 	int fd = mkostemp(path, O_CLOEXEC);
@@ -3266,32 +3298,24 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 	if (unlink(path)) { close(fd); return -1; }
 	int n = 0, rc = -1;
 	for (int i = 0; i < g_cfg.controller_count && n < 2; i++) {
-		char *body = https_request(g_cfg.controllers[i], "POST", "/v1/agent/transport",
-					   req, strlen(req), g_cfg.cert, g_cfg.key, g_cfg.ca, NULL);
-		if (body) {
-			json_object *reply = json_tokener_parse(body);
-			OPENSSL_cleanse(body, strlen(body));
-			free(body);
-			if (!reply) goto out;
-			const char *ip = json_get_string(reply, "endpoint");
-			/* IKE authenticates by certificate: the ipsec reply carries the
-			 * controller cert CN to pin as the remote IKE identity. */
-			const char *key = wg ? json_get_string(reply, "public_key")
-					    : json_get_string(reply, "id");
-			if (!wg && (!key || !*key || strlen(key) > 63)) {
-				json_object_put(reply);
-				goto out;
+		wifictl_TransportResponse resp = wifictl_TransportResponse_init_zero;
+		bool ok = bus_sync_request(i, "POST", "/v1/agent/transport",
+					   &req, wifictl_TransportRequest_fields,
+					   &resp, wifictl_TransportResponse_fields);
+		if (ok) {
+			const char *ip = resp.endpoint;
+			const char *key = wg ? resp.public_key : resp.id;
+			if (!wg && (!*key || strlen(key) > 63))
+				ok = false;
+			else if (!transport_peer_valid(ip, key, wg) ||
+				 !transport_peer_matches(g_cfg.controllers[i], ip))
+				ok = false;
+			if (ok) {
+				snprintf(transport_cache[i].ip, INET6_ADDRSTRLEN, "%s", ip);
+				snprintf(transport_cache[i].key, sizeof(transport_cache[i].key), "%s", key);
 			}
-			if (!transport_peer_valid(ip, key, wg) ||
-			    !transport_peer_matches(g_cfg.controllers[i], ip)) {
-				json_object_put(reply);
-				goto out;
-			}
-			snprintf(transport_cache[i].ip, INET6_ADDRSTRLEN, "%s", ip);
-			snprintf(transport_cache[i].key, sizeof(transport_cache[i].key), "%s", key);
-			json_object_put(reply);
 		}
-		/* Preserve established peer slots across a missed HTTPS poll. */
+		/* Preserve established peer slots across a missed poll. */
 		if (!transport_cache[i].ip[0]) continue;
 		if (i && (!strcmp(transport_cache[i].ip, transport_cache[0].ip) ||
 			  (wg && !strcmp(transport_cache[i].key, transport_cache[0].key))))
@@ -3514,19 +3538,6 @@ static bool post_binding(const char *ip, const char *mac)
 					    NULL, NULL))
 			return true;
 	}
-	char body[256];
-	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv4\":\"%s\"}", mac, ip);
-	if (n <= 0 || n >= (int)sizeof(body))
-		return false;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t len = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/binding",
-					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-		if (resp) {
-			free(resp);
-			return true;
-		}
-	}
 	fprintf(stderr, "binding report failed for %s %s\n", mac, ip);
 	return false;
 }
@@ -3541,19 +3552,6 @@ static bool post_binding6(const char *ip6, const char *mac)
 					    &msg, wifictl_BindingReport_fields,
 					    NULL, NULL))
 			return true;
-	}
-	char body[300];
-	int n = snprintf(body, sizeof(body), "{\"mac\":\"%s\",\"ipv6\":\"%s\"}", mac, ip6);
-	if (n <= 0 || n >= (int)sizeof(body))
-		return false;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t len = 0;
-		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/binding",
-					   body, (size_t)n, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-		if (resp) {
-			free(resp);
-			return true;
-		}
 	}
 	fprintf(stderr, "binding report failed for %s %s\n", mac, ip6);
 	return false;
@@ -4320,8 +4318,8 @@ static void poll_bindings(void)
 	if (!g_cfg.report_bindings || !g_cfg.binding_iface || !*g_cfg.binding_iface)
 		return;
 	arp_snoop_start();
-	// Report bindings to the controller. https_request pays a fresh TCP +
-	// TLS handshake per call, so cost is dominated by request count, not
+	// Report bindings to the controller. Requests are protobuf frames on the
+	// pooled mTLS bus, so cost is dominated by request count, not
 	// frame volume: each pair is re-posted only when new/changed or when
 	// its 10-min refresh falls due (controller TTL is 1h), bounded by a
 	// per-cycle budget so a cold restart drains its backlog gradually
@@ -5108,42 +5106,31 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	 * One POST with the full list: the server replaces the whole per-AP
 	 * map, so per-BSS posts would leave only the last BSS registered. */
 	{
-		char body[8192];
-		int off = 0;
-		off += snprintf(body + off, sizeof(body) - (size_t)off, "[");
-		for (int j = 0; j < nkeyed && off < (int)sizeof(body); j++) {
+		wifictl_KeyedBssList msg = wifictl_KeyedBssList_init_zero;
+		for (int j = 0; j < nkeyed &&
+		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
 			char mac[32];
 			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
 				continue;
-			int n = snprintf(body + off, sizeof(body) - (size_t)off,
-					 "%s{\"ifname\":\"%s\",\"mac\":\"%s\"}",
-					 j ? "," : "", keyed_ifnames[j], mac);
-			if (n <= 0 || n >= (int)sizeof(body) - off)
-				break;
-			off += n;
+			wifictl_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+			snprintf(e->ifname, sizeof(e->ifname), "%s", keyed_ifnames[j]);
+			snprintf(e->mac, sizeof(e->mac), "%s", mac);
 		}
-		if (nkeyed > 0 && off < (int)sizeof(body)) {
-			off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
-			for (int c = 0; c < g_cfg.controller_count && off < (int)sizeof(body); c++) {
-				size_t rlen = 0;
-				char *resp = https_request(g_cfg.controllers[c], "POST", "/v1/agent/keyed",
-							   body, (size_t)off, g_cfg.cert, g_cfg.key,
-							   g_cfg.ca, &rlen);
-				if (resp) {
-					free(resp);
+		if (msg.entries_count) {
+			for (int c = 0; c < g_cfg.controller_count; c++) {
+				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/keyed",
+							    &msg, wifictl_KeyedBssList_fields,
+							    NULL, NULL))
 					break;
-				}
 			}
 		}
 	}
 	/* Report every BSS netdev MAC to the controller so 802.11r can build
 	 * hostapd R0KH/R1KH peer lists for floorplan neighbors. */
 	{
-		char body[4096];
-		int off = 0;
-		off += snprintf(body + off, sizeof(body) - (size_t)off, "[");
-		int count = 0;
-		for (int j = 0; j < nwait && off < (int)sizeof(body); j++) {
+		wifictl_BssList msg = wifictl_BssList_init_zero;
+		for (int j = 0; j < nwait &&
+		     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); j++) {
 			char mac[32];
 			if (read_iface_mac(wait_ifnames[j], mac, sizeof(mac)) != 0)
 				continue;
@@ -5152,26 +5139,17 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			if (sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
 				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
 				continue;
-			int n = snprintf(body + off, sizeof(body) - (size_t)off,
-					 "%s{\"ifname\":\"%s\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\"}",
-					 count ? "," : "", wait_ifnames[j],
-					 m[0], m[1], m[2], m[3], m[4], m[5]);
-			if (n <= 0 || n >= (int)sizeof(body) - off)
-				break;
-			off += n;
-			count++;
+			wifictl_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
+			snprintf(e->ifname, sizeof(e->ifname), "%s", wait_ifnames[j]);
+			snprintf(e->mac, sizeof(e->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+				 m[0], m[1], m[2], m[3], m[4], m[5]);
 		}
-		if (count > 0 && off < (int)sizeof(body)) {
-			off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
-			for (int c = 0; c < g_cfg.controller_count && off < (int)sizeof(body); c++) {
-				size_t rlen = 0;
-				char *resp = https_request(g_cfg.controllers[c], "POST",
-							   "/v1/agent/bss", body, (size_t)off,
-							   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-				if (resp) {
-					free(resp);
+		if (msg.entries_count) {
+			for (int c = 0; c < g_cfg.controller_count; c++) {
+				if (agent_bus_request_pb_to(c, "POST", "/v1/agent/bss",
+							    &msg, wifictl_BssList_fields,
+							    NULL, NULL))
 					break;
-				}
 			}
 		}
 	}
@@ -5354,10 +5332,10 @@ static void maybe_report_bss_inventory(void)
 {
 	if (!g_cfg.controller_count || !g_iface_count)
 		return;
-	char body[4096];
-	int off = snprintf(body, sizeof(body), "[");
-	int count = 0;
-	for (int i = 0; i < g_iface_count && off < (int)sizeof(body) - 128; i++) {
+	wifictl_BssInventoryList msg = wifictl_BssInventoryList_init_zero;
+	uint64_t h = 1469598103934665603ULL;
+	for (int i = 0; i < g_iface_count &&
+	     msg.entries_count < (pb_size_t)(sizeof(msg.entries) / sizeof(msg.entries[0])); i++) {
 		const struct iface_entry *e = &g_ifaces[i];
 		if (!e->bssid[0] || !e->ssid[0])
 			continue; /* status not polled yet */
@@ -5366,42 +5344,35 @@ static void maybe_report_bss_inventory(void)
 		if (sscanf(e->bssid, "%2x:%2x:%2x:%2x:%2x:%2x%1s",
 			   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
 			continue;
-		/* ubus/JSON-safe ifname and SSID (they round-trip into
-		 * neighbor reports; controller revalidates too). */
 		if (!safe_ft_token(e->name) || !ssid_ubus_safe(e->ssid))
 			continue;
-		int w = snprintf(body + off, sizeof(body) - (size_t)off,
-				 "%s{\"ifname\":\"%s\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
-				 "\"ssid\":\"%s\",\"op_class\":%u,\"channel\":%u}",
-				 count ? "," : "", e->name,
-				 m[0], m[1], m[2], m[3], m[4], m[5],
-				 e->ssid, e->op_class, e->channel);
-		if (w <= 0 || w >= (int)sizeof(body) - off)
-			break;
-		off += w;
-		count++;
+		wifictl_BssInventoryEntry *out = &msg.entries[msg.entries_count++];
+		snprintf(out->ifname, sizeof(out->ifname), "%s", e->name);
+		snprintf(out->bssid, sizeof(out->bssid),
+			 "%02x:%02x:%02x:%02x:%02x:%02x",
+			 m[0], m[1], m[2], m[3], m[4], m[5]);
+		snprintf(out->ssid, sizeof(out->ssid), "%s", e->ssid);
+		out->op_class = e->op_class;
+		out->channel = e->channel;
+		h = fnv1a_mix(h, out->ifname, strlen(out->ifname) + 1);
+		h = fnv1a_mix(h, out->bssid, strlen(out->bssid) + 1);
+		h = fnv1a_mix(h, out->ssid, strlen(out->ssid) + 1);
+		h = fnv1a_mix(h, &out->op_class, sizeof(out->op_class));
+		h = fnv1a_mix(h, &out->channel, sizeof(out->channel));
 	}
-	if (count <= 0)
+	if (!msg.entries_count)
 		return;
-	off += snprintf(body + off, sizeof(body) - (size_t)off, "]");
-	uint64_t h = fnv1a(body);
 	static uint64_t last_sent_hash;
 	static bool sent_once;
-	/* Only ever replace the controller's map with a COMPLETE snapshot:
-	 * a partial body (some ifaces not re-polled yet) would wipe the
-	 * neighbor/steer/channel data the previous full report provided. */
 	if (sent_once && !iface_cache_complete(g_ifaces, g_iface_count))
 		return;
 	if (sent_once && h == last_sent_hash)
 		return;
 	for (int c = 0; c < g_cfg.controller_count; c++) {
-		size_t rlen = 0;
-		char *resp = https_request(g_cfg.controllers[c], "POST",
-					   "/v1/agent/bss-inventory", body, (size_t)off,
-					   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-		if (!resp)
+		if (!agent_bus_request_pb_to(c, "POST", "/v1/agent/bss-inventory",
+					     &msg, wifictl_BssInventoryList_fields,
+					     NULL, NULL))
 			continue;
-		free(resp);
 		last_sent_hash = h;
 		sent_once = true;
 		break;
@@ -5427,16 +5398,31 @@ static void flush_beacon_obs(void)
 {
 	if (!g_bcn_q_n || !g_cfg.controller_count)
 		return;
-	/* One POST per (iface, client) group; take_group emits and compacts. */
-	char body[2048];
 	while (g_bcn_q_n > 0) {
-		size_t len = bss_obs_take_group(body, sizeof(body), g_bcn_q, &g_bcn_q_n);
-		if (len <= 0)
-			break;
-		for (int c = 0; c < g_cfg.controller_count; c++) {
-			agent_bus_request_to(c, "POST", "/v1/agent/beacon-report",
-					     body, len, NULL, NULL);
+		wifictl_BeaconReport msg = wifictl_BeaconReport_init_zero;
+		snprintf(msg.iface, sizeof(msg.iface), "%s", g_bcn_q[0].iface);
+		snprintf(msg.client, sizeof(msg.client), "%s", g_bcn_q[0].client);
+		int w = 0;
+		for (int i = 0; i < g_bcn_q_n; i++) {
+			if (strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) ||
+			    strcmp(g_bcn_q[i].client, g_bcn_q[0].client)) {
+				g_bcn_q[w++] = g_bcn_q[i];
+				continue;
+			}
+			if (msg.reports_count < (pb_size_t)(sizeof(msg.reports) / sizeof(msg.reports[0]))) {
+				wifictl_BeaconObs *o = &msg.reports[msg.reports_count++];
+				snprintf(o->bssid, sizeof(o->bssid), "%s", g_bcn_q[i].bssid);
+				o->rcpi = (uint32_t)g_bcn_q[i].rcpi;
+				o->rsni = (uint32_t)g_bcn_q[i].rsni;
+			}
 		}
+		g_bcn_q_n = w;
+		if (!msg.reports_count)
+			continue;
+		for (int c = 0; c < g_cfg.controller_count; c++)
+			agent_bus_request_pb_to(c, "POST", "/v1/agent/beacon-report",
+						&msg, wifictl_BeaconReport_fields,
+						NULL, NULL);
 	}
 }
 
@@ -6159,25 +6145,37 @@ static void flush_fp_events(void)
 	g_fp_last_flush = now;
 	while (g_fp_event_n > 0) {
 		int take = g_fp_event_n > 16 ? 16 : g_fp_event_n;
-		size_t cap = 3;
-		for (int i = 0; i < take; i++)
-			cap += strlen(g_fp_events[i]) + 1;
-		char *body = malloc(cap);
-		if (!body)
-			return;
-		size_t off = 0;
-		body[off++] = '[';
+		wifictl_FingerprintReport msg = wifictl_FingerprintReport_init_zero;
 		for (int i = 0; i < take; i++) {
-			size_t l = strlen(g_fp_events[i]);
-			if (i) body[off++] = ',';
-			memcpy(body + off, g_fp_events[i], l);
-			off += l;
+			json_object *ev = json_tokener_parse(g_fp_events[i]);
+			if (!ev)
+				continue;
+			wifictl_FingerprintEvent *out = &msg.events[msg.events_count];
+			const char *ty = json_get_string(ev, "type");
+			if (ty)
+				snprintf(out->type, sizeof(out->type), "%s", ty);
+			json_object *v = NULL;
+			if (json_object_object_get_ex(ev, "vlan", &v) && v)
+				out->vlan = (uint32_t)json_object_get_int64(v);
+			if (json_object_object_get_ex(ev, "observed_mono_ms", &v) && v) {
+				out->has_observed_mono_ms = true;
+				out->observed_mono_ms = (uint64_t)json_object_get_int64(v);
+			}
+			const char *fh = json_get_string(ev, "frame");
+			if (fh) {
+				int flen = hex_to_bytes(fh, out->frame.bytes, sizeof(out->frame.bytes));
+				if (flen > 0)
+					out->frame.size = (pb_size_t)flen;
+			}
+			json_object_put(ev);
+			msg.events_count++;
 		}
-		body[off++] = ']';
-		for (int c = 0; c < g_cfg.controller_count; c++)
-			agent_bus_request_to(c, "POST", "/v1/agent/fingerprint",
-					     body, off, NULL, NULL);
-		free(body);
+		if (msg.events_count) {
+			for (int c = 0; c < g_cfg.controller_count; c++)
+				agent_bus_request_pb_to(c, "POST", "/v1/agent/fingerprint",
+							&msg, wifictl_FingerprintReport_fields,
+							NULL, NULL);
+		}
 		for (int i = 0; i < take; i++)
 			free(g_fp_events[i]);
 		memmove(&g_fp_events[0], &g_fp_events[take], sizeof(g_fp_events[0]) * (g_fp_event_n - take));
@@ -6329,13 +6327,26 @@ static void poll_desired(void)
 	if (!g_cfg.controller_count)
 		return;
 	for (int i = 0; i < g_cfg.controller_count; i++) {
-		size_t len = 0;
-		char *body = https_request(g_cfg.controllers[i], "GET", "/v1/agent/desired",
-					   NULL, 0, g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-		if (!body) {
+		wifictl_DesiredState *req = calloc(1, sizeof(*req));
+		wifictl_DesiredState *resp = calloc(1, sizeof(*resp));
+		if (!req || !resp) {
+			free(req);
+			free(resp);
+			continue;
+		}
+		bool got = bus_sync_request(i, "GET", "/v1/agent/desired",
+					    req, wifictl_DesiredState_fields,
+					    resp, wifictl_DesiredState_fields);
+		free(req);
+		if (!got || resp->payload.size == 0) {
+			free(resp);
 			fprintf(stderr, "desired GET failed: %s\n", g_cfg.controllers[i]);
 			continue;
 		}
+		char *body = strndup((const char *)resp->payload.bytes, resp->payload.size);
+		free(resp);
+		if (!body)
+			continue;
 		uint64_t hash = desired_profile_hash(body);
 		if (g_cfg.apply_profile) {
 			json_object *desired = json_tokener_parse(body);
@@ -6655,12 +6666,67 @@ static void report_ap_info(void)
 	buf[n] = 0;
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) buf[--n] = 0;
 	if (n < 2 || buf[0] != '{') return;
-	for (int i = 0; i < g_cfg.controller_count; i++) {
-		char *resp = https_request(g_cfg.controllers[i], "POST", "/v1/agent/ap-info",
-					   buf, n, g_cfg.cert, g_cfg.key, g_cfg.ca, NULL);
-		if (!resp) fprintf(stderr, "ap_info report failed: %s\n", g_cfg.controllers[i]);
-		free(resp);
+	json_object *root = json_tokener_parse(buf);
+	if (!root)
+		return;
+	wifictl_ApInfoReport *msg = calloc(1, sizeof(*msg));
+	if (!msg) {
+		json_object_put(root);
+		return;
 	}
+	const char *v = json_get_string(root, "model");
+	if (v) snprintf(msg->model, sizeof(msg->model), "%s", v);
+	v = json_get_string(root, "board");
+	if (v) snprintf(msg->board, sizeof(msg->board), "%s", v);
+	v = json_get_string(root, "target");
+	if (v) snprintf(msg->target, sizeof(msg->target), "%s", v);
+	v = json_get_string(root, "arch");
+	if (v) snprintf(msg->arch, sizeof(msg->arch), "%s", v);
+	json_object *o = NULL;
+	if (json_object_object_get_ex(root, "mem_kb", &o) && o)
+		msg->mem_kb = (uint64_t)json_object_get_int64(o);
+	if (json_object_object_get_ex(root, "floorplan_assigned", &o) && o)
+		msg->floorplan_assigned = json_object_get_boolean(o) != 0;
+	json_object *radios = NULL;
+	if (json_object_object_get_ex(root, "radios", &radios) &&
+	    json_object_get_type(radios) == json_type_array) {
+		size_t nr = json_object_array_length(radios);
+		for (size_t i = 0; i < nr &&
+		     msg->radios_count < (pb_size_t)(sizeof(msg->radios) / sizeof(msg->radios[0])); i++) {
+			json_object *r = json_object_array_get_idx(radios, i);
+			if (!r || json_object_get_type(r) != json_type_object)
+				continue;
+			wifictl_ApInfoRadio *out = &msg->radios[msg->radios_count++];
+			if ((v = json_get_string(r, "phy"))) snprintf(out->phy, sizeof(out->phy), "%s", v);
+			if ((v = json_get_string(r, "driver"))) snprintf(out->driver, sizeof(out->driver), "%s", v);
+			if ((v = json_get_string(r, "device"))) snprintf(out->device, sizeof(out->device), "%s", v);
+			if ((v = json_get_string(r, "uci_section"))) snprintf(out->uci_section, sizeof(out->uci_section), "%s", v);
+			if ((v = json_get_string(r, "band"))) snprintf(out->band, sizeof(out->band), "%s", v);
+			if ((v = json_get_string(r, "channel_mhz"))) snprintf(out->channel_mhz, sizeof(out->channel_mhz), "%s", v);
+			if ((v = json_get_string(r, "width_mhz"))) snprintf(out->width_mhz, sizeof(out->width_mhz), "%s", v);
+			json_object *ifaces = NULL;
+			if (json_object_object_get_ex(r, "ifaces", &ifaces) &&
+			    json_object_get_type(ifaces) == json_type_array) {
+				size_t ni = json_object_array_length(ifaces);
+				for (size_t j = 0; j < ni &&
+				     out->ifaces_count < (pb_size_t)(sizeof(out->ifaces) / sizeof(out->ifaces[0])); j++) {
+					json_object *it = json_object_array_get_idx(ifaces, j);
+					if (!it || json_object_get_type(it) != json_type_object)
+						continue;
+					wifictl_ApInfoIface *io = &out->ifaces[out->ifaces_count++];
+					if ((v = json_get_string(it, "iface"))) snprintf(io->iface, sizeof(io->iface), "%s", v);
+					if ((v = json_get_string(it, "ssid"))) snprintf(io->ssid, sizeof(io->ssid), "%s", v);
+					if ((v = json_get_string(it, "encryption"))) snprintf(io->encryption, sizeof(io->encryption), "%s", v);
+					if ((v = json_get_string(it, "disabled"))) snprintf(io->disabled, sizeof(io->disabled), "%s", v);
+				}
+			}
+		}
+	}
+	json_object_put(root);
+	for (int i = 0; i < g_cfg.controller_count; i++)
+		agent_bus_request_pb_to(i, "POST", "/v1/agent/ap-info", msg,
+					wifictl_ApInfoReport_fields, NULL, NULL);
+	free(msg);
 }
 
 /* ---- pstore crash-log upload ----
@@ -6684,38 +6750,25 @@ static void upload_pstore(void)
 		fclose(f);
 		if (n == 0) continue;
 		raw[n] = 0;
-		/* JSON-escape the text minimally (newlines, quotes, backslashes) */
-		static char esc[512 * 1024];
-		size_t j = 0;
-		for (size_t i = 0; i < n && j < sizeof(esc) - 8; i++) {
-			unsigned char c = raw[i];
-			if (c == '\\' || c == '"') { esc[j++] = '\\'; esc[j++] = c; }
-			else if (c == '\n') { esc[j++] = '\\'; esc[j++] = 'n'; }
-			else if (c == '\r') { /* skip */ }
-			else if (c == '\t') { esc[j++] = '\\'; esc[j++] = 't'; }
-			else esc[j++] = c;
-		}
-		esc[j] = 0;
-		char body[512 * 1024];
-		int blen = snprintf(body, sizeof(body),
-			"{\"key\":{\"kind\":\"user_field\",\"client\":\"ap:%s\",\"field\":\"pstore\"},"
-			"\"value\":\"%s\",\"ttl_ms\":604800000}",
-			g_cfg.hostname ? g_cfg.hostname : "unknown", esc);
-		if (blen <= 0 || blen >= (int)sizeof(body)) continue;
+		wifictl_StateSetRequest *msg = calloc(1, sizeof(*msg));
+		if (!msg) continue;
+		snprintf(msg->client, sizeof(msg->client), "ap:%s",
+			 g_cfg.hostname ? g_cfg.hostname : agent_ap_name());
+		snprintf(msg->field, sizeof(msg->field), "pstore");
+		snprintf(msg->value, sizeof(msg->value), "%s", raw);
+		msg->ttl_ms = 604800000ULL;
 		for (int i = 0; i < g_cfg.controller_count; i++) {
-			size_t len = 0;
-			char *resp = https_request(g_cfg.controllers[i], "POST",
-						   "/v1/state/set", body, (size_t)blen,
-						   g_cfg.cert, g_cfg.key, g_cfg.ca, &len);
-			if (resp) {
+			if (bus_sync_request(i, "POST", "/v1/state/set",
+					     msg, wifictl_StateSetRequest_fields,
+					     NULL, NULL)) {
 				fprintf(stderr, "pstore uploaded %s (%zu bytes)\n", e->d_name, n);
-				free(resp);
 				char del[320];
-			snprintf(del, sizeof(del), "rm -f %s", path);
+				snprintf(del, sizeof(del), "rm -f %s", path);
 				system(del);
 				break;
 			}
 		}
+		free(msg);
 	}
 	closedir(d);
 }
@@ -6809,13 +6862,82 @@ static void ops_post_cb(struct uloop_timeout *timer)
 	g_ops_report = NULL;
 	pthread_mutex_unlock(&g_ops_report_lock);
 	if (json) {
-		size_t n = strlen(json);
-		for (int i = 0; i < g_cfg.controller_count; i++) {
-			size_t rlen = 0;
-			char *resp = https_request(g_cfg.controllers[i], "POST",
-						   "/v1/agent/ops", json, n,
-						   g_cfg.cert, g_cfg.key, g_cfg.ca, &rlen);
-			if (resp) { free(resp); break; }
+		json_object *root = json_tokener_parse(json);
+		if (root) {
+			wifictl_OpsReport *msg = calloc(1, sizeof(*msg));
+			if (msg) {
+				const char *v = json_get_string(root, "lldp_frame");
+				if (v) {
+					int l = hex_to_bytes(v, msg->lldp_frame.bytes, sizeof(msg->lldp_frame.bytes));
+					if (l > 0) msg->lldp_frame.size = (pb_size_t)l;
+				}
+				json_object *o = NULL;
+				if (json_object_object_get_ex(root, "link", &o) && o &&
+				    json_object_get_type(o) == json_type_object) {
+					msg->has_link = true;
+					if ((v = json_get_string(o, "iface")))
+						snprintf(msg->link.iface, sizeof(msg->link.iface), "%s", v);
+					msg->link.carrier = json_get_bool_or(o, "carrier", false);
+					json_object *n = NULL;
+					if (json_object_object_get_ex(o, "speed_mbps", &n) && n)
+						msg->link.speed_mbps = (uint32_t)json_object_get_int64(n);
+					if (json_object_object_get_ex(o, "mtu", &n) && n)
+						msg->link.mtu = (uint32_t)json_object_get_int64(n);
+				}
+				if (json_object_object_get_ex(root, "mtu_path", &o) && o) {
+					msg->has_mtu_path = true;
+					msg->mtu_path = (uint32_t)json_object_get_int64(o);
+				}
+				if (json_object_object_get_ex(root, "mtu_expected", &o) && o) {
+					msg->has_mtu_expected = true;
+					msg->mtu_expected = (uint32_t)json_object_get_int64(o);
+				}
+				json_object *probes = NULL;
+				if (json_object_object_get_ex(root, "probes", &probes) &&
+				    json_object_get_type(probes) == json_type_array) {
+					size_t np = json_object_array_length(probes);
+					for (size_t i = 0; i < np &&
+					     msg->probes_count < (pb_size_t)(sizeof(msg->probes) / sizeof(msg->probes[0])); i++) {
+						json_object *p = json_object_array_get_idx(probes, i);
+						if (!p || json_object_get_type(p) != json_type_object)
+							continue;
+						wifictl_OpsProbe *out = &msg->probes[msg->probes_count++];
+						json_object *n = NULL;
+						if (json_object_object_get_ex(p, "vlan", &n) && n)
+							out->vlan = (uint32_t)json_object_get_int64(n);
+						if ((v = json_get_string(p, "probe")))
+							snprintf(out->probe, sizeof(out->probe), "%s", v);
+						out->ok = json_get_bool_or(p, "ok", false);
+						if (json_object_object_get_ex(p, "latency_ms", &n) && n) {
+							out->has_latency_ms = true;
+							out->latency_ms = (uint64_t)json_object_get_int64(n);
+						}
+						if ((v = json_get_string(p, "detail")))
+							snprintf(out->detail, sizeof(out->detail), "%s", v);
+						if ((v = json_get_string(p, "offered_ip")))
+							snprintf(out->offered_ip, sizeof(out->offered_ip), "%s", v);
+						if ((v = json_get_string(p, "resolved_ip")))
+							snprintf(out->resolved_ip, sizeof(out->resolved_ip), "%s", v);
+						json_object *dns = NULL;
+						if (json_object_object_get_ex(p, "dns_servers", &dns) &&
+						    json_object_get_type(dns) == json_type_array) {
+							size_t nd = json_object_array_length(dns);
+							for (size_t j = 0; j < nd &&
+							     out->dns_servers_count < (pb_size_t)(sizeof(out->dns_servers) / sizeof(out->dns_servers[0])); j++) {
+								json_object *d = json_object_array_get_idx(dns, j);
+								const char *s = d ? json_object_get_string(d) : NULL;
+								if (s)
+									snprintf(out->dns_servers[out->dns_servers_count++], 64, "%s", s);
+							}
+						}
+					}
+				}
+				for (int i = 0; i < g_cfg.controller_count; i++)
+					agent_bus_request_pb_to(i, "POST", "/v1/agent/ops", msg,
+								wifictl_OpsReport_fields, NULL, NULL);
+				free(msg);
+			}
+			json_object_put(root);
 		}
 		free(json);
 	}
@@ -6889,8 +7011,8 @@ int main(int argc, char **argv)
 		char host[256];
 		controller_host_from_url(g_cfg.controllers[i], host, sizeof(host));
 		if (host[0])
-			agent_bus_init(i, host, g_cfg.bus_port, g_cfg.cert,
-				       g_cfg.key, g_cfg.ca, agent_ap_name());
+			agent_bus_init_pool(i, host, g_cfg.bus_port, g_cfg.cert,
+					    g_cfg.key, g_cfg.ca, agent_ap_name());
 	}
 
 	bfd_init();

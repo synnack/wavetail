@@ -39,6 +39,9 @@ pub struct Push {
     pub path: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "3")]
     pub body: ::prost::alloc::vec::Vec<u8>,
+    /// 0 = legacy JSON body, 1 = typed protobuf payload.
+    #[prost(uint32, tag = "4")]
+    pub body_format: u32,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct BusPing {}
@@ -200,4 +203,301 @@ pub struct AuthResponse {
     pub ok: bool,
     #[prost(bytes = "vec", tag = "2")]
     pub frame: ::prost::alloc::vec::Vec<u8>,
+}
+/// Remaining fixed agent API payloads (body_format = 1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PmksaGetRequest {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub iface: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PmksaInfo {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub pmk: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub pmkid: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "5")]
+    pub akmp: u32,
+    #[prost(uint32, tag = "6")]
+    pub expires_s: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PmksaGetResponse {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(bool, tag = "2")]
+    pub found: bool,
+    #[prost(message, optional, tag = "3")]
+    pub pmksa: ::core::option::Option<PmksaInfo>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TkReport {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub tk: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub suite: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub aa: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub ft: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct XxkeyReport {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub xxkey: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DisconnectReport {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "3")]
+    pub reason: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BfdReport {
+    #[prost(string, tag = "1")]
+    pub peer: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub up: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeaconObs {
+    #[prost(string, tag = "1")]
+    pub bssid: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub rcpi: u32,
+    #[prost(uint32, tag = "3")]
+    pub rsni: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeaconReport {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub client: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub reports: ::prost::alloc::vec::Vec<BeaconObs>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FingerprintEvent {
+    #[prost(string, tag = "1")]
+    pub r#type: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub vlan: u32,
+    #[prost(uint64, optional, tag = "3")]
+    pub observed_mono_ms: ::core::option::Option<u64>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub frame: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FingerprintReport {
+    #[prost(message, repeated, tag = "1")]
+    pub events: ::prost::alloc::vec::Vec<FingerprintEvent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KeyedBssEntry {
+    #[prost(string, tag = "1")]
+    pub ifname: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub mac: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KeyedBssList {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<KeyedBssEntry>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BssList {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<KeyedBssEntry>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BssInventoryEntry {
+    #[prost(string, tag = "1")]
+    pub ifname: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub bssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub ssid: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "4")]
+    pub op_class: u32,
+    #[prost(uint32, tag = "5")]
+    pub channel: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BssInventoryList {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<BssInventoryEntry>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuthorizePush {
+    #[prost(message, repeated, tag = "1")]
+    pub authorize: ::prost::alloc::vec::Vec<AuthorizeAction>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClientActionPush {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub action: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlacklistPush {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub banned: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GenericResponse {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub ignored: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "3")]
+    pub count: u32,
+    #[prost(bool, tag = "4")]
+    pub m1_sent: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpsLink {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub carrier: bool,
+    #[prost(uint32, tag = "3")]
+    pub speed_mbps: u32,
+    #[prost(uint32, tag = "4")]
+    pub mtu: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpsProbe {
+    #[prost(uint32, tag = "1")]
+    pub vlan: u32,
+    #[prost(string, tag = "2")]
+    pub probe: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub ok: bool,
+    #[prost(uint64, optional, tag = "4")]
+    pub latency_ms: ::core::option::Option<u64>,
+    #[prost(string, tag = "5")]
+    pub detail: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub offered_ip: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "7")]
+    pub dns_servers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "8")]
+    pub resolved_ip: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpsReport {
+    #[prost(bytes = "vec", tag = "1")]
+    pub lldp_frame: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub link: ::core::option::Option<OpsLink>,
+    #[prost(uint32, optional, tag = "3")]
+    pub mtu_path: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub mtu_expected: ::core::option::Option<u32>,
+    #[prost(message, repeated, tag = "5")]
+    pub probes: ::prost::alloc::vec::Vec<OpsProbe>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApInfoIface {
+    #[prost(string, tag = "1")]
+    pub iface: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub ssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub encryption: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub disabled: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApInfoRadio {
+    #[prost(string, tag = "1")]
+    pub phy: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub driver: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub device: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub uci_section: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub band: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub channel_mhz: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub width_mhz: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "8")]
+    pub ifaces: ::prost::alloc::vec::Vec<ApInfoIface>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApInfoReport {
+    #[prost(string, tag = "1")]
+    pub model: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub board: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub target: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub arch: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "5")]
+    pub mem_kb: u64,
+    #[prost(message, repeated, tag = "6")]
+    pub radios: ::prost::alloc::vec::Vec<ApInfoRadio>,
+    #[prost(bool, tag = "7")]
+    pub floorplan_assigned: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateSetRequest {
+    #[prost(string, tag = "1")]
+    pub client: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub field: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub value: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub ttl_ms: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TransportRequest {
+    #[prost(string, tag = "1")]
+    pub mode: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub public_key: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TransportResponse {
+    #[prost(string, tag = "1")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub public_key: ::prost::alloc::string::String,
+}
+/// Dynamic desired-state payload (JSON bytes carried inside the protobuf
+/// frame; the AP/controller transport itself is raw delimited protobuf).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredState {
+    #[prost(bytes = "vec", tag = "1")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
 }

@@ -32,7 +32,8 @@
 #include <pb_encode.h>
 #include <pb_decode.h>
 
-#define MAX_BUS_CONNS 2
+#define MAX_BUS_CONNS 8
+#define BUS_CONNS_PER_CONTROLLER 4
 #define BUS_PROTO 1
 #define BUS_MAX_FRAME (16 * 1024 * 1024)
 #define BUS_MAX_PENDING 512
@@ -62,6 +63,7 @@ struct bus_req {
 
 struct bus_conn {
 	int idx;
+	int controller_idx;
 	char host[256];
 	int port;
 	char cert[256], key[256], ca[256];
@@ -96,6 +98,7 @@ struct bus_conn {
 
 static struct bus_conn g_bus[MAX_BUS_CONNS];
 static int g_bus_n;
+static unsigned g_bus_rr;
 static bool g_bus_inited;
 static agent_bus_push_cb_t g_push_cb;
 
@@ -110,6 +113,9 @@ static void bus_fd_cb(struct uloop_fd *u, unsigned int events);
 static void bus_tick_cb(struct uloop_timeout *t);
 static void bus_retry_cb(struct uloop_timeout *t);
 static void bus_drive(struct bus_conn *c);
+static void agent_bus_init_at(int idx, int controller_idx, const char *host, int port,
+			      const char *cert, const char *key, const char *ca,
+			      const char *ap_name);
 static void bus_drive_cb(struct uloop_timeout *t);
 
 static struct bus_conn *bus_conn_for_ufd(struct uloop_fd *u)
@@ -269,20 +275,16 @@ static char *bus_make_hello(const char *ap_name, size_t *out_len)
 	msg.kind.hello.proto = BUS_PROTO;
 	unsigned char payload[256];
 	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-	if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg))
+	if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg))
 		return NULL;
 	size_t flen = stream.bytes_written;
 	if (flen > BUS_MAX_FRAME)
 		return NULL;
-	unsigned char *frame = malloc(4 + flen);
+	unsigned char *frame = malloc(flen);
 	if (!frame)
 		return NULL;
-	frame[0] = (unsigned char)((flen >> 24) & 0xff);
-	frame[1] = (unsigned char)((flen >> 16) & 0xff);
-	frame[2] = (unsigned char)((flen >> 8) & 0xff);
-	frame[3] = (unsigned char)(flen & 0xff);
-	memcpy(frame + 4, payload, flen);
-	*out_len = 4 + flen;
+	memcpy(frame, payload, flen);
+	*out_len = flen;
 	return (char *)frame;
 }
 
@@ -481,18 +483,12 @@ static void bus_send_push_ack(struct bus_conn *c, uint64_t id, const char *statu
 	snprintf(msg.kind.response.status, sizeof(msg.kind.response.status), "%s", st);
 	unsigned char payload[256];
 	pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-	if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg))
+	if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg))
 		return;
 	size_t n = stream.bytes_written;
-	if (n > BUS_MAX_FRAME || n + 4 > sizeof(payload) + 4)
+	if (n > BUS_MAX_FRAME)
 		return;
-	unsigned char frame[4 + sizeof(payload)];
-	frame[0] = (unsigned char)((n >> 24) & 0xff);
-	frame[1] = (unsigned char)((n >> 16) & 0xff);
-	frame[2] = (unsigned char)((n >> 8) & 0xff);
-	frame[3] = (unsigned char)(n & 0xff);
-	memcpy(frame + 4, payload, n);
-	if (bus_want_write(c, frame, n + 4))
+	if (bus_want_write(c, payload, n))
 		bus_drive(c);
 }
 
@@ -513,7 +509,7 @@ static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len
 {
 	wifictl_AgentBusMessage msg = wifictl_AgentBusMessage_init_zero;
 	pb_istream_t stream = pb_istream_from_buffer((const pb_byte_t *)payload, len);
-	if (!pb_decode(&stream, wifictl_AgentBusMessage_fields, &msg)) {
+	if (!pb_decode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg)) {
 		pb_release(wifictl_AgentBusMessage_fields, &msg);
 		return;
 	}
@@ -555,11 +551,12 @@ static void bus_handle_frame(struct bus_conn *c, const char *payload, size_t len
 	if (msg.which_kind == wifictl_AgentBusMessage_push_tag) {
 		uint64_t id = msg.kind.push.id;
 		const char *path = msg.kind.push.path[0] ? msg.kind.push.path : NULL;
+		uint32_t body_format = msg.kind.push.body_format;
 		size_t blen = 0;
 		char *body = bus_body_copy(msg.kind.push.body, &blen);
 		bool handled = false;
 		if (g_push_cb && path && body)
-			handled = g_push_cb(path, body, blen);
+			handled = g_push_cb(path, body_format, body, blen);
 		free(body);
 		bus_send_push_ack(c, id, handled ? "200 OK" : "404 Not Found");
 		pb_release(wifictl_AgentBusMessage_fields, &msg);
@@ -572,21 +569,36 @@ static void bus_consume_frames(struct bus_conn *c)
 {
 	uint64_t gen = c->generation;
 	size_t off = 0;
-	while (c->rlen - off >= 4) {
-		size_t flen = (size_t)c->rbuf[off] << 24 |
-			      (size_t)c->rbuf[off + 1] << 16 |
-			      (size_t)c->rbuf[off + 2] << 8 |
-			      (size_t)c->rbuf[off + 3];
+	while (off < c->rlen) {
+		size_t flen = 0, shift = 0, hdr = 0;
+		bool done = false;
+		while (off + hdr < c->rlen && hdr < 10) {
+			unsigned char b = c->rbuf[off + hdr];
+			flen |= (size_t)(b & 0x7f) << shift;
+			hdr++;
+			if (!(b & 0x80)) {
+				done = true;
+				break;
+			}
+			shift += 7;
+		}
+		if (!done) {
+			if (hdr >= 10) {
+				bus_close(c, "bad frame length");
+				return;
+			}
+			break;
+		}
 		if (flen > BUS_MAX_FRAME) {
 			bus_close(c, "frame too large");
 			return;
 		}
-		if (c->rlen - off < 4 + flen)
+		if (c->rlen - off < hdr + flen)
 			break;
-		bus_handle_frame(c, (const char *)c->rbuf + off + 4, flen);
+		bus_handle_frame(c, (const char *)c->rbuf + off, hdr + flen);
 		if (c->state == BUS_CLOSED || c->generation != gen)
 			return;
-		off += 4 + flen;
+		off += hdr + flen;
 	}
 	if (off) {
 		memmove(c->rbuf, c->rbuf + off, c->rlen - off);
@@ -757,7 +769,7 @@ static void bus_drive(struct bus_conn *c)
 		memcpy(ca, c->next_ca, sizeof(ca));
 		memcpy(ap_name, c->next_ap_name, sizeof(ap_name));
 		c->reinit_pending = false;
-		agent_bus_init(c->idx, host, port, cert, key, ca, ap_name);
+		agent_bus_init_at(c->idx, c->controller_idx, host, port, cert, key, ca, ap_name);
 	}
 }
 
@@ -814,17 +826,11 @@ static void bus_tick_cb(struct uloop_timeout *t)
 				msg.which_kind = wifictl_AgentBusMessage_ping_tag;
 				unsigned char payload[16];
 				pb_ostream_t stream = pb_ostream_from_buffer(payload, sizeof(payload));
-				if (!pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg)) {
+				if (!pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg)) {
 					bus_close(c, "ping encode failed");
 				} else {
 					size_t n = stream.bytes_written;
-					unsigned char frame[4 + sizeof(payload)];
-					frame[0] = (unsigned char)((n >> 24) & 0xff);
-					frame[1] = (unsigned char)((n >> 16) & 0xff);
-					frame[2] = (unsigned char)((n >> 8) & 0xff);
-					frame[3] = (unsigned char)(n & 0xff);
-					memcpy(frame + 4, payload, n);
-					if (!bus_want_write(c, frame, n + 4))
+					if (!bus_want_write(c, payload, n))
 						bus_close(c, "ping queue failed");
 					else
 						bus_drive(c);
@@ -912,9 +918,9 @@ static void bus_cert_cn(const char *cert_path, char *out, size_t outlen)
 	X509_free(x);
 }
 
-void agent_bus_init(int idx, const char *host, int port,
-		    const char *cert, const char *key, const char *ca,
-		    const char *ap_name)
+static void agent_bus_init_at(int idx, int controller_idx, const char *host, int port,
+			      const char *cert, const char *key, const char *ca,
+			      const char *ap_name)
 {
 	if (!g_bus_inited) {
 		for (int i = 0; i < MAX_BUS_CONNS; i++)
@@ -961,6 +967,7 @@ void agent_bus_init(int idx, const char *host, int port,
 	uint64_t generation = c->generation + 1;
 	memset(c, 0, sizeof(*c));
 	c->idx = idx;
+	c->controller_idx = controller_idx;
 	c->fd = -1;
 	c->state = BUS_CLOSED;
 	c->generation = generation;
@@ -983,6 +990,25 @@ void agent_bus_init(int idx, const char *host, int port,
 	}
 }
 
+void agent_bus_init(int idx, const char *host, int port,
+		    const char *cert, const char *key, const char *ca,
+		    const char *ap_name)
+{
+	agent_bus_init_at(idx, idx, host, port, cert, key, ca, ap_name);
+}
+
+void agent_bus_init_pool(int controller_idx, const char *host, int port,
+			 const char *cert, const char *key, const char *ca,
+			 const char *ap_name)
+{
+	if (controller_idx < 0 || controller_idx >= 2)
+		return;
+	int base = controller_idx * BUS_CONNS_PER_CONTROLLER;
+	for (int slot = 0; slot < BUS_CONNS_PER_CONTROLLER; slot++)
+		agent_bus_init_at(base + slot, controller_idx, host, port,
+				  cert, key, ca, ap_name);
+}
+
 bool agent_bus_ready(void)
 {
 	for (int i = 0; i < g_bus_n; i++)
@@ -993,8 +1019,11 @@ bool agent_bus_ready(void)
 
 bool agent_bus_ready_to(int idx)
 {
-	return idx >= 0 && idx < g_bus_n &&
-	       g_bus[idx].initialized && g_bus[idx].state == BUS_READY;
+	for (int i = 0; i < g_bus_n; i++)
+		if (g_bus[i].initialized && g_bus[i].controller_idx == idx &&
+		    g_bus[i].state == BUS_READY)
+			return true;
+	return false;
 }
 
 static char *bus_build_request(uint64_t id, const char *method,
@@ -1027,14 +1056,14 @@ static char *bus_build_request(uint64_t id, const char *method,
 			memset(ba->bytes, 0, body_len);
 		msg.kind.request.body = ba;
 	}
-	size_t cap = body_len + strlen(method) + strlen(path) + 512;
+	size_t cap = body_len + strlen(method) + strlen(path) + 522;
 	unsigned char *buf = malloc(cap);
 	if (!buf) {
 		free(ba);
 		return NULL;
 	}
 	pb_ostream_t stream = pb_ostream_from_buffer(buf, cap);
-	bool ok = pb_encode(&stream, wifictl_AgentBusMessage_fields, &msg);
+	bool ok = pb_encode_delimited(&stream, wifictl_AgentBusMessage_fields, &msg);
 	free(ba);
 	if (!ok || stream.bytes_written > BUS_MAX_FRAME) {
 		free(buf);
@@ -1064,20 +1093,13 @@ static bool bus_enqueue(struct bus_conn *c, const char *method,
 		free(ctx);
 		return false;
 	}
-	r->frame = malloc(4 + flen);
-	if (!r->frame || 4 + flen > BUS_MAX_FRAME) {
-		free(payload);
+	r->frame = payload;
+	r->frame_len = flen;
+	if (!r->frame || flen > BUS_MAX_FRAME) {
 		bus_free_req(r);
 		free(ctx);
 		return false;
 	}
-	r->frame[0] = (unsigned char)((flen >> 24) & 0xff);
-	r->frame[1] = (unsigned char)((flen >> 16) & 0xff);
-	r->frame[2] = (unsigned char)((flen >> 8) & 0xff);
-	r->frame[3] = (unsigned char)(flen & 0xff);
-	memcpy(r->frame + 4, payload, flen);
-	free(payload);
-	r->frame_len = 4 + flen;
 	if (c->state == BUS_READY) {
 		if (!bus_want_write(c, r->frame, r->frame_len)) {
 			bus_free_req(r);
@@ -1115,14 +1137,40 @@ static bool agent_bus_request_to_fmt(int idx, const char *method,
 				    size_t body_len, uint32_t body_format,
 				    agent_bus_cb_t cb, void *ctx)
 {
-	if (!method || !path || idx < 0 || idx >= g_bus_n ||
-	    !g_bus[idx].initialized) {
+	if (!method || !path) {
 		free(ctx);
 		return false;
 	}
-	struct bus_conn *c = &g_bus[idx];
-	if (c->state == BUS_CLOSED)
-		bus_start_connect(c);
+	struct bus_conn *ready[MAX_BUS_CONNS];
+	struct bus_conn *live[MAX_BUS_CONNS];
+	int nready = 0, nlive = 0;
+	for (int i = 0; i < g_bus_n; i++) {
+		struct bus_conn *c = &g_bus[i];
+		if (!c->initialized || c->controller_idx != idx)
+			continue;
+		if (c->state == BUS_READY)
+			ready[nready++] = c;
+		else if (c->state != BUS_CLOSED)
+			live[nlive++] = c;
+	}
+	struct bus_conn *c = NULL;
+	if (nready > 0)
+		c = ready[g_bus_rr++ % (unsigned)nready];
+	else if (nlive > 0)
+		c = live[g_bus_rr++ % (unsigned)nlive];
+	else {
+		for (int i = 0; i < g_bus_n; i++) {
+			if (g_bus[i].initialized && g_bus[i].controller_idx == idx) {
+				c = &g_bus[i];
+				bus_start_connect(c);
+				break;
+			}
+		}
+	}
+	if (!c) {
+		free(ctx);
+		return false;
+	}
 	return bus_enqueue(c, method, path, body, body_len, body_format, cb, ctx);
 }
 
