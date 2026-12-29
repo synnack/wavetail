@@ -1756,7 +1756,7 @@ pub(crate) async fn route_proto(
             if !req.client.starts_with("ap:") || req.field.is_empty() || req.field.len() > 64 {
                 return error_response("400 Bad Request", "invalid state key");
             }
-            if !is_admin && req.client != format!("ap:{cn}") && req.field != "pstore" {
+            if !is_admin && req.client != format!("ap:{cn}") {
                 return error_response("403 Forbidden", "state key not owned by AP");
             }
             let expires = (req.ttl_ms > 0).then(|| now_ms().saturating_add(req.ttl_ms));
@@ -2336,6 +2336,37 @@ fn handle_agent_ap_info(store: &StateStore, value: serde_json::Value, client_cn:
         response("200 OK", &serde_json::json!({"ok": true}))
 }
 
+fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    if !obj
+        .get("controller_keyed")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let enc = obj
+        .get("encryption")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if crate::encryption::is_psk(&enc) || crate::encryption::is_sae(&enc) {
+        // The controller owns all PSK/SAE key material for split-MAC BSSes;
+        // the AP agent/hostapd must never receive keys or private PSK entries.
+        obj.insert("key".into(), serde_json::json!(""));
+        obj.remove("private_psks");
+    }
+    if crate::encryption::is_enterprise(&enc) {
+        // The controller is the NAS for controller-keyed enterprise BSSes,
+        // so the untrusted AP never needs the RADIUS shared secrets.
+        for field in ["radius_secret", "auth_secret", "acct_secret", "dae_secret"] {
+            if obj.contains_key(field) {
+                obj.insert(field.into(), serde_json::json!(""));
+            }
+        }
+    }
+}
+
 fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
         let client = format!("ap:{}", cn);
         let at = now_ms();
@@ -2344,7 +2375,31 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             .iter()
             .map(|e| e.mac.clone())
             .collect();
-        let client_actions = crate::users::pending_client_actions(store, at);
+        let client_ap: std::collections::HashMap<String, String> = store
+            .client_field_snapshot("ap", at)
+            .into_iter()
+            .filter_map(|u| {
+                let StateKey::UserField { client, .. } = &u.key else {
+                    return None;
+                };
+                u.value
+                    .as_str()
+                    .map(|ap| (client.to_ascii_lowercase(), ap.to_string()))
+            })
+            .collect();
+        let client_actions: Vec<serde_json::Value> = crate::users::pending_client_actions(store, at)
+            .into_iter()
+            .filter(|a| {
+                a.get("mac")
+                    .and_then(|m| m.as_str())
+                    .map(|mac| {
+                        client_ap
+                            .get(&mac.to_ascii_lowercase())
+                            .is_some_and(|ap| ap == cn)
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
         let blacklist: Vec<serde_json::Value> = blacklist_entries
             .iter()
             .map(|e| serde_json::json!({"mac": e.mac}))
@@ -2379,23 +2434,9 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 // Per-interface resolved profile (from fleet.toml)
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("ifaces".into(), serde_json::json!(iface));
-                    let keyed = obj
-                        .get("controller_keyed")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false);
-                    let enc = obj
-                        .get("encryption")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    if keyed && (crate::encryption::is_psk(enc) || crate::encryption::is_sae(enc)) {
-                        // The controller owns all PSK/SAE key material
-                        // for split-MAC BSSes; the AP agent/hostapd must
-                        // never receive keys or private PSK entries.
-                        obj.insert("key".into(), serde_json::json!(""));
-                        obj.remove("private_psks");
-                    }
                 }
                 crate::ft::apply_profile_peers(store, cn, &mut v, at);
+                strip_controller_keyed_secrets(&mut v);
                 profiles.push(v);
             }
         }
@@ -2404,6 +2445,7 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             at,
         ) {
             crate::ft::apply_profile_peers(store, cn, &mut v, at);
+            strip_controller_keyed_secrets(&mut v);
             profile = v;
         }
         if let Some(v) = store.get(
@@ -2429,8 +2471,10 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 at,
             )
             .unwrap_or(serde_json::Value::Null);
-        // Clients with a KCK-verified TK: the agent authorizes these on
-        // its controller-keyed BSSes (MAC→BSS mapping is agent-side).
+        // Clients associated to this AP with a KCK-verified TK: the agent
+        // authorizes these on its controller-keyed BSSes (MAC→BSS mapping
+        // is agent-side). Clients on other APs must not leak into this
+        // AP's template.
         let authorize: Vec<serde_json::Value> = store
             .client_field_snapshot("tk", at)
             .into_iter()
@@ -2438,6 +2482,9 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
                 let StateKey::UserField { client, .. } = &u.key else {
                     return None;
                 };
+                if client_ap.get(&client.to_ascii_lowercase()).map(String::as_str) != Some(cn) {
+                    return None;
+                }
                 if blacklisted.contains(&client.to_ascii_lowercase()) {
                     return None;
                 }
@@ -3156,15 +3203,26 @@ async fn route_inner(
             handle_agent_pmksa_get(store, req.mac, req.iface, client_cn, false)
         }
         ("POST", "/v1/pmk/get") => {
-            if client_cn.is_none() {
+            let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate required");
-            }
+            };
             let req: PmkRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return error_response("400 Bad Request", e.to_string()),
             };
-            let key = StateKey::Pmk { client: req.client, pmkid: req.pmkid };
-            let value = store.get(&key, now_ms());
+            let at = now_ms();
+            let controller_cert = is_admin || cn.starts_with("controller");
+            let value = if controller_cert {
+                store.get(
+                    &StateKey::Pmk { client: req.client, pmkid: req.pmkid },
+                    at,
+                )
+            } else {
+                let Ok(client) = crate::users::normalize_mac(&req.client) else {
+                    return error_response("400 Bad Request", "invalid client mac");
+                };
+                crate::okc::pmk_for_ap(store, cn, &client, &req.pmkid, at)
+            };
             response("200 OK", &serde_json::json!({"value": value}))
         }
         _ => error_response("404 Not Found", "unknown route"),
@@ -3555,6 +3613,44 @@ async fn route_read(
     }
 }
 
+/// Read-only routes are for operators (API keys / controller cert), not
+/// AP agents. APs push their observations through `/v1/agent/*` and pull
+/// only their own desired-state template.
+async fn handle_read_route(
+    store: &Arc<StateStore>,
+    config: &ConfigManager,
+    method: &str,
+    path: &str,
+    cn: Option<&str>,
+    is_admin: bool,
+    api_auth: Option<&(String, crate::auth::Role)>,
+    redact_query: bool,
+) -> Vec<u8> {
+    let path_only = path_without_query(path);
+    let read_config = path_only == "/v1/read/config";
+    if cn.is_some() && !is_admin && api_auth.is_none() {
+        return error_response("403 Forbidden", "access point certificate has no read access");
+    }
+    if read_config && api_auth.is_none() && !is_admin {
+        return error_response("403 Forbidden", "API key required to read configuration");
+    }
+    if cn.is_none() && api_auth.is_none() {
+        return error_response("403 Forbidden", "client certificate or API key required");
+    }
+    if method != "GET" {
+        return error_response("405 Method Not Allowed", "read routes are GET only");
+    }
+    let redact = if is_admin && api_auth.is_none() {
+        redact_query
+    } else {
+        api_auth
+            .map(|(_, role)| role.needs_redacted_config())
+            .unwrap_or(false)
+            || redact_query
+    };
+    route_read(store, config, path, redact).await
+}
+
 /// How long a kept-alive connection may sit idle before the server closes
 /// it; the agent reuses connections continuously, browsers occasionally.
 const KEEP_ALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -3593,25 +3689,20 @@ async fn route_one(
     let path_only = path_without_query(&path);
     let redact_query = query_requests_redaction(&path);
     let (response, config_changed) = if path.starts_with("/v1/read/") {
-        let read_config = path_only == "/v1/read/config";
-        if read_config && api_auth.is_none() && !is_admin {
-            (error_response("403 Forbidden", "API key required to read configuration"), false)
-        } else if cn.is_none() && api_auth.is_none() {
-            (error_response("403 Forbidden", "client certificate or API key required"), false)
-        } else if method != "GET" {
-            (error_response("405 Method Not Allowed", "read routes are GET only"), false)
-        } else {
-            let redact = if is_admin && api_auth.is_none() {
-                redact_query
-            } else {
-                api_auth
-                    .as_ref()
-                    .map(|(_, role)| role.needs_redacted_config())
-                    .unwrap_or(false)
-                    || redact_query
-            };
-            (route_read(store, config, &path, redact).await, false)
-        }
+        (
+            handle_read_route(
+                store,
+                config,
+                &method,
+                &path,
+                cn,
+                is_admin,
+                api_auth.as_ref(),
+                redact_query,
+            )
+            .await,
+            false,
+        )
     } else if path == "/v1/agent/transport" && method == "POST" {
         let local = tls.get_ref().0.local_addr().ok()
             .and_then(|a| normalize_endpoint_ip(a.ip()).parse().ok());
@@ -3818,17 +3909,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pmk_lookup_is_available_to_ap_cert() {
+    async fn pmk_lookup_for_ap_is_scoped_to_local_keyed_ssids() {
         let store = StateStore::new("controller0");
         store.set_local(
-            StateKey::Pmk { client: "aa:bb".into(), pmkid: "deadbeef".into() },
-            serde_json::json!({"pmk": "00"}),
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifname": "w2v5", "ssid": "lab-psk", "encryption": "wpa2-psk",
+            }),
             None,
         );
-        let body = br#"{"client":"aa:bb","pmkid":"deadbeef"}"#;
-        let resp = route(&store, "POST", "/v1/pmk/get", body, false, Some("ap1"), None).await;
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio1".into() },
+            serde_json::json!({
+                "ifname": "w5v5", "ssid": "guest-open", "encryption": "open",
+            }),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifname": "w2v5", "ssid": "other-psk", "encryption": "wpa2-psk",
+            }),
+            None,
+        );
+        for (ssid, pmk) in [("lab-psk", "11"), ("guest-open", "22"), ("other-psk", "33")] {
+            store.set_local(
+                StateKey::Pmk { client: "02:00:00:00:00:aa".into(), pmkid: ssid.into() },
+                serde_json::json!({"pmk": pmk}),
+                None,
+            );
+        }
+        let ask = |client: &str, ssid: &str| {
+            serde_json::json!({"client": client, "pmkid": ssid}).to_string()
+        };
+
+        let resp = route(
+            &store, "POST", "/v1/pmk/get",
+            ask("02:00:00:00:00:aa", "lab-psk").as_bytes(),
+            false, Some("ap1"), None,
+        ).await;
         assert!(status(&resp).contains("200"));
-        assert_eq!(body_json(&resp)["value"]["pmk"], "00");
+        assert_eq!(body_json(&resp)["value"]["pmk"], "11");
+
+        for ssid in ["other-psk", "unknown-ssid", "guest-open"] {
+            let resp = route(
+                &store, "POST", "/v1/pmk/get",
+                ask("02:00:00:00:00:aa", ssid).as_bytes(),
+                false, Some("ap1"), None,
+            ).await;
+            assert!(status(&resp).contains("200"));
+            assert!(body_json(&resp)["value"].is_null(), "AP1 must not get {ssid}");
+        }
+
+        let resp = route(
+            &store, "POST", "/v1/pmk/get",
+            ask("not-a-mac", "lab-psk").as_bytes(),
+            false, Some("ap1"), None,
+        ).await;
+        assert!(status(&resp).contains("400"));
+
+        // The controller certificate keeps the global PMK lookup for CLI use.
+        let resp = route(
+            &store, "POST", "/v1/pmk/get",
+            ask("02:00:00:00:00:aa", "other-psk").as_bytes(),
+            true, Some("controller0"), None,
+        ).await;
+        assert!(status(&resp).contains("200"));
+        assert_eq!(body_json(&resp)["value"]["pmk"], "33");
     }
 }
 
@@ -4753,9 +4900,19 @@ ap "a1" {
         let store = StateStore::new("ctl");
         // Verified TK for one client, unverified for another.
         store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "ap".into() },
+            serde_json::json!("dev1"),
+            None,
+        );
+        store.set_local(
             StateKey::UserField { client: "02:00:00:00:00:01".into(), field: "tk".into() },
             serde_json::json!({"tk": "00".repeat(16), "aa": "02:00:00:00:00:02",
                                "kck_verified": true, "suite": "ccmp", "at_ms": 1000u64}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:09".into(), field: "ap".into() },
+            serde_json::json!("dev1"),
             None,
         );
         store.set_local(
@@ -4769,6 +4926,23 @@ ap "a1" {
             serde_json::json!("okc"),
             None,
         );
+        // A verified client on another AP must not appear in dev1's template.
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "ap".into() },
+            serde_json::json!("dev2"),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "tk".into() },
+            serde_json::json!({"tk": "22".repeat(16), "aa": "02:00:00:00:00:03",
+                               "kck_verified": true, "suite": "ccmp", "at_ms": 1000u64}),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "02:00:00:00:00:02".into(), field: "auth_method".into() },
+            serde_json::json!("4wh"),
+            None,
+        );
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev1"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
@@ -4777,8 +4951,18 @@ ap "a1" {
             .iter()
             .filter_map(|m| m.get("mac").and_then(|m| m.as_str()))
             .collect();
-        assert_eq!(macs, vec!["02:00:00:00:00:01"], "only KCK-verified clients authorize");
+        assert_eq!(macs, vec!["02:00:00:00:00:01"], "only local KCK-verified clients authorize");
         assert_eq!(authorize[0]["method"], "okc", "authorize action carries method");
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("dev2"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let macs: Vec<&str> = json["authorize"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("mac").and_then(|m| m.as_str()))
+            .collect();
+        assert_eq!(macs, vec!["02:00:00:00:00:02"], "dev2 sees only its own client");
         // A TK older than the latest M1 is from a previous handshake and
         // must not authorize the new association.
         store.set_local(
@@ -5214,6 +5398,144 @@ ap "a1" {
         let get = route(&store, "GET", "/v1/agent/desired", b"", false, Some("x"), None).await;
         assert!(String::from_utf8_lossy(&get).contains("\"ssid\":\"s\""));
     }
+
+    #[tokio::test]
+    async fn desired_state_scopes_clients_actions_and_pmksa_to_this_ap() {
+        let store = StateStore::new("ctl");
+        for (ap, field, ssid, enc, ifname) in [
+            ("ap1", "profile:default_radio0", "lab-psk", "wpa2-psk", "w2v5"),
+            ("ap1", "profile:default_radio1", "guest", "open", "w5v5"),
+            ("ap2", "profile:default_radio0", "other-psk", "wpa2-psk", "w2v5"),
+        ] {
+            store.set_local(
+                StateKey::UserField { client: format!("ap:{ap}"), field: field.into() },
+                serde_json::json!({
+                    "ifname": ifname, "ssid": ssid, "encryption": enc, "key": "k",
+                }),
+                None,
+            );
+        }
+        let c1 = "02:00:00:00:00:a1";
+        let c2 = "02:00:00:00:00:a2";
+        for (mac, ap) in [(c1, "ap1"), (c2, "ap2")] {
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: "ap".into() },
+                serde_json::json!(ap),
+                None,
+            );
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: "tk".into() },
+                serde_json::json!({"kck_verified": true, "at_ms": 1u64}),
+                None,
+            );
+            store.set_local(
+                StateKey::UserField { client: mac.into(), field: "auth_method".into() },
+                serde_json::json!("4wh"),
+                None,
+            );
+            crate::users::queue_client_action(&store, mac, "kick", "test", now_ms()).unwrap();
+        }
+        for (ap, iface) in [
+            ("ap1", "w2v5"),
+            ("ap1", "w5v5"),
+            ("ap1", "w2v5_foreign"),
+            ("ap2", "w2v5"),
+        ] {
+            store.set_pmksa_record(
+                ap,
+                c1,
+                iface,
+                crate::PmksaRecord {
+                    iface: iface.into(),
+                    mac: c1.into(),
+                    pmk: [0x11; 32],
+                    pmkid: [0x22; 16],
+                    akmp: 1,
+                    expires_s: 43200,
+                },
+                None,
+            );
+        }
+        async fn desired(store: &StateStore, ap: &str) -> serde_json::Value {
+            let resp = route(store, "GET", "/v1/agent/desired", b"", false, Some(ap), None).await;
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            serde_json::from_slice(&resp[split + 4..]).unwrap()
+        }
+        let d1 = desired(&store, "ap1").await;
+        let auth1: Vec<&str> = d1["authorize"].as_array().unwrap().iter()
+            .filter_map(|m| m["mac"].as_str()).collect();
+        assert_eq!(auth1, vec![c1]);
+        assert_eq!(d1["client_actions"].as_array().unwrap().len(), 1);
+        assert_eq!(d1["client_actions"][0]["mac"], c1);
+        let pm1: Vec<&str> = d1["pmksa"].as_array().unwrap().iter()
+            .filter_map(|p| p["iface"].as_str()).collect();
+        assert_eq!(pm1, vec!["w2v5"], "only local keyed SSID PMKSA");
+        assert_eq!(d1["profiles"].as_array().unwrap().len(), 2);
+
+        let d2 = desired(&store, "ap2").await;
+        let auth2: Vec<&str> = d2["authorize"].as_array().unwrap().iter()
+            .filter_map(|m| m["mac"].as_str()).collect();
+        assert_eq!(auth2, vec![c2]);
+        assert_eq!(d2["client_actions"].as_array().unwrap().len(), 1);
+        assert_eq!(d2["client_actions"][0]["mac"], c2);
+        let pm2: Vec<&str> = d2["pmksa"].as_array().unwrap().iter()
+            .filter_map(|p| p["iface"].as_str()).collect();
+        assert_eq!(pm2, vec!["w2v5"]);
+    }
+
+    #[tokio::test]
+    async fn desired_state_strips_radius_secrets_for_controller_keyed_enterprise() {
+        let store = StateStore::new("ctl");
+        for (ap, keyed, secret) in [
+            ("keyed-ap", true, "should-not-leak"),
+            ("ap-keyed", false, "ap-needs-this"),
+        ] {
+            store.set_local(
+                StateKey::UserField {
+                    client: format!("ap:{ap}"),
+                    field: "profile:default_radio0".into(),
+                },
+                serde_json::json!({
+                    "ifname": "w2v5", "ssid": "corp", "encryption": "wpa3-enterprise",
+                    "controller_keyed": keyed,
+                    "radius_server": "10.0.0.44", "radius_secret": secret,
+                    "auth_server": "10.0.0.44", "auth_port": "1812", "auth_secret": secret,
+                    "acct_server": "10.0.0.44", "acct_port": "1813", "acct_secret": secret,
+                    "dae_client": "10.0.0.44", "dae_port": "3799", "dae_secret": secret,
+                }),
+                None,
+            );
+        }
+        // The legacy single-profile field must be stripped too.
+        store.set_local(
+            StateKey::UserField { client: "ap:legacy-ap".into(), field: "profile".into() },
+            serde_json::json!({
+                "ssid": "corp", "encryption": "wpa3-enterprise",
+                "controller_keyed": true,
+                "radius_secret": "legacy-secret", "auth_secret": "legacy-secret",
+            }),
+            None,
+        );
+        for (ap, expect_secret) in [
+            ("keyed-ap", ""),
+            ("ap-keyed", "ap-needs-this"),
+        ] {
+            let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some(ap), None).await;
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+            let p = &v["profiles"][0];
+            assert_eq!(p["radius_secret"], expect_secret, "{ap}: {p}");
+            assert_eq!(p["auth_secret"], expect_secret, "{ap}: {p}");
+            assert_eq!(p["acct_secret"], expect_secret, "{ap}: {p}");
+            assert_eq!(p["dae_secret"], expect_secret, "{ap}: {p}");
+            assert_eq!(p["radius_server"], "10.0.0.44");
+        }
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("legacy-ap"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        assert_eq!(v["profile"]["radius_secret"], "");
+        assert_eq!(v["profile"]["auth_secret"], "");
+    }
 }
 
 #[cfg(test)]
@@ -5563,6 +5885,13 @@ ap "ap1" {
 
         // A verified TK for a blacklisted client must not be authorized on
         // controller-keyed BSSes, and the desired state carries the block.
+        for client in [mac, "02:00:00:00:00:72"] {
+            store.set_local(
+                StateKey::UserField { client: client.into(), field: "ap".into() },
+                serde_json::json!("ap1"),
+                None,
+            );
+        }
         store.set_local(
             StateKey::UserField { client: mac.into(), field: "tk".into() },
             serde_json::json!({"kck_verified": true, "at_ms": now_ms(), "tk": "ab".repeat(16)}),
@@ -5809,6 +6138,42 @@ ap "ap1" {
         crate::telemetry::set_clickhouse_url(saved);
         let unknown = route_read(&store, &cfg, "/v1/read/nope", false).await;
         assert!(String::from_utf8_lossy(&unknown).contains("404"));
+    }
+
+    #[tokio::test]
+    async fn ap_certificate_has_no_read_route_access() {
+        let (mgr, dir) = manager("ap-read-denied");
+        let store = mgr.store.clone();
+        let paths = [
+            "/v1/read/status",
+            "/v1/read/client?mac=02:00:00:00:00:42",
+            "/v1/read/locate?mac=02:00:00:00:00:42",
+            "/v1/read/mdns",
+            "/v1/read/issues",
+            "/v1/read/telemetry",
+            "/v1/read/logs",
+            "/v1/read/config",
+        ];
+        for path in paths {
+            let resp = handle_read_route(
+                &store, &mgr, "GET", path, Some("ap1"), false, None, false,
+            ).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"),
+                "AP cert must not read {path}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        let controller = handle_read_route(
+            &store, &mgr, "GET", "/v1/read/status", Some("controller0"), true, None, false,
+        ).await;
+        assert!(String::from_utf8_lossy(&controller).starts_with("HTTP/1.1 200"));
+        let api = ("mcp".to_string(), crate::auth::Role::RedactedViewer);
+        let api_resp = handle_read_route(
+            &store, &mgr, "GET", "/v1/read/status", None, false, Some(&api), false,
+        ).await;
+        assert!(String::from_utf8_lossy(&api_resp).starts_with("HTTP/1.1 200"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

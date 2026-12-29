@@ -20,8 +20,10 @@ Two parts:
 - **wavetail-controller** (Rust): in-memory versioned state store (DashMap,
   LWW, TTL), ClickHouse persistence (`wavetail.state`, ReplacingMergeTree),
   mTLS peer snapshot/update/ack sync, first-join gated on NTP sync.
-- **Admin API** on `:7444` (mTLS, controller-cert role check; AP certs limited
-  to `/health` and `/v1/pmk/get`), plus bearer **API keys** (redacted-viewer/full-viewer/redacted-viewer+basic-operations/admin,
+- **Admin API** on `:7444` (mTLS, controller-cert role check; AP certs are
+  limited to `/health`, their own `/v1/agent/*` template/report routes, own
+  state/pstore push, and PMK lookups for keyed SSIDs configured on that AP;
+  `/v1/read/*` is operator-only), plus bearer **API keys** (redacted-viewer/full-viewer/redacted-viewer+basic-operations/admin,
   plaintext token, stored in fleet config; legacy PBKDF2 hashes accepted) for automation and MCP.
 - **MCP endpoint** at `https://<controller>/mcp` (port 443, public ACME
   certificate): tools for config, live state, telemetry, logs, diff. A stdio

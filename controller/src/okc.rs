@@ -605,6 +605,97 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
     }
 }
 
+fn encryption_is_keyed(enc: &str) -> bool {
+    !crate::encryption::is_open(enc)
+}
+
+fn profile_is_keyed(value: &serde_json::Value) -> bool {
+    let enc = value
+        .get("encryption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    encryption_is_keyed(enc)
+}
+
+fn ap_keyed_ifaces(store: &StateStore, ap_cn: &str, at: u64) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (_, v) in store.ap_user_fields(ap_cn, "profile:", at) {
+        if !profile_is_keyed(&v) {
+            continue;
+        }
+        if let Some(ifname) = v.get("ifname").and_then(|x| x.as_str()) {
+            out.insert(ifname.to_string());
+        }
+        if let Some(ifaces) = v.get("ifaces").and_then(|x| x.as_str()) {
+            for iface in ifaces.split(',') {
+                let iface = iface.trim();
+                if !iface.is_empty() {
+                    out.insert(iface.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// PMK lookup scoped to keyed SSIDs configured on this AP. `requested` is
+/// the state-store PMK key (normally the SSID); an empty value is accepted
+/// only when the AP hosts a single keyed SSID.
+pub(crate) fn pmk_for_ap(
+    store: &StateStore,
+    ap_cn: &str,
+    client_s: &str,
+    requested: &str,
+    at: u64,
+) -> Option<serde_json::Value> {
+    let ssids: Vec<String> = store
+        .ap_user_fields(ap_cn, "profile:", at)
+        .into_iter()
+        .filter_map(|(_, v)| {
+            if !profile_is_keyed(&v) {
+                return None;
+            }
+            v.get("ssid").and_then(|x| x.as_str()).map(String::from)
+        })
+        .collect();
+    if ssids.is_empty() {
+        return None;
+    }
+    if !requested.is_empty() {
+        if !ssids.iter().any(|s| s == requested) {
+            return None;
+        }
+        return store.get(
+            &StateKey::Pmk {
+                client: client_s.to_string(),
+                pmkid: requested.to_string(),
+            },
+            at,
+        );
+    }
+    for ssid in &ssids {
+        if let Some(v) = store.get(
+            &StateKey::Pmk {
+                client: client_s.to_string(),
+                pmkid: ssid.clone(),
+            },
+            at,
+        ) {
+            return Some(v);
+        }
+    }
+    if ssids.len() == 1 {
+        return store.get(
+            &StateKey::Pmk {
+                client: client_s.to_string(),
+                pmkid: String::new(),
+            },
+            at,
+        );
+    }
+    None
+}
+
 /// On-demand key-service lookup for a target AP: derive the target-BSSID
 /// PMKSA from the controller's cached PMK/XXKey. Used when a client roams to
 /// an AP that was not preprovisioned through desired state.
@@ -620,6 +711,9 @@ pub fn pmksa_for_target(
     }
     let client_mac = parse_mac(client_s)?;
     let profile = crate::ft::profile_for(store, ap_cn, iface, at)?;
+    if !encryption_is_keyed(&profile.encryption) {
+        return None;
+    }
     let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
     if profile.ft || (profile.controller_keyed && profile.ft) {
         let xxkey = lookup_xxkey(
@@ -661,6 +755,7 @@ pub fn pmksa_for_target(
 
 /// Build the desired-state `pmksa` array for one AP.
 pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json::Value> {
+    let local_keyed = ap_keyed_ifaces(store, ap_cn, at);
     let mut out = Vec::new();
     for (_field, v) in store.ap_user_fields(ap_cn, PMKSA_PREFIX, at) {
         let v = &v;
@@ -672,6 +767,9 @@ pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json
         ) else {
             continue;
         };
+        if !local_keyed.contains(iface) {
+            continue;
+        }
         if crate::users::is_client_blacklisted(store, mac, at) {
             continue;
         }
@@ -899,6 +997,35 @@ mod tests {
         on_pmk_available(&s, client, now);
         assert!(desired_pmksa(&s, "ap2", now).is_empty());
         assert!(pmksa_for_target(&s, "ap2", "w2v5", client, now).is_none());
+    }
+
+    #[test]
+    fn desired_pmksa_only_serves_local_keyed_ifaces() {
+        let s = store();
+        let client = "02:00:00:00:00:45";
+        profile(&s, "ap2", "w2v5", "ssid", "wpa2", true, false);
+        profile(&s, "ap2", "w5v5", "guest", "open", true, false);
+        for (iface, pmk) in [("w2v5", [0x11u8; 32]), ("w5v5", [0x22u8; 32]), ("foreign", [0x33u8; 32])] {
+            s.set_pmksa_record(
+                "ap2",
+                client,
+                iface,
+                crate::PmksaRecord {
+                    iface: iface.into(),
+                    mac: client.into(),
+                    pmk,
+                    pmkid: [0x44; 16],
+                    akmp: 1,
+                    expires_s: PMKSA_EXPIRES_S,
+                },
+                None,
+            );
+        }
+        let now = crate::now_ms();
+        let entries = desired_pmksa(&s, "ap2", now);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["iface"], "w2v5");
+        assert!(pmksa_for_target(&s, "ap2", "w5v5", client, now).is_none());
     }
 
     #[test]
