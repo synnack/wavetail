@@ -1,12 +1,12 @@
 //! Split-MAC data plane: raw encrypted 802.11 frames between the AP's
 //! `wavetail` netdev and the controller, with the controller owning CCMP/GCMP.
 //!
-//! Wire format on the GRE tunnel: an Ethernet frame with EtherType
+//! Wire format on the GRE tunnel: an Ethernet frame with `EtherType`
 //! `WAVETAIL_ETH_P` whose payload is a complete 802.11 MPDU (header +
 //! CCMP/GCMP header + ciphertext + MIC). The AP does no pairwise crypto.
 
 use crate::ptk;
-use crate::wire::*;
+use crate::wire::{ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, UDP_HDR_LEN};
 use crate::{StateKey, StateStore};
 
 const IEEE80211_HDR_LEN: usize = 24;
@@ -45,7 +45,7 @@ const IPSEC_OVERHEAD: u32 = 40;
 const MIN_RAW_CHUNK: usize = 256;
 const RAW_CHUNK_UDP_OVERHEAD: u32 = UDP_HDR_LEN as u32;
 
-/// Locally-administered EtherType for raw 802.11 frames (must match the
+/// Locally-administered `EtherType` for raw 802.11 frames (must match the
 /// AP mt76 `WAVETAIL_ETH_P` and `ap/tunnel-setup.sh`).
 pub const WAVETAIL_ETH_P: u16 = 0x88B5;
 
@@ -59,7 +59,7 @@ pub const MAX_RAW_FRAME: usize = 16384;
 /// Maximum raw 802.11 payload per 0x88B5 frame so the l2tun GRE packet fits
 /// the configured underlay MTU, including GRE/Ethernet/chunk headers and
 /// transport protection overhead. This formula must match tunnel-setup.sh.
-pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
+#[must_use] pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) -> usize {
     let ip_hdr = if outer_v6 { IPV6_HDR_LEN } else { IPV4_MIN_HDR_LEN } as u32;
     let base = ip_hdr + RAW_CHUNK_UDP_OVERHEAD + ETH_HDR_LEN as u32 + FRAG_HDR_LEN as u32;
     let protection = if wireguard {
@@ -75,7 +75,7 @@ pub fn raw_chunk_size(mtu: u32, ipsec: bool, wireguard: bool, outer_v6: bool) ->
 }
 
 /// Split a raw 802.11 MPDU into WC-header chunks. Frames that fit pass through.
-pub fn chunk_raw_80211(raw: &[u8], chunk_size: usize, id: u16) -> Vec<Vec<u8>> {
+#[must_use] pub fn chunk_raw_80211(raw: &[u8], chunk_size: usize, id: u16) -> Vec<Vec<u8>> {
     let chunk_size = chunk_size.clamp(1, MAX_RAW_CHUNK);
     if raw.len() <= chunk_size || raw.len() > MAX_RAW_FRAME {
         return vec![raw.to_vec()];
@@ -100,7 +100,7 @@ pub fn chunk_raw_80211(raw: &[u8], chunk_size: usize, id: u16) -> Vec<Vec<u8>> {
     out
 }
 
-pub fn is_chunked(payload: &[u8]) -> bool {
+#[must_use] pub fn is_chunked(payload: &[u8]) -> bool {
     payload.len() >= FRAG_HDR_LEN && payload[0..2] == FRAG_MAGIC
 }
 
@@ -124,7 +124,7 @@ pub struct ChunkReassembler {
 }
 
 impl ChunkReassembler {
-    pub fn new() -> Self {
+    #[must_use] pub fn new() -> Self {
         Self::default()
     }
 
@@ -153,10 +153,10 @@ impl ChunkReassembler {
         }
         let key = (scope, flow, id);
         if off == 0 {
-            let reset = self.partial.get(&key).map(|p| {
+            let reset = self.partial.get(&key).is_some_and(|p| {
                 p.total != total
                     || ((p.got[0] & 1) != 0 && p.data[..chunk.len()] != chunk[..])
-            }).unwrap_or(false);
+            });
             if reset {
                 self.partial.remove(&key);
             }
@@ -218,11 +218,11 @@ impl ChunkReassembler {
     }
 }
 
-pub fn mac_str(m: &[u8; 6]) -> String {
+#[must_use] pub fn mac_str(m: &[u8; 6]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
-pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+#[must_use] pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; ETH_ALEN];
     let mut n = 0;
     for p in s.split(':') {
@@ -255,7 +255,7 @@ pub enum CryptoKind {
 
 /// Single per-client dataplane crypto cache entry: encryption kind + TK +
 /// BSSID/AA. This is intentionally small and Copy so the uplink/downlink hot
-/// paths can copy it out of their HashMap without refcount or allocation.
+/// paths can copy it out of their `HashMap` without refcount or allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientCrypto {
     pub kind: CryptoKind,
@@ -270,7 +270,7 @@ pub struct ClientCrypto {
 }
 
 impl ClientCrypto {
-    pub fn from_tk_entry(entry: &TkEntry, expires_at_ms: u64) -> Self {
+    #[must_use] pub fn from_tk_entry(entry: &TkEntry, expires_at_ms: u64) -> Self {
         let kind = match entry.suite.as_str() {
             "gcmp" => CryptoKind::Gcmp,
             _ => CryptoKind::Ccmp,
@@ -285,7 +285,7 @@ impl ClientCrypto {
         }
     }
 
-    pub fn open(bssid: [u8; 6], expires_at_ms: u64) -> Self {
+    #[must_use] pub fn open(bssid: [u8; 6], expires_at_ms: u64) -> Self {
         Self {
             kind: CryptoKind::Open,
             tk: [0u8; 16],
@@ -300,7 +300,7 @@ impl ClientCrypto {
     pub fn decrypt_uplink(
         &self,
         raw: &[u8],
-    ) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+    ) -> Result<ParsedUplink, String> {
         match self.kind {
             CryptoKind::Open => {
                 if raw.len() < 10 || raw[4..10] != self.aa {
@@ -314,6 +314,11 @@ impl ClientCrypto {
         }
     }
 }
+
+
+type ParsedUplink = (Vec<Vec<u8>>, [u8; 6], u8, u64);
+type ParsedUplinkDetailed = (Vec<Vec<u8>>, [u8; 6], u8, u64, String);
+type ParsedUnprotected = (Vec<Vec<u8>>, [u8; 6], u8);
 
 fn parse_tk_update(v: &serde_json::Value, expires_at_ms: u64) -> Option<ClientCrypto> {
     let entry = parse_tk_value(v)?;
@@ -339,7 +344,7 @@ pub fn client_is_splitmac(store: &StateStore, client: &str, at_ms: u64) -> bool 
         return true;
     };
     match store.ap_profile_by_iface(&ap, &iface, at_ms) {
-        Some(value) => value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false),
+        Some(value) => value.get("splitmac").and_then(serde_json::Value::as_bool).unwrap_or(false),
         None => true,
     }
 }
@@ -369,20 +374,19 @@ fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
     let fleet = store
         .get(&StateKey::UserField { client: ap_key.clone(), field: "fleet".into() }, at_ms)
         .unwrap_or(serde_json::Value::Null);
-    let fleet_mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(crate::DEFAULT_AP_MTU as u64) as u32;
+    let fleet_mtu = fleet.get("mtu").and_then(serde_json::Value::as_u64).unwrap_or(u64::from(crate::DEFAULT_AP_MTU)) as u32;
     let link_mtu = store
         .get(&StateKey::UserField { client: ap_key.clone(), field: "link".into() }, at_ms)
-        .and_then(|v| v.get("mtu").and_then(|m| m.as_u64()))
+        .and_then(|v| v.get("mtu").and_then(serde_json::Value::as_u64))
         .filter(|v| *v > 0)
         .map(|v| v as u32);
-    let mtu = link_mtu.map(|v| fleet_mtu.min(v)).unwrap_or(fleet_mtu);
-    let ipsec = fleet.get("ap_ipsec").and_then(|v| v.as_bool()).unwrap_or(false);
-    let wireguard = fleet.get("ap_wireguard").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mtu = link_mtu.map_or(fleet_mtu, |v| fleet_mtu.min(v));
+    let ipsec = fleet.get("ap_ipsec").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let wireguard = fleet.get("ap_wireguard").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let outer_v6 = store
         .get(&StateKey::UserField { client: ap_key, field: "endpoint".into() }, at_ms)
         .and_then(|v| v.as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()))
-        .map(|a| a.is_ipv6())
-        .unwrap_or(false);
+        .is_some_and(|a| a.is_ipv6());
     raw_chunk_size(mtu, ipsec, wireguard, outer_v6) as u16
 }
 
@@ -396,9 +400,8 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
             at_ms,
         )
         .and_then(|v| v.as_u64())
-        .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
-        .map(|n| n as u16)
-        .unwrap_or(0);
+        .filter(|n| (1..=u64::from(crate::VLAN_ID_MAX)).contains(n))
+        .map_or(0, |n| n as u16);
     let tk_key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
     if let Some(u) = store.get_update(&tk_key, at_ms) {
         if let Some(mut c) = parse_tk_update(&u.value, u.expires_at_ms.unwrap_or(u64::MAX)) {
@@ -431,7 +434,7 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
         let StateKey::UserField { client, .. } = update.key else { continue };
         let Some(mac) = parse_mac(&client) else { continue };
         if let Some(v) = update.value.as_u64() {
-            if (1..=crate::VLAN_ID_MAX as u64).contains(&v) {
+            if (1..=u64::from(crate::VLAN_ID_MAX)).contains(&v) {
                 vlans.insert(mac, v as u16);
             }
         }
@@ -452,7 +455,7 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
             out.entry(mac).or_insert_with(|| ClientCrypto::open(open.bssid, expires));
         }
     }
-    for (mac, c) in out.iter_mut() {
+    for (mac, c) in &mut out {
         if let Some(v) = vlans.get(mac) {
             c.vlan = *v;
         }
@@ -462,7 +465,7 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
 }
 
 fn parse_tk_value(v: &serde_json::Value) -> Option<TkEntry> {
-    if !v.get("kck_verified").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if !v.get("kck_verified").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return None;
     }
     let tk_hex = v.get("tk")?.as_str()?.to_string();
@@ -531,7 +534,7 @@ pub fn list_open(store: &StateStore, at_ms: u64) -> Vec<(String, OpenEntry)> {
 /// Wrap a raw 802.11 frame in the split-MAC Ethernet frame. Destination is
 /// broadcast so the AP bridge floods it to the wavetail netdev (and never
 /// loops back to the GRE ingress port).
-pub fn wrap_raw_80211(frame: &[u8], src: &[u8; 6]) -> Vec<u8> {
+#[must_use] pub fn wrap_raw_80211(frame: &[u8], src: &[u8; 6]) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + frame.len());
     out.extend_from_slice(&[0xff; 6]);
     out.extend_from_slice(src);
@@ -541,7 +544,7 @@ pub fn wrap_raw_80211(frame: &[u8], src: &[u8; 6]) -> Vec<u8> {
 }
 
 /// Strip the split-MAC Ethernet header; returns the raw 802.11 frame.
-pub fn unwrap_raw_80211(eth: &[u8]) -> Option<&[u8]> {
+#[must_use] pub fn unwrap_raw_80211(eth: &[u8]) -> Option<&[u8]> {
     if eth.len() < 14 || u16::from_be_bytes([eth[12], eth[13]]) != WAVETAIL_ETH_P {
         return None;
     }
@@ -554,7 +557,7 @@ fn is_qos(fc: u16) -> bool {
 }
 
 /// Extract the client MAC from an uplink raw 802.11 data frame.
-pub fn uplink_client_mac(raw: &[u8]) -> Option<[u8; 6]> {
+#[must_use] pub fn uplink_client_mac(raw: &[u8]) -> Option<[u8; 6]> {
     if raw.len() < IEEE80211_HDR_LEN {
         return None;
     }
@@ -607,11 +610,11 @@ fn split_amsdu_subframes(plaintext: &[u8], frames: &mut Vec<Vec<u8>>) -> Result<
 }
 
 /// Decrypt an uplink raw 802.11 frame using a known TK entry.
-/// Returns (ethernet_frames, client_mac, tid, pn).
+/// Returns (`ethernet_frames`, `client_mac`, tid, pn).
 pub fn decrypt_uplink_frames_with_entry(
     raw: &[u8],
     entry: &TkEntry,
-) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+) -> Result<ParsedUplink, String> {
     let kind = match entry.suite.as_str() {
         "ccmp" => CryptoKind::Ccmp,
         "gcmp" => CryptoKind::Gcmp,
@@ -626,7 +629,7 @@ pub fn decrypt_uplink_frames_with_tk(
     raw: &[u8],
     tk: &[u8; 16],
     kind: CryptoKind,
-) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64), String> {
+) -> Result<ParsedUplink, String> {
     if raw.len() < IEEE80211_HDR_LEN {
         return Err("short 802.11 frame".into());
     }
@@ -681,7 +684,7 @@ pub fn decrypt_uplink_frames_with_tk(
             CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, &mut eth[ETH_ALEN..]),
             CryptoKind::Open => unreachable!(),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(std::string::ToString::to_string)?;
         if eth[ETH_ALEN..ETH_ALEN + LLC_SNAP_PREFIX.len()] != LLC_SNAP_PREFIX {
             return Err("not LLC/SNAP".into());
         }
@@ -707,7 +710,7 @@ pub fn decrypt_uplink_frames_with_tk(
         CryptoKind::Gcmp => ptk::gcmp_decrypt_pn_into(tk, raw, plaintext),
         CryptoKind::Open => unreachable!(),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(std::string::ToString::to_string)?;
 
     let mut frames = Vec::with_capacity(4);
     if amsdu {
@@ -735,12 +738,12 @@ pub fn decrypt_uplink_frames_with_tk(
 }
 
 /// Decrypt an uplink raw 802.11 frame into one or more Ethernet frames.
-/// Returns (ethernet_frames, client_mac, tid, pn, tk_hex).
+/// Returns (`ethernet_frames`, `client_mac`, tid, pn, `tk_hex`).
 pub fn decrypt_uplink_frames(
     store: &StateStore,
     raw: &[u8],
     at_ms: u64,
-) -> Result<(Vec<Vec<u8>>, [u8; 6], u8, u64, String), String> {
+) -> Result<ParsedUplinkDetailed, String> {
     let client = uplink_client_mac(raw).ok_or("short 802.11 frame")?;
     let client_s = mac_str(&client);
     let entry = lookup_tk(store, &client_s, at_ms).ok_or("no TK for client")?;
@@ -749,8 +752,8 @@ pub fn decrypt_uplink_frames(
 }
 
 /// Convert an unprotected uplink 802.11 data MPDU (open BSS) into Ethernet
-/// frame(s). Returns (frames, client_mac, tid).
-pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<(Vec<Vec<u8>>, [u8; 6], u8), String> {
+/// frame(s). Returns (frames, `client_mac`, tid).
+pub fn parse_unprotected_uplink(raw: &[u8]) -> Result<ParsedUnprotected, String> {
     if raw.len() < IEEE80211_HDR_LEN {
         return Err("short 802.11 frame".into());
     }
@@ -813,7 +816,7 @@ pub fn decode_open_uplink(
     store: &StateStore,
     raw: &[u8],
     at_ms: u64,
-) -> Option<Result<(Vec<Vec<u8>>, [u8; 6], u8), String>> {
+) -> Option<Result<ParsedUnprotected, String>> {
     if raw.len() < IEEE80211_HDR_LEN {
         return None;
     }
@@ -840,7 +843,7 @@ pub fn decode_open_uplink(
     Some(parse_unprotected_uplink(raw))
 }
 
-/// Build an unprotected downlink QoS 802.11 MPDU for an open BSS client.
+/// Build an unprotected downlink `QoS` 802.11 MPDU for an open BSS client.
 pub fn encrypt_downlink_open(
     bssid: &[u8; 6],
     client: &[u8; 6],
@@ -858,7 +861,7 @@ pub fn encrypt_downlink_open(
 }
 
 /// Hot-path downlink encrypt using the per-client crypto cache entry.
-/// Dispatches once on the cached CryptoKind; no store lookup or suite string
+/// Dispatches once on the cached `CryptoKind`; no store lookup or suite string
 /// parsing is performed per packet.
 pub fn encrypt_downlink_for_crypto(
     crypto: &ClientCrypto,
@@ -963,7 +966,7 @@ pub fn encrypt_downlink_amsdu_for_crypto(
 
 /// Encrypt an Ethernet frame for downlink to a specific client using its TK.
 /// `sc` is the full 16-bit 802.11 Sequence Control field (sequence << 4);
-/// `tid` is the QoS TID. Returns the raw 802.11 MPDU.
+/// `tid` is the `QoS` TID. Returns the raw 802.11 MPDU.
 pub fn encrypt_downlink_for_entry(
     entry: &TkEntry,
     eth: &[u8],

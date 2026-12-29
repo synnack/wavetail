@@ -15,7 +15,7 @@ const PMKSA_PREFIX: &str = "pmksa:";
 const PMKSA_TTL_MS: u64 = crate::DAY_MS;
 const PMKSA_EXPIRES_S: u32 = 43200;
 
-pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+#[must_use] pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
     if s.len() % 2 != 0 {
         return None;
@@ -51,9 +51,9 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     (n == 6).then_some(out)
 }
 
-/// Hostapd WPA_KEY_MGMT_* AKMP value for the profile's enterprise suite.
-pub fn akmp_for_encryption(enc: &str) -> u32 {
-    use crate::ft_keys::*;
+/// Hostapd `WPA_KEY_MGMT`_* AKMP value for the profile's enterprise suite.
+#[must_use] pub fn akmp_for_encryption(enc: &str) -> u32 {
+    use crate::ft_keys::{WPA_KEY_MGMT_IEEE8021X, WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_SAE};
     if crate::encryption::is_sae(enc) {
         WPA_KEY_MGMT_SAE
     } else if crate::encryption::is_owe(enc) {
@@ -69,8 +69,8 @@ pub fn akmp_for_encryption(enc: &str) -> u32 {
 }
 
 /// Hostapd AKMP bitmask for a keyed-FT PMKSA entry.
-pub fn akmp_for_keyed_ft(enc: &str) -> u32 {
-    use crate::ft_keys::*;
+#[must_use] pub fn akmp_for_keyed_ft(enc: &str) -> u32 {
+    use crate::ft_keys::{WPA_KEY_MGMT_FT_IEEE8021X, WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
     if crate::encryption::is_sae(enc) {
         WPA_KEY_MGMT_FT_SAE
     } else if crate::encryption::is_psk(enc) {
@@ -82,7 +82,7 @@ pub fn akmp_for_keyed_ft(enc: &str) -> u32 {
 
 /// PMKID derivation matching hostapd `rsn_pmkid` (SHA-256 for SHA256 AKMs,
 /// SHA-1 otherwise).
-pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
+#[must_use] pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
     crate::ft_keys::rsn_pmkid(pmk, aa, spa, akmp)
 }
 
@@ -108,7 +108,7 @@ fn lookup_pmk(store: &StateStore, client_s: &str, ssid: &str, at: u64) -> Option
     for u in store.pmk_updates_for_client(client_s, at) {
         if let Some(pmk) = u.value.get("pmk").and_then(|x| x.as_str()).and_then(hex_decode) {
             if pmk.len() == 32 {
-                let newer = best.as_ref().map(|(v, _)| u.version > *v).unwrap_or(true);
+                let newer = best.as_ref().is_none_or(|(v, _)| u.version > *v);
                 if newer {
                     best = Some((u.version.clone(), pmk));
                 }
@@ -173,7 +173,7 @@ pub fn update_neighbors(
 ) -> usize {
     let mut batch = store.batch();
     let n = update_neighbors_inner(store, &mut batch, ap_cn, iface, client_s, at, None);
-    batch.commit();
+    let _ = batch.commit();
     n
 }
 
@@ -287,7 +287,7 @@ pub(crate) fn lookup_xxkey(store: &StateStore, client_s: &str, ssid: &str, enc: 
 pub fn update_keyed_pmksa(store: &StateStore, client_s: &str, at: u64) -> usize {
     let mut batch = store.batch();
     let n = update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, None);
-    batch.commit();
+    let _ = batch.commit();
     n
 }
 
@@ -304,25 +304,22 @@ fn update_keyed_pmksa_inner(
     };
     let ap_owned;
     let iface_owned;
-    let (ap, iface): (&str, &str) = match known_ap_iface {
-        Some(pair) => pair,
-        None => {
-            ap_owned = match store
-                .get(&StateKey::UserField { client: client_s.to_string(), field: "ap".into() }, at)
-                .and_then(|v| v.as_str().map(String::from))
-            {
-                Some(v) => v,
-                None => return 0,
-            };
-            iface_owned = match store
-                .get(&StateKey::UserField { client: client_s.to_string(), field: "iface".into() }, at)
-                .and_then(|v| v.as_str().map(String::from))
-            {
-                Some(v) => v,
-                None => return 0,
-            };
-            (&ap_owned, &iface_owned)
-        }
+    let (ap, iface): (&str, &str) = if let Some(pair) = known_ap_iface { pair } else {
+        ap_owned = match store
+            .get(&StateKey::UserField { client: client_s.to_string(), field: "ap".into() }, at)
+            .and_then(|v| v.as_str().map(String::from))
+        {
+            Some(v) => v,
+            None => return 0,
+        };
+        iface_owned = match store
+            .get(&StateKey::UserField { client: client_s.to_string(), field: "iface".into() }, at)
+            .and_then(|v| v.as_str().map(String::from))
+        {
+            Some(v) => v,
+            None => return 0,
+        };
+        (&ap_owned, &iface_owned)
     };
     let Some((profile, targets)) = crate::ft::keyed_targets(store, ap, iface, at) else {
         return 0;
@@ -339,7 +336,7 @@ fn update_keyed_pmksa_inner(
         batch,
         client_s,
         &client_mac,
-        &ap,
+        ap,
         &xxkey,
         &profile.encryption,
         &targets,
@@ -373,7 +370,7 @@ fn write_keyed_pmksa_targets(
         crate::eap_relay::thread_cpu_ns().saturating_sub(misc_t0),
         std::sync::atomic::Ordering::Relaxed,
     );
-    for (target_ap, target_iface, bssid, _) in targets.iter() {
+    for (target_ap, target_iface, bssid, _) in targets {
         #[cfg(test)]
         let derive_t0 = crate::eap_relay::thread_cpu_ns();
         let pmkid = derive_pmkid(xxkey, bssid, client_mac, akmp);
@@ -429,12 +426,12 @@ pub fn on_client_assoc(
     let mut batch = store.batch();
     if crate::users::is_client_blacklisted(store, client_s, at) {
         stage_clear_client(store, &mut batch, client_s, at);
-        batch.commit();
+        let _ = batch.commit();
         return;
     }
     update_neighbors_inner(store, &mut batch, ap_cn, iface, client_s, at, None);
     update_keyed_pmksa_inner(store, &mut batch, client_s, at, None, Some((ap_cn, iface)));
-    batch.commit();
+    let _ = batch.commit();
 }
 
 /// A fresh RADIUS PMK was captured: recompute OKC entries for the client's
@@ -442,7 +439,7 @@ pub fn on_client_assoc(
 pub fn on_pmk_available(store: &StateStore, client_s: &str, at: u64) {
     let mut batch = store.batch();
     on_pmk_available_staged(store, &mut batch, client_s, at);
-    batch.commit();
+    let _ = batch.commit();
 }
 
 pub(crate) fn on_pmk_available_staged(
@@ -499,8 +496,7 @@ pub(crate) fn on_pmk_available_with_keys_staged(
     let controller_keyed = match known_profile {
         Some(p) => p.controller_keyed,
         None => crate::ft::profile_for(store, ap_cn, iface, at)
-            .map(|p| p.controller_keyed)
-            .unwrap_or(false),
+            .is_some_and(|p| p.controller_keyed),
     };
     if !controller_keyed {
         update_neighbors_inner(store, batch, ap_cn, iface, client_s, at, Some(pmk));
@@ -596,12 +592,12 @@ pub fn recompute_for_ap(store: &StateStore, ap_cn: &str, at: u64) {
         let mut batch = store.batch();
         if crate::users::is_client_blacklisted(store, &client, at) {
             stage_clear_client(store, &mut batch, &client, at);
-            batch.commit();
+            let _ = batch.commit();
             continue;
         }
         update_neighbors_inner(store, &mut batch, ap_cn, &iface, &client, at, None);
         update_keyed_pmksa_inner(store, &mut batch, &client, at, None, Some((ap_cn, &iface)));
-        batch.commit();
+        let _ = batch.commit();
     }
 }
 
@@ -715,7 +711,7 @@ pub fn pmksa_for_target(
         return None;
     }
     let bssid = crate::ft::bssid_for(store, ap_cn, iface, at)?;
-    if profile.ft || (profile.controller_keyed && profile.ft) {
+    if profile.ft {
         let xxkey = lookup_xxkey(
             store,
             client_s,
@@ -773,8 +769,8 @@ pub fn desired_pmksa(store: &StateStore, ap_cn: &str, at: u64) -> Vec<serde_json
         if crate::users::is_client_blacklisted(store, mac, at) {
             continue;
         }
-        let akmp = v.get("akmp").and_then(|x| x.as_u64()).unwrap_or(1);
-        let expires = v.get("expires_s").and_then(|x| x.as_u64()).unwrap_or(PMKSA_EXPIRES_S as u64);
+        let akmp = v.get("akmp").and_then(serde_json::Value::as_u64).unwrap_or(1);
+        let expires = v.get("expires_s").and_then(serde_json::Value::as_u64).unwrap_or(u64::from(PMKSA_EXPIRES_S));
         out.push(serde_json::json!({
             "iface": iface,
             "mac": mac,

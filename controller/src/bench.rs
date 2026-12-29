@@ -71,11 +71,10 @@ fn measure(name: &str, bytes_per_op: usize, mut f: impl FnMut()) {
         let mbps = mb_s * 8.0;
         let cpb = tsc_cycles as f64 / (bytes_per_op as f64 * iters as f64);
         println!(
-            "{name:<44} {:>10.1} ns/op {:>9.1} MB/s {:>9.1} Mbps {:>6.3} cyc/B (TSC) ({iters} iters)",
-            ns_per_op, mb_s, mbps, cpb
+            "{name:<44} {ns_per_op:>10.1} ns/op {mb_s:>9.1} MB/s {mbps:>9.1} Mbps {cpb:>6.3} cyc/B (TSC) ({iters} iters)"
         );
     } else {
-        println!("{name:<44} {:>10.1} ns/op ({iters} iters)", ns_per_op);
+        println!("{name:<44} {ns_per_op:>10.1} ns/op ({iters} iters)");
     }
 }
 
@@ -377,7 +376,8 @@ pub fn run() {
         black_box(store.get(&key, now).unwrap());
     });
     measure("StateStore::set_local+drain", 0, || {
-        black_box(store.set_local(key.clone(), serde_json::json!("v"), None));
+        store.set_local(key.clone(), serde_json::json!("v"), None);
+        black_box(());
         black_box(store.drain_pending(1));
     });
     measure("StateStore::snapshot (4 clients)", 0, || {
@@ -390,7 +390,8 @@ pub fn run() {
     });
     let parsed = fleet::parse_kdl(FLEET_KDL).unwrap();
     measure("config::validate_fleet fleet.kdl", 0, || {
-        black_box(config::validate_fleet(&parsed).unwrap());
+        config::validate_fleet(&parsed).unwrap();
+        black_box(());
     });
     measure("fleet::render_kdl fleet.kdl", 0, || {
         black_box(fleet::render_kdl(&parsed).unwrap());
@@ -506,9 +507,7 @@ pub(crate) mod perf_tests {
                     let sib_path = format!(
                         "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
                     );
-                    let sib = std::fs::read_to_string(&sib_path)
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| cpu.to_string());
+                    let sib = std::fs::read_to_string(&sib_path).map_or_else(|_| cpu.to_string(), |s| s.trim().to_string());
                     if seen_siblings.contains(&sib) {
                         continue;
                     }

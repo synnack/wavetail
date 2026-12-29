@@ -53,8 +53,8 @@ pub const AKM_FT_8021X_SHA384: u8 = 13;
 pub const AKM_FT_PSK_SHA384: u8 = 19;
 pub const AKM_FT_SAE_EXT_KEY: u8 = 25;
 
-/// Convert an RSN AKM suite selector byte to hostapd's WPA_KEY_MGMT_* bitmask.
-pub fn akmp_bitmask_for_selector(sel: u8) -> u32 {
+/// Convert an RSN AKM suite selector byte to hostapd's `WPA_KEY_MGMT`_* bitmask.
+#[must_use] pub fn akmp_bitmask_for_selector(sel: u8) -> u32 {
     match sel {
         AKM_8021X => WPA_KEY_MGMT_IEEE8021X,
         AKM_PSK => WPA_KEY_MGMT_PSK,
@@ -69,7 +69,7 @@ pub fn akmp_bitmask_for_selector(sel: u8) -> u32 {
 }
 
 /// True for the RSN AKM suite selectors that denote 802.11r FT.
-pub fn is_ft_akm_selector(sel: u8) -> bool {
+#[must_use] pub fn is_ft_akm_selector(sel: u8) -> bool {
     matches!(
         sel,
         AKM_FT_8021X
@@ -83,7 +83,7 @@ pub fn is_ft_akm_selector(sel: u8) -> bool {
 
 /// Hostapd's `wpa_key_mgmt_sha256()` choice for PMKID hashing. Note FT-EAP
 /// and FT-SAE use SHA-256, while FT-PSK (like WPA2-PSK) uses SHA-1.
-pub fn akmp_uses_sha256(akmp: u32) -> bool {
+#[must_use] pub fn akmp_uses_sha256(akmp: u32) -> bool {
     akmp & (WPA_KEY_MGMT_FT_IEEE8021X
         | WPA_KEY_MGMT_IEEE8021X_SHA256
         | WPA_KEY_MGMT_PSK_SHA256
@@ -94,7 +94,7 @@ pub fn akmp_uses_sha256(akmp: u32) -> bool {
 }
 
 /// PMKID derivation matching hostapd `rsn_pmkid`.
-pub fn rsn_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
+#[must_use] pub fn rsn_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6], akmp: u32) -> [u8; 16] {
     let mut out = [0u8; 16];
     if akmp_uses_sha256(akmp) {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pmk);
@@ -127,9 +127,9 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// Derive PMK-R0 and PMKR0Name from XXKey (hostapd `wpa_derive_pmk_r0`).
-/// Returns (PMK-R0, PMKR0Name) for the 256-bit SHA-256 hierarchy.
-pub fn derive_pmk_r0(
+/// Derive PMK-R0 and `PMKR0Name` from `XXKey` (hostapd `wpa_derive_pmk_r0`).
+/// Returns (PMK-R0, `PMKR0Name`) for the 256-bit SHA-256 hierarchy.
+#[must_use] pub fn derive_pmk_r0(
     xxkey: &[u8],
     ssid: &str,
     md: &[u8; 2],
@@ -157,8 +157,8 @@ pub fn derive_pmk_r0(
     Some((pmk_r0, pmk_r0_name))
 }
 
-/// Derive PMK-R1 and PMKR1Name from PMK-R0 (hostapd `wpa_derive_pmk_r1`).
-pub fn derive_pmk_r1(
+/// Derive PMK-R1 and `PMKR1Name` from PMK-R0 (hostapd `wpa_derive_pmk_r1`).
+#[must_use] pub fn derive_pmk_r1(
     pmk_r0: &[u8; 32],
     pmk_r0_name: &[u8; 16],
     r1kh_id: &[u8; 6],
@@ -177,7 +177,7 @@ pub fn derive_pmk_r1(
 
 /// Derive the FT PTK from PMK-R1 (hostapd `wpa_pmk_r1_to_ptk`).
 /// `data = SNonce || ANonce || BSSID || STA-ADDR`, label "FT-PTK".
-pub fn derive_ft_ptk(
+#[must_use] pub fn derive_ft_ptk(
     pmk_r1: &[u8; 32],
     snonce: &[u8; 32],
     anonce: &[u8; 32],
@@ -194,15 +194,15 @@ pub fn derive_ft_ptk(
     ptk
 }
 
-/// MDIE with FT-over-DS capability clear (matches agent ft_over_ds=0).
-pub fn mdie(md: &[u8; 2]) -> Vec<u8> {
+/// MDIE with FT-over-DS capability clear (matches agent `ft_over_ds=0`).
+#[must_use] pub fn mdie(md: &[u8; 2]) -> Vec<u8> {
     vec![EID_MDIE, MDIE_BODY_LEN, md[0], md[1], 0]
 }
 
 /// FTIE matching hostapd's `wpa_write_ftie` for the 16-byte MIC hierarchy.
 /// For initial mobility domain association the nonces/MIC are zero; hostapd
 /// copies the same IE shape into the association response and M3.
-pub fn ftie(
+#[must_use] pub fn ftie(
     r0kh_id: &[u8],
     r1kh_id: &[u8; 6],
     anonce: Option<&[u8; 32]>,
@@ -224,7 +224,7 @@ pub fn ftie(
     out
 }
 
-pub fn tie(kind: u8, value: u32) -> Vec<u8> {
+#[must_use] pub fn tie(kind: u8, value: u32) -> Vec<u8> {
     let mut out = vec![EID_TIE, TIE_BODY_LEN, kind];
     out.extend_from_slice(&value.to_le_bytes());
     out
@@ -238,7 +238,7 @@ pub struct RsnIeInfo {
 
 /// Parse an RSN element (including tag and length) and extract AKM selectors
 /// and PMKIDs. Returns None on malformed/truncated input.
-pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
+#[must_use] pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
     if elem.len() < 2 + 2 + 4 + 2 || elem[0] != EID_RSN {
         return None;
     }
@@ -293,7 +293,7 @@ pub fn parse_rsn_ie(elem: &[u8]) -> Option<RsnIeInfo> {
 }
 
 /// Walk TLVs in EAPOL-Key key data (RSN IE, MDIE, FTIE, KDEs).
-pub fn find_ie<'a>(key_data: &'a [u8], tag: u8) -> Option<&'a [u8]> {
+#[must_use] pub fn find_ie(key_data: &[u8], tag: u8) -> Option<&[u8]> {
     let mut i = 0usize;
     while i + 2 <= key_data.len() {
         let id = key_data[i];
@@ -316,7 +316,7 @@ pub fn find_ie<'a>(key_data: &'a [u8], tag: u8) -> Option<&'a [u8]> {
 /// FT always uses AES-CMAC (version 3) except FT-SAE which uses AKM-defined
 /// (version 0, AES-CMAC MIC); SAE also uses version 0; WPA3-EAP uses 3;
 /// WPA2-EAP/PSK uses 2.
-pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
+#[must_use] pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
     if ft {
         if let Some(sel) = ft_akm {
             if sel == AKM_FT_SAE {
@@ -338,7 +338,7 @@ pub fn key_descriptor_version(enc: &str, ft: bool, ft_akm: Option<u8>) -> u8 {
 
 /// Key descriptor version from the client's negotiated hostapd AKM bitmask
 /// (authoritative for mixed WPA2/WPA3 profiles), falling back to the profile.
-pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
+#[must_use] pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
     if akm != 0 {
         if akm & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_SAE_EXT) != 0 {
             return KEY_DESC_VER_AKM_DEFINED;
@@ -358,7 +358,7 @@ pub fn key_descriptor_version_for_akm(enc: &str, ft: bool, akm: u32) -> u8 {
 }
 
 /// Base RSN AKM selector for a profile (without the FT suite).
-pub fn base_akm_selector(enc: &str) -> u8 {
+#[must_use] pub fn base_akm_selector(enc: &str) -> u8 {
     if crate::encryption::is_sae(enc) {
         AKM_SAE
     } else if crate::encryption::is_owe(enc) {
@@ -373,7 +373,7 @@ pub fn base_akm_selector(enc: &str) -> u8 {
 }
 
 /// FT AKM selector paired with the profile's base AKM.
-pub fn ft_akm_selector(enc: &str) -> u8 {
+#[must_use] pub fn ft_akm_selector(enc: &str) -> u8 {
     if crate::encryption::is_sae(enc) {
         AKM_FT_SAE
     } else if crate::encryption::is_psk(enc) {
@@ -403,23 +403,23 @@ mod tests {
         let ptk = derive_ft_ptk(&r1k, &[0x22; 32], &[0x33; 32], &r1, &s0);
         assert_eq!(ptk.len(), 64);
         assert_eq!(
-            r0.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            crate::dp_protocol::hex_encode(&r0),
             "93c4472ccb752f546bc1a3e1f70e54fcb952add65700a228e5e023806b5b7053"
         );
         assert_eq!(
-            r0n.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            crate::dp_protocol::hex_encode(&r0n),
             "63310fc0c32c7d8f501dae731fb72946"
         );
         assert_eq!(
-            r1k.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            crate::dp_protocol::hex_encode(&r1k),
             "eb16da9fabef505233ba84b596c6bca265b6e76b108814cc082ca5c8858e8c71"
         );
         assert_eq!(
-            r1n.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            crate::dp_protocol::hex_encode(&r1n),
             "b41fc1b329a89d730cc335cef4349170"
         );
         assert_eq!(
-            ptk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            crate::dp_protocol::hex_encode(&ptk),
             "c0f91c65f507689cbd78742a8fa8426c6a7099d8b095b267bb990989aeab1c7989354ac4db2dc77865e1d5a476ad4f53da1921c5c1959ae652da82e2b2bf208f"
         );
         // SNonce/ANonce/BSSID/STA binding changes the PTK.

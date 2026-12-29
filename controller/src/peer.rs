@@ -291,7 +291,7 @@ pub(crate) fn message_to_proto(msg: &PeerMessage) -> Result<peer_pb::PeerMessage
                 .map(update_to_proto)
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        PeerMessage::Update(update) => Kind::Update(update_to_proto(update)?),
+        PeerMessage::Update(update) => Kind::Update(Box::new(update_to_proto(update)?)),
         PeerMessage::Ack { seq } => Kind::Ack(peer_pb::PeerAck { seq: *seq }),
     };
     Ok(peer_pb::PeerMessage { kind: Some(kind) })
@@ -313,7 +313,7 @@ pub(crate) fn message_from_proto(msg: peer_pb::PeerMessage) -> Result<PeerMessag
                 .map(update_from_proto)
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        Some(Kind::Update(u)) => Ok(PeerMessage::Update(update_from_proto(u)?)),
+        Some(Kind::Update(u)) => Ok(PeerMessage::Update(update_from_proto(*u)?)),
         Some(Kind::Ack(a)) => Ok(PeerMessage::Ack { seq: a.seq }),
         None => Err("peer message missing kind".into()),
     }

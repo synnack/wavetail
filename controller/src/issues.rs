@@ -163,7 +163,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                 "endpoint" => { ap_endpoint.insert(ap.to_string()); }
                 "mtu_probe" => { ap_mtu.insert(ap.to_string(), u.value.clone()); }
                 "link" => {
-                    if let Some(c) = u.value.get("carrier").and_then(|v| v.as_bool()) {
+                    if let Some(c) = u.value.get("carrier").and_then(serde_json::Value::as_bool) {
                         ap_carrier.insert(ap.to_string(), c);
                     }
                 }
@@ -222,9 +222,9 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
             );
         }
         if let Some(m) = ap_mtu.get(&ap.name) {
-            if m.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let path = m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0);
-                let exp = m.get("expected_mtu").and_then(|v| v.as_u64()).filter(|v| *v > 0);
+            if m.get("degraded").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                let path = m.get("path_mtu").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let exp = m.get("expected_mtu").and_then(serde_json::Value::as_u64).filter(|v| *v > 0);
                 push_issue(
                     &mut out,
                     "warning",
@@ -233,9 +233,9 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     ap.name.clone(),
                     format!(
                         "AP {} path MTU to controller is {} (expected {}); tunnel traffic requires outer fragmentation/reassembly (performance impact)",
-                        ap.name, path, exp.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+                        ap.name, path, exp.map_or_else(|| "?".into(), |v| v.to_string())
                     ),
-                    m.get("at_ms").and_then(|v| v.as_u64()),
+                    m.get("at_ms").and_then(serde_json::Value::as_u64),
                 );
             }
         }
@@ -249,7 +249,7 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                     if let Some(obj) = u.value.as_object() {
                         for (probe, val) in obj {
                             if !matches!(probe.as_str(), "dhcp" | "dns" | "internet") { continue; }
-                            if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                            if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
                                 let detail = val.get("detail").and_then(|v| v.as_str()).unwrap_or("failed");
                                 let source = val.get("source").and_then(|v| v.as_str()).unwrap_or("unknown");
                                 let sev = if probe == "dhcp" { "critical" } else { "warning" };
@@ -264,27 +264,25 @@ pub fn collect_issues(store: &StateStore, at: u64) -> Vec<Issue> {
                                     impact,
                                     "vlan_probe_failed",
                                     format!("vlan {vid}"),
-                                    format!("VLAN {vid} {probe} probe failed via {source}: {detail}; {} clients affected", impact),
-                                    val.get("at_ms").and_then(|v| v.as_u64()),
+                                    format!("VLAN {vid} {probe} probe failed via {source}: {detail}; {impact} clients affected"),
+                                    val.get("at_ms").and_then(serde_json::Value::as_u64),
                                 );
                             }
                         }
                     }
                 }
-            } else if client == "ha" && field == "internet_probe" {
-                if u.value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                    let detail = u.value.get("detail").and_then(|v| v.as_str()).unwrap_or("failed");
-                    let domain = u.value.get("domain").and_then(|v| v.as_str()).unwrap_or("?");
-                    push_issue(
-                        &mut out,
-                        "warning",
-                        total_clients,
-                        "internet_probe_failed",
-                        domain.to_string(),
-                        format!("Internet check to {domain}:443 failed: {detail}"),
-                        u.value.get("at_ms").and_then(|v| v.as_u64()),
-                    );
-                }
+            } else if client == "ha" && field == "internet_probe" && u.value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                let detail = u.value.get("detail").and_then(|v| v.as_str()).unwrap_or("failed");
+                let domain = u.value.get("domain").and_then(|v| v.as_str()).unwrap_or("?");
+                push_issue(
+                    &mut out,
+                    "warning",
+                    total_clients,
+                    "internet_probe_failed",
+                    domain.to_string(),
+                    format!("Internet check to {domain}:443 failed: {detail}"),
+                    u.value.get("at_ms").and_then(serde_json::Value::as_u64),
+                );
             }
         }
     }

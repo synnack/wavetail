@@ -258,7 +258,7 @@ async fn full_auth_client(store: &Arc<StateStore>, index: usize) -> (Duration, D
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn controller_full_auth_storm_with_80k_active_clients() {
-    let _g = crate::eap_relay::test_lock();
+    let _g = crate::eap_relay::test_lock().await;
     crate::eap_relay::test_reset();
     let store = Arc::new(StateStore::new("controller0"));
     let now = crate::now_ms();

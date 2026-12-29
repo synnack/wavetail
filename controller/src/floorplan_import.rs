@@ -192,9 +192,7 @@ fn secure_dir(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 fn asset_dir() -> Result<PathBuf, String> {
-    let preferred = std::env::var("WAVETAIL_FLOORPLAN_ASSET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/var/lib/wavetail/floorplans"));
+    let preferred = std::env::var("WAVETAIL_FLOORPLAN_ASSET_DIR").map_or_else(|_| PathBuf::from("/var/lib/wavetail/floorplans"), PathBuf::from);
     if secure_dir(&preferred, 0o750).is_ok() {
         return Ok(preferred);
     }
@@ -291,7 +289,7 @@ pub fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
         let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' { val(bytes[i + 1]).ok_or("invalid base64")? } else { 0 };
         let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' { val(bytes[i + 2]).ok_or("invalid base64")? } else { 0 };
         let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' { val(bytes[i + 3]).ok_or("invalid base64")? } else { 0 };
-        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | d as u32;
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         out.push((n >> 16) as u8);
         if i + 2 < bytes.len() && bytes[i + 2] != b'=' { out.push((n >> 8) as u8); }
         if i + 3 < bytes.len() && bytes[i + 3] != b'=' { out.push(n as u8); }
@@ -342,7 +340,7 @@ pub fn sanitize_svg(svg: &str) -> Result<String, String> {
 /// Extract a same-origin image representation from a stored floorplan SVG:
 /// raster imports embed a PNG/JPEG data URI, which we expose as raw image
 /// bytes so the strict `img-src 'self'` CSP can load it from our own origin.
-pub fn svg_background(svg: &str) -> Option<(&'static str, Vec<u8>)> {
+#[must_use] pub fn svg_background(svg: &str) -> Option<(&'static str, Vec<u8>)> {
     for (prefix, mime) in [
         ("data:image/png;base64,", "image/png"),
         ("data:image/jpeg;base64,", "image/jpeg"),
@@ -487,7 +485,7 @@ fn run_worker_process(input: &Path, out_dir: &Path, format: &str, filename: &str
                 return Err(e.to_string());
             }
         }
-        let msg = if !err.trim().is_empty() { err.trim().to_string() } else { out.trim().to_string() };
+        let msg = if err.trim().is_empty() { out.trim().to_string() } else { err.trim().to_string() };
         return Err(format!("floorplan worker failed: {msg}"));
     }
     Ok(out)
@@ -543,7 +541,7 @@ fn import_request_blocking(req: ImportRequest) -> Result<ImportResult, String> {
     let sha = {
         // reuse ring sha256 (already a dependency)
         let d = ring::digest::digest(&ring::digest::SHA256, &data);
-        d.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        crate::dp_protocol::hex_encode(d.as_ref())
     };
     let assets = asset_dir()?;
     let asset_path = assets.join(format!("{sha}.{}", ext_for(&format, &filename)));

@@ -328,7 +328,7 @@ pub(crate) fn reset_session_telemetry(store: &StateStore, mac: &str, assoc: u64)
         values
             .get(field)
             .and_then(|v| v.as_ref())
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .is_some_and(|t| t >= assoc)
     };
     let provisional = store.get(&key(mac, "assoc_at"), now).is_none();
@@ -448,13 +448,13 @@ fn is_mac(s: &str) -> bool {
 
 /// True while the latest association has no newer disconnect event. An idle
 /// but still-associated client must stay visible without relying on a poll
-/// timer to refresh last_seen.
+/// timer to refresh `last_seen`.
 fn session_associated(f: &HashMap<String, serde_json::Value>) -> bool {
-    let assoc = f.get("assoc_at").and_then(|v| v.as_u64());
+    let assoc = f.get("assoc_at").and_then(serde_json::Value::as_u64);
     let disconnect = f
         .get("last_disconnect")
         .and_then(|v| v.get("at_ms"))
-        .and_then(|v| v.as_u64());
+        .and_then(serde_json::Value::as_u64);
     match (assoc, disconnect) {
         (Some(a), Some(d)) => a > d,
         (Some(_), None) => true,
@@ -486,7 +486,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         })
         .collect();
     let mut fields: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
-    let mut profiles: HashMap<String, Vec<(String, Option<u32>, Option<String>, bool, bool)>> = HashMap::new();
+    type ProfileRow = (String, Option<u32>, Option<String>, bool, bool);
+    let mut profiles: HashMap<String, Vec<ProfileRow>> = HashMap::new();
     let mut pairs: HashMap<String, Vec<String>> = HashMap::new();
     // Last activity per client: a refreshed last_seen value where present,
     // else the newest write to any of its association entries. Accounting
@@ -504,16 +505,15 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                 }
                 if field.starts_with("profile:") {
                     let ssid = u.value.get("ssid").and_then(|v| v.as_str()).map(String::from);
-                    let vlan = u.value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u32);
+                    let vlan = u.value.get("vlan").and_then(serde_json::Value::as_u64).map(|v| v as u32);
                     let band = u.value.get("band").and_then(|v| v.as_str()).map(String::from);
                     let open = u
                         .value
                         .get("encryption")
                         .and_then(|v| v.as_str())
-                        .map(crate::encryption::is_open)
-                        .unwrap_or(false);
-                    let splitmac = u.value.get("splitmac").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || u.value.get("controller_keyed").and_then(|v| v.as_bool()).unwrap_or(false);
+                        .is_some_and(crate::encryption::is_open);
+                    let splitmac = u.value.get("splitmac").and_then(serde_json::Value::as_bool).unwrap_or(false)
+                        || u.value.get("controller_keyed").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     if let Some(ssid) = ssid {
                         profiles.entry(ap.to_string()).or_default().push((ssid, vlan, band, open, splitmac));
                     }
@@ -539,12 +539,12 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         // disappears from the active table immediately, until a newer valid
         // association invalidates the marker. A stale marker older than the
         // current association must not hide a live session after restart.
-        let reset_at = f.get("session_reset").and_then(|v| v.as_u64());
-        let assoc_at = f.get("assoc_at").and_then(|v| v.as_u64());
-        if reset_at.is_some_and(|reset| assoc_at.map_or(true, |assoc| assoc <= reset)) {
+        let reset_at = f.get("session_reset").and_then(serde_json::Value::as_u64);
+        let assoc_at = f.get("assoc_at").and_then(serde_json::Value::as_u64);
+        if reset_at.is_some_and(|reset| assoc_at.is_none_or(|assoc| assoc <= reset)) {
             continue;
         }
-        let activity = activities.get(&mac).map(|a| a.activity_ms()).unwrap_or(0);
+        let activity = activities.get(&mac).map_or(0, super::ClientActivity::activity_ms);
         if !session_associated(&f) && at_ms.saturating_sub(activity) > ACTIVE_WINDOW_MS {
             continue;
         }
@@ -557,7 +557,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             continue;
         }
         let str_field = |k: &str| f.get(k).and_then(|v| v.as_str()).map(String::from);
-        let num_field = |k: &str| f.get(k).and_then(|v| v.as_u64());
+        let num_field = |k: &str| f.get(k).and_then(serde_json::Value::as_u64);
         let tk_obj = f.get("tk");
         let tk_hex = tk_obj.and_then(|v| v.get("tk")).and_then(|v| v.as_str()).map(String::from);
         let tk_ssid = tk_obj.and_then(|v| v.get("ssid")).and_then(|v| v.as_str()).map(String::from);
@@ -597,7 +597,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let mut band = str_field("band");
         let channel = num_field("channel").map(|v| v as u32);
         let channel_width_mhz = num_field("channel_width_mhz").map(|v| v as u32);
-        let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(|v| v.as_u64()).map(|v| v as u32);
+        let mut vlan = radius.and_then(|v| v.get("vlan")).and_then(serde_json::Value::as_u64).map(|v| v as u32);
         let mut open_profile = false;
         let mut splitmac_profile = false;
         if let (Some(ap), Some(ssid)) = (&ap, &ssid) {
@@ -652,10 +652,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let last_disconnect = f.get("last_disconnect");
         let last_disconnect_ms = last_disconnect
             .and_then(|v| v.get("at_ms"))
-            .and_then(|v| v.as_u64());
+            .and_then(serde_json::Value::as_u64);
         let last_disconnect_reason = last_disconnect
             .and_then(|v| v.get("reason"))
-            .and_then(|v| v.as_u64());
+            .and_then(serde_json::Value::as_u64);
         let disconnect_count = num_field("disconnect_count");
         let fast_reconnects = num_field("fast_reconnects");
         let mut trouble = Vec::new();
@@ -696,8 +696,8 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
             }
         }
         if let Some(assoc) = assoc_ms {
-            if f.get("ipv4").is_none()
-                && f.get("ipv6").is_none()
+            if !f.contains_key("ipv4")
+                && !f.contains_key("ipv6")
                 && dhcpv4_start_ms.is_none()
                 && dhcpv6_start_ms.is_none()
                 && at_ms.saturating_sub(assoc) > CONNECT_WINDOW_MS
@@ -718,10 +718,10 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
                 trouble.push("auth_pending".to_string());
             }
         }
-        if matches!(last_disconnect_reason, Some(15) | Some(16)) {
+        if matches!(last_disconnect_reason, Some(15 | 16)) {
             trouble.push("auth_timeout_disconnect".to_string());
         }
-        if matches!(last_disconnect_reason, Some(14) | Some(23)) {
+        if matches!(last_disconnect_reason, Some(14 | 23)) {
             trouble.push("mic_failure_disconnect".to_string());
         }
         if fast_reconnects.unwrap_or(0) >= 2 {
@@ -733,7 +733,7 @@ pub fn build_users(store: &StateStore, at_ms: u64) -> Vec<UserRow> {
         let owner = str_field("owner").or_else(|| {
             let ap = ap.as_ref()?;
             let pair = pairs.get(ap)?;
-            crate::ha::select_owner(pair, &mac).ok().map(|s| s.to_string())
+            crate::ha::select_owner(pair, &mac).ok().map(std::string::ToString::to_string)
         });
         let cls = crate::fingerprint::classify_from_state(&f);
         let fingerprints = crate::fingerprint::from_state(&f);
@@ -865,14 +865,12 @@ pub(crate) fn is_client_blacklisted(store: &StateStore, mac: &str, at_ms: u64) -
     if is_lower_canonical_mac(mac) {
         return store
             .control_field("blacklist", mac, at_ms)
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
+            .is_some_and(|v| !v.is_null());
     }
     let Ok(mac) = normalize_mac(mac) else { return false };
     store
         .control_field("blacklist", &mac, at_ms)
-        .map(|v| !v.is_null())
-        .unwrap_or(false)
+        .is_some_and(|v| !v.is_null())
 }
 
 pub(crate) fn blacklist_entry_for(store: &StateStore, mac: &str, at_ms: u64) -> Option<BlacklistEntry> {
@@ -885,7 +883,7 @@ pub(crate) fn blacklist_entry_for(store: &StateStore, mac: &str, at_ms: u64) -> 
         mac,
         reason: v.get("reason").and_then(|x| x.as_str()).map(String::from),
         added_by: v.get("added_by").and_then(|x| x.as_str()).map(String::from),
-        added_at_ms: v.get("added_at_ms").and_then(|x| x.as_u64()),
+        added_at_ms: v.get("added_at_ms").and_then(serde_json::Value::as_u64),
     })
 }
 
@@ -903,7 +901,7 @@ pub(crate) fn blacklist_entries(store: &StateStore, at_ms: u64) -> Vec<Blacklist
             mac,
             reason: value.get("reason").and_then(|x| x.as_str()).map(String::from),
             added_by: value.get("added_by").and_then(|x| x.as_str()).map(String::from),
-            added_at_ms: value.get("added_at_ms").and_then(|x| x.as_u64()),
+            added_at_ms: value.get("added_at_ms").and_then(serde_json::Value::as_u64),
         });
     }
     out.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -1005,46 +1003,43 @@ pub(crate) fn apply_radius_vlan(
         .and_then(|r| crate::acl::role_config(store, &r, at_ms))
         .and_then(|c| c.vlan);
     let assigned = role_vlan.or(assigned);
-    match assigned {
-        Some(vid) => {
-            store.set_local_if_changed(
-                StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
-                serde_json::json!(vid),
-                ttl,
-            );
-            store.set_local_if_changed(
-                StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
-                serde_json::json!(vid),
-                ttl,
-            );
-        }
-        None => {
-            store.set_local_if_changed(
-                StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
-                serde_json::Value::Null,
-                None,
-            );
-            match policy.and_then(|p| p.static_vlan) {
-                Some(static_vid) => {
-                    store.set_local_if_changed(
-                        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
-                        serde_json::json!(static_vid),
-                        ttl,
-                    );
-                }
-                None => {
-                    store.set_local_if_changed(
-                        StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
-                        serde_json::Value::Null,
-                        None,
-                    );
-                }
+    if let Some(vid) = assigned {
+        store.set_local_if_changed(
+            StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+            serde_json::json!(vid),
+            ttl,
+        );
+        store.set_local_if_changed(
+            StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+            serde_json::json!(vid),
+            ttl,
+        );
+    } else {
+        store.set_local_if_changed(
+            StateKey::UserField { client: mac.to_string(), field: "radius_vlan".into() },
+            serde_json::Value::Null,
+            None,
+        );
+        match policy.and_then(|p| p.static_vlan) {
+            Some(static_vid) => {
+                store.set_local_if_changed(
+                    StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+                    serde_json::json!(static_vid),
+                    ttl,
+                );
+            }
+            None => {
+                store.set_local_if_changed(
+                    StateKey::UserField { client: mac.to_string(), field: "vlan".into() },
+                    serde_json::Value::Null,
+                    None,
+                );
             }
         }
     }
 }
 
-/// Staged variant of apply_radius_vlan where the caller already resolved the
+/// Staged variant of `apply_radius_vlan` where the caller already resolved the
 /// role/assigned VLAN override. Writes into the accept batch instead of
 /// committing each field separately.
 pub(crate) fn stage_radius_vlan(
@@ -1055,45 +1050,42 @@ pub(crate) fn stage_radius_vlan(
     at_ms: u64,
 ) {
     let ttl = Some(at_ms.saturating_add(crate::DAY_MS));
-    match assigned {
-        Some(vid) => {
-            batch.set_user_field_state_if_changed(
-                mac,
-                "radius_vlan",
-                crate::StateValue::U64(vid as u64),
-                ttl,
-            );
-            batch.set_user_field_state_if_changed(
-                mac,
-                "vlan",
-                crate::StateValue::U64(vid as u64),
-                ttl,
-            );
-        }
-        None => {
-            batch.set_user_field_state_if_changed(
-                mac,
-                "radius_vlan",
-                crate::StateValue::Null,
-                None,
-            );
-            match policy.and_then(|p| p.static_vlan) {
-                Some(static_vid) => {
-                    batch.set_user_field_state_if_changed(
-                        mac,
-                        "vlan",
-                        crate::StateValue::U64(static_vid as u64),
-                        ttl,
-                    );
-                }
-                None => {
-                    batch.set_user_field_state_if_changed(
-                        mac,
-                        "vlan",
-                        crate::StateValue::Null,
-                        None,
-                    );
-                }
+    if let Some(vid) = assigned {
+        batch.set_user_field_state_if_changed(
+            mac,
+            "radius_vlan",
+            crate::StateValue::U64(u64::from(vid)),
+            ttl,
+        );
+        batch.set_user_field_state_if_changed(
+            mac,
+            "vlan",
+            crate::StateValue::U64(u64::from(vid)),
+            ttl,
+        );
+    } else {
+        batch.set_user_field_state_if_changed(
+            mac,
+            "radius_vlan",
+            crate::StateValue::Null,
+            None,
+        );
+        match policy.and_then(|p| p.static_vlan) {
+            Some(static_vid) => {
+                batch.set_user_field_state_if_changed(
+                    mac,
+                    "vlan",
+                    crate::StateValue::U64(u64::from(static_vid)),
+                    ttl,
+                );
+            }
+            None => {
+                batch.set_user_field_state_if_changed(
+                    mac,
+                    "vlan",
+                    crate::StateValue::Null,
+                    None,
+                );
             }
         }
     }
@@ -1160,7 +1152,7 @@ pub(crate) fn invalidate_client_sessions(store: &StateStore, mac: &str, at_ms: u
 const MAX_BLACKLIST_ENTRIES: usize = 1024;
 
 /// Mark the client withdrawn from the active user table until it associates
-/// again. The marker is cleared by reset_session_telemetry on new_assoc.
+/// again. The marker is cleared by `reset_session_telemetry` on `new_assoc`.
 fn mark_client_withdrawn(store: &StateStore, mac: &str, at_ms: u64) {
     store.set_local(
         StateKey::UserField { client: mac.to_string(), field: "session_reset".into() },
@@ -1182,7 +1174,7 @@ pub(crate) fn blacklist_client(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(256).collect::<String>());
     let key = blacklist_key(&mac);
-    let already = store.get(&key, at_ms).map(|v| !v.is_null()).unwrap_or(false);
+    let already = store.get(&key, at_ms).is_some_and(|v| !v.is_null());
     if !already && blacklist_entries(store, at_ms).len() >= MAX_BLACKLIST_ENTRIES {
         return Err(format!("blacklist limit reached ({MAX_BLACKLIST_ENTRIES})"));
     }
@@ -1212,7 +1204,7 @@ pub(crate) fn blacklist_client(
 pub(crate) fn unblacklist_client(store: &StateStore, mac: &str, at_ms: u64) -> Result<bool, String> {
     let mac = normalize_mac(mac)?;
     let key = blacklist_key(&mac);
-    let existed = store.get(&key, at_ms).map(|v| !v.is_null()).unwrap_or(false);
+    let existed = store.get(&key, at_ms).is_some_and(|v| !v.is_null());
     store.set_local(key, serde_json::Value::Null, None);
     // Drop any still-pending kick so unblacklisting is not immediately
     // followed by a stale action delivered to a late-reconnecting AP.
@@ -1253,7 +1245,7 @@ pub(crate) fn queue_client_action(
     let key = action_key(&mac);
     let prev_seq = store
         .get(&key, at_ms)
-        .and_then(|v| v.get("seq").and_then(|s| s.as_u64()))
+        .and_then(|v| v.get("seq").and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
     let seq = at_ms.max(prev_seq.saturating_add(1));
     store.set_local(
@@ -1297,8 +1289,8 @@ pub(crate) fn force_reauth_client(store: &StateStore, mac: &str, by: &str, at_ms
 /// Reconcile the operator blacklist state with the declarative `blacklist`
 /// section in fleet.kdl. Config entries are authoritative: entries removed
 /// from config are unblacklisted, new entries are enforced immediately, and
-/// existing entries are kept (preserving their added_at metadata) while their
-/// reason/added_by are refreshed from config.
+/// existing entries are kept (preserving their `added_at` metadata) while their
+/// `reason/added_by` are refreshed from config.
 pub(crate) fn sync_config_blacklist(
     store: &StateStore,
     desired: &HashMap<String, Option<String>>,
@@ -1318,7 +1310,7 @@ pub(crate) fn sync_config_blacklist(
             if current_reason.as_deref() != reason.as_deref() {
                 let added_at = value
                     .get("added_at_ms")
-                    .and_then(|v| v.as_u64())
+                    .and_then(serde_json::Value::as_u64)
                     .unwrap_or(at_ms);
                 let added_by = value
                     .get("added_by")
@@ -1351,7 +1343,7 @@ pub(crate) fn pending_client_actions(store: &StateStore, at_ms: u64) -> Vec<serd
             continue;
         }
         let Ok(mac) = normalize_mac(&field) else { continue };
-        let Some(seq) = value.get("seq").and_then(|v| v.as_u64()) else { continue };
+        let Some(seq) = value.get("seq").and_then(serde_json::Value::as_u64) else { continue };
         out.push(serde_json::json!({
             "mac": mac,
             "action": action,
@@ -1400,7 +1392,7 @@ pub struct RoutedInterfaceIp {
 /// comes from `ha.controllers`; state keys `controller:<id>.{local_ip,uplink}`
 /// and `ap:<ap>.local_endpoint:<id>` supply addresses and health. Routed-
 /// interface IPs are derived from `vlan:<vid>.config` exactly as
-/// tunnel_state assigns them (gateway = network+1 shared, internal =
+/// `tunnel_state` assigns them (gateway = network+1 shared, internal =
 /// network + index + 2, index = position in ha.controllers).
 pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
     let snap = store.snapshot(at_ms);
@@ -1474,7 +1466,7 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
         let internal_off = (*index_of.get(id.as_str()).unwrap_or(&0)).saturating_add(2);
         let mut rifs: Vec<RoutedInterfaceIp> = Vec::new();
         let mut rids: Vec<u16> = routed.keys().copied().collect();
-        rids.sort();
+        rids.sort_unstable();
         for vid in rids {
             let (v4, v6) = &routed[&vid];
             let (gw4, int4) = v4
@@ -1486,11 +1478,10 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
                     let base = u32::from(net);
                     Some((
                         std::net::Ipv4Addr::from(base + 1).to_string(),
-                        std::net::Ipv4Addr::from(base + internal_off as u32).to_string() + &format!("/{prefix}"),
+                        std::net::Ipv4Addr::from(base + internal_off).to_string() + &format!("/{prefix}"),
                     ))
                 })
-                .map(|(a, b)| (Some(a), Some(b)))
-                .unwrap_or((None, None));
+                .map_or((None, None), |(a, b)| (Some(a), Some(b)));
             let (gw6, int6) = v6
                 .as_deref()
                 .and_then(|s| {
@@ -1499,14 +1490,13 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
                     let prefix: u8 = prefix.parse().ok()?;
                     let base = u128::from(net);
                     let gw = base.saturating_add(1);
-                    let int = base.saturating_add(internal_off as u128);
+                    let int = base.saturating_add(u128::from(internal_off));
                     Some((
                         std::net::Ipv6Addr::from(gw).to_string() + &format!("/{prefix}"),
                         std::net::Ipv6Addr::from(int).to_string() + &format!("/{prefix}"),
                     ))
                 })
-                .map(|(a, b)| (Some(a), Some(b)))
-                .unwrap_or((None, None));
+                .map_or((None, None), |(a, b)| (Some(a), Some(b)));
             rifs.push(RoutedInterfaceIp {
                 vid,
                 gateway_v4: gw4,
@@ -1520,7 +1510,7 @@ pub fn build_controllers(store: &StateStore, at_ms: u64) -> Vec<ControllerRow> {
             mgmt_ips: mgmt.into_iter().collect(),
             vtep_ip: vtep,
             uplink_healthy: uplink.get(id).copied(),
-            aps_served: endpoints.get(id).map(|s| s.len()).unwrap_or(0) as u64,
+            aps_served: endpoints.get(id).map_or(0, std::collections::BTreeSet::len) as u64,
             routed_interfaces: rifs,
         });
     }
@@ -1556,7 +1546,7 @@ pub fn build_aps(store: &StateStore, at_ms: u64) -> Vec<ApRow> {
                     if let Some(m) = u.value.get("model").and_then(|v| v.as_str()) {
                         ent.0 = Some(m.to_string());
                     }
-                    if u.value.get("radios").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+                    if u.value.get("radios").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
                         ent.3 = true;
                     }
                 }
@@ -2113,12 +2103,12 @@ mod tests {
         assert!(has_null(lower, "open_bss"));
         assert!(snap.iter().any(|u| {
             matches!(&u.key, StateKey::UserField { client, field } if client == lower && field == "tk")
-                && u.value.get("kck_verified").and_then(|v| v.as_bool()) == Some(false)
+                && u.value.get("kck_verified").and_then(serde_json::Value::as_bool) == Some(false)
         }), "TK tombstone must survive snapshot/HA");
         assert!(snap.iter().any(|u| {
             matches!(&u.key, StateKey::UserField { client, field }
                 if client == &format!("eapol:{lower}") && field == "m1")
-                && u.value.get("at_ms").and_then(|v| v.as_u64()) == Some(0)
+                && u.value.get("at_ms").and_then(serde_json::Value::as_u64) == Some(0)
         }), "M1 tombstone must survive snapshot/HA");
         assert!(has_null("ap:ap1", &format!("pmksa:{lower}:w5")));
         assert!(snap.iter().any(|u| {

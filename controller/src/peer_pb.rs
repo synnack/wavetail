@@ -214,8 +214,8 @@ pub mod peer_message {
         SnapshotRequest(super::PeerSnapshotRequest),
         #[prost(message, tag = "3")]
         Snapshot(super::PeerSnapshot),
-        #[prost(message, tag = "4")]
-        Update(super::PeerUpdate),
+        #[prost(message, boxed, tag = "4")]
+        Update(Box<super::PeerUpdate>),
         #[prost(message, tag = "5")]
         Ack(super::PeerAck),
     }

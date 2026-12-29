@@ -113,11 +113,9 @@ fn invalidate_stale_sessions(
     now: u64,
 ) -> bool {
     let blacklisted = calling
-        .map(|client| crate::users::is_client_blacklisted(store, client, now))
-        .unwrap_or(false);
+        .is_some_and(|client| crate::users::is_client_blacklisted(store, client, now));
     let gen_changed = calling_mac
-        .map(|m| crate::eap_relay::session_generation(&m) != gen_before)
-        .unwrap_or(false);
+        .is_some_and(|m| crate::eap_relay::session_generation(&m) != gen_before);
     if !blacklisted && !gen_changed {
         return false;
     }
@@ -149,8 +147,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 .as_deref()
                 .and_then(|s| crate::ha::parse_mac(s).ok());
             let gen_before = calling_mac
-                .map(|m| crate::eap_relay::session_generation(&m))
-                .unwrap_or(0);
+                .map_or(0, |m| crate::eap_relay::session_generation(&m));
             if let Some(client) = calling.as_deref() {
                 if crate::users::is_client_blacklisted(&proxy.store, client, crate::now_ms()) {
                     return None;
@@ -250,13 +247,7 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                 if let Err(e) = &role_check {
                     eprintln!("radius: {e}");
                 }
-                if !valid {
-                    if let Some(mac) = calling_mac {
-                        let client = crate::splitmac::mac_str(&mac);
-                        crate::users::invalidate_client_sessions(&proxy.store, &client, now_after);
-                    }
-                    resp = make_accept_reject(&resp, &packet);
-                } else {
+                if valid {
                     if let Some(mac) = calling_mac {
                         let client = crate::splitmac::mac_str(&mac);
                         crate::users::apply_client_role(&proxy.store, &client, role_name.as_deref(), now_after);
@@ -264,13 +255,18 @@ pub async fn handle_packet(proxy: &RadiusProxy, data: &[u8]) -> Option<Vec<u8>> 
                     if let Ok(v) = tunnel {
                         let policy_dynamic = policy
                             .as_ref()
-                            .map(|p| p.dynamic_vlan)
-                            .unwrap_or(false);
+                            .is_some_and(|p| p.dynamic_vlan);
                         let role_vlan = role_check.as_ref().ok().copied().flatten();
                         if role_vlan.is_some() || v.is_some() || policy_dynamic {
                             accept_vlan = Some((policy, role_vlan.or(v)));
                         }
                     }
+                } else {
+                    if let Some(mac) = calling_mac {
+                        let client = crate::splitmac::mac_str(&mac);
+                        crate::users::invalidate_client_sessions(&proxy.store, &client, now_after);
+                    }
+                    resp = make_accept_reject(&resp, &packet);
                 }
             }
             if resp.code == ACCESS_ACCEPT {
@@ -599,7 +595,7 @@ mod tests {
 
     #[tokio::test]
     async fn blacklisted_or_kicked_access_request_is_dropped() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         // Pre-check: a blacklisted client must not reach upstream at all.
         let store = Arc::new(StateStore::new("test-blacklist"));
         let mac = "aa:bb:cc:dd:ee:ff";
@@ -640,13 +636,13 @@ mod tests {
         assert!(h.await.unwrap().is_none(), "stale accept must be dropped");
         upstream.await.unwrap();
         assert!(store
-            .get(&crate::StateKey::Pmk { client: mac.into(), pmkid: "".into() }, crate::now_ms())
+            .get(&crate::StateKey::Pmk { client: mac.into(), pmkid: String::new() }, crate::now_ms())
             .is_none(), "dropped accept must not store a PMK");
     }
 
     #[tokio::test]
     async fn access_accept_reencrypts_mppe_keys_and_captures_pmk() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let recv = vec![0x11; 32];
         let send = vec![0x22; 32];
         let (upstream, task) = mock_upstream(true, b"upstream-secret", recv.clone(), send.clone()).await;
@@ -668,8 +664,8 @@ mod tests {
             },
             crate::now_ms(),
         ).is_some(), "Access-Accept must record EAP completion");
-        assert!(metric_value(&store, "wavetail_radius_access_requests_total") >= req_before + 1);
-        assert!(metric_value(&store, "wavetail_radius_access_accepts_total") >= acc_before + 1);
+        assert!(metric_value(&store, "wavetail_radius_access_requests_total") > req_before);
+        assert!(metric_value(&store, "wavetail_radius_access_accepts_total") > acc_before);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCESS_ACCEPT);
@@ -685,17 +681,17 @@ mod tests {
         let pmk = recv.clone();
         let key = crate::StateKey::Pmk { client: "aa:bb:cc:dd:ee:ff".into(), pmkid: "wavetail-lab".into() };
         let stored = store.get(&key, crate::now_ms()).expect("pmk stored");
-        let expected_msk: String = msk.iter().map(|b| format!("{b:02x}")).collect();
+        let expected_msk: String = crate::dp_protocol::hex_encode(&msk);
         assert_eq!(stored["pmk"], json!(hex_pmk(&pmk)));
         assert_eq!(stored["msk"], json!(expected_msk));
         // The derived PMKID is included in the value for the AP's benefit
         let expected_pmkid = derive_pmkid(&pmk, &[0x6e, 0x63, 0xf8, 0x51, 0xd9, 0x51], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
-        let expected_hex: String = expected_pmkid.iter().map(|b| format!("{b:02x}")).collect();
+        let expected_hex: String = crate::dp_protocol::hex_encode(&expected_pmkid);
         assert_eq!(stored["pmkid"], json!(expected_hex));
     }
 
     fn hex_pmk(pmk: &[u8]) -> String {
-        pmk.iter().map(|b| format!("{b:02x}")).collect()
+        crate::dp_protocol::hex_encode(pmk)
     }
 
     fn seed_dynamic_vlan_profile(store: &StateStore, dynamic: bool, allowed: &[u16]) {
@@ -725,7 +721,7 @@ mod tests {
     ) -> (Packet, [u8; 16]) {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
-        let group = group.map(|g| g.to_vec());
+        let group = group.map(<[u8]>::to_vec);
         let upstream = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             let (n, src) = sock.recv_from(&mut buf).await.unwrap();
@@ -757,7 +753,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_accept_dynamic_vlan_validates_allowlist_and_records_state() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let mac = "aa:bb:cc:dd:ee:ff";
         // Valid declared allowlist VLAN is accepted and recorded.
         let store = Arc::new(StateStore::new("dvlan-ok"));
@@ -830,8 +826,8 @@ mod tests {
     ) -> (Packet, [u8; 16]) {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
-        let group = group.map(|g| g.to_vec());
-        let filter_id = filter_id.map(|g| g.to_vec());
+        let group = group.map(<[u8]>::to_vec);
+        let filter_id = filter_id.map(<[u8]>::to_vec);
         let upstream = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             let (n, src) = sock.recv_from(&mut buf).await.unwrap();
@@ -861,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_accept_role_filter_id_sets_role_and_overrides_vlan() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let mac = "aa:bb:cc:dd:ee:ff";
         let store = Arc::new(StateStore::new("role-accept"));
         seed_dynamic_vlan_profile(&store, true, &[100, 102, 105]);
@@ -903,7 +899,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_challenge_preserves_eap_state() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let (upstream, task) = mock_upstream(false, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store);
@@ -919,7 +915,7 @@ mod tests {
 
     #[tokio::test]
     async fn bad_request_message_authenticator_is_dropped() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         let store = Arc::new(StateStore::new("test"));
@@ -931,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn accounting_request_is_forwarded_and_resigned() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let (upstream, task) = mock_upstream(true, b"upstream-secret", vec![], vec![]).await;
         let store = Arc::new(StateStore::new("test"));
         let p = proxy(upstream, upstream, store.clone());
@@ -945,7 +941,7 @@ mod tests {
         req.add(ATTR_USER_NAME, b"alice".to_vec());
         crate::radius::sign_request_authenticator(&mut req, b"ap-secret");
         let resp_bytes = handle_packet(&p, &req.encode()).await.expect("acct response");
-        assert!(metric_value(&store, "wavetail_radius_accounting_requests_total") >= acct_before + 1);
+        assert!(metric_value(&store, "wavetail_radius_accounting_requests_total") > acct_before);
         task.await.unwrap();
         let resp = Packet::parse(&resp_bytes).unwrap();
         assert_eq!(resp.code, ACCOUNTING_RESPONSE);
@@ -954,7 +950,7 @@ mod tests {
 
     #[tokio::test]
     async fn eap_request_without_message_authenticator_is_dropped() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let store = Arc::new(StateStore::new("test-missing-ma"));
         let p = proxy(dead, dead, store);
@@ -965,7 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn accounting_bad_authenticator_is_dropped() {
-        let _eap_lock = crate::eap_relay::test_lock();
+        let _eap_lock = crate::eap_relay::test_lock().await;
         let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let store = Arc::new(StateStore::new("test-acct-bad-auth"));
         let p = proxy(dead, dead, store);

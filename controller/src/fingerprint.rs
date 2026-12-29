@@ -1,5 +1,5 @@
 //! Device fingerprinting from data the existing proxies already observe:
-//! source MAC (OUI), DHCPv4 option 55/60/12/61/57, DHCPv6 DUID/ORO/enterprise/
+//! source MAC (OUI), `DHCPv4` option 55/60/12/61/57, `DHCPv6` DUID/ORO/enterprise/
 //! user class/FQDN, and mDNS hostname/service/model records. No new packet
 //! capture or proxy paths are introduced.
 //!
@@ -16,12 +16,12 @@ use std::sync::OnceLock;
 const FP_TTL_MS: u64 = crate::DAY_MS;
 
 fn mac_u64(mac: [u8; 6]) -> u64 {
-    ((mac[0] as u64) << 40)
-        | ((mac[1] as u64) << 32)
-        | ((mac[2] as u64) << 24)
-        | ((mac[3] as u64) << 16)
-        | ((mac[4] as u64) << 8)
-        | mac[5] as u64
+    (u64::from(mac[0]) << 40)
+        | (u64::from(mac[1]) << 32)
+        | (u64::from(mac[2]) << 24)
+        | (u64::from(mac[3]) << 16)
+        | (u64::from(mac[4]) << 8)
+        | u64::from(mac[5])
 }
 
 fn clean_text(bytes: &[u8], max: usize) -> String {
@@ -37,7 +37,7 @@ pub struct OuiDb {
 }
 
 impl OuiDb {
-    pub fn parse_text(text: &str) -> Self {
+    #[must_use] pub fn parse_text(text: &str) -> Self {
         let mut db = OuiDb::default();
         for line in text.lines() {
             let line = line.trim();
@@ -53,7 +53,7 @@ impl OuiDb {
         db
     }
 
-    pub fn parse_csv(text: &str) -> Self {
+    #[must_use] pub fn parse_csv(text: &str) -> Self {
         let mut db = OuiDb::default();
         for line in text.lines() {
             let line = line.trim();
@@ -69,7 +69,7 @@ impl OuiDb {
         db
     }
 
-    pub fn lookup(&self, mac: [u8; 6]) -> Option<String> {
+    #[must_use] pub fn lookup(&self, mac: [u8; 6]) -> Option<String> {
         // Locally administered (randomized/virtual) MACs do not carry an
         // IEEE-assigned OUI prefix, so looking them up can only produce a
         // bogus vendor.
@@ -87,7 +87,7 @@ impl OuiDb {
 
 fn prefix_from_token(tok: &str) -> Option<(u8, u64)> {
     let t = tok.trim().trim_start_matches("0x");
-    let clean: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let clean: String = t.chars().filter(char::is_ascii_hexdigit).collect();
     if clean.len() < 6 || clean.len() > 9 { return None; }
     let bits = (clean.len() * 4) as u8;
     Some((bits, u64::from_str_radix(&clean, 16).ok()?))
@@ -168,7 +168,7 @@ fn load_oui_db() -> &'static OuiDb {
     })
 }
 
-pub fn oui_vendor(mac: [u8; 6]) -> Option<String> {
+#[must_use] pub fn oui_vendor(mac: [u8; 6]) -> Option<String> {
     load_oui_db().lookup(mac)
 }
 
@@ -289,7 +289,7 @@ pub fn record_dhcpv6(store: &StateStore, mac: &str, msg: &crate::ha::DhcpV6Messa
         let vc = json!({
             "enterprise": ent,
             "data": clean_text(data, 128),
-            "data_hex": data.iter().take(128).map(|b| format!("{b:02x}")).collect::<String>(),
+            "data_hex": crate::dp_protocol::hex_encode(&data[..data.len().min(128)]),
         });
         merge_scalar(&mut obj, "vendor_class", vc.clone());
         merge_seen(&mut obj, "vendor_class_seen", vc, 4);
@@ -372,9 +372,7 @@ fn merge_array_field(obj: &mut Map<String, Value>, key: &str, vals: &[String], c
         .unwrap_or_default();
     for v in vals {
         if v.is_empty() || v.len() > 128 { continue; }
-        if !out.iter().any(|x| x.eq_ignore_ascii_case(v)) {
-            if out.len() < cap { out.push(v.clone()); }
-        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(v)) && out.len() < cap { out.push(v.clone()); }
     }
     obj.insert(key.to_string(), json!(out));
 }
@@ -597,7 +595,7 @@ pub struct HuginnDb {
 }
 
 fn norm_name(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
 fn load_devices_csv(text: &str) -> HashMap<u32, DeviceProfile> {
@@ -623,8 +621,7 @@ fn load_devices_csv(text: &str) -> HashMap<u32, DeviceProfile> {
             .and_then(|s| s.trim().parse::<u32>().ok());
         let flag = |i: Option<usize>| -> bool {
             i.and_then(|i| f.get(i))
-                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false)
+                .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         };
         let simplified_name = simp_i
             .and_then(|i| f.get(i))
@@ -876,9 +873,9 @@ impl HuginnDb {
         for (tok, weight) in &tokens {
             for id in self.prefix_device_ids(tok, 32) {
                 *scored.entry(id).or_default() += *weight;
-                if self.devices.get(&id).map(|p| {
-                    p.simplified_name == *tok || p.simplified_name == format!("{}os", tok)
-                }).unwrap_or(false) {
+                if self.devices.get(&id).is_some_and(|p| {
+                    p.simplified_name == *tok || p.simplified_name == format!("{tok}os")
+                }) {
                     *scored.entry(id).or_default() += *weight;
                 }
             }
@@ -894,7 +891,7 @@ impl HuginnDb {
             }
             let os_bonus = u8::from(self.profile_os(id).is_some());
             let rank = (score, os_bonus, chain.len() as u32);
-            if best.map(|(_, br)| rank > br).unwrap_or(true) {
+            if best.is_none_or(|(_, br)| rank > br) {
                 best = Some((id, rank));
             }
         }
@@ -1028,7 +1025,8 @@ fn match_satori_dhcp(
     }
     candidates.sort_unstable();
     candidates.dedup();
-    let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
+    type SatoriScore = (u8, u8, u32, u32, u32);
+    let mut best: Option<(SatoriMatch, SatoriScore)> = None;
     for idx in candidates {
         let entry = &db.dhcp[idx];
         let mut opt55_score = 0u32;
@@ -1069,8 +1067,7 @@ fn match_satori_dhcp(
                             vendor_score = vendor_score.max(weight);
                             vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
                             vendor_spec = vendor_spec.max(if partial { 3 } else { 4 });
-                            if partial && vendor_partial_pattern.as_ref()
-                                .map(|p| pat.len() > p.len()).unwrap_or(true)
+                            if partial && vendor_partial_pattern.as_ref().is_none_or(|p| pat.len() > p.len())
                             {
                                 vendor_partial_pattern = Some(pat);
                             }
@@ -1128,7 +1125,8 @@ fn match_satori_dhcpv6(
     }
     candidates.sort_unstable();
     candidates.dedup();
-    let mut best: Option<(SatoriMatch, (u8, u8, u32, u32, u32))> = None;
+    type SatoriScore = (u8, u8, u32, u32, u32);
+    let mut best: Option<(SatoriMatch, SatoriScore)> = None;
     for idx in candidates {
         let entry = &db.dhcpv6[idx];
         let mut oro_score = 0u32;
@@ -1166,8 +1164,7 @@ fn match_satori_dhcpv6(
                             vendor_score = vendor_score.max(weight);
                             vendor_rank = vendor_rank.max(if partial { 1 } else { 2 });
                             vendor_spec = vendor_spec.max(if partial { 3 } else { 4 });
-                            if partial && vendor_partial_pattern.as_ref()
-                                .map(|p| pat.len() > p.len()).unwrap_or(true)
+                            if partial && vendor_partial_pattern.as_ref().is_none_or(|p| pat.len() > p.len())
                             {
                                 vendor_partial_pattern = Some(pat);
                             }
@@ -1365,7 +1362,7 @@ pub struct FingerprintData {
 pub fn from_state(f: &HashMap<String, Value>) -> FingerprintData {
     FingerprintData {
         oui_vendor: f.get("oui_vendor").and_then(|v| v.as_str()).map(String::from),
-        mac_randomized: f.get("mac_randomized").and_then(|v| v.as_bool()),
+        mac_randomized: f.get("mac_randomized").and_then(serde_json::Value::as_bool),
         dhcpv4: f.get("dhcp_fingerprint").cloned(),
         dhcpv6: f.get("dhcpv6_fingerprint").cloned(),
         mdns: f.get("mdns_fingerprint").cloned(),
@@ -1469,13 +1466,13 @@ fn vendor_fallback(vendor: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Classify a device from state fields already recorded by the proxies.
-pub fn classify_from_state(f: &HashMap<String, Value>) -> DeviceClass {
+#[must_use] pub fn classify_from_state(f: &HashMap<String, Value>) -> DeviceClass {
     classify_with_db(f, load_huginn_db())
 }
 
 fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
     let vendor = f.get("oui_vendor").and_then(|v| v.as_str()).map(String::from);
-    let mac_randomized = f.get("mac_randomized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mac_randomized = f.get("mac_randomized").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let dhcp4 = f.get("dhcp_fingerprint");
     let dhcp6 = f.get("dhcpv6_fingerprint");
     let mdns = f.get("mdns_fingerprint");
@@ -1547,7 +1544,7 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok())).collect())
             .unwrap_or_default();
-        let msg_type = d4.get("msg_type").and_then(|v| v.as_u64()).and_then(|n| u8::try_from(n).ok());
+        let msg_type = d4.get("msg_type").and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok());
         let vendor_class = d4.get("vendor_class").and_then(|v| v.as_str());
         if let Some(vc) = vendor_class {
             if !vc.is_empty() {
@@ -1566,11 +1563,11 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             }
         }
         if !option55.is_empty() {
-            let list: Vec<String> = option55.iter().map(|n| n.to_string()).collect();
+            let list: Vec<String> = option55.iter().map(std::string::ToString::to_string).collect();
             evidence.push(format!("dhcpv4:option55={}", list.join(",")));
         }
         if !option_order.is_empty() {
-            let list: Vec<String> = option_order.iter().map(|n| n.to_string()).collect();
+            let list: Vec<String> = option_order.iter().map(std::string::ToString::to_string).collect();
             evidence.push(format!("dhcpv4:option_order={}", list.join(",")));
         }
         let mut huginn_typed = false;
@@ -1608,7 +1605,7 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                         else if !entry.os_class.is_empty() { Some(entry.os_class.clone()) }
                         else { None }
                     });
-                    let vend = if !entry.device_vendor.is_empty() { Some(entry.device_vendor.clone()) } else { None };
+                    let vend = if entry.device_vendor.is_empty() { None } else { Some(entry.device_vendor.clone()) };
                     if let Some(t) = satori_type(entry).or(prof_ty) {
                         let conf = if m.score >= 10 { 3 } else if m.score >= 5 { 2 } else { 1 };
                         push_hit(&mut hits, t, conf, format!("huginn:{name}"), os.clone(), Some(name.clone()));
@@ -1661,16 +1658,16 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
                 }
             }
         }
-        if let Some(t) = d4.get("client_id_type").and_then(|v| v.as_u64()) {
+        if let Some(t) = d4.get("client_id_type").and_then(serde_json::Value::as_u64) {
             evidence.push(format!("dhcpv4:client_id_type={t}"));
         }
-        if let Some(m) = d4.get("max_msg_size").and_then(|v| v.as_u64()) {
+        if let Some(m) = d4.get("max_msg_size").and_then(serde_json::Value::as_u64) {
             evidence.push(format!("dhcpv4:max_msg_size={m}"));
         }
     }
 
     if let Some(d6) = dhcp6 {
-        if let Some(t) = d6.get("duid_type").and_then(|v| v.as_u64()) {
+        if let Some(t) = d6.get("duid_type").and_then(serde_json::Value::as_u64) {
             evidence.push(format!("dhcpv6:duid_type={t}"));
         }
         let oro: Vec<u16> = d6
@@ -1679,7 +1676,7 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok())).collect())
             .unwrap_or_default();
         if !oro.is_empty() {
-            let list: Vec<String> = oro.iter().map(|n| n.to_string()).collect();
+            let list: Vec<String> = oro.iter().map(std::string::ToString::to_string).collect();
             evidence.push(format!("dhcpv6:oro={}", list.join(",")));
         }
         let option_order: Vec<u16> = d6
@@ -1688,10 +1685,10 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
             .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok())).collect())
             .unwrap_or_default();
         if !option_order.is_empty() {
-            let list: Vec<String> = option_order.iter().map(|n| n.to_string()).collect();
+            let list: Vec<String> = option_order.iter().map(std::string::ToString::to_string).collect();
             evidence.push(format!("dhcpv6:option_order={}", list.join(",")));
         }
-        let msg_type = d6.get("msg_type").and_then(|v| v.as_u64()).and_then(|n| u8::try_from(n).ok());
+        let msg_type = d6.get("msg_type").and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok());
         if let Some(uc) = d6.get("user_class").and_then(|v| v.as_str()) {
             if !uc.is_empty() {
                 evidence.push(format!("dhcpv6:user_class={uc}"));
@@ -1710,7 +1707,7 @@ fn classify_with_db(f: &HashMap<String, Value>, db: &HuginnDb) -> DeviceClass {
         }
         let mut vendor_data = None;
         if let Some(vc) = d6.get("vendor_class") {
-            if let Some(ent) = vc.get("enterprise").and_then(|v| v.as_u64()) {
+            if let Some(ent) = vc.get("enterprise").and_then(serde_json::Value::as_u64) {
                 let data = vc.get("data").and_then(|v| v.as_str()).unwrap_or("");
                 vendor_data = Some(data);
                 evidence.push(format!("dhcpv6:vendor_class={ent}:{data}"));

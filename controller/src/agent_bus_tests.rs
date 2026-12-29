@@ -31,7 +31,7 @@ mod tests {
         // Wrong CN: server drops the connection without a Hello back.
         write_to(&mut c, &AgentBusMessage::Hello { ap: "other".into(), proto: PROTO }).await;
         let gone = tokio::time::timeout(std::time::Duration::from_millis(500), read_msg(&mut c)).await;
-        assert!(matches!(gone, Err(_) | Ok(Err(_)) | Ok(Ok(None))), "mismatched CN must be dropped");
+        assert!(matches!(gone, Err(_) | Ok(Err(_) | Ok(None))), "mismatched CN must be dropped");
 
         // Right CN + proto: Hello comes back.
         let (client, server) = connect_pair().await;
@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn c_agent_bus_pool_opens_multiple_connections() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -458,7 +458,7 @@ mod tests {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_eap_requests_all_answered_not_busy() {
     const CN: &str = "ap-1-storm";
-    let _g = crate::eap_relay::test_lock();
+    let _g = crate::eap_relay::test_lock().await;
     // Silent upstream: bind and never read. The relay's async recv timeout
     // parks a task, not a thread.
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -489,7 +489,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         // Distinct client MAC per request: 300 independent conversations.
         // Frame: ToDS data MPDU, LLC/SNAP 88-8e, EAPoL [2,0,0,5] carrying
         // EAP-Response/Identity [2,1,0,5,1].
-        let mut raw = vec![0u8; 24 + 8 + 9];
+        let mut raw = [0u8; 24 + 8 + 9];
         raw[0] = 0x08;
         raw[1] = 0x01;
         raw[4..10].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
@@ -497,7 +497,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
         raw[32..36].copy_from_slice(&[2, 0, 0, 5]);
         raw[36..41].copy_from_slice(&[2, 1, 0, 5, 1]);
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&raw);
         write_to(
             &mut c,
             &AgentBusMessage::Request {
@@ -518,9 +518,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_from(&mut c)).await;
         match msg {
             Ok(AgentBusMessage::Response { id, status, .. }) => {
-                if id < 1000 || id >= 1000 + N {
-                    panic!("unexpected id {id}");
-                }
+                assert!((1000..1000 + N).contains(&id), "unexpected id {id}");
                 if status == "200 OK" {
                     ok += 1;
                 } else if status == "503 Busy" {
@@ -549,7 +547,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     async fn eap_route_survives_current_thread_runtime() {
         // Touches the global relay (configured()) — serialize vs the
         // eap_relay tests that install their own config.
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         const CN: &str = "ap-1-eap";
         let (client, server) = connect_pair().await;
         let store = Arc::new(StateStore::new("controller0"));
@@ -561,14 +559,14 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         // ToDS data frame carrying EAPoL (LLC/SNAP 88 8e), as the agent
         // reports it. ta=client (addr2), ra=BSSID (addr1) per
         // parse_eapol_frame_from_80211. EAPoL: ver 2, type 0, body_len 5.
-        let mut raw = vec![0u8; 24 + 8 + 9];
+        let mut raw = [0u8; 24 + 8 + 9];
         raw[0] = 0x08;
         raw[1] = 0x01; // fc: ToDS set (LE bit 8), else the parser rejects
         raw[4..10].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]); // addr1 = RA = BSSID
         raw[10..16].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]); // addr2 = TA = client
         raw[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
         raw[32..37].copy_from_slice(&[2, 0, 0, 5, 1]); // EAPoL hdr + EAP-Response/Id (body_len 5)
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&raw);
         write_to(
             &mut c,
             &AgentBusMessage::Request {
@@ -673,7 +671,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     fn openssl(args: &[&str]) {
         let st = std::process::Command::new("openssl").args(args).status().unwrap();
-        assert!(st.success(), "openssl {:?} failed", args);
+        assert!(st.success(), "openssl {args:?} failed");
     }
 
     #[derive(Clone)]
@@ -887,7 +885,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         raw[34] = (eap.len() >> 8) as u8;
         raw[35] = (eap.len() & 0xff) as u8;
         raw[36..].copy_from_slice(eap);
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&raw);
         serde_json::json!({
             "src": format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                            client[0], client[1], client[2], client[3], client[4], client[5]),
@@ -900,7 +898,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_full_eap_radius_conversation() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -924,7 +922,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let (st1, b1) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/eap", &ident).await;
         assert_eq!(st1, "200 OK");
         let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
-        assert!(v1["frames"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{v1}");
+        assert!(v1["frames"].as_array().is_some_and(|a| !a.is_empty()), "{v1}");
         let md5 = eap_body(client, bssid, &[2, 2, 0, 10, 4, 16, 1, 2, 3, 4]);
         let (st2, b2) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/eap", &md5).await;
         assert_eq!(st2, "200 OK");
@@ -940,7 +938,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_sae_auth_and_ppsk() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -967,7 +965,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let client = [0x02u8, 0, 0, 0, 0, 0x71];
         let mut c = crate::sae::TestSaeClient::new(ap, client, "ppsk-sae", b"alice-pass", true);
         let auth_body = |frame: &[u8]| {
-            let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+            let hex: String = crate::dp_protocol::hex_encode(frame);
             serde_json::json!({"mac":"02:00:00:00:00:71","iface":"phy0-ap0","frame":hex}).to_string()
         };
         let (st1, b1) = run_harness_single(&harness, addr.port(), &certs, "/v1/agent/auth",
@@ -996,7 +994,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_eap_storm_768_full_reauths() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -1055,7 +1053,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             Sim, client_ll, dhcpv4_frame, dhcpv6_frame, ns_frame, ra_frame,
             rs_frame, set_client_ip, set_pair, set_store_base,
         };
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -1404,7 +1402,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                     let existing_tag: Option<[u8; 4]> = req
                         .get(crate::radius::ATTR_STATE)
                         .and_then(|s| s.try_into().ok());
-                    let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let tag: [u8; 4] = match existing_tag {
                         Some(t) => t,
                         None => next_tag.fetch_add(1, AtomicOrdering::Relaxed).to_be_bytes(),
@@ -1659,23 +1657,19 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         fn read_line(&mut self) -> String {
             let mut line = String::new();
             let n = self.stdout.read_line(&mut line).unwrap();
-            if n == 0 {
-                panic!("stdio harness exited");
-            }
+            assert!((n != 0), "stdio harness exited");
             line.trim().to_string()
         }
 
         fn exchange(&mut self, eap: &[u8]) -> Vec<Vec<u8>> {
-            let hex: String = eap.iter().map(|b| format!("{b:02x}")).collect();
+            let hex: String = crate::dp_protocol::hex_encode(eap);
             writeln!(self.stdin, "{hex}").unwrap();
             self.stdin.flush().unwrap();
             let mut frames = Vec::new();
             loop {
                 let mut line = String::new();
                 let n = self.stdout.read_line(&mut line).unwrap();
-                if n == 0 {
-                    panic!("stdio harness exited before END");
-                }
+                assert!((n != 0), "stdio harness exited before END");
                 let line = line.trim();
                 if let Some(h) = line.strip_prefix("FRAME ") {
                     let bytes: Vec<u8> = (0..h.len())
@@ -1704,7 +1698,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         if raw.len() < 36 {
             return None;
         }
-        if &raw[24..32] != &[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] {
+        if raw[24..32] != [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] {
             return None;
         }
         if raw[33] != 0 {
@@ -1718,7 +1712,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     }
 
     fn frame_is_m1(raw: &[u8]) -> bool {
-        raw.len() > 33 && &raw[24..32] == &[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] && raw[33] == 3
+        raw.len() > 33 && raw[24..32] == [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] && raw[33] == 3
     }
 
     fn drive_eap_method(
@@ -1826,7 +1820,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
     }
 
     async fn run_real_eap_method(method: EapMethod) {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -1886,7 +1880,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn c_agent_bus_e2e_protobuf_binding_request() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -1915,7 +1909,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn c_agent_bus_e2e_long_path_request_builds_safely() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -1949,7 +1943,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_dual_controller_push_authorize() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -1989,7 +1983,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_reconnects_after_controller_drop() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -2055,7 +2049,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_m2_authorize_push() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -2135,7 +2129,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_dual_controller_failover() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2182,7 +2176,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_desired_mdns_policy_and_local_breakout_fingerprint() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2216,7 +2210,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         // batching path over the bus.
         let ll = crate::proxy_integration_tests::client_ll(1);
         let rs = crate::proxy_integration_tests::rs_frame(mac, ll);
-        let rs_hex: String = rs.iter().map(|b| format!("{b:02x}")).collect();
+        let rs_hex: String = crate::dp_protocol::hex_encode(&rs);
         let batch = serde_json::json!([
             {"type":"rs","vlan":100,"observed_mono_ms":5050,"frame":rs_hex}
         ]).to_string();
@@ -2232,7 +2226,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let ipp = crate::proxy_integration_tests::mdns_dns_frame(
             dev_mac, "_ipp._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"),
         );
-        let ipp_hex: String = ipp.iter().map(|b| format!("{b:02x}")).collect();
+        let ipp_hex: String = crate::dp_protocol::hex_encode(&ipp);
         let mdns_batch = serde_json::json!([
             {"type":"mdns","vlan":100,"frame":ipp_hex}
         ]).to_string();
@@ -2263,7 +2257,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_blacklist_and_client_action_pushes() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2301,7 +2295,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_on_demand_pmksa_get() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2337,7 +2331,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         let pmk = [0x44u8; 32];
         store.set_local(
             crate::StateKey::Pmk { client: client_s.clone(), pmkid: ssid.into() },
-            serde_json::json!({"pmk": pmk.iter().map(|b| format!("{b:02x}")).collect::<String>(), "msk": ""}),
+            serde_json::json!({"pmk": crate::dp_protocol::hex_encode(&pmk), "msk": ""}),
             None,
         );
         let addr = start_bus_server(store.clone(), &certs).await;
@@ -2347,7 +2341,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
         assert_eq!(st, "200 OK");
         let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
         let pm = &v["pmksa"];
-        assert_eq!(pm["pmk"], pmk.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(pm["pmk"], crate::dp_protocol::hex_encode(&pmk));
         assert!(pm["pmkid"].as_str().is_some_and(|s| s.len() == 32), "{v}");
         assert_eq!(pm["akmp"], crate::ft_keys::WPA_KEY_MGMT_IEEE8021X);
     }
@@ -2435,7 +2429,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_remaining_agent_routes_over_bus() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2563,7 +2557,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_offline_push_delivered_on_connect() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2594,7 +2588,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_mdns_local_breakout_policy_pipeline() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2642,7 +2636,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
           .build()
           .unwrap();
       rt.block_on(async {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -2699,7 +2693,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn sae_ppsk_concurrent_auth_storm() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         const CLIENTS: usize = 32;
         let store = Arc::new(StateStore::new("controller0"));
         let ap = [0x02u8, 0, 0, 0, 0, 0x82];
@@ -2726,7 +2720,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
                 let mac = crate::splitmac::mac_str(&client);
                 let mut c = crate::sae::TestSaeClient::new(ap, client, "ppsk-sae", b"alice-pass", true);
                 let body = |frame: &[u8]| {
-                    let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+                    let hex: String = crate::dp_protocol::hex_encode(frame);
                     serde_json::json!({"mac": mac, "iface": "phy0-ap0", "frame": hex}).to_string()
                 };
                 let resp = crate::api::route(
@@ -2771,7 +2765,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
 
     async fn run_real_eap_method_storm(method: EapMethod, clients: usize) {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         crate::eap_relay::test_reset();
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
@@ -2842,7 +2836,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c_agent_bus_e2e_eapol_route_m2_authorize() {
-        let _g = crate::eap_relay::test_lock();
+        let _g = crate::eap_relay::test_lock().await;
         let Some(harness) = agent_bus_harness() else {
             eprintln!("skipping C agent bus e2e: no harness/SDK host");
             return;
@@ -2891,7 +2885,7 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie, Some(&kck), &bssid, &client,
         );
         let eapol = &eth[14..];
-        let frame_hex: String = eapol.iter().map(|b| format!("{b:02x}")).collect();
+        let frame_hex: String = crate::dp_protocol::hex_encode(eapol);
         let body = serde_json::json!({
             "src": crate::splitmac::mac_str(&client),
             "dst": crate::splitmac::mac_str(&bssid),

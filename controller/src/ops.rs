@@ -40,8 +40,8 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 fn format_id_value(subtype: u8, val: &[u8]) -> String {
     match subtype {
         4 if val.len() == 6 => val.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
-        7 | 5 | 6 => String::from_utf8_lossy(val).trim_matches('\0').to_string(),
-        _ => val.iter().map(|b| format!("{b:02x}")).collect(),
+        5..=7 => String::from_utf8_lossy(val).trim_matches('\0').to_string(),
+        _ => crate::dp_protocol::hex_encode(val),
     }
 }
 
@@ -61,7 +61,7 @@ pub struct LldpNeighbor {
 
 /// Parse an Ethernet LLDP frame (ethertype 0x88cc). Returns None if the
 /// frame is not LLDP or has no useful identity TLVs.
-pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
+#[must_use] pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
     if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != 0x88cc {
         return None;
     }
@@ -94,9 +94,9 @@ pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
             8 if len >= 2 => {
                 // Management Address TLV: addr-string-len, subtype, address...
                 let slen = val[0] as usize;
-                if slen >= 2 && 1 + slen <= val.len() {
+                if slen >= 2 && slen < val.len() {
                     let sub = val[1];
-                    let addr = &val[2..1 + slen];
+                    let addr = &val[2..=slen];
                     if sub == 1 && addr.len() == 4 {
                         out.mgmt_ip = Some(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).to_string());
                     } else if sub == 2 && addr.len() == 16 {
@@ -117,7 +117,7 @@ pub fn parse_lldp_frame(frame: &[u8]) -> Option<LldpNeighbor> {
                     // LLDP-MED Extended Power-via-MDI: type, source, priority, value (0.1 W).
                     out.poe_source = Some(u16::from_be_bytes([body[2], body[3]]));
                     out.poe_priority = Some(u16::from_be_bytes([body[4], body[5]]));
-                    let pv = u16::from_be_bytes([body[6], body[7]]) as u32;
+                    let pv = u32::from(u16::from_be_bytes([body[6], body[7]]));
                     if pv > 0 {
                         out.poe_power_mw = Some(pv.saturating_mul(100));
                     }
@@ -141,7 +141,7 @@ pub struct DhcpReplyInfo {
     pub lease_s: Option<u32>,
 }
 
-pub fn parse_dhcp_reply(frame: &[u8]) -> Option<DhcpReplyInfo> {
+#[must_use] pub fn parse_dhcp_reply(frame: &[u8]) -> Option<DhcpReplyInfo> {
     let msg = crate::ha::parse_dhcpv4(frame)?;
     if msg.op != 2 { return None; }
     let mut info = DhcpReplyInfo {
@@ -190,7 +190,7 @@ pub fn parse_dhcp_reply(frame: &[u8]) -> Option<DhcpReplyInfo> {
 }
 
 /// Build an Ethernet/IPv4/UDP DHCPDISCOVER frame for an operational probe.
-pub fn build_dhcp_discover(mac: [u8; 6], xid: u32, hostname: &str) -> Vec<u8> {
+#[must_use] pub fn build_dhcp_discover(mac: [u8; 6], xid: u32, hostname: &str) -> Vec<u8> {
     let mut dhcp = vec![0u8; 240];
     dhcp[0] = 1; // BOOTREQUEST
     dhcp[1] = 1; // Ethernet
@@ -209,7 +209,7 @@ pub fn build_dhcp_discover(mac: [u8; 6], xid: u32, hostname: &str) -> Vec<u8> {
     dhcp.push(255);
     while dhcp.len() < 300 { dhcp.push(0); }
     let udp_len = (8 + dhcp.len()) as u16;
-    let ip_len = (20 + udp_len) as u16;
+    let ip_len = 20 + udp_len;
     let mut f = Vec::with_capacity(14 + ip_len as usize);
     f.extend_from_slice(&[0xff; 6]);
     f.extend_from_slice(&mac);
@@ -242,7 +242,7 @@ fn encode_dns_name(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
+#[must_use] pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
     let qname = encode_dns_name(name)?;
     let mut out = Vec::with_capacity(12 + qname.len() + 4);
     out.extend_from_slice(&id.to_be_bytes());
@@ -272,7 +272,7 @@ fn skip_dns_name(buf: &[u8], mut off: usize) -> Option<usize> {
     None
 }
 
-pub fn parse_dns_response(buf: &[u8], want_id: u16) -> Option<Vec<IpAddr>> {
+#[must_use] pub fn parse_dns_response(buf: &[u8], want_id: u16) -> Option<Vec<IpAddr>> {
     if buf.len() < 12 { return None; }
     let id = u16::from_be_bytes([buf[0], buf[1]]);
     if id != want_id { return None; }
@@ -368,7 +368,7 @@ pub fn local_breakout_vlans_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> 
     for (field, value) in store.ap_user_fields(ap_cn, "profile:", at) {
         if !field.starts_with("profile:") { continue; }
         if value.get("tunnel_mode").and_then(|v| v.as_str()) != Some("local-breakout") { continue; }
-        if let Some(v) = value.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) {
+        if let Some(v) = value.get("vlan").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok()) {
             out.push(v);
         }
     }
@@ -531,7 +531,7 @@ pub fn handle_agent_ops_pb(
         .probes
         .iter()
         .map(|p| AgentProbe {
-            vlan: p.vlan.min(u16::MAX as u32) as u16,
+            vlan: p.vlan.min(u32::from(u16::MAX)) as u16,
             probe: p.probe.clone(),
             ok: p.ok,
             latency_ms: p.latency_ms,
@@ -598,7 +598,7 @@ fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Resu
     }
     if let Some(path) = req.mtu_path {
         let expected = req.mtu_expected.filter(|v| *v > 0);
-        let degraded = path <= crate::ETH_MTU || expected.map(|e| path < e).unwrap_or(false);
+        let degraded = path <= crate::ETH_MTU || expected.is_some_and(|e| path < e);
         store.set_local(
             StateKey::UserField { client: format!("ap:{ap_cn}"), field: "mtu_probe".into() },
             serde_json::json!({
@@ -607,7 +607,7 @@ fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Resu
                 "expected_mtu": expected,
                 "degraded": degraded,
             }),
-            Some(now + 3600_000),
+            Some(now + 3_600_000),
         );
         if degraded {
             eprintln!("mtu: {ap_cn} path to controller is {path} (expected {expected:?}) — degraded");
@@ -657,8 +657,8 @@ const IHL_TO_BYTES_SHIFT: u32 = 2;
 const DHCP_CLIENT_PORT: u32 = 68;
 
 /// Kernel-side filter for the VLAN DHCP probe: only IPv4 UDP replies to
-/// port 68. The probe socket uses ETH_P_ALL because Linux delivers locally
-/// transmitted frames only to ETH_P_ALL packet sockets; the filter keeps
+/// port 68. The probe socket uses `ETH_P_ALL` because Linux delivers locally
+/// transmitted frames only to `ETH_P_ALL` packet sockets; the filter keeps
 /// the probe from waking on unrelated traffic.
 fn build_probe_bpf() -> [ProbeSockFilter; 12] {
     [
@@ -685,7 +685,7 @@ fn attach_bpf(fd: i32) -> Result<(), String> {
             fd,
             libc::SOL_SOCKET,
             libc::SO_ATTACH_FILTER,
-            &prog as *const _ as *const libc::c_void,
+            (&raw const prog).cast::<libc::c_void>(),
             std::mem::size_of::<ProbeSockFprog>() as libc::socklen_t,
         )
     };
@@ -703,7 +703,7 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
         libc::socket(
             libc::AF_PACKET,
             libc::SOCK_RAW,
-            (libc::ETH_P_ALL as u16).to_be() as i32,
+            i32::from((libc::ETH_P_ALL as u16).to_be()),
         )
     };
     if fd < 0 { return Err(format!("socket: {}", std::io::Error::last_os_error())); }
@@ -715,7 +715,7 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
     sll.sll_ifindex = ifindex as i32;
-    if unsafe { libc::bind(fd, &sll as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_ll>() as u32) } < 0 {
+    if unsafe { libc::bind(fd, (&raw const sll).cast::<libc::sockaddr>(), std::mem::size_of::<libc::sockaddr_ll>() as u32) } < 0 {
         let e = std::io::Error::last_os_error();
         unsafe { libc::close(fd); }
         return Err(format!("bind: {e}"));
@@ -727,10 +727,10 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
     let sent = unsafe {
         libc::sendto(
             fd,
-            frame.as_ptr() as *const libc::c_void,
+            frame.as_ptr().cast::<libc::c_void>(),
             frame.len(),
             0,
-            &tx as *const _ as *const libc::sockaddr,
+            (&raw const tx).cast::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_ll>() as u32,
         )
     };
@@ -751,7 +751,7 @@ fn dhcp_probe_iface(iface: &str, mac: [u8; 6], xid: u32, timeout_ms: u64) -> Res
         let wait = (timeout_ms - elapsed).min(200) as i32;
         let rc = unsafe { libc::poll(&mut pfd, 1, wait) };
         if rc <= 0 { continue; }
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0) };
         if n <= 0 { continue; }
         if let Some(info) = parse_dhcp_reply(&buf[..n as usize]) {
             if info.xid == xid && info.client_mac == mac && matches!(info.msg_type, 2 | 5 | 6) {
@@ -778,12 +778,11 @@ fn dns_probe(server: Ipv4Addr, name: &str, qtype: u16, timeout_ms: u64) -> Resul
 /// Run one DHCP + DNS probe against a controller-routed VLAN interface.
 pub fn probe_vlan_interface(store: &StateStore, vlan: u16, iface: &str, domain: Option<&str>) {
     let mac = [0x02, 0x57, 0x49, 0x46, (vlan >> 8) as u8, vlan as u8];
-    let xid = (now_ms() as u32) ^ ((vlan as u32) << 16) ^ std::process::id();
+    let xid = (now_ms() as u32) ^ (u32::from(vlan) << 16) ^ std::process::id();
     let start = Instant::now();
     match dhcp_probe_iface(iface, mac, xid, DHCP_PROBE_TIMEOUT_MS) {
         Ok(info) if info.msg_type == 6 => {
             record_vlan_probe(store, vlan, "dhcp", "controller", false, Some(start.elapsed().as_millis() as u64), Some("dhcp nak"), serde_json::Value::Null);
-            return;
         }
         Ok(info) if info.msg_type == 2 || info.msg_type == 5 => {
             let latency = start.elapsed().as_millis() as u64;
@@ -791,7 +790,7 @@ pub fn probe_vlan_interface(store: &StateStore, vlan: u16, iface: &str, domain: 
             if let Some(ip) = info.offered_ip { extra.insert("offered_ip".into(), serde_json::json!(ip.to_string())); }
             if let Some(sid) = info.server_id { extra.insert("server_id".into(), serde_json::json!(sid.to_string())); }
             if !info.dns_servers.is_empty() {
-                extra.insert("dns_servers".into(), serde_json::json!(info.dns_servers.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+                extra.insert("dns_servers".into(), serde_json::json!(info.dns_servers.iter().map(std::string::ToString::to_string).collect::<Vec<_>>()));
             }
             if let Some(lease) = info.lease_s { extra.insert("lease_s".into(), serde_json::json!(lease)); }
             record_vlan_probe(store, vlan, "dhcp", "controller", true, Some(latency), Some("dhcp offer received"), serde_json::Value::Object(extra));
@@ -815,7 +814,7 @@ pub fn probe_vlan_interface(store: &StateStore, vlan: u16, iface: &str, domain: 
                     let mut ex = serde_json::Map::new();
                     ex.insert("server".into(), serde_json::json!(dns.to_string()));
                     if !addrs.is_empty() {
-                        ex.insert("resolved".into(), serde_json::json!(addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+                        ex.insert("resolved".into(), serde_json::json!(addrs.iter().map(std::string::ToString::to_string).collect::<Vec<_>>()));
                     }
                     record_vlan_probe(store, vlan, "dns", "controller", ok, Some(ms), Some(label), serde_json::Value::Object(ex));
                 }
@@ -944,7 +943,7 @@ mod tests {
         f.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
         f.extend_from_slice(&0x88ccu16.to_be_bytes());
         let tlv = |typ: u8, val: &[u8], out: &mut Vec<u8>| {
-            let hdr = ((typ as u16) << 9) | (val.len() as u16 & 0x1ff);
+            let hdr = (u16::from(typ) << 9) | (val.len() as u16 & 0x1ff);
             out.extend_from_slice(&hdr.to_be_bytes());
             out.extend_from_slice(val);
         };
@@ -969,7 +968,7 @@ mod tests {
     #[test]
     fn dhcp_probe_builder_and_reply_parser() {
         let mac = [0x02, 0x57, 0x49, 0x46, 0, 5];
-        let xid = 0x12345678;
+        let xid = 0x1234_5678;
         let req = build_dhcp_discover(mac, xid, "");
         let parsed = crate::ha::parse_dhcpv4(&req).unwrap();
         assert_eq!(parsed.op, 1);
@@ -1022,18 +1021,18 @@ mod tests {
             match i.code {
                 BPF_LD_H_ABS => {
                     a = if i.k as usize + 2 <= frame.len() {
-                        u16::from_be_bytes([frame[i.k as usize], frame[i.k as usize + 1]]) as u32
+                        u32::from(u16::from_be_bytes([frame[i.k as usize], frame[i.k as usize + 1]]))
                     } else { 0 };
                     pc += 1;
                 }
                 BPF_LD_B_ABS => {
-                    a = frame.get(i.k as usize).copied().unwrap_or(0) as u32;
+                    a = u32::from(frame.get(i.k as usize).copied().unwrap_or(0));
                     pc += 1;
                 }
                 BPF_LD_H_IND => {
                     let off = x as usize + i.k as usize;
                     a = if off + 2 <= frame.len() {
-                        u16::from_be_bytes([frame[off], frame[off + 1]]) as u32
+                        u32::from(u16::from_be_bytes([frame[off], frame[off + 1]]))
                     } else { 0 };
                     pc += 1;
                 }
@@ -1131,7 +1130,7 @@ mod tests {
         f.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
         f.extend_from_slice(&0x88ccu16.to_be_bytes());
         let tlv = |typ: u8, val: &[u8], out: &mut Vec<u8>| {
-            let hdr = ((typ as u16) << 9) | (val.len() as u16 & 0x1ff);
+            let hdr = (u16::from(typ) << 9) | (val.len() as u16 & 0x1ff);
             out.extend_from_slice(&hdr.to_be_bytes());
             out.extend_from_slice(val);
         };
@@ -1139,7 +1138,7 @@ mod tests {
         tlv(2, &[5, b'g', b'i', b'0', b'/', b'1'], &mut f);
         tlv(3, &120u16.to_be_bytes(), &mut f);
         tlv(5, b"sw-core", &mut f);
-        let hex: String = f.iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&f);
         let body = serde_json::json!({
             "lldp_frame": hex,
             "link": {"iface": "eth0", "carrier": true, "speed_mbps": 1000, "mtu": 1500},

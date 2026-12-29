@@ -33,14 +33,14 @@ const RCPI_DBM_OFFSET: f64 = 110.0;
 const OBS_TTL_MS: u64 = 600_000;
 const OBS_STORE_TTL_MS: u64 = 700_000;
 
-pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
-    rcpi.min(RCPI_MAX) as f64 / RCPI_PER_DBM - RCPI_DBM_OFFSET
+#[must_use] pub fn rcpi_to_dbm(rcpi: u32) -> f64 {
+    f64::from(rcpi.min(RCPI_MAX)) / RCPI_PER_DBM - RCPI_DBM_OFFSET
 }
 
 /// Estimate distance from an RSSI reading with the same log-distance model
 /// used by lateration. `pl_1m_db` is the 1 m path loss for the band
 /// (~40 dB at 2.4 GHz, ~46 dB at 5 GHz, ~48 dB at 6 GHz).
-pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> {
+#[must_use] pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> {
     let loss = eirp_dbm - rssi_dbm;
     if !(loss.is_finite() && loss > 0.0) {
         return None;
@@ -54,7 +54,7 @@ pub fn rssi_range_m(rssi_dbm: f64, eirp_dbm: f64, pl_1m_db: f64) -> Option<f64> 
 
 /// Outer radius covering the ±shadowing range around an RSSI distance
 /// estimate, floored at 2 m and capped at 40 m like the lateration fix.
-pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
+#[must_use] pub fn rssi_outer_radius_m(distance_m: f64) -> f64 {
     let factor = 10f64.powf(SHADOWING_DB / (10.0 * PATH_LOSS_EXPONENT));
     (distance_m * factor).clamp(MIN_FIX_RADIUS_M, MAX_FIX_RADIUS_M)
 }
@@ -94,9 +94,9 @@ pub struct Anchor {
 }
 
 /// Laterate from observations. `anchors` maps BSSID (lowercase) to
-/// (floor, x, y, eirp_dbm). Needs >= 2 anchors for a fix; the radius
+/// (floor, x, y, `eirp_dbm`). Needs >= 2 anchors for a fix; the radius
 /// reflects residual fit (>= 3) or a distance-based heuristic (2).
-pub fn laterate(
+#[must_use] pub fn laterate(
     obs: &[Observation],
     anchors: &HashMap<String, (String, f64, f64, f64)>,
 ) -> Option<Fix> {
@@ -230,7 +230,7 @@ pub fn laterate(
     let floor = floors
         .iter()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(f, _)| f.to_string())
+        .map(|(f, _)| (*f).to_string())
         .unwrap_or_default();
     pts.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     Some(Fix {
@@ -355,7 +355,7 @@ pub fn localize(store: &StateStore, obs: &[Observation], at: u64) -> Option<Fix>
                 }
             }
         }
-        let replace = best_grid.as_ref().map(|g| best < g.best).unwrap_or(true);
+        let replace = best_grid.as_ref().is_none_or(|g| best < g.best);
         if replace {
             best_grid = Some(Grid { fp_index: fi, cols, rows, chi2, best });
         }
@@ -480,7 +480,7 @@ pub fn record_observations(store: &StateStore, client: &str, obs: &[Observation]
     }
     // Prune entries older than 10 minutes.
     let cutoff = now.saturating_sub(OBS_TTL_MS);
-    map.retain(|_, v| v.get("at_ms").and_then(|v| v.as_u64()).unwrap_or(0) >= cutoff);
+    map.retain(|_, v| v.get("at_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) >= cutoff);
     let ttl = Some(now + OBS_STORE_TTL_MS);
     store.set_local(key, serde_json::Value::Object(map), ttl);
 }
@@ -497,13 +497,13 @@ pub fn client_observations(store: &StateStore, client: &str, at: u64) -> Vec<Obs
     let cutoff = at.saturating_sub(OBS_TTL_MS);
     obj.iter()
         .filter_map(|(bssid, e)| {
-            let at_ms = e.get("at_ms").and_then(|v| v.as_u64())?;
+            let at_ms = e.get("at_ms").and_then(serde_json::Value::as_u64)?;
             if at_ms < cutoff {
                 return None;
             }
             Some(Observation {
                 bssid: bssid.clone(),
-                rcpi: e.get("rcpi").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                rcpi: e.get("rcpi").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
             })
         })
         .collect()
@@ -523,8 +523,7 @@ pub fn anchor_table(
         let gain = p.antenna_gain_dbi.unwrap_or_else(|| {
             p.antenna_profile.as_deref()
                 .and_then(crate::rf::AntennaProfile::parse)
-                .map(|pr| pr.default_gain_dbi())
-                .unwrap_or(3.0)
+                .map_or(3.0, super::rf::AntennaProfile::default_gain_dbi)
         });
         let eirp = p.tx_power_dbm.unwrap_or(20.0) + gain;
         for b in bsses {

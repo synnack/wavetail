@@ -58,7 +58,7 @@ fn metric(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64) {
     if value.fract() == 0.0 {
         out.push_str(&format!(" {}\n", value as i64));
     } else {
-        out.push_str(&format!(" {}\n", value));
+        out.push_str(&format!(" {value}\n"));
     }
 }
 
@@ -138,7 +138,7 @@ fn host_metrics(out: &mut String) {
         if let Some(v) = up.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
             metric(out, "wavetail_host_uptime_seconds", &[], v);
             if let Some(stat) = read_trim("/proc/self/stat") {
-                let close = stat.rfind(')').map(|i| i + 2).unwrap_or(0);
+                let close = stat.rfind(')').map_or(0, |i| i + 2);
                 let fields: Vec<&str> = stat[close..].split_whitespace().collect();
                 if let Some(start_ticks) = fields.get(19).and_then(|v| v.parse::<f64>().ok()) {
                     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -276,8 +276,8 @@ pub fn prometheus(store: &StateStore) -> String {
                             clients_with_radius += 1;
                             let st = u.value.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
                             *radius_status.entry(st.to_string()).or_default() += 1;
-                            radius_input_octets += u.value.get("input_octets").and_then(|v| v.as_u64()).unwrap_or(0);
-                            radius_output_octets += u.value.get("output_octets").and_then(|v| v.as_u64()).unwrap_or(0);
+                            radius_input_octets += u.value.get("input_octets").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                            radius_output_octets += u.value.get("output_octets").and_then(serde_json::Value::as_u64).unwrap_or(0);
                         }
                         _ => {}
                     }
@@ -304,7 +304,7 @@ pub fn prometheus(store: &StateStore) -> String {
     for u in &users {
         *clients_by_band.entry(u.band.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
         *clients_by_ssid.entry(u.ssid.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
-        *clients_by_vlan.entry(u.vlan.map(|v| v.to_string()).unwrap_or_else(|| "none".into())).or_default() += 1;
+        *clients_by_vlan.entry(u.vlan.map_or_else(|| "none".into(), |v| v.to_string())).or_default() += 1;
         if let Some(ap) = &u.ap {
             *clients_by_ap.entry(ap.clone()).or_default() += 1;
         }
@@ -379,10 +379,10 @@ pub fn prometheus(store: &StateStore) -> String {
             "online"
         };
         metric(&mut out, "wavetail_ap_status", &[("ap", &ap.name), ("status", status)], 1.0);
-        metric(&mut out, "wavetail_ap_clients", &[("ap", &ap.name)], ap.total_clients as f64);
-        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "2g")], ap.clients_2g as f64);
-        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "5g")], ap.clients_5g as f64);
-        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "6g")], ap.clients_6g as f64);
+        metric(&mut out, "wavetail_ap_clients", &[("ap", &ap.name)], f64::from(ap.total_clients));
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "2g")], f64::from(ap.clients_2g));
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "5g")], f64::from(ap.clients_5g));
+        metric(&mut out, "wavetail_ap_clients_by_band", &[("ap", &ap.name), ("band", "6g")], f64::from(ap.clients_6g));
         metric(&mut out, "wavetail_ap_endpoint_present", &[("ap", &ap.name)], if ap.endpoint.is_some() { 1.0 } else { 0.0 });
         if let Some(model) = &ap.model {
             metric(&mut out, "wavetail_ap_info", &[("ap", &ap.name), ("model", model)], 1.0);
@@ -417,24 +417,24 @@ pub fn prometheus(store: &StateStore) -> String {
         if let Some(ap) = client.strip_prefix("ap:") {
             match field.as_str() {
                 "mtu_probe" => {
-                    if let Some(v) = u.value.get("path_mtu").and_then(|v| v.as_u64()) {
+                    if let Some(v) = u.value.get("path_mtu").and_then(serde_json::Value::as_u64) {
                         metric(&mut out, "wavetail_ap_path_mtu", &[("ap", ap)], v as f64);
                     }
-                    let deg = u.value.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let deg = u.value.get("degraded").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     metric(&mut out, "wavetail_ap_mtu_degraded", &[("ap", ap)], if deg { 1.0 } else { 0.0 });
                 }
                 "link" => {
-                    if let Some(v) = u.value.get("speed_mbps").and_then(|v| v.as_u64()) {
+                    if let Some(v) = u.value.get("speed_mbps").and_then(serde_json::Value::as_u64) {
                         metric(&mut out, "wavetail_ap_link_speed_mbps", &[("ap", ap)], v as f64);
                     }
-                    let up = u.value.get("carrier").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let up = u.value.get("carrier").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     metric(&mut out, "wavetail_ap_link_carrier", &[("ap", ap)], if up { 1.0 } else { 0.0 });
                 }
                 "lldp" => {
-                    if let Some(v) = u.value.get("poe_power_mw").and_then(|v| v.as_u64()) {
+                    if let Some(v) = u.value.get("poe_power_mw").and_then(serde_json::Value::as_u64) {
                         metric(&mut out, "wavetail_ap_poe_power_mw", &[("ap", ap)], v as f64);
                     }
-                    if let Some(v) = u.value.get("poe_class").and_then(|v| v.as_u64()) {
+                    if let Some(v) = u.value.get("poe_class").and_then(serde_json::Value::as_u64) {
                         metric(&mut out, "wavetail_ap_poe_class", &[("ap", ap)], v as f64);
                     }
                 }
@@ -445,7 +445,7 @@ pub fn prometheus(store: &StateStore) -> String {
                 if let Some(o) = u.value.as_object() {
                     for (k, v) in o {
                         if matches!(k.as_str(), "dhcp" | "dns" | "internet") {
-                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let ok = v.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
                             metric(&mut out, "wavetail_vlan_probe_ok", &[("vlan", vid), ("probe", k)], if ok { 1.0 } else { 0.0 });
                         }
                     }
@@ -734,10 +734,7 @@ async fn collect_telemetry_metrics() -> String {
     let mut out = String::new();
     let mut ok_any = false;
     let mut handle = |res: Result<Result<String, String>, tokio::time::error::Elapsed>| -> Option<String> {
-        match res {
-            Ok(Ok(text)) => { ok_any = true; Some(text) }
-            Ok(Err(_)) | Err(_) => { telemetry_scrape_error(); None }
-        }
+        if let Ok(Ok(text)) = res { ok_any = true; Some(text) } else { telemetry_scrape_error(); None }
     };
     if let Some(text) = handle(radio) { emit_radio_metrics(&mut out, &text); }
     if let Some(text) = handle(bw) { emit_bandwidth_metrics(&mut out, &text); }
@@ -781,16 +778,13 @@ pub async fn prometheus_async(store: &StateStore) -> String {
         let guard = cache.lock().unwrap();
         guard.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(10)).map(|(_, s)| s.clone())
     };
-    let tele = match cached {
-        Some(s) => s,
-        None => {
-            let s = collect_telemetry_metrics().await;
-            let cache = TELEMETRY_CACHE.get_or_init(|| Mutex::new(None));
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((Instant::now(), s.clone()));
-            }
-            s
+    let tele = if let Some(s) = cached { s } else {
+        let s = collect_telemetry_metrics().await;
+        let cache = TELEMETRY_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), s.clone()));
         }
+        s
     };
     out.push_str(&tele);
     out

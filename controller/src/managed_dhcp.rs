@@ -1,10 +1,10 @@
-//! Managed DHCPv4 service for controller routed interfaces.
+//! Managed `DHCPv4` service for controller routed interfaces.
 //!
-//! The controller proxy already sees every client DHCPv4 message and keeps
+//! The controller proxy already sees every client `DHCPv4` message and keeps
 //! replicated client/lease state. Managed mode serves leases locally from a
 //! per-controller slice of the dynamic pool, borrowing from other slices when
 //! its own slice reaches its headroom threshold. All leases are stored in the
-//! replicated StateStore so any controller can renew or reclaim them after a
+//! replicated `StateStore` so any controller can renew or reclaim them after a
 //! failover.
 
 use crate::{StateKey, StateStore};
@@ -96,7 +96,7 @@ struct DhcpRequest {
 }
 
 /// Warnings for all managed routed interfaces in a fleet.
-pub fn fleet_warnings(fleet: &crate::fleet::FleetConfig, controllers: usize) -> Vec<String> {
+#[must_use] pub fn fleet_warnings(fleet: &crate::fleet::FleetConfig, controllers: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (vlan_name, vc) in &fleet.vlans {
         let Some(ri) = &vc.routed_interface else { continue };
@@ -109,7 +109,7 @@ pub fn fleet_warnings(fleet: &crate::fleet::FleetConfig, controllers: usize) -> 
     out
 }
 
-pub fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
+#[must_use] pub fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
     let (addr, prefix_s) = cidr.split_once('/')?;
     let addr: Ipv4Addr = addr.parse().ok()?;
     let prefix: u8 = prefix_s.parse().ok()?;
@@ -120,7 +120,7 @@ pub fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
 
 fn dynamic_range(subnet: (u32, u8), controllers: usize) -> Option<(u32, u32)> {
     let (network, prefix) = subnet;
-    if prefix < 2 || prefix > 30 { return None; }
+    if !(2..=30).contains(&prefix) { return None; }
     let controllers = controllers.max(1) as u32;
     let mask = !0u32 << (32 - prefix);
     let broadcast = network | !mask;
@@ -154,7 +154,7 @@ fn partition_index_for_ip(start: u32, end: u32, ip: u32, count: usize) -> Option
 }
 
 /// Warnings for a routed IPv4 pool sized for `controllers` controllers.
-pub fn partition_warnings(subnet: &str, controllers: usize) -> Vec<String> {
+#[must_use] pub fn partition_warnings(subnet: &str, controllers: usize) -> Vec<String> {
     let Some(parsed) = parse_ipv4_cidr(subnet) else { return Vec::new(); };
     let Some((start, end)) = dynamic_range(parsed, controllers) else {
         return vec![format!(
@@ -214,12 +214,12 @@ fn load_vlan_config(store: &StateStore, vlan: u16, now: u64) -> Option<ManagedVl
         now,
     )?;
     let ri = value.get("routed_interface")?.as_object()?;
-    if !ri.get("dhcp").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !ri.get("dhcp").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return None;
     }
     let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).and_then(parse_ipv4_cidr);
     let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).is_some();
-    let ipv6_only_preferred = ri.get("ipv6_only_preferred").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let ipv6_only_preferred = ri.get("ipv6_only_preferred").and_then(serde_json::Value::as_u64).map(|v| v as u32);
     let dhcp_relay = ri.get("dhcp_relay")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str()).filter_map(|s| s.parse::<Ipv4Addr>().ok()).collect())
@@ -437,7 +437,7 @@ fn build_bootp_frame(
 }
 
 impl ManagedDhcp {
-    pub fn new() -> Self { Self::default() }
+    #[must_use] pub fn new() -> Self { Self::default() }
 
     fn sync_from_store(&mut self, store: &StateStore, now: u64) {
         for u in store.dhcp_snapshot(now) {
@@ -446,8 +446,8 @@ impl ManagedDhcp {
             let Ok(ip) = field.parse::<Ipv4Addr>() else { continue };
             let Some(mac) = u.value.get("mac").and_then(|v| v.as_str()).and_then(parse_mac) else { continue };
             let expires = u.expires_at_ms
-                .or_else(|| u.value.get("expires_at_ms").and_then(|v| v.as_u64()))
-                .unwrap_or(now.saturating_add(DEFAULT_LEASE_SECONDS as u64 * 1000));
+                .or_else(|| u.value.get("expires_at_ms").and_then(serde_json::Value::as_u64))
+                .unwrap_or(now.saturating_add(u64::from(DEFAULT_LEASE_SECONDS) * 1000));
             if expires <= now { continue; }
             let lease = Lease {
                 ip: u32::from(ip),
@@ -458,10 +458,10 @@ impl ManagedDhcp {
                 hostname: u.value.get("hostname").and_then(|v| v.as_str()).map(String::from),
                 expires_at_ms: expires,
                 owner: u.value.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                partition: u.value.get("partition").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                partition: u.value.get("partition").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize,
             };
             let st = self.vlans.entry(vid).or_default();
-            let replace = st.by_ip.get(&lease.ip).map(|old| old.expires_at_ms < lease.expires_at_ms).unwrap_or(true);
+            let replace = st.by_ip.get(&lease.ip).is_none_or(|old| old.expires_at_ms < lease.expires_at_ms);
             if replace {
                 st.by_ip.insert(lease.ip, lease);
             }
@@ -512,7 +512,7 @@ impl ManagedDhcp {
             }
             t
         };
-        if matches!(msg_type, Some(5) | Some(6)) {
+        if matches!(msg_type, Some(5 | 6)) {
             self.pending_relays.remove(&(xid, mac));
         }
         let frame = build_bootp_frame(
@@ -697,7 +697,7 @@ impl ManagedDhcp {
         let Some(req) = parse_request(frame) else { return ManagedOutcome::Consumed; };
         self.ensure_loaded(store, vlan, now);
         if let Some(subnet) = cfg.subnet_ipv4 {
-            let should_warn = self.vlans.get(&vlan).map(|st| !st.warned_pool).unwrap_or(true);
+            let should_warn = self.vlans.get(&vlan).is_none_or(|st| !st.warned_pool);
             if should_warn {
                 let (_, count) = controller_index_and_count(store, now);
                 let cidr = format!("{}/{}", Ipv4Addr::from(subnet.0), subnet.1);
@@ -783,7 +783,7 @@ impl ManagedDhcp {
         match req.msg_type {
             1 => {
                 let lease = if let Some(mut lease) = existing {
-                    lease.expires_at_ms = now.saturating_add(OFFER_LEASE_SECONDS as u64 * 1000);
+                    lease.expires_at_ms = now.saturating_add(u64::from(OFFER_LEASE_SECONDS) * 1000);
                     lease.hostname = req.hostname.clone();
                     lease.client_id = req.client_id.clone();
                     lease
@@ -797,7 +797,7 @@ impl ManagedDhcp {
                         mac: req.mac,
                         client_id: req.client_id.clone(),
                         hostname: req.hostname.clone(),
-                        expires_at_ms: now.saturating_add(OFFER_LEASE_SECONDS as u64 * 1000),
+                        expires_at_ms: now.saturating_add(u64::from(OFFER_LEASE_SECONDS) * 1000),
                         owner,
                         partition,
                     }
@@ -832,7 +832,7 @@ impl ManagedDhcp {
                             }
                         }
                     }
-                    lease.expires_at_ms = now.saturating_add(DEFAULT_LEASE_SECONDS as u64 * 1000);
+                    lease.expires_at_ms = now.saturating_add(u64::from(DEFAULT_LEASE_SECONDS) * 1000);
                     lease.hostname = req.hostname.clone();
                     lease.client_id = req.client_id.clone();
                     let ip = lease.ip;
@@ -848,7 +848,7 @@ impl ManagedDhcp {
                     let lease = Lease {
                         ip, mac: req.mac, client_id: req.client_id.clone(),
                         hostname: req.hostname.clone(),
-                        expires_at_ms: now.saturating_add(DEFAULT_LEASE_SECONDS as u64 * 1000),
+                        expires_at_ms: now.saturating_add(u64::from(DEFAULT_LEASE_SECONDS) * 1000),
                         owner, partition,
                     };
                     self.put_lease(store, vlan, lease);
@@ -1134,7 +1134,7 @@ vlans {
         seed_vlan(&store, Some("10.0.100.0/24"), Some("2001:db8:100::/64"), None);
         let mac = [0x02, 0, 0, 0, 0, 1];
         let mut managed = ManagedDhcp::new();
-        let disc = request_frame(1, mac, 0x11223344, None, None, &[1, 3, 6, 15, 51]);
+        let disc = request_frame(1, mac, 0x1122_3344, None, None, &[1, 3, 6, 15, 51]);
         let reply = match managed.handle_request(&store, 100, &disc, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
             ManagedOutcome::Reply(r) => r,
             other => panic!("expected offer, got {other:?}"),
@@ -1146,7 +1146,7 @@ vlans {
         let stored = store.get(&key, 1_000).expect("offer lease stored");
         assert_eq!(stored["mac"], "02:00:00:00:00:01");
 
-        let req = request_frame(3, mac, 0x11223344, Some(u32::from(Ipv4Addr::new(10, 0, 100, 5))), Some(u32::from(Ipv4Addr::new(10, 0, 100, 1))), &[1, 3, 6, 15, 51]);
+        let req = request_frame(3, mac, 0x1122_3344, Some(u32::from(Ipv4Addr::new(10, 0, 100, 5))), Some(u32::from(Ipv4Addr::new(10, 0, 100, 1))), &[1, 3, 6, 15, 51]);
         let ack_reply = match managed.handle_request(&store, 100, &req, [0x02, 0, 0, 0, 0, 0xfe], 2_000) {
             ManagedOutcome::Reply(r) => r,
             other => panic!("expected ack, got {other:?}"),
@@ -1158,7 +1158,7 @@ vlans {
         assert_eq!(reply_option(&ack_reply, 3), Some(vec![10, 0, 100, 1]));
         assert_eq!(reply_option(&ack_reply, 6), Some(vec![10, 0, 0, 53]));
 
-        let rel = request_frame(7, mac, 0x11223344, None, None, &[]);
+        let rel = request_frame(7, mac, 0x1122_3344, None, None, &[]);
         assert_eq!(managed.handle_request(&store, 100, &rel, [0x02, 0, 0, 0, 0, 0xfe], 3_000), ManagedOutcome::Consumed);
         assert!(store.get(&key, 3_000).is_none());
     }
@@ -1171,7 +1171,7 @@ vlans {
         let mut ips = Vec::new();
         for i in 0..10u8 {
             let mac = [0x02, 0, 0, 0, 1, i + 1];
-            let disc = request_frame(1, mac, 100 + i as u32, None, None, &[1, 3, 6]);
+            let disc = request_frame(1, mac, 100 + u32::from(i), None, None, &[1, 3, 6]);
             let reply = match managed.handle_request(&store, 100, &disc, [0x02, 0, 0, 0, 0, 0xfe], 1_000) {
                 ManagedOutcome::Reply(r) => r,
                 other => panic!("expected offer for {i}, got {other:?}"),

@@ -4,6 +4,14 @@
 //! proxy and probe parsers from drifting apart. All helpers are tiny and
 //! inlined so they cost nothing on the hot paths.
 
+/// Constant-time byte-slice equality for MACs, signatures and tokens.
+#[inline]
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    a.ct_eq(b).into()
+}
+
 pub const ETH_ALEN: usize = 6;
 pub const ETH_HDR_LEN: usize = 14;
 pub const ETH_ETHERTYPE_OFFSET: usize = 12;
@@ -59,8 +67,8 @@ pub const DHCPV4_CLIENT_PORT: u16 = 68;
 pub const DHCPV6_SERVER_PORT: u16 = 547;
 pub const DHCPV6_CLIENT_PORT: u16 = 546;
 pub const MDNS_PORT: u16 = 5353;
-pub const FNV1A_OFFSET_BASIS: u32 = 2166136261;
-pub const FNV1A_PRIME: u32 = 16777619;
+pub const FNV1A_OFFSET_BASIS: u32 = 2_166_136_261;
+pub const FNV1A_PRIME: u32 = 16_777_619;
 
 pub const ICMPV4_TYPE_ECHO_REPLY: u8 = 0;
 pub const ICMPV4_TYPE_DEST_UNREACHABLE: u8 = 3;
@@ -82,30 +90,30 @@ pub const ICMPV6_ND_TYPE_MIN: u8 = ICMPV6_TYPE_MLD_QUERY;
 pub const ICMPV6_ND_TYPE_MAX: u8 = ICMPV6_TYPE_NA;
 
 #[inline(always)]
-pub fn is_vlan_ethertype(et: u16) -> bool {
+#[must_use] pub fn is_vlan_ethertype(et: u16) -> bool {
     et == ETH_P_8021Q || et == ETH_P_8021AD || et == ETH_P_QINQ
 }
 
 #[inline(always)]
-pub fn ipv4_ihl(byte: u8) -> usize {
+#[must_use] pub fn ipv4_ihl(byte: u8) -> usize {
     ((byte & IPV4_IHL_MASK) as usize) * IPV4_IHL_WORD_BYTES
 }
 
 /// One's-complement sum of big-endian 16-bit words.
 #[inline]
-pub fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
+#[must_use] pub fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(2);
     for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
     if let Some(&b) = chunks.remainder().first() {
-        sum += (b as u32) << 8;
+        sum += u32::from(b) << 8;
     }
     sum
 }
 
 #[inline]
-pub fn checksum_fold(mut sum: u32) -> u16 {
+#[must_use] pub fn checksum_fold(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -113,12 +121,12 @@ pub fn checksum_fold(mut sum: u32) -> u16 {
 }
 
 #[inline]
-pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
+#[must_use] pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
     checksum_fold(checksum_sum(0, hdr))
 }
 
 #[inline]
-pub fn ipv4_header_checksum_valid(hdr: &[u8]) -> bool {
+#[must_use] pub fn ipv4_header_checksum_valid(hdr: &[u8]) -> bool {
     checksum_fold(checksum_sum(0, hdr)) == 0
 }
 
@@ -128,45 +136,45 @@ fn udp_checksum_with_pseudo(pseudo_sum: u32, udp: &[u8]) -> u16 {
     let len = udp.len() as u32;
     sum += (len >> 16) & 0xffff;
     sum += len & 0xffff;
-    sum += IPPROTO_UDP as u32;
+    sum += u32::from(IPPROTO_UDP);
     let c = checksum_fold(checksum_sum(sum, udp));
     if c == 0 { 0xffff } else { c }
 }
 
 #[inline]
-pub fn udp_checksum_v4(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
+#[must_use] pub fn udp_checksum_v4(src: [u8; 4], dst: [u8; 4], udp: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in [src.as_slice(), dst.as_slice()] {
         for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
         }
     }
     udp_checksum_with_pseudo(sum, udp)
 }
 
 #[inline]
-pub fn udp_checksum_v6(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
+#[must_use] pub fn udp_checksum_v6(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in [src.as_slice(), dst.as_slice()] {
         for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
         }
     }
     udp_checksum_with_pseudo(sum, udp)
 }
 
 #[inline]
-pub fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
+#[must_use] pub fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in [src.as_slice(), dst.as_slice()] {
         for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
         }
     }
     let len = payload.len() as u32;
     sum += (len >> 16) & 0xffff;
     sum += len & 0xffff;
-    sum += IPPROTO_ICMPV6 as u32;
+    sum += u32::from(IPPROTO_ICMPV6);
     checksum_fold(checksum_sum(sum, payload))
 }
 
@@ -200,7 +208,7 @@ mod tests {
             sum = checksum_sum(sum, chunk);
         }
         sum += 8;
-        sum += IPPROTO_UDP as u32;
+        sum += u32::from(IPPROTO_UDP);
         assert_eq!(checksum_fold(checksum_sum(sum, &udp)), 0);
     }
 }

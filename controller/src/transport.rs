@@ -14,7 +14,14 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::interval;
-use tokio_rustls::rustls::crypto::ring::default_provider;
+/// Build the rustls ring provider. rustls 0.23.49 deprecated this constructor
+/// because ring lacks post-quantum key exchange, but this crate deliberately
+/// uses ring (already a direct dependency for EAP/SAE crypto).
+fn ring_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -23,7 +30,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 /// Peer-link liveness: heartbeat pings on this cadence, and a read that
-/// stays silent twice that long (see PEER_READ_TIMEOUT_S) means the
+/// stays silent twice that long (see `PEER_READ_TIMEOUT_S`) means the
 /// link is dead and gets reconnected.
 const PEER_HEARTBEAT_S: u64 = 10;
 const PEER_READ_TIMEOUT_S: u64 = 30;
@@ -88,7 +95,7 @@ impl Drop for PeerConnGuard {
 /// First-join gate: peer state merges only after external NTP sync.
 /// Once joined, reconnects are not gated on NTP status; clock divergence is
 /// monitored/alerted separately.
-pub fn ntp_synced() -> bool {
+#[must_use] pub fn ntp_synced() -> bool {
     if let Ok(v) = std::env::var("WAVETAIL_FAKE_NTP_SYNCED") {
         return v == "1" || v == "true";
     }
@@ -132,7 +139,7 @@ pub fn server_config(
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
     let roots = Arc::new(load_roots(ca)?);
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .map_err(|e| format!("client verifier: {e}"))?;
@@ -156,7 +163,7 @@ pub fn api_server_config(
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
     let roots = Arc::new(load_roots(ca)?);
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
         .allow_unauthenticated()
         .build()
@@ -179,7 +186,7 @@ pub fn ui_server_config(
 ) -> Result<Arc<ServerConfig>, String> {
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("server protocol versions: {e}"))?
@@ -192,7 +199,7 @@ pub fn ui_server_config(
 /// Public TLS client config (no client certificate) for OIDC endpoints.
 pub fn public_client_config(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     let roots = load_roots(ca)?;
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("client protocol versions: {e}"))?
@@ -209,7 +216,7 @@ pub fn client_config(
     let certs = load_certs(cert)?;
     let key = load_key(key)?;
     let roots = load_roots(ca)?;
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("client protocol versions: {e}"))?
@@ -223,7 +230,7 @@ pub fn client_config(
 /// used by API-key authenticated clients such as the MCP bridge.
 pub fn client_config_no_cert(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     let roots = load_roots(ca)?;
-    let provider = Arc::new(default_provider());
+    let provider = ring_provider();
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("client protocol versions: {e}"))?
@@ -449,7 +456,7 @@ pub async fn run_peer_server(
 /// back to IPv4 only when no v6 address exists.
 async fn resolve_peer(peer: &str) -> std::io::Result<SocketAddr> {
     let addrs = tokio::net::lookup_host(peer).await?;
-    if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv6()) {
+    if let Some(addr) = addrs.into_iter().find(std::net::SocketAddr::is_ipv6) {
         return Ok(addr);
     }
     let addrs = tokio::net::lookup_host(peer).await?;
@@ -654,7 +661,7 @@ async fn run_peer_client_conn(
                             break "heartbeat write failed";
                         }
                     }
-                    _ = store.pending_notified() => {
+                    () = store.pending_notified() => {
                         if !flush_pending_updates(&store, &mut writer, &proto_mode).await {
                             break "update write failed";
                         }
@@ -728,7 +735,7 @@ mod tests {
             tls.write_all(b"pong").await.unwrap();
         });
         let roots = load_roots(&ca).unwrap();
-        let provider = Arc::new(default_provider());
+        let provider = ring_provider();
         let client_cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -759,7 +766,7 @@ mod tests {
             let _ = tls.read_exact(&mut buf).await;
         });
         let roots = load_roots(&ca).unwrap();
-        let provider = Arc::new(default_provider());
+        let provider = ring_provider();
         let client_cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

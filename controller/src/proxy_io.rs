@@ -1,4 +1,4 @@
-//! AF_PACKET wiring for the controller proxy engine.
+//! `AF_PACKET` wiring for the controller proxy engine.
 //!
 //! Enabled only when `proxy_interfaces` is configured in controller.toml.
 //! Each interface gets a worker that refreshes ownership/bindings from the
@@ -7,7 +7,7 @@
 
 use crate::ha;
 use crate::proxy::ProxyEngine;
-use crate::wire::*;
+use crate::wire::{BROADCAST_MAC, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ALEN, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_8021Q, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ETH_TAGGED_HDR_LEN, ICMPV6_TYPE_NA, ICMPV6_TYPE_NS, ICMPV6_TYPE_RA, ICMPV6_TYPE_RS, IPPROTO_ICMPV6, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAGMENT_MASK, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MAC_MULTICAST_BIT, MDNS_PORT, UDP_HDR_LEN, VLAN_TAG_LEN, VLAN_VID_MASK, ZERO_MAC, checksum_fold, checksum_sum, ipv4_header_checksum, ipv4_header_checksum_valid, ipv4_ihl, udp_checksum_v4, udp_checksum_v6};
 use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 const ETH_P_ALL: u16 = 0x0003;
 
-pub fn vlan_from_frame(frame: &[u8]) -> u16 {
+#[must_use] pub fn vlan_from_frame(frame: &[u8]) -> u16 {
     if frame.len() >= ETH_TAGGED_HDR_LEN
         && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q
     {
@@ -89,7 +89,7 @@ impl BpfBuilder {
 }
 
 /// Kernel-side classic BPF filter so the proxy worker never receives bulk
-/// traffic: only ARP, ICMPv6 RS/RA/NS/NA, and UDP 67/68/546/547/5353.
+/// traffic: only ARP, `ICMPv6` RS/RA/NS/NA, and UDP 67/68/546/547/5353.
 const BPF_ACCEPT_ALL: u32 = u32::MAX;
 
 fn build_proxy_bpf() -> Vec<libc::sock_filter> {
@@ -98,17 +98,17 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     let mut b = BpfBuilder::new();
     // Ethernet type at offset 12; handle 802.1Q by re-reading at 16.
     b.emit(BPF_LD | BPF_H | BPF_ABS, ETH_TYPE_OFFSET);
-    b.jeq(ETH_P_8021Q as u32, Some("vlan"), Some("novlan"));
+    b.jeq(u32::from(ETH_P_8021Q), Some("vlan"), Some("novlan"));
     b.label("novlan");
-    b.jeq(ETH_P_ARP as u32, Some("accept"), None);
-    b.jeq(ETH_P_IPV6 as u32, Some("ipv6_novlan"), None);
-    b.jeq(ETH_P_IPV4 as u32, Some("ipv4_novlan"), None);
+    b.jeq(u32::from(ETH_P_ARP), Some("accept"), None);
+    b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_novlan"), None);
+    b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_novlan"), None);
     b.emit(BPF_RET | BPF_K, 0);
     b.label("vlan");
     b.emit(BPF_LD | BPF_H | BPF_ABS, VLAN_TYPE_OFFSET);
-    b.jeq(ETH_P_ARP as u32, Some("accept"), None);
-    b.jeq(ETH_P_IPV6 as u32, Some("ipv6_vlan"), None);
-    b.jeq(ETH_P_IPV4 as u32, Some("ipv4_vlan"), None);
+    b.jeq(u32::from(ETH_P_ARP), Some("accept"), None);
+    b.jeq(u32::from(ETH_P_IPV6), Some("ipv6_vlan"), None);
+    b.jeq(u32::from(ETH_P_IPV4), Some("ipv4_vlan"), None);
     b.emit(BPF_RET | BPF_K, 0);
 
     // IPv6: only ICMPv6 (next header 58) types RS/RA/NS/NA, or UDP
@@ -119,8 +119,8 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_NEXT_HEADER_OFFSET as u32);
-        b.jeq(IPPROTO_ICMPV6 as u32, Some(if base == ETH_HDR_LEN as u32 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
-        b.jeq(IPPROTO_UDP as u32, Some(if base == ETH_HDR_LEN as u32 { "udp6_novlan" } else { "udp6_vlan" }), None);
+        b.jeq(u32::from(IPPROTO_ICMPV6), Some(if base == ETH_HDR_LEN as u32 { "icmp6_novlan" } else { "icmp6_vlan" }), None);
+        b.jeq(u32::from(IPPROTO_UDP), Some(if base == ETH_HDR_LEN as u32 { "udp6_novlan" } else { "udp6_vlan" }), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     for (label, base) in [
@@ -129,10 +129,10 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV6_HDR_LEN as u32);
-        b.jeq(ICMPV6_TYPE_RS as u32, Some("accept"), None);
-        b.jeq(ICMPV6_TYPE_RA as u32, Some("accept"), None);
-        b.jeq(ICMPV6_TYPE_NS as u32, Some("accept"), None);
-        b.jeq(ICMPV6_TYPE_NA as u32, Some("accept"), None);
+        b.jeq(u32::from(ICMPV6_TYPE_RS), Some("accept"), None);
+        b.jeq(u32::from(ICMPV6_TYPE_RA), Some("accept"), None);
+        b.jeq(u32::from(ICMPV6_TYPE_NS), Some("accept"), None);
+        b.jeq(u32::from(ICMPV6_TYPE_NA), Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     for (label, base) in [
@@ -141,13 +141,13 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_H | BPF_ABS, base + IPV6_HDR_LEN as u32);
-        b.jeq(DHCPV6_CLIENT_PORT as u32, Some("accept"), None);
-        b.jeq(DHCPV6_SERVER_PORT as u32, Some("accept"), None);
-        b.jeq(MDNS_PORT as u32, Some("accept"), None);
+        b.jeq(u32::from(DHCPV6_CLIENT_PORT), Some("accept"), None);
+        b.jeq(u32::from(DHCPV6_SERVER_PORT), Some("accept"), None);
+        b.jeq(u32::from(MDNS_PORT), Some("accept"), None);
         b.emit(BPF_LD | BPF_H | BPF_ABS, base + IPV6_HDR_LEN as u32 + 2);
-        b.jeq(DHCPV6_CLIENT_PORT as u32, Some("accept"), None);
-        b.jeq(DHCPV6_SERVER_PORT as u32, Some("accept"), None);
-        b.jeq(MDNS_PORT as u32, Some("accept"), None);
+        b.jeq(u32::from(DHCPV6_CLIENT_PORT), Some("accept"), None);
+        b.jeq(u32::from(DHCPV6_SERVER_PORT), Some("accept"), None);
+        b.jeq(u32::from(MDNS_PORT), Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
 
@@ -158,7 +158,7 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
     ] {
         b.label(label);
         b.emit(BPF_LD | BPF_B | BPF_ABS, base + IPV4_PROTO_OFFSET as u32);
-        b.jeq(IPPROTO_UDP as u32, Some(udp_label), None);
+        b.jeq(u32::from(IPPROTO_UDP), Some(udp_label), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     for (label, base) in [
@@ -168,13 +168,13 @@ fn build_proxy_bpf() -> Vec<libc::sock_filter> {
         b.label(label);
         b.emit(BPF_LDX | BPF_B | BPF_MSH, base);
         b.emit(BPF_LD | BPF_H | BPF_IND, base);
-        b.jeq(DHCPV4_SERVER_PORT as u32, Some("accept"), None);
-        b.jeq(DHCPV4_CLIENT_PORT as u32, Some("accept"), None);
-        b.jeq(MDNS_PORT as u32, Some("accept"), None);
+        b.jeq(u32::from(DHCPV4_SERVER_PORT), Some("accept"), None);
+        b.jeq(u32::from(DHCPV4_CLIENT_PORT), Some("accept"), None);
+        b.jeq(u32::from(MDNS_PORT), Some("accept"), None);
         b.emit(BPF_LD | BPF_H | BPF_IND, base + 2);
-        b.jeq(DHCPV4_SERVER_PORT as u32, Some("accept"), None);
-        b.jeq(DHCPV4_CLIENT_PORT as u32, Some("accept"), None);
-        b.jeq(MDNS_PORT as u32, Some("accept"), None);
+        b.jeq(u32::from(DHCPV4_SERVER_PORT), Some("accept"), None);
+        b.jeq(u32::from(DHCPV4_CLIENT_PORT), Some("accept"), None);
+        b.jeq(u32::from(MDNS_PORT), Some("accept"), None);
         b.emit(BPF_RET | BPF_K, 0);
     }
     b.label("accept");
@@ -186,14 +186,14 @@ fn attach_proxy_filter(fd: RawFd) -> bool {
     let filter = build_proxy_bpf();
     let prog = libc::sock_fprog {
         len: filter.len() as u16,
-        filter: filter.as_ptr() as *mut libc::sock_filter,
+        filter: filter.as_ptr().cast_mut(),
     };
     let rc = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_ATTACH_FILTER,
-            &prog as *const libc::sock_fprog as *const libc::c_void,
+            (&raw const prog).cast::<libc::c_void>(),
             std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
         )
     };
@@ -201,7 +201,7 @@ fn attach_proxy_filter(fd: RawFd) -> bool {
 }
 
 fn open_packet_socket(ifindex: i32) -> Option<RawFd> {
-    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (ETH_P_ALL.to_be() as i32) & 0xffff) };
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, i32::from(ETH_P_ALL.to_be()) & 0xffff) };
     if fd < 0 {
         return None;
     }
@@ -212,7 +212,7 @@ fn open_packet_socket(ifindex: i32) -> Option<RawFd> {
     let rc = unsafe {
         libc::bind(
             fd,
-            &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+            (&raw const sll).cast::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
         )
     };
@@ -241,10 +241,10 @@ fn send_frame(fd: RawFd, ifindex: i32, frame: &[u8]) {
     let r = unsafe {
         libc::sendto(
             fd,
-            frame.as_ptr() as *const libc::c_void,
+            frame.as_ptr().cast::<libc::c_void>(),
             frame.len(),
             0,
-            &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+            (&raw const sll).cast::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
         )
     };
@@ -295,7 +295,7 @@ fn parse_port_pvid(text: &str, port: &str) -> Option<u16> {
         if toks.is_empty() {
             continue;
         }
-        let indented = line.as_bytes().first().map(|b| *b == b' ' || *b == b'\t').unwrap_or(false);
+        let indented = line.as_bytes().first().is_some_and(|b| *b == b' ' || *b == b'\t');
         if toks[0] == port {
             in_port = true;
         } else if !indented {
@@ -389,7 +389,7 @@ fn open_send_socket() -> Option<RawFd> {
         libc::socket(
             libc::AF_PACKET,
             libc::SOCK_RAW,
-            (ETH_P_ALL.to_be() as i32) & 0xffff,
+            i32::from(ETH_P_ALL.to_be()) & 0xffff,
         )
     };
     (fd >= 0).then_some(fd)
@@ -402,19 +402,21 @@ pub(crate) struct PendingClient {
     client_link_local: Option<[u8; 16]>,
 }
 
+type CapturedFrames = Mutex<Vec<(String, Vec<u8>)>>;
+
 pub(crate) struct ProxyShared {
     pub(crate) send_fd: RawFd,
     pub(crate) wired_by_vlan: HashMap<u16, String>,
     pub(crate) pending_v4: HashMap<(u16, [u8; 6]), PendingClient>,
     pub(crate) pending_v6: HashMap<(u16, Vec<u8>), PendingClient>,
     pub(crate) client_ifaces: HashMap<(u16, [u8; 6]), String>,
-    pub(crate) captured: Option<Mutex<Vec<(String, Vec<u8>)>>>,
+    pub(crate) captured: Option<CapturedFrames>,
     pub(crate) store: Option<Arc<StateStore>>,
     /// Untagged PVID of the split-MAC TAP; 0 disables VLAN tagging (legacy).
     pub(crate) split_default_vlan: u16,
-    /// Managed DHCPv4 lease state for routed interfaces.
+    /// Managed `DHCPv4` lease state for routed interfaces.
     pub(crate) managed_dhcp: crate::managed_dhcp::ManagedDhcp,
-    /// UDP socket for L3 DHCPv4 relay replies (bound to port 67).
+    /// UDP socket for L3 `DHCPv4` relay replies (bound to port 67).
     pub(crate) relay_socket: Option<Arc<std::net::UdpSocket>>,
     /// Destination UDP port for DHCP relay servers (67 in production).
     pub(crate) relay_port: u16,
@@ -503,7 +505,7 @@ pub(crate) fn persist_ra(shared: &Arc<Mutex<ProxyShared>>, entry: &ha::RaCacheEn
         field: format!("{}:{}", entry.vlan, hex),
     };
     let expires = if entry.router_lifetime_s > 0 {
-        Some(entry.received_ms.saturating_add(entry.router_lifetime_s as u64 * 1000))
+        Some(entry.received_ms.saturating_add(u64::from(entry.router_lifetime_s) * 1000))
     } else {
         None
     };
@@ -632,7 +634,7 @@ fn udp4_checksum_valid(ip: &[u8], ihl: usize, udp: &[u8], udp_len: usize) -> boo
         return true; /* IPv4 UDP checksum is optional */
     }
     let mut sum = checksum_sum(0, &ip[IPV4_SRC_OFFSET..IPV4_DST_OFFSET + 4]);
-    sum += IPPROTO_UDP as u32;
+    sum += u32::from(IPPROTO_UDP);
     sum += udp_len as u32;
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
@@ -642,7 +644,7 @@ fn udp6_checksum_valid(ip6: &[u8], udp: &[u8], udp_len: usize) -> bool {
         return false;
     }
     let mut sum = checksum_sum(0, &ip6[IPV6_SRC_OFFSET..IPV6_DST_OFFSET + IPV6_ADDR_LEN]);
-    sum += IPPROTO_UDP as u32;
+    sum += u32::from(IPPROTO_UDP);
     sum += udp_len as u32;
     checksum_fold(checksum_sum(sum, &udp[..udp_len])) == 0
 }
@@ -744,7 +746,7 @@ const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 /// The controller's routed-VLAN probe injects a DHCP Discover with this
 /// locally administered source prefix. A bridge may deliver it as
-/// PACKET_OUTGOING; accept that one frame so the local managed-DHCP handler
+/// `PACKET_OUTGOING`; accept that one frame so the local managed-DHCP handler
 /// sees the same client path a real station uses.
 pub(crate) fn is_vlan_probe_frame(frame: &[u8]) -> bool {
     let (base, ethertype) = if frame.len() >= 18 && frame[12..14] == ETH_P_8021Q.to_be_bytes() {
@@ -972,10 +974,10 @@ fn is_server_dhcpv6_type(t: u8) -> bool {
     matches!(t, 2 | 7 | 8 | 9 | 10 | 13)
 }
 
-/// The DHCPv6 analogue of option 82: Interface-ID (option 18) is the relay
+/// The `DHCPv6` analogue of option 82: Interface-ID (option 18) is the relay
 /// agent's "which port did this come from" attribute (RFC 8415 §21.18).
 const DHCPV6_OPTION_INTERFACE_ID: u16 = 18;
-/// DHCPv4 Relay Agent Information (RFC 3046): sub-option 1 = Circuit ID
+/// `DHCPv4` Relay Agent Information (RFC 3046): sub-option 1 = Circuit ID
 /// ("ap/band/ssid"), sub-option 2 = Remote ID (the BSSID the client is
 /// attached to).
 const DHCPV4_OPTION_RELAY_AGENT_INFO: u8 = 82;
@@ -1061,13 +1063,13 @@ fn client_relay_info(store: &StateStore, mac_s: &str, now: u64) -> Option<(Strin
 fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     let ihl = ((frame[14] & 0x0f) as usize) * 4;
     let u = 14 + ihl;
-    let total = (u16::from_be_bytes([frame[16], frame[17]]) as i32 + delta) as u16;
+    let total = (i32::from(u16::from_be_bytes([frame[16], frame[17]])) + delta) as u16;
     frame[16..18].copy_from_slice(&total.to_be_bytes());
     frame[14 + 10] = 0;
     frame[14 + 11] = 0;
     let hcsum = ipv4_header_checksum(&frame[14..14 + ihl]);
     frame[14 + 10..14 + 12].copy_from_slice(&hcsum.to_be_bytes());
-    let ulen = (u16::from_be_bytes([frame[u + 4], frame[u + 5]]) as i32 + delta) as u16;
+    let ulen = (i32::from(u16::from_be_bytes([frame[u + 4], frame[u + 5]])) + delta) as u16;
     frame[u + 4..u + 6].copy_from_slice(&ulen.to_be_bytes());
     let src: [u8; 4] = frame[14 + 12..14 + 16].try_into().unwrap();
     let dst: [u8; 4] = frame[14 + 16..14 + 20].try_into().unwrap();
@@ -1077,7 +1079,7 @@ fn adjust_v4_lengths(frame: &mut [u8], delta: i32) {
     frame[u + 6..u + 8].copy_from_slice(&csum.to_be_bytes());
 }
 
-/// Insert a Relay-Agent-Information (option 82) into a DHCPv4 request
+/// Insert a Relay-Agent-Information (option 82) into a `DHCPv4` request
 /// before the end-of-options marker, fixing IP/UDP lengths and checksum.
 /// Circuit ID carries "{ap}/{radio}" so the DHCP server can log where the
 /// client sits; Remote ID is the client MAC. Returns None (caller forwards
@@ -1198,7 +1200,7 @@ fn strip_dhcpv4_option82(frame: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// DHCPv6 equivalent of option 82: insert Interface-ID (option 18) into a
+/// `DHCPv6` equivalent of option 82: insert Interface-ID (option 18) into a
 /// client message (Solicit/Request/Renew/…) so the server logs the client's
 /// AP and radio. RFC 8415 defines Interface-ID within Relay-Forward
 /// encapsulation; a bare option in the clear message is the L2-proxy
@@ -1389,7 +1391,7 @@ pub(crate) fn handle_tunnel_frame(
                 crate::metrics::proxy_mdns_relayed();
             }
         }
-        let all_targets: Vec<[u8; 6]> = targets.into_iter().chain(w2w.into_iter()).collect();
+        let all_targets: Vec<[u8; 6]> = targets.into_iter().chain(w2w).collect();
         if !all_targets.is_empty() {
             let sh = shared.lock().unwrap();
             for t in all_targets {
@@ -1819,10 +1821,10 @@ fn worker(
         let n = unsafe {
             libc::recvfrom(
                 fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
                 0,
-                &mut sll as *mut libc::sockaddr_ll as *mut libc::sockaddr,
+                (&raw mut sll).cast::<libc::sockaddr>(),
                 &mut slen,
             )
         };
@@ -2000,8 +2002,8 @@ mod tests {
         let load = |off: usize, n: usize| -> u32 {
             if off + n > frame.len() { return 0; }
             match n {
-                1 => frame[off] as u32,
-                2 => u16::from_be_bytes([frame[off], frame[off + 1]]) as u32,
+                1 => u32::from(frame[off]),
+                2 => u32::from(u16::from_be_bytes([frame[off], frame[off + 1]])),
                 4 => u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]),
                 _ => 0,
             }
@@ -2219,7 +2221,7 @@ mod tests {
         );
     }
 
-    /// Walk the DHCPv4 options of a frame (un-VLAN-tagged) and return the
+    /// Walk the `DHCPv4` options of a frame (un-VLAN-tagged) and return the
     /// payload of the first option with `code`, including the code+len
     /// bytes. None when absent.
     fn dhcpv4_option(frame: &[u8], code: u8) -> Option<Vec<u8>> {
@@ -2248,7 +2250,7 @@ mod tests {
         None
     }
 
-    /// Walk the DHCPv6 options of a frame and return the payload of the
+    /// Walk the `DHCPv6` options of a frame and return the payload of the
     /// first option with `code`.
     fn dhcpv6_option(frame: &[u8], code: u16) -> Option<Vec<u8>> {
         let payload = frame.get(14 + 40 + 8..)?;

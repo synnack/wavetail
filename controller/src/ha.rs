@@ -13,10 +13,10 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_CONTROLLERS: usize = 10;
 
 /// FNV-1a 32-bit hash over a 6-byte source MAC, matching `l2tun_select_peer()`.
-pub fn mac_hash_index(mac: &[u8; 6]) -> usize {
+#[must_use] pub fn mac_hash_index(mac: &[u8; 6]) -> usize {
     let mut h = crate::wire::FNV1A_OFFSET_BASIS;
     for b in mac {
-        h = (h ^ (*b as u32)).wrapping_mul(crate::wire::FNV1A_PRIME);
+        h = (h ^ u32::from(*b)).wrapping_mul(crate::wire::FNV1A_PRIME);
     }
     (h & 1) as usize
 }
@@ -109,7 +109,7 @@ pub enum L2DstClass {
     Multicast,
 }
 
-pub fn classify_l2_dst(mac: [u8; 6]) -> L2DstClass {
+#[must_use] pub fn classify_l2_dst(mac: [u8; 6]) -> L2DstClass {
     if mac == [0xff; 6] {
         L2DstClass::Broadcast
     } else if mac[0] & crate::wire::MAC_MULTICAST_BIT != 0 {
@@ -120,7 +120,7 @@ pub fn classify_l2_dst(mac: [u8; 6]) -> L2DstClass {
 }
 
 /// Locked policy: unknown unicast must be dropped, never flooded to wireless.
-pub fn should_deliver_l2(
+#[must_use] pub fn should_deliver_l2(
     dst: [u8; 6],
     known_macs: &HashSet<[u8; 6]>,
 ) -> bool {
@@ -136,7 +136,7 @@ pub fn should_deliver_l2(
 /// Build an IPv6 Router Solicitation for a VLAN/wired port. Source IPv6 is
 /// unspecified and no SLLAO is included; the router answers with its normal
 /// multicast RA, which the wired proxy worker snoops into the RA cache.
-pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
+#[must_use] pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
     let src_ip = [0u8; 16];
     let mut dst_ip = [0u8; 16];
     dst_ip[0] = 0xff;
@@ -164,7 +164,7 @@ pub fn build_router_solicitation(src_mac: [u8; 6]) -> Vec<u8> {
 /// side on ownership takeover so upstream switches/hosts relearn the client's
 /// MAC on the new controller port. Sender and target protocol address are the
 /// client IP; Ethernet destination is broadcast.
-pub fn build_garp(client_mac: [u8; 6], client_ipv4: [u8; 4]) -> Vec<u8> {
+#[must_use] pub fn build_garp(client_mac: [u8; 6], client_ipv4: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + 28);
     out.extend_from_slice(&[0xff; 6]);
     out.extend_from_slice(&client_mac);
@@ -184,7 +184,7 @@ pub fn build_garp(client_mac: [u8; 6], client_ipv4: [u8; 4]) -> Vec<u8> {
 /// Unsolicited Neighbor Advertisement for an owned IPv6 client, sent to the
 /// all-nodes multicast group on the wired side on ownership takeover.
 /// Exact client MAC/IPv6 identity is preserved; solicited=0, override=1.
-pub fn build_unsolicited_na(client_mac: [u8; 6], client_ipv6: [u8; 16]) -> Vec<u8> {
+#[must_use] pub fn build_unsolicited_na(client_mac: [u8; 6], client_ipv6: [u8; 16]) -> Vec<u8> {
     let mut dst_ip = [0u8; 16];
     dst_ip[0] = 0xff;
     dst_ip[1] = 0x02;
@@ -218,22 +218,22 @@ pub struct RaCacheEntry {
     pub vlan: u16,
     pub router_mac: [u8; 6],
     pub router_ipv6: [u8; 16],
-    /// Raw IPv6 packet (IPv6 header + ICMPv6 RA payload), preserved byte-for-byte.
+    /// Raw IPv6 packet (IPv6 header + `ICMPv6` RA payload), preserved byte-for-byte.
     pub ipv6_packet: Vec<u8>,
     pub router_lifetime_s: u16,
     pub received_ms: u64,
 }
 
 impl RaCacheEntry {
-    pub fn is_expired(&self, now_ms: u64) -> bool {
+    #[must_use] pub fn is_expired(&self, now_ms: u64) -> bool {
         self.router_lifetime_s > 0
-            && now_ms.saturating_sub(self.received_ms) > (self.router_lifetime_s as u64) * 1000
+            && now_ms.saturating_sub(self.received_ms) > u64::from(self.router_lifetime_s) * 1000
     }
 
     /// Build an exact L2-unicast copy of the real RA: only the Ethernet
     /// destination changes to the client MAC; router MAC/IPv6 and RA payload
     /// (including checksum) are unchanged.
-    pub fn unicast_frame_for(&self, client_mac: [u8; 6]) -> Vec<u8> {
+    #[must_use] pub fn unicast_frame_for(&self, client_mac: [u8; 6]) -> Vec<u8> {
         let mut out = Vec::with_capacity(14 + self.ipv6_packet.len());
         out.extend_from_slice(&client_mac);
         out.extend_from_slice(&self.router_mac);
@@ -245,7 +245,7 @@ impl RaCacheEntry {
 
 /// Parse a genuine Ethernet/IPv6/ICMPv6 Router Advertisement frame.
 /// Returns None for anything that is not an RA or is malformed.
-pub fn parse_ra_frame(frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEntry> {
+#[must_use] pub fn parse_ra_frame(frame: &[u8], vlan: u16, now_ms: u64) -> Option<RaCacheEntry> {
     if frame.len() < 14 + 40 + 16 {
         return None;
     }
@@ -316,7 +316,7 @@ impl RaCache {
     }
 
     /// Find a cached genuine router by its link-local/source IPv6 address.
-    pub fn router_by_ipv6(&self, ipv6: &[u8; 16], now_ms: u64) -> Option<RaCacheEntry> {
+    #[must_use] pub fn router_by_ipv6(&self, ipv6: &[u8; 16], now_ms: u64) -> Option<RaCacheEntry> {
         for list in self.by_vlan.values() {
             for e in list {
                 if !e.is_expired(now_ms) && &e.router_ipv6 == ipv6 {
@@ -327,7 +327,7 @@ impl RaCache {
         None
     }
 
-    pub fn for_vlan(&self, vlan: u16, now_ms: u64) -> Vec<RaCacheEntry> {
+    #[must_use] pub fn for_vlan(&self, vlan: u16, now_ms: u64) -> Vec<RaCacheEntry> {
         self.by_vlan
             .get(&vlan)
             .map(|list| {
@@ -352,7 +352,7 @@ pub struct ArpRequest {
     pub target_ip: [u8; 4],
 }
 
-pub fn parse_arp_request(frame: &[u8]) -> Option<ArpRequest> {
+#[must_use] pub fn parse_arp_request(frame: &[u8]) -> Option<ArpRequest> {
     if frame.len() < 42 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0806 {
         return None;
     }
@@ -374,10 +374,10 @@ pub fn parse_arp_request(frame: &[u8]) -> Option<ArpRequest> {
     Some(ArpRequest { sender_mac, sender_ip, target_ip })
 }
 
-/// Build a unicast ARP reply. For transparent ProxyARP, `reply_mac` is the
+/// Build a unicast ARP reply. For transparent `ProxyARP`, `reply_mac` is the
 /// real client/target MAC (preserving wired ARP caches across controller
 /// failover).
-pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
+#[must_use] pub fn build_arp_reply(req: &ArpRequest, reply_mac: [u8; 6]) -> Vec<u8> {
     let mut out = Vec::with_capacity(42);
     out.extend_from_slice(&req.sender_mac);
     out.extend_from_slice(&reply_mac);
@@ -416,7 +416,7 @@ pub struct NdNeighborSolicitation {
     pub target_ipv6: [u8; 16],
 }
 
-pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
+#[must_use] pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
     if frame.len() < 14 + 40 + 24 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
         return None;
     }
@@ -465,9 +465,9 @@ pub fn parse_nd_ns(frame: &[u8]) -> Option<NdNeighborSolicitation> {
     Some(NdNeighborSolicitation { src_mac, src_ipv6, target_ipv6 })
 }
 
-/// Build a unicast ProxyND Neighbor Advertisement preserving the target's
+/// Build a unicast `ProxyND` Neighbor Advertisement preserving the target's
 /// real MAC/IPv6 identity.
-pub fn build_nd_na(
+#[must_use] pub fn build_nd_na(
     target_ipv6: &[u8; 16],
     target_mac: [u8; 6],
     requester_ipv6: &[u8; 16],
@@ -525,7 +525,7 @@ pub struct DhcpV4Message {
     pub option_order: Vec<u8>,
 }
 
-pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
+#[must_use] pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     if frame.len() < 14 + 20 + 8 + 240 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
         return None;
     }
@@ -606,9 +606,9 @@ pub fn parse_dhcpv4(frame: &[u8]) -> Option<DhcpV4Message> {
     })
 }
 
-/// Extract the link-layer MAC from a DHCPv6 Client Identifier DUID.
+/// Extract the link-layer MAC from a `DHCPv6` Client Identifier DUID.
 /// Supports DUID-LLT (type 1) and DUID-LL (type 3) with Ethernet hwtype 1.
-pub fn dhcpv6_client_mac(cid: &[u8]) -> Option<[u8; 6]> {
+#[must_use] pub fn dhcpv6_client_mac(cid: &[u8]) -> Option<[u8; 6]> {
     if cid.len() >= 14 && u16::from_be_bytes([cid[0], cid[1]]) == 1
         && u16::from_be_bytes([cid[2], cid[3]]) == 1
     {
@@ -641,10 +641,10 @@ pub struct DhcpV6Message {
     pub vendor_class: Option<(u32, Vec<u8>)>,
     /// Option 39 Client FQDN (best-effort text).
     pub fqdn: Option<String>,
-    /// Option codes in wire order (for Huginn-Muninn / Satori DHCPv6 signatures).
+    /// Option codes in wire order (for Huginn-Muninn / Satori `DHCPv6` signatures).
     pub option_order: Vec<u16>,
-    /// Server reported NoAddrsAvail (status code 2), top-level or inside
-    /// IA_NA/IA_PD.
+    /// Server reported `NoAddrsAvail` (status code 2), top-level or inside
+    /// `IA_NA/IA_PD`.
     pub no_addrs_avail: bool,
 }
 
@@ -664,7 +664,7 @@ fn dhcpv6_status_code(opts: &[u8]) -> Option<u16> {
     None
 }
 
-pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
+#[must_use] pub fn parse_dhcpv6(frame: &[u8]) -> Option<DhcpV6Message> {
     if frame.len() < 14 + 40 + 8 + 4 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86dd {
         return None;
     }
@@ -752,7 +752,7 @@ pub struct RaRelayScheduler {
 }
 
 impl RaRelayScheduler {
-    pub fn new(interval_ms: u64) -> Self {
+    #[must_use] pub fn new(interval_ms: u64) -> Self {
         Self { clients: HashMap::new(), interval_ms: interval_ms.max(1) }
     }
 
@@ -778,11 +778,11 @@ impl RaRelayScheduler {
         self.clients.remove(client_mac);
     }
 
-    /// Return due (client_mac, vlan, exact unicast RA frame) triples and reschedule.
+    /// Return due (`client_mac`, vlan, exact unicast RA frame) triples and reschedule.
     pub fn poll(&mut self, now_ms: u64, cache: &RaCache) -> Vec<([u8; 6], u16, Vec<u8>)> {
         let mut due = Vec::new();
         let interval = self.interval_ms;
-        for (mac, (vlan, next_due)) in self.clients.iter_mut() {
+        for (mac, (vlan, next_due)) in &mut self.clients {
             if *next_due <= now_ms {
                 if let Some(entries) = cache.by_vlan.get(vlan) {
                     for entry in entries.iter().filter(|e| !e.is_expired(now_ms)) {
@@ -811,7 +811,7 @@ pub enum UpstreamDecision {
 }
 
 /// Parse the IPv4 default gateway from `/proc/net/route`.
-pub fn parse_default_gateway_v4(table: &str) -> Option<std::net::Ipv4Addr> {
+#[must_use] pub fn parse_default_gateway_v4(table: &str) -> Option<std::net::Ipv4Addr> {
     for line in table.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 8 {
@@ -827,7 +827,7 @@ pub fn parse_default_gateway_v4(table: &str) -> Option<std::net::Ipv4Addr> {
 }
 
 /// Parse the IPv6 default gateway from `/proc/net/ipv6_route`.
-pub fn parse_default_gateway_v6(table: &str) -> Option<[u8; 16]> {
+#[must_use] pub fn parse_default_gateway_v6(table: &str) -> Option<[u8; 16]> {
     for line in table.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 10 {
@@ -849,7 +849,7 @@ pub fn parse_default_gateway_v6(table: &str) -> Option<[u8; 16]> {
     None
 }
 
-pub fn evaluate_uplink_health(
+#[must_use] pub fn evaluate_uplink_health(
     carrier_up: bool,
     has_gateway: bool,
     gateway_reachable: bool,
@@ -857,7 +857,7 @@ pub fn evaluate_uplink_health(
     carrier_up && has_gateway && gateway_reachable
 }
 
-pub fn choose_upstream_proxy(
+#[must_use] pub fn choose_upstream_proxy(
     owner: &str,
     controllers: &[String],
     upstream_healthy: &HashMap<String, bool>,
@@ -869,8 +869,7 @@ pub fn choose_upstream_proxy(
         .iter()
         .filter(|c| c.as_str() != owner && upstream_healthy.get(*c).copied().unwrap_or(false))
         .min()
-        .map(|c| UpstreamDecision::ForwardVia(c.clone()))
-        .unwrap_or(UpstreamDecision::Unavailable)
+        .map_or(UpstreamDecision::Unavailable, |c| UpstreamDecision::ForwardVia(c.clone()))
 }
 
 #[cfg(test)]
@@ -1103,7 +1102,7 @@ mod tests {
         udp[2..4].copy_from_slice(&67u16.to_be_bytes());
         let bootp = &mut udp[8..];
         bootp[0] = 1;
-        bootp[4..8].copy_from_slice(&0x12345678u32.to_be_bytes());
+        bootp[4..8].copy_from_slice(&0x1234_5678_u32.to_be_bytes());
         bootp[28..34].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
         bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
         bootp[240] = 53;
@@ -1112,7 +1111,7 @@ mod tests {
         bootp[243] = 255;
         let d = parse_dhcpv4(&f).unwrap();
         assert_eq!(d.msg_type, Some(1));
-        assert_eq!(d.xid, 0x12345678);
+        assert_eq!(d.xid, 0x1234_5678);
         assert_eq!(d.client_mac, [0x02, 0, 0, 0, 0, 2]);
 
         let mut f6 = vec![0u8; 14 + 40 + 8 + 4 + 4 + 4];

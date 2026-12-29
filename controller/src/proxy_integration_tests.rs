@@ -2,8 +2,8 @@
 //!
 //! These tests simulate a fake wired router and fake wireless clients using
 //! real Ethernet/IPv4/IPv6/ICMPv6/DHCP frames. They exercise the same packet
-//! handlers used by the AF_PACKET workers, including ownership gating,
-//! DHCPv4/DHCPv6 relay, exact-copy RA relay with OtherConfig, peer RA cache
+//! handlers used by the `AF_PACKET` workers, including ownership gating,
+//! DHCPv4/DHCPv6 relay, exact-copy RA relay with `OtherConfig`, peer RA cache
 //! sync, roaming, controller uplink failure, and AP tunnel/BFD failure.
 
 use crate::proxy::ProxyEngine;
@@ -174,7 +174,7 @@ fn finish_ipv4(f: &mut [u8]) {
     let mut sum = 0u32;
     let mut i = 0;
     while i + 1 < ihl {
-        sum += u16::from_be_bytes([ip[i], ip[i + 1]]) as u32;
+        sum += u32::from(u16::from_be_bytes([ip[i], ip[i + 1]]));
         i += 2;
     }
     while sum >> 16 != 0 {
@@ -288,14 +288,14 @@ fn udp6_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in [src.as_slice(), dst.as_slice()] {
         for w in chunk.chunks_exact(2) {
-            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
         }
     }
     let len = udp.len() as u32;
     sum += (len >> 16) + (len & 0xffff) + 17;
     let mut i = 0;
     while i + 1 < udp.len() {
-        sum += u16::from_be_bytes([udp[i], udp[i + 1]]) as u32;
+        sum += u32::from(u16::from_be_bytes([udp[i], udp[i + 1]]));
         i += 2;
     }
     while (sum >> 16) != 0 {
@@ -385,7 +385,7 @@ fn one(caps: &[(String, Vec<u8>)], iface: &str) -> Vec<u8> {
     matching[0].1.clone()
 }
 
-/// `one()` + assert the relayed DHCPv4 request carries option 82 for
+/// `one()` + assert the relayed `DHCPv4` request carries option 82 for
 /// (circuit, remote). Returns the frame for further checks.
 fn one82(caps: &[(String, Vec<u8>)], iface: &str, circuit: &str, remote: &str) -> Vec<u8> {
     let f = one(caps, iface);
@@ -393,7 +393,7 @@ fn one82(caps: &[(String, Vec<u8>)], iface: &str, circuit: &str, remote: &str) -
     f
 }
 
-/// Assert a DHCPv4 frame carries option 82 with the given circuit id
+/// Assert a `DHCPv4` frame carries option 82 with the given circuit id
 /// (sub-option 1) and remote id (sub-option 2).
 fn assert_option82(frame: &[u8], circuit: &str, remote: &str) {
     let bootp = &frame[14 + 20 + 8..];
@@ -401,9 +401,7 @@ fn assert_option82(frame: &[u8], circuit: &str, remote: &str) {
     loop {
         assert!(off < bootp.len(), "options unterminated");
         let code = bootp[off];
-        if code == 255 {
-            panic!("no option 82 found");
-        }
+        assert!((code != 255), "no option 82 found");
         if code == 0 {
             off += 1;
             continue;
@@ -422,7 +420,7 @@ fn assert_option82(frame: &[u8], circuit: &str, remote: &str) {
     }
 }
 
-/// Assert a DHCPv6 frame carries Interface-ID (option 18) with `id`.
+/// Assert a `DHCPv6` frame carries Interface-ID (option 18) with `id`.
 fn assert_option18(frame: &[u8], id: &str) {
     let payload = &frame[14 + 40 + 8..];
     let mut off = 4;
@@ -449,25 +447,25 @@ fn fake_router_dhcpv4_proxy_success_and_failures() {
     set_client(&store, "02:00:00:00:00:02", "ap1", 100);
     let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
 
-    let discover = dhcpv4_frame(1, 1, mac1, 0x11223344);
+    let discover = dhcpv4_frame(1, 1, mac1, 0x1122_3344);
     let relayed = one(&sim.client("tun100", 100, &discover), "router0");
     assert_eq!(&relayed[0..14], &discover[0..14], "Ethernet header preserved");
     assert_option82(&relayed, "ap1", "02:00:00:00:00:01");
 
-    let offer = dhcpv4_frame(2, 2, mac1, 0x11223344);
+    let offer = dhcpv4_frame(2, 2, mac1, 0x1122_3344);
     let caps = sim.router(100, &offer);
     let reply = one(&caps, "tun100");
     assert_eq!(&reply[0..6], &mac1, "offer must be unicast to client MAC");
     assert_eq!(reply[14 + 20 + 8], 2, "DHCP offer op must be BOOTREPLY");
 
-    let request = dhcpv4_frame(1, 3, mac1, 0x11223344);
+    let request = dhcpv4_frame(1, 3, mac1, 0x1122_3344);
     let relayed_req = one(&sim.client("tun100", 100, &request), "router0");
     assert_option82(&relayed_req, "ap1", "02:00:00:00:00:01");
-    let ack = dhcpv4_frame(2, 5, mac1, 0x11223344);
+    let ack = dhcpv4_frame(2, 5, mac1, 0x1122_3344);
     assert_eq!(&one(&sim.router(100, &ack), "tun100")[0..6], &mac1);
 
     // Failure: client owned by controller1 must not be proxied by controller0.
-    let discover2 = dhcpv4_frame(1, 1, mac2, 0x55667788);
+    let discover2 = dhcpv4_frame(1, 1, mac2, 0x5566_7788);
     assert!(sim.client("tun100", 100, &discover2).is_empty(), "non-owner must not relay DHCP");
 
     // Failure: server reply with no pending client request is dropped.
@@ -497,7 +495,7 @@ fn managed_dhcp_answers_tunnel_client_without_wired_relay() {
         None,
     );
     let mut sim = Sim::new("controller0", &["controller0", "controller1"], &[(100, "router0")], store.clone());
-    let discover = dhcpv4_frame(1, 1, mac, 0x51515151);
+    let discover = dhcpv4_frame(1, 1, mac, 0x5151_5151);
     let caps = sim.client("tun100", 100, &discover);
     let reply = one(&caps, "tun100");
     assert!(caps.iter().all(|(iface, _)| iface == "tun100"), "managed DHCP must not relay to wired: {caps:?}");
@@ -605,7 +603,7 @@ fn dhcp_relay_exchanges_with_fake_external_server() {
         panic!("timed out waiting for relayed DHCP reply");
     };
 
-    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x77770001));
+    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 1, mac, 0x7777_0001));
     if caps.is_empty() { caps = wait_reply(&mut sim); }
     let offer = one(&caps, "tun100");
     let msg = crate::ha::parse_dhcpv4(&offer).expect("offer parses");
@@ -613,7 +611,7 @@ fn dhcp_relay_exchanges_with_fake_external_server() {
     assert_eq!(msg.yiaddr, [10, 0, 100, 5]);
     assert_eq!(&offer[0..6], &mac);
 
-    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x77770001));
+    let mut caps = sim.client("tun100", 100, &dhcpv4_frame(1, 3, mac, 0x7777_0001));
     if caps.is_empty() { caps = wait_reply(&mut sim); }
     let ack = one(&caps, "tun100");
     let msg = crate::ha::parse_dhcpv4(&ack).expect("ack parses");
@@ -1417,7 +1415,7 @@ fn mdns_device_service_whitelist_is_area_scoped() {
     // Wired printer response allowed only for APs whose area allows looking it up.
     let ipp = mdns_dns_frame(dev_mac, "_ipp._tcp", Some("Kyocera ECOSYS M5521cdn"), Some("printer.local"));
     let caps = sim.router(100, &ipp);
-    assert!(caps.iter().any(|(i, f)| i == "tun1" && &f[0..6] == &mac1), "{caps:?}");
+    assert!(caps.iter().any(|(i, f)| i == "tun1" && f[0..6] == mac1), "{caps:?}");
     assert!(!caps.iter().any(|(i, _)| i == "tun2"), "{caps:?}");
     let snap = crate::mdns::snapshot_json(&store, crate::now_ms());
     let devices = snap["devices"].as_array().unwrap();
@@ -1488,14 +1486,14 @@ fn mdns_whitelist_policy_relays_only_allowed_directions_and_radios() {
     // Wireless (5g) -> wired + wireless peer on same AP/VLAN.
     let m = mdns_frame(mac1, mdns_dst, 5353);
     let caps = sim.client("tun1", 100, &m);
-    assert!(caps.iter().any(|(i, f)| i == "router0" && &f[6..12] == &mac1));
-    assert!(caps.iter().any(|(i, f)| i == "tun2" && &f[0..6] == &mac2));
+    assert!(caps.iter().any(|(i, f)| i == "router0" && f[6..12] == mac1));
+    assert!(caps.iter().any(|(i, f)| i == "tun2" && f[0..6] == mac2));
     assert!(!caps.iter().any(|(i, _)| i == "tun1"),
             "mDNS wireless relay must not loop back to the sender");
     // Wired -> wireless only for 5g target (mac1), not 2g target (mac2).
     let wired_m = mdns_frame([0x02, 0, 0, 0, 0, 0xfe], mdns_dst, 5353);
     let caps = sim.router(100, &wired_m);
-    assert!(caps.iter().any(|(i, f)| i == "tun1" && &f[0..6] == &mac1));
+    assert!(caps.iter().any(|(i, f)| i == "tun1" && f[0..6] == mac1));
     assert!(!caps.iter().any(|(i, _)| i == "tun2"));
     // Wired mDNS sourced by a client MAC must not be relayed back to it.
     let caps = sim.router(100, &mdns_frame(mac1, mdns_dst, 5353));
@@ -1562,13 +1560,13 @@ fn fake_router_proxy_works_on_all_tunnel_vlans_100_101_102() {
         let ra_rep = one(&caps, &iface);
         assert_eq!(&ra_rep[14..], &ra[14..], "VLAN {vlan} RA must be byte-exact");
         // DHCPv4 Discover -> wired port, Offer -> client tunnel.
-        let discover = dhcpv4_frame(1, 1, mac, 0x2200 + vlan as u32);
+        let discover = dhcpv4_frame(1, 1, mac, 0x2200 + u32::from(vlan));
         handle_tunnel_frame(&iface, vlan, &discover, 10_000, &engine, &shared, false);
         let caps = shared.lock().unwrap().take_captured();
         let relayed = one(&caps, &router_iface);
         assert_eq!(&relayed[0..14], &discover[0..14], "VLAN {vlan} eth header");
         assert_option82(&relayed, "ap1", &format!("02:00:00:00:00:{:02x}", vlan & 0xff));
-        let offer = dhcpv4_frame(2, 2, mac, 0x2200 + vlan as u32);
+        let offer = dhcpv4_frame(2, 2, mac, 0x2200 + u32::from(vlan));
         handle_wired_frame(vlan, &offer, 10_000, &engine, &shared);
         let caps = shared.lock().unwrap().take_captured();
         assert_eq!(&one(&caps, &iface)[0..6], &mac, "VLAN {vlan} DHCPv4 reply");

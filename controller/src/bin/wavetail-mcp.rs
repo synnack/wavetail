@@ -5,7 +5,7 @@
 //! bearer-authenticated read API. Intended to be registered in an MCP client
 //! (Claude, IDEs, agents) as a local server:
 //!
-//!   wavetail-mcp --url https://controller:7444 --key wfk... --ca /path/ca.crt
+//!   wavetail-mcp --url <https://controller:7444> --key wfk... --ca /path/ca.crt
 //!
 //! Diagnostics go to stderr only; stdout carries protocol frames.
 

@@ -20,9 +20,7 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
             let host = &stripped[..close];
             let port_str = &stripped[close + 1..];
             let port = port_str
-                .strip_prefix(':')
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| CLICKHOUSE_DEFAULT_PORT.to_string())
+                .strip_prefix(':').map_or_else(|| CLICKHOUSE_DEFAULT_PORT.to_string(), std::string::ToString::to_string)
                 .parse()
                 .map_err(|_| "bad port")?;
             return Ok((host.to_string(), port));
@@ -316,7 +314,7 @@ mod roundtrip_tests {
     }
 
     /// A tiny TCP server that answers `status` to the first HTTP request
-    /// (and keeps the connection closed after), so clickhouse_post's
+    /// (and keeps the connection closed after), so `clickhouse_post`'s
     /// response handling can be exercised against real sockets.
     async fn serve_once(status_line: &'static str, body: &'static str) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

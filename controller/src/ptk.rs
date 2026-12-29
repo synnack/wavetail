@@ -1,9 +1,9 @@
-//! PTK derivation, EAPoL parsing, and CCMP for the gre (split-MAC) data plane.
+//! PTK derivation, `EAPoL` parsing, and CCMP for the gre (split-MAC) data plane.
 //!
 //! The controller terminates key handling for tunneled SSIDs: it holds the PMK
 //! (from the RADIUS MSK, or computed from the PSK), derives the PTK from the
 //! 4-way handshake nonces, and owns the TK for uplink decryption. The AP stays
-//! keyless on the RX side (mt7915 wavetail_nokey experiment).
+//! keyless on the RX side (mt7915 `wavetail_nokey` experiment).
 
 use crate::{StateKey, StateStore};
 use crate::splitmac::mac_str;
@@ -30,7 +30,7 @@ const CIPHER_SUITE_GCMP: u8 = 8;
 const RSN_IE_MIN_LEN: usize = 8;
 
 /// 802.11i PRF-512: iterated HMAC-SHA1 over A || 0x00 || B || counter.
-pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
+#[must_use] pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
     // 802.11i PRF-512: T0||T1||T2||T3 with HMAC-SHA1 counter i = 0..=3
     // appended after the data (hostapd sha1_prf starts counter at 0).
     let mut out = Vec::with_capacity(64);
@@ -53,7 +53,7 @@ pub fn prf512(pmk: &[u8], b: &[u8]) -> Vec<u8> {
 /// PTK = PRF-512(PMK, "Pairwise key expansion",
 ///                Min(AA,SPA) || Max(AA,SPA) || Min(ANonce,SNonce) || Max(ANonce,SNonce))
 /// Layout: KCK(0..16) KEK(16..32) TK(32..48).
-pub fn derive_ptk(
+#[must_use] pub fn derive_ptk(
     pmk: &[u8],
     aa: &[u8; 6],
     spa: &[u8; 6],
@@ -82,7 +82,7 @@ pub fn derive_ptk(
 }
 
 /// WPA2 PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096 iterations, 32 bytes).
-pub fn pmk_from_psk(passphrase: &str, ssid: &str) -> [u8; 32] {
+#[must_use] pub fn pmk_from_psk(passphrase: &str, ssid: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA1,
@@ -97,19 +97,19 @@ pub fn pmk_from_psk(passphrase: &str, ssid: &str) -> [u8; 32] {
 /// Parsed EAPoL-Key frame (starts at the 802.1X header: version, type, body length).
 #[derive(Debug, Clone)]
 pub struct EapolKey {
-    /// True for message 1/3 (AP → client): nonce field is the ANonce.
+    /// True for message 1/3 (AP → client): nonce field is the `ANonce`.
     pub from_ap: bool,
     pub key_info: u16,
     pub replay: [u8; 8],
     pub nonce: [u8; 32],
     pub mic: [u8; 16],
-    /// Full EAPoL frame (802.1X header onwards) with the MIC field zeroed —
+    /// Full `EAPoL` frame (802.1X header onwards) with the MIC field zeroed —
     /// the input to the KCK MIC computation.
     pub frame_mic_zeroed: Vec<u8>,
 }
 
 impl EapolKey {
-    pub fn parse(eapol: &[u8]) -> Option<EapolKey> {
+    #[must_use] pub fn parse(eapol: &[u8]) -> Option<EapolKey> {
         // 802.1X header: version(1) type(1)=EAPOL-Key(3) body_len(2)
         // Fixed part through the MIC field ends at 97; require it all.
         if eapol.len() < EAPOL_KEY_MIN_LEN || eapol[1] != 3 {
@@ -135,7 +135,7 @@ impl EapolKey {
         })
     }
 
-    pub fn with_direction(mut self, from_ap: bool) -> EapolKey {
+    #[must_use] pub fn with_direction(mut self, from_ap: bool) -> EapolKey {
         self.from_ap = from_ap;
         self
     }
@@ -145,7 +145,7 @@ impl EapolKey {
 /// Hostapd includes the client's RSN IE in M2 key data; a client offering a
 /// single suite (e.g. GCMP-only) lets the controller pick the right split-MAC
 /// cipher, while a dual-suite client defaults to CCMP to match hostapd's order.
-pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
+#[must_use] pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
     let kd = eapol_key_data(eapol)?;
     let mut i = 0usize;
     while i + 2 <= kd.len() {
@@ -185,7 +185,7 @@ pub fn eapol_pairwise_suite(eapol: &[u8]) -> Option<&'static str> {
 }
 
 /// Extract the EAPOL-Key Key Data field (big-endian length at offset 97).
-pub fn eapol_key_data(eapol: &[u8]) -> Option<&[u8]> {
+#[must_use] pub fn eapol_key_data(eapol: &[u8]) -> Option<&[u8]> {
     if eapol.len() < EAPOL_KEY_DATA_OFFSET || eapol[1] != 3 || eapol[4] != EAPOL_KEY_DESC_RSN {
         return None;
     }
@@ -197,8 +197,8 @@ pub fn eapol_key_data(eapol: &[u8]) -> Option<&[u8]> {
     (end <= eapol.len()).then(|| &eapol[EAPOL_KEY_DATA_OFFSET..end])
 }
 
-/// 802.11 KDF-SHA256 (hostapd sha256_prf_bits): HMAC-SHA256 over
-/// counter_le16 || label || data || length_bits_le16.
+/// 802.11 KDF-SHA256 (hostapd `sha256_prf_bits)`: HMAC-SHA256 over
+/// `counter_le16` || label || data || `length_bits_le16`.
 pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pmk);
     let length_le = ((out.len() as u16) * 8).to_le_bytes();
@@ -219,7 +219,7 @@ pub fn kdf_sha256(pmk: &[u8], label: &str, data: &[u8], out: &mut [u8]) {
 }
 
 /// PTK derivation using HMAC-SHA-256 for WPA3/WPA2-SHA256 AKMs.
-pub fn derive_ptk_sha256(
+#[must_use] pub fn derive_ptk_sha256(
     pmk: &[u8],
     aa: &[u8; 6],
     spa: &[u8; 6],
@@ -267,7 +267,7 @@ fn aes_cmac_xor(a: [u8; 16], b: &[u8]) -> [u8; 16] {
 }
 
 /// AES-128-CMAC (RFC 4493), used by WPA2/WPA3-SHA256 EAPOL-Key MICs.
-pub fn aes_cmac(kck: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+#[must_use] pub fn aes_cmac(kck: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     use aes::cipher::{BlockEncrypt, KeyInit};
     use aes::{Aes128, Block};
     let cipher = Aes128::new_from_slice(kck).expect("kck len");
@@ -302,7 +302,7 @@ pub fn aes_cmac(kck: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     enc(aes_cmac_xor(x, &last))
 }
 
-pub fn verify_mic_cmac(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
+#[must_use] pub fn verify_mic_cmac(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
     let tag = aes_cmac(kck, frame_mic_zeroed);
     let mut diff = 0u8;
     for i in 0..16 {
@@ -312,18 +312,18 @@ pub fn verify_mic_cmac(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 
 }
 
 /// Verify an EAPoL-Key MIC using HMAC-SHA-256-128.
-pub fn verify_mic_sha256(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
+#[must_use] pub fn verify_mic_sha256(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, kck);
     let tag = ring::hmac::sign(&key, frame_mic_zeroed);
     let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= tag.as_ref()[i] ^ expected[i];
+    for (i, &e) in expected.iter().enumerate() {
+        diff |= tag.as_ref()[i] ^ e;
     }
     diff == 0
 }
 
 /// Verify the KCK MIC of an EAPoL-Key frame (MIC field must be zeroed).
-pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
+#[must_use] pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) -> bool {
     let mut mac = <HmacSha1 as Mac>::new_from_slice(kck).expect("hmac key");
     mac.update(frame_mic_zeroed);
     let out = mac.finalize().into_bytes();
@@ -336,12 +336,12 @@ pub fn verify_mic(kck: &[u8; 16], frame_mic_zeroed: &[u8], expected: &[u8; 16]) 
 }
 
 /// CCMP header: PN (6) + key id byte; MIC 8 bytes appended after the payload.
-/// AAD per 802.11-2016 Table 12-6 for QoS data without A4 (len 24 + 2-byte prefix).
+/// AAD per 802.11-2016 Table 12-6 for `QoS` data without A4 (len 24 + 2-byte prefix).
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_arch = "x86_64")]
 mod aesni {
     use core::arch::asm;
-    use core::arch::x86_64::*;
+    use core::arch::x86_64::{__m128i, __m256i, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_m128i, _mm256_setzero_si256, _mm256_shuffle_epi32, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256, _mm_add_epi16, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128, _mm_clmulepi64_si128, _mm_loadu_si128, _mm_set_epi32, _mm_setr_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_slli_epi64, _mm_slli_si128, _mm_srli_epi64, _mm_storeu_si128, _mm_unpacklo_epi64, _mm_xor_si128};
 
     #[derive(Clone, Copy)]
     pub(super) struct Key([__m128i; 11]);
@@ -365,7 +365,7 @@ mod aesni {
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn expand_key(key: &[u8; 16]) -> Key {
         let mut keys = [_mm_setzero_si128(); 11];
-        keys[0] = _mm_loadu_si128(key.as_ptr() as *const __m128i);
+        keys[0] = _mm_loadu_si128(key.as_ptr().cast::<__m128i>());
         expand_round!(keys, 1, 0x01);
         expand_round!(keys, 2, 0x02);
         expand_round!(keys, 3, 0x04);
@@ -395,19 +395,14 @@ mod aesni {
         }};
     }
 
-    /// XOR `input` with AES-CTR keystream (counter starts at 1) into `out`.
-    /// Eight blocks are processed in parallel to hide AES-NI latency.
-    #[target_feature(enable = "aes")]
-    /// CBC-MAC over B0 || AAD || plaintext; returns the 8-byte CCMP tag.
-    #[target_feature(enable = "aes")]
-    #[target_feature(enable = "aes")]
+    /// Encrypt one 16-byte AES block.
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn aes_encrypt_block(key: &Key, block: [u8; 16]) -> [u8; 16] {
         let keys = &key.0;
-        let x = _mm_loadu_si128(block.as_ptr() as *const __m128i);
+        let x = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
         let y = enc_block!(keys, x);
         let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, y);
+        _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), y);
         out
     }
 
@@ -432,37 +427,31 @@ mod aesni {
         let mut a0 = [0u8; 16];
         a0[0] = 0x01;
         a0[1..14].copy_from_slice(nonce);
-        let s0 = enc_block!(keys, _mm_loadu_si128(a0.as_ptr() as *const __m128i));
-        let mut cbc = enc_block!(keys, _mm_loadu_si128(b0.as_ptr() as *const __m128i));
+        let s0 = enc_block!(keys, _mm_loadu_si128(a0.as_ptr().cast::<__m128i>()));
+        let mut cbc = enc_block!(keys, _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()));
         // AAD is 26 bytes (QoS) or 24 bytes (non-QoS); avoid a memcpy call
         // for these fixed shapes.
         if aad.len() == 26 {
-            let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+            let b = _mm_loadu_si128(aad.as_ptr().cast::<__m128i>());
             cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
             let mut blk = [0u8; 16];
-            for i in 0..10 {
-                blk[i] = aad[16 + i];
-            }
-            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            blk[..10].copy_from_slice(&aad[16..26]);
+            let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
             cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
         } else if aad.len() == 24 {
-            let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+            let b = _mm_loadu_si128(aad.as_ptr().cast::<__m128i>());
             cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
             let mut blk = [0u8; 16];
-            for i in 0..8 {
-                blk[i] = aad[16 + i];
-            }
-            let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+            blk[..8].copy_from_slice(&aad[16..24]);
+            let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
             cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
         } else {
             let mut aoff = 0usize;
             while aoff < aad.len() {
                 let mut blk = [0u8; 16];
                 let n = (aad.len() - aoff).min(16);
-                for i in 0..n {
-                    blk[i] = aad[aoff + i];
-                }
-                let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                blk[..n].copy_from_slice(&aad[aoff..aoff + n]);
+                let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
                 cbc = enc_block!(keys, _mm_xor_si128(cbc, b));
                 aoff += n;
             }
@@ -471,16 +460,17 @@ mod aesni {
         ctr_block[0] = 0x01;
         ctr_block[1..14].copy_from_slice(nonce);
         ctr_block[15] = 1;
-        let mut ctr_vec = _mm_loadu_si128(ctr_block.as_ptr() as *const __m128i);
+        let mut ctr_vec = _mm_loadu_si128(ctr_block.as_ptr().cast::<__m128i>());
         // Big-endian 16-bit counter at bytes 14..16: adding 0x0100 in the
         // little-endian 16-bit lane increments byte 15 and carries into 14.
         let inc = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0x0100u16 as i16);
         let mut off = 0usize;
-        if !decrypt {
+        if decrypt {
             while off + 16 <= len {
                 let ks = enc_block!(keys, ctr_vec);
-                let p = _mm_loadu_si128(src.add(off) as *const __m128i);
-                _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, ks));
+                let c = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                let p = _mm_xor_si128(c, ks);
+                _mm_storeu_si128(dst.add(off).cast::<__m128i>(), p);
                 cbc = enc_block!(keys, _mm_xor_si128(cbc, p));
                 ctr_vec = _mm_add_epi16(ctr_vec, inc);
                 off += 16;
@@ -488,9 +478,8 @@ mod aesni {
         } else {
             while off + 16 <= len {
                 let ks = enc_block!(keys, ctr_vec);
-                let c = _mm_loadu_si128(src.add(off) as *const __m128i);
-                let p = _mm_xor_si128(c, ks);
-                _mm_storeu_si128(dst.add(off) as *mut __m128i, p);
+                let p = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p, ks));
                 cbc = enc_block!(keys, _mm_xor_si128(cbc, p));
                 ctr_vec = _mm_add_epi16(ctr_vec, inc);
                 off += 16;
@@ -499,38 +488,38 @@ mod aesni {
         if off < len {
             let rem = len - off;
             let mut inblock = [0u8; 16];
-            for i in 0..rem {
-                inblock[i] = *src.add(off + i);
+            for (i, slot) in inblock.iter_mut().enumerate().take(rem) {
+                *slot = *src.add(off + i);
             }
             let ks = enc_block!(keys, ctr_vec);
             let mut kb = [0u8; 16];
-            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, ks);
+            _mm_storeu_si128(kb.as_mut_ptr().cast::<__m128i>(), ks);
             if decrypt {
                 let mut pt = [0u8; 16];
-                for i in 0..rem {
-                    pt[i] = inblock[i] ^ kb[i];
+                for (i, slot) in pt.iter_mut().enumerate().take(rem) {
+                    *slot = inblock[i] ^ kb[i];
                 }
-                for i in 0..rem {
-                    *dst.add(off + i) = pt[i];
+                for (i, &b) in pt.iter().enumerate().take(rem) {
+                    *dst.add(off + i) = b;
                 }
-                let pb = _mm_loadu_si128(pt.as_ptr() as *const __m128i);
+                let pb = _mm_loadu_si128(pt.as_ptr().cast::<__m128i>());
                 cbc = enc_block!(keys, _mm_xor_si128(cbc, pb));
             } else {
                 let mut ct = [0u8; 16];
-                for i in 0..rem {
-                    ct[i] = inblock[i] ^ kb[i];
+                for (i, slot) in ct.iter_mut().enumerate().take(rem) {
+                    *slot = inblock[i] ^ kb[i];
                 }
-                for i in 0..rem {
-                    *dst.add(off + i) = ct[i];
+                for (i, &b) in ct.iter().enumerate().take(rem) {
+                    *dst.add(off + i) = b;
                 }
-                let pb = _mm_loadu_si128(inblock.as_ptr() as *const __m128i);
+                let pb = _mm_loadu_si128(inblock.as_ptr().cast::<__m128i>());
                 cbc = enc_block!(keys, _mm_xor_si128(cbc, pb));
             }
         }
         let mut tag = [0u8; 16];
-        _mm_storeu_si128(tag.as_mut_ptr() as *mut __m128i, cbc);
+        _mm_storeu_si128(tag.as_mut_ptr().cast::<__m128i>(), cbc);
         let mut s0b = [0u8; 16];
-        _mm_storeu_si128(s0b.as_mut_ptr() as *mut __m128i, s0);
+        _mm_storeu_si128(s0b.as_mut_ptr().cast::<__m128i>(), s0);
         let mut mic = [0u8; 8];
         for i in 0..8 {
             mic[i] = tag[i] ^ s0b[i];
@@ -565,27 +554,23 @@ mod aesni {
             let mut a0 = [0u8; 16];
             a0[0] = 0x01;
             a0[1..14].copy_from_slice(nonce);
-            s0[j] = enc_block!(keys_j, _mm_loadu_si128(a0.as_ptr() as *const __m128i));
-            let mut c = enc_block!(keys_j, _mm_loadu_si128(b0.as_ptr() as *const __m128i));
+            s0[j] = enc_block!(keys_j, _mm_loadu_si128(a0.as_ptr().cast::<__m128i>()));
+            let mut c = enc_block!(keys_j, _mm_loadu_si128(b0.as_ptr().cast::<__m128i>()));
             let aad = aads[j];
             if aad.len() == 26 {
-                let b = _mm_loadu_si128(aad.as_ptr() as *const __m128i);
+                let b = _mm_loadu_si128(aad.as_ptr().cast::<__m128i>());
                 c = enc_block!(keys_j, _mm_xor_si128(c, b));
                 let mut blk = [0u8; 16];
-                for i in 0..10 {
-                    blk[i] = aad[16 + i];
-                }
-                let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                blk[..10].copy_from_slice(&aad[16..26]);
+                let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
                 c = enc_block!(keys_j, _mm_xor_si128(c, b));
             } else {
                 let mut aoff = 0usize;
                 while aoff < aad.len() {
                     let mut blk = [0u8; 16];
                     let n = (aad.len() - aoff).min(16);
-                    for i in 0..n {
-                        blk[i] = aad[aoff + i];
-                    }
-                    let b = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+                    blk[..n].copy_from_slice(&aad[aoff..aoff + n]);
+                    let b = _mm_loadu_si128(blk.as_ptr().cast::<__m128i>());
                     c = enc_block!(keys_j, _mm_xor_si128(c, b));
                     aoff += n;
                 }
@@ -595,7 +580,7 @@ mod aesni {
             ctr_block[0] = 0x01;
             ctr_block[1..14].copy_from_slice(nonce);
             ctr_block[15] = 1;
-            ctr[j] = _mm_loadu_si128(ctr_block.as_ptr() as *const __m128i);
+            ctr[j] = _mm_loadu_si128(ctr_block.as_ptr().cast::<__m128i>());
         }
         let mut off = 0usize;
         while off + 16 <= len {
@@ -603,10 +588,10 @@ mod aesni {
             {
                 let k = &keys[0].0;
                 let ks = enc_block!(k, ctr[0]);
-                let p = _mm_loadu_si128(bufs[0].as_ptr().add(off) as *const __m128i);
+                let p = _mm_loadu_si128(bufs[0].as_ptr().add(off).cast::<__m128i>());
                 p0 = p;
                 _mm_storeu_si128(
-                    bufs[0].as_mut_ptr().add(off) as *mut __m128i,
+                    bufs[0].as_mut_ptr().add(off).cast::<__m128i>(),
                     _mm_xor_si128(p, ks),
                 );
                 cbc[0] = enc_block!(k, _mm_xor_si128(cbc[0], p));
@@ -615,10 +600,10 @@ mod aesni {
             {
                 let k = &keys[1].0;
                 let ks = enc_block!(k, ctr[1]);
-                let p = _mm_loadu_si128(bufs[1].as_ptr().add(off) as *const __m128i);
+                let p = _mm_loadu_si128(bufs[1].as_ptr().add(off).cast::<__m128i>());
                 p1 = p;
                 _mm_storeu_si128(
-                    bufs[1].as_mut_ptr().add(off) as *mut __m128i,
+                    bufs[1].as_mut_ptr().add(off).cast::<__m128i>(),
                     _mm_xor_si128(p, ks),
                 );
                 cbc[1] = enc_block!(k, _mm_xor_si128(cbc[1], p));
@@ -627,10 +612,10 @@ mod aesni {
             {
                 let k = &keys[2].0;
                 let ks = enc_block!(k, ctr[2]);
-                let p = _mm_loadu_si128(bufs[2].as_ptr().add(off) as *const __m128i);
+                let p = _mm_loadu_si128(bufs[2].as_ptr().add(off).cast::<__m128i>());
                 p2 = p;
                 _mm_storeu_si128(
-                    bufs[2].as_mut_ptr().add(off) as *mut __m128i,
+                    bufs[2].as_mut_ptr().add(off).cast::<__m128i>(),
                     _mm_xor_si128(p, ks),
                 );
                 cbc[2] = enc_block!(k, _mm_xor_si128(cbc[2], p));
@@ -639,10 +624,10 @@ mod aesni {
             {
                 let k = &keys[3].0;
                 let ks = enc_block!(k, ctr[3]);
-                let p = _mm_loadu_si128(bufs[3].as_ptr().add(off) as *const __m128i);
+                let p = _mm_loadu_si128(bufs[3].as_ptr().add(off).cast::<__m128i>());
                 p3 = p;
                 _mm_storeu_si128(
-                    bufs[3].as_mut_ptr().add(off) as *mut __m128i,
+                    bufs[3].as_mut_ptr().add(off).cast::<__m128i>(),
                     _mm_xor_si128(p, ks),
                 );
                 cbc[3] = enc_block!(k, _mm_xor_si128(cbc[3], p));
@@ -654,9 +639,9 @@ mod aesni {
         let mut out = [[0u8; 8]; 4];
         for j in 0..4 {
             let mut tag = [0u8; 16];
-            _mm_storeu_si128(tag.as_mut_ptr() as *mut __m128i, cbc[j]);
+            _mm_storeu_si128(tag.as_mut_ptr().cast::<__m128i>(), cbc[j]);
             let mut s0b = [0u8; 16];
-            _mm_storeu_si128(s0b.as_mut_ptr() as *mut __m128i, s0[j]);
+            _mm_storeu_si128(s0b.as_mut_ptr().cast::<__m128i>(), s0[j]);
             for i in 0..8 {
                 out[j][i] = tag[i] ^ s0b[i];
             }
@@ -720,7 +705,7 @@ mod aesni {
         pub(super) h2p: [[u8; 32]; 4],
     }
 
-    /// Precompute POLYVAL powers H^1..H^16 from the AES-GCM H = E_K(0).
+    /// Precompute POLYVAL powers H^1..H^16 from the AES-GCM H = `E_K(0)`.
     #[target_feature(enable = "aes,pclmulqdq,ssse3")]
     pub(super) unsafe fn gcm_powers(key: &Key) -> GcmPowers {
         let h_ghash = aes_encrypt_block(key, [0u8; 16]);
@@ -733,7 +718,7 @@ mod aesni {
         let v_hi = v >> 127;
         let v = (v << 1) ^ v_hi ^ (v_hi << 127) ^ (v_hi << 126) ^ (v_hi << 121);
         let h_poly = v.to_le_bytes();
-        let h = _mm_loadu_si128(h_poly.as_ptr() as *const __m128i);
+        let h = _mm_loadu_si128(h_poly.as_ptr().cast::<__m128i>());
         let mut out = GcmPowers {
             h0: [[0u8; 16]; 16],
             h2: [[0u8; 16]; 16],
@@ -742,10 +727,10 @@ mod aesni {
         };
         let mut cur = h;
         for i in 0..16 {
-            _mm_storeu_si128(out.h0[i].as_mut_ptr() as *mut __m128i, cur);
+            _mm_storeu_si128(out.h0[i].as_mut_ptr().cast::<__m128i>(), cur);
             let cur1 = _mm_shuffle_epi32(cur, 0x0E);
             let cur2 = _mm_xor_si128(cur, cur1);
-            _mm_storeu_si128(out.h2[i].as_mut_ptr() as *mut __m128i, cur2);
+            _mm_storeu_si128(out.h2[i].as_mut_ptr().cast::<__m128i>(), cur2);
             cur = poly_mul(cur, h);
         }
         for p in 0..4 {
@@ -781,7 +766,7 @@ mod aesni {
         powers: &GcmPowers,
         rev: __m128i,
     ) -> __m128i {
-        let h = _mm_loadu_si128(powers.h0[0].as_ptr() as *const __m128i);
+        let h = _mm_loadu_si128(powers.h0[0].as_ptr().cast::<__m128i>());
         let mut i = 0usize;
         while i + 8 <= nblocks {
             let mut acc0 = _mm_setzero_si128();
@@ -789,7 +774,7 @@ mod aesni {
             let mut acc2 = _mm_setzero_si128();
             let b = blocks.add(i * 16);
             let x0 = _mm_shuffle_epi8(
-                _mm_loadu_si128(b as *const __m128i),
+                _mm_loadu_si128(b.cast::<__m128i>()),
                 rev,
             );
             ghash_acc_block!(
@@ -799,37 +784,37 @@ mod aesni {
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(16) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(16).cast::<__m128i>()), rev),
                 powers.h0[6], powers.h2[6]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(32) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(32).cast::<__m128i>()), rev),
                 powers.h0[5], powers.h2[5]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(48) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(48).cast::<__m128i>()), rev),
                 powers.h0[4], powers.h2[4]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(64) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(64).cast::<__m128i>()), rev),
                 powers.h0[3], powers.h2[3]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(80) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(80).cast::<__m128i>()), rev),
                 powers.h0[2], powers.h2[2]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(96) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(96).cast::<__m128i>()), rev),
                 powers.h0[1], powers.h2[1]
             );
             ghash_acc_block!(
                 acc0, acc1, acc2,
-                _mm_shuffle_epi8(_mm_loadu_si128(b.add(112) as *const __m128i), rev),
+                _mm_shuffle_epi8(_mm_loadu_si128(b.add(112).cast::<__m128i>()), rev),
                 powers.h0[0], powers.h2[0]
             );
             let t2 = _mm_xor_si128(acc2, _mm_xor_si128(acc0, acc1));
@@ -843,7 +828,7 @@ mod aesni {
         while i < nblocks {
             let n = (nblocks - i).min(8);
             if n == 1 {
-                let x = _mm_loadu_si128(blocks.add(i * 16) as *const __m128i);
+                let x = _mm_loadu_si128(blocks.add(i * 16).cast::<__m128i>());
                 let x = _mm_xor_si128(_mm_shuffle_epi8(x, rev), state);
                 state = poly_mul(x, h);
                 i += 1;
@@ -854,13 +839,13 @@ mod aesni {
             let mut acc2 = _mm_setzero_si128();
             for j in 0..n {
                 let x = _mm_shuffle_epi8(
-                    _mm_loadu_si128(blocks.add((i + j) * 16) as *const __m128i),
+                    _mm_loadu_si128(blocks.add((i + j) * 16).cast::<__m128i>()),
                     rev,
                 );
                 let x = if j == 0 { _mm_xor_si128(x, state) } else { x };
                 let p = n - 1 - j;
-                let h0 = _mm_loadu_si128(powers.h0[p].as_ptr() as *const __m128i);
-                let h2 = _mm_loadu_si128(powers.h2[p].as_ptr() as *const __m128i);
+                let h0 = _mm_loadu_si128(powers.h0[p].as_ptr().cast::<__m128i>());
+                let h2 = _mm_loadu_si128(powers.h2[p].as_ptr().cast::<__m128i>());
                 let x0 = x;
                 let x1 = _mm_shuffle_epi32(x, 0x0E);
                 let x2 = _mm_xor_si128(x0, x1);
@@ -892,9 +877,7 @@ mod aesni {
         if aad.len() <= 32 {
             if !aad.is_empty() {
                 let mut padded = [0u8; 32];
-                for k in 0..aad.len() {
-                    padded[k] = aad[k];
-                }
+                padded[..aad.len()].copy_from_slice(aad);
                 let blocks = if aad.len() > 16 { 2 } else { 1 };
                 state = ghash_update_blocks(state, padded.as_ptr(), blocks, powers, rev);
             }
@@ -966,7 +949,7 @@ mod aesni {
         lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
         state = ghash_update_blocks(state, lens.as_ptr(), 1, powers, rev);
         let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, state);
+        _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), state);
         out.reverse();
         out
     }
@@ -1106,13 +1089,13 @@ mod aesni {
             b6 = vaesenclast256(b6, k10);
             b7 = vaesenclast256(b7, k10);
             for j in 0..8 {
-                let p = _mm256_loadu_si256(src.add(off + j * 32) as *const __m256i);
+                let p = _mm256_loadu_si256(src.add(off + j * 32).cast::<__m256i>());
                 let b = match j {
                     0 => b0, 1 => b1, 2 => b2, 3 => b3,
                     4 => b4, 5 => b5, 6 => b6, _ => b7,
                 };
                 _mm256_storeu_si256(
-                    dst.add(off + j * 32) as *mut __m256i,
+                    dst.add(off + j * 32).cast::<__m256i>(),
                     _mm256_xor_si256(p, b),
                 );
             }
@@ -1148,14 +1131,14 @@ mod aesni {
             b1 = vaesenclast256(b1, k10);
             b2 = vaesenclast256(b2, k10);
             b3 = vaesenclast256(b3, k10);
-            let p0 = _mm256_loadu_si256(src.add(off) as *const __m256i);
-            let p1 = _mm256_loadu_si256(src.add(off + 32) as *const __m256i);
-            let p2 = _mm256_loadu_si256(src.add(off + 64) as *const __m256i);
-            let p3 = _mm256_loadu_si256(src.add(off + 96) as *const __m256i);
-            _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_xor_si256(p0, b0));
-            _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, _mm256_xor_si256(p1, b1));
-            _mm256_storeu_si256(dst.add(off + 64) as *mut __m256i, _mm256_xor_si256(p2, b2));
-            _mm256_storeu_si256(dst.add(off + 96) as *mut __m256i, _mm256_xor_si256(p3, b3));
+            let p0 = _mm256_loadu_si256(src.add(off).cast::<__m256i>());
+            let p1 = _mm256_loadu_si256(src.add(off + 32).cast::<__m256i>());
+            let p2 = _mm256_loadu_si256(src.add(off + 64).cast::<__m256i>());
+            let p3 = _mm256_loadu_si256(src.add(off + 96).cast::<__m256i>());
+            _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), _mm256_xor_si256(p0, b0));
+            _mm256_storeu_si256(dst.add(off + 32).cast::<__m256i>(), _mm256_xor_si256(p1, b1));
+            _mm256_storeu_si256(dst.add(off + 64).cast::<__m256i>(), _mm256_xor_si256(p2, b2));
+            _mm256_storeu_si256(dst.add(off + 96).cast::<__m256i>(), _mm256_xor_si256(p3, b3));
             ctr = ctr.wrapping_add(8);
             off += 128;
         }
@@ -1165,8 +1148,7 @@ mod aesni {
             let mut b1 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(1).swap_bytes() as i32, n2, n1, n0), k0);
             let mut b2 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(2).swap_bytes() as i32, n2, n1, n0), k0);
             let mut b3 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(3).swap_bytes() as i32, n2, n1, n0), k0);
-            for r in 1..10 {
-                let k = keys[r];
+            for &k in keys.iter().take(10).skip(1) {
                 b0 = _mm_aesenc_si128(b0, k);
                 b1 = _mm_aesenc_si128(b1, k);
                 b2 = _mm_aesenc_si128(b2, k);
@@ -1177,22 +1159,22 @@ mod aesni {
             b1 = _mm_aesenclast_si128(b1, k10);
             b2 = _mm_aesenclast_si128(b2, k10);
             b3 = _mm_aesenclast_si128(b3, k10);
-            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
-            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
-            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
-            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
-            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
-            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
-            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
-            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
+            let p0 = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+            let p1 = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+            let p2 = _mm_loadu_si128(src.add(off + 32).cast::<__m128i>());
+            let p3 = _mm_loadu_si128(src.add(off + 48).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32).cast::<__m128i>(), _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48).cast::<__m128i>(), _mm_xor_si128(p3, b3));
             ctr = ctr.wrapping_add(4);
             off += 64;
         }
         while off + 16 <= len {
             let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
             let x = enc_block!(keys, b);
-            let p = _mm_loadu_si128(src.add(off) as *const __m128i);
-            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, x));
+            let p = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p, x));
             ctr = ctr.wrapping_add(1);
             off += 16;
         }
@@ -1201,9 +1183,9 @@ mod aesni {
             let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
             let x = enc_block!(keys, b);
             let mut kb = [0u8; 16];
-            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, x);
-            for i in 0..n {
-                *dst.add(off + i) = *src.add(off + i) ^ kb[i];
+            _mm_storeu_si128(kb.as_mut_ptr().cast::<__m128i>(), x);
+            for (i, &k) in kb.iter().enumerate().take(n) {
+                *dst.add(off + i) = *src.add(off + i) ^ k;
             }
         }
     }
@@ -1217,7 +1199,7 @@ mod aesni {
         src: *const u8,
         dst: *mut u8,
     ) {
-        gcm_ctr_xor_vaes_from(key, nonce, 2, len, src, dst)
+        gcm_ctr_xor_vaes_from(key, nonce, 2, len, src, dst);
     }
 
 
@@ -1238,7 +1220,7 @@ mod aesni {
             let lo_idx = nblocks - 2 * p - 1; // exponent H^(n-2p) -> index -1
             let hi_idx = nblocks - 2 * p - 2; // exponent H^(n-2p-1)
             let mut x = _mm256_shuffle_epi8(
-                _mm256_loadu_si256(blocks.add(p * 32) as *const __m256i),
+                _mm256_loadu_si256(blocks.add(p * 32).cast::<__m256i>()),
                 rev,
             );
             if p == 0 {
@@ -1248,12 +1230,12 @@ mod aesni {
                 );
             }
             let h0 = _mm256_set_m128i(
-                _mm_loadu_si128(powers.h0[hi_idx].as_ptr() as *const __m128i),
-                _mm_loadu_si128(powers.h0[lo_idx].as_ptr() as *const __m128i),
+                _mm_loadu_si128(powers.h0[hi_idx].as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(powers.h0[lo_idx].as_ptr().cast::<__m128i>()),
             );
             let h2 = _mm256_set_m128i(
-                _mm_loadu_si128(powers.h2[hi_idx].as_ptr() as *const __m128i),
-                _mm_loadu_si128(powers.h2[lo_idx].as_ptr() as *const __m128i),
+                _mm_loadu_si128(powers.h2[hi_idx].as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(powers.h2[lo_idx].as_ptr().cast::<__m128i>()),
             );
             let x1 = _mm256_shuffle_epi32(x, 0x0E);
             let x2 = _mm256_xor_si256(x, x1);
@@ -1274,10 +1256,10 @@ mod aesni {
         }
         if nblocks % 2 == 1 {
             let x = _mm_shuffle_epi8(
-                _mm_loadu_si128(blocks.add((nblocks - 1) * 16) as *const __m128i),
+                _mm_loadu_si128(blocks.add((nblocks - 1) * 16).cast::<__m128i>()),
                 _mm256_castsi256_si128(rev),
             );
-            let h = _mm_loadu_si128(powers.h0[0].as_ptr() as *const __m128i);
+            let h = _mm_loadu_si128(powers.h0[0].as_ptr().cast::<__m128i>());
             if pairs == 0 {
                 state = poly_mul(_mm_xor_si128(x, state), h);
             } else {
@@ -1305,9 +1287,7 @@ mod aesni {
             // AAD is 24/26 bytes: zero-pad it to 32 and process as one pair.
             if di == 0 && data.len() <= 32 {
                 let mut padded = [0u8; 32];
-                for k in 0..data.len() {
-                    padded[k] = data[k];
-                }
+                padded[..data.len()].copy_from_slice(data);
                 let blocks = if data.len() > 16 { 2 } else if data.is_empty() { 0 } else { 1 };
                 if blocks > 0 {
                     state = ghash_tail_vpclmul(state, padded.as_ptr(), blocks, powers, rev);
@@ -1395,7 +1375,7 @@ mod aesni {
         lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
         state = ghash_update_blocks(state, lens.as_ptr(), 1, powers, rev128);
         let mut out = [0u8; 16];
-        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, state);
+        _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), state);
         out.reverse();
         out
     }
@@ -1481,22 +1461,22 @@ mod aesni {
             b5 = _mm_aesenclast_si128(b5, k10);
             b6 = _mm_aesenclast_si128(b6, k10);
             b7 = _mm_aesenclast_si128(b7, k10);
-            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
-            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
-            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
-            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
-            let p4 = _mm_loadu_si128(src.add(off + 64) as *const __m128i);
-            let p5 = _mm_loadu_si128(src.add(off + 80) as *const __m128i);
-            let p6 = _mm_loadu_si128(src.add(off + 96) as *const __m128i);
-            let p7 = _mm_loadu_si128(src.add(112 + off) as *const __m128i);
-            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
-            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
-            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
-            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
-            _mm_storeu_si128(dst.add(off + 64) as *mut __m128i, _mm_xor_si128(p4, b4));
-            _mm_storeu_si128(dst.add(off + 80) as *mut __m128i, _mm_xor_si128(p5, b5));
-            _mm_storeu_si128(dst.add(off + 96) as *mut __m128i, _mm_xor_si128(p6, b6));
-            _mm_storeu_si128(dst.add(off + 112) as *mut __m128i, _mm_xor_si128(p7, b7));
+            let p0 = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+            let p1 = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+            let p2 = _mm_loadu_si128(src.add(off + 32).cast::<__m128i>());
+            let p3 = _mm_loadu_si128(src.add(off + 48).cast::<__m128i>());
+            let p4 = _mm_loadu_si128(src.add(off + 64).cast::<__m128i>());
+            let p5 = _mm_loadu_si128(src.add(off + 80).cast::<__m128i>());
+            let p6 = _mm_loadu_si128(src.add(off + 96).cast::<__m128i>());
+            let p7 = _mm_loadu_si128(src.add(112 + off).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32).cast::<__m128i>(), _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48).cast::<__m128i>(), _mm_xor_si128(p3, b3));
+            _mm_storeu_si128(dst.add(off + 64).cast::<__m128i>(), _mm_xor_si128(p4, b4));
+            _mm_storeu_si128(dst.add(off + 80).cast::<__m128i>(), _mm_xor_si128(p5, b5));
+            _mm_storeu_si128(dst.add(off + 96).cast::<__m128i>(), _mm_xor_si128(p6, b6));
+            _mm_storeu_si128(dst.add(off + 112).cast::<__m128i>(), _mm_xor_si128(p7, b7));
             ctr = ctr.wrapping_add(8);
             off += 128;
         }
@@ -1506,8 +1486,7 @@ mod aesni {
             let mut b1 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(1).swap_bytes() as i32, n2, n1, n0), k0);
             let mut b2 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(2).swap_bytes() as i32, n2, n1, n0), k0);
             let mut b3 = _mm_xor_si128(_mm_set_epi32(ctr.wrapping_add(3).swap_bytes() as i32, n2, n1, n0), k0);
-            for r in 1..10 {
-                let k = keys[r];
+            for &k in keys.iter().take(10).skip(1) {
                 b0 = _mm_aesenc_si128(b0, k);
                 b1 = _mm_aesenc_si128(b1, k);
                 b2 = _mm_aesenc_si128(b2, k);
@@ -1518,22 +1497,22 @@ mod aesni {
             b1 = _mm_aesenclast_si128(b1, k10);
             b2 = _mm_aesenclast_si128(b2, k10);
             b3 = _mm_aesenclast_si128(b3, k10);
-            let p0 = _mm_loadu_si128(src.add(off) as *const __m128i);
-            let p1 = _mm_loadu_si128(src.add(off + 16) as *const __m128i);
-            let p2 = _mm_loadu_si128(src.add(off + 32) as *const __m128i);
-            let p3 = _mm_loadu_si128(src.add(off + 48) as *const __m128i);
-            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p0, b0));
-            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, _mm_xor_si128(p1, b1));
-            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, _mm_xor_si128(p2, b2));
-            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, _mm_xor_si128(p3, b3));
+            let p0 = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+            let p1 = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+            let p2 = _mm_loadu_si128(src.add(off + 32).cast::<__m128i>());
+            let p3 = _mm_loadu_si128(src.add(off + 48).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p0, b0));
+            _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), _mm_xor_si128(p1, b1));
+            _mm_storeu_si128(dst.add(off + 32).cast::<__m128i>(), _mm_xor_si128(p2, b2));
+            _mm_storeu_si128(dst.add(off + 48).cast::<__m128i>(), _mm_xor_si128(p3, b3));
             ctr = ctr.wrapping_add(4);
             off += 64;
         }
         while off + 16 <= len {
             let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
             let x = enc_block!(keys, b);
-            let p = _mm_loadu_si128(src.add(off) as *const __m128i);
-            _mm_storeu_si128(dst.add(off) as *mut __m128i, _mm_xor_si128(p, x));
+            let p = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), _mm_xor_si128(p, x));
             ctr = ctr.wrapping_add(1);
             off += 16;
         }
@@ -1542,9 +1521,9 @@ mod aesni {
             let b = _mm_set_epi32(ctr.swap_bytes() as i32, n2, n1, n0);
             let x = enc_block!(keys, b);
             let mut kb = [0u8; 16];
-            _mm_storeu_si128(kb.as_mut_ptr() as *mut __m128i, x);
-            for i in 0..n {
-                *dst.add(off + i) = *src.add(off + i) ^ kb[i];
+            _mm_storeu_si128(kb.as_mut_ptr().cast::<__m128i>(), x);
+            for (i, &k) in kb.iter().enumerate().take(n) {
+                *dst.add(off + i) = *src.add(off + i) ^ k;
             }
         }
     }
@@ -1558,7 +1537,7 @@ mod aesni {
         src: *const u8,
         dst: *mut u8,
     ) {
-        gcm_ctr_xor_raw_from(key, nonce, 2, len, src, dst)
+        gcm_ctr_xor_raw_from(key, nonce, 2, len, src, dst);
     }
 
 
@@ -1657,9 +1636,7 @@ mod aesni {
         if !aad.is_empty() {
             let mut padded = [0u8; 32];
             let n = aad.len().min(32);
-            for i in 0..n {
-                padded[i] = aad[i];
-            }
+            padded[..n].copy_from_slice(&aad[..n]);
             let blocks = if aad.len() > 16 { 2 } else { 1 };
             state = ghash_tail_vpclmul(state, padded.as_ptr(), blocks, powers, rev);
         }
@@ -1695,14 +1672,14 @@ mod aesni {
             b1 = vaesenclast256(b1, k10);
             b2 = vaesenclast256(b2, k10);
             b3 = vaesenclast256(b3, k10);
-            let p0 = _mm256_loadu_si256(src.add(off) as *const __m256i);
-            let p1 = _mm256_loadu_si256(src.add(off + 32) as *const __m256i);
-            let p2 = _mm256_loadu_si256(src.add(off + 64) as *const __m256i);
-            let p3 = _mm256_loadu_si256(src.add(off + 96) as *const __m256i);
-            _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_xor_si256(p0, b0));
-            _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, _mm256_xor_si256(p1, b1));
-            _mm256_storeu_si256(dst.add(off + 64) as *mut __m256i, _mm256_xor_si256(p2, b2));
-            _mm256_storeu_si256(dst.add(off + 96) as *mut __m256i, _mm256_xor_si256(p3, b3));
+            let p0 = _mm256_loadu_si256(src.add(off).cast::<__m256i>());
+            let p1 = _mm256_loadu_si256(src.add(off + 32).cast::<__m256i>());
+            let p2 = _mm256_loadu_si256(src.add(off + 64).cast::<__m256i>());
+            let p3 = _mm256_loadu_si256(src.add(off + 96).cast::<__m256i>());
+            _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), _mm256_xor_si256(p0, b0));
+            _mm256_storeu_si256(dst.add(off + 32).cast::<__m256i>(), _mm256_xor_si256(p1, b1));
+            _mm256_storeu_si256(dst.add(off + 64).cast::<__m256i>(), _mm256_xor_si256(p2, b2));
+            _mm256_storeu_si256(dst.add(off + 96).cast::<__m256i>(), _mm256_xor_si256(p3, b3));
             ctr = ctr.wrapping_add(8);
             off += 128;
         }
@@ -1721,8 +1698,8 @@ mod aesni {
                 }
                 if rb > 0 {
                     let mut tail = [0u8; 16];
-                    for i in 0..rb {
-                        tail[i] = *src.add(off + full * 16 + i);
+                    for (i, slot) in tail.iter_mut().enumerate().take(rb) {
+                        *slot = *src.add(off + full * 16 + i);
                     }
                     state = ghash_update_blocks(state, tail.as_ptr(), 1, powers, rev128);
                 }
@@ -1736,8 +1713,8 @@ mod aesni {
                 }
                 if rb > 0 {
                     let mut tail = [0u8; 16];
-                    for i in 0..rb {
-                        tail[i] = *dst.add(off + full * 16 + i);
+                    for (i, slot) in tail.iter_mut().enumerate().take(rb) {
+                        *slot = *dst.add(off + full * 16 + i);
                     }
                     state = ghash_update_blocks(state, tail.as_ptr(), 1, powers, rev128);
                 }
@@ -1752,11 +1729,11 @@ mod aesni {
         j0[12..16].copy_from_slice(&1u32.to_be_bytes());
         let s_tag = aes_encrypt_block(key, j0);
         let mut gh = [0u8; 16];
-        _mm_storeu_si128(gh.as_mut_ptr() as *mut __m128i, state);
+        _mm_storeu_si128(gh.as_mut_ptr().cast::<__m128i>(), state);
         gh.reverse();
         let mut tag = [0u8; 16];
-        for i in 0..16 {
-            tag[i] = gh[i] ^ s_tag[i];
+        for (slot, (&g, &s)) in tag.iter_mut().zip(gh.iter().zip(s_tag.iter())) {
+            *slot = g ^ s;
         }
         tag
     }
@@ -1777,9 +1754,11 @@ fn key_slot(tk: &[u8; 16]) -> usize {
 }
 
 #[cfg(target_arch = "x86_64")]
+type AesKeyCacheEntry = Option<([u8; 16], aesni::Key)>;
+
 thread_local! {
-    static AES_KEY_CACHE: RefCell<[Option<([u8; 16], aesni::Key)>; 16]> =
-        RefCell::new([None; 16]);
+    static AES_KEY_CACHE: RefCell<[AesKeyCacheEntry; 16]> =
+        const { RefCell::new([None; 16]) };
 }
 
 /// Return a cached AES-NI key schedule for TK. Frames from the same client
@@ -1807,9 +1786,11 @@ struct GcmCtx {
 }
 
 #[cfg(target_arch = "x86_64")]
+type GcmCtxCacheEntry = Option<([u8; 16], GcmCtx)>;
+
 thread_local! {
-    static GCM_CTX_CACHE: RefCell<[Option<([u8; 16], GcmCtx)>; 16]> =
-        RefCell::new([None; 16]);
+    static GCM_CTX_CACHE: RefCell<[GcmCtxCacheEntry; 16]> =
+        const { RefCell::new([None; 16]) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2030,7 +2011,7 @@ fn ccmp_encrypt_crypto_generic(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn ccmp_encrypt_fc(
+#[must_use] pub fn ccmp_encrypt_fc(
     tk: &[u8; 16],
     fc: u16,
     pn: u64,
@@ -2055,7 +2036,7 @@ pub fn ccmp_encrypt_fc(
 
 /// Downlink CCMP encrypt (AP → client: From DS=1, Protected).
 #[allow(clippy::too_many_arguments)]
-pub fn ccmp_encrypt(
+#[must_use] pub fn ccmp_encrypt(
     tk: &[u8; 16],
     pn: u64,
     a2: &[u8; 6],
@@ -2068,7 +2049,7 @@ pub fn ccmp_encrypt(
     ccmp_encrypt_fc(tk, 0x4288, pn, a2, qos_tid, a1, a3, sc, plaintext)
 }
 
-/// Decrypt a protected 802.11 QoS data frame (3-address, CCMP-128).
+/// Decrypt a protected 802.11 `QoS` data frame (3-address, CCMP-128).
 /// Returns the decrypted LLC/SNAP payload if the MIC verifies.
 pub fn ccmp_decrypt(tk: &[u8; 16], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
     ccmp_decrypt_pn(tk, frame).map(|(pt, _pn)| pt)
@@ -2121,12 +2102,12 @@ fn parse_ccmp_frame(frame: &[u8]) -> Result<CcmpFrame<'_>, &'static str> {
     let pn3 = ccmp[5];
     let pn4 = ccmp[6];
     let pn5 = ccmp[7];
-    let pn: u64 = ((pn5 as u64) << 40)
-        | ((pn4 as u64) << 32)
-        | ((pn3 as u64) << 24)
-        | ((pn2 as u64) << 16)
-        | ((pn1 as u64) << 8)
-        | (pn0 as u64);
+    let pn: u64 = (u64::from(pn5) << 40)
+        | (u64::from(pn4) << 32)
+        | (u64::from(pn3) << 24)
+        | (u64::from(pn2) << 16)
+        | (u64::from(pn1) << 8)
+        | u64::from(pn0);
 
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
     let mut nonce = [0u8; 13];
@@ -2289,8 +2270,8 @@ pub fn ccmp_decrypt_pn_into(
     Ok(p.pn)
 }
 
-/// Build a complete encrypted QoS data frame (downlink AP → client).
-pub fn build_downlink_frame(
+/// Build a complete encrypted `QoS` data frame (downlink AP → client).
+#[must_use] pub fn build_downlink_frame(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2302,9 +2283,9 @@ pub fn build_downlink_frame(
     build_downlink_frame_qos(tk, pn, bssid, sta, src, dst, 0, 0, payload)
 }
 
-/// Build an unprotected downlink QoS data frame for an open BSS. Same
+/// Build an unprotected downlink `QoS` data frame for an open BSS. Same
 /// header layout as the protected builder, without a CCMP/GCMP header/MIC.
-pub fn build_downlink_frame_open_qos(
+#[must_use] pub fn build_downlink_frame_open_qos(
     bssid: &[u8; 6],
     sta: &[u8; 6],
     src: &[u8; 6],
@@ -2353,10 +2334,10 @@ pub fn write_downlink_frame_open_qos_into(
 }
 
 /// Like [`build_downlink_frame`], with an explicit sequence-control field
-/// and QoS TID. The controller owns both the PN and the sequence number for
+/// and `QoS` TID. The controller owns both the PN and the sequence number for
 /// split-MAC downlink frames so the CCMP AAD matches what the client sees.
 #[allow(clippy::too_many_arguments)]
-pub fn build_downlink_frame_qos(
+#[must_use] pub fn build_downlink_frame_qos(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2417,10 +2398,10 @@ pub fn write_downlink_frame_qos_into(
         out.set_len(start + total);
     }
 }
-/// Build a downlink QoS frame carrying an A-MSDU (QoS Control A-MSDU Present
+/// Build a downlink `QoS` frame carrying an A-MSDU (`QoS` Control A-MSDU Present
 /// bit set). `amsdu_plaintext` is the concatenated A-MSDU subframe stream.
 #[allow(clippy::too_many_arguments)]
-pub fn build_downlink_frame_amsdu_qos(
+#[must_use] pub fn build_downlink_frame_amsdu_qos(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2437,7 +2418,7 @@ pub fn build_downlink_frame_amsdu_qos(
     hdr[10..16].copy_from_slice(bssid);
     hdr[16..22].copy_from_slice(src);
     hdr[22..24].copy_from_slice(&sc.to_le_bytes());
-    let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
+    let qos_ctl: u16 = u16::from(tid & 0x0f) | 0x0080;
     hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
     let be = pn.to_be_bytes();
     hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
@@ -2478,10 +2459,10 @@ pub fn build_downlink_frame_amsdu_eths_qos(
             return Err("subframe too long".into());
         }
         let raw = 14 + sub_len;
-        plain_len += if idx + 1 != eths.len() {
-            (raw + 3) & !3
-        } else {
+        plain_len += if idx + 1 == eths.len() {
             raw
+        } else {
+            (raw + 3) & !3
         };
     }
     let tag_len = if suite == "gcmp" { 16 } else { 8 };
@@ -2492,7 +2473,7 @@ pub fn build_downlink_frame_amsdu_eths_qos(
     hdr[10..16].copy_from_slice(bssid);
     hdr[16..22].copy_from_slice(src);
     hdr[22..24].copy_from_slice(&sc.to_le_bytes());
-    let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
+    let qos_ctl: u16 = u16::from(tid & 0x0f) | 0x0080;
     hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
     let be = pn.to_be_bytes();
     hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
@@ -2831,12 +2812,12 @@ fn parse_gcmp_frame(frame: &[u8]) -> Result<GcmpFrame<'_>, &'static str> {
     let pn3 = gcmp[5];
     let pn4 = gcmp[6];
     let pn5 = gcmp[7];
-    let pn: u64 = ((pn5 as u64) << 40)
-        | ((pn4 as u64) << 32)
-        | ((pn3 as u64) << 24)
-        | ((pn2 as u64) << 16)
-        | ((pn1 as u64) << 8)
-        | (pn0 as u64);
+    let pn: u64 = (u64::from(pn5) << 40)
+        | (u64::from(pn4) << 32)
+        | (u64::from(pn3) << 24)
+        | (u64::from(pn2) << 16)
+        | (u64::from(pn1) << 8)
+        | u64::from(pn0);
     let tid = if qos { (qos_ctl & 0x0f) as u8 } else { 0 };
     let nonce = gcmp_nonce(&a2, pn);
     let aad_full = gcmp_aad_encrypt(fc, &a2, tid, &a1, &a3, sc);
@@ -2878,7 +2859,7 @@ fn gcmp_encrypt_in_place(
 
 /// GCMP header: PN (6) + key id byte; MIC 16 bytes appended after the payload.
 #[allow(clippy::too_many_arguments)]
-pub fn gcmp_encrypt(
+#[must_use] pub fn gcmp_encrypt(
     tk: &[u8; 16],
     pn: u64,
     a2: &[u8; 6],
@@ -2900,9 +2881,9 @@ pub fn gcmp_encrypt(
     out
 }
 
-/// Build a GCMP-encrypted QoS data frame (downlink AP → client).
+/// Build a GCMP-encrypted `QoS` data frame (downlink AP → client).
 #[allow(clippy::too_many_arguments)]
-pub fn build_downlink_frame_gcmp(
+#[must_use] pub fn build_downlink_frame_gcmp(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2914,9 +2895,9 @@ pub fn build_downlink_frame_gcmp(
     build_downlink_frame_gcmp_qos(tk, pn, bssid, sta, src, dst, 0, 0, payload)
 }
 
-/// GCMP downlink frame with explicit sequence-control field and QoS TID.
+/// GCMP downlink frame with explicit sequence-control field and `QoS` TID.
 #[allow(clippy::too_many_arguments)]
-pub fn build_downlink_frame_gcmp_qos(
+#[must_use] pub fn build_downlink_frame_gcmp_qos(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2977,9 +2958,9 @@ pub fn write_downlink_frame_gcmp_qos_into(
         out.set_len(start + total);
     }
 }
-/// Build a downlink QoS GCMP frame carrying an A-MSDU.
+/// Build a downlink `QoS` GCMP frame carrying an A-MSDU.
 #[allow(clippy::too_many_arguments)]
-pub fn build_downlink_frame_gcmp_amsdu_qos(
+#[must_use] pub fn build_downlink_frame_gcmp_amsdu_qos(
     tk: &[u8; 16],
     pn: u64,
     bssid: &[u8; 6],
@@ -2996,7 +2977,7 @@ pub fn build_downlink_frame_gcmp_amsdu_qos(
     hdr[10..16].copy_from_slice(bssid);
     hdr[16..22].copy_from_slice(src);
     hdr[22..24].copy_from_slice(&sc.to_le_bytes());
-    let qos_ctl: u16 = ((tid & 0x0f) as u16) | 0x0080;
+    let qos_ctl: u16 = u16::from(tid & 0x0f) | 0x0080;
     hdr[24..26].copy_from_slice(&qos_ctl.to_le_bytes());
     let be = pn.to_be_bytes();
     hdr[26..34].copy_from_slice(&[be[7], be[6], 0, 0x20, be[5], be[4], be[3], be[2]]);
@@ -3025,8 +3006,8 @@ pub(crate) fn bench_ccmp_batch4(
             aesni::ccmp_encrypt_batch4_in_place(&keys, &nonces, &aads, bufs)
         });
     }
-    for j in 0..4 {
-        let mic = ccmp_encrypt_in_place(tk, nonce, aad, bufs[j]);
+    for buf in bufs.iter_mut() {
+        let mic = ccmp_encrypt_in_place(tk, nonce, aad, buf);
         // Caller benchmark uses x86; fallback just fills mic below.
         let _ = mic;
     }
@@ -3065,7 +3046,7 @@ pub(crate) fn bench_gcm_ghash(tk: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] 
 /// Store the derived TK in live state so the peer controller and future
 /// consumers (XDP key manager, test injection CLI) can find it.
 /// AES Key Wrap (RFC 3394) with a 128-bit KEK. This is exactly what
-/// wpa_supplicant's `wpa_supplicant_decrypt_key_data` expects on the wire for
+/// `wpa_supplicant`'s `wpa_supplicant_decrypt_key_data` expects on the wire for
 /// descriptor version >= 2: the *entire* Key Data blob (all KDEs) is wrapped,
 /// not just the GTK inside the KDE.
 pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -3076,7 +3057,7 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String>
     let n = plaintext.len() / 8;
     let cipher = aes::Aes128::new_from_slice(kek).map_err(|e| e.to_string())?;
     // A || R[1..=n]; R blocks big-endian.
-    let mut a: u64 = 0xa6a6a6a6a6a6a6a6;
+    let mut a: u64 = 0xa6a6_a6a6_a6a6_a6a6;
     let mut r: Vec<u64> = plaintext
         .chunks_exact(8)
         .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
@@ -3084,13 +3065,13 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String>
     let mut block = [0u8; 16];
     let mut t: u64 = 1;
     for _ in 0..6 {
-        for i in 0..n {
+        for slot in r.iter_mut().take(n) {
             block[..8].copy_from_slice(&a.to_be_bytes());
-            block[8..].copy_from_slice(&r[i].to_be_bytes());
+            block[8..].copy_from_slice(&slot.to_be_bytes());
             cipher
                 .encrypt_block(cipher::generic_array::GenericArray::from_mut_slice(&mut block));
             a = u64::from_be_bytes(block[..8].try_into().unwrap()) ^ t;
-            r[i] = u64::from_be_bytes(block[8..].try_into().unwrap());
+            *slot = u64::from_be_bytes(block[8..].try_into().unwrap());
             t += 1;
         }
     }
@@ -3102,7 +3083,7 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String>
 }
 
 /// Inverse of [`aes_key_wrap`] (RFC 3394 unwrap, integrity-checked by the
-/// final A == 0xa6a6a6a6a6a6a6a6 test).
+/// final A == `0xa6a6_a6a6_a6a6_a6a6` test).
 pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String> {
     use cipher::{BlockDecrypt, KeyInit};
     if wrapped.len() < 16 || (wrapped.len() - 8) % 8 != 0 {
@@ -3128,7 +3109,7 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
             r[i - 1] = u64::from_be_bytes(block[8..].try_into().unwrap());
         }
     }
-    if a != 0xa6a6a6a6a6a6a6a6 {
+    if a != 0xa6a6_a6a6_a6a6_a6a6 {
         return Err("key unwrap integrity check failed".into());
     }
     Ok(r.iter().flat_map(|v| v.to_be_bytes()).collect())
@@ -3136,8 +3117,8 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Result<Vec<u8>, String>
 
 /// Generate a fresh 128-bit GTK (CCMP-128). In controller-keyed mode the
 /// controller is the group key holder: it generates, rotates on client-leave,
-/// and delivers it KEK-wrapped in M3 exactly like wpa_auth would.
-pub fn generate_gtk() -> [u8; 16] {
+/// and delivers it KEK-wrapped in M3 exactly like `wpa_auth` would.
+#[must_use] pub fn generate_gtk() -> [u8; 16] {
     use ring::rand::SecureRandom;
     let mut g = [0u8; 16];
     ring::rand::SystemRandom::new()
@@ -3149,7 +3130,7 @@ pub fn generate_gtk() -> [u8; 16] {
 /// GTK KDE per 802.11-2020 / hostapd `wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY,
 /// hdr, 2, gtk, gtk_len)` with `hdr = {GN & 0x03, 0}`. The 8-octet RSC lives
 /// in the EAPOL-Key Key RSC field, not in the KDE.
-pub fn gtk_kde(gtk: &[u8], key_index: u8, tx: bool) -> Vec<u8> {
+#[must_use] pub fn gtk_kde(gtk: &[u8], key_index: u8, tx: bool) -> Vec<u8> {
     let mut out = vec![0xddu8, (4 + 2 + gtk.len()) as u8];
     out.extend_from_slice(&[0x00, 0x0f, 0xac, 0x01]);
     // 802.11 GTK KDE header: KeyID bits 0-1, Tx bit 2, reserved bits 3-7.
@@ -3162,7 +3143,7 @@ pub fn gtk_kde(gtk: &[u8], key_index: u8, tx: bool) -> Vec<u8> {
 /// Parse a GTK KDE from a Key Data plaintext blob (one or more TLVs, e.g.
 /// RSN IE first, then KDEs): selector `00:0f:ac:01`, then the `GN|tx` octet,
 /// a reserved octet, and the GTK.
-pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
+#[must_use] pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
     let mut pos = 0usize;
     while pos + 2 <= kde.len() {
         let id = kde[pos];
@@ -3184,12 +3165,12 @@ pub fn parse_gtk_kde(kde: &[u8]) -> Option<(Vec<u8>, u8)> {
 }
 
 /// RSN IE hostapd advertises for a controller-keyed BSS profile. M3 Key
-/// Data must carry this exact IE (wpa_supplicant compares it byte-for-byte
-/// with the beacon's RSN IE, except for the FT PMKR1Name insertion). When
+/// Data must carry this exact IE (`wpa_supplicant` compares it byte-for-byte
+/// with the beacon's RSN IE, except for the FT `PMKR1Name` insertion). When
 /// `ft` is set the AP advertises both the profile's base AKM and the paired
-/// FT AKM, in the same order OpenWrt's hostapd config generator emits them.
-pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8> {
-    use crate::ft_keys::*;
+/// FT AKM, in the same order `OpenWrt`'s hostapd config generator emits them.
+#[must_use] pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8> {
+    use crate::ft_keys::{AKM_8021X, AKM_8021X_SHA256, AKM_FT_8021X, AKM_FT_PSK, AKM_FT_SAE, AKM_PSK, AKM_PSK_SHA256, AKM_SAE, base_akm_selector, ft_akm_selector};
     if crate::encryption::is_open(enc) {
         return Vec::new();
     }
@@ -3249,14 +3230,14 @@ pub fn keyed_rsn_ie_for(enc: &str, ft: bool, pmkid: Option<&[u8; 16]>) -> Vec<u8
     ie
 }
 
-pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
+#[must_use] pub fn keyed_rsn_ie(enc: &str) -> Vec<u8> {
     keyed_rsn_ie_for(enc, false, None)
 }
 
 /// RSN IE for controller-keyed M3. The FT AKM is present in the beacon
 /// whenever the profile enables FT, even if this association did not use FT;
-/// wpa_supplicant compares M3's RSN IE byte-for-byte against the beacon's
-/// (only adding PMKR1Name when the association is FT).
+/// `wpa_supplicant` compares M3's RSN IE byte-for-byte against the beacon's
+/// (only adding `PMKR1Name` when the association is FT).
 fn keyed_m3_rsn_ie(enc: &str, profile_ft: bool, pmkr1_name: Option<&[u8; 16]>) -> Vec<u8> {
     keyed_rsn_ie_for(enc, profile_ft || pmkr1_name.is_some(), pmkr1_name)
 }
@@ -3265,7 +3246,7 @@ fn keyed_m3_rsn_ie(enc: &str, profile_ft: bool, pmkr1_name: Option<&[u8; 16]>) -
 /// `00:0f:ac:09`, body = keyID (2, little-endian) + IPN (6) + IGTK.
 /// Required in M3 whenever PMF is negotiated, or clients with
 /// `ieee80211w=2` fail the handshake.
-pub fn igtk_kde(igtk: &[u8], key_id: u16, ipn: &[u8; 6]) -> Vec<u8> {
+#[must_use] pub fn igtk_kde(igtk: &[u8], key_id: u16, ipn: &[u8; 6]) -> Vec<u8> {
     let mut out = vec![0xddu8, (4 + 8 + igtk.len()) as u8];
     out.extend_from_slice(&[0x00, 0x0f, 0xac, 0x09]);
     out.extend_from_slice(&key_id.to_le_bytes());
@@ -3275,7 +3256,7 @@ pub fn igtk_kde(igtk: &[u8], key_id: u16, ipn: &[u8; 6]) -> Vec<u8> {
 }
 
 /// Generate a fresh 128-bit IGTK (BIP-CMAC-128) and its IPN.
-pub fn generate_igtk() -> ([u8; 16], [u8; 6]) {
+#[must_use] pub fn generate_igtk() -> ([u8; 16], [u8; 6]) {
     let igtk = generate_gtk();
     (igtk, [0u8; 6])
 }
@@ -3333,8 +3314,8 @@ pub(crate) fn build_eapol_key(
 }
 
 /// Build an M1 for a controller-keyed BSS: dst = client, src = BSSID,
-/// key_info = ver|PAIRWISE|ACK, zero MIC, ANonce only.
-pub fn build_eapol_m1(
+/// `key_info` = ver|PAIRWISE|ACK, zero MIC, `ANonce` only.
+#[must_use] pub fn build_eapol_m1(
     client: &[u8; 6],
     bssid: &[u8; 6],
     anonce: &[u8; 32],
@@ -3344,10 +3325,10 @@ pub fn build_eapol_m1(
     build_eapol_m1_pmkid(client, bssid, anonce, replay_counter, descriptor_ver, None)
 }
 
-/// M1 with an optional PMKID KDE (RSN_KEY_DATA_PMKID 00:0f:ac:04). Including
+/// M1 with an optional PMKID KDE (`RSN_KEY_DATA_PMKID` 00:0f:ac:04). Including
 /// the target-BSS PMKID lets an OKC-capable client use its cached PMKSA and
 /// skip a full EAP exchange; clients without a cached PMKSA fall back to EAP.
-pub fn build_eapol_m1_pmkid(
+#[must_use] pub fn build_eapol_m1_pmkid(
     client: &[u8; 6],
     bssid: &[u8; 6],
     anonce: &[u8; 32],
@@ -3361,7 +3342,7 @@ pub fn build_eapol_m1_pmkid(
         kde.extend_from_slice(pmkid);
     }
     build_eapol_key(
-        0x0008 | 0x0080 | (descriptor_ver as u16),
+        0x0008 | 0x0080 | u16::from(descriptor_ver),
         16,
         replay_counter,
         anonce,
@@ -3372,7 +3353,7 @@ pub fn build_eapol_m1_pmkid(
     )
 }
 
-/// Build the controller-keyed M1 directly as an 802.11 FromDS data MPDU
+/// Build the controller-keyed M1 directly as an 802.11 `FromDS` data MPDU
 /// (avoids the intermediate KDE, Ethernet and 802.11 frame allocations on the
 /// EAP accept hot path).
 fn build_eapol_m1_pmkid_80211(
@@ -3397,7 +3378,7 @@ fn build_eapol_m1_pmkid_80211(
     f.push(3); // EAPOL-Key
     f.extend_from_slice(&(body_len as u16).to_be_bytes());
     f.push(2); // RSN key descriptor type
-    let key_info = 0x0008 | 0x0080 | (descriptor_ver as u16);
+    let key_info = 0x0008 | 0x0080 | u16::from(descriptor_ver);
     f.extend_from_slice(&key_info.to_be_bytes());
     f.extend_from_slice(&16u16.to_be_bytes());
     f.extend_from_slice(&replay_counter.to_be_bytes());
@@ -3414,8 +3395,8 @@ fn build_eapol_m1_pmkid_80211(
     f
 }
 
-/// Build an M3: dst = client, src = BSSID, key_info =
-/// ver|PAIRWISE|INSTALL|ACK|MIC|SECURE|ENCR_KEY_DATA, ANonce repeated, and
+/// Build an M3: dst = client, src = BSSID, `key_info` =
+/// `ver|PAIRWISE|INSTALL|ACK|MIC|SECURE|ENCR_KEY_DATA`, `ANonce` repeated, and
 /// RSN IE + GTK KDE (+ extra KDEs, e.g. IGTK) inside the AES-Key-Wrapped
 /// Key Data (KEK = the client's PTK KEK).
 #[allow(clippy::too_many_arguments)]
@@ -3464,7 +3445,7 @@ pub fn build_eapol_m3_mic(
         kdes.push(0);
     }
     let wrapped = aes_key_wrap(kek, &kdes)?;
-    let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x1000 | (descriptor_ver as u16);
+    let key_info = 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x1000 | u16::from(descriptor_ver);
     let mut out = build_eapol_key(
         key_info,
         16,
@@ -3493,7 +3474,7 @@ pub fn build_eapol_m3_mic(
     Ok(out)
 }
 
-/// Controller-keyed BSS registry for an AP: UserField
+/// Controller-keyed BSS registry for an AP: `UserField`
 /// `{client: "ap:<cn>", field: "keyed_bss"}` = object mapping BSS ifname →
 /// BSS MAC, posted by the agent after each desired-state apply.
 pub fn keyed_bss_registry(store: &StateStore, ap_cn: &str, at: u64) -> Vec<(String, String)> {
@@ -3530,9 +3511,9 @@ pub fn bss_is_keyed(store: &StateStore, ap_cn: &str, bssid: &[u8; 6], at: u64) -
         .any(|(_, m)| m.eq_ignore_ascii_case(&want))
 }
 
-/// Wrap an EAPoL Ethernet frame (dst, src, 0x888e, EAPoL) into an 802.11
-/// data MPDU (FromDS, unprotected) for raw-path injection.
-pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
+/// Wrap an `EAPoL` Ethernet frame (dst, src, 0x888e, `EAPoL`) into an 802.11
+/// data MPDU (`FromDS`, unprotected) for raw-path injection.
+#[must_use] pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
     if eth.len() < 14 {
         return Vec::new();
     }
@@ -3550,13 +3531,13 @@ pub fn eapol_eth_to_80211(eth: &[u8]) -> Vec<u8> {
 
 /// Controller-as-authenticator M1 trigger on association: resolve the
 /// PMK (PSK profiles immediately; EAP profiles need the RADIUS-captured
-/// PMK), pick a fresh ANonce, record the M1 state the M2 path expects,
+/// PMK), pick a fresh `ANonce`, record the M1 state the M2 path expects,
 /// and return the raw 802.11 MPDU to inject. None = not keyed / no PMK.
 /// Clear a client's previous handshake state (TK and M1) so a new
 /// association/EAP session cannot be authorized or decrypted with the
-/// previous session's keys. The tombstone TK has kck_verified=false and a
-/// short TTL; the m1 tombstone has at_ms=0 so the next handle_assoc_keyed
-/// generates a fresh ANonce.
+/// previous session's keys. The tombstone TK has `kck_verified=false` and a
+/// short TTL; the m1 tombstone has `at_ms=0` so the next `handle_assoc_keyed`
+/// generates a fresh `ANonce`.
 pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
     let now = crate::now_ms();
     store.set_local(
@@ -3569,7 +3550,7 @@ pub fn invalidate_client_handshake(store: &StateStore, client: &str) {
             &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
             now,
         )
-        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
@@ -3608,7 +3589,7 @@ pub fn invalidate_client_handshake_keep_pmk(
             &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
             now,
         )
-        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
     store.set_local(
         StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
@@ -3617,7 +3598,7 @@ pub fn invalidate_client_handshake_keep_pmk(
     );
     for key in store.pmk_keys_for_client(client, now) {
         let StateKey::Pmk { pmkid, .. } = &key else { continue };
-        let keep = ssid.map(|s| pmkid == s || pmkid.is_empty()).unwrap_or(false);
+        let keep = ssid.is_some_and(|s| pmkid == s || pmkid.is_empty());
         if keep {
             continue;
         }
@@ -3636,7 +3617,7 @@ pub fn m1_at_ms(store: &StateStore, client: &str, at: u64) -> u64 {
             &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
             at,
         )
-        .and_then(|v| v.get("at_ms").and_then(|a| a.as_u64()))
+        .and_then(|v| v.get("at_ms").and_then(serde_json::Value::as_u64))
         .unwrap_or(0)
 }
 
@@ -3698,7 +3679,7 @@ fn handle_assoc_keyed_inner(
     known_bssid: Option<[u8; 6]>,
     known_client_s: Option<&str>,
     known_not_blacklisted: bool,
-    mut batch: Option<&mut crate::StateBatch<'_>>,
+    batch: Option<&mut crate::StateBatch<'_>>,
 ) -> Option<Vec<u8>> {
     let now = crate::now_ms();
     let bssid = match known_bssid {
@@ -3713,12 +3694,9 @@ fn handle_assoc_keyed_inner(
             .or_else(|| keyed_bssid_for(store, ap_cn, iface, now))?,
     };
     let client_owned;
-    let client_s: &str = match known_client_s {
-        Some(s) => s,
-        None => {
-            client_owned = mac_str(client);
-            &client_owned
-        }
+    let client_s: &str = if let Some(s) = known_client_s { s } else {
+        client_owned = mac_str(client);
+        &client_owned
     };
     if !known_not_blacklisted && crate::users::is_client_blacklisted(store, client_s, now) {
         return None;
@@ -3744,22 +3722,16 @@ fn handle_assoc_keyed_inner(
     } else if is_sae || is_owe {
         // SAE/OWE PMK is reported by the agent after hostapd completes the
         // SAE authentication or OWE Diffie-Hellman exchange.
-        match lookup_radius_pmk(store, client_s, ssid, now) {
-            Some(p) => p,
-            None => return None,
-        }
+        lookup_radius_pmk(store, client_s, ssid, now)?
     } else if let Some(p) = known_pmk {
         *p
     } else {
         // Enterprise: EAP-Request/Identity goes out first; M1 only after the
         // relay's Access-Accept has captured the PMK. Without a captured PMK
         // there is nothing to derive from yet.
-        match lookup_radius_pmk(store, client_s, ssid, now) {
-            Some(p) => p,
-            None => {
-                let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
-                return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
-            }
+        if let Some(p) = lookup_radius_pmk(store, client_s, ssid, now) { p } else {
+            let eap: [u8; 5] = [1, 1, 0, 5, 1]; // EAP-Request/Identity
+            return Some(crate::eap_relay::eapol_frame(client, &bssid, &eap));
         }
     };
     let assoc_akm = store
@@ -3777,17 +3749,17 @@ fn handle_assoc_keyed_inner(
             } else if assoc_akm & crate::ft_keys::WPA_KEY_MGMT_IEEE8021X != 0 {
                 crate::ft_keys::WPA_KEY_MGMT_IEEE8021X
             } else {
-                crate::okc::akmp_for_encryption(&enc)
+                crate::okc::akmp_for_encryption(enc)
             }
         } else {
-            crate::okc::akmp_for_encryption(&enc)
+            crate::okc::akmp_for_encryption(enc)
         };
         Some(crate::okc::derive_pmkid(&pmk, &bssid, client, akmp))
     } else {
         None
     };
     let descriptor_ver =
-        crate::ft_keys::key_descriptor_version_for_akm(&enc, assoc_ft, assoc_akm);
+        crate::ft_keys::key_descriptor_version_for_akm(enc, assoc_ft, assoc_akm);
     // Reuse a very recent M1 (same ANonce/replay counter) so repeated
     // association polls or an Access-Accept/poll race don't rotate the
     // ANonce while the client is answering the previous M1.
@@ -3822,7 +3794,7 @@ fn handle_assoc_keyed_inner(
     // The value is persisted by M3; M1 only needs the next value and records
     // it in the m1 state record (saves a second state write per accept).
     let tx_rc = store.eapol_tx_replay(client_s, now).unwrap_or(0);
-    let m1_rc = existing_m1.map(|(_, rc, _)| rc).unwrap_or(0);
+    let m1_rc = existing_m1.map_or(0, |(_, rc, _)| rc);
     let rc = tx_rc.max(m1_rc) + 1;
     // Record the M1 exactly as the sniffed-M1 branch does, so the M2 path
     // finds the ANonce it needs.
@@ -3833,7 +3805,7 @@ fn handle_assoc_keyed_inner(
         rc,
         at_ms: now,
     };
-    if let Some(b) = batch.as_deref_mut() {
+    if let Some(b) = batch {
         b.set_m1_record(client_s, m1_record, Some(now + 300_000));
     } else {
         store.set_m1_record(client_s, m1_record, Some(now + 300_000));
@@ -3858,8 +3830,8 @@ pub fn store_tk(
         return;
     }
     let value = serde_json::json!({
-        "tk": tk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "kek": kek.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "tk": crate::dp_protocol::hex_encode(tk),
+        "kek": crate::dp_protocol::hex_encode(kek),
         "aa": aa,
         "ssid": ssid,
         "kck_verified": kck_verified,
@@ -3989,9 +3961,9 @@ mod keyed_tests {
             )
             .unwrap();
         let got = v.get("gtk").and_then(|g| g.as_str()).unwrap();
-        let want: String = gtk.iter().map(|b| format!("{b:02x}")).collect();
+        let want: String = crate::dp_protocol::hex_encode(&gtk);
         assert_eq!(got, want);
-        assert_eq!(v.get("key_index").and_then(|k| k.as_u64()), Some(0));
+        assert_eq!(v.get("key_index").and_then(serde_json::Value::as_u64), Some(0));
     }
 }
 
@@ -4130,7 +4102,7 @@ mod eap_relay_tests {
             .is_none());
     }
 
-    /// A blocking mock FreeRADIUS: challenge → accept with MS-MPPE keys,
+    /// A blocking mock `FreeRADIUS`: challenge → accept with MS-MPPE keys,
     /// reject for user "rejectme"; accounting responses. Records requests.
     pub struct MockRadius {
         pub auth_addr: std::net::SocketAddr,
@@ -4224,7 +4196,7 @@ mod eap_relay_tests {
                     });
                     resp
                 };
-                let _ = crate::radius::set_message_authenticator(&mut resp, Some(&req_auth), &secret);
+                let () = crate::radius::set_message_authenticator(&mut resp, Some(&req_auth), &secret);
                 crate::radius::sign_response_authenticator(&mut resp, &req_auth, &secret);
                 let _ = sock.send_to(&resp.encode(), src);
             });
@@ -4281,7 +4253,7 @@ mod eap_relay_tests {
 
     #[tokio::test]
     async fn full_enterprise_keyed_flow() {
-        let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
         let mock = spawn_mock_radius(&secret);
         let cfg = crate::eap_relay::EapRelayConfig {
@@ -4369,7 +4341,7 @@ mod eap_relay_tests {
                 crate::now_ms(),
             )
             .unwrap();
-        let want_anonce: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let want_anonce: String = crate::dp_protocol::hex_encode(&ek.nonce);
         assert_eq!(m1["anonce"], want_anonce);
         // Accounting Start recorded.
         let acct = store
@@ -4441,18 +4413,19 @@ mod eap_relay_tests {
         assert_eq!(acct["open"], false);
         assert_eq!(acct["terminate_cause"], "Idle Timeout");
         assert!(acct.get("session_time_s").is_some());
-        let acct_log = mock.acct_log.lock().unwrap();
-        assert!(acct_log.len() > before, "Stop reached the server");
-        // The Stop packet carries the session id + octet counters.
-        let stop = Packet::parse(acct_log.last().unwrap()).unwrap();
-        assert_eq!(stop.code, crate::radius::ACCOUNTING_REQUEST);
-        assert_eq!(
-            stop.get(crate::radius::ATTR_ACCT_STATUS_TYPE).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
-            Some(2)
-        );
-        assert!(stop.get(crate::radius::ATTR_ACCT_SESSION_TIME).is_some());
-        assert!(stop.get(crate::radius::ATTR_ACCT_INPUT_OCTETS).is_some());
-        drop(acct_log);
+        {
+            let acct_log = mock.acct_log.lock().unwrap();
+            assert!(acct_log.len() > before, "Stop reached the server");
+            // The Stop packet carries the session id + octet counters.
+            let stop = Packet::parse(acct_log.last().unwrap()).unwrap();
+            assert_eq!(stop.code, crate::radius::ACCOUNTING_REQUEST);
+            assert_eq!(
+                stop.get(crate::radius::ATTR_ACCT_STATUS_TYPE).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+                Some(2)
+            );
+            assert!(stop.get(crate::radius::ATTR_ACCT_SESSION_TIME).is_some());
+            assert!(stop.get(crate::radius::ATTR_ACCT_INPUT_OCTETS).is_some());
+        }
 
         // 6. Retransmit: client resends the identical EAP-Response →
         //    byte-identical RADIUS replay (server dedupes).
@@ -4599,7 +4572,7 @@ mod identity_lifecycle_tests {
         let now = crate::now_ms();
         // M1 record (as the sniffed-M1 branch would have stored).
         let anonce = [7u8; 32];
-        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        let anonce_hex: String = crate::dp_protocol::hex_encode(&anonce);
         store.set_local(
             StateKey::UserField { client: "eapol:02:00:00:00:00:42".into(), field: "m1".into() },
             serde_json::json!({
@@ -4663,7 +4636,7 @@ mod identity_lifecycle_tests {
         let anonce = [7u8; 32];
         let snonce = [9u8; 32];
         // M1 record (as the sniffed-M1 branch would have stored).
-        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        let anonce_hex: String = crate::dp_protocol::hex_encode(&anonce);
         store.set_local(
             StateKey::UserField { client: "eapol:02:00:00:00:00:43".into(), field: "m1".into() },
             serde_json::json!({
@@ -4729,10 +4702,10 @@ mod tests {
         let snonce = [0x11u8; 32];
         let ptk = derive_ptk(&pmk, &bssid, &client, &anonce, &snonce);
         let kck: [u8; 16] = ptk[..16].try_into().unwrap();
-        let hex: String = ptk[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = crate::dp_protocol::hex_encode(&ptk[..16]);
         println!("SERVER_KCK {hex}");
         let m2 = build_eapol_key(0x0008 | 0x0100 | 2, 16, 1, &snonce, &rsn_ie(4, 1), Some(&kck), &bssid, &client);
-        let hex2: String = m2[14..].iter().map(|b| format!("{b:02x}")).collect();
+        let hex2: String = crate::dp_protocol::hex_encode(&m2[14..]);
         println!("SERVER_M2 {hex2}");
     }
 
@@ -4769,8 +4742,8 @@ mod tests {
         assert_eq!(ptk.to_vec(), expect, "KDF must match 802.11i PRF-512");
     }
 
-    /// Regression: real wpa_supplicant M2 captured from the lab STA
-    /// (EAP-TLS PMK + ANonce from the controller's M1). The KCK MIC must
+    /// Regression: real `wpa_supplicant` M2 captured from the lab STA
+    /// (EAP-TLS PMK + `ANonce` from the controller's M1). The KCK MIC must
     /// verify with the derived PTK; this catches PRF counter/ordering bugs.
     #[test]
     fn real_wpa2_m2_mic_verifies() {
@@ -4884,7 +4857,7 @@ mod tests {
         assert!(lookup_radius_pmk(&store, client, "wavetail-keyed-eap-2g", now).is_none(),
                 "cached PMK must be invalidated on new association");
         assert!(store.get(&StateKey::UserField { client: client.into(), field: "tk".into() }, now)
-                .map(|v| v["kck_verified"] == false).unwrap_or(false));
+                .is_some_and(|v| v["kck_verified"] == false));
         assert_eq!(m1_at_ms(&store, client, now), 0);
     }
 
@@ -4933,7 +4906,7 @@ mod tests {
         assert_eq!(m1["bssid"], "02:00:00:00:00:02");
         // ANonce recorded matches the frame's ANonce.
         let anonce_hex = m1["anonce"].as_str().unwrap();
-        let want: String = ek.nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let want: String = crate::dp_protocol::hex_encode(&ek.nonce);
         assert_eq!(anonce_hex, want);
         // A repeated M1 within the reuse window is idempotent (same ANonce
         // and replay counter), so an assoc poll race cannot rotate the nonce
@@ -5080,7 +5053,7 @@ mod tests {
         let pmk = pmk_from_psk("hunter2", "wavetail-lab");
         // Shadow-mode M2 needs the M1 record (hostapd sent M1; agent sniffed).
         let anonce = [7u8; 32];
-        let anonce_hex: String = anonce.iter().map(|b| format!("{b:02x}")).collect();
+        let anonce_hex: String = crate::dp_protocol::hex_encode(&anonce);
         store.set_local(
             StateKey::UserField { client: "eapol:02:00:00:00:00:01".into(), field: "m1".into() },
             serde_json::json!({
@@ -5374,9 +5347,7 @@ fn lookup_radius_pmk(
             .and_then(parse_pmk_hex)
         {
             let newer = best
-                .as_ref()
-                .map(|(v, _)| update.version > *v)
-                .unwrap_or(true);
+                .as_ref().is_none_or(|(v, _)| update.version > *v);
             if newer {
                 best = Some((update.version.clone(), pmk));
             }
@@ -5482,11 +5453,6 @@ pub fn handle_eapol(
             if candidates.is_empty() {
                 candidates.push((pmk_from_psk(psk_p, ssid_p), None));
             }
-        } else if crate::encryption::is_sae(&enc) || crate::encryption::is_owe(&enc) {
-            match lookup_radius_pmk(store, &client, ssid_p, now) {
-                Some(pmk) => candidates.push((pmk, None)),
-                None => return Err("no PMK reported for client".into()),
-            }
         } else {
             match lookup_radius_pmk(store, &client, ssid_p, now) {
                 Some(pmk) => candidates.push((pmk, None)),
@@ -5497,7 +5463,7 @@ pub fn handle_eapol(
         // SNonce from M2; ANonce from the recorded M1.
         let anonce_hex = store
             .get(&StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() }, now)
-            .and_then(|v| v.get("anonce").and_then(|a| a.as_str()).map(|s| s.to_string()))
+            .and_then(|v| v.get("anonce").and_then(|a| a.as_str()).map(std::string::ToString::to_string))
             .ok_or("no M1 recorded for this client")?;
         let anonce_bytes = crate::dp_protocol::hex_decode(&anonce_hex)
             .ok_or("bad anonce hex")?;
@@ -5523,15 +5489,10 @@ pub fn handle_eapol(
         let profile = iface.and_then(|i| crate::ft::profile_for(store, ap_cn, i, now));
         let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or_else(|| {
             crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
-                .map(|p| p.ft)
-                .unwrap_or(false)
+                .is_some_and(|p| p.ft)
         });
-        let mut matched: Option<(
-            [u8; 32],
-            Option<crate::fleet::PrivatePskConfig>,
-            [u8; 64],
-            Option<FtCtx>,
-        )> = None;
+        type MatchedPmk = ([u8; 32], Option<crate::fleet::PrivatePskConfig>, [u8; 64], Option<FtCtx>);
+        let mut matched: Option<MatchedPmk> = None;
         let mut ft_mismatch = false;
         for (cand_pmk, cand_psk) in candidates {
             let mut ft_ctx: Option<FtCtx> = None;
@@ -5553,7 +5514,7 @@ pub fn handle_eapol(
                                     crate::okc::lookup_xxkey(store, &client, ssid, &enc, psk, now)
                                         .unwrap_or_else(|| cand_pmk.to_vec())
                                 };
-                                let keyed = profile.as_ref().map(|p| p.controller_keyed).unwrap_or(false)
+                                let keyed = profile.as_ref().is_some_and(|p| p.controller_keyed)
                                     || bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now);
                                 let r0kh_id: Vec<u8> = if keyed {
                                     crate::ft::keyed_r0kh_id(ssid).into_bytes()
@@ -5567,16 +5528,16 @@ pub fn handle_eapol(
                                 let md = crate::ft::mobility_domain(ssid);
                                 let bssid_mac = bssid_mac(&bssid);
                                 if let Some((pmk_r0, pmk_r0_name)) =
-                                    crate::ft_keys::derive_pmk_r0(&xxkey, ssid, &md, &r0kh_id, &src)
+                                    crate::ft_keys::derive_pmk_r0(&xxkey, ssid, &md, &r0kh_id, src)
                                 {
                                     let (pmk_r1, pmk_r1_name) =
-                                        crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, &src);
+                                        crate::ft_keys::derive_pmk_r1(&pmk_r0, &pmk_r0_name, &bssid_mac, src);
                                     if !rsn.pmkids.iter().any(|p| p == &pmk_r1_name) {
                                         ft_mismatch = true;
                                         continue;
                                     }
                                     let ptk = crate::ft_keys::derive_ft_ptk(
-                                        &pmk_r1, &snonce, &anonce, &bssid_mac, &src,
+                                        &pmk_r1, &snonce, &anonce, &bssid_mac, src,
                                     );
                                     ft_ptk = Some(ptk);
                                     ft_ctx = Some(FtCtx { r0kh_id, md, pmk_r1_name });
@@ -5603,9 +5564,9 @@ pub fn handle_eapol(
             let ptk = if let Some(ptk) = ft_ptk {
                 ptk
             } else if sha256_akm {
-                derive_ptk_sha256(&cand_pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+                derive_ptk_sha256(&cand_pmk, &bssid_mac(&bssid), src, &anonce, &snonce)
             } else {
-                derive_ptk(&cand_pmk, &bssid_mac(&bssid), &src, &anonce, &snonce)
+                derive_ptk(&cand_pmk, &bssid_mac(&bssid), src, &anonce, &snonce)
             };
             let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
             let mic_verified = if is_owe_profile && ver == 0 {
@@ -5661,9 +5622,7 @@ pub fn handle_eapol(
                 if let Some(psk) = crate::fleet::private_psk_by_name(&profile_psks, &name) {
                     let mac_ok = psk
                         .mac
-                        .as_ref()
-                        .map(|m| m.eq_ignore_ascii_case(&client))
-                        .unwrap_or(true);
+                        .as_ref().is_none_or(|m| m.eq_ignore_ascii_case(&client));
                     if mac_ok {
                         crate::users::apply_private_psk(store, ap_cn, iface, &client, psk, now);
                     }
@@ -5694,11 +5653,10 @@ pub fn handle_eapol(
         let rsn_pmkid_match = eapol_key_data(frame)
             .and_then(|kd| crate::ft_keys::find_ie(kd, 48))
             .and_then(crate::ft_keys::parse_rsn_ie)
-            .map(|rsn| {
+            .is_some_and(|rsn| {
                 let want = crate::okc::derive_pmkid(&pmk, &bssid_mac(&bssid), src, okc_akmp);
                 rsn.pmkids.iter().any(|p| p == &want)
-            })
-            .unwrap_or(false);
+            });
         let eap_at = store
             .get(
                 &StateKey::UserField { client: client.clone(), field: "eap_auth_at".into() },
@@ -5732,8 +5690,7 @@ pub fn handle_eapol(
         let suite = eapol_pairwise_suite(frame).unwrap_or_else(|| {
             if ssid_and_psk
                 .as_ref()
-                .map(|(_, _, enc)| crate::encryption::is_sae(enc))
-                .unwrap_or(false)
+                .is_some_and(|(_, _, enc)| crate::encryption::is_sae(enc))
             {
                 "gcmp"
             } else {
@@ -5757,8 +5714,7 @@ pub fn handle_eapol(
         // itself doesn't change it.
         let is_psk = ssid_and_psk
             .as_ref()
-            .map(|(_, _, enc)| crate::encryption::is_psk(enc))
-            .unwrap_or(false);
+            .is_some_and(|(_, _, enc)| crate::encryption::is_psk(enc));
         if is_psk {
             store.set_local(
                 StateKey::UserField { client: client.clone(), field: "identity".into() },
@@ -5808,7 +5764,7 @@ pub fn handle_eapol(
             Some((
                 value.get("band").and_then(|v| v.as_str()).map(String::from),
                 radius_vlan.or_else(|| {
-                    value.get("vlan").and_then(|v| v.as_u64()).map(|v| v as u16)
+                    value.get("vlan").and_then(serde_json::Value::as_u64).map(|v| v as u16)
                 }),
             ))
         });
@@ -5843,10 +5799,10 @@ pub fn handle_eapol(
         // driver (group uplink decrypt; install pending the firmware test).
         if bss_is_keyed(store, ap_cn, &bssid_mac(&bssid), now) {
             let gtk_key = StateKey::UserField {
-                client: format!("gtk:{}", bssid),
+                client: format!("gtk:{bssid}"),
                 field: "gtk".into(),
             };
-            let (gtk_hex, kid, igtk_hex, ipn_hex) = match store
+            let (gtk_hex, kid, igtk_hex, ipn_hex) = if let Some(v) = store
                 .get(&gtk_key, now)
                 .and_then(|v| {
                     let g = v.get("gtk").and_then(|g| g.as_str()).map(String::from);
@@ -5855,27 +5811,24 @@ pub fn handle_eapol(
                     match (g, i) {
                         (Some(g), Some(i)) => Some((
                             g,
-                            v.get("key_index").and_then(|k| k.as_u64()).unwrap_or(0) as u8,
+                            v.get("key_index").and_then(serde_json::Value::as_u64).unwrap_or(0) as u8,
                             i,
                             ipn.unwrap_or_else(|| "000000000000".into()),
                         )),
                         _ => None,
                     }
-                }) {
-                Some(v) => v,
-                None => {
-                    let g = generate_gtk();
-                    let (ig, ipn) = generate_igtk();
-                    let gh: String = g.iter().map(|b| format!("{b:02x}")).collect();
-                    let ih: String = ig.iter().map(|b| format!("{b:02x}")).collect();
-                    let ph: String = ipn.iter().map(|b| format!("{b:02x}")).collect();
-                    store.set_local(
-                        gtk_key,
-                        serde_json::json!({ "gtk": gh, "igtk": ih, "ipn": ph, "key_index": 0 }),
-                        None,
-                    );
-                    (gh, 0, ih, ph)
-                }
+                }) { v } else {
+                let g = generate_gtk();
+                let (ig, ipn) = generate_igtk();
+                let gh: String = crate::dp_protocol::hex_encode(&g);
+                let ih: String = crate::dp_protocol::hex_encode(&ig);
+                let ph: String = crate::dp_protocol::hex_encode(&ipn);
+                store.set_local(
+                    gtk_key,
+                    serde_json::json!({ "gtk": gh, "igtk": ih, "ipn": ph, "key_index": 0 }),
+                    None,
+                );
+                (gh, 0, ih, ph)
             };
             let gtk = hex_fixed::<16>(&gtk_hex);
             let igtk = hex_fixed::<16>(&igtk_hex);
@@ -5892,7 +5845,7 @@ pub fn handle_eapol(
                             &StateKey::UserField { client: format!("eapol:{client}"), field: "m1".into() },
                             now,
                         )
-                        .and_then(|v| v.get("rc").and_then(|r| r.as_u64()))
+                        .and_then(|v| v.get("rc").and_then(serde_json::Value::as_u64))
                 })
                 .unwrap_or(0)
                 + 1;
@@ -5994,7 +5947,7 @@ pub fn handle_eapol(
                 field: "gtk".into(),
             },
             serde_json::json!({
-                "gtk": gtk.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "gtk": crate::dp_protocol::hex_encode(&gtk),
                 "key_index": kid,
                 "at_ms": now,
             }),
@@ -6007,7 +5960,7 @@ pub fn handle_eapol(
 }
 
 /// Select the AP profile matching the reporting radio interface. The agent
-/// reports the Linux AP iface (e.g. `phy1-ap0`), which maps to OpenWrt uci
+/// reports the Linux AP iface (e.g. `phy1-ap0`), which maps to `OpenWrt` uci
 /// section `default_radio1` (stored as `ifaces` on the profile state entry).
 pub fn find_ap_profile(
     store: &StateStore,
@@ -6128,7 +6081,7 @@ mod gcmp_tests {
         let a3 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         for len in [0usize, 1, 15, 16, 17, 63, 64, 127, 128, 302, 1488] {
             let pt: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
-            let pn = 0x123456789abu64;
+            let pn = 0x0123_4567_89ab_u64;
             let sc = 0x120u16;
             let tid = 3u8;
             let nonce = gcmp_nonce(&a2, pn);
@@ -6328,7 +6281,7 @@ mod eap_pmk_tests {
         let sn = [6u8; 32];
         let ptk = derive_ptk_sha256(&pmk, &aa, &spa, &an, &sn);
         let expected = "8069ee0e717f1fc539b9200cb34fc6a3f3fcd40571adb5e47f8a003006149bb41930af690a983bfa188c30aef159d423";
-        let got: String = ptk[..48].iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = crate::dp_protocol::hex_encode(&ptk[..48]);
         assert_eq!(got, expected);
         let kck: [u8; 16] = ptk[0..16].try_into().unwrap();
         let frame = vec![0x44u8; 117];
@@ -6357,7 +6310,7 @@ mod enterprise_eap_tests {
     }
 
     fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+        crate::dp_protocol::hex_encode(b)
     }
 
     fn rsn_ie(pairwise: u8, akm: u8) -> Vec<u8> {
@@ -6647,7 +6600,7 @@ mod socket_lifecycle_tests2 {
     // Relay-path integration: submit through handle_eap_response and watch both sides.
     #[tokio::test]
     async fn relay_exchange_with_mock() {
-        let _g = crate::eap_relay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::eap_relay::TEST_LOCK.lock().await;
         let secret = b"testing123".to_vec();
         let mock = crate::ptk::eap_relay_tests::spawn_mock_radius(&secret);
         let cfg = crate::eap_relay::EapRelayConfig {
@@ -6708,7 +6661,7 @@ mod ft_controller_tests {
     const BSSID: [u8; 6] = [0x02, 0, 0, 0, 0, 0x52];
 
     fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+        crate::dp_protocol::hex_encode(b)
     }
 
     fn setup(enc: &str, keyed: bool, ft: bool, key: &str) -> StateStore {
@@ -6749,7 +6702,7 @@ mod ft_controller_tests {
 
     fn build_m2(ver: u8, rc: u64, snonce: &[u8; 32], kd: &[u8], kck: &[u8; 16]) -> Vec<u8> {
         let mut eth = build_eapol_key(
-            0x0008 | 0x0100 | ver as u16,
+            0x0008 | 0x0100 | u16::from(ver),
             16,
             rc,
             snonce,
@@ -6777,7 +6730,7 @@ mod ft_controller_tests {
     ) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
         let md = crate::ft::mobility_domain(SSID);
         let r0kh = r0kh_override
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .unwrap_or_else(|| {
                 if keyed {
                     crate::ft::keyed_r0kh_id(SSID)
@@ -7023,7 +6976,7 @@ mod ft_controller_tests {
         let mut rsn = vec![0x30, p.len() as u8];
         rsn.append(&mut p);
         let mut eth = build_eapol_key(
-            0x0008 | 0x0100 | 0,
+            0x0008 | 0x0100,
             16,
             u64::from_be_bytes(ek.replay),
             &snonce,
@@ -7315,9 +7268,7 @@ mod private_psk_keyed_tests {
         let r = handle_eapol(&store, AP, &fallback, &BSSID, &m2, Some(IFACE)).unwrap();
         assert_eq!(r["detail"], "ptk derived and tk stored", "{r}");
         assert!(store
-            .get(&StateKey::UserField { client: mac_str(&fallback), field: "psk_name".into() }, at)
-            .map(|v| v.is_null())
-            .unwrap_or(true));
+            .get(&StateKey::UserField { client: mac_str(&fallback), field: "psk_name".into() }, at).is_none_or(|v| v.is_null()));
         assert_eq!(crate::users::radius_vlan_for(&store, &mac_str(&fallback), at), None);
         assert_eq!(
             store.get(&StateKey::UserField { client: mac_str(&fallback), field: "vlan".into() }, at),

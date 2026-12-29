@@ -1,6 +1,6 @@
 //! AP tunnel protection. Each controller owns its credentials. Only the AP's
-//! WireGuard public key is replicated. Route GRE and VXLAN by protocol, so
-//! IKE, BFD, management and the WireGuard socket keep the original underlay.
+//! `WireGuard` public key is replicated. Route GRE and VXLAN by protocol, so
+//! IKE, BFD, management and the `WireGuard` socket keep the original underlay.
 use crate::{now_ms, StateKey, StateStore};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -220,7 +220,7 @@ pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>
         out.push(Peer {
             name: name.into(), remote, local, wireguard: wg,
             public_key: get("wireguard_public_key"),
-            mtu: update.value["mtu"].as_u64().unwrap_or(crate::DEFAULT_AP_MTU as u64).clamp(crate::ETH_MTU as u64, crate::UNDERLAY_JUMBO_MTU as u64) as u32,
+            mtu: update.value["mtu"].as_u64().unwrap_or(u64::from(crate::DEFAULT_AP_MTU)).clamp(u64::from(crate::ETH_MTU), u64::from(crate::UNDERLAY_JUMBO_MTU)) as u32,
             slot,
         });
     }

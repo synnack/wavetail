@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// the 802.11 client MAC for unchunked frames. Keeping it 8-bit lets the chunk
 /// header carry the exact hash without knowing the shard count.
 #[inline]
-pub fn shard_hash_mac(mac: &[u8; 6]) -> u8 {
+#[must_use] pub fn shard_hash_mac(mac: &[u8; 6]) -> u8 {
     let mut h = 0u8;
     for b in mac {
         h ^= *b;
@@ -17,7 +17,7 @@ pub fn shard_hash_mac(mac: &[u8; 6]) -> u8 {
 }
 
 #[inline]
-pub fn shard_for_mac(mac: &[u8; 6], shards: usize) -> usize {
+#[must_use] pub fn shard_for_mac(mac: &[u8; 6], shards: usize) -> usize {
     if shards <= 1 {
         0
     } else {
@@ -45,14 +45,14 @@ pub fn hex_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
+#[must_use] pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len() * 2);
     hex_encode_into(bytes, &mut out);
     // Every byte pushed came from HEX_DIGITS, so the buffer is valid UTF-8.
     unsafe { String::from_utf8_unchecked(out) }
 }
 
-pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+#[must_use] pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     if b.len() % 2 != 0 {
         return None;
@@ -155,10 +155,10 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
 /// Build the classic-BPF fanout program for one shard. The program returns the
 /// client's shard index:
 ///   * chunked raw frame: tag byte at Ethernet offset 14 + 5;
-///   * ToDS 802.11 data: XOR of addr2 (Ethernet offsets 14+10..14+15);
-///   * FromDS 802.11 data: XOR of addr1 (Ethernet offsets 14+4..14+9);
+///   * `ToDS` 802.11 data: XOR of addr2 (Ethernet offsets 14+10..14+15);
+///   * `FromDS` 802.11 data: XOR of addr1 (Ethernet offsets 14+4..14+9);
 ///   * otherwise shard 0.
-pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
+#[must_use] pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
     let shards = shards.max(1);
     let mut out: Vec<SockFilter> = Vec::new();
     let mut labels: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
@@ -258,8 +258,8 @@ pub fn build_fanout_cbpf(shards: u32) -> Vec<SockFilter> {
     }
     out
 }
-/// Attach a classic-BPF fanout program to an AF_PACKET socket. On kernels
-/// without PACKET_FANOUT_CBPF support this returns false and the caller can
+/// Attach a classic-BPF fanout program to an `AF_PACKET` socket. On kernels
+/// without `PACKET_FANOUT_CBPF` support this returns false and the caller can
 /// fall back to a per-socket accept filter.
 pub fn attach_packet_fanout_cbpf(
     fd: libc::c_int,
@@ -268,13 +268,13 @@ pub fn attach_packet_fanout_cbpf(
 ) -> std::io::Result<()> {
     let prog = build_fanout_cbpf(shards);
     let val: libc::c_int =
-        (fanout_id as libc::c_int) | ((6 /* PACKET_FANOUT_CBPF */) << 16);
+        libc::c_int::from(fanout_id) | ((6 /* PACKET_FANOUT_CBPF */) << 16);
     let rc = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_PACKET,
             libc::PACKET_FANOUT,
-            &val as *const _ as *const libc::c_void,
+            (&raw const val).cast::<libc::c_void>(),
             std::mem::size_of_val(&val) as libc::socklen_t,
         )
     };
@@ -290,7 +290,7 @@ pub fn attach_packet_fanout_cbpf(
             fd,
             libc::SOL_PACKET,
             22, // PACKET_FANOUT_DATA
-            &fprog as *const _ as *const libc::c_void,
+            (&raw const fprog).cast::<libc::c_void>(),
             std::mem::size_of_val(&fprog) as libc::socklen_t,
         )
     };
@@ -298,7 +298,7 @@ pub fn attach_packet_fanout_cbpf(
         let e = std::io::Error::last_os_error();
         // Another shard may already have attached the identical program to
         // the shared fanout group.
-        if matches!(e.raw_os_error(), Some(16) | Some(17)) {
+        if matches!(e.raw_os_error(), Some(16 | 17)) {
             return Ok(());
         }
         return Err(e);
@@ -327,7 +327,7 @@ pub fn attach_accept_filter(fd: libc::c_int, shards: u32, shard: u32) -> std::io
             fd,
             libc::SOL_SOCKET,
             26, // SO_ATTACH_FILTER
-            &fprog as *const _ as *const libc::c_void,
+            (&raw const fprog).cast::<libc::c_void>(),
             std::mem::size_of_val(&fprog) as libc::socklen_t,
         )
     };
@@ -359,14 +359,14 @@ mod tests {
                             0x08 => 2,
                             _ => 4,
                         };
-                        for i in 0..n {
+                        for (i, byte) in v.iter_mut().enumerate().take(n) {
                             if let Some(b) = packet.get(f.k as usize + i) {
-                                v[i] = *b;
+                                *byte = *b;
                             }
                         }
                         a = match n {
-                            1 => v[0] as u32,
-                            2 => u16::from_be_bytes([v[0], v[1]]) as u32,
+                            1 => u32::from(v[0]),
+                            2 => u32::from(u16::from_be_bytes([v[0], v[1]])),
                             _ => u32::from_be_bytes(v),
                         };
                     } else {
@@ -466,7 +466,7 @@ mod tests {
         let line = serde_json::to_string(&msg).unwrap();
         let back: WorkerMsg = serde_json::from_str(&line).unwrap();
         match back {
-            WorkerMsg::Eapol { raw } => assert_eq!(raw, hex_encode(&vec![1, 2, 3, 0xfe, 0xff])),
+            WorkerMsg::Eapol { raw } => assert_eq!(raw, hex_encode(&[1, 2, 3, 0xfe, 0xff])),
             _ => panic!("wrong variant"),
         }
         let ctrl = CtrlMsg::Ifaces { gen: 3, active: vec![("gre-eth0.100".into(), 7)] };

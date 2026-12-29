@@ -28,7 +28,7 @@ struct Config {
     radius_acct_listen: Option<String>,
     radius_radsec_listen: Option<String>,
     /// Dedicated mTLS port for the async agent bus (framed multiplexed
-    /// channel with push). Distinct from api_listen so agents can adopt the
+    /// channel with push). Distinct from `api_listen` so agents can adopt the
     /// bus per-AP while HTTP keeps serving the rest of the fleet.
     bus_listen: Option<String>,
     radius_upstream: Option<String>,
@@ -64,7 +64,7 @@ fn default_route_iface_v4(route: &str) -> Option<String> {
     None
 }
 
-/// Interface carrying the IPv6 default route, from /proc/net/ipv6_route.
+/// Interface carrying the IPv6 default route, from /`proc/net/ipv6_route`.
 fn default_route_iface_v6(route: &str) -> Option<String> {
     for line in route.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -192,7 +192,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         git_cfg,
     ));
     let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(1);
     let shards = cfg
         .dataplane_shards
@@ -326,8 +326,7 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(EVPN_HEAL_TICK_S));
             let mut last_seq = u64::MAX;
-            let mut last_sync = std::time::Instant::now()
-                - std::time::Duration::from_secs(EVPN_HEAL_MIN_INTERVAL_S);
+            let mut last_sync = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(EVPN_HEAL_MIN_INTERVAL_S)).unwrap();
             loop {
                 tick.tick().await;
                 let seq = evpn_store.client_mutation_seq();
@@ -526,8 +525,8 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Ordered graceful shutdown, extracted so the sequencing is machine-checked
-/// (see the shutdown_window tests): health flip → peer-takeover delay →
-/// per-AP BFD AdminDown → withdrawal delay → final flush. The `ap_admin_down`
+/// (see the `shutdown_window` tests): health flip → peer-takeover delay →
+/// per-AP BFD `AdminDown` → withdrawal delay → final flush. The `ap_admin_down`
 /// callback replaces the real vtysh call in tests; the sleeps are the
 /// documented windows and assertable via the returned record of what ran.
 pub async fn graceful_shutdown(
@@ -568,7 +567,7 @@ pub async fn graceful_shutdown_with(
         controller_id,
         clickhouse_url,
         ap_admin_down,
-        || wavetail_core::tunnel_state::discover_lan_ip(),
+        wavetail_core::tunnel_state::discover_lan_ip,
     )
     .await
 }

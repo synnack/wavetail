@@ -28,7 +28,7 @@ fn mac_str(m: &[u8; 6]) -> String {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::dp_protocol::hex_encode(b)
 }
 
 fn set_profile(
@@ -185,7 +185,7 @@ fn build_m2_for(
     cmac: bool,
 ) -> Vec<u8> {
     let mut eth = ptk::build_eapol_key(
-        0x0008 | 0x0100 | (ver as u16),
+        0x0008 | 0x0100 | u16::from(ver),
         16,
         rc,
         snonce,
@@ -232,13 +232,15 @@ fn rsn_ie_client(
     ie
 }
 
+type FtKeyMaterial = ([u8; 16], [u8; 16], [u8; 16], [u8; 16], [u8; 2]);
+
 fn ft_key_material(
     xxkey: &[u8],
     r0kh: &str,
     bssid: &[u8; 6],
     anonce: &[u8; 32],
     snonce: &[u8; 32],
-) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16], [u8; 2]) {
+) -> FtKeyMaterial {
     let md = crate::ft::mobility_domain(SSID);
     let (r0, r0n) = derive_pmk_r0(xxkey, SSID, &md, r0kh.as_bytes(), &CLIENT).unwrap();
     let (r1, r1n) = derive_pmk_r1(&r0, &r0n, bssid, &CLIENT);
@@ -336,7 +338,7 @@ async fn keyed_ft_initial(
     register_ap(&store, AP1, &BSSID1, true).await;
     register_ap(&store, AP2, &BSSID2, true).await;
     let _ = take_injected_eapol();
-    let r = assoc(&store, AP1, false, true, Some(true), Some(akmp_bitmask_for_selector(ft_akm) as u32)).await;
+    let r = assoc(&store, AP1, false, true, Some(true), Some(akmp_bitmask_for_selector(ft_akm))).await;
     let mut frames = take_injected_eapol();
     if ft_akm == AKM_FT_SAE {
         // No M1 until hostapd reports the SAE PMK.
@@ -374,9 +376,8 @@ async fn keyed_ft_initial(
     kd.extend_from_slice(&ftie(r0kh.as_bytes(), &BSSID1, None, None));
     let m2 = build_m2_for(&BSSID1, ver, rc, &snonce, &kd, &kck, true);
     let raw = raw_uplink_eapol(&CLIENT, &BSSID1, &m2);
-    assert_eq!(
+    assert!(
         crate::dataplane::handle_raw_eapol_frame(store.clone(), &raw).unwrap(),
-        true,
         "raw M2 handled by controller-keyed path"
     );
     let frames = take_injected_eapol();
@@ -438,7 +439,7 @@ async fn keyed_ft_roam_assert(
         true,
         true,
         Some(true),
-        Some(akmp_bitmask_for_selector(expect_akm_sel) as u32),
+        Some(akmp_bitmask_for_selector(expect_akm_sel)),
     ).await;
     assert_eq!(r["m1_sent"], false, "authorized FT reassoc must not send M1: {r}");
     assert!(take_injected_eapol().is_empty(), "no M1/M3 on FT reassoc");
@@ -465,7 +466,7 @@ async fn keyed_ft_roam_assert(
 
 #[tokio::test]
 async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let xxkey = ptk::pmk_from_psk(PASS, SSID);
     let (store, _kck, _kek, tk, _r1n) =
         keyed_ft_initial("psk2", AKM_FT_PSK, &xxkey, 3, false).await;
@@ -484,7 +485,7 @@ async fn emulated_keyed_ft_psk_roam_uses_target_tk_and_pmksa() {
 
 #[tokio::test]
 async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let pmk = [0x44u8; 32];
     let xxkey = [0x77u8; 32];
     let store = Arc::new(StateStore::new("roam-keyed-ft-eap"));
@@ -494,7 +495,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     register_ap(&store, AP1, &BSSID1, true).await;
     register_ap(&store, AP2, &BSSID2, true).await;
     let _ = take_injected_eapol();
-    let r = assoc(&store, AP1, false, true, Some(true), Some(WPA_KEY_MGMT_FT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP1, false, true, Some(true), Some(WPA_KEY_MGMT_FT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], true);
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1);
@@ -525,12 +526,11 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
     kd.extend_from_slice(&mdie(&md));
     kd.extend_from_slice(&ftie(r0kh.as_bytes(), &BSSID1, None, None));
     let m2 = build_m2_for(&BSSID1, 3, rc, &snonce, &kd, &kck, true);
-    assert_eq!(
+    assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
-        ).unwrap(),
-        true
+        ).unwrap()
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1);
@@ -564,7 +564,7 @@ async fn emulated_keyed_ft_eap_roam_uses_msk_xxkey() {
 
 #[tokio::test]
 async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let pmk = [0x55u8; 32];
     let (store, _kck, _kek, tk, _r1n) =
         keyed_ft_initial("sae", AKM_FT_SAE, &pmk, 0, true).await;
@@ -582,7 +582,7 @@ async fn emulated_keyed_ft_sae_roam_uses_reported_sae_pmk() {
 
 #[tokio::test]
 async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let store = Arc::new(StateStore::new("roam-keyed-okc"));
     set_profile(&store, AP1, "wpa2", "", false, true, true);
     set_profile(&store, AP2, "wpa2", "", false, true, true);
@@ -597,7 +597,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
         None,
     );
     let _ = take_injected_eapol();
-    let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], true);
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "OKC M1");
@@ -622,12 +622,11 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
         &kck1,
         false,
     );
-    assert_eq!(
+    assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID1, &m2)
-        ).unwrap(),
-        true
+        ).unwrap()
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "standard M3 injected");
@@ -638,7 +637,7 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
 
     // Roam to AP2 without EAP: new_assoc keeps the cached PMK, invalidates
     // the old TK, and M1 advertises the target-BSS PMKID.
-    let r = assoc(&store, AP2, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP2, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], true, "OKC roam sends M1: {r}");
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1, "OKC roam M1, not EAP identity");
@@ -666,12 +665,11 @@ async fn emulated_keyed_okc_roam_reuses_pmk_with_target_pmkid() {
         &kck2,
         false,
     );
-    assert_eq!(
+    assert!(
         crate::dataplane::handle_raw_eapol_frame(
             store.clone(),
             &raw_uplink_eapol(&CLIENT, &BSSID2, &m2)
-        ).unwrap(),
-        true
+        ).unwrap()
     );
     let frames = take_injected_eapol();
     assert_eq!(frames.len(), 1);
@@ -720,7 +718,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
         json!({"pmk": hex(&pmk), "msk": hex(&msk)}),
         None,
     );
-    let r = assoc(&store, AP1, false, true, Some(true), Some(WPA_KEY_MGMT_FT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP1, false, true, Some(true), Some(WPA_KEY_MGMT_FT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], false, "non-keyed AP owns M1");
     let anonce = [0x11u8; 32];
     let m1_eth = ptk::build_eapol_m1(&CLIENT, &BSSID1, &anonce, 7, 3);
@@ -784,7 +782,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
     // Non-11r OKC client roams to AP2: hostapd uses the preloaded PMKSA and
     // the monitor reports the new standard M2; controller derives a new TK
     // bound to AP2 without EAP.
-    let r = assoc(&store, AP2, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP2, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], false, "non-keyed AP2 owns M1");
     let anonce2 = [0x33u8; 32];
     let m1_eth = ptk::build_eapol_m1(&CLIENT, &BSSID2, &anonce2, 9, 2);
@@ -845,7 +843,7 @@ async fn non_keyed_roam_for_mode(mode: &str) {
 
 #[tokio::test]
 async fn emulated_non_keyed_ft_and_okc_roam() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     for mode in ["gre-decrypted", "vxlan", "local-breakout"] {
         non_keyed_roam_for_mode(mode).await;
     }
@@ -853,7 +851,7 @@ async fn emulated_non_keyed_ft_and_okc_roam() {
 
 #[tokio::test]
 async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let store = StateStore::new("roam-neighbors");
     // Anchor ap1 has two radios serving the same SSID; ap2/ap3 are same-floor
     // neighbors (<=20 m), ap5 is an adjacent-floor neighbor (<=10 m), ap4 is
@@ -948,7 +946,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
         json!("w2v5"),
         None,
     );
-    let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X as u32)).await;
+    let r = assoc(&store, AP1, false, true, Some(false), Some(WPA_KEY_MGMT_IEEE8021X)).await;
     assert_eq!(r["m1_sent"], false);
     crate::okc::on_pmk_available(&store, &mac_str(&CLIENT), crate::now_ms());
     let mut got: Vec<(String, String)> = Vec::new();
@@ -996,7 +994,7 @@ async fn neighbor_key_distribution_is_limited_to_floorplan_neighbors() {
 
 #[tokio::test]
 async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let store = StateStore::new("roam-ondemand");
     set_profile(&store, AP1, "wpa2", "", false, true, false);
     set_profile(&store, AP2, "wpa2", "", false, true, false);
@@ -1019,7 +1017,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
     let elapsed = t0.elapsed();
     assert!(elapsed < std::time::Duration::from_millis(5),
-            "on-demand key lookup took {:?}, want <5ms", elapsed);
+            "on-demand key lookup took {elapsed:?}, want <5ms");
     let pm = &resp["pmksa"];
     assert_eq!(pm["pmk"], hex(&pmk));
     let want = rsn_pmkid(&pmk, &BSSID2, &CLIENT, WPA_KEY_MGMT_IEEE8021X);
@@ -1055,7 +1053,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
     let resp = call(&store2, AP2, "POST", "/v1/agent/pmksa/get", &body_ft).await;
     let elapsed = t0.elapsed();
     assert!(elapsed < std::time::Duration::from_millis(5),
-            "keyed FT on-demand lookup took {:?}, want <5ms", elapsed);
+            "keyed FT on-demand lookup took {elapsed:?}, want <5ms");
     assert_eq!(resp["pmksa"]["pmk"], hex(&xxkey));
     let want_ft = rsn_pmkid(&xxkey, &BSSID2, &CLIENT, WPA_KEY_MGMT_FT_IEEE8021X);
     assert_eq!(resp["pmksa"]["pmkid"], hex(&want_ft));
@@ -1086,7 +1084,7 @@ async fn on_demand_pmksa_fetch_is_target_bound_and_under_5ms() {
 
 #[tokio::test]
 async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let store = StateStore::new("roam-scale");
     set_profile(&store, AP1, "wpa2", "", false, true, false);
     set_profile(&store, AP2, "wpa2", "", false, true, false);
@@ -1128,7 +1126,7 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
     let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body).await;
     let elapsed = t0.elapsed();
     assert!(elapsed < std::time::Duration::from_millis(5),
-            "fleet-scale on-demand lookup took {:?}, want <5ms", elapsed);
+            "fleet-scale on-demand lookup took {elapsed:?}, want <5ms");
     assert_eq!(resp["pmksa"]["pmk"], hex(&pmk));
     // Unknown client still takes the client-only PMK index path, not a full
     // state snapshot.
@@ -1137,13 +1135,13 @@ async fn on_demand_lookup_stays_under_5ms_at_fleet_scale() {
     let resp = call(&store, AP2, "POST", "/v1/agent/pmksa/get", &body_unknown).await;
     let elapsed = t0.elapsed();
     assert!(elapsed < std::time::Duration::from_millis(5),
-            "fleet-scale unknown-client lookup took {:?}, want <5ms", elapsed);
+            "fleet-scale unknown-client lookup took {elapsed:?}, want <5ms");
     assert!(resp["pmksa"].is_null());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_okc_and_keyed_ft_pmksa_distribution_storm() {
-    let _eap_lock = crate::eap_relay::test_lock();
+    let _eap_lock = crate::eap_relay::test_lock().await;
     let now = crate::now_ms();
     let pmk = [0x44u8; 32];
     let xxkey = [0x77u8; 32];

@@ -158,7 +158,7 @@ fn source_ip(frame: &[u8]) -> Option<String> {
     }
 }
 
-pub fn parse_frame(frame: &[u8]) -> Option<MdnsObservation> {
+#[must_use] pub fn parse_frame(frame: &[u8]) -> Option<MdnsObservation> {
     let payload = mdns_payload(frame)?;
     if payload.len() < 12 { return None; }
     let qd = u16::from_be_bytes([payload[4], payload[5]]) as usize;
@@ -261,7 +261,7 @@ pub fn parse_frame(frame: &[u8]) -> Option<MdnsObservation> {
 }
 
 /// All service types mentioned in a frame, for proxy whitelist decisions.
-pub fn services_in_frame(frame: &[u8]) -> Vec<String> {
+#[must_use] pub fn services_in_frame(frame: &[u8]) -> Vec<String> {
     let mut v: Vec<String> = parse_frame(frame)
         .map(|o| o.services.into_iter().collect())
         .unwrap_or_default();
@@ -314,7 +314,7 @@ pub fn record_frame(
     if obs.record_services.is_empty() { return; }
     let Some(mac) = mac_string(frame) else { return };
     let ip = source_ip(frame);
-    let _guard = MDNS_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = MDNS_DB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = vlan_key(vlan);
     let mut root = store
         .get(&key, now)
@@ -327,21 +327,20 @@ pub fn record_frame(
     // Drop stale device records inside the VLAN object.
     devices.retain(|_, v| {
         v.get("last_seen_ms")
-            .and_then(|x| x.as_u64())
-            .map(|t| now.saturating_sub(t) <= MDNS_DB_TTL_MS)
-            .unwrap_or(false)
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|t| now.saturating_sub(t) <= MDNS_DB_TTL_MS)
     });
     if !devices.contains_key(&mac) && devices.len() >= MAX_DEVICES_PER_VLAN {
         if let Some(oldest) = devices
             .iter()
-            .min_by_key(|(_, v)| v.get("last_seen_ms").and_then(|x| x.as_u64()).unwrap_or(0))
+            .min_by_key(|(_, v)| v.get("last_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(0))
             .map(|(k, _)| k.clone())
         {
             devices.remove(&oldest);
         }
     }
     let mut dev = devices.remove(&mac).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    let first = dev.get("first_seen_ms").and_then(|v| v.as_u64()).unwrap_or(now);
+    let first = dev.get("first_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(now);
     let mut services = dev
         .remove("services")
         .and_then(|v| v.as_object().cloned())
@@ -352,7 +351,7 @@ pub fn record_frame(
             .map(|(k, v)| {
                 (
                     k.clone(),
-                    v.get("last_seen_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                    v.get("last_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 )
             })
             .collect();
@@ -402,13 +401,13 @@ pub fn snapshot_json(store: &StateStore, at_ms: u64) -> Value {
         let Some(devices) = u.value.get("devices").and_then(|v| v.as_object()) else { continue };
         for (mac, dev) in devices {
             let Some(dobj) = dev.as_object() else { continue };
-            let last_seen = dobj.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let last_seen = dobj.get("last_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
             if at_ms.saturating_sub(last_seen) > MDNS_DB_TTL_MS { continue; }
             let mut svcs: Vec<Value> = Vec::new();
             if let Some(services) = dobj.get("services").and_then(|v| v.as_object()) {
                 for (svc, s) in services {
                     let Some(sobj) = s.as_object() else { continue };
-                    let slast = sobj.get("last_seen_ms").and_then(|v| v.as_u64()).unwrap_or(last_seen);
+                    let slast = sobj.get("last_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(last_seen);
                     if at_ms.saturating_sub(slast) > MDNS_DB_TTL_MS { continue; }
                     svcs.push(json!({
                         "service": svc,
@@ -426,7 +425,7 @@ pub fn snapshot_json(store: &StateStore, at_ms: u64) -> Value {
                 "ip": dobj.get("ip").cloned().unwrap_or(Value::Null),
                 "ap": dobj.get("ap").cloned().unwrap_or(Value::Null),
                 "area": dobj.get("area").cloned().unwrap_or(Value::Null),
-                "first_seen_ms": dobj.get("first_seen_ms").and_then(|v| v.as_u64()).unwrap_or(last_seen),
+                "first_seen_ms": dobj.get("first_seen_ms").and_then(serde_json::Value::as_u64).unwrap_or(last_seen),
                 "last_seen_ms": last_seen,
                 "services": svcs,
             }));

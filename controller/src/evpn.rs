@@ -1,5 +1,5 @@
 //! Explicit EVPN Type-2 ownership/mobility reconciliation and upstream-only
-//! ForwardVia redirect planning.
+//! `ForwardVia` redirect planning.
 //!
 //! The controller keeps client bindings in live state. This module turns that
 //! state into a deterministic plan:
@@ -8,7 +8,7 @@
 //!   port (`vxclients`); old owners withdraw it on roaming/failover;
 //! - when an owner's uplink is unhealthy but its AP tunnel is alive, the
 //!   client stays attached to the owner while upstream traffic is redirected
-//!   to the healthy peer's VTEP (ForwardVia);
+//!   to the healthy peer's VTEP (`ForwardVia`);
 //! - when the owner's AP tunnel is unhealthy, the healthy pair member takes
 //!   over the Type-2 route and the old owner withdraws it.
 //!
@@ -52,7 +52,7 @@ pub struct EvpnPlan {
     pub routes: Vec<LocalRoute>,
     /// Known client MACs whose local Type-2 route must be withdrawn.
     pub withdraw: Vec<String>,
-    /// Wired-side MACs redirected to the healthy peer during ForwardVia.
+    /// Wired-side MACs redirected to the healthy peer during `ForwardVia`.
     pub redirects: Vec<Redirect>,
     /// Effective forwarding decision per client (for metrics/diagnostics).
     pub decisions: BTreeMap<String, String>,
@@ -100,7 +100,7 @@ fn choose_attachment(
     if tunnel_ok(aps, ap, owner) {
         return Some(owner.to_string());
     }
-    let pair = aps.get(ap).map(|a| a.pair.as_slice()).unwrap_or(&[]);
+    let pair: &[String] = aps.get(ap).map_or(&[], |a| a.pair.as_slice());
     let mut candidates: Vec<&String> = pair
         .iter()
         .filter(|c| c.as_str() != owner && tunnel_ok(aps, ap, c))
@@ -223,8 +223,8 @@ pub fn plan_from_store(
                     .and_then(|a| ha::select_owner(&a.pair, &mac).ok().map(String::from))
             });
         let Some(owner) = owner else { continue };
-        let owner_epoch = fields.get("owner_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-        let vlan = fields.get("vlan").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok());
+        let owner_epoch = fields.get("owner_epoch").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let vlan = fields.get("vlan").and_then(serde_json::Value::as_u64).and_then(|v| u16::try_from(v).ok());
         let mut ips = Vec::new();
         for f in ["ipv4", "ipv6"] {
             // The field is an address list (legacy: a single string).
@@ -378,7 +378,7 @@ pub fn local_route_present(store: &StateStore, local_controller: &str, mac: &str
         .filter(|c| c.as_str() != owner && tunnel_ok(c))
         .collect();
     candidates.sort();
-    candidates.first().map(|c| c.as_str() == local_controller).unwrap_or(false)
+    candidates.first().is_some_and(|c| c.as_str() == local_controller)
 }
 
 /// Apply many bridge/ip commands through one `-batch -` process. Avoids
@@ -437,8 +437,8 @@ fn is_valid_mac(s: &str) -> bool {
 
 /// Parse `bridge fdb show` output into unicast MACs learned on wired bridge
 /// ports (the upstream router/host MACs that must be redirected during
-/// ForwardVia). Skips permanent/self entries and tunnel/registry ports.
-pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
+/// `ForwardVia`). Skips permanent/self entries and tunnel/registry ports.
+#[must_use] pub fn parse_wired_macs(fdb: &str) -> Vec<(String, Option<u16>)> {
     let mut out = Vec::new();
     for line in fdb.lines() {
         let toks: Vec<&str> = line.split_whitespace().collect();
@@ -548,7 +548,7 @@ fn fdb_replace_commands(keys: &[FdbKey]) -> Vec<String> {
 }
 
 /// Parse static FDB entries installed on tunnel devices. Permanent entries
-/// are deliberately skipped: FRR drops NUD_PERMANENT FDB notifications, and
+/// are deliberately skipped: FRR drops `NUD_PERMANENT` FDB notifications, and
 /// older controller builds used permanent entries on the dummy `vxclients`
 /// port that stole forwarding from the real tunnel ports.
 fn parse_static_tunnel_fdb(text: &str) -> Vec<FdbKey> {
@@ -575,11 +575,11 @@ fn parse_static_tunnel_fdb(text: &str) -> Vec<FdbKey> {
             .iter()
             .position(|t| *t == "dst")
             .and_then(|i| toks.get(i + 1))
-            .map(|s| s.to_string());
+            .map(|s| (*s).to_string());
         let self_entry = toks.iter().any(|t| *t == "self");
         out.push(FdbKey {
             mac: toks[0].to_ascii_lowercase(),
-            dev: dev.to_string(),
+            dev: (*dev).to_string(),
             vlan,
             dst,
             self_entry,
@@ -588,7 +588,7 @@ fn parse_static_tunnel_fdb(text: &str) -> Vec<FdbKey> {
     out
 }
 
-/// Parse remote-VTEP FDB entries (any flags, including FRR's extern_learn
+/// Parse remote-VTEP FDB entries (any flags, including FRR's `extern_learn`
 /// entries) for tunnel devices: (mac, dev, dst).
 fn parse_tunnel_dst_fdb(text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
@@ -602,7 +602,7 @@ fn parse_tunnel_dst_fdb(text: &str) -> Vec<(String, String, String)> {
             continue;
         }
         let Some(dst) = toks.iter().position(|t| *t == "dst").and_then(|i| toks.get(i + 1)) else { continue };
-        out.push((toks[0].to_ascii_lowercase(), dev.to_string(), dst.to_string()));
+        out.push((toks[0].to_ascii_lowercase(), (*dev).to_string(), (*dst).to_string()));
     }
     out
 }
@@ -928,7 +928,7 @@ mod tests {
               serde_json::json!(["2001:db8::10", "2001:db8::11"]));
         let plan = plan_from_store(&store, "controller0", 0, &[]);
         assert_eq!(plan.routes.len(), 1);
-        let ips: Vec<String> = plan.routes[0].ips.iter().map(|i| i.to_string()).collect();
+        let ips: Vec<String> = plan.routes[0].ips.iter().map(std::string::ToString::to_string).collect();
         assert_eq!(ips, vec!["10.0.0.10", "10.0.0.11", "2001:db8::10", "2001:db8::11"]);
 
         // Legacy single-string values keep working.
@@ -1024,7 +1024,7 @@ mod tests {
         let plan = plan_from_store(&store, "controller0", 0, &[]);
         let v6 = plan.routes.iter().find(|r| r.mac == "02:00:00:00:00:02")
             .expect("v6-only client gets a route");
-        assert!(v6.ips.iter().all(|ip| ip.is_ipv6()), "v6-only route: {:?}", v6.ips);
+        assert!(v6.ips.iter().all(std::net::IpAddr::is_ipv6), "v6-only route: {:?}", v6.ips);
         assert!(!v6.ips.is_empty());
     }
 

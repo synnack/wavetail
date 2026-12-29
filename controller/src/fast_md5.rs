@@ -31,7 +31,7 @@ pub struct Md5 {
 }
 
 impl Md5 {
-    pub fn new() -> Self {
+    #[must_use] pub fn new() -> Self {
         let mut ctx = Md5Ctx {
             a: 0,
             b: 0,
@@ -51,11 +51,11 @@ impl Md5 {
         if data.is_empty() {
             return;
         }
-        let ok = unsafe { MD5_Update(&mut self.ctx, data.as_ptr() as *const c_void, data.len()) };
+        let ok = unsafe { MD5_Update(&mut self.ctx, data.as_ptr().cast::<c_void>(), data.len()) };
         debug_assert_eq!(ok, 1);
     }
 
-    pub fn finalize(mut self) -> [u8; 16] {
+    #[must_use] pub fn finalize(mut self) -> [u8; 16] {
         let mut out = [0u8; 16];
         let ok = unsafe { MD5_Final(out.as_mut_ptr(), &mut self.ctx) };
         debug_assert_eq!(ok, 1);
@@ -74,7 +74,7 @@ mod tests {
     use super::Md5;
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::dp_protocol::hex_encode(bytes)
     }
 
     #[test]

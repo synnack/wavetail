@@ -38,7 +38,7 @@ pub struct HttpRequest {
     pub peer: String,
 }
 
-/// Static brand assets (WaveTail logo set), embedded in the binary.
+/// Static brand assets (`WaveTail` logo set), embedded in the binary.
 /// Dark variants have cream fur for dark surfaces; light variants have
 /// charcoal fur for light surfaces. The lockups add the wordmark.
 fn static_asset(path_only: &str) -> Option<(&'static str, &'static [u8])> {
@@ -67,7 +67,7 @@ fn security_headers() -> Vec<(String, String)> {
     ]
 }
 
-pub fn http_response(status: &str, content_type: &str, body: &[u8], extra: &[(String, String)]) -> Vec<u8> {
+#[must_use] pub fn http_response(status: &str, content_type: &str, body: &[u8], extra: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 512);
     out.extend_from_slice(
         format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len()).as_bytes()
@@ -245,7 +245,7 @@ fn is_basic_ops_ui_path(method: &str, path_only: &str) -> bool {
     }
     let decoded = crate::ui::percent_decode_public(path_only);
     let segs: Vec<&str> = decoded.trim_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["v1", "ui", "sta", _, "kick"] | ["v1", "ui", "sta", _, "reauth"])
+    matches!(segs.as_slice(), ["v1", "ui", "sta", _, "kick" | "reauth"])
 }
 
 fn role_allows_ui_mutation(role: Role, method: &str, path_only: &str) -> bool {
@@ -382,7 +382,7 @@ impl UiServer {
         if req.method == "GET" && path_only == "/v1/ui/oidc/login" {
             let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
             {
-                let mut attempts = self.oidc_attempts.lock().unwrap_or_else(|e| e.into_inner());
+                let mut attempts = self.oidc_attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !allow_oidc_login_attempt(&mut attempts, &req.peer, now_ms()) {
                     return error_json("429 Too Many Requests", "too many OIDC login attempts");
                 }
@@ -395,13 +395,13 @@ impl UiServer {
             if rng.fill(&mut state_b).is_err() || rng.fill(&mut nonce_b).is_err() || rng.fill(&mut verifier_b).is_err() {
                 return error_json("500 Internal Server Error", "rng failed");
             }
-            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let hex = crate::dp_protocol::hex_encode;
             let state = hex(&state_b);
             let nonce = hex(&nonce_b);
             let verifier = hex(&verifier_b);
             let challenge = crate::oidc::pkce_s256_challenge(&verifier);
             {
-                let mut p = self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = self.oidc_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 insert_oidc_pending(&mut p, state.clone(), nonce.clone(), verifier, now_ms(), MAX_OIDC_PENDING);
             }
             match oidc.authorization_url(&state, &nonce, &challenge).await {
@@ -415,7 +415,7 @@ impl UiServer {
                     );
                 }
                 Err(e) => {
-                    self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&state);
+                    self.oidc_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&state);
                     self.audit(&req, "-", "502 Bad Gateway", &format!("oidc discovery: {e}"));
                     return error_json("502 Bad Gateway", "OIDC discovery failed");
                 }
@@ -423,7 +423,7 @@ impl UiServer {
         }
         if req.method == "GET" && path_only == "/v1/ui/oidc/callback" {
             let Some(oidc) = &self.oidc else { return error_json("404 Not Found", "OIDC not configured"); };
-            let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let query = req.path.split_once('?').map_or("", |(_, q)| q);
             let mut code = None;
             let mut state = None;
             for part in query.split('&') {
@@ -440,12 +440,12 @@ impl UiServer {
             let Some(state_cookie) = cookies.get(OIDC_STATE_COOKIE) else {
                 return error_json("400 Bad Request", "missing OIDC state cookie");
             };
-            if ring::constant_time::verify_slices_are_equal(state_cookie.as_bytes(), state.as_bytes()).is_err() {
+            if !crate::wire::constant_time_eq(state_cookie.as_bytes(), state.as_bytes()) {
                 return error_json("400 Bad Request", "invalid OIDC state cookie");
             }
             let clear_state = oidc_state_cookie("", 0);
             let pending = {
-                let mut p = self.oidc_pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = self.oidc_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let now = now_ms();
                 p.retain(|_, (exp, _, _)| *exp > now);
                 p.remove(&state)
@@ -465,11 +465,9 @@ impl UiServer {
                     };
                     let token = self.auth.encode_session(&sess);
                     let max_age = self.auth.session_ttl_ms / 1000;
-                    let cookies = vec![
-                        cookie_header(SESSION_COOKIE, &token, max_age, true),
+                    let cookies = [cookie_header(SESSION_COOKIE, &token, max_age, true),
                         cookie_header(CSRF_COOKIE, &sess.csrf, max_age, false),
-                        clear_state,
-                    ];
+                        clear_state];
                     self.audit(&req, &id.username, "302 Found", "oidc login");
                     return http_response("302 Found", "text/plain", b"", &[
                         ("Location".into(), "/ui".into()),
@@ -511,9 +509,9 @@ impl UiServer {
             return json_response("200 OK", &serde_json::json!({"ok": true, "username": user.username, "role": user.role.as_str(), "csrf": sess.csrf}), &cookies);
         }
         if req.method == "POST" && path_only == "/v1/ui/logout" {
-            let actor = session.as_ref().map(|s| s.username.as_str()).unwrap_or("-");
+            let actor = session.as_ref().map_or("-", |s| s.username.as_str());
             if let Some(s) = &session {
-                if !self.auth.csrf_ok(s, req.headers.get("x-csrf-token").map(|x| x.as_str())) {
+                if !self.auth.csrf_ok(s, req.headers.get("x-csrf-token").map(std::string::String::as_str)) {
                     return error_json("403 Forbidden", "CSRF token required");
                 }
             }
@@ -540,7 +538,7 @@ impl UiServer {
                 self.audit(&req, &sess.username, "403 Forbidden", "role cannot write");
                 return error_json("403 Forbidden", "admin or redacted-viewer+basic-operations role required");
             }
-            if !self.auth.csrf_ok(&sess, req.headers.get("x-csrf-token").map(|x| x.as_str())) {
+            if !self.auth.csrf_ok(&sess, req.headers.get("x-csrf-token").map(std::string::String::as_str)) {
                 self.audit(&req, &sess.username, "403 Forbidden", "csrf");
                 return error_json("403 Forbidden", "CSRF token required");
             }
@@ -877,7 +875,7 @@ mod tests {
             path: "/v1/ui/overview?q=abc".into(),
             headers: HashMap::from([(
                 "cookie".to_string(),
-                format!("{}={token}", SESSION_COOKIE),
+                format!("{SESSION_COOKIE}={token}"),
             )]),
             body: Vec::new(),
             peer: "127.0.0.1".into(),

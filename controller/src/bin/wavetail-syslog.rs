@@ -113,7 +113,7 @@ async fn writer_task(mut rx: tokio::sync::mpsc::Receiver<Msg>) {
 fn spawn_reader(units: Vec<String>, stdin: bool, tx: tokio::sync::mpsc::Sender<Msg>) {
     std::thread::spawn(move || {
         if stdin {
-            for line in BufReader::new(std::io::stdin()).lines().filter_map(|l| l.ok()) {
+            for line in BufReader::new(std::io::stdin()).lines().filter_map(std::result::Result::ok) {
                 enqueue(&tx, Msg::Journal(line));
             }
             return;
@@ -128,7 +128,7 @@ fn spawn_reader(units: Vec<String>, stdin: bool, tx: tokio::sync::mpsc::Sender<M
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let Some(stdout) = child.stdout.take() {
-                        for line in BufReader::new(stdout).lines().filter_map(|l| l.ok()) {
+                        for line in BufReader::new(stdout).lines().filter_map(std::result::Result::ok) {
                             enqueue(&tx, Msg::Journal(line));
                         }
                     }

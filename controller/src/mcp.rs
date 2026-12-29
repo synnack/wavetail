@@ -27,7 +27,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 /// The tool catalog. Keep descriptions factual and short: they are model
 /// facing and double as the documentation of the read API surface.
-pub fn tools() -> Vec<Value> {
+#[must_use] pub fn tools() -> Vec<Value> {
     vec![
         tool(
             "get_config",
@@ -174,7 +174,7 @@ pub fn verify_api_key(store: &crate::StateStore, secret: &str) -> Option<(String
 
 /// Extract a bearer secret from HTTP headers (`Authorization: Bearer` or
 /// `X-Api-Key`), lowercase header names.
-pub fn bearer_from_headers(headers: &[(String, String)]) -> Option<String> {
+#[must_use] pub fn bearer_from_headers(headers: &[(String, String)]) -> Option<String> {
     for (k, v) in headers {
         let t = v.trim();
         if k == "authorization" {
@@ -228,7 +228,7 @@ fn urlencode(s: &str) -> String {
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' => {
-                out.push(b as char)
+                out.push(b as char);
             }
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -336,7 +336,7 @@ mod tests {
         let tools = tools();
         assert!(tools.len() >= 6);
         for t in &tools {
-            assert!(t.get("name").and_then(|n| n.as_str()).map(|s| !s.is_empty()).unwrap_or(false));
+            assert!(t.get("name").and_then(|n| n.as_str()).is_some_and(|s| !s.is_empty()));
             assert!(t.get("description").is_some());
             assert_eq!(t["inputSchema"]["type"], "object");
         }
@@ -392,7 +392,7 @@ mod tests {
         // Malformed body → Err so the HTTP layer answers 400.
         assert!(dispatch_streamable_http_body(b"not json").await.is_err());
         // Empty batch → 400 with error body.
-        let (st, _) = dispatch_streamable_http_body(br#"[]"#).await.unwrap();
+        let (st, _) = dispatch_streamable_http_body(br"[]").await.unwrap();
         assert_eq!(st, 400);
     }
 

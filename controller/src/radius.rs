@@ -31,7 +31,7 @@ fn hmac_md5_states(secret: &[u8]) -> (Md5, Md5) {
         let mut guard = cell.borrow_mut();
         if let Some((cached_secret, ipad, opad)) = guard.as_ref() {
             if cached_secret.as_slice() == secret {
-                return (ipad.clone(), opad.clone());
+                return (*ipad, *opad);
             }
         }
         let mut key_block = [0u8; MD5_BLOCK_LEN];
@@ -53,7 +53,7 @@ fn hmac_md5_states(secret: &[u8]) -> (Md5, Md5) {
         inner.update(&ipad);
         let mut outer = Md5::new();
         outer.update(&opad);
-        *guard = Some((secret.to_vec(), inner.clone(), outer.clone()));
+        *guard = Some((secret.to_vec(), inner, outer));
         (inner, outer)
     })
 }
@@ -171,7 +171,7 @@ impl Packet {
         })
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    #[must_use] pub fn encode(&self) -> Vec<u8> {
         self.encode_with_authenticator(&self.authenticator, false)
     }
 
@@ -205,11 +205,11 @@ impl Packet {
         out
     }
 
-    pub fn get(&self, typ: u8) -> Option<&[u8]> {
+    #[must_use] pub fn get(&self, typ: u8) -> Option<&[u8]> {
         self.attrs.iter().find(|a| a.typ == typ).map(|a| a.value.as_slice())
     }
 
-    pub fn get_all(&self, typ: u8) -> Vec<&[u8]> {
+    #[must_use] pub fn get_all(&self, typ: u8) -> Vec<&[u8]> {
         self.attrs
             .iter()
             .filter(|a| a.typ == typ)
@@ -217,13 +217,13 @@ impl Packet {
             .collect()
     }
 
-    pub fn get_string(&self, typ: u8) -> Option<String> {
+    #[must_use] pub fn get_string(&self, typ: u8) -> Option<String> {
         self.get(typ)
             .map(|v| String::from_utf8_lossy(v).to_string())
     }
 
     /// Borrow a UTF-8 attribute value without allocating (hot accept path).
-    pub fn get_str(&self, typ: u8) -> Option<&str> {
+    #[must_use] pub fn get_str(&self, typ: u8) -> Option<&str> {
         std::str::from_utf8(self.get(typ)?).ok()
     }
 
@@ -260,11 +260,11 @@ impl Packet {
         self.attrs.retain(|a| a.typ != typ);
     }
 
-    pub fn has_eap_message(&self) -> bool {
+    #[must_use] pub fn has_eap_message(&self) -> bool {
         self.attrs.iter().any(|a| a.typ == ATTR_EAP_MESSAGE)
     }
 
-    pub fn message_authenticator_attr(&self) -> Option<&Attribute> {
+    #[must_use] pub fn message_authenticator_attr(&self) -> Option<&Attribute> {
         self.attrs
             .iter()
             .find(|a| a.typ == ATTR_MESSAGE_AUTHENTICATOR && a.value.len() == RADIUS_MSG_AUTH_LEN)
@@ -291,7 +291,7 @@ fn parse_tunnel_type_value(v: &[u8]) -> Result<(u8, u32), String> {
         return Err("bad Tunnel-Type/Tunnel-Medium-Type attribute".into());
     }
     let tag = v[0];
-    let val = ((v[1] as u32) << 16) | ((v[2] as u32) << 8) | v[3] as u32;
+    let val = (u32::from(v[1]) << 16) | (u32::from(v[2]) << 8) | u32::from(v[3]);
     Ok((tag, val))
 }
 
@@ -304,12 +304,12 @@ fn parse_tunnel_group_id_value(v: &[u8]) -> Result<(u8, u16), String> {
     } else {
         (0, v)
     };
-    if digits.is_empty() || digits.len() > 4 || !digits.iter().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || digits.len() > 4 || !digits.iter().all(u8::is_ascii_digit) {
         return Err("invalid Tunnel-Private-Group-ID".into());
     }
     let mut id: u32 = 0;
     for b in digits {
-        id = id * 10 + (b - b'0') as u32;
+        id = id * 10 + u32::from(b - b'0');
     }
     if id == 0 || id > 4094 {
         return Err(format!("VLAN id {id} out of range (1..4094)"));
@@ -393,7 +393,7 @@ pub fn remove_mppe_keys(packet: &mut Packet) {
     remove_ms_mppe_keys(packet);
 }
 
-pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
+#[must_use] pub fn verify_request_authenticator(packet: &Packet, secret: &[u8]) -> bool {
     // Only accounting/status requests use a computed Request Authenticator.
     let bytes = packet.encode_with_authenticator(&[0u8; RADIUS_AUTHENTICATOR_LEN], false);
     let mut h = Md5::new();
@@ -412,7 +412,7 @@ pub fn sign_request_authenticator(packet: &mut Packet, secret: &[u8]) {
     packet.authenticator.copy_from_slice(&digest);
 }
 
-pub fn verify_response_authenticator(packet: &Packet, request_auth: &[u8; 16], secret: &[u8]) -> bool {
+#[must_use] pub fn verify_response_authenticator(packet: &Packet, request_auth: &[u8; 16], secret: &[u8]) -> bool {
     // The response authenticator calculation uses the Request Authenticator in
     // the header and the response attributes (including Message-Authenticator).
     let bytes = packet.encode_with_authenticator(request_auth, false);
@@ -434,7 +434,7 @@ pub fn sign_response_authenticator(packet: &mut Packet, request_auth: &[u8; 16],
 
 /// Verify a response authenticator directly on raw wire bytes, avoiding a
 /// full Packet parse on the EAP hot path.
-pub fn verify_response_authenticator_raw(
+#[must_use] pub fn verify_response_authenticator_raw(
     raw: &[u8],
     request_auth: &[u8; 16],
     secret: &[u8],
@@ -454,7 +454,7 @@ pub fn verify_response_authenticator_raw(
 /// Verify the Message-Authenticator attribute directly on raw wire bytes.
 /// Uses a thread-local scratch copy so the hot path does not allocate a
 /// Packet or its attribute vectors.
-pub fn verify_message_authenticator_raw(
+#[must_use] pub fn verify_message_authenticator_raw(
     raw: &[u8],
     request_auth: Option<&[u8; 16]>,
     secret: &[u8],
@@ -482,7 +482,7 @@ pub fn verify_message_authenticator_raw(
 
 /// Verify Message-Authenticator when the caller already located its value
 /// offset during its own attribute scan (saves a second scan per reply).
-pub fn verify_message_authenticator_raw_at(
+#[must_use] pub fn verify_message_authenticator_raw_at(
     raw: &[u8],
     ma_off: usize,
     request_auth: Option<&[u8; 16]>,
@@ -516,7 +516,7 @@ fn push_wire_attr(out: &mut Vec<u8>, typ: u8, value: &[u8]) {
 /// Build an Access-Request wire packet with its Message-Authenticator set,
 /// without allocating a Packet or attribute vectors.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_access_request(
+#[must_use] pub fn encode_access_request(
     id: u8,
     authenticator: [u8; 16],
     client_s: &str,
@@ -528,7 +528,7 @@ pub fn encode_access_request(
     nas_identifier: &str,
     secret: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128 + eap.len() + state.map_or(0, |s| s.len()) + ssid.len());
+    let mut out = Vec::with_capacity(128 + eap.len() + state.map_or(0, <[u8]>::len) + ssid.len());
     out.extend_from_slice(&[ACCESS_REQUEST, id, 0, 0]);
     out.extend_from_slice(&authenticator);
     if !user_name.is_empty() {
@@ -570,7 +570,7 @@ pub fn encode_access_request(
 /// is MD5(code+id+len+16 zeros+attrs+secret), avoiding Packet/attribute Vecs
 /// on the EAP accept accounting path.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_accounting_request(
+#[must_use] pub fn encode_accounting_request(
     id: u8,
     status_type: u32,
     session_id: &str,
@@ -611,7 +611,7 @@ pub fn encode_accounting_request(
     out
 }
 
-pub fn verify_message_authenticator(
+#[must_use] pub fn verify_message_authenticator(
     packet: &Packet,
     request_auth: Option<&[u8; 16]>,
     secret: &[u8],
@@ -735,7 +735,7 @@ pub fn decrypt_user_password(
     Ok(out)
 }
 
-pub fn encrypt_user_password(
+#[must_use] pub fn encrypt_user_password(
     plain: &[u8],
     secret: &[u8],
     request_auth: &[u8; 16],
@@ -787,10 +787,10 @@ pub fn decrypt_mppe_key(
     if key_len == 0 || 1 + key_len > plain.len() {
         return Err("bad mppe key length".into());
     }
-    Ok(plain[1..1 + key_len].to_vec())
+    Ok(plain[1..=key_len].to_vec())
 }
 
-pub fn encrypt_mppe_key(
+#[must_use] pub fn encrypt_mppe_key(
     key: &[u8],
     salt: [u8; 2],
     secret: &[u8],
@@ -901,11 +901,13 @@ fn remove_ms_mppe_keys(packet: &mut Packet) {
     packet.attrs = new_attrs;
 }
 
+type MskPair = (Vec<u8>, Vec<u8>);
+
 pub fn extract_msk(
     packet: &Packet,
     secret: &[u8],
     request_auth: &[u8; 16],
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+) -> Result<Option<MskPair>, String> {
     let mut recv = None;
     let mut send = None;
     for attr in &packet.attrs {
@@ -956,7 +958,7 @@ pub fn replace_mppe_keys(
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     let mut count = 0;
-    for part in s.trim().split(|c| c == ':' || c == '-') {
+    for part in s.trim().split([':', '-']) {
         if count >= 6 {
             return None;
         }
@@ -967,7 +969,7 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 }
 
 /// Test hook: hex-encode bytes (for comparing captured PMKs).
-pub fn test_hex(b: &[u8]) -> String {
+#[must_use] pub fn test_hex(b: &[u8]) -> String {
     hex(b)
 }
 
@@ -1010,7 +1012,7 @@ pub(crate) fn ssid_from_called_station(s: &str) -> Option<String> {
 }
 
 /// Collect the three identity attributes used by accept capture in one pass.
-fn wire_attr_values<'a>(raw: &'a [u8]) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
+fn wire_attr_values(raw: &[u8]) -> (Option<&str>, Option<&str>, Option<&str>) {
     let (mut user, mut calling, mut called) = (None, None, None);
     if raw.len() < 20 {
         return (user, calling, called);
@@ -1037,7 +1039,7 @@ fn wire_attr_values<'a>(raw: &'a [u8]) -> (Option<&'a str>, Option<&'a str>, Opt
     (user, calling, called)
 }
 
-pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6]) -> [u8; 16] {
+#[must_use] pub fn derive_pmkid(pmk: &[u8], aa: &[u8; 6], spa: &[u8; 6]) -> [u8; 16] {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, pmk);
     let mut ctx = ring::hmac::Context::with_key(&key);
     ctx.update(b"PMK Name");
@@ -1053,7 +1055,7 @@ fn extract_msk_wire(
     raw: &[u8],
     secret: &[u8],
     request_auth: &[u8; 16],
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+) -> Result<Option<MskPair>, String> {
     if raw.len() < 20 {
         return Ok(None);
     }
@@ -1099,7 +1101,7 @@ fn extract_msk_wire(
 /// Captured EAP key material from an Access-Accept.
 pub struct CapturedPmk {
     pub pmk: [u8; 32],
-    /// FT XXKey = second 256 bits of the MSK when the MSK carries them.
+    /// FT `XXKey` = second 256 bits of the MSK when the MSK carries them.
     pub xxkey: Option<[u8; 32]>,
 }
 
@@ -1292,7 +1294,7 @@ fn capture_pmk_from_msk(
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
     let pmk_expires = Some(now_ms() + crate::DAY_MS);
     let record = crate::PmkRecord { pmk, msk, pmkid };
-    if let Some(b) = batch.as_deref_mut() {
+    if let Some(b) = batch {
         b.set_eap_auth_at(&client_key, accept_now, eap_expires);
         b.set_pmk_record(&client_key, &ssid, record, pmk_expires);
     } else {
@@ -1328,8 +1330,7 @@ pub fn accounting_presence(
     let status_code = packet
         .get(ATTR_ACCT_STATUS_TYPE)
         .filter(|v| v.len() == 4)
-        .map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
-        .unwrap_or(0);
+        .map_or(0, |v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
     let status = match status_code {
         ACCT_STATUS_START => "Start",
         ACCT_STATUS_STOP => "Stop",
@@ -1354,7 +1355,7 @@ pub fn accounting_presence(
     }
     let u32_be = |v: Option<&[u8]>| -> u64 {
         match v {
-            Some(v) if v.len() == 4 => u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as u64,
+            Some(v) if v.len() == 4 => u64::from(u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
             _ => 0,
         }
     };

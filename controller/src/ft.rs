@@ -41,7 +41,7 @@ fn hex_encode(b: &[u8]) -> String {
 
 /// Mobility domain: deterministic 2-byte ID shared by every AP serving the
 /// same SSID.
-pub fn mobility_domain(ssid: &str) -> [u8; 2] {
+#[must_use] pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"wavetail-ft-mdid:");
     ctx.update(ssid.as_bytes());
@@ -49,7 +49,7 @@ pub fn mobility_domain(ssid: &str) -> [u8; 2] {
     [d.as_ref()[0], d.as_ref()[1]]
 }
 
-pub fn mobility_domain_hex(ssid: &str) -> String {
+#[must_use] pub fn mobility_domain_hex(ssid: &str) -> String {
     hex_encode(&mobility_domain(ssid))
 }
 
@@ -57,13 +57,13 @@ pub fn mobility_domain_hex(ssid: &str) -> String {
 /// accepts a 64-hex-char key directly; every AP in the mobility domain gets
 /// the same value over the mTLS control channel.
 /// Shared R0KH-ID for controller-keyed FT BSSes of one SSID. Hostapd
-/// derives PMK-R0 from the XXKey and this ID on each target BSS, so no
+/// derives PMK-R0 from the `XXKey` and this ID on each target BSS, so no
 /// neighbor AP key preprovisioning or RRB exchange is needed.
-pub fn keyed_r0kh_id(ssid: &str) -> String {
+#[must_use] pub fn keyed_r0kh_id(ssid: &str) -> String {
     format!("{FT_R0KH_PREFIX}{}", mobility_domain_hex(ssid))
 }
 
-pub fn rrb_key_hex(ssid: &str) -> String {
+#[must_use] pub fn rrb_key_hex(ssid: &str) -> String {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"wavetail-ft-rrb-key:");
     ctx.update(ssid.as_bytes());
@@ -72,7 +72,7 @@ pub fn rrb_key_hex(ssid: &str) -> String {
 
 /// R0KH-ID (`nas_identifier`) for one BSS. Must be 1..=48 octets and unique
 /// per BSS (hostapd's recommendation).
-pub fn r0kh_id(ap_cn: &str, iface: &str) -> String {
+#[must_use] pub fn r0kh_id(ap_cn: &str, iface: &str) -> String {
     let mut s = format!("{ap_cn}-{iface}");
     if s.len() > R0KH_ID_MAX_LEN {
         s.truncate(R0KH_ID_MAX_LEN);
@@ -132,16 +132,16 @@ fn profile_from_value(v: &serde_json::Value) -> Option<ProfileInfo> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        ft: v.get("ft").and_then(|x| x.as_bool()).unwrap_or(false),
-        okc: v.get("okc").and_then(|x| x.as_bool()).unwrap_or(false),
+        ft: v.get("ft").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        okc: v.get("okc").and_then(serde_json::Value::as_bool).unwrap_or(false),
         controller_keyed: v
             .get("controller_keyed")
-            .and_then(|x| x.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
         md_hex: v
             .get("mobility_domain")
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .unwrap_or_else(|| mobility_domain_hex(
                 v.get("ssid").and_then(|x| x.as_str()).unwrap_or(""),
             )),
@@ -162,7 +162,7 @@ pub(crate) fn profile_for(store: &StateStore, ap_cn: &str, iface: &str, at: u64)
     }
     let value = find_profile(store, ap_cn, iface, at).map(Arc::new);
     if let Ok(mut guard) = store.ft_profile_cache.lock() {
-        if guard.as_ref().map(|(s, _)| *s != seq).unwrap_or(true) {
+        if guard.as_ref().is_none_or(|(s, _)| *s != seq) {
             *guard = Some((seq, std::collections::HashMap::new()));
         }
         if let Some((_, map)) = guard.as_mut() {
@@ -263,7 +263,7 @@ fn floor_number(fp: &crate::rf::Floorplan) -> f64 {
         .floor
         .chars()
         .rev()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect::<String>()
         .chars()
         .rev()
@@ -310,7 +310,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
         }
         let pos = value.get("position").and_then(|v| v.as_str()).unwrap_or("");
         let parts: Vec<&str> = pos
-            .split(|c: char| c == ',' || c == ' ')
+            .split([',', ' '])
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() < 2 {
@@ -377,7 +377,7 @@ pub fn neighbor_aps(store: &StateStore, ap_cn: &str, at: u64) -> Vec<String> {
         if let Some(c) = guard.as_ref() {
             if c.seq == seq
                 && at >= c.computed_at
-                && c.valid_until.map_or(true, |v| at < v)
+                && c.valid_until.is_none_or(|v| at < v)
             {
                 return neighbors_from_positions(&c.positions, ap_cn);
             }
@@ -426,7 +426,7 @@ fn target_cache_put(
     value: &Option<Arc<ProfileTargetResult>>,
 ) {
     let Ok(mut guard) = cache.lock() else { return };
-    if guard.as_ref().map(|(s, _)| *s != seq).unwrap_or(true) {
+    if guard.as_ref().is_none_or(|(s, _)| *s != seq) {
         *guard = Some((seq, std::collections::HashMap::new()));
     }
     if let Some((_, map)) = guard.as_mut() {
@@ -455,7 +455,7 @@ pub(crate) fn okc_targets(
         }
         let neighbors = neighbor_aps(store, ap_cn, at);
         let neighbor_set: std::collections::HashSet<&str> =
-            neighbors.iter().map(|s| s.as_str()).collect();
+            neighbors.iter().map(std::string::String::as_str).collect();
         let all_aps = store.ap_names();
         let mut targets = Vec::new();
         for peer_ap in all_aps {
@@ -503,7 +503,7 @@ pub(crate) fn keyed_targets(
         }
         let neighbors = neighbor_aps(store, ap_cn, at);
         let neighbor_set: std::collections::HashSet<&str> =
-            neighbors.iter().map(|s| s.as_str()).collect();
+            neighbors.iter().map(std::string::String::as_str).collect();
         let all_aps = store.ap_names();
         let mut targets = Vec::new();
         for peer_ap in all_aps {
@@ -564,7 +564,7 @@ pub fn ft_peer_config(
     let self_r0 = r0kh_id(ap_cn, iface);
     let neighbors = neighbor_aps(store, ap_cn, at);
     let neighbor_set: std::collections::HashSet<&str> =
-        neighbors.iter().map(|s| s.as_str()).collect();
+        neighbors.iter().map(std::string::String::as_str).collect();
 
     let mut r0kh: Vec<String> = Vec::new();
     let mut r1kh: Vec<String> = Vec::new();
@@ -712,8 +712,7 @@ pub fn on_client_assoc(
         let fresh = aps.iter().all(|ap| {
             cache
                 .get(ap)
-                .map(|(s, t)| *s == seq && at < t.saturating_add(FT_PEER_CACHE_TTL_MS))
-                .unwrap_or(false)
+                .is_some_and(|(s, t)| *s == seq && at < t.saturating_add(FT_PEER_CACHE_TTL_MS))
         });
         if fresh {
             return;
@@ -960,7 +959,7 @@ mod tests {
         }
         let start = std::time::Instant::now();
         for i in 0..100u32 {
-            let mac = format!("02:aa:bb:00:00:{:02x}", i);
+            let mac = format!("02:aa:bb:00:00:{i:02x}");
             on_client_assoc(&s, "ap1", "w2v5", &mac, true, now);
         }
         let elapsed = start.elapsed();

@@ -1,7 +1,7 @@
 //! Dataplane shard worker process.
 //!
 //! Each worker owns one CPU, one TAP device (`split<N>`), one uplink
-//! AF_PACKET socket (kernel fanout by client-MAC hash), one downlink TX
+//! `AF_PACKET` socket (kernel fanout by client-MAC hash), one downlink TX
 //! socket, and all per-client mutable state for its shard. The control plane
 //! pushes rare state snapshots/interface maps over a Unix socket; packet
 //! processing has no per-packet IPC or shared locks.
@@ -197,7 +197,7 @@ fn handle_ctrl_msg(w: &mut Worker, msg: CtrlMsg) -> bool {
 }
 
 fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
-    use crate::wire::*;
+    use crate::wire::{ETH_ALEN, ETH_HDR_LEN, MAC_MULTICAST_BIT};
     if frame.len() < ETH_HDR_LEN {
         return;
     }
@@ -214,7 +214,7 @@ fn handle_downlink_frame(w: &mut Worker, frame: &[u8], vid: u16, now: u64) {
         let shared = &w.shared;
         let tx_state = &mut w.tx_state;
         let acl_cache = &w.acl_cache;
-        for (client, crypto) in w.crypto_cache.iter() {
+        for (client, crypto) in &w.crypto_cache {
             if now >= crypto.expires_at_ms
                 || dataplane::effective_client_vlan(crypto.vlan, default_vlan) != vid
             {
@@ -342,7 +342,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
         ctrl,
         ctrl_inbuf: Vec::new(),
         last_octet_flush: Instant::now(),
-        last_vlan_refresh: Instant::now() - Duration::from_secs(1),
+        last_vlan_refresh: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
     };
     send_ctrl(&mut w.ctrl, &WorkerMsg::Ready { shard })?;
 
@@ -398,7 +398,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             let n = unsafe {
                 libc::read(
                     w.tap_fd,
-                    tap_buf.as_mut_ptr() as *mut libc::c_void,
+                    tap_buf.as_mut_ptr().cast::<libc::c_void>(),
                     tap_buf.len(),
                 )
             };
@@ -415,10 +415,10 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             let n = unsafe {
                 libc::recvfrom(
                     w.rx_fd,
-                    rx_buf.as_mut_ptr() as *mut libc::c_void,
+                    rx_buf.as_mut_ptr().cast::<libc::c_void>(),
                     rx_buf.len(),
                     0,
-                    &mut sll as *mut _ as *mut libc::sockaddr,
+                    (&raw mut sll).cast::<libc::sockaddr>(),
                     &mut slen,
                 )
             };
@@ -477,7 +477,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                             let w = unsafe {
                                 libc::write(
                                     tap_fd,
-                                    eth.as_ptr() as *const libc::c_void,
+                                    eth.as_ptr().cast::<libc::c_void>(),
                                     eth.len(),
                                 )
                             };

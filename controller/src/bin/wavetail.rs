@@ -642,18 +642,18 @@ fn value_options_with_context(root: &str, prop: &str, ctx: &CompletionContext) -
     if root == "ssid-profile" && prop == "client-role" {
         return ctx.client_roles.clone();
     }
-    value_options_for(root, prop).iter().map(|s| s.to_string()).collect()
+    value_options_for(root, prop).iter().map(|s| (*s).to_string()).collect()
 }
 
 fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) -> Vec<String> {
     if rest.is_empty() {
-        return ROOTS.iter().map(|s| s.to_string()).collect();
+        return ROOTS.iter().map(|s| (*s).to_string()).collect();
     }
     if rest[0] == "ui-users" {
         if rest.len() == 1 { return vec!["ui-user".to_string()]; }
         if rest[1] == "ui-user" {
             if rest.len() == 2 { return ctx.ui_users.clone(); }
-            if rest.len() == 3 { return UI_USER_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if rest.len() == 3 { return UI_USER_PROPS.iter().map(|s| (*s).to_string()).collect(); }
             if with_values && rest.len() == 4 {
                 let Ok(prop) = unique_prefix(rest[3], UI_USER_PROPS) else { return Vec::new(); };
                 return value_options_with_context("ui-user", prop, ctx);
@@ -663,14 +663,14 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     }
     if rest[0] == "client-role" {
         if rest.len() == 1 { return ctx.client_roles.clone(); }
-        if rest.len() == 2 { return CLIENT_ROLE_PROPS.iter().map(|s| s.to_string()).collect(); }
+        if rest.len() == 2 { return CLIENT_ROLE_PROPS.iter().map(|s| (*s).to_string()).collect(); }
         if rest.len() >= 3 && rest[2] == "acl" {
             if rest.len() == 3 { return vec!["rule".to_string()]; }
             if rest.len() == 4 { return vec!["<rule-name>".to_string()]; }
-            if rest.len() == 5 { return CLIENT_ROLE_RULE_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if rest.len() == 5 { return CLIENT_ROLE_RULE_PROPS.iter().map(|s| (*s).to_string()).collect(); }
             if with_values && rest.len() == 6 {
                 let Ok(field) = unique_prefix(rest[5], CLIENT_ROLE_RULE_PROPS) else { return Vec::new(); };
-                return value_options_for("client-role", field).iter().map(|s| s.to_string()).collect();
+                return value_options_for("client-role", field).iter().map(|s| (*s).to_string()).collect();
             }
             return Vec::new();
         }
@@ -684,7 +684,7 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
         if rest.len() == 1 { return vec!["api-key".to_string()]; }
         if rest[1] == "api-key" {
             if rest.len() == 2 { return ctx.api_keys.clone(); }
-            if rest.len() == 3 { return API_KEY_PROPS.iter().map(|s| s.to_string()).collect(); }
+            if rest.len() == 3 { return API_KEY_PROPS.iter().map(|s| (*s).to_string()).collect(); }
             if with_values && rest.len() == 4 {
                 let Ok(prop) = unique_prefix(rest[3], API_KEY_PROPS) else { return Vec::new(); };
                 return value_options_with_context("api-key", prop, ctx);
@@ -697,7 +697,7 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     };
     if rest.len() == 1 {
         if root == "site" {
-            return SITE_PROPS.iter().map(|s| s.to_string()).collect();
+            return SITE_PROPS.iter().map(|s| (*s).to_string()).collect();
         }
         return ctx.names_for_root(root);
     }
@@ -710,7 +710,7 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     }
     if root == "syslog" {
         if rest.len() == 1 {
-            return SYSLOG_PROPS.iter().map(|s| s.to_string()).collect();
+            return SYSLOG_PROPS.iter().map(|s| (*s).to_string()).collect();
         }
         if with_values && rest.len() == 2 {
             let Ok(prop) = unique_prefix(rest[1], SYSLOG_PROPS) else { return Vec::new(); };
@@ -720,17 +720,17 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     }
     let props = props_for_root(root);
     if rest.len() == 2 {
-        return props.iter().map(|s| s.to_string()).collect();
+        return props.iter().map(|s| (*s).to_string()).collect();
     }
     let Ok(prop) = unique_prefix(rest[2], props) else {
         return Vec::new();
     };
     if (root == "ap-group" || root == "ap") && prop == "radio" {
         if rest.len() == 3 {
-            return BANDS.iter().map(|s| s.to_string()).collect();
+            return BANDS.iter().map(|s| (*s).to_string()).collect();
         }
         if rest.len() == 4 {
-            return RADIO_CHILDREN.iter().map(|s| s.to_string()).collect();
+            return RADIO_CHILDREN.iter().map(|s| (*s).to_string()).collect();
         }
         if rest.len() == 5 {
             return match rest[4] {
@@ -743,7 +743,7 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
     }
     if root == "vlan" && prop == "routed-interface" {
         if rest.len() == 3 {
-            return ROUTED_INTERFACE_PROPS.iter().map(|s| s.to_string()).collect();
+            return ROUTED_INTERFACE_PROPS.iter().map(|s| (*s).to_string()).collect();
         }
         if rest.len() == 4 {
             let Ok(child) = unique_prefix(rest[3], ROUTED_INTERFACE_PROPS) else { return Vec::new(); };
@@ -758,7 +758,7 @@ fn path_completion(rest: &[&str], ctx: &CompletionContext, with_values: bool) ->
             return vec!["<ppsk-name>".to_string()];
         }
         if rest.len() == 4 {
-            return PRIVATE_PSK_PROPS.iter().map(|s| s.to_string()).collect();
+            return PRIVATE_PSK_PROPS.iter().map(|s| (*s).to_string()).collect();
         }
         if rest.len() == 5 {
             let Ok(field) = unique_prefix(rest[4], PRIVATE_PSK_PROPS) else { return Vec::new(); };
@@ -782,7 +782,7 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["show", "pmk"] => vec![("[<client-prefix>]", "Optional client MAC prefix")],
         ["show", "mdns"] => vec![("[<filter>]", "Optional service/device filter")],
         ["show", "configuration", _] => vec![("<name>", "Configuration item name")],
-        ["kick"] | ["reauth"] => vec![("<mac>", "Client MAC address")],
+        ["kick" | "reauth"] => vec![("<mac>", "Client MAC address")],
         ["get-pmk"] => vec![("<client>", "Client MAC address")],
         ["get-field"] => vec![("<client>", "Client MAC address"), ("<field>", "State field name")],
         ["get-field", _] => vec![("<field>", "State field name")],
@@ -791,17 +791,17 @@ fn placeholder_options(tokens: &[&str]) -> Vec<(&'static str, &'static str)> {
         ["set-field", _, _] => vec![("<json-value>", "JSON value")],
         ["disconnect"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("[<port>]", "RADIUS port (default 3799)"), ("[<secret>]", "RADIUS shared secret")],
         ["client-address-add"] => vec![("<ap-ip>", "AP IP address"), ("<client-mac>", "Client MAC address"), ("<client-ip>", "Client IPv4/IPv6 address")],
-        ["load", "override"] | ["load", "merge"] => vec![("<file>", "Configuration file path")],
+        ["load", "override" | "merge"] => vec![("<file>", "Configuration file path")],
         ["rollback"] => vec![("[<n>]", "Number of commits to roll back (default 1)")],
-        ["set", "ui-user"] | ["delete", "ui-user"] => vec![("<username>", "UI username")],
-        ["set", "api-key"] | ["delete", "api-key"] => vec![("<name>", "API key name")],
-        ["set", "vlan"] | ["delete", "vlan"] => vec![("<vlan-name|id>", "VLAN name or numeric id")],
-        ["set", "blacklist"] | ["delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
-        ["set", "client-role"] | ["delete", "client-role"] => vec![("<role-name>", "Client role name")],
-        ["set", "ap"] | ["delete", "ap"] => vec![("<ap-name>", "AP name")],
-        ["set", "ssid-profile"] | ["delete", "ssid-profile"] => vec![("<profile>", "SSID profile name")],
-        ["set", "radio-profile"] | ["delete", "radio-profile"] => vec![("<profile>", "Radio profile name")],
-        ["set", "ap-group"] | ["delete", "ap-group"] => vec![("<ap-group>", "AP group name")],
+        ["set" | "delete", "ui-user"] => vec![("<username>", "UI username")],
+        ["set" | "delete", "api-key"] => vec![("<name>", "API key name")],
+        ["set" | "delete", "vlan"] => vec![("<vlan-name|id>", "VLAN name or numeric id")],
+        ["set" | "delete", "blacklist"] => vec![("<mac>", "Client MAC address")],
+        ["set" | "delete", "client-role"] => vec![("<role-name>", "Client role name")],
+        ["set" | "delete", "ap"] => vec![("<ap-name>", "AP name")],
+        ["set" | "delete", "ssid-profile"] => vec![("<profile>", "SSID profile name")],
+        ["set" | "delete", "radio-profile"] => vec![("<profile>", "Radio profile name")],
+        ["set" | "delete", "ap-group"] => vec![("<ap-group>", "AP group name")],
         _ => Vec::new(),
     }
 }
@@ -810,7 +810,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
     if let Some(pipe_pos) = tokens.iter().rposition(|t| *t == "|") {
         let stage = &tokens[pipe_pos + 1..];
         if stage.is_empty() {
-            return PIPE_STAGES.iter().map(|s| s.to_string()).collect();
+            return PIPE_STAGES.iter().map(|s| (*s).to_string()).collect();
         }
         if let Ok(first) = unique_prefix(stage[0], PIPE_STAGES) {
             if first == "display" && stage.len() == 1 {
@@ -820,7 +820,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
         return Vec::new();
     }
     if tokens.is_empty() {
-        return COMMANDS.iter().map(|s| s.to_string()).collect();
+        return COMMANDS.iter().map(|s| (*s).to_string()).collect();
     }
     let Ok(cmd) = unique_prefix(tokens[0], COMMANDS) else {
         return Vec::new();
@@ -829,21 +829,21 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
     match cmd {
         "show" => {
             if rest.is_empty() {
-                return SHOW_SUBS.iter().map(|s| s.to_string()).collect();
+                return SHOW_SUBS.iter().map(|s| (*s).to_string()).collect();
             }
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("configuration") {
                 if rest.len() == 1 {
-                    return SHOW_CONFIG_SECTIONS.iter().map(|s| s.to_string()).collect();
+                    return SHOW_CONFIG_SECTIONS.iter().map(|s| (*s).to_string()).collect();
                 }
-                let Ok(root) = resolve_show_section(&rest[1]) else { return Vec::new(); };
+                let Ok(root) = resolve_show_section(rest[1]) else { return Vec::new(); };
                 if rest.len() == 2 {
                     if root == "syslog" {
-                        return SYSLOG_PROPS.iter().map(|s| s.to_string()).collect();
+                        return SYSLOG_PROPS.iter().map(|s| (*s).to_string()).collect();
                     }
                     return ctx.names_for_root(root);
                 }
                 if rest.len() == 3 {
-                    return props_for_root(root).iter().map(|s| s.to_string()).collect();
+                    return props_for_root(root).iter().map(|s| (*s).to_string()).collect();
                 }
             }
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("clients") && rest.len() == 1 {
@@ -856,19 +856,19 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
                 return vec!["detail".into()];
             }
             if unique_prefix(rest[0], SHOW_SUBS).ok() == Some("commit") && rest.len() == 1 {
-                return SHOW_COMMIT_SUBS.iter().map(|s| s.to_string()).collect();
+                return SHOW_COMMIT_SUBS.iter().map(|s| (*s).to_string()).collect();
             }
             Vec::new()
         }
         "load" => {
             if rest.is_empty() {
-                return LOAD_MODES.iter().map(|s| s.to_string()).collect();
+                return LOAD_MODES.iter().map(|s| (*s).to_string()).collect();
             }
             Vec::new()
         }
         "git" => {
             if rest.is_empty() {
-                return GIT_SUBS.iter().map(|s| s.to_string()).collect();
+                return GIT_SUBS.iter().map(|s| (*s).to_string()).collect();
             }
             Vec::new()
         }
@@ -879,7 +879,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
             if rest.last().is_some_and(|t| unique_prefix(t, COMMIT_OPTS).ok() == Some("confirmed")) {
                 return Vec::new();
             }
-            COMMIT_OPTS.iter().map(|s| s.to_string()).collect()
+            COMMIT_OPTS.iter().map(|s| (*s).to_string()).collect()
         }
         "set" | "delete" => path_completion(rest, ctx, cmd == "set"),
         _ => Vec::new(),
@@ -889,7 +889,7 @@ fn completion_options(tokens: &[&str], ctx: &CompletionContext) -> Vec<String> {
 /// Complete the token at the end of `line`. Returns the completed line and,
 /// when ambiguous, the matching candidates to display.
 fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
-    let start = line.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    let start = line.rfind(' ').map_or(0, |i| i + 1);
     let before = &line[..start];
     let prefix = &line[start..];
     let tokens: Vec<&str> = before.split_whitespace().collect();
@@ -897,7 +897,7 @@ fn complete_line(line: &str, ctx: &CompletionContext) -> (String, Vec<String>) {
     let matches: Vec<String> = options
         .iter()
         .filter(|o| o.starts_with(prefix))
-        .map(|o| o.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     if let Some(exact) = matches.iter().find(|m| m.as_str() == prefix) {
         return (format!("{before}{exact} "), Vec::new());
@@ -1176,7 +1176,7 @@ fn help_text(line: &str, ctx: &CompletionContext) -> String {
             } else {
                 out.push_str(&format!("Arguments for '{}':\n", tokens.join(" ")));
                 for (name, desc) in placeholders {
-                    out.push_str(&format!("  {:<18} {}\n", name, desc));
+                    out.push_str(&format!("  {name:<18} {desc}\n"));
                 }
             }
         }
@@ -1224,7 +1224,7 @@ fn render_users_table(users: &[serde_json::Value]) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for u in users {
         let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
-        let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        let n = |k: &str| u.get(k).and_then(serde_json::Value::as_u64).map(|v| v.to_string());
         let row = vec![
             s("mac").unwrap_or_default(),
             s("user").unwrap_or_else(|| "-".into()),
@@ -1237,7 +1237,7 @@ fn render_users_table(users: &[serde_json::Value]) -> String {
             },
             s("outer_identity").unwrap_or_else(|| "-".into()),
             s("ssid").unwrap_or_else(|| "-".into()),
-            u.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            u.get("vlan").and_then(serde_json::Value::as_u64).map_or_else(|| "-".into(), |v| v.to_string()),
             s("ipv4").unwrap_or_else(|| "-".into()),
             s("ipv6").unwrap_or_else(|| "-".into()),
             s("ap").unwrap_or_else(|| "-".into()),
@@ -1362,7 +1362,7 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for a in aps {
         let s = |k: &str| a.get(k).and_then(|v| v.as_str()).map(String::from);
-        let n = |k: &str| a.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        let n = |k: &str| a.get(k).and_then(serde_json::Value::as_u64).map(|v| v.to_string());
         rows.push(vec![
             s("name").unwrap_or_default(),
             s("model").unwrap_or_else(|| "-".into()),
@@ -1411,7 +1411,7 @@ fn render_aps_table(aps: &[serde_json::Value]) -> String {
 }
 
 fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
-    if !v.get("found").and_then(|b| b.as_bool()).unwrap_or(false) {
+    if !v.get("found").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return format!("no AP matching {requested}\n");
     }
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
@@ -1446,7 +1446,7 @@ fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
     detail_line(
         &mut out,
         "clients",
-        v.get("clients_count").and_then(|x| x.as_u64()).unwrap_or(0).to_string(),
+        v.get("clients_count").and_then(serde_json::Value::as_u64).unwrap_or(0).to_string(),
     );
     if let Some(err) = s("telemetry_error") {
         detail_line(&mut out, "telemetry error", err);
@@ -1457,9 +1457,9 @@ fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
         for i in interfaces {
             let dev = i.get("device").and_then(|x| x.as_str()).unwrap_or("-");
             let band = i.get("band").and_then(|x| x.as_str()).unwrap_or("-");
-            let channel = i.get("channel").and_then(|x| x.as_i64()).map(|c| c.to_string()).unwrap_or_else(|| "-".into());
-            let airtime = i.get("airtime_utilization").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let noise = i.get("noise_dbm").and_then(|x| x.as_f64()).map(|n| format!("{n:.1} dBm")).unwrap_or_else(|| "-".into());
+            let channel = i.get("channel").and_then(serde_json::Value::as_i64).map_or_else(|| "-".into(), |c| c.to_string());
+            let airtime = i.get("airtime_utilization").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let noise = i.get("noise_dbm").and_then(serde_json::Value::as_f64).map_or_else(|| "-".into(), |n| format!("{n:.1} dBm"));
             out.push_str(&format!(
                 "    {dev}: band={band} channel={channel} airtime={:.1}% noise={noise}\n",
                 airtime * 100.0
@@ -1474,7 +1474,7 @@ fn render_ap_detail(v: &serde_json::Value, requested: &str) -> String {
             let user = c.get("user").and_then(|x| x.as_str()).unwrap_or("-");
             let ssid = c.get("ssid").and_then(|x| x.as_str()).unwrap_or("-");
             let band = c.get("band").and_then(|x| x.as_str()).unwrap_or("-");
-            let signal = c.get("signal_dbm").and_then(|x| x.as_f64()).map(|s| format!("{s:.1} dBm")).unwrap_or_else(|| "-".into());
+            let signal = c.get("signal_dbm").and_then(serde_json::Value::as_f64).map_or_else(|| "-".into(), |s| format!("{s:.1} dBm"));
             out.push_str(&format!("    {mac} user={user} ssid={ssid} band={band} signal={signal}\n"));
         }
     }
@@ -1495,15 +1495,15 @@ fn render_mdns_table(devices: &[serde_json::Value], filter: Option<&str>, now_ms
         .map(String::from)
         .collect();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let needle = filter.map(|s| s.to_ascii_lowercase());
+    let needle = filter.map(str::to_ascii_lowercase);
     for d in devices {
         let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
-        let vlan = d.get("vlan").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        let vlan = d.get("vlan").and_then(serde_json::Value::as_u64).map_or_else(|| "-".into(), |v| v.to_string());
         let mac = s(d, "mac").unwrap_or_else(|| "-".into());
         let ip = s(d, "ip").unwrap_or_else(|| "-".into());
         let ap = s(d, "ap").unwrap_or_else(|| "-".into());
         let area = s(d, "area").unwrap_or_else(|| "-".into());
-        let last = d.get("last_seen_ms").and_then(|v| v.as_u64()).map(|t| fmt_mdns_age(t, now_ms)).unwrap_or_else(|| "-".into());
+        let last = d.get("last_seen_ms").and_then(serde_json::Value::as_u64).map_or_else(|| "-".into(), |t| fmt_mdns_age(t, now_ms));
         let svcs = d.get("services").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         for svc in svcs {
             let service = s(&svc, "service").unwrap_or_else(|| "-".into());
@@ -1567,8 +1567,7 @@ async fn aps_table(cfg: &CliConfig, prefix: Option<&str>) -> Result<String, Box<
         aps.retain(|a| {
             a.get("name")
                 .and_then(|n| n.as_str())
-                .map(|n| n.starts_with(prefix))
-                .unwrap_or(false)
+                .is_some_and(|n| n.starts_with(prefix))
         });
     }
     Ok(render_aps_table(&aps))
@@ -1643,7 +1642,7 @@ fn render_controllers_table(controllers: &[serde_json::Value]) -> String {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".into());
-        let n = |k: &str| c.get(k).and_then(|v| v.as_u64()).map(|v| v.to_string());
+        let n = |k: &str| c.get(k).and_then(serde_json::Value::as_u64).map(|v| v.to_string());
         rows.push(vec![
             s("id").unwrap_or_else(|| "-".into()),
             mgmt,
@@ -1683,7 +1682,7 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".into());
-        out.push_str(&format!("  management IPs:   {}\n", mgmt));
+        out.push_str(&format!("  management IPs:   {mgmt}\n"));
         out.push_str(&format!(
             "  EVPN VTEP:        {}\n",
             s("vtep_ip").unwrap_or_else(|| "-".into())
@@ -1698,7 +1697,7 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
         ));
         out.push_str(&format!(
             "  APs served:       {}\n",
-            c.get("aps_served").and_then(|v| v.as_u64()).unwrap_or(0)
+            c.get("aps_served").and_then(serde_json::Value::as_u64).unwrap_or(0)
         ));
         // Routed interfaces: assigned IPs per VLAN subinterface.
         let rifs = c.get("routed_interfaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -1707,7 +1706,7 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
         } else {
             out.push_str("  routed interfaces:\n");
             for ri in &rifs {
-                let vid = ri.get("vid").and_then(|v| v.as_u64()).unwrap_or(0);
+                let vid = ri.get("vid").and_then(serde_json::Value::as_u64).unwrap_or(0);
                 let fmt = |field: &str| {
                     ri.get(field)
                         .and_then(|v| v.as_str())
@@ -1728,7 +1727,7 @@ fn render_controllers_detail(controllers: &[serde_json::Value]) -> String {
     out
 }
 
-/// Wall clock in ms, used only when the API envelope has no now_ms.
+/// Wall clock in ms, used only when the API envelope has no `now_ms`.
 fn system_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1766,7 +1765,7 @@ fn parse_users_args(rest: &[String]) -> Result<UsersView<'_>, String> {
 
 async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<dyn Error>> {
     let v = api_json(cfg, "GET", "/v1/state/users", None).await?;
-    let now = v.get("now_ms").and_then(|x| x.as_u64()).unwrap_or_else(system_now_ms);
+    let now = v.get("now_ms").and_then(serde_json::Value::as_u64).unwrap_or_else(system_now_ms);
     let users: Vec<serde_json::Value> = v["users"].as_array().cloned().unwrap_or_default();
     match view {
         UsersView::Table { prefix } => {
@@ -1775,8 +1774,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                 users.retain(|u| {
                     u.get("mac")
                         .and_then(|m| m.as_str())
-                        .map(|m| m.starts_with(prefix))
-                        .unwrap_or(false)
+                        .is_some_and(|m| m.starts_with(prefix))
                 });
             }
             Ok(render_users_table(&users))
@@ -1788,10 +1786,9 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                     let flagged = u
                         .get("trouble")
                         .and_then(|t| t.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
+                        .is_some_and(|a| !a.is_empty());
                     let blacklisted =
-                        u.get("blacklisted").and_then(|b| b.as_bool()).unwrap_or(false);
+                        u.get("blacklisted").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     flagged || blacklisted
                 })
                 .collect();
@@ -1807,8 +1804,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                 .filter(|u| {
                     u.get("mac")
                         .and_then(|m| m.as_str())
-                        .map(|m| m.to_ascii_lowercase().starts_with(&needle))
-                        .unwrap_or(false)
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with(&needle))
                 })
                 .collect();
             match matches.len() {
@@ -1830,8 +1826,7 @@ async fn users_view(cfg: &CliConfig, view: UsersView<'_>) -> Result<String, Box<
                 .filter(|u| {
                     u.get("user")
                         .and_then(|m| m.as_str())
-                        .map(|m| m.to_ascii_lowercase().contains(&needle))
-                        .unwrap_or(false)
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
                 })
                 .collect();
             match matches.len() {
@@ -2008,7 +2003,7 @@ fn user_detail_timeline(u: &serde_json::Value) -> Option<String> {
     if events.len() < 2 {
         return None;
     }
-    events.sort_by_key(|e| e.start());
+    events.sort_by_key(TimelineEvent::start);
     const BAR: usize = 40;
     let mut out = format!(
         "  timeline (since association · target <1s · window {}s)\n",
@@ -2131,7 +2126,7 @@ fn user_detail_fingerprint(u: &serde_json::Value) -> Vec<(String, String)> {
 /// the same time base as the data.
 fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     let s = |k: &str| u.get(k).and_then(|v| v.as_str()).map(String::from);
-    let n = |k: &str| u.get(k).and_then(|v| v.as_u64());
+    let n = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
     let dash = "-".to_string();
     let now = now_ms;
     let ago = |key: &str| -> Option<String> {
@@ -2140,7 +2135,7 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     let mut out = format!("STA {}\n", s("mac").unwrap_or_else(|| dash.clone()));
     let line = |label: &str, value: String, out: &mut String| detail_line(out, label, value);
 
-    let blacklisted = u.get("blacklisted").and_then(|b| b.as_bool()).unwrap_or(false);
+    let blacklisted = u.get("blacklisted").and_then(serde_json::Value::as_bool).unwrap_or(false);
     line("user", s("user").unwrap_or_else(|| dash.clone()), &mut out);
     line("outer identity", s("outer_identity").unwrap_or_else(|| dash.clone()), &mut out);
     line("owner", s("owner").unwrap_or_else(|| dash.clone()), &mut out);
@@ -2148,7 +2143,7 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
     if let Some(role) = u.get("client_role").and_then(|v| v.as_str()) {
         line("client role", role.to_string(), &mut out);
     }
-    if let Some(r) = u.get("mac_randomized").and_then(|b| b.as_bool()) {
+    if let Some(r) = u.get("mac_randomized").and_then(serde_json::Value::as_bool) {
         line("mac randomized", if r { "yes".into() } else { "no".into() }, &mut out);
     }
     // OUI vendor (from the MAC prefix) and the fingerprint-DB vendor are
@@ -2213,7 +2208,7 @@ fn render_user_detail(u: &serde_json::Value, now_ms: u64) -> String {
             "ssid={} ap={} vlan={}",
             s("ssid").unwrap_or_else(|| dash.clone()),
             s("ap").unwrap_or_else(|| dash.clone()),
-            n("vlan").map(|v| v.to_string()).unwrap_or_else(|| dash.clone()),
+            n("vlan").map_or_else(|| dash.clone(), |v| v.to_string()),
         ),
         &mut out,
     );
@@ -2444,21 +2439,18 @@ fn colorize_commit_log(text: &str) -> String {
             out.push_str(nl);
             continue;
         }
-        match body.split_once(' ') {
-            Some((hash, subject)) => {
-                out.push_str(ANSI_YELLOW);
-                out.push_str(hash);
-                out.push_str(ANSI_RESET);
-                out.push(' ');
-                out.push_str(subject);
-                out.push_str(nl);
-            }
-            None => {
-                out.push_str(ANSI_YELLOW);
-                out.push_str(body);
-                out.push_str(ANSI_RESET);
-                out.push_str(nl);
-            }
+        if let Some((hash, subject)) = body.split_once(' ') {
+            out.push_str(ANSI_YELLOW);
+            out.push_str(hash);
+            out.push_str(ANSI_RESET);
+            out.push(' ');
+            out.push_str(subject);
+            out.push_str(nl);
+        } else {
+            out.push_str(ANSI_YELLOW);
+            out.push_str(body);
+            out.push_str(ANSI_RESET);
+            out.push_str(nl);
         }
     }
     out
@@ -2760,13 +2752,13 @@ fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
                     'A' | 'B' | 'C' => {
                         let flag = chars[j];
                         let rest: String = chars[j + 1..].iter().collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
+                        let val = if rest.is_empty() {
                             i += 1;
                             args.get(i)
                                 .cloned()
                                 .ok_or_else(|| "grep: missing context count".to_string())?
+                        } else {
+                            rest
                         };
                         let n: usize = val
                             .parse()
@@ -2785,13 +2777,13 @@ fn grep_text(text: &str, args: &[String]) -> Result<String, String> {
                     }
                     'e' => {
                         let rest: String = chars[j + 1..].iter().collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
+                        let val = if rest.is_empty() {
                             i += 1;
                             args.get(i)
                                 .cloned()
                                 .ok_or_else(|| "grep: missing pattern".to_string())?
+                        } else {
+                            rest
                         };
                         pattern = Some(val);
                         j = chars.len();
@@ -2936,7 +2928,7 @@ async fn apply_pipeline(
 }
 
 async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput, Box<dyn Error>> {
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    let cmd = args.first().map_or("", std::string::String::as_str);
     let rest = &args[1..];
     match cmd {
         "help" | "?" => {
@@ -3000,7 +2992,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     if tail.len() > 1 {
                         return Err("usage: show aps [<ap-name>]".into());
                     }
-                    let text = aps_view(cfg, tail.first().map(|s| s.as_str())).await?;
+                    let text = aps_view(cfg, tail.first().map(std::string::String::as_str)).await?;
                     let text = if colors_enabled() && tail.len() == 1 { colorize_detail(&text) } else { text };
                     Ok(CommandOutput::plain(text))
                 }
@@ -3019,7 +3011,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     if tail.len() > 1 {
                         return Err("usage: show mdns [<filter>]".into());
                     }
-                    Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(|s| s.as_str())).await?))
+                    Ok(CommandOutput::plain(mdns_table(cfg, tail.first().map(std::string::String::as_str)).await?))
                 }
                 [a] if a == "client-addresses" => {
                     Ok(CommandOutput::plain(snapshot_rows(cfg, "client-addresses", None).await?))
@@ -3031,7 +3023,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                     if tail.len() > 1 {
                         return Err("usage: show pmk [<client-prefix>]".into());
                     }
-                    Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(|s| s.as_str())).await?))
+                    Ok(CommandOutput::plain(snapshot_rows(cfg, "pmk", tail.first().map(std::string::String::as_str)).await?))
                 }
                 _ => Err("usage: show configuration [<section>] | show candidate | show diff | show commit log|history | show clients [<prefix> | sta <mac> | username <user> | troubled] | show aps [<ap-name>] | show controllers [detail] | show mdns [<filter>] | show client-addresses | show radius-accounting | show pmk [<client-prefix>]".into()),
             }
@@ -3082,7 +3074,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
                 .await?;
                 return Ok(CommandOutput::plain("set complete\n"));
             }
-            let (path, value) = set_path_and_value(&rest)
+            let (path, value) = set_path_and_value(rest)
                 .ok_or("usage: set <path...> <value>")?;
             api_json(
                 cfg,
@@ -3180,7 +3172,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             Ok(CommandOutput::plain(format!("{}\n", serde_json::to_string_pretty(&v)?)))
         }
         "git" => {
-            match rest.first().map(|s| s.as_str()) {
+            match rest.first().map(std::string::String::as_str) {
                 Some("status") => {
                     let v = api_json(cfg, "GET", "/v1/config/git/status", None).await?;
                     Ok(CommandOutput::plain(v["status"].as_str().unwrap_or("").to_string()))
@@ -3267,7 +3259,7 @@ async fn execute_main(cfg: &CliConfig, args: &[String]) -> Result<CommandOutput,
             }
             let path = if cmd == "kick" { "/v1/admin/client/kick" } else { "/v1/admin/client/reauth" };
             let _ = api_json(cfg, "POST", path, Some(serde_json::json!({"mac": mac}))).await?;
-            Ok(CommandOutput::plain(format!("{} {}\n", cmd, mac)))
+            Ok(CommandOutput::plain(format!("{cmd} {mac}\n")))
         }
         "health" | "snapshot" | "expire" | "get-field" | "get-pmk" | "set-field" => {
             let (method, path, body) = match cmd {
@@ -3464,18 +3456,15 @@ fn read_interactive_line(
     history: &[String],
     ctx: &CompletionContext,
 ) -> std::io::Result<Option<String>> {
-    let _raw = match RawMode::enter() {
-        Some(r) => r,
-        None => {
-            print!("{prompt}");
-            let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            let n = std::io::stdin().read_line(&mut line)?;
-            if n == 0 {
-                return Ok(None);
-            }
-            return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()));
+    let _raw = if let Some(r) = RawMode::enter() { r } else {
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
         }
+        return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()));
     };
     let mut ed = LineEditor::default();
     let mut hist_idx = history.len();
@@ -3533,7 +3522,7 @@ fn read_interactive_line(
             }
             b'?' if ed.is_empty() || ed.text().ends_with(' ') => {
                 println!();
-                let text = help_text(&ed.text(), &ctx);
+                let text = help_text(&ed.text(), ctx);
                 let text = if colors_enabled() { colorize_help(&text) } else { text };
                 println!("{text}");
                 redraw(prompt, &ed.text(), ed.cursor);
@@ -3762,18 +3751,15 @@ fn page_output(text: &str, no_pager: bool) -> std::io::Result<()> {
         print!("\x1b[2J\x1b[H");
         let end = (top + page).min(total);
         for line in &lines[top..end] {
-            print!("{line}\n");
+            println!("{line}");
         }
         let pct = (end * 100) / total;
         print!("--More-- ({pct}%, Space/PgDn next, PgUp/b back, Up/Down line, q quit)");
         let _ = std::io::stdout().flush();
         let key = read_pager_key()?;
-        match pager_apply_key(top, page, total, key) {
-            Some(new_top) => top = new_top,
-            None => {
-                println!();
-                break;
-            }
+        if let Some(new_top) = pager_apply_key(top, page, total, key) { top = new_top } else {
+            println!();
+            break;
         }
     }
     Ok(())
@@ -3830,7 +3816,7 @@ async fn interactive(cfg: &CliConfig) -> Result<(), Box<dyn Error>> {
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path = "/etc/wavetail/controller.toml".to_string();
-    if args.first().map(|s| s.as_str()) == Some("--config") {
+    if args.first().map(std::string::String::as_str) == Some("--config") {
         config_path = args.get(1).cloned().ok_or("--config requires a path")?;
         args.drain(..2);
     }
@@ -3891,7 +3877,7 @@ mod tests {
         assert_eq!(line, "git status ");
         let (line, _) = complete_line("del", &ctx);
         assert_eq!(line, "delete ");
-        let args: Vec<String> = ["show", "commit", "history"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["show", "commit", "history"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_command_tokens(&args).unwrap(), args);
     }
 
@@ -3946,11 +3932,11 @@ mod tests {
 
     #[test]
     fn resolves_root_property_roots_for_site_and_syslog() {
-        let args: Vec<String> = ["syslog", "enabled", "true"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["syslog", "enabled", "true"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_path_args(&args).unwrap(), vec!["syslog", "enabled", "true"]);
-        let args: Vec<String> = ["syslog", "host", "logs.example.net"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["syslog", "host", "logs.example.net"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_path_args(&args).unwrap(), vec!["syslog", "host", "logs.example.net"]);
-        let args: Vec<String> = ["site", "name", "lab"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["site", "name", "lab"].iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_path_args(&args).unwrap(), vec!["site", "name", "lab"]);
     }
 
@@ -3993,13 +3979,13 @@ ap "ap1" {
         assert_eq!(line, "set ap-group default radio 2g ssid lab-eap ");
         let (line, _) = complete_line("set ap-group default radio 2g radio-profile r", &ctx);
         assert_eq!(line, "set ap-group default radio 2g radio-profile rp1 ");
-        let args: Vec<String> = ["set", "ui-user", "admin", "role", "redacted-viewer"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["set", "ui-user", "admin", "role", "redacted-viewer"].iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "redacted-viewer"]);
-        let args: Vec<String> = ["set", "ui-user", "admin", "password", "secret"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["set", "ui-user", "admin", "password", "secret"].iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ui-user", "admin", "password", "secret"]);
-        let args: Vec<String> = ["set", "ui-users", "ui-user", "admin", "role", "admin"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["set", "ui-users", "ui-user", "admin", "role", "admin"].iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ui-user", "admin", "role", "admin"]);
         let (line, _) = complete_line("set ui-users ui-user admin ro", &ctx);
@@ -4014,22 +4000,22 @@ ap "ap1" {
 
     #[test]
     fn resolves_unambiguous_command_prefixes() {
-        let args: Vec<String> = ["sh", "conf"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["sh", "conf"].iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["show", "configuration"]);
         let args: Vec<String> = ["set", "ssid-p", "lab-eap", "ss", "x"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| (*s).to_string())
             .collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ssid-profile", "lab-eap", "ssid", "x"]);
         let args: Vec<String> = ["set", "ap", "ap1", "radio", "2g", "ssid", "lab-eap"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| (*s).to_string())
             .collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "ap", "ap1", "radio", "2g", "ssid", "lab-eap"]);
-        let args: Vec<String> = ["show", "c"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["show", "c"].iter().map(|s| (*s).to_string()).collect();
         assert!(resolve_command_tokens(&args).is_err());
     }
 
@@ -4041,7 +4027,7 @@ ap "ap1" {
         assert!(cands.contains(&"key-hash".to_string()) || cands.contains(&"role".to_string()) || cands.is_empty());
         let (line, _) = complete_line("set api-keys api-key mcp ro", &ctx);
         assert_eq!(line, "set api-keys api-key mcp role ");
-        let args: Vec<String> = ["api-keys", "api-key", "mcp", "role", "redacted-viewer"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["api-keys", "api-key", "mcp", "role", "redacted-viewer"].iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_path_args(&args).unwrap();
         assert_eq!(resolved, vec!["api-key".to_string(), "mcp".to_string(), "role".to_string(), "redacted-viewer".to_string()]);
     }
@@ -4049,29 +4035,29 @@ ap "ap1" {
         #[test]
     fn set_path_supports_allowed_channel_lists() {
         let v: Vec<String> = ["ap-group", "default", "radio", "5g", "allowed-channels", "36", "40"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let (path, value) = set_path_and_value(&v).unwrap();
         assert_eq!(path, "ap-group.default.radio.5g.allowed-channels");
         assert_eq!(value, "36,40");
         let v: Vec<String> = ["ap-group", "default", "radio", "5g", "allowed-channels", "36,40"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         assert_eq!(set_path_and_value(&v).unwrap().1, "36,40");
         let v: Vec<String> = ["ap-group", "default", "country", "NL"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         assert_eq!(set_path_and_value(&v).unwrap(), ("ap-group.default.country".into(), "NL".into()));
     }
 
     #[test]
     fn set_path_supports_bare_area_creation_and_description() {
         let args: Vec<String> = ["set", "area", "track_1"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "area", "track_1"]);
         let rest = &resolved[1..];
         assert_eq!(set_path_and_value(rest).unwrap(), ("area.track_1".into(), String::new()));
 
         let args: Vec<String> = ["set", "area", "track_1", "description", "Track 1"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(
             set_path_and_value(&resolved[1..]).unwrap(),
@@ -4082,19 +4068,19 @@ ap "ap1" {
     #[test]
     fn grep_filters_output_with_options() {
         let text = "alpha\nBeta\nbeta two\ngamma\n";
-        let args: Vec<String> = ["-i", "beta"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-i", "beta"].iter().map(|s| (*s).to_string()).collect();
         let out = grep_text(text, &args).unwrap();
         assert_eq!(out, "Beta\nbeta two\n");
-        let args: Vec<String> = ["-v", "-i", "beta"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-v", "-i", "beta"].iter().map(|s| (*s).to_string()).collect();
         let out = grep_text(text, &args).unwrap();
         assert_eq!(out, "alpha\ngamma\n");
-        let args: Vec<String> = ["-n", "^beta"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-n", "^beta"].iter().map(|s| (*s).to_string()).collect();
         let out = grep_text(text, &args).unwrap();
         assert_eq!(out, "3:beta two\n");
-        let args: Vec<String> = ["-c", "beta"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-c", "beta"].iter().map(|s| (*s).to_string()).collect();
         let out = grep_text(text, &args).unwrap();
         assert_eq!(out, "1\n");
-        let args: Vec<String> = ["-i", "-c", "beta"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-i", "-c", "beta"].iter().map(|s| (*s).to_string()).collect();
         let out = grep_text(text, &args).unwrap();
         assert_eq!(out, "2\n");
     }
@@ -4103,7 +4089,7 @@ ap "ap1" {
     fn splits_pipeline_and_preserves_stage_order() {
         let args: Vec<String> = ["show", "configuration", "|", "display", "set", "|", "grep", "ap"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| (*s).to_string())
             .collect();
         let (main, stages) = split_pipeline(&args);
         assert_eq!(main, vec!["show", "configuration"]);
@@ -4172,7 +4158,7 @@ ap "ap1" {
 
     #[test]
     fn parses_users_view_selectors() {
-        let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let v = |args: &[&str]| args.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
         assert_eq!(
             parse_users_args(&v(&["sta", "02:00:00:00:00:11"])).unwrap(),
             UsersView::Sta("02:00:00:00:00:11")
@@ -4535,7 +4521,7 @@ ap "ap1" {
         let (line, cands) = complete_line("set ssid-profile p tunnel-mode ", &ctx);
         assert_eq!(line, "set ssid-profile p tunnel-mode ");
         for m in TUNNEL_MODES {
-            assert!(cands.contains(&m.to_string()), "missing {m}: {cands:?}");
+            assert!(cands.contains(&(*m).to_string()), "missing {m}: {cands:?}");
         }
         let (line, cands) = complete_line("set ssid-profile p tunnel-mode gre-r", &ctx);
         assert_eq!(line, "set ssid-profile p tunnel-mode gre-raw-crypted ");
@@ -4573,7 +4559,7 @@ ap "ap1" {
         let (line, cands) = complete_line("set vlan 100 routed-interface ", &ctx);
         assert_eq!(line, "set vlan 100 routed-interface ");
         for p in ROUTED_INTERFACE_PROPS {
-            assert!(cands.contains(&p.to_string()), "missing {p}: {cands:?}");
+            assert!(cands.contains(&(*p).to_string()), "missing {p}: {cands:?}");
         }
         let (line, _) = complete_line("set vlan 100 routed-interface dhcp d", &ctx);
         assert_eq!(line, "set vlan 100 routed-interface dhcp disable ");
@@ -4800,11 +4786,11 @@ mod api_key_generate_cli_tests {
     #[test]
     fn set_api_key_key_generate_is_accepted_by_path_resolution() {
         let args: Vec<String> = ["set", "api-key", "mcp", "key-generate"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "api-key", "mcp", "key-generate"]);
         let args: Vec<String> = ["set", "api-keys", "api-key", "mcp", "key-generate"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "api-key", "mcp", "key-generate"]);
         let ctx = CompletionContext::default();
@@ -4821,14 +4807,14 @@ mod blacklist_cli_tests {
     #[test]
     fn blacklist_kick_and_reauth_are_resolved_and_completed() {
         let args: Vec<String> = ["set", "blacklist", "AA:BB:CC:DD:EE:FF", "reason", "lost"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, vec!["set", "blacklist", "AA:BB:CC:DD:EE:FF", "reason", "lost"]);
         let args: Vec<String> = ["delete", "blacklist", "aa:bb:cc:dd:ee:ff"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_command_tokens(&args).unwrap(), args);
         for cmd in ["kick", "reauth"] {
-            let args: Vec<String> = [cmd, "02:00:00:00:00:01"].iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = [cmd, "02:00:00:00:00:01"].iter().map(|s| (*s).to_string()).collect();
             assert_eq!(resolve_command_tokens(&args).unwrap()[0], cmd);
         }
         let ctx = CompletionContext::from_text(
@@ -4841,7 +4827,7 @@ mod blacklist_cli_tests {
         let (line, _) = complete_line("show configuration blacklist ", &ctx);
         assert_eq!(line, "show configuration blacklist aa:bb:cc:dd:ee:ff ");
         let args: Vec<String> = ["show", "configuration", "blacklist"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         assert_eq!(resolve_command_tokens(&args).unwrap(), args);
     }
 }
@@ -4857,7 +4843,7 @@ mod cli_cleanup_tests {
             "ap", "profiles", "users", "bindings", "presence", "pmk", "quit",
             "binding-add", "client-addresses", "radius-accounting",
         ] {
-            let args: Vec<String> = [removed, "x"].iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = [removed, "x"].iter().map(|s| (*s).to_string()).collect();
             assert!(resolve_command_tokens(&args).is_err(), "{removed} must not be a command");
         }
         for ok in [
@@ -4869,7 +4855,7 @@ mod cli_cleanup_tests {
             vec!["reauth", "02:00:00:00:00:01"],
             vec!["client-address-add", "10.0.0.1", "02:00:00:00:00:01", "10.0.0.5"],
         ] {
-            let args: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = ok.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(resolve_command_tokens(&args).unwrap(), ok);
         }
     }
@@ -4929,7 +4915,7 @@ mod client_role_cli_tests {
     #[test]
     fn client_role_paths_complete_and_resolve() {
         let args: Vec<String> = ["set", "client-role", "managed", "acl", "rule", "winrm", "source-prefix", "192.0.2.1/32"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter().map(|s| (*s).to_string()).collect();
         let resolved = resolve_command_tokens(&args).unwrap();
         assert_eq!(resolved, args);
         let ctx = CompletionContext::from_text(

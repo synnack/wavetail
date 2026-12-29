@@ -18,7 +18,7 @@ pub const MODES: &[&str] = &[
 
 /// Canonicalize a configured encryption token. Returns None for unknown
 /// values so configuration validation can reject them with a clear message.
-pub fn canonical(input: &str) -> Option<&'static str> {
+#[must_use] pub fn canonical(input: &str) -> Option<&'static str> {
     match input.trim().to_ascii_lowercase().as_str() {
         "wpa2-psk" | "psk2" => Some("wpa2-psk"),
         "wpa2-enterprise" | "wpa2" => Some("wpa2-enterprise"),
@@ -48,26 +48,26 @@ fn eq_ci(haystack: &str, needle: &str) -> bool {
 }
 
 /// OWE transition pair: one visible open BSS plus one hidden OWE BSS.
-pub fn is_transition(enc: &str) -> bool {
+#[must_use] pub fn is_transition(enc: &str) -> bool {
     eq_ci(enc, "open+enhanced-open")
 }
 
 /// Open / unencrypted BSS (no WPA/RSN, no pairwise key).
-pub fn is_open(enc: &str) -> bool {
+#[must_use] pub fn is_open(enc: &str) -> bool {
     eq_ci(enc, "open") || eq_ci(enc, "public") || eq_ci(enc, "none")
 }
 
 /// Opportunistic Wireless Encryption (OWE): encrypted public network.
-pub fn is_owe(enc: &str) -> bool {
+#[must_use] pub fn is_owe(enc: &str) -> bool {
     eq_ci(enc, "enhanced-open") || contains_ci(enc, "owe")
 }
 
-pub fn is_sae(enc: &str) -> bool {
+#[must_use] pub fn is_sae(enc: &str) -> bool {
     contains_ci(enc, "sae")
 }
 
 /// WPA2/WPA3 Personal PSK (excludes SAE and enterprise profiles).
-pub fn is_psk(enc: &str) -> bool {
+#[must_use] pub fn is_psk(enc: &str) -> bool {
     contains_ci(enc, "psk")
         && !contains_ci(enc, "eap")
         && !contains_ci(enc, "enterprise")
@@ -75,7 +75,7 @@ pub fn is_psk(enc: &str) -> bool {
 }
 
 /// 802.1X / WPA-Enterprise (WPA2, WPA3, mixed enterprise).
-pub fn is_enterprise(enc: &str) -> bool {
+#[must_use] pub fn is_enterprise(enc: &str) -> bool {
     if contains_ci(enc, "enterprise") || contains_ci(enc, "eap") {
         return true;
     }
@@ -86,35 +86,35 @@ pub fn is_enterprise(enc: &str) -> bool {
         && !is_open(enc)
 }
 
-pub fn is_wpa3(enc: &str) -> bool {
+#[must_use] pub fn is_wpa3(enc: &str) -> bool {
     contains_ci(enc, "wpa3")
 }
 
 /// PMF (802.11w) is required for WPA3, SAE and OWE.
-pub fn pmf_required(enc: &str) -> bool {
+#[must_use] pub fn pmf_required(enc: &str) -> bool {
     is_sae(enc) || is_owe(enc) || is_wpa3(enc)
 }
 
 /// Profiles that advertise both CCMP and GCMP pairwise ciphers.
-pub fn ccmp_gcmp_pairwise(enc: &str) -> bool {
+#[must_use] pub fn ccmp_gcmp_pairwise(enc: &str) -> bool {
     pmf_required(enc)
 }
 
 /// 802.11r FT is available for PSK, SAE and enterprise, not for open/OWE.
-pub fn supports_ft(enc: &str) -> bool {
+#[must_use] pub fn supports_ft(enc: &str) -> bool {
     !is_open(enc) && !is_owe(enc) && !is_transition(enc)
 }
 
 /// Enterprise profiles participate in controller OKC PMKSA distribution.
-pub fn supports_okc(enc: &str) -> bool {
+#[must_use] pub fn supports_okc(enc: &str) -> bool {
     is_enterprise(enc)
 }
 
-pub fn is_mixed_sae(enc: &str) -> bool {
+#[must_use] pub fn is_mixed_sae(enc: &str) -> bool {
     is_sae(enc) && contains_ci(enc, "mixed")
 }
 
-pub fn is_mixed_enterprise(enc: &str) -> bool {
+#[must_use] pub fn is_mixed_enterprise(enc: &str) -> bool {
     contains_ci(enc, "wpa3-mixed") || contains_ci(enc, "eap-eap2")
 }
 

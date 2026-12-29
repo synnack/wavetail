@@ -1,7 +1,7 @@
 //! Client bindings in the user table (MAC → {ipv4, ap}).
 //!
 //! Sources of truth, in order:
-//! - the AP's agent POSTing /v1/agent/binding on association events
+//! - the AP's agent `POSTing` /v1/agent/binding on association events
 //!   (cert-CN identifies the AP, ARP snooper on the AP provides the IP)
 //! - the controller's own vxlan100 neighbor table (kernel-level truth)
 
@@ -15,9 +15,8 @@ const NEIGH_BINDING_TTL_MS: u64 = 3_600_000;
 
 /// Store a client address under `field` ("ipv4"/"ipv6") as a JSON array:
 /// append + dedupe, evicting the oldest entry beyond the per-family cap.
-/// Accepts the legacy single-string form on read. Used by the agent binding
-/// endpoint, the kernel-neigh sync and the CLI binding-add so every writer
-/// shares one shape.
+/// Used by the agent binding endpoint, the kernel-neigh sync and the CLI
+/// binding-add so every writer shares one shape.
 pub fn record_client_addr(
     store: &crate::StateStore,
     mac: &str,
@@ -31,7 +30,6 @@ pub fn record_client_addr(
         Some(serde_json::Value::Array(a)) => {
             a.into_iter().filter_map(|v| v.as_str().map(String::from)).collect()
         }
-        Some(serde_json::Value::String(s)) => vec![s],
         _ => Vec::new(),
     };
     let mut changed = false;
@@ -47,11 +45,9 @@ pub fn record_client_addr(
     }
 }
 
-/// First address of a (possibly legacy single-string) client field — what
-/// the user table and UI display.
+/// First address of a client field — what the user table and UI display.
 pub fn first_client_addr(v: Option<&serde_json::Value>) -> Option<String> {
     match v? {
-        serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Array(a) => a.first().and_then(|x| x.as_str()).map(String::from),
         _ => None,
     }
@@ -535,7 +531,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
     assert!(src.contains("uci set wireless.%s.device='%s'"), "BSS radio device not set");
     assert!(src.contains("uci set wireless.%s.ifname='%s'"), "stable ifname not set");
     assert!(
-        src.contains(r#"uci -q set wireless.$sec.disabled=1"#),
+        src.contains(r"uci -q set wireless.$sec.disabled=1"),
         "stale wifi-iface sections must be disabled"
     );
     assert!(
@@ -663,7 +659,7 @@ fn controller_keyed_uci_layer_is_wired() {
     // for a station on another BSS), not compare the client MAC to the BSS
     // MAC (which never matched).
     let ra = src.find("static void authorize_client").expect("authorize_client");
-    let ra_end = src[ra..].find("\n}\n").map(|o| ra + o).unwrap_or(src.len());
+    let ra_end = src[ra..].find("\n}\n").map_or(src.len(), |o| ra + o);
     let ra_body = &src[ra..ra_end];
     assert!(!ra_body.contains("!strcasecmp(g_keyed_map[j].mac, mac)"),
             "run_authorize must not match client MAC against BSS MAC");
@@ -674,7 +670,7 @@ fn controller_keyed_uci_layer_is_wired() {
     assert!(src.contains("Controller-keyed BSSes are handled entirely in the controller"),
             "agent monitor sniffer must skip keyed BSSes (controller handles M2 raw)");
     let er = src.find("static void eapol_report_80211(").expect("eapol_report_80211");
-    let er_end = src[er..].find("\n}\n").map(|o| er + o).unwrap_or(src.len());
+    let er_end = src[er..].find("\n}\n").map_or(src.len(), |o| er + o);
     let er_body = &src[er..er_end];
     assert!(er_body.contains("if (!bss_iface[0]) return;") &&
             er_body.contains("iface = bss_iface;"),
@@ -715,7 +711,7 @@ fn controller_keyed_uci_layer_is_wired() {
     let mt76 = include_str!("../../ap/mt76/999-wavetail-nokey.patch");
     let rx = mt76.find("mt7915_wavetail_rx_handler(struct sk_buff **pskb)")
         .expect("gretap rx_handler present");
-    let rx_end = mt76[rx..].find("mt7915_wavetail_tunnel_clear").map(|o| rx + o).unwrap_or(mt76.len());
+    let rx_end = mt76[rx..].find("mt7915_wavetail_tunnel_clear").map_or(mt76.len(), |o| rx + o);
     let rx_body = &mt76[rx..rx_end];
     assert!(!rx_body.contains("skb_pull(skb, ETH_HLEN)"),
             "gretap RX already pulled the Ethernet header; rx_handler must not pull again");
@@ -1211,7 +1207,7 @@ fn keyed_path_audit_hardening_present() {
     // cancelled if the station is authorized before the timer fires.
     let agent = include_str!("../../ap/agent/src/agent.c");
     let sched = agent.rfind("static void assoc_schedule_post(").expect("assoc_schedule_post");
-    let sched_end = agent[sched..].find("\n}\n").map(|o| sched + o).unwrap_or(agent.len());
+    let sched_end = agent[sched..].find("\n}\n").map_or(agent.len(), |o| sched + o);
     let sched_body = &agent[sched..sched_end];
     assert!(sched_body.contains("sscanf(mac, \"%2x:%2x:%2x:%2x:%2x:%2x%1s\""),
             "assoc_schedule_post must validate ubus MAC before buffering");
@@ -1226,7 +1222,7 @@ fn keyed_path_audit_hardening_present() {
     // controller invalidates the live TK and re-sends M1 to a connected
     // client that ignores it.
     let cb = agent.find("static void assoc_post_cb(").expect("assoc_post_cb");
-    let cb_end = agent[cb..].find("\n}\n").map(|o| cb + o).unwrap_or(agent.len());
+    let cb_end = agent[cb..].find("\n}\n").map_or(agent.len(), |o| cb + o);
     let cb_body = &agent[cb..cb_end];
     assert!(cb_body.contains("sta_authorized_ubus(ifname, mac)") &&
             cb_body.contains("post_assoc(ifname, mac, authorized, true, true, ft, akm, at_ms)"),
@@ -1546,7 +1542,7 @@ fn client_blacklist_and_kick_reauth_are_wired() {
             users.contains("\"/v1/agent/blacklist\""),
             "controller must push kick/reauth/blacklist changes over the agent bus");
     let unban = agent.find("Clear bans for entries removed").expect("unban loop");
-    let unban_end = agent[unban..].find("g_blacklist_n = w;").map(|o| unban + o).unwrap_or(agent.len());
+    let unban_end = agent[unban..].find("g_blacklist_n = w;").map_or(agent.len(), |o| unban + o);
     assert!(agent[unban..unban_end].contains("iface_has_ban(g_ifaces[j].id, ap->mac)"),
             "unblacklisting must clear bans only on BSSes that have one, not del_client every BSS");
     let header = include_str!("../../ap/agent/src/client_policy.h");
@@ -1765,7 +1761,7 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     }
     // Auth and EAPOL paths must not call the synchronous HTTPS helper.
     let relay = agent.rfind("static void relay_wavetail_auth(").expect("relay_wavetail_auth");
-    let relay_end = agent[relay..].find("\n}\n").map(|o| relay + o).unwrap_or(agent.len());
+    let relay_end = agent[relay..].find("\n}\n").map_or(agent.len(), |o| relay + o);
     let relay_body = &agent[relay..relay_end];
     assert!(relay_body.contains("agent_bus_request") && !relay_body.contains("https_request"),
             "wavetail auth relay must use the async bus, not blocking HTTPS");
@@ -1774,7 +1770,7 @@ fn agent_bus_is_nonblocking_and_used_for_auth_and_eap() {
     assert!(!agent.contains("auth_drain_timer"),
             "wavetail-auth relay must be event-driven, not timer-polled");
     let er = agent.find("static void eapol_report_80211(").expect("eapol_report_80211");
-    let er_end = agent[er..].find("\n}\n").map(|o| er + o).unwrap_or(agent.len());
+    let er_end = agent[er..].find("\n}\n").map_or(agent.len(), |o| er + o);
     assert!(agent[er..er_end].contains("agent_bus_request") &&
             !agent[er..er_end].contains("https_request"),
             "EAPOL monitor path must enqueue on the async bus without blocking");
@@ -1827,8 +1823,7 @@ fn controller_deploys_restart_serially_with_a_gap() {
     let start = handlers.find("- name: Restart wavetail-controller").expect("controller restart handler");
     let end = handlers[start + 1..]
         .find("\n- name:")
-        .map(|o| start + 1 + o)
-        .unwrap_or(handlers.len());
+        .map_or(handlers.len(), |o| start + 1 + o);
     let body = &handlers[start..end];
     assert!(body.contains("throttle: 1"),
             "controller restart handler must serialize across hosts");
@@ -1885,7 +1880,7 @@ fn agent_poll_copies_ubus_message_strings_before_nested_invoke() {
         assert!(pos < post_call,
                 "clients_cb must copy/extract {marker} before post_assoc nested ubus calls");
     }
-    assert!(clients[post_call..].find("blobmsg_for_each_attr").is_none() &&
+    assert!(!clients[post_call..].contains("blobmsg_for_each_attr") &&
             !clients[post_call..].contains("tb[CL_CLIENTS]"),
             "clients_cb must not touch the ubus message after post_assoc nested ubus calls");
     assert!(!clients.contains("post_assoc(cc->iface, mac_attr"),

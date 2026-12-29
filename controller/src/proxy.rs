@@ -2,7 +2,7 @@
 //!
 //! Pure packet/decision engine used by the controller dataplane:
 //! - per-client owner lookup (AP source-MAC hash)
-//! - ProxyARP / ProxyND replies only from the active owner or healthy upstream proxy
+//! - `ProxyARP` / `ProxyND` replies only from the active owner or healthy upstream proxy
 //! - genuine RA cache + exact-copy per-client unicast RA scheduling
 //! - DHCPv4/DHCPv6 proxy classification for owned clients
 //! - unknown-unicast / BUM drop policy
@@ -77,8 +77,8 @@ pub struct MdnsPolicy {
     pub wireless_to_wireless: [bool; BAND_COUNT],
     pub whitelist_active: bool,
     /// Allowed service types per (MAC, VLAN) — the same MAC on two VLANs
-    /// is two separate mDNS identities with isolated entries. VLAN None is
-    /// a legacy unrestricted entry. One hash lookup on the hot path.
+    /// is two separate mDNS identities with isolated entries. One hash
+    /// lookup on the hot path.
     pub devices: HashMap<([u8; 6], Option<u16>), HashSet<String>>,
 }
 
@@ -87,11 +87,11 @@ impl MdnsPolicy {
         let band = band?;
         BAND_NAMES.iter().position(|b| *b == band)
     }
-    pub fn wired_allows(&self, band: Option<&str>) -> bool {
-        Self::band_idx(band).map(|i| self.wired_to_wireless[i]).unwrap_or(false)
+    #[must_use] pub fn wired_allows(&self, band: Option<&str>) -> bool {
+        Self::band_idx(band).is_some_and(|i| self.wired_to_wireless[i])
     }
-    pub fn wireless_allows(&self, band: Option<&str>) -> bool {
-        Self::band_idx(band).map(|i| self.wireless_to_wireless[i]).unwrap_or(false)
+    #[must_use] pub fn wireless_allows(&self, band: Option<&str>) -> bool {
+        Self::band_idx(band).is_some_and(|i| self.wireless_to_wireless[i])
     }
 }
 
@@ -197,21 +197,23 @@ impl ProxyEngine {
                 &crate::StateKey::UserField { client: format!("ap:{ap}"), field: "fleet".into() },
                 now,
             ) {
-                let mut pol = MdnsPolicy::default();
-                pol.wireless_to_wired = value.get("mdns_wireless_to_wired")
-                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut pol = MdnsPolicy {
+                    wireless_to_wired: value.get("mdns_wireless_to_wired")
+                        .and_then(serde_json::Value::as_bool).unwrap_or(false),
+                    ..Default::default()
+                };
                 for (i, b) in BAND_NAMES.iter().enumerate() {
                     pol.wired_to_wireless[i] = value
                         .get("mdns_wired_to_wireless")
                         .and_then(|v| v.get(*b))
-                        .and_then(|v| v.as_bool()).unwrap_or(false);
+                        .and_then(serde_json::Value::as_bool).unwrap_or(false);
                     pol.wireless_to_wireless[i] = value
                         .get("mdns_wireless_to_wireless")
                         .and_then(|v| v.get(*b))
-                        .and_then(|v| v.as_bool()).unwrap_or(false);
+                        .and_then(serde_json::Value::as_bool).unwrap_or(false);
                 }
                 pol.whitelist_active = value.get("mdns_whitelist_active")
-                    .and_then(|v| v.as_bool()).unwrap_or(false);
+                    .and_then(serde_json::Value::as_bool).unwrap_or(false);
                 if let Some(devs) = value.get("mdns_devices").and_then(|v| v.as_array()) {
                     for d in devs {
                         let Some(mac_s) = d.get("mac").and_then(|v| v.as_str()) else { continue };
@@ -224,11 +226,11 @@ impl ProxyEngine {
                                 }
                             }
                         }
-                        // The entry's single VLAN, or None for a legacy
-                        // unrestricted entry.
+                        // The entry's single VLAN. Same MAC on another VLAN
+                        // is a separate entry.
                         let vlan = d.get("vlans").and_then(|v| v.as_array())
                             .and_then(|vs| vs.first())
-                            .and_then(|v| v.as_u64())
+                            .and_then(serde_json::Value::as_u64)
                             .and_then(|v| u16::try_from(v).ok());
                         pol.devices.insert((mac, vlan), services);
                     }
@@ -303,9 +305,7 @@ impl ProxyEngine {
                 .copied()
                 .unwrap_or(false);
             let identity_changed = old_by_ip_snapshot
-                .get(ip)
-                .map(|old| old.owner != b.owner || old.mac != b.mac)
-                .unwrap_or(true);
+                .get(ip).is_none_or(|old| old.owner != b.owner || old.mac != b.mac);
             if !old_eff || identity_changed {
                 self.pending_announcements.push(OwnershipAnnouncement {
                     mac: b.mac,
@@ -345,17 +345,17 @@ impl ProxyEngine {
         let owner = fields
             .get("owner")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .or_else(|| {
                 self.pairs
                     .get(&ap)
-                    .and_then(|p| ha::select_owner(p, mac_s).ok().map(|s| s.to_string()))
+                    .and_then(|p| ha::select_owner(p, mac_s).ok().map(std::string::ToString::to_string))
             })?;
         let vlan = fields
             .get("vlan")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .and_then(|v| u16::try_from(v).ok());
-        let band = fields.get("band").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let band = fields.get("band").and_then(|v| v.as_str()).map(std::string::ToString::to_string);
         let own = ClientOwnership { mac, ap: ap.clone(), owner: owner.clone(), vlan, band: band.clone() };
         let mut ips = Vec::new();
         for f in CLIENT_ADDR_FIELDS {
@@ -454,9 +454,7 @@ impl ProxyEngine {
                 if self.should_proxy_client(&b) {
                     let old_eff = old_effective.get(&b.ip).copied().unwrap_or(false);
                     let identity_changed = old_binding
-                        .as_ref()
-                        .map(|old| old.owner != b.owner || old.mac != b.mac)
-                        .unwrap_or(true);
+                        .as_ref().is_none_or(|old| old.owner != b.owner || old.mac != b.mac);
                     if !old_eff || identity_changed {
                         self.pending_announcements.push(OwnershipAnnouncement {
                             mac,
@@ -515,15 +513,15 @@ impl ProxyEngine {
         self.ra_scheduler.remove(mac);
     }
 
-    pub fn client_for_ip(&self, ip: IpAddr) -> Option<&ClientBinding> {
+    #[must_use] pub fn client_for_ip(&self, ip: IpAddr) -> Option<&ClientBinding> {
         self.by_ip.get(&ip)
     }
 
-    pub fn client_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientBinding> {
+    #[must_use] pub fn client_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientBinding> {
         self.by_mac.get(mac)
     }
 
-    pub fn owner_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientOwnership> {
+    #[must_use] pub fn owner_for_mac(&self, mac: &[u8; 6]) -> Option<&ClientOwnership> {
         self.owners.get(mac)
     }
 
@@ -531,7 +529,7 @@ impl ProxyEngine {
         std::mem::take(&mut self.pending_announcements)
     }
 
-    pub fn is_known_unicast(&self, dst: [u8; 6]) -> bool {
+    #[must_use] pub fn is_known_unicast(&self, dst: [u8; 6]) -> bool {
         ha::should_deliver_l2(dst, &self.known_macs)
     }
 
@@ -545,11 +543,11 @@ impl ProxyEngine {
                 .unwrap_or(true)
     }
 
-    pub fn upstream_decision(&self, owner: &str) -> UpstreamDecision {
+    #[must_use] pub fn upstream_decision(&self, owner: &str) -> UpstreamDecision {
         ha::choose_upstream_proxy(owner, &self.controllers, &self.upstream_healthy)
     }
 
-    pub fn upstream_decision_for_ap(&self, owner: &str, ap: &str) -> UpstreamDecision {
+    #[must_use] pub fn upstream_decision_for_ap(&self, owner: &str, ap: &str) -> UpstreamDecision {
         if self.controller_healthy_for_ap(owner, ap) {
             return UpstreamDecision::Local;
         }
@@ -557,8 +555,7 @@ impl ProxyEngine {
             .iter()
             .filter(|c| c.as_str() != owner && self.controller_healthy_for_ap(c, ap))
             .min()
-            .map(|c| UpstreamDecision::ForwardVia(c.clone()))
-            .unwrap_or(UpstreamDecision::Unavailable)
+            .map_or(UpstreamDecision::Unavailable, |c| UpstreamDecision::ForwardVia(c.clone()))
     }
 
     /// True when this controller is responsible for answering wired
@@ -582,7 +579,7 @@ impl ProxyEngine {
         }
     }
 
-    pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
+    #[must_use] pub fn should_proxy_client(&self, client: &ClientBinding) -> bool {
         self.should_proxy(&client.owner, &client.ap)
     }
 
@@ -592,19 +589,14 @@ impl ProxyEngine {
 
     /// Ownership decision for a MAC, or None when the client is not in the
     /// association/binding table yet.
-    pub fn should_proxy_mac(&self, mac: &[u8; 6]) -> Option<bool> {
+    #[must_use] pub fn should_proxy_mac(&self, mac: &[u8; 6]) -> Option<bool> {
         self.owners.get(mac).map(|o| self.should_proxy_owner(o))
     }
     fn mdns_device_allows(
         pol: &MdnsPolicy, mac: &[u8; 6], vlan: Option<u16>, services: &[String],
     ) -> bool {
         if services.is_empty() { return false; }
-        // Exact (MAC, VLAN) entry first; a legacy unrestricted entry (None)
-        // is the fallback for any VLAN.
         if let Some(allowed) = pol.devices.get(&(*mac, vlan)) {
-            return services.iter().any(|s| allowed.contains(s));
-        }
-        if let Some(allowed) = pol.devices.get(&(*mac, None)) {
             return services.iter().any(|s| allowed.contains(s));
         }
         false
@@ -615,12 +607,12 @@ impl ProxyEngine {
         pol.devices.values().any(|allowed| services.iter().any(|s| allowed.contains(s)))
     }
 
-    pub fn mdns_is_known_device(&self, mac: &[u8; 6]) -> bool {
+    #[must_use] pub fn mdns_is_known_device(&self, mac: &[u8; 6]) -> bool {
         self.mdns_known_devices.contains(mac)
     }
 
     /// mDNS policy: wireless client -> wired uplink allowed for its AP/group.
-    pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6], services: &[String]) -> bool {
+    #[must_use] pub fn mdns_wireless_to_wired(&self, mac: &[u8; 6], services: &[String]) -> bool {
         let Some(b) = self.by_mac.get(mac) else { return false };
         if !self.should_proxy_client(b) { return false; }
         let Some(pol) = self.mdns_policies.get(&b.ap) else { return false };
@@ -634,21 +626,20 @@ impl ProxyEngine {
     /// device to wireless clients in areas that allow looking it up. The
     /// device entry must match the source's VLAN (they share it by the
     /// filter above).
-    pub fn mdns_wireless_device_targets(&self, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
+    #[must_use] pub fn mdns_wireless_device_targets(&self, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
         if !self.should_proxy_client(src) { return Vec::new(); }
         self.by_mac.values()
             .filter(|b| b.mac != src.mac && b.vlan == src.vlan && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
-                .map(|p| p.whitelist_active && Self::mdns_device_allows(p, src_mac, src.vlan, services))
-                .unwrap_or(false))
+                .is_some_and(|p| p.whitelist_active && Self::mdns_device_allows(p, src_mac, src.vlan, services)))
             .map(|b| b.mac)
             .collect()
     }
 
     /// mDNS policy: wireless -> wireless targets on the same AP/VLAN for the
     /// source client's radio whitelist (legacy direction policy).
-    pub fn mdns_wireless_to_wireless_targets(&self, src_mac: &[u8; 6], _services: &[String]) -> Vec<[u8; 6]> {
+    #[must_use] pub fn mdns_wireless_to_wireless_targets(&self, src_mac: &[u8; 6], _services: &[String]) -> Vec<[u8; 6]> {
         let Some(src) = self.by_mac.get(src_mac) else { return Vec::new() };
         if !self.should_proxy_client(src) { return Vec::new(); }
         let Some(pol) = self.mdns_policies.get(&src.ap) else { return Vec::new() };
@@ -664,23 +655,22 @@ impl ProxyEngine {
     /// mDNS policy: wired -> wireless targets on a VLAN, per target radio or
     /// per whitelisted device/service/area. The device entry must be bound
     /// to this VLAN (or be a legacy unrestricted entry).
-    pub fn mdns_wired_to_wireless_targets(&self, vlan: u16, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
+    #[must_use] pub fn mdns_wired_to_wireless_targets(&self, vlan: u16, src_mac: &[u8; 6], services: &[String]) -> Vec<[u8; 6]> {
         self.by_mac.values()
             .filter(|b| b.mac != *src_mac && b.vlan == Some(vlan) && self.should_proxy_client(b))
             .filter(|b| self.mdns_policies.get(&b.ap)
-                .map(|p| if p.whitelist_active {
+                .is_some_and(|p| if p.whitelist_active {
                     Self::mdns_device_allows(p, src_mac, Some(vlan), services)
                 } else {
                     p.wired_allows(b.band.as_deref())
-                })
-                .unwrap_or(false))
+                }))
             .map(|b| b.mac)
             .collect()
     }
 
     /// Handle an incoming Ethernet ARP request and optionally return a
-    /// unicast ProxyARP reply.
-    pub fn handle_arp(&self, frame: &[u8]) -> Option<Vec<u8>> {
+    /// unicast `ProxyARP` reply.
+    #[must_use] pub fn handle_arp(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let req = parse_arp_request(frame)?;
         let target = IpAddr::from(req.target_ip);
         let client = self.client_for_ip(target)?;
@@ -692,8 +682,8 @@ impl ProxyEngine {
     }
 
     /// Handle an incoming IPv6 Neighbor Solicitation and optionally return a
-    /// unicast ProxyNA preserving the target's real MAC/IPv6.
-    pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
+    /// unicast `ProxyNA` preserving the target's real MAC/IPv6.
+    #[must_use] pub fn handle_nd_ns(&self, frame: &[u8]) -> Option<Vec<u8>> {
         let ns = parse_nd_ns(frame)?;
         let requester_mac = nd_requester_mac(frame, &ns)?;
         let target = IpAddr::V6(Ipv6Addr::from(ns.target_ipv6));
@@ -747,17 +737,17 @@ impl ProxyEngine {
         self.ra_scheduler.poll(now_ms, &self.ra_cache)
     }
 
-    /// True if a DHCPv4 DISCOVER/REQUEST is from a known client that this
+    /// True if a `DHCPv4` DISCOVER/REQUEST is from a known client that this
     /// controller owns/should proxy.
-    pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
+    #[must_use] pub fn is_owned_dhcpv4(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv4(frame) else { return false };
-        if !matches!(msg.msg_type, Some(DHCPV4_DISCOVER) | Some(DHCPV4_REQUEST)) {
+        if !matches!(msg.msg_type, Some(DHCPV4_DISCOVER | DHCPV4_REQUEST)) {
             return false;
         }
         self.should_proxy_mac(&msg.client_mac).unwrap_or(false)
     }
 
-    pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
+    #[must_use] pub fn is_owned_dhcpv6(&self, frame: &[u8]) -> bool {
         let Some(msg) = parse_dhcpv6(frame) else { return false };
         if !DHCPV6_CLIENT_MESSAGE_TYPES.contains(&msg.msg_type) {
             return false;

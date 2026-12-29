@@ -49,7 +49,7 @@ pub fn try_enqueue<T>(tx: &tokio::sync::mpsc::Sender<T>, msg: T) -> bool {
     tx.try_send(msg).is_ok()
 }
 
-pub fn facility_code(name: &str) -> u8 {
+#[must_use] pub fn facility_code(name: &str) -> u8 {
     match name {
         "kern" => 0, "user" => 1, "mail" => 2, "daemon" => 3, "auth" => 4,
         "syslog" => 5, "lpr" => 6, "news" => 7, "uucp" => 8, "cron" => 9,
@@ -68,7 +68,7 @@ fn rfc5424_header_field(s: &str) -> String {
         .collect()
 }
 
-pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
+#[must_use] pub fn format_rfc5424(ts_us: i64, hostname: &str, app: &str, facility: &str, severity: u8, msg: &str) -> String {
     let ts_us = ts_us.max(0);
     let secs = ts_us / 1_000_000;
     let micros = ts_us % 1_000_000;
@@ -96,7 +96,7 @@ struct JournalLine {
     priority: Option<String>,
 }
 
-pub fn journal_to_syslog(line: &str, default_host: &str, facility: &str) -> String {
+#[must_use] pub fn journal_to_syslog(line: &str, default_host: &str, facility: &str) -> String {
     if let Ok(j) = serde_json::from_str::<JournalLine>(line) {
         let ts = j.ts_us.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         let sev = j.priority.and_then(|s| s.parse::<u8>().ok()).unwrap_or(6);
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn formats_rfc5424_with_priority_and_sanitized_message() {
-        let s = format_rfc5424(1_700_000_000_123456, "controller0", "wavetail", "local0", 4, "line1\nline2");
+        let s = format_rfc5424(1_700_000_000_123_456, "controller0", "wavetail", "local0", 4, "line1\nline2");
         assert!(s.starts_with("<132>1 1700000000.123456Z controller0 wavetail - - - "));
         assert!(s.ends_with("line1 line2"));
     }

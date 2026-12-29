@@ -1,9 +1,9 @@
 //! Controller-as-NAS EAP relay for controller-keyed enterprise BSSes.
 //!
-//! For keyed BSSes the controller is the authenticator: the AP ships EAPoL
+//! For keyed BSSes the controller is the authenticator: the AP ships `EAPoL`
 //! (EAP frames, EAPOL type 0) up the raw split-MAC path, the controller
-//! terminates EAP toward FreeRADIUS as the NAS, and on Access-Accept the
-//! MSK/PMK is captured (capture_pmk_from_accept), the 4-way handshake is
+//! terminates EAP toward `FreeRADIUS` as the NAS, and on Access-Accept the
+//! MSK/PMK is captured (`capture_pmk_from_accept`), the 4-way handshake is
 //! triggered with our own M1, and the accounting session opens.
 //!
 //! The PMK never reaches the AP. The agent and hostapd see nothing but
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// RADIUS NAS configuration for the relay (upstream = local FreeRADIUS).
+/// RADIUS NAS configuration for the relay (upstream = local `FreeRADIUS`).
 #[derive(Clone)]
 pub struct EapRelayConfig {
     pub upstream: SocketAddr,
@@ -54,14 +54,14 @@ fn runtime_handle() -> Option<tokio::runtime::Handle> {
 /// is installed.
 pub fn capture_runtime_handle() {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        *RUNTIME_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 }
 
 /// Test serialization lock: CONFIG / the upstream socket / the session map
 /// are process-global, so tests touching them must not run in parallel.
 #[cfg(test)]
-pub static TEST_LOCK: Mutex<()> = Mutex::new(());
+pub static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 pub(crate) static MOCK_PROCESS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -166,14 +166,14 @@ static ASYNC_COMPLETION_HOOK: Mutex<Option<AsyncCompletionHook>> = Mutex::new(No
 pub(crate) fn set_async_completion_hook(hook: Option<AsyncCompletionHook>) {
     *ASYNC_COMPLETION_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = hook;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
 }
 
 /// Accessor for cross-module tests (agent bus drives /v1/agent/eap) that
-/// must serialize against the eap_relay tests.
+/// must serialize against the `eap_relay` tests.
 #[cfg(test)]
-pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub async fn test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().await
 }
 
 /// Test-only config install with an explicit exchange timeout (the agent
@@ -195,20 +195,20 @@ fn skip_accept_step(name: &str) -> bool {
 }
 
 /// Test-only reset: drop the config, session map and session sockets so a
-/// cross-module test (agent bus) cannot leak state into eap_relay tests.
+/// cross-module test (agent bus) cannot leak state into `eap_relay` tests.
 #[cfg(test)]
 pub fn test_reset() {
-    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     test_sessions().clear();
     generations().clear();
     session_socks().clear();
     if let Ok(mut pool) = session_sock_pool().lock() {
         pool.clear();
     }
-    *RUNTIME_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *ASYNC_COMPLETION_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let old = take_reactor();
     drop(old);
     reset_slot_pool();
@@ -226,7 +226,7 @@ pub fn init(cfg: EapRelayConfig) {
     spawn_reactor(&cfg);
     *CONFIG
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cfg));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(cfg));
     // A new config may point at a different upstream; every cached session
     // socket is connected to the old target. In-flight exchanges keep their
     // Arc alive and finish against the old target; new rounds bind fresh.
@@ -235,7 +235,7 @@ pub fn init(cfg: EapRelayConfig) {
         pool.clear();
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        *RUNTIME_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *RUNTIME_HANDLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 }
 
@@ -251,7 +251,7 @@ pub struct EapSession {
     /// Encoded last Access-Request (State included), so a client EAP
     /// retransmit can be replayed to the server verbatim.
     pub last_request: Vec<u8>,
-    /// EAP identity (User-Name) from the first Response/Identity. FreeRADIUS
+    /// EAP identity (User-Name) from the first Response/Identity. `FreeRADIUS`
     /// matches its EAP session on User-Name as well as State, and only the
     /// identity message carries a name — later EAP messages must reuse it.
     pub user_name: Arc<str>,
@@ -270,7 +270,7 @@ static SESSIONS: OnceLock<DashMap<[u8; 6], Arc<EapSession>>> = OnceLock::new();
 /// Per-client reset generation: an in-flight RADIUS exchange captures the
 /// generation at entry and drops its result if a new association, EAPOL-
 /// Start, kick/blacklist or forced reauth reset the session meanwhile.
-/// DashMap keeps this off the global mutex on the concurrent EAP hot path.
+/// `DashMap` keeps this off the global mutex on the concurrent EAP hot path.
 static GENERATIONS: OnceLock<DashMap<[u8; 6], u64>> = OnceLock::new();
 
 fn sessions() -> &'static DashMap<[u8; 6], Arc<EapSession>> {
@@ -282,12 +282,12 @@ fn generations() -> &'static DashMap<[u8; 6], u64> {
 }
 
 fn generation_of(client: &[u8; 6]) -> u64 {
-    generations().get(client).map(|v| *v).unwrap_or(0)
+    generations().get(client).map_or(0, |v| *v)
 }
 
 /// Current reset generation for a client. Used by the RADIUS proxy to
 /// cancel an in-flight Access-Request after kick/reauth/blacklist.
-pub fn session_generation(client: &[u8; 6]) -> u64 {
+#[must_use] pub fn session_generation(client: &[u8; 6]) -> u64 {
     generation_of(client)
 }
 
@@ -302,12 +302,12 @@ pub fn reset_session(client: &[u8; 6]) {
 
 /// True while an EAP exchange is in flight for this client (a RADIUS
 /// challenge/state is stored awaiting the next client response).
-pub fn session_active(client: &[u8; 6]) -> bool {
+#[must_use] pub fn session_active(client: &[u8; 6]) -> bool {
     sessions().contains_key(client)
 }
 
 /// Test hook: direct access to the session map.
-pub fn test_sessions() -> &'static DashMap<[u8; 6], Arc<EapSession>> {
+#[must_use] pub fn test_sessions() -> &'static DashMap<[u8; 6], Arc<EapSession>> {
     sessions()
 }
 
@@ -349,7 +349,7 @@ fn random16() -> Result<[u8; RADIUS_AUTH_LEN], String> {
     })
 }
 
-/// Map a keyed BSS MAC back to (ap_cn, ifname) by scanning the registries.
+/// Map a keyed BSS MAC back to (`ap_cn`, ifname) by scanning the registries.
 pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(String, String)> {
     let want = crate::splitmac::mac_str(bssid);
     let now = crate::now_ms();
@@ -371,15 +371,18 @@ pub fn find_keyed_ap_by_bssid(store: &StateStore, bssid: &[u8; 6]) -> Option<(St
     None
 }
 
-/// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAPoL packet type,
-/// EAPoL body) if it is an EAPoL frame. ToDS=1 frames from a client:
+/// Parse an 802.11 data MPDU into (client TA, BSSID RA, `EAPoL` packet type,
+/// `EAPoL` body) if it is an `EAPoL` frame. ToDS=1 frames from a client:
 /// addr1 = BSSID, addr2 = client. Type 0 = EAP packet, 1 = EAPOL-Start,
 /// 3 = EAPOL-Key.
-/// Parse a ToDS 802.11 data MPDU carrying EAPoL and return the full
-/// EAPoL frame (802.1X header + body) together with (TA, RA, packet type).
+/// Parse a `ToDS` 802.11 data MPDU carrying `EAPoL` and return the full
+/// `EAPoL` frame (802.1X header + body) together with (TA, RA, packet type).
 /// EAPoL-Key needs the header for `ptk::handle_eapol`; EAP relay callers
 /// use `parse_eapol_from_80211_any` to get the body only.
-pub fn parse_eapol_frame_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
+type ParsedEapol80211 = ([u8; 6], [u8; 6], u8, Vec<u8>);
+type PreparedEapExchange = (Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)>);
+
+#[must_use] pub fn parse_eapol_frame_from_80211(raw: &[u8]) -> Option<ParsedEapol80211> {
     if raw.len() < 24 {
         return None;
     }
@@ -420,14 +423,14 @@ pub fn parse_eapol_frame_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8,
     Some((ta, ra, eapol[1], eapol[..4 + body_len].to_vec()))
 }
 
-pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<([u8; 6], [u8; 6], u8, Vec<u8>)> {
+#[must_use] pub fn parse_eapol_from_80211_any(raw: &[u8]) -> Option<ParsedEapol80211> {
     let (ta, ra, typ, eapol) = parse_eapol_frame_from_80211(raw)?;
     Some((ta, ra, typ, eapol[4..].to_vec()))
 }
 
 /// Parse an 802.11 data MPDU into (client TA, BSSID RA, EAP body) if it is
-/// an EAPoL frame carrying an EAP packet (type 0).
-pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
+/// an `EAPoL` frame carrying an EAP packet (type 0).
+#[must_use] pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)> {
     let (ta, ra, typ, body) = parse_eapol_from_80211_any(raw)?;
     if typ != 0 || body.len() < 4 {
         return None;
@@ -435,8 +438,8 @@ pub fn parse_eapol_from_80211(raw: &[u8]) -> Option<([u8; 6], [u8; 6], Vec<u8>)>
     Some((ta, ra, body))
 }
 
-/// Build an EAPoL Ethernet frame (dst, src, 0x888e, EAP packet). Also used
-/// by ptk::handle_assoc_keyed for the initial EAP-Request/Identity.
+/// Build an `EAPoL` Ethernet frame (dst, src, 0x888e, EAP packet). Also used
+/// by `ptk::handle_assoc_keyed` for the initial EAP-Request/Identity.
 pub(crate) fn eapol_frame(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<u8> {
     // Build the 802.11 data MPDU directly (FromDS, unprotected) instead of
     // allocating an Ethernet frame and copying it into a second buffer.
@@ -454,7 +457,7 @@ pub(crate) fn eapol_frame(client: &[u8; 6], bssid: &[u8; 6], eap: &[u8]) -> Vec<
     f
 }
 
-/// Per-session upstream sockets. FreeRADIUS keys an EAP conversation by the
+/// Per-session upstream sockets. `FreeRADIUS` keys an EAP conversation by the
 /// source (IP, port) of the UDP packets — a fresh ephemeral port per request
 /// would orphan the conversation mid-handshake — so the socket lives for the
 /// whole conversation and is keyed by client MAC. Different clients use
@@ -596,7 +599,7 @@ impl std::ops::DerefMut for PendingFused {
 
 impl Drop for PendingFused {
     fn drop(&mut self) {
-        for job in self.0.iter_mut().filter_map(|slot| slot.take()) {
+        for job in self.0.iter_mut().filter_map(std::option::Option::take) {
             deliver_eap_completion(job.completion, Vec::new());
         }
     }
@@ -629,7 +632,7 @@ impl Drop for ReactorHandle {
             &mut *self
                 .threads
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for thread in threads {
             let _ = thread.join();
@@ -639,7 +642,7 @@ impl Drop for ReactorHandle {
                 let mut q = worker
                     .eap_queue
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 q.drain(..).collect()
             };
             for job in jobs {
@@ -667,7 +670,7 @@ impl std::future::Future for ReactorExchangeFuture {
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
         let mut st = self.slots.states[self.slot]
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(res) = st.result.take() {
             return std::task::Poll::Ready(res);
         }
@@ -701,10 +704,10 @@ fn reset_slot_pool() {
 }
 
 fn client_slot_hash(client: &[u8; 6]) -> usize {
-    let mut h = 0x9e3779b97f4a7c15u64;
+    let mut h = 0x9e37_79b9_7f4a_7c15_u64;
     for &b in client {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h as usize
 }
@@ -739,11 +742,11 @@ fn release_reactor_slot(sock: usize, id: u8) {
 
 fn reactor_slot_for(cfg: &EapRelayConfig, client: &[u8; 6]) -> Option<(usize, u8)> {
     let guard = REACTOR.lock().ok()?;
-    let Some(handle) = guard.as_ref() else {
-        #[cfg(test)]
+    #[cfg(test)]
+    if guard.as_ref().is_none() {
         eprintln!("reactor: no handle");
-        return None;
-    };
+    }
+    let handle = guard.as_ref()?;
     let worker = client_worker(client);
     let inner = handle.workers.get(worker)?;
     if handle.upstream != cfg.upstream
@@ -767,7 +770,7 @@ fn wake_reactor(inner: &ReactorQueue) {
         unsafe {
             libc::write(
                 inner.eventfd.as_raw_fd(),
-                &one as *const u64 as *const libc::c_void,
+                (&raw const one).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -786,7 +789,7 @@ fn enqueue_fused_eap(job: FusedEapJob) -> Result<(), FusedEapJob> {
     inner
         .eap_queue
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(job);
     drop(guard);
     wake_reactor(&inner);
@@ -796,7 +799,7 @@ fn enqueue_fused_eap(job: FusedEapJob) -> Result<(), FusedEapJob> {
 fn fail_reactor_slot(slots: &ReactorSlots, slot: usize, err: String) {
     let mut st = slots.states[slot]
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if st.result.is_none() {
         st.result = Some(Err(err));
         if let Some(w) = st.waker.take() {
@@ -872,8 +875,8 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
                     .shutdown
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 // Complete every outstanding exchange so callers cannot hang.
-                for st in inner_thread.slots.states.iter() {
-                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+                for st in &inner_thread.slots.states {
+                    let mut st = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if st.result.is_none() {
                         st.result = Some(Err("reactor unavailable".into()));
                         if let Some(w) = st.waker.take() {
@@ -885,7 +888,7 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
                     let mut q = inner_thread
                         .eap_queue
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     q.drain(..).collect()
                 };
                 for job in jobs {
@@ -894,25 +897,22 @@ fn spawn_reactor(cfg: &EapRelayConfig) {
                 let mut q = inner_thread
                     .queue
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 q.clear();
             });
-        match spawned {
-            Ok(handle) => threads.push(handle),
-            Err(_) => {
-                for worker in &workers {
-                    worker.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-                    wake_reactor(worker);
-                    for st in worker.slots.states.iter() {
-                        let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
-                        st.result = Some(Err("reactor unavailable".into()));
-                    }
+        if let Ok(handle) = spawned { threads.push(handle) } else {
+            for worker in &workers {
+                worker.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                wake_reactor(worker);
+                for st in &worker.slots.states {
+                    let mut st = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.result = Some(Err("reactor unavailable".into()));
                 }
-                for handle in threads {
-                    let _ = handle.join();
-                }
-                return;
             }
+            for handle in threads {
+                let _ = handle.join();
+            }
+            return;
         }
     }
     if let Ok(mut guard) = REACTOR.lock() {
@@ -995,7 +995,7 @@ fn prepare_fused_eap_job(
     {
         let mut st = inner.slots.states[slot_idx]
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.result = None;
         st.waker = None;
         st.request = std::mem::take(&mut prep.encoded);
@@ -1089,7 +1089,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
         let mut recv_iovecs: Vec<libc::iovec> = recv_bufs
             .iter_mut()
             .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr() as *mut libc::c_void,
+                iov_base: b.as_mut_ptr().cast::<libc::c_void>(),
                 iov_len: b.len(),
             })
             .collect();
@@ -1109,11 +1109,11 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
         }
         inner.wake_pending.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut batch = {
-            let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *q)
         };
         let eap_jobs = {
-            let mut q = inner.eap_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = inner.eap_queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *q)
         };
         for job in eap_jobs {
@@ -1133,7 +1133,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             while batch.len() < EAP_BATCH_MAX && started.elapsed() < max_wait && idle < EAP_BATCH_MAX_IDLE_POLLS {
                 std::thread::sleep(std::time::Duration::from_micros(EAP_BATCH_POLL_US));
                 let more = {
-                    let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut q = inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     std::mem::take(&mut *q)
                 };
                 if more.is_empty() {
@@ -1245,14 +1245,14 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             next_deadline = if pending_waiters == 0 { None } else { earliest };
             continue;
         }
-        for ev_i in 0..n as usize {
-            let token = epoll_events[ev_i].u64;
+        for ev in epoll_events.iter().take(n as usize) {
+            let token = ev.u64;
             if token == REACTOR_EVENTFD_TOKEN {
                 let mut val: u64 = 0;
                 unsafe {
                     libc::read(
                         inner.eventfd.as_raw_fd(),
-                        &mut val as *mut u64 as *mut libc::c_void,
+                        (&raw mut val).cast::<libc::c_void>(),
                         std::mem::size_of::<u64>(),
                     );
                 }
@@ -1335,7 +1335,7 @@ fn finish_fused_eap(
     {
         let mut st = slots.states[slot_idx]
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         prep.encoded = std::mem::take(&mut st.request);
         st.result = None;
         st.waker = None;
@@ -1409,15 +1409,15 @@ fn reactor_send_batch(
         for slot in slots_scratch.iter() {
             let st = slots.states[*slot]
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             iovecs_scratch.push(libc::iovec {
                 iov_base: st.request.as_ptr() as *mut libc::c_void,
                 iov_len: st.request.len(),
             });
         }
-        for i in 0..requests.len() {
+        for iov in iovecs_scratch.iter_mut().take(requests.len()) {
             let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-            msg.msg_hdr.msg_iov = &mut iovecs_scratch[i];
+            msg.msg_hdr.msg_iov = iov;
             msg.msg_hdr.msg_iovlen = 1;
             msgs_scratch.push(msg);
         }
@@ -1431,15 +1431,14 @@ fn reactor_send_batch(
             REACTOR_SEND_MSGS.fetch_add(requests.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let sent_count = if sent < 0 { 0 } else { sent as usize };
-        for i in sent_count..requests.len() {
-            let slot = slots_scratch[i];
+        for &slot in slots_scratch.iter().take(requests.len()).skip(sent_count) {
             let (ptr, len) = {
                 let st = slots.states[slot]
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (st.request.as_ptr(), st.request.len())
             };
-            let r = unsafe { libc::send(fd, ptr as *const libc::c_void, len, 0) };
+            let r = unsafe { libc::send(fd, ptr.cast::<libc::c_void>(), len, 0) };
             if r < 0 {
                 let err = std::io::Error::last_os_error().to_string();
                 deadlines[slot] = None;
@@ -1458,7 +1457,7 @@ fn reactor_drain_socket(
     slots: &ReactorSlots,
     deadlines: &mut [Option<std::time::Instant>],
     eap_pending: &mut [Option<FusedEapPending>],
-    completed_fused: &mut Vec<(usize, FusedEapPending, Result<Vec<u8>, String>)>,
+    completed_fused: &mut Vec<CompletedFused>,
     recv_bufs: &mut [[u8; 4096]],
     scratch: &mut ReactorRecvScratch,
 ) -> usize {
@@ -1506,7 +1505,7 @@ fn reactor_drain_socket(
             let waker = {
                 let mut st = slots.states[slot]
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if st.result.is_some() {
                     None
                 } else {
@@ -1556,13 +1555,13 @@ async fn radius_exchange_reactor(
         {
             let mut st = slots.states[slot_idx]
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.result = None;
             st.waker = None;
             st.request = std::mem::take(request);
         }
         {
-            let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             q.push(ReactorQueued {
                 sock: local_sock as u16,
                 id: want_id,
@@ -1577,7 +1576,7 @@ async fn radius_exchange_reactor(
         {
             let mut st = slots.states[slot_idx]
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *request = std::mem::take(&mut st.request);
         }
         match res {
@@ -1653,7 +1652,7 @@ fn release_session_socket(client: &[u8; 6]) {
 }
 
 /// Fetch-or-create the per-session upstream socket for a client. The socket
-/// lives for the whole EAP conversation (FreeRADIUS keys it by source port)
+/// lives for the whole EAP conversation (`FreeRADIUS` keys it by source port)
 /// and is pooled on terminal outcomes or closed on errors / config reload.
 fn session_socket_arc(cfg: &EapRelayConfig, client: &[u8; 6]) -> Result<SessionSock, String> {
     if let Some(existing) = session_socks().get(client) {
@@ -1674,16 +1673,13 @@ fn session_socket_arc(cfg: &EapRelayConfig, client: &[u8; 6]) -> Result<SessionS
             }
             None
         });
-    let sock = match pooled {
-        Some(s) => s,
-        None => {
-            #[cfg(test)]
-            let ct0 = thread_cpu_ns();
-            let s = new_session_socket(cfg)?;
-            #[cfg(test)]
-            SOCK_CREATE_NS.fetch_add(thread_cpu_ns().saturating_sub(ct0), std::sync::atomic::Ordering::Relaxed);
-            s
-        }
+    let sock = if let Some(s) = pooled { s } else {
+        #[cfg(test)]
+        let ct0 = thread_cpu_ns();
+        let s = new_session_socket(cfg)?;
+        #[cfg(test)]
+        SOCK_CREATE_NS.fetch_add(thread_cpu_ns().saturating_sub(ct0), std::sync::atomic::Ordering::Relaxed);
+        s
     };
     Ok(session_socks()
         .entry(*client)
@@ -1796,10 +1792,10 @@ async fn drain_upstream(_cfg: &EapRelayConfig) {
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
@@ -1890,7 +1886,7 @@ fn build_access_request(
             value: st.to_vec(),
         });
     }
-    let _ = set_message_authenticator(&mut p, None, secret);
+    let () = set_message_authenticator(&mut p, None, secret);
     Ok(p)
 }
 
@@ -1903,7 +1899,7 @@ fn eap_identity(eap: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&eap[5..]).to_string())
 }
 
-/// Handle one EAPoL frame from the air for a keyed BSS. Returns the EAPoL
+/// Handle one `EAPoL` frame from the air for a keyed BSS. Returns the `EAPoL`
 /// frames to inject toward the client (and triggers M1 on Access-Accept).
 pub async fn handle_eap_response(
     store: &StateStore,
@@ -1939,11 +1935,9 @@ fn prepare_eap_response(
     client: [u8; 6],
     bssid: [u8; 6],
     eap: &[u8],
-) -> Option<(Arc<EapRelayConfig>, EapPrepared, Option<(usize, u8)>)> {
+) -> Option<PreparedEapExchange> {
 
-    let Some(cfg) = configured() else {
-        return None;
-    };
+    let cfg = configured()?;
     #[cfg(test)]
     let handle_t0 = thread_cpu_ns();
     let now = crate::now_ms();
@@ -1954,8 +1948,7 @@ fn prepare_eap_response(
     let blacklisted_now = |at: u64| {
         store
             .control_field("blacklist", client_s, at)
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
+            .is_some_and(|v| !v.is_null())
     };
     if blacklisted_now(now) {
         return None;
@@ -1990,18 +1983,17 @@ fn prepare_eap_response(
     }
     let is_replay = session
         .as_ref()
-        .map(|s| {
+        .is_some_and(|s| {
             s.last_eap_len == eap.len()
                 && s.last_eap_hash == eap_hash
                 && s.last_request.len() >= crate::radius::RADIUS_HEADER_LEN
-        })
-        .unwrap_or(false);
+        });
     let reactor_slot = if is_replay {
         None
     } else {
         reactor_slot_for(&cfg, &client)
     };
-    let id = reactor_slot.map(|(_, id)| id).unwrap_or_else(next_radius_id);
+    let id = reactor_slot.map_or_else(next_radius_id, |(_, id)| id);
     // Client retransmitting the same EAP-Response? Replay the identical
     // RADIUS request (same authenticator/id) so the server dedupes cleanly.
     let (encoded, req_auth): (Vec<u8>, [u8; 16]) = match session.as_ref() {
@@ -2092,8 +2084,7 @@ fn complete_eap_response(
     let blacklisted_now = |at: u64| {
         store
             .control_field("blacklist", client_s, at)
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
+            .is_some_and(|v| !v.is_null())
     };
     let resp = match resp_result {
         Ok(r) => r,
@@ -2168,13 +2159,9 @@ fn complete_eap_response(
             }
             {
                 let user_name_arc = session
-                    .as_ref()
-                    .map(|s| s.user_name.clone())
-                    .unwrap_or_else(|| Arc::from(user_name));
+                    .as_ref().map_or_else(|| Arc::from(user_name), |s| s.user_name.clone());
                 let ssid_arc = session
-                    .as_ref()
-                    .map(|s| s.ssid.clone())
-                    .unwrap_or_else(|| Arc::from(ssid));
+                    .as_ref().map_or_else(|| Arc::from(ssid), |s| s.ssid.clone());
                 sessions().insert(
                     client,
                     Arc::new(EapSession {
@@ -2289,7 +2276,7 @@ fn complete_eap_response(
                 return Vec::new();
             }
             if let Ok(v) = tunnel {
-                let policy_dynamic = policy.as_ref().map(|p| p.dynamic_vlan).unwrap_or(false);
+                let policy_dynamic = policy.as_ref().is_some_and(|p| p.dynamic_vlan);
                 let role_vlan = role_check.as_ref().ok().copied().flatten();
                 if role_vlan.is_some() || v.is_some() || policy_dynamic {
                     crate::users::stage_radius_vlan(
@@ -2311,8 +2298,7 @@ fn complete_eap_response(
             let skip_okc = false;
             let keyed_targets = if accept_profile
                 .as_ref()
-                .map(|p| p.controller_keyed && p.ft)
-                .unwrap_or(false)
+                .is_some_and(|p| p.controller_keyed && p.ft)
             {
                 crate::ft::keyed_targets(store, ap_cn, iface, now)
             } else {
@@ -2383,7 +2369,7 @@ fn complete_eap_response(
                 crate::users::invalidate_client_sessions(store, client_s, crate::now_ms());
                 return Vec::new();
             }
-            batch.commit();
+            let _ = batch.commit();
             #[cfg(test)]
             let skip_acct = skip_accept_step("EAP_SKIP_ACCT");
             #[cfg(not(test))]
@@ -2481,19 +2467,16 @@ async fn handle_eap_response_inner(
     };
     #[cfg(test)]
     let ex_t0 = std::time::Instant::now();
-    let resp = match reactor_slot {
-        Some(slot) => {
-            #[cfg(test)]
-            REACTOR_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let r = radius_exchange_reactor(&cfg, slot, &mut prep.encoded).await;
-            release_reactor_slot(slot.0, slot.1);
-            r
-        }
-        None => {
-            #[cfg(test)]
-            REACTOR_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            radius_exchange(&cfg, &prep.client, &prep.encoded).await
-        }
+    let resp = if let Some(slot) = reactor_slot {
+        #[cfg(test)]
+        REACTOR_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let r = radius_exchange_reactor(&cfg, slot, &mut prep.encoded).await;
+        release_reactor_slot(slot.0, slot.1);
+        r
+    } else {
+        #[cfg(test)]
+        REACTOR_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        radius_exchange(&cfg, &prep.client, &prep.encoded).await
     };
     #[cfg(test)]
     {
@@ -2505,7 +2488,7 @@ async fn handle_eap_response_inner(
 /// Answer an EAPOL-Start from a keyed client with EAP-Request/Identity
 /// (RFC 3748 §5.1): the supplicant sends EAPOL-Start right after
 /// association and times out within seconds if no request follows.
-pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
+#[must_use] pub fn respond_start(client: &[u8; 6], bssid: &[u8; 6]) -> Option<Vec<u8>> {
     configured()?;
     let eap: [u8; 5] = [1, 1, 0, 5, 1];
     Some(eapol_frame(client, bssid, &eap))
@@ -2544,7 +2527,7 @@ pub async fn submit_owned(
         completion: EapCompletion::Oneshot(tx),
     };
     match enqueue_fused_eap(job) {
-        Ok(()) => return rx.await.unwrap_or_default(),
+        Ok(()) => rx.await.unwrap_or_default(),
         Err(job) => {
             handle_eap_response_inner(&store, Some(&store), ap_cn, iface, client, bssid, &job.eap).await
         }
@@ -2573,7 +2556,7 @@ fn async_inflight_remove(client: &[u8; 6]) {
 
 /// Fire-and-forget EAP exchange for the packet hot path: spawns an async task
 /// on the Tokio runtime (no OS thread per request/session) and injects the
-/// resulting frames via the raw EAPoL TX path on completion. The calling
+/// resulting frames via the raw `EAPoL` TX path on completion. The calling
 /// thread (dataplane or supervisor loop) returns immediately — a slow
 /// upstream can no longer stall other clients' frames.
 ///
@@ -2666,7 +2649,7 @@ pub fn submit_blocking(
                 .expect("eap fallback runtime"),
         )
     });
-    let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     rt.block_on(submit(store, ap_cn, iface, client, bssid, eap))
 }
 
@@ -2682,7 +2665,7 @@ pub async fn warm_up() {
 /// EAP-Message longer than 253 bytes is fragmented across attributes).
 /// Public for tests: `test_access_request` wraps it with a fixed identity.
 #[allow(clippy::too_many_arguments)]
-pub fn test_access_request(
+#[must_use] pub fn test_access_request(
     client: &[u8; 6],
     bssid: &[u8; 6],
     ssid: &str,
@@ -2700,7 +2683,7 @@ pub fn test_access_request(
 
 /// Timing telemetry: per-session octets/duration live in state under the
 /// `acct` field, and are mirrored into `radius_session` so `wavetail show
-/// users` and ClickHouse see keyed sessions exactly like proxied ones.
+/// users` and `ClickHouse` see keyed sessions exactly like proxied ones.
 #[derive(Clone)]
 struct AcctSession {
     session_id: String,
@@ -2764,11 +2747,11 @@ fn build_accounting_packet(
     });
     p.attrs.push(crate::radius::Attribute {
         typ: ATTR_ACCT_INPUT_OCTETS,
-        value: be32(in_octets.min(u32::MAX as u64) as u32),
+        value: be32(in_octets.min(u64::from(u32::MAX)) as u32),
     });
     p.attrs.push(crate::radius::Attribute {
         typ: ATTR_ACCT_OUTPUT_OCTETS,
-        value: be32(out_octets.min(u32::MAX as u64) as u32),
+        value: be32(out_octets.min(u64::from(u32::MAX)) as u32),
     });
     if let Some(t) = terminate {
         p.attrs.push(crate::radius::Attribute {
@@ -2908,7 +2891,7 @@ pub async fn open_acct_session(
     let now_v = store.get(&acct_key(&client_s), now);
     if now_v
         .as_ref()
-        .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+        .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
     {
         return; // already open
@@ -2923,7 +2906,7 @@ pub async fn open_acct_session(
         .unwrap_or_default();
     let (cur_in, cur_out) = crate::dataplane::octets_for(client);
     let session = AcctSession {
-        session_id: format!("{:016x}", now),
+        session_id: format!("{now:016x}"),
         bssid: *bssid,
         ssid,
         started_ms: now,
@@ -2976,14 +2959,14 @@ fn open_acct_session_with_profile(
     let now_v = store.get(&acct_key(&client_s), now);
     if now_v
         .as_ref()
-        .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+        .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
     {
         return;
     }
     let (cur_in, cur_out) = crate::dataplane::octets_for(client);
     let session = AcctSession {
-        session_id: format!("{:016x}", now),
+        session_id: format!("{now:016x}"),
         bssid: *bssid,
         ssid: ssid.to_string(),
         started_ms: now,
@@ -3047,14 +3030,14 @@ fn open_acct_session_nowait(
     let now_v = store.get(&acct_key(&client_s), now);
     if now_v
         .as_ref()
-        .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+        .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
     {
         return;
     }
     let (cur_in, cur_out) = crate::dataplane::octets_for(client);
     let session = AcctSession {
-        session_id: format!("{:016x}", now),
+        session_id: format!("{now:016x}"),
         bssid: *bssid,
         ssid: ssid.to_string(),
         started_ms: now,
@@ -3083,9 +3066,7 @@ fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
     SOCK.with(|cell| {
         let mut guard = cell.borrow_mut();
         let needs_bind = guard
-            .as_ref()
-            .map(|(target, _)| *target != cfg.acct_upstream)
-            .unwrap_or(true);
+            .as_ref().is_none_or(|(target, _)| *target != cfg.acct_upstream);
         if needs_bind {
             let bind: SocketAddr = if cfg.acct_upstream.is_ipv6() {
                 "[::]:0".parse().unwrap()
@@ -3174,13 +3155,12 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         if field != "tk" {
             continue;
         }
-        if !u.value.get("kck_verified").and_then(|b| b.as_bool()).unwrap_or(false) {
+        if !u.value.get("kck_verified").and_then(serde_json::Value::as_bool).unwrap_or(false) {
             continue;
         }
         let activity = activities
             .get(&client.to_ascii_lowercase())
-            .map(|a| a.activity_ms())
-            .unwrap_or(0);
+            .map_or(0, super::ClientActivity::activity_ms);
         if now.saturating_sub(activity) > crate::CLIENT_STALE_MS {
             continue;
         }
@@ -3207,7 +3187,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let open_v = l.open.clone();
         let open = open_v
             .as_ref()
-            .and_then(|v| v.get("open").and_then(|b| b.as_bool()))
+            .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
         if !open {
             open_acct_session(store, &l.ap_cn, &l.mac, &l.bssid, now_v).await;
@@ -3217,7 +3197,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         // Interim at most every 5 min (hostapd's default interim interval).
         let last = open_v
             .as_ref()
-            .and_then(|v| v.get("last_ms").and_then(|m| m.as_u64()))
+            .and_then(|v| v.get("last_ms").and_then(serde_json::Value::as_u64))
             .unwrap_or(now_v);
         if now_v.saturating_sub(last) < ACCT_INTERIM_INTERVAL_MS {
             continue;
@@ -3226,9 +3206,9 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             session_id: open_v.as_ref().and_then(|v| v.get("session_id").and_then(|s| s.as_str())).unwrap_or("").to_string(),
             bssid: l.bssid,
             ssid: open_v.as_ref().and_then(|v| v.get("ssid").and_then(|s| s.as_str())).unwrap_or("").to_string(),
-            started_ms: open_v.as_ref().and_then(|v| v.get("started_ms").and_then(|m| m.as_u64())).unwrap_or(now_v),
-            base_in: open_v.as_ref().and_then(|v| v.get("base_in").and_then(|m| m.as_u64())).unwrap_or(0),
-            base_out: open_v.as_ref().and_then(|v| v.get("base_out").and_then(|m| m.as_u64())).unwrap_or(0),
+            started_ms: open_v.as_ref().and_then(|v| v.get("started_ms").and_then(serde_json::Value::as_u64)).unwrap_or(now_v),
+            base_in: open_v.as_ref().and_then(|v| v.get("base_in").and_then(serde_json::Value::as_u64)).unwrap_or(0),
+            base_out: open_v.as_ref().and_then(|v| v.get("base_out").and_then(serde_json::Value::as_u64)).unwrap_or(0),
         };
         let (cur_in, cur_out) = crate::dataplane::octets_for(&l.mac);
         let (in_o, out_o) =
@@ -3255,7 +3235,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         if field != "acct" || live.contains_key(client) {
             continue;
         }
-        if !u.value.get("open").and_then(|b| b.as_bool()).unwrap_or(false) {
+        if !u.value.get("open").and_then(serde_json::Value::as_bool).unwrap_or(false) {
             continue;
         }
         let bssid = u
@@ -3269,9 +3249,9 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             session_id: u.value.get("session_id").and_then(|s| s.as_str()).unwrap_or("").to_string(),
             bssid,
             ssid: ssid.to_string(),
-            started_ms: u.value.get("started_ms").and_then(|m| m.as_u64()).unwrap_or(now),
-            base_in: u.value.get("base_in").and_then(|m| m.as_u64()).unwrap_or(0),
-            base_out: u.value.get("base_out").and_then(|m| m.as_u64()).unwrap_or(0),
+            started_ms: u.value.get("started_ms").and_then(serde_json::Value::as_u64).unwrap_or(now),
+            base_in: u.value.get("base_in").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            base_out: u.value.get("base_out").and_then(serde_json::Value::as_u64).unwrap_or(0),
         };
         let (cur_in, cur_out) = match crate::ha::parse_mac(client) {
             Ok(m) => crate::dataplane::octets_for(&m),
@@ -3554,7 +3534,7 @@ pub(crate) mod eap_relay_tests {
         resp
     }
 
-    /// Finish a server-side response exactly like FreeRADIUS would: Response
+    /// Finish a server-side response exactly like `FreeRADIUS` would: Response
     /// Authenticator = HMAC-MD5(secret, response-with-request-auth), then the
     /// Message-Authenticator over the same.
     fn finalize_server_response(resp: &mut Packet, req_auth: &[u8; 16]) {
@@ -3571,7 +3551,7 @@ pub(crate) mod eap_relay_tests {
         // tear down the EAP session (the client would loop forever
         // re-authenticating) and must not inject garbage. A client
         // retransmit later retries against a recovered upstream.
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let store = store();
         // Registry: ap2's BSS must be a known keyed BSS for the M1 path.
         store.set_local(
@@ -3640,7 +3620,7 @@ pub(crate) mod eap_relay_tests {
         answer2[5] = 0x99;
         let out3 = submit(&store, "ap2", "w2v5", CLIENT, BSSID, answer2).await;
         eprintln!("DEBUG out3 frames: {} frames, first EAPoL type byte: {}",
-                  out3.len(), out3.first().map(|f| f[33]).unwrap_or(255));
+                  out3.len(), out3.first().map_or(255, |f| f[33]));
         srv2.join().unwrap();
         assert_eq!(out3.len(), 2, "EAP-Success then M1 after recovery");
         assert!(store
@@ -3666,9 +3646,9 @@ pub(crate) mod eap_relay_tests {
         (srv, addr)
     }
 
-    #[test]
-    fn respond_start_yields_identity_request() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[tokio::test]
+    async fn respond_start_yields_identity_request() {
+        let _g = TEST_LOCK.lock().await;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         install_cfg(srv.local_addr().unwrap());
         let raw = respond_start(&CLIENT, &BSSID).expect("configured relay answers Start");
@@ -3697,7 +3677,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn config_socket_reuse_and_rebuild() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let mkcfg = || EapRelayConfig {
@@ -3742,16 +3722,16 @@ pub(crate) mod eap_relay_tests {
 
     // --- end-to-end relay conversation against a mock RADIUS server ------------
 
-    /// Mock FreeRADIUS: EAP-Request/Identity Challenge, then an Access-Accept
+    /// Mock `FreeRADIUS`: EAP-Request/Identity Challenge, then an Access-Accept
     /// carrying an MSK. Asserts the relay's requests authenticate and carry
     /// the accumulated EAP conversation + State.
     pub(crate) fn spawn_mock_radius() -> (std::thread::JoinHandle<()>, SocketAddr) {
         spawn_mock_radius_rounds(2)
     }
 
-    /// Mock FreeRADIUS answering `rounds` rounds of the scripted identity
+    /// Mock `FreeRADIUS` answering `rounds` rounds of the scripted identity
     /// conversation. The socket is closed when the script ends so a caller
-    /// that stops mid-conversation cannot hang on join().
+    /// that stops mid-conversation cannot hang on `join()`.
     fn spawn_mock_radius_rounds(rounds: usize) -> (std::thread::JoinHandle<()>, SocketAddr) {
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
@@ -3814,7 +3794,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn full_eap_conversation_captures_pmk_and_opens_m1_path() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let (srv, addr) = spawn_mock_radius();
         let cfg = install_cfg(addr);
         let store = store();
@@ -3880,7 +3860,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn fused_owned_submit_completes_on_reactor_and_returns_frames() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let (srv, addr) = spawn_mock_radius();
         install_cfg(addr);
         let store = store();
@@ -3945,7 +3925,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn access_reject_relays_eap_failure() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let h = std::thread::spawn(move || {
@@ -4041,7 +4021,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn dynamic_vlan_accept_assigns_vlan_and_invalid_rejects_with_eap_failure() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4];
 
         // Valid allowlisted VLAN is recorded before M1/accounting.
@@ -4099,7 +4079,7 @@ pub(crate) mod eap_relay_tests {
 
     #[tokio::test]
     async fn role_filter_id_sets_role_and_vlan_override() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let md5_resp: Vec<u8> = vec![2, 2, 0, 10, 4, 16, 1, 2, 3, 4];
         let (srv, addr) = spawn_mock_radius_vlan_role(None, Some(b"managed"));
         install_cfg(addr);
@@ -4171,33 +4151,37 @@ pub(crate) mod eap_relay_tests {
         let round;
         let finished;
         {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            tag = match req.get(ATTR_STATE) {
-                Some(s) => s.try_into().unwrap(),
-                None => {
-                    let t = st.next_tag.to_be_bytes();
-                    st.next_tag += 1;
-                    st.open += 1;
-                    if st.open > st.peak_open {
-                        st.peak_open = st.open;
-                        peak_open.store(st.peak_open, Ordering::Relaxed);
-                    }
-                    t
+            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            tag = if let Some(s) = req.get(ATTR_STATE) { s.try_into().unwrap() } else {
+                let t = st.next_tag.to_be_bytes();
+                st.next_tag += 1;
+                st.open += 1;
+                if st.open > st.peak_open {
+                    st.peak_open = st.open;
+                    peak_open.store(st.peak_open, Ordering::Relaxed);
                 }
+                t
             };
-            if is_first_round {
-                if !verify_message_authenticator(&req, None, SECRET)
-                    || req.get_string(ATTR_USER_NAME).as_deref() != Some("walter")
-                {
-                    return None;
-                }
+            if is_first_round && (!verify_message_authenticator(&req, None, SECRET) || req.get_string(ATTR_USER_NAME).as_deref() != Some("walter")) {
+                return None;
             }
             let r = st.rounds.entry(tag).or_insert(0);
             *r += 1;
             round = *r;
             finished = round >= rounds_per_session;
         }
-        if !finished {
+        if finished {
+            let mut acc = access_accept_with_msk(req.id, &req.authenticator);
+            set_message_authenticator(&mut acc, Some(&req.authenticator), SECRET);
+            sign_response_authenticator(&mut acc, &req.authenticator, SECRET);
+            let bytes = acc.encode();
+            let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.rounds.remove(&tag);
+            st.done += 1;
+            st.open = st.open.saturating_sub(1);
+            done_count.store(st.done, Ordering::Relaxed);
+            Some((bytes, true))
+        } else {
             let mut ch = Packet {
                 code: ACCESS_CHALLENGE,
                 id: req.id,
@@ -4209,17 +4193,6 @@ pub(crate) mod eap_relay_tests {
             set_message_authenticator(&mut ch, Some(&req.authenticator), SECRET);
             sign_response_authenticator(&mut ch, &req.authenticator, SECRET);
             Some((ch.encode(), true))
-        } else {
-            let mut acc = access_accept_with_msk(req.id, &req.authenticator);
-            set_message_authenticator(&mut acc, Some(&req.authenticator), SECRET);
-            sign_response_authenticator(&mut acc, &req.authenticator, SECRET);
-            let bytes = acc.encode();
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.rounds.remove(&tag);
-            st.done += 1;
-            st.open = st.open.saturating_sub(1);
-            done_count.store(st.done, Ordering::Relaxed);
-            Some((bytes, true))
         }
     }
 
@@ -4247,7 +4220,7 @@ pub(crate) mod eap_relay_tests {
             let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(items.len());
             let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(items.len());
             let mut all_v4 = true;
-            for (data, peer) in items.iter() {
+            for (data, peer) in &items {
                 let Some(sa) = mock_sockaddr_in(*peer) else {
                     all_v4 = false;
                     break;
@@ -4270,7 +4243,7 @@ pub(crate) mod eap_relay_tests {
                 .collect();
             for i in 0..count {
                 msgs[i].msg_hdr.msg_name =
-                    &mut addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
+                    (&raw mut addrs[i]).cast::<libc::c_void>();
                 msgs[i].msg_hdr.msg_namelen =
                     std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
                 msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
@@ -4285,8 +4258,8 @@ pub(crate) mod eap_relay_tests {
                 )
             };
             let start = if sent < 0 { 0 } else { sent as usize };
-            for i in start..count {
-                let _ = sockets[idx].send_to(&items[i].0, items[i].1);
+            for item in items.iter().take(count).skip(start) {
+                let _ = sockets[idx].send_to(&item.0, item.1);
             }
         }
     }
@@ -4326,7 +4299,7 @@ pub(crate) mod eap_relay_tests {
         let mut recv_iovecs: Vec<libc::iovec> = recv_bufs
             .iter_mut()
             .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr() as *mut libc::c_void,
+                iov_base: b.as_mut_ptr().cast::<libc::c_void>(),
                 iov_len: b.len(),
             })
             .collect();
@@ -4335,7 +4308,7 @@ pub(crate) mod eap_relay_tests {
             .collect();
         for i in 0..RB {
             recv_msgs[i].msg_hdr.msg_name =
-                &mut recv_names[i] as *mut libc::sockaddr_storage as *mut libc::c_void;
+                (&raw mut recv_names[i]).cast::<libc::c_void>();
             recv_msgs[i].msg_hdr.msg_namelen =
                 std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             recv_msgs[i].msg_hdr.msg_iov = &mut recv_iovecs[i];
@@ -4343,14 +4316,13 @@ pub(crate) mod eap_relay_tests {
         }
         let mut pending: VecDeque<(usize, Vec<u8>, SocketAddr)> = VecDeque::new();
         // (ready_at, seq, sock_idx, response, peer) for simulated latency.
-        let mut delayed: BinaryHeap<Reverse<(Instant, u64, usize, Vec<u8>, SocketAddr)>> =
+        type DelayedRadiusResponse = (std::time::Instant, u64, usize, Vec<u8>, SocketAddr);
+        let mut delayed: BinaryHeap<Reverse<DelayedRadiusResponse>> =
             BinaryHeap::new();
         let mut seq = 0u64;
         let delay = Duration::from_micros(delay_us);
         while !stop.load(Ordering::Relaxed) {
-            let timeout_ms = if !pending.is_empty() {
-                0
-            } else {
+            let timeout_ms = if pending.is_empty() {
                 match delayed.peek() {
                     Some(Reverse((ready_at, _, _, _, _))) => {
                         let remaining = ready_at.saturating_duration_since(Instant::now());
@@ -4362,6 +4334,8 @@ pub(crate) mod eap_relay_tests {
                     }
                     None => 100,
                 }
+            } else {
+                0
             };
             for pfd in &mut pfds {
                 pfd.revents = 0;
@@ -4378,7 +4352,7 @@ pub(crate) mod eap_relay_tests {
                     }
                     let fd = sockets[idx].as_raw_fd();
                     loop {
-                        for m in recv_msgs.iter_mut() {
+                        for m in &mut recv_msgs {
                             m.msg_len = 0;
                             m.msg_hdr.msg_namelen =
                                 std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -4399,8 +4373,7 @@ pub(crate) mod eap_relay_tests {
                             let len = recv_msgs[i].msg_len as usize;
                             let sin: libc::sockaddr_in = unsafe {
                                 std::ptr::read(
-                                    &recv_names[i] as *const libc::sockaddr_storage
-                                        as *const libc::sockaddr_in,
+                                    (&raw const recv_names[i]).cast::<libc::sockaddr_in>(),
                                 )
                             };
                             let peer = SocketAddr::new(
@@ -4506,7 +4479,7 @@ pub(crate) mod eap_relay_tests {
                 sock.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_REUSEPORT,
-                &one as *const _ as *const libc::c_void,
+                (&raw const one).cast::<libc::c_void>(),
                 std::mem::size_of_val(&one) as libc::socklen_t,
             )
         };
@@ -4533,7 +4506,7 @@ pub(crate) mod eap_relay_tests {
         const WORKERS: usize = 3;
         const PACKETS_PER_SOCKET: usize = 128;
         const MAX_SOCKETS: usize = 256;
-        let socket_count = ((sessions.max(1) + PACKETS_PER_SOCKET - 1) / PACKETS_PER_SOCKET)
+        let socket_count = sessions.max(1).div_ceil(PACKETS_PER_SOCKET)
             .clamp(WORKERS, MAX_SOCKETS);
         let probe = bind_mock_radius_socket("127.0.0.1:0".parse().unwrap());
         let addr = probe.local_addr().unwrap();
@@ -4656,7 +4629,7 @@ pub(crate) mod eap_relay_tests {
                     pmkid: "wavetail-eap".into(),
                 };
                 if store.get(&key, crate::now_ms()).is_none() {
-                    return Err(format!("client {}: pmk not captured", i));
+                    return Err(format!("client {i}: pmk not captured"));
                 }
                 Ok(())
             }));
@@ -4680,7 +4653,7 @@ pub(crate) mod eap_relay_tests {
         const CLIENTS: usize = 256;
         const ROUNDS: usize = 6;
 
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let store = store();
         let (mock, mock_addr, _peak, stop) = spawn_concurrent_radius(CLIENTS, ROUNDS, 0);
         // Exchange timeout is a hang guard, not a latency assertion: under a
@@ -4692,7 +4665,7 @@ pub(crate) mod eap_relay_tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         mock.join().unwrap();
 
-        assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+        assert!(failures.is_empty(), "conversation errors: {failures:#?}");
         // Sanity bound, not the throughput contract: per-session sockets make
         // these conversations independent; a hang or cross-session State
         // corruption shows up here. Load-dependent wall clock: reported by
@@ -4700,8 +4673,7 @@ pub(crate) mod eap_relay_tests {
         // actual hangs.
         assert!(
             elapsed < std::time::Duration::from_secs(5),
-            "256-client storm took {:?}; expected linear behavior, possible hang",
-            elapsed
+            "256-client storm took {elapsed:?}; expected linear behavior, possible hang"
         );
     }
 
@@ -4722,7 +4694,7 @@ pub(crate) mod eap_relay_tests {
         const ROUNDS: usize = 6;
         const DELAY_US: u64 = 500;
 
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let store = store();
         let (mock, mock_addr, peak_open, stop) = spawn_concurrent_radius(CLIENTS, ROUNDS, DELAY_US);
         // Exchange timeout is a hang guard, not a latency assertion: on the
@@ -4733,7 +4705,7 @@ pub(crate) mod eap_relay_tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         mock.join().unwrap();
 
-        assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+        assert!(failures.is_empty(), "conversation errors: {failures:#?}");
         // Structural: with 1024 conversations × 500 µs of upstream work each,
         // the old single-socket design (strict hand-off serialization) would
         // have had at most ONE conversation open at the mock at any instant.
@@ -4752,15 +4724,14 @@ pub(crate) mod eap_relay_tests {
         };
         assert!(
             elapsed < limit,
-            "1024-client storm took {:?}; target is < 1 s for 1024 x 6 round trips",
-            elapsed
+            "1024-client storm took {elapsed:?}; target is < 1 s for 1024 x 6 round trips"
         );
     }
 
 
     #[tokio::test]
     async fn accounting_storm_start_interim_stop_signed_and_complete() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         const N: usize = 128;
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let acct_addr = srv.local_addr().unwrap();
@@ -4777,12 +4748,11 @@ pub(crate) mod eap_relay_tests {
                 if req.code != ACCOUNTING_REQUEST {
                     continue;
                 }
-                assert_eq!(req.get_string(ATTR_USER_NAME).as_deref().map(|s| s.len()), Some(17));
+                assert_eq!(req.get_string(ATTR_USER_NAME).as_deref().map(str::len), Some(17));
                 let status = req
                     .get(ATTR_ACCT_STATUS_TYPE)
                     .and_then(|v| v.try_into().ok())
-                    .map(u32::from_be_bytes)
-                    .unwrap_or(0);
+                    .map_or(0, u32::from_be_bytes);
                 {
                     let mut c = counts_srv.lock().unwrap();
                     match status {
@@ -4879,7 +4849,7 @@ pub(crate) mod eap_relay_tests {
         const CLIENTS: usize = 1024;
         const ROUNDS: usize = 6;
         const DELAY_US: u64 = 500;
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK.lock().await;
         let store = store();
         let iterations = if cfg!(debug_assertions) { 1 } else { 3 };
         let mut times = Vec::new();
@@ -4891,7 +4861,7 @@ pub(crate) mod eap_relay_tests {
                 drive_reauth_storm(store.clone(), CLIENTS, ROUNDS, 0x03).await;
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             mock.join().unwrap();
-            assert!(failures.is_empty(), "conversation errors: {:#?}", failures);
+            assert!(failures.is_empty(), "conversation errors: {failures:#?}");
             times.push(elapsed);
         }
         times.sort();

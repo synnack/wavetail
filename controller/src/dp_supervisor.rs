@@ -1,7 +1,7 @@
 //! Control-plane supervisor for dataplane shard worker processes.
 //!
 //! Owns worker process lifecycle, kernel flow/iface snapshots, crypto snapshot
-//! distribution, raw EAPoL forwarding, and periodic octet counter collection.
+//! distribution, raw `EAPoL` forwarding, and periodic octet counter collection.
 //! None of this sits on the worker packet hot path.
 
 use crate::dp_protocol::{
@@ -108,7 +108,7 @@ fn scan_active_ifaces() -> Vec<(String, i32)> {
 
 fn online_cpus() -> Vec<usize> {
     let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") else {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let n = std::thread::available_parallelism().map(std::num::NonZero::get).unwrap_or(1);
         return (0..n).collect();
     };
     let mut out = Vec::new();
@@ -142,7 +142,7 @@ fn pin_process_threads(cpu: usize) {
                 libc::SYS_sched_setaffinity,
                 tid,
                 std::mem::size_of::<libc::cpu_set_t>(),
-                &set as *const libc::cpu_set_t,
+                &raw const set,
             );
         }
     }
@@ -433,8 +433,7 @@ pub async fn spawn_with_socket(
     let fanout_id = (std::process::id() & 0x7fff) as u16;
     let mut children: Vec<Option<Child>> = Vec::with_capacity(shards);
     let mut started = 0usize;
-    for shard in 0..shards {
-        let cpu = cpus[shard];
+    for (shard, &cpu) in cpus.iter().enumerate().take(shards) {
         match spawn_worker_process(&bin, shard, shards, &socket_path, cpu, fanout_id) {
             Ok(child) => {
                 children.push(Some(child));
@@ -489,9 +488,9 @@ pub async fn spawn_with_socket(
         let cpus = cpus.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));
-            let mut last_iface_scan = Instant::now() - Duration::from_secs(1);
-            let mut last_tap_attach = Instant::now() - Duration::from_secs(1);
-            let mut last_child_check = Instant::now() - Duration::from_secs(1);
+            let mut last_iface_scan = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            let mut last_tap_attach = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            let mut last_child_check = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
             loop {
                 tick.tick().await;
                 let now = Instant::now();
@@ -558,15 +557,12 @@ pub async fn spawn_with_socket(
                         } else {
                             None
                         };
-                        match entry {
-                            Some(e) => {
-                                st.crypto[s].insert(mac, e.clone());
-                                upserts[s].push(e);
-                            }
-                            None => {
-                                st.crypto[s].remove(&mac);
-                                removed[s].push(mac_s);
-                            }
+                        if let Some(e) = entry {
+                            st.crypto[s].insert(mac, e.clone());
+                            upserts[s].push(e);
+                        } else {
+                            st.crypto[s].remove(&mac);
+                            removed[s].push(mac_s);
                         }
                     }
                     for s in 0..shards {

@@ -29,7 +29,7 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
         return Err("URL contains whitespace or control characters".into());
     }
     let rest = url.strip_prefix("https://").ok_or("controller_url must start with https://")?;
-    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let hostport = &rest[..end];
     if hostport.is_empty() {
         return Err("URL missing host".into());
@@ -96,7 +96,7 @@ impl RemoteController {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, String), String> {
-        let body_bytes = body.map(|b| b.to_string()).unwrap_or_default();
+        let body_bytes = body.map(std::string::ToString::to_string).unwrap_or_default();
         let (status, _content_type, bytes) = tokio::time::timeout(
             CONTROLLER_TIMEOUT,
             self.send_request(method, path, body_bytes.as_bytes(), "application/json"),
@@ -282,7 +282,7 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String, String), Stri
         return Err("URL must start with http:// or https://".into());
     };
     let end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(rest.len());
     let hostport = &rest[..end];
     if hostport.is_empty() {

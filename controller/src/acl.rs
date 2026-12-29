@@ -5,7 +5,7 @@
 //! in the controller data plane (split-MAC Rust path and, for routed/tunneled
 //! traffic, via generated nftables bridge rules).
 
-use crate::wire::*;
+use crate::wire::{DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, ETH_ETHERTYPE_OFFSET, ETH_HDR_LEN, ETH_P_ARP, ETH_P_IPV4, ETH_P_IPV6, ICMPV4_TYPE_DEST_UNREACHABLE, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_PARAM_PROBLEM, ICMPV4_TYPE_TIME_EXCEEDED, ICMPV6_ND_TYPE_MAX, ICMPV6_ND_TYPE_MIN, ICMPV6_TYPE_DEST_UNREACHABLE, ICMPV6_TYPE_PARAM_PROBLEM, ICMP_HDR_LEN, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, IPV4_DST_OFFSET, IPV4_FRAG_OFFSET_MASK, IPV4_FRAG_OFFSET_OFFSET, IPV4_MIN_HDR_LEN, IPV4_PROTO_OFFSET, IPV4_SRC_OFFSET, IPV4_TOTAL_LEN_OFFSET, IPV4_VERSION, IPV6_ADDR_LEN, IPV6_DST_OFFSET, IPV6_HDR_LEN, IPV6_NEXT_HEADER_OFFSET, IPV6_PAYLOAD_LEN_OFFSET, IPV6_SRC_OFFSET, IPV6_VERSION, IPV6_VERSION_SHIFT, MDNS_PORT, TCP_FLAG_ACK, TCP_FLAG_SYN, TCP_HDR_LEN, UDP_HDR_LEN, VLAN_TAG_LEN, ipv4_ihl, is_vlan_ethertype};
 use crate::{StateKey, StateStore};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -46,26 +46,26 @@ impl Cidr {
         let addr: IpAddr = addr.parse().map_err(|_| format!("invalid prefix '{s}': bad address"))?;
         match addr {
             IpAddr::V4(v4) => {
-                if bits as u32 > u32::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u32::BITS)); }
-                let mask = if bits == 0 { 0 } else { u32::MAX << (u32::BITS - bits as u32) };
+                if u32::from(bits) > u32::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u32::BITS)); }
+                let mask = if bits == 0 { 0 } else { u32::MAX << (u32::BITS - u32::from(bits)) };
                 Ok(Cidr::V4 { net: u32::from(v4) & mask, mask, bits })
             }
             IpAddr::V6(v6) => {
-                if bits as u32 > u128::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u128::BITS)); }
-                let mask = if bits == 0 { 0 } else { u128::MAX << (u128::BITS - bits as u32) };
+                if u32::from(bits) > u128::BITS { return Err(format!("invalid prefix '{s}': prefix length > {}", u128::BITS)); }
+                let mask = if bits == 0 { 0 } else { u128::MAX << (u128::BITS - u32::from(bits)) };
                 Ok(Cidr::V6 { net: u128::from(v6) & mask, mask, bits })
             }
         }
     }
-    pub fn contains(&self, ip: IpAddr) -> bool {
+    #[must_use] pub fn contains(&self, ip: IpAddr) -> bool {
         match (self, ip) {
             (Cidr::V4 { net, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *net,
             (Cidr::V6 { net, mask, .. }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *net,
             _ => false,
         }
     }
-    pub fn is_v4(&self) -> bool { matches!(self, Cidr::V4 { .. }) }
-    pub fn key(&self) -> String {
+    #[must_use] pub fn is_v4(&self) -> bool { matches!(self, Cidr::V4 { .. }) }
+    #[must_use] pub fn key(&self) -> String {
         match self {
             Cidr::V4 { net, bits, .. } => format!("{}/{}", Ipv4Addr::from(*net), bits),
             Cidr::V6 { net, bits, .. } => format!("{}/{}", Ipv6Addr::from(*net), bits),
@@ -105,12 +105,12 @@ impl CompiledAcl {
             for p in &r.destination_prefixes {
                 dst.push(Cidr::parse(p)?);
             }
-            let protocol = match r.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
-                None | Some("any") | Some("") => None,
+            let protocol = match r.protocol.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("any" | "") => None,
                 Some("tcp") => Some(6),
                 Some("udp") => Some(17),
                 Some("icmp") => Some(1),
-                Some("icmpv6") | Some("icmp6") => Some(58),
+                Some("icmpv6" | "icmp6") => Some(58),
                 Some(other) => return Err(format!("unknown protocol '{other}'")),
             };
             let accept = match r.action.to_ascii_lowercase().as_str() {
@@ -143,7 +143,7 @@ impl CompiledAcl {
         Ok(Self { base, rules, single_prefix_accept })
     }
 
-    pub fn is_restricted(&self) -> bool {
+    #[must_use] pub fn is_restricted(&self) -> bool {
         self.base != BaseAcl::None || !self.rules.is_empty()
     }
 }
@@ -165,7 +165,7 @@ pub struct PacketInfo {
 }
 
 impl PacketInfo {
-    pub fn parse(frame: &[u8]) -> Option<Self> {
+    #[must_use] pub fn parse(frame: &[u8]) -> Option<Self> {
         const MAX_VLAN_TAGS: usize = 8;
         const ETH_P_QINQ_ALT: u16 = 0x9200;
         const IPV6_NH_HOP_BY_HOP: u8 = 0;
@@ -358,7 +358,7 @@ fn blocked_udp_bitmap() -> &'static [u64; UDP_BITMAP_WORDS] {
 }
 
 #[inline]
-pub fn blocked_udp_port(port: u16) -> bool {
+#[must_use] pub fn blocked_udp_port(port: u16) -> bool {
     (blocked_udp_bitmap()[(port as usize) / UDP_BITS_PER_WORD]
         >> ((port as usize) % UDP_BITS_PER_WORD))
         & 1
@@ -366,13 +366,13 @@ pub fn blocked_udp_port(port: u16) -> bool {
 }
 
 /// Complement of blocked UDP ports in 1025..=65535, as inclusive ranges.
-pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
+#[must_use] pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
     let mut out = Vec::new();
-    let mut start = EPHEMERAL_PORT_MIN as u32;
+    let mut start = u32::from(EPHEMERAL_PORT_MIN);
     let mut blocked: Vec<(u32, u32)> = BLOCKED_UDP_RANGES.iter()
-        .map(|&(a, b)| (a as u32, b as u32))
-        .filter(|&(_, b)| b >= EPHEMERAL_PORT_MIN as u32)
-        .map(|(a, b)| (a.max(EPHEMERAL_PORT_MIN as u32), b))
+        .map(|&(a, b)| (u32::from(a), u32::from(b)))
+        .filter(|&(_, b)| b >= u32::from(EPHEMERAL_PORT_MIN))
+        .map(|(a, b)| (a.max(u32::from(EPHEMERAL_PORT_MIN)), b))
         .collect();
     blocked.sort_unstable();
     for (a, b) in blocked {
@@ -382,9 +382,9 @@ pub fn allowed_ephemeral_udp_ranges() -> Vec<(u16, u16)> {
         if b + 1 > start {
             start = b + 1;
         }
-        if start > u16::MAX as u32 { break; }
+        if start > u32::from(u16::MAX) { break; }
     }
-    if start <= u16::MAX as u32 {
+    if u16::try_from(start).is_ok() {
         out.push((start as u16, u16::MAX));
     }
     out
@@ -460,7 +460,7 @@ impl CompiledAcl {
     /// Whether a frame from/to the client is allowed. `inbound` means the
     /// network -> client direction.
     #[inline]
-    pub fn allow_frame(&self, frame: &[u8], inbound: bool) -> bool {
+    #[must_use] pub fn allow_frame(&self, frame: &[u8], inbound: bool) -> bool {
         let Some(pkt) = PacketInfo::parse(frame) else {
             return !self.is_restricted();
         };
@@ -514,7 +514,7 @@ impl CompiledAcl {
     }
 
     #[inline]
-    pub fn allow_packet(&self, pkt: &PacketInfo, inbound: bool) -> bool {
+    #[must_use] pub fn allow_packet(&self, pkt: &PacketInfo, inbound: bool) -> bool {
         if self.base == BaseAcl::DefaultDeny {
             return self.allow_default_deny(pkt);
         }
@@ -592,7 +592,7 @@ impl Default for AclCache {
 }
 
 impl AclCache {
-    pub fn new() -> Self {
+    #[must_use] pub fn new() -> Self {
         Self { seq: u64::MAX, compiled_roles: HashMap::new(), policies: HashMap::new() }
     }
 
@@ -656,7 +656,7 @@ impl AclCache {
     }
 
     #[inline]
-    pub fn allows_local(&self, client: &[u8; 6], frame: &[u8], inbound: bool) -> bool {
+    #[must_use] pub fn allows_local(&self, client: &[u8; 6], frame: &[u8], inbound: bool) -> bool {
         if self.policies.is_empty() {
             return true;
         }
@@ -774,7 +774,7 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                 let Some(macb) = crate::splitmac::parse_mac(client) else { continue };
                 let mode = client_tunnel_mode(store, client, at);
                 if let Some(ap) = ap_filter {
-                    if ap_of.get(client).map(|s| s.as_str()) != Some(ap) { continue; }
+                    if ap_of.get(client).map(std::string::String::as_str) != Some(ap) { continue; }
                     if mode.as_deref() != Some("local-breakout") { continue; }
                 } else {
                     if crate::splitmac::client_is_splitmac(store, client, at) { continue; }
@@ -813,14 +813,11 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
     let mut role_names: Vec<&String> = roles.keys().collect();
     role_names.sort();
     let mut role_chain_names: HashMap<String, (String, String)> = HashMap::new();
-    let mut role_idx = 0usize;
     let mut all_sets = String::new();
     let mut all_chains = String::new();
-    for role_name in role_names {
+    for (idx, role_name) in role_names.into_iter().enumerate() {
         let cfg = &roles[role_name];
         let base = cfg.base_acl.trim().to_ascii_lowercase();
-        let idx = role_idx;
-        role_idx += 1;
         let in_chain = format!("role_{idx}_in");
         let out_chain = format!("role_{idx}_out");
         role_chain_names.insert(role_name.clone(), (in_chain.clone(), out_chain.clone()));
@@ -832,9 +829,9 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
             body.push_str("        accept\n");
         } else {
             for (ri, rule) in cfg.rules.iter().enumerate() {
-                let src4: Vec<String> = rule.source_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| c.is_v4()).map(|c| c.key()).collect();
+                let src4: Vec<String> = rule.source_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(Cidr::is_v4).map(|c| c.key()).collect();
                 let src6: Vec<String> = rule.source_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| !c.is_v4()).map(|c| c.key()).collect();
-                let dst4: Vec<String> = rule.destination_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| c.is_v4()).map(|c| c.key()).collect();
+                let dst4: Vec<String> = rule.destination_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(Cidr::is_v4).map(|c| c.key()).collect();
                 let dst6: Vec<String> = rule.destination_prefixes.iter().filter_map(|p| Cidr::parse(p).ok()).filter(|c| !c.is_v4()).map(|c| c.key()).collect();
                 let set4 = format!("r{idx}_r{ri}_s4");
                 let set6 = format!("r{idx}_r{ri}_s6");
@@ -844,11 +841,11 @@ pub fn nft_ruleset(store: &StateStore, at: u64, ap_filter: Option<&str>) -> Opti
                 if !src6.is_empty() { all_sets.push_str(&format!("    set {set6} {{\n        type ipv6_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", src6.join(", "))); }
                 if !dst4.is_empty() { all_sets.push_str(&format!("    set {dset4} {{\n        type ipv4_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", dst4.join(", "))); }
                 if !dst6.is_empty() { all_sets.push_str(&format!("    set {dset6} {{\n        type ipv6_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n", dst6.join(", "))); }
-                let proto = match rule.protocol.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                let proto = match rule.protocol.as_deref().map(str::to_ascii_lowercase).as_deref() {
                     Some("tcp") => Some("tcp"),
                     Some("udp") => Some("udp"),
                     Some("icmp") => Some("icmp"),
-                    Some("icmpv6") | Some("icmp6") => Some("icmpv6"),
+                    Some("icmpv6" | "icmp6") => Some("icmpv6"),
                     _ => None,
                 };
                 let verdict = match rule.action.to_ascii_lowercase().as_str() { "drop" | "deny" => "drop", _ => "accept" };

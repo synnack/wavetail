@@ -1,7 +1,7 @@
 //! Admin/UI telemetry aggregation.
 //!
 //! Live identity/association state comes from the in-memory state store.
-//! Time-series telemetry and event logs come from ClickHouse when configured
+//! Time-series telemetry and event logs come from `ClickHouse` when configured
 //! (the APs push OTLP to Vector which writes `wavetail.otlp_metrics` and
 //! `wavetail.otlp_logs`). No raw key material is returned to the dashboard.
 
@@ -87,8 +87,7 @@ pub fn overview(store: &StateStore, at_ms: u64) -> Overview {
         .iter()
         .filter(|u| {
             u.last_seen_ms
-                .map(|t| at_ms.saturating_sub(t) <= crate::ops::AP_DOWN_MS)
-                .unwrap_or(false)
+                .is_some_and(|t| at_ms.saturating_sub(t) <= crate::ops::AP_DOWN_MS)
         })
         .filter_map(|u| u.ap.as_deref())
         .collect();
@@ -296,7 +295,7 @@ struct InterfaceMetric {
 
 /// hostapd reports channel utilization normalized to 0..255, while our UI
 /// and metrics use percent. New telemetry rows are already converted; this
-/// also repairs old rows (values > 100) in ClickHouse.
+/// also repairs old rows (values > 100) in `ClickHouse`.
 fn normalize_airtime_pct(v: f64) -> f64 {
     let pct = if v > 100.0 { v * 100.0 / AIRTIME_RAW_TICKS_MAX } else { v };
     pct.clamp(0.0, 100.0)
@@ -341,9 +340,9 @@ fn parse_time_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
 }
 
 /// Airtime stored before the agent emitted real percents (17c9ed7) is raw
-/// 0..255 ticks; avg() over a window mixing both scales can exceed 100 and
+/// 0..255 ticks; `avg()` over a window mixing both scales can exceed 100 and
 /// stretches the axis past 100 (the 101.1 legend). Same normalization as
-/// aggregate_radio_series: values above 100 are old-format ticks.
+/// `aggregate_radio_series`: values above 100 are old-format ticks.
 fn normalize_airtime_points(mut v: Vec<TimePoint>) -> Vec<TimePoint> {
     for p in &mut v {
         if p.value > 100.0 { p.value = p.value * 100.0 / AIRTIME_RAW_TICKS_MAX; }
@@ -503,7 +502,9 @@ fn bandwidth_series_query(range_s: u64) -> String {
     )
 }
 
-fn parse_bandwidth_series_rows(text: &str) -> Result<Vec<(i64, String, String, String, f64)>, String> {
+type BandwidthSeriesRow = (i64, String, String, String, f64);
+
+fn parse_bandwidth_series_rows(text: &str) -> Result<Vec<BandwidthSeriesRow>, String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -607,13 +608,13 @@ fn build_associations_by_ssid(
     let mut buckets: std::collections::BTreeMap<(String, i64), f64> = std::collections::BTreeMap::new();
     for r in rows {
         if r.n <= 0.0 { continue; }
-        let ssid = if !r.ssid.is_empty() {
-            r.ssid.clone()
-        } else {
+        let ssid = if r.ssid.is_empty() {
             current_map
                 .get(&(r.host.clone(), r.device.clone()))
                 .cloned()
                 .unwrap_or_else(|| "unknown".into())
+        } else {
+            r.ssid.clone()
         };
         *buckets.entry((ssid, r.t_ms)).or_default() += r.n;
     }
@@ -902,7 +903,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
     let mtu_degraded = mtu_probe
         .as_ref()
         .and_then(|v| v.get("degraded"))
-        .and_then(|v| v.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let status = if endpoint.is_none() && clients_count == 0 {
         status_reasons.push("No AP endpoint reported and no clients associated".into());
@@ -912,11 +913,11 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
             if !up { status_reasons.push(format!("BFD session to {cid} is down")); }
         }
         if let Some(m) = &mtu_probe {
-            if m.get("degraded").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if m.get("degraded").and_then(serde_json::Value::as_bool).unwrap_or(false) {
                 status_reasons.push(format!(
                     "Path MTU to controller is {} (expected {}); tunnel traffic requires outer fragmentation/reassembly (performance impact)",
-                    m.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(0),
-                    m.get("expected_mtu").and_then(|v| v.as_u64()).filter(|v| *v > 0).map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+                    m.get("path_mtu").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    m.get("expected_mtu").and_then(serde_json::Value::as_u64).filter(|v| *v > 0).map_or_else(|| "?".into(), |v| v.to_string())
                 ));
             }
         }
@@ -1204,7 +1205,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
     for u in &users {
         *by_band.entry(u.band.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
         *by_ssid.entry(u.ssid.clone().unwrap_or_else(|| "unknown".into())).or_default() += 1;
-        *by_vlan.entry(u.vlan.map(|v| v.to_string()).unwrap_or_else(|| "none".into())).or_default() += 1;
+        *by_vlan.entry(u.vlan.map_or_else(|| "none".into(), |v| v.to_string())).or_default() += 1;
         *by_area.entry(u.area.clone().unwrap_or_else(|| "none".into())).or_default() += 1;
     }
     // AP health from live state: offline when no endpoint/recent client,
@@ -1409,7 +1410,7 @@ pub struct TelemetryPoint {
     pub tx_failed: Option<f64>,
     pub rx_duration_ms: Option<f64>,
     pub tx_duration_ms: Option<f64>,
-    /// rate() views of the cumulative counters: Δvalue/Δt between buckets.
+    /// `rate()` views of the cumulative counters: Δvalue/Δt between buckets.
     /// Airtime ms/s ÷ 10 = percent of wall clock; packets and retries
     /// failures as per-second.
     pub tx_airtime_pct: Option<f64>,
@@ -1973,7 +1974,7 @@ fn parse_active_clients(text: &str) -> std::collections::BTreeMap<i64, usize> {
 }
 
 fn active_at(counts: &std::collections::BTreeMap<i64, usize>, ts: i64) -> usize {
-    counts.range(..=ts).next_back().map(|(_, n)| *n).unwrap_or(1).max(1)
+    counts.range(..=ts).next_back().map_or(1, |(_, n)| *n).max(1)
 }
 
 pub const GOODPUT_PROTOCOL_EFFICIENCY: f64 = 0.78;
@@ -1993,7 +1994,7 @@ pub(crate) const AIRTIME_RAW_TICKS_MAX: f64 = 255.0;
 pub(crate) const MIN_RANGE_S: u64 = 60;
 pub(crate) const MAX_RANGE_S: u64 = 86_400;
 /// Station-history queries keep raw rows (no rollup) so the ceiling is
-/// the ClickHouse retention window, not the rollup threshold.
+/// the `ClickHouse` retention window, not the rollup threshold.
 pub(crate) const STATION_HISTORY_MAX_RANGE_S: u64 = 30 * DAY_SECS;
 const DAY_SECS: u64 = 24 * 3600;
 
@@ -2114,7 +2115,7 @@ pub async fn latest_station_signal(mac: &str) -> Option<f64> {
 pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64) -> StaDetail {
     let at = now_ms();
     let detail_state = state_fields(store, mac, at);
-    let found = detail_state.as_object().map(|o| !o.is_empty()).unwrap_or(false);
+    let found = detail_state.as_object().is_some_and(|o| !o.is_empty());
     let user = crate::users::build_users(store, at)
         .into_iter()
         .find(|u| u.mac == mac)
@@ -2179,7 +2180,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
     let latest_metric = |name: &str| -> Option<f64> {
         detail.telemetry.iter().rev().find_map(|t| {
             if t.get("metric").and_then(|m| m.as_str()) == Some(name) {
-                t.get("value").and_then(|v| v.as_f64())
+                t.get("value").and_then(serde_json::Value::as_f64)
             } else { None }
         })
     };
@@ -2222,7 +2223,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
             }
         }
     }
-    let latest_sample_ts = detail.goodput.last().map(|p| p.ts_ms).unwrap_or(0);
+    let latest_sample_ts = detail.goodput.last().map_or(0, |p| p.ts_ms);
     let active_clients = active_at(&active_counts, latest_sample_ts);
     let estimate = estimate_goodput(phy_down, phy_up, expected, airtime_util, band.as_deref(), active_clients);
     let available = estimate.available_airtime_pct / 100.0;
@@ -2324,7 +2325,7 @@ fn band_channel_for_freq(freq_mhz: f64) -> Option<(String, u32)> {
     }
     if (5945..=7125).contains(&f) {
         let n = ((f - 5955) as f64 / 20.0).round();
-        if n >= 0.0 && n <= 58.0 {
+        if (0.0..=58.0).contains(&n) {
             return Some(("6g".into(), 1 + (n as u32) * 4));
         }
     }
@@ -2405,7 +2406,7 @@ fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<cra
             host, band, channel: ch, frequency_mhz: freq.round() as u32,
             noise_dbm: None, not_ours_util_pct: None, noise_samples: 0, airtime_samples: 0,
         });
-        e.noise_dbm = Some(e.noise_dbm.map(|x| x.max(noise)).unwrap_or(noise));
+        e.noise_dbm = Some(e.noise_dbm.map_or(noise, |x| x.max(noise)));
         e.noise_samples += n;
     }
     for line in airtime_text.lines() {
@@ -2422,7 +2423,7 @@ fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<cra
             host, band, channel: ch, frequency_mhz: freq.round() as u32,
             noise_dbm: None, not_ours_util_pct: None, noise_samples: 0, airtime_samples: 0,
         });
-        e.not_ours_util_pct = Some(e.not_ours_util_pct.map(|x| x.max(util)).unwrap_or(util));
+        e.not_ours_util_pct = Some(e.not_ours_util_pct.map_or(util, |x| x.max(util)));
         e.airtime_samples += n;
     }
     let mut out: Vec<crate::rf::ChannelObservation> = map.into_values().collect();
@@ -2430,7 +2431,7 @@ fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<cra
     Ok(out)
 }
 /// Long-term per-channel noise and not-ours airtime utilisation from survey
-/// telemetry. Returns an empty list when no ClickHouse backend is configured.
+/// telemetry. Returns an empty list when no `ClickHouse` backend is configured.
 pub async fn rf_channel_observations(days: u32) -> Result<Vec<crate::rf::ChannelObservation>, String> {
     let Some(url) = clickhouse_url() else { return Ok(Vec::new()); };
     let (noise_q, airtime_q) = channel_history_queries(days);
@@ -2514,7 +2515,7 @@ mod tests {
     async fn sta_history_route_returns_empty_without_backend() {
         let store = StateStore::new("hist");
         let v = sta_history(&store, 86_400, "").await;
-        assert_eq!(v["stations"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(v["stations"].as_array().map(std::vec::Vec::len), Some(0));
         assert_eq!(v["range_s"], 86_400);
         assert!(v["telemetry_error"].as_str().is_some(), "missing backend surfaces as telemetry_error");
     }
@@ -2640,7 +2641,7 @@ mod tests {
         let parsed = parse_bandwidth_series_rows(rows).unwrap();
         let series = build_bandwidth_series(&parsed);
         assert_eq!(series.len(), 1);
-        assert_eq!(series[0].t_ms, 120000);
+        assert_eq!(series[0].t_ms, 120_000);
         // 1000 bytes/min rx = 133.333 bps; 500 bytes/min tx = 66.666 bps
         assert!((series[0].rx_bps - 133.333).abs() < 0.01);
         assert!((series[0].tx_bps - 66.666).abs() < 0.01);
@@ -2757,7 +2758,7 @@ mod tests {
 {"t_ms":120000,"device":"w5v100","v":-85}"#).unwrap();
         let noise = aggregate_radio_series(r.clone(), false);
         assert_eq!(noise.len(), 2);
-        assert!(noise.iter().all(|s| !s.device.contains("v")));
+        assert!(noise.iter().all(|s| !s.device.contains('v')));
         assert_eq!(noise.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -88.0);
         let airtime = aggregate_radio_series(r, true);
         assert_eq!(airtime.iter().find(|x| x.device == "5 GHz radio").unwrap().points[0].value, -86.0);

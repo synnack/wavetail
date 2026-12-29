@@ -80,8 +80,8 @@ fn parse_bss_map(v: &serde_json::Value) -> Vec<BssEntry> {
                 iface: iface.clone(),
                 bssid,
                 ssid: e.get("ssid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                op_class: e.get("op_class").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                channel: e.get("channel").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                op_class: e.get("op_class").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                channel: e.get("channel").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
             })
         })
         .collect()
@@ -110,7 +110,7 @@ pub fn all_ap_bss(store: &StateStore, at: u64) -> Vec<(String, Vec<BssEntry>)> {
 /// Operating class → band. 81-84 are 2.4 GHz; 115-130 5 GHz (sub 131);
 /// 131-136 and 137+ are 6 GHz. Unknown classes map to 5g so that steering
 /// never assumes a narrower band than the client can see.
-pub fn op_class_band(oc: u32) -> &'static str {
+#[must_use] pub fn op_class_band(oc: u32) -> &'static str {
     match oc {
         81..=84 => "2g",
         131..=136 | 137.. => "6g",
@@ -120,7 +120,7 @@ pub fn op_class_band(oc: u32) -> &'static str {
 
 /// Band preference rank for steer gating: never steer a client to a band
 /// below the one it is observed on (2g < 5g < 6g).
-pub fn band_rank(band: &str) -> u8 {
+#[must_use] pub fn band_rank(band: &str) -> u8 {
     match band {
         "6g" => 2,
         "5g" => 1,
@@ -130,11 +130,11 @@ pub fn band_rank(band: &str) -> u8 {
 
 /// Channel width in MHz from a profile htmode token ("HE80" -> 80).
 /// None when the token carries no width digits.
-pub fn htmode_width_mhz(htmode: &str) -> Option<u32> {
+#[must_use] pub fn htmode_width_mhz(htmode: &str) -> Option<u32> {
     let digits: String = htmode
         .trim_start_matches(|c: char| !c.is_ascii_digit())
         .chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     match digits.parse::<u32>() {
         Ok(w @ (20 | 40 | 80 | 160 | 320)) => Some(w),
@@ -143,7 +143,7 @@ pub fn htmode_width_mhz(htmode: &str) -> Option<u32> {
 }
 
 /// htmode prefix → hostapd neighbor-report phy mode token.
-pub fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
+#[must_use] pub fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT") {
         "be".into()
     } else if htmode.starts_with("HE") {
         "ax".into()
@@ -159,7 +159,7 @@ pub fn mode_from_htmode(htmode: &str) -> String {    if htmode.starts_with("EHT"
 /// Per-iface htmode of an AP, from its resolved profiles. Keyed by the
 /// profile's `ifname` (the BSS netdev, e.g. "w5v100") — that is the name
 /// the agent's BSS inventory reports, NOT the profile map key (the UCI
-/// iface, e.g. "wavetail_5g_100").
+/// iface, e.g. "`wavetail_5g_100`").
 pub fn ap_htmodes(store: &StateStore, ap: &str, at: u64) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for (field, value) in store.ap_user_fields(ap, "profile:", at) {
@@ -195,7 +195,7 @@ fn is_neighbor(
 
 /// The desired neighbor-report map for one AP: iface → same-SSID neighbor
 /// entries, geometry-filtered to RF neighbors. The AP's own BSSes are
-/// excluded; neighbors without a reported channel or op_class are skipped
+/// excluded; neighbors without a reported channel or `op_class` are skipped
 /// (a neighbor entry without a channel is worse than none).
 pub fn desired_neighbors(
     store: &StateStore,
@@ -337,7 +337,7 @@ fn center_chan_5g(chan: u8, width: u8) -> u8 {
 
 /// Phy-type / capability derivation mirroring hostapd: HE and EHT have no
 /// dedicated Neighbor Report phy type — `ieee80211_get_phy_type()` only
-/// knows VHT/HT/freq, and OpenWrt maps HE/EHT htmodes to ieee80211ax
+/// knows VHT/HT/freq, and `OpenWrt` maps HE/EHT htmodes to ieee80211ax
 /// (not ieee80211ac), so ax/be on 2.4 GHz report HT(7) and on 5/6 GHz
 /// the VHT phy type is used only for plain ac. We mirror the observable
 /// hostapd behavior for the modes our profiles emit.
@@ -376,7 +376,7 @@ fn phy_type_and_info(mode: &str, chan: u8) -> (u8, u32) {
 /// hex, no IE id/length header — BSSID(6) + BSSID info(le32) + op-class +
 /// channel + phy type, plus the Wide Bandwidth Channel subelement (id 6)
 /// for >=80 MHz, exactly like `hostapd_neighbor_set_own_report()`.
-pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
+#[must_use] pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
     if !valid_bssid(&e.bssid) { return String::new(); }
     let mut mac = [0u8; 6];
     let parts = e.bssid.split(':');
@@ -399,7 +399,7 @@ pub fn neighbor_report_hex(e: &NeighborEntry) -> String {
         out.push(center_chan_5g(chan, width));
         out.push(0); // center freq segment 1
     }
-    out.iter().map(|b| format!("{b:02x}")).collect()
+    crate::dp_protocol::hex_encode(&out)
 }
 
 #[cfg(test)]
@@ -446,7 +446,9 @@ mod tests {
         store
     }
 
-    fn positions() -> (HashMap<String, (String, f64, f64)>, HashMap<String, f64>) {
+    type Positions = HashMap<String, (String, f64, f64)>;
+
+    fn positions() -> (Positions, HashMap<String, f64>) {
         let mut pos = HashMap::new();
         pos.insert("a".to_string(), ("1".to_string(), 0.0, 0.0));
         pos.insert("b".to_string(), ("1".to_string(), 5.0, 0.0));
