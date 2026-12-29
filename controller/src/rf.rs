@@ -17,6 +17,9 @@ use std::sync::OnceLock;
 
 const MM_PER_M: f64 = 1000.0;
 
+// Floorplan geometry is validated well inside i64 range; rounding to the
+// nearest millimetre is intentional.
+#[allow(clippy::cast_possible_truncation)]
 fn m_to_mm(value: f64) -> i64 {
     (value * MM_PER_M).round() as i64
 }
@@ -420,18 +423,21 @@ pub fn band_frequency_mhz(band: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Point2 { pub x: f64, pub y: f64 }
 
-#[derive(Serialize, Deserialize)]
-struct MmPoint { x: f64, y: f64 }
+#[derive(Serialize)]
+struct MmPoint { x: i64, y: i64 }
 
-impl From<MmPoint> for Point2 {
-    fn from(p: MmPoint) -> Self {
+#[derive(Deserialize)]
+struct MmPointWire { x: f64, y: f64 }
+
+impl From<MmPointWire> for Point2 {
+    fn from(p: MmPointWire) -> Self {
         Self { x: mm_to_m(p.x), y: mm_to_m(p.y) }
     }
 }
 
 impl From<Point2> for MmPoint {
     fn from(p: Point2) -> Self {
-        Self { x: m_to_mm(p.x) as f64, y: m_to_mm(p.y) as f64 }
+        Self { x: m_to_mm(p.x), y: m_to_mm(p.y) }
     }
 }
 
@@ -471,8 +477,8 @@ impl Serialize for Wall {
 #[derive(Deserialize)]
 struct WallWire {
     id: String,
-    start: MmPoint,
-    end: MmPoint,
+    start: MmPointWire,
+    end: MmPointWire,
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
@@ -682,7 +688,7 @@ impl Serialize for FloorHole {
 }
 
 #[derive(Deserialize)]
-struct PointsWire { #[serde(default)] points: Vec<MmPoint> }
+struct PointsWire { #[serde(default)] points: Vec<MmPointWire> }
 
 impl<'de> Deserialize<'de> for FloorHole {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -709,7 +715,7 @@ impl Serialize for AreaPolygon {
 }
 
 #[derive(Deserialize)]
-struct AreaWire { #[serde(default)] area: String, #[serde(default)] points: Vec<MmPoint> }
+struct AreaWire { #[serde(default)] area: String, #[serde(default)] points: Vec<MmPointWire> }
 
 impl<'de> Deserialize<'de> for AreaPolygon {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -4147,12 +4153,12 @@ mod tests {
         assert_eq!(v["height_mm"], 8000);
         assert_eq!(v["scale_mm_per_unit"], 2.0);
         assert_eq!(v["z_mm"], 3600);
-        assert_eq!(v["walls"][0]["start"]["x"], 1250.0);
-        assert_eq!(v["walls"][0]["start"]["y"], 2500.0);
-        assert_eq!(v["ap_placements"][0]["x"], 1250.0);
+        assert_eq!(v["walls"][0]["start"]["x"], 1250);
+        assert_eq!(v["walls"][0]["start"]["y"], 2500);
+        assert_eq!(v["ap_placements"][0]["x"], 1250);
         assert_eq!(v["ap_placements"][0]["height_mm"], 3200);
-        assert_eq!(v["areas"][0]["points"][2]["y"], 3750.0);
-        assert_eq!(v["holes"][0]["points"][0]["x"], 1250.0);
+        assert_eq!(v["areas"][0]["points"][2]["y"], 3750);
+        assert_eq!(v["holes"][0]["points"][0]["x"], 1250);
         let roundtrip: Floorplan = serde_json::from_value(v).unwrap();
         assert!((roundtrip.width_m - 12.5).abs() < 1e-9);
         assert!((roundtrip.height_m - 8.0).abs() < 1e-9);

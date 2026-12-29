@@ -496,7 +496,7 @@ pub(crate) fn ap_placements_with_fallback(
         } else { continue };
         placements.insert(name.clone(), (floor, ApPlacement {
             ap: name.clone(), x, y,
-            height_m: fv.get("height").and_then(|v| v.as_f64()).unwrap_or(3000.0) / 1000.0,
+            height_m: fv.get("height").and_then(serde_json::Value::as_f64).unwrap_or(3000.0) / 1000.0,
             facing_deg: fv.get("facing").and_then(|v| v.as_f64()),
             azimuth_deg: fv.get("azimuth").and_then(|v| v.as_f64()).or_else(|| fv.get("facing").and_then(|v| v.as_f64())),
             elevation_deg: fv.get("elevation").and_then(|v| v.as_f64()),
@@ -1055,11 +1055,11 @@ async fn route_ui_mode(
             }
         }
         ("POST", ["floorplans", floor, "scale"]) => {
-            if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             #[derive(Deserialize)]
             struct ScalePoint { x: f64, y: f64 }
             #[derive(Deserialize)]
             struct ScaleReq { p1: ScalePoint, p2: ScalePoint, known_mm: f64 }
+            if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             let req: ScaleReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             let dist = ((req.p2.x - req.p1.x).powi(2) + (req.p2.y - req.p1.y).powi(2)).sqrt();
             if !(dist > 1e-6 && req.known_mm.is_finite() && req.known_mm > 0.0) {

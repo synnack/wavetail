@@ -2604,6 +2604,8 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
         if let Some(v) = ap.height {
+            // Height is validated millimetres; render whole values as integers.
+            #[allow(clippy::cast_possible_truncation)]
             let value = if v.fract() == 0.0 { KdlValue::Integer(v as i128) } else { KdlValue::Float(v) };
             push_stmt(&mut ac, "height", value);
         }
