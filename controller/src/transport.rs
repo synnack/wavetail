@@ -21,6 +21,18 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// Peer-link liveness: heartbeat pings on this cadence, and a read that
+/// stays silent twice that long (see PEER_READ_TIMEOUT_S) means the
+/// link is dead and gets reconnected.
+const PEER_HEARTBEAT_S: u64 = 10;
+const PEER_READ_TIMEOUT_S: u64 = 30;
+/// Updates are drained from the store in batches of this size; a full
+/// batch means more may be pending, so keep looping.
+const PEER_BATCH_SIZE: usize = 256;
+/// Reconnect backoff after a failed connection attempt.
+const PEER_RECONNECT_BACKOFF_S: u64 = 1;
+const PEER_FIRST_RETRY_BACKOFF_S: u64 = 2;
 /// Outbound peer connections per controller: index 0 carries snapshots and
 /// control requests; indices 1.. carry live state updates (PMK, TK, ...) so a
 /// large snapshot cannot head-of-line-block time-critical replication.
@@ -308,11 +320,11 @@ async fn flush_pending_updates<W: AsyncWriteExt + Unpin>(
     proto_mode: &AtomicBool,
 ) -> bool {
     loop {
-        let batch = store.drain_pending_typed(256);
+        let batch = store.drain_pending_typed(PEER_BATCH_SIZE);
         if batch.is_empty() {
             return true;
         }
-        let more = batch.len() == 256;
+        let more = batch.len() == PEER_BATCH_SIZE;
         for update in batch {
             if write_frame_auto(writer, &PeerMessage::Update(update), proto_mode)
                 .await
@@ -405,7 +417,7 @@ pub async fn run_peer_server(
                     }
                 }
             });
-            let mut heartbeat = interval(Duration::from_secs(10));
+            let mut heartbeat = interval(Duration::from_secs(PEER_HEARTBEAT_S));
             heartbeat.tick().await; // consume the immediate first tick
             let write_err = loop {
                 tokio::select! {
@@ -504,7 +516,7 @@ async fn run_peer_client_conn(
     loop {
         if !joined.load(Ordering::SeqCst) && !ntp_synced() {
             eprintln!("peer[{conn_index}]: waiting for chrony NTP sync before first join");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(PEER_FIRST_RETRY_BACKOFF_S)).await;
             continue;
         }
         // Resolve, preferring IPv6 (our rule: IPv6 everywhere when available;
@@ -569,7 +581,7 @@ async fn run_peer_client_conn(
             }
         }
         if on_connect_err {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(PEER_FIRST_RETRY_BACKOFF_S)).await;
             continue;
         }
         if conn_index > 0 && !flush_pending_updates(&store, &mut writer, &proto_mode).await {
@@ -582,7 +594,7 @@ async fn run_peer_client_conn(
         let read_mode = proto_mode.clone();
         let read_task = tokio::spawn(async move {
             loop {
-                match tokio::time::timeout(Duration::from_secs(30), read_frame_detect(&mut reader)).await {
+                match tokio::time::timeout(Duration::from_secs(PEER_READ_TIMEOUT_S), read_frame_detect(&mut reader)).await {
                     Ok(Ok(Some((msg, was_proto)))) => {
                         if was_proto {
                             read_mode.store(true, Ordering::SeqCst);
@@ -602,7 +614,7 @@ async fn run_peer_client_conn(
                 }
             }
         });
-        let mut heartbeat = interval(Duration::from_secs(10));
+        let mut heartbeat = interval(Duration::from_secs(PEER_HEARTBEAT_S));
         heartbeat.tick().await;
         let session_err = if conn_index == 0 {
             loop {
@@ -652,7 +664,7 @@ async fn run_peer_client_conn(
         };
         eprintln!("peer[{conn_index}]: session ended: {session_err}");
         read_task.abort();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(PEER_RECONNECT_BACKOFF_S)).await;
     }
 }
 

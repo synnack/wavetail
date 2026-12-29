@@ -22,7 +22,7 @@ pub const ACTIVE_WINDOW_MS: u64 = crate::CLIENT_STALE_MS;
 pub const CONNECT_WINDOW_MS: u64 = 30_000;
 
 /// Lifetime of counters that span multiple associations.
-const TIMING_TTL_MS: u64 = 24 * 3600 * 1000;
+const TIMING_TTL_MS: u64 = crate::DAY_MS;
 
 /// Diagnostic fields reset on a fresh association. Kept as a list so the
 /// proxy, API and EAP paths agree on what belongs to one session.
@@ -973,7 +973,7 @@ pub(crate) fn apply_private_psk(
     psk: &crate::fleet::PrivatePskConfig,
     at_ms: u64,
 ) {
-    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    let ttl = Some(at_ms.saturating_add(crate::DAY_MS));
     let policy = iface.and_then(|i| {
         crate::fleet::dynamic_vlan_policy_for_profile(store, ap_cn, i, at_ms)
     });
@@ -1004,7 +1004,7 @@ pub(crate) fn apply_radius_vlan(
     assigned: Option<u16>,
     at_ms: u64,
 ) {
-    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    let ttl = Some(at_ms.saturating_add(crate::DAY_MS));
     let role_vlan = client_role_for(store, mac, at_ms)
         .and_then(|r| crate::acl::role_config(store, &r, at_ms))
         .and_then(|c| c.vlan);
@@ -1058,7 +1058,7 @@ pub(crate) fn stage_radius_vlan(
     assigned: Option<u16>,
     at_ms: u64,
 ) {
-    let ttl = Some(at_ms.saturating_add(24 * 3600 * 1000));
+    let ttl = Some(at_ms.saturating_add(crate::DAY_MS));
     match assigned {
         Some(vid) => {
             batch.set_user_field_state_if_changed(

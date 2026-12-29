@@ -451,6 +451,21 @@ static SESSION_SOCK_POOL: OnceLock<Mutex<Vec<(SocketAddr, SessionSock)>>> = Once
 const REACTOR_SOCKETS: usize = 16;
 const REACTOR_IDS: usize = 256;
 
+/// Upstream RADIUS exchanges are retried this many times before the EAP
+/// conversation is failed with an Access-Reject.
+const EAP_UPSTREAM_RETRIES: usize = 3;
+
+/// Batch the per-packet EAP reactor queue: drain up to this many queued
+/// packets in one reactor wakeup, but stop after this many consecutive
+/// empty polls so a trickle stream doesn't add full-batch latency.
+const EAP_BATCH_MAX: usize = 2000;
+const EAP_BATCH_MAX_IDLE_POLLS: usize = 4;
+const EAP_BATCH_POLL_US: u64 = 20;
+const EAP_BATCH_WAIT_MS: u64 = 2;
+
+/// Lowercase hex nibbles, shared by every MAC/bytes formatter here.
+const HEX_LC: &[u8; 16] = b"0123456789abcdef";
+
 struct ReactorQueued {
     sock: u16,
     id: u8,
@@ -936,12 +951,12 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
                 batch.push(q);
             }
         }
-        if !batch.is_empty() && batch.len() < 2000 {
+        if !batch.is_empty() && batch.len() < EAP_BATCH_MAX {
             let started = std::time::Instant::now();
-            let max_wait = std::time::Duration::from_millis(2);
+            let max_wait = std::time::Duration::from_millis(EAP_BATCH_WAIT_MS);
             let mut idle = 0usize;
-            while batch.len() < 2000 && started.elapsed() < max_wait && idle < 4 {
-                std::thread::sleep(std::time::Duration::from_micros(20));
+            while batch.len() < EAP_BATCH_MAX && started.elapsed() < max_wait && idle < EAP_BATCH_MAX_IDLE_POLLS {
+                std::thread::sleep(std::time::Duration::from_micros(EAP_BATCH_POLL_US));
                 let more = {
                     let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut *q)
@@ -1314,7 +1329,6 @@ async fn radius_exchange_reactor(
     request: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let want_id = *request.get(1).ok_or("empty request")?;
-    const RETRIES: usize = 3;
     let inner = {
         let guard = REACTOR.lock().map_err(|_| "reactor lock poisoned".to_string())?;
         let handle = guard.as_ref().ok_or("reactor unavailable")?;
@@ -1326,7 +1340,7 @@ async fn radius_exchange_reactor(
     let slots = inner.slots.clone();
     let slot_idx = slot.0 * REACTOR_IDS + slot.1 as usize;
     let mut last_err = String::new();
-    for attempt in 0..=RETRIES {
+    for attempt in 0..=EAP_UPSTREAM_RETRIES {
         if inner.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("reactor unavailable".into());
         }
@@ -1483,14 +1497,13 @@ async fn radius_exchange(
     // buffers, busy upstream). The retransmit reuses the identical request
     // bytes — same id, same authenticator — so FreeRADIUS dedupes cleanly
     // and the EAP conversation state is untouched.
-    const RETRIES: usize = 3;
     let sock_arc = session_socket_arc(cfg, client)?;
     let sock = &*sock_arc;
     let mut last_err = String::new();
-    for attempt in 0..=RETRIES {
+    for attempt in 0..=EAP_UPSTREAM_RETRIES {
         match exchange_one(sock, cfg, request, want_id).await {
             Ok(r) => return Ok(r),
-            Err(e) if e.starts_with("upstream timeout") && attempt < RETRIES => {
+            Err(e) if e.starts_with("upstream timeout") && attempt < EAP_UPSTREAM_RETRIES => {
                 last_err = e;
                 continue;
             }
@@ -1583,24 +1596,22 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn write_mac_colon_array(out: &mut [u8; 17], mac: &[u8; 6]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, &b) in mac.iter().enumerate() {
         if i > 0 {
             out[i * 3 - 1] = b':';
         }
-        out[i * 3] = HEX[(b >> 4) as usize];
-        out[i * 3 + 1] = HEX[(b & 0x0f) as usize];
+        out[i * 3] = HEX_LC[(b >> 4) as usize];
+        out[i * 3 + 1] = HEX_LC[(b & 0x0f) as usize];
     }
 }
 
 fn push_mac_colon(out: &mut Vec<u8>, mac: &[u8; 6]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, &b) in mac.iter().enumerate() {
         if i > 0 {
             out.push(b':');
         }
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0f) as usize]);
+        out.push(HEX_LC[(b >> 4) as usize]);
+        out.push(HEX_LC[(b & 0x0f) as usize]);
     }
 }
 
@@ -2223,7 +2234,7 @@ fn complete_eap_response(
                     "rejected": true,
                     "at_ms": now,
                 }),
-                Some(now + 7 * 24 * 3600 * 1000),
+                Some(now + 7 * crate::DAY_MS),
             );
             crate::users::bump_counter(store, client_s, "auth_failures");
             eprintln!("eap-relay: {client_s} rejected by upstream");
@@ -2636,7 +2647,7 @@ fn store_session(
             terminate_cause: terminate.map(String::from),
             session_time_s: terminate.map(|_| session_time_s),
         },
-        Some(now + 48 * 3600 * 1000),
+        Some(now + crate::TWO_DAY_MS),
     );
     // Mirror into radius_session for the central user table.
     store.set_radius_session_record(
@@ -2649,7 +2660,7 @@ fn store_session(
             session_time_s,
             terminate_cause: terminate.map(String::from),
         },
-        Some(now + 24 * 3600 * 1000),
+        Some(now + crate::DAY_MS),
     );
 }
 

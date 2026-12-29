@@ -57,7 +57,7 @@ pub fn set_ap_bss(store: &StateStore, ap: &str, bsses: &[BssEntry]) {
             }),
         );
     }
-    let expires = Some(crate::now_ms() + 24 * 3600 * 1000);
+    let expires = Some(crate::now_ms() + crate::DAY_MS);
     store.set_local(
         StateKey::UserField { client: format!("ap:{ap}"), field: "bss".into() },
         serde_json::Value::Object(obj),

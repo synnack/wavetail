@@ -18,6 +18,16 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// TAP read buffer. 4096 covers a full-MTU raw 802.11 chunk plus headers.
+const IO_BUF_SIZE: usize = 4096;
+/// Event-loop poll timeout: long enough to batch, short enough to keep
+/// per-client octet accounting flush intervals accurate.
+const TAP_POLL_TIMEOUT_MS: libc::c_int = 50;
+/// VLAN map refresh cadence (client VLANs are hot-path reads).
+const VLAN_REFRESH_MS: u64 = 500;
+/// Per-client octet counters are flushed to the store on this cadence.
+const OCTET_FLUSH_MS: u64 = 200;
 use std::time::{Duration, Instant};
 
 struct Worker {
@@ -336,15 +346,15 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
     };
     send_ctrl(&mut w.ctrl, &WorkerMsg::Ready { shard })?;
 
-    let mut tap_buf = vec![0u8; 4096];
-    let mut rx_buf = vec![0u8; 4096];
+    let mut tap_buf = vec![0u8; IO_BUF_SIZE];
+    let mut rx_buf = vec![0u8; IO_BUF_SIZE];
     loop {
         let mut fds = [
             libc::pollfd { fd: w.tap_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: w.rx_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: w.ctrl.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, TAP_POLL_TIMEOUT_MS) };
         if rc < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -353,7 +363,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
             return Err(e.into());
         }
         if fds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; IO_BUF_SIZE];
             match w.ctrl.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -378,7 +388,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => return Err(e.into()),
             }
         }
-        if w.last_vlan_refresh.elapsed() >= Duration::from_millis(500) {
+        if w.last_vlan_refresh.elapsed() >= Duration::from_millis(VLAN_REFRESH_MS) {
             w.last_vlan_refresh = Instant::now();
             if let Some(v) = dataplane::read_split_default_vlan_opt() {
                 w.shared.split_default_vlan.store(v, Ordering::Relaxed);
@@ -482,7 +492,7 @@ pub fn run_from_args() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if w.last_octet_flush.elapsed() >= Duration::from_millis(200) {
+        if w.last_octet_flush.elapsed() >= Duration::from_millis(OCTET_FLUSH_MS) {
             w.last_octet_flush = Instant::now();
             let entries: Vec<(String, u64, u64)> = dataplane::octets_take()
                 .into_iter()
@@ -524,7 +534,7 @@ mod tests {
                 tk: "11".repeat(16),
                 aa: aa.clone(),
                 vlan: 0,
-                raw_chunk_size: 1900,
+                raw_chunk_size: crate::splitmac::MAX_RAW_CHUNK as u16,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,
@@ -542,7 +552,7 @@ mod tests {
                 tk: String::new(),
                 aa: aa.clone(),
                 vlan: 0,
-                raw_chunk_size: 1900,
+                raw_chunk_size: crate::splitmac::MAX_RAW_CHUNK as u16,
                 expires_at_ms: now + 60_000,
             }],
             &mut known,

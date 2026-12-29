@@ -16,6 +16,17 @@
 pub(crate) use crate::splitmac::WAVETAIL_ETH_P;
 use crate::splitmac;
 use crate::StateStore;
+
+/// Socket receive buffer for the AF_PACKET TAP sockets: bursty join storms
+/// deliver full-MTU frames faster than the worker drains, and the default
+/// (~200 KB) drops them.
+const TAP_RCVBUF_BYTES: libc::c_int = 8 * 1024 * 1024;
+/// txqueuelen for the dataplane TAP: deep enough to absorb a 1024-client
+/// join storm burst into the single worker.
+const TAP_TXQUEUE_LEN: &str = "5000";
+/// A-MSDU aggregation candidates: short unicast frames only, and an
+/// aggregate must still fit the client's raw chunk budget.
+const AMSDU_CANDIDATE_MAX_LEN: usize = 256;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
@@ -102,10 +113,22 @@ pub(crate) fn read_split_default_vlan() -> u16 {
     read_split_default_vlan_opt().unwrap_or(0)
 }
 
+/// 802.1Q (customer VLAN), 802.1ad (provider/Q-in-Q) and the legacy 802.1QinQ
+/// Ethertypes. A client may stack any of these; all are stripped on uplink so
+/// a client cannot choose a bridge VLAN other than the assigned one.
+pub(crate) const ETH_P_8021Q: u16 = 0x8100;
+pub(crate) const ETH_P_8021AD: u16 = 0x88a8;
+pub(crate) const ETH_P_QINQ: u16 = 0x9100;
+
+#[inline(always)]
+pub(crate) fn is_vlan_ethertype(et: u16) -> bool {
+    et == ETH_P_8021Q || et == ETH_P_8021AD || et == ETH_P_QINQ
+}
+
 /// Strip an outer 802.1Q tag from a TAP frame in place and return its VLAN.
 /// Untagged frames belong to `default_vlan`.
 pub(crate) fn strip_tap_vlan_in_place(frame: &mut Vec<u8>, default_vlan: u16) -> u16 {
-    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100 {
+    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
         let vid = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
         frame.drain(12..16);
         vid
@@ -118,7 +141,7 @@ pub(crate) fn parse_tap_vlan<'a>(
     frame: &'a [u8],
     default_vlan: u16,
 ) -> (u16, std::borrow::Cow<'a, [u8]>) {
-    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100 {
+    if frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == ETH_P_8021Q {
         let vid = u16::from_be_bytes([frame[14], frame[15]]) & 0x0fff;
         let mut clean = Vec::with_capacity(frame.len() - 4);
         clean.extend_from_slice(&frame[0..12]);
@@ -321,7 +344,7 @@ pub(crate) fn open_packet_socket(proto: u16) -> std::io::Result<RawFd> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let rcvbuf: libc::c_int = 8 * 1024 * 1024;
+    let rcvbuf: libc::c_int = TAP_RCVBUF_BYTES;
     let one: libc::c_int = 1;
     unsafe {
         libc::setsockopt(
@@ -465,7 +488,7 @@ fn uplink_emit_with_vlan_slow<F: FnMut(&[u8])>(
         if client_tagged {
             while off + 4 <= eth.len() && stripped < 4 {
                 let et = u16::from_be_bytes([eth[off], eth[off + 1]]);
-                if et == 0x8100 || et == 0x88a8 || et == 0x9100 {
+                if is_vlan_ethertype(et) {
                     off += 4;
                     stripped += 1;
                 } else {
@@ -489,10 +512,7 @@ fn uplink_emit_with_vlan<F: FnMut(&[u8])>(
 ) {
     let default_vlan = shared.split_default_vlan.load(Ordering::Relaxed);
     let vlan = effective_client_vlan(client_vlan, default_vlan);
-    let client_tagged = eth.len() >= 18 && {
-        let et = u16::from_be_bytes([eth[12], eth[13]]);
-        et == 0x8100 || et == 0x88a8 || et == 0x9100
-    };
+    let client_tagged = eth.len() >= 18 && is_vlan_ethertype(u16::from_be_bytes([eth[12], eth[13]]));
     if !client_tagged && (vlan == 0 || vlan == default_vlan) {
         sink(eth);
         return;
@@ -712,7 +732,7 @@ fn send_downlink_amsdu(
 }
 
 pub(crate) fn is_amsdu_candidate(eth: &[u8]) -> bool {
-    if eth.len() < 14 || eth.len() > 256 {
+    if eth.len() < 14 || eth.len() > AMSDU_CANDIDATE_MAX_LEN {
         return false;
     }
     if eth[0] & 0x01 != 0 {
@@ -1179,10 +1199,10 @@ pub fn spawn(store: Arc<StateStore>) {
                         .unwrap_or(false);
                     if !linked {
                         let _ = std::process::Command::new("ip")
-                            .args(["link", "set", &tap_name, "mtu", "1500"])
+                            .args(["link", "set", &tap_name, "mtu", &crate::ETH_MTU.to_string()])
                             .status();
                         let _ = std::process::Command::new("ip")
-                            .args(["link", "set", &tap_name, "txqueuelen", "5000"])
+                            .args(["link", "set", &tap_name, "txqueuelen", TAP_TXQUEUE_LEN])
                             .status();
                         let _ = std::process::Command::new("ip")
                             .args(["link", "set", &tap_name, "master", "br100"])

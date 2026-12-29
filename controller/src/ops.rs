@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 const PROBE_TTL_MS: u64 = 300_000;
 const CONTACT_TTL_MS: u64 = 300_000;
 const AP_DOWN_MS: u64 = 120_000;
+/// DHCP probe for a controller-routed VLAN: one full DISCOVER round trip.
+const DHCP_PROBE_TIMEOUT_MS: u64 = 3000;
+/// HTTPS connectivity probe: single TCP connect to :443.
+const HTTPS_PROBE_CONNECT_MS: u64 = 2500;
+/// Probe loop: first tick is delayed (let tunnels settle), then every
+/// minute minus the probe work itself.
+const OPS_PROBE_INITIAL_DELAY_S: u64 = 5;
+const OPS_PROBE_INTERVAL_S: u64 = 55;
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
@@ -576,7 +584,7 @@ fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Resu
                             "port_id": neigh.port_id,
                             "at_ms": now,
                         }),
-                        Some(now + 24 * 3600 * 1000),
+                        Some(now + crate::DAY_MS),
                     );
                 }
             }
@@ -597,7 +605,7 @@ fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Resu
     }
     if let Some(path) = req.mtu_path {
         let expected = req.mtu_expected.filter(|v| *v > 0);
-        let degraded = path <= 1500 || expected.map(|e| path < e).unwrap_or(false);
+        let degraded = path <= crate::ETH_MTU || expected.map(|e| path < e).unwrap_or(false);
         store.set_local(
             StateKey::UserField { client: format!("ap:{ap_cn}"), field: "mtu_probe".into() },
             serde_json::json!({
@@ -779,7 +787,7 @@ pub fn probe_vlan_interface(store: &StateStore, vlan: u16, iface: &str, domain: 
     let mac = [0x02, 0x57, 0x49, 0x46, (vlan >> 8) as u8, vlan as u8];
     let xid = (now_ms() as u32) ^ ((vlan as u32) << 16) ^ std::process::id();
     let start = Instant::now();
-    match dhcp_probe_iface(iface, mac, xid, 3000) {
+    match dhcp_probe_iface(iface, mac, xid, DHCP_PROBE_TIMEOUT_MS) {
         Ok(info) if info.msg_type == 6 => {
             record_vlan_probe(store, vlan, "dhcp", "controller", false, Some(start.elapsed().as_millis() as u64), Some("dhcp nak"), serde_json::Value::Null);
             return;
@@ -839,7 +847,7 @@ fn internet_check(store: &StateStore, domain: &str) {
     let result = (|| -> Result<IpAddr, String> {
         let addrs: Vec<SocketAddr> = (domain, 443).to_socket_addrs().map_err(|e| e.to_string())?.collect();
         let first = addrs.first().copied().ok_or("no address")?;
-        TcpStream::connect_timeout(&first, Duration::from_millis(2500)).map_err(|e| e.to_string())?;
+        TcpStream::connect_timeout(&first, Duration::from_millis(HTTPS_PROBE_CONNECT_MS)).map_err(|e| e.to_string())?;
         Ok(first.ip())
     })();
     match result {
@@ -872,7 +880,7 @@ pub fn spawn(store: std::sync::Arc<StateStore>) {
     let _ = std::thread::Builder::new()
         .name("ops-probe".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(OPS_PROBE_INITIAL_DELAY_S));
             loop {
                 let now = now_ms();
                 let domain = probe_domain(&store, now);
@@ -899,7 +907,7 @@ pub fn spawn(store: std::sync::Arc<StateStore>) {
                 if let Some(d) = domain.as_deref() {
                     internet_check(&store, d);
                 }
-                std::thread::sleep(Duration::from_secs(55));
+                std::thread::sleep(Duration::from_secs(OPS_PROBE_INTERVAL_S));
             }
         });
 }

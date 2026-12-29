@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Default RFC 8949 `ipv6-only-preferred` (30 min) for DHCPv4-only clients
+/// on a v6-mostly network, when the fleet does not declare one.
+pub const DEFAULT_V6_ONLY_PREFERRED_S: u32 = 1800;
+/// Default TCP port for syslog-over-TLS (RFC 6514 obsoletes 6514; the
+/// deployed fleet uses this port for the vector listener).
+pub const DEFAULT_SYSLOG_TLS_PORT: u32 = 6514;
+
 /// Single source of truth for the WiFi fleet.
 /// Contains only operator-declared configuration — hardware facts come from the APs.
 /// Resolution order (highest wins): AP → AP group → site default.
@@ -68,7 +75,7 @@ impl RoutedInterfaceConfig {
             return Some(secs);
         }
         if self.subnet_ipv4.is_none() && self.subnet_ipv6.is_some() {
-            Some(1800)
+            Some(DEFAULT_V6_ONLY_PREFERRED_S)
         } else {
             None
         }
@@ -340,7 +347,7 @@ pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanP
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| x.as_u64())
-                .filter(|n| (1..=4094).contains(n))
+                .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
                 .map(|n| n as u16)
                 .collect::<Vec<_>>()
         })
@@ -348,7 +355,7 @@ pub fn profile_dynamic_vlan_policy(v: &serde_json::Value) -> Option<DynamicVlanP
     let static_vlan = obj
         .get("vlan")
         .and_then(|x| x.as_u64())
-        .filter(|n| (1..=4094).contains(n))
+        .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
         .map(|n| n as u16);
     Some(DynamicVlanPolicy { dynamic_vlan, allowed, static_vlan })
 }
@@ -1335,8 +1342,8 @@ fn parse_vlan_node(node: &KdlNode) -> Result<(String, VlanConfig), String> {
     validate_vlan_name(&name).map_err(|e| format!("vlan '{name}': {e}"))?;
     let vlan_id = node_field_u32(node, &["vlan-id"])?
         .ok_or_else(|| format!("vlan '{name}': vlan-id required"))?;
-    if !(1..=4094).contains(&vlan_id) {
-        return Err(format!("vlan '{name}': vlan-id {vlan_id} out of range (1..4094)"));
+    if !(1..=crate::VLAN_ID_MAX as u32).contains(&vlan_id) {
+        return Err(format!("vlan '{name}': vlan-id {vlan_id} out of range (1..=4094)"));
     }
     let vni = node_field_u32(node, &["vni"])?;
     let legacy_tunnel_mode = node_field_string(node, &["tunnel-mode"])
@@ -1691,7 +1698,7 @@ fn parse_client_role_node(node: &KdlNode) -> Result<(String, ClientRoleConfig), 
     }
     let base_acl = node_field_string(node, &["base-acl"]).unwrap_or_else(|| "outbound-only".into());
     let vlan = node_field_u32(node, &["vlan"])?.map(|v| {
-        if !(1..=4094).contains(&v) { return Err(format!("client-role '{name}': vlan {v} out of range")); }
+        if !(1..=crate::VLAN_ID_MAX as u32).contains(&v) { return Err(format!("client-role '{name}': vlan {v} out of range")); }
         Ok(v as u16)
     }).transpose()?;
     let mut rules = Vec::new();
@@ -1819,7 +1826,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                 if syslog.is_some() { return Err("duplicate syslog node".into()); }
                 let enabled = node_field_bool(node, &["enabled"])?.unwrap_or(true);
                 let host = node_field_string(node, &["host"]).unwrap_or_default();
-                let port = node_field_u32(node, &["port"])?.unwrap_or(6514) as u16;
+                let port = node_field_u32(node, &["port"])?.unwrap_or(DEFAULT_SYSLOG_TLS_PORT) as u16;
                 let ca = node_field_string(node, &["ca"]);
                 let cert = node_field_string(node, &["cert"]);
                 let key = node_field_string(node, &["key"]);
@@ -2113,7 +2120,7 @@ pub fn parse_kdl(text: &str) -> Result<FleetConfig, String> {
                             .ok_or_else(|| format!("mdns-device '{name}': vlan value required"))?
                             .parse()
                             .map_err(|_| format!("mdns-device '{name}': invalid vlan"))?;
-                        if !(1..=4094).contains(&v) {
+                        if !(1..=crate::VLAN_ID_MAX as u16).contains(&v) {
                             return Err(format!("mdns-device '{name}': vlan {v} out of range"));
                         }
                         vlan = Some(v);
@@ -2754,7 +2761,7 @@ pub fn mtu_warnings(fleet: &FleetConfig) -> Vec<String> {
     let mut out = Vec::new();
     for ap in &fleet.aps {
         let Ok((_, mtu, _)) = effective_ap_settings(fleet, ap) else { continue };
-        if mtu >= 1900 {
+        if mtu >= crate::splitmac::MAX_RAW_CHUNK as u32 {
             continue;
         }
         let mut names: Vec<&str> = Vec::new();
@@ -2786,8 +2793,8 @@ pub fn mtu_warnings(fleet: &FleetConfig) -> Vec<String> {
             let mode = effective_profile_mode(fleet, profile);
             if mode != "local-breakout" && !mode.is_empty() {
                 out.push(format!(
-                    "ap '{}': mtu {} with tunnel mode {} requires outer fragmentation/reassembly (performance impact); l2tun requires >=1900 and does not fragment outer packets",
-                    ap.name, mtu, mode
+                    "ap '{}': mtu {} with tunnel mode {} requires outer fragmentation/reassembly (performance impact); l2tun requires >={} and does not fragment outer packets",
+                    ap.name, mtu, mode, crate::splitmac::MAX_RAW_CHUNK
                 ));
                 break;
             }

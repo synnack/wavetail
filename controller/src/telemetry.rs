@@ -295,7 +295,7 @@ struct InterfaceMetric {
 /// and metrics use percent. New telemetry rows are already converted; this
 /// also repairs old rows (values > 100) in ClickHouse.
 fn normalize_airtime_pct(v: f64) -> f64 {
-    let pct = if v > 100.0 { v * 100.0 / 255.0 } else { v };
+    let pct = if v > 100.0 { v * 100.0 / AIRTIME_RAW_TICKS_MAX } else { v };
     pct.clamp(0.0, 100.0)
 }
 
@@ -318,7 +318,7 @@ fn parse_interfaces_rows(text: &str) -> Result<Vec<InterfaceMetric>, String> {
         let channel = as_f64(&v, "channel").unwrap_or(0.0) as i64;
         let freq = as_f64(&v, "freq").unwrap_or(0.0);
         let airtime = normalize_airtime_pct(as_f64(&v, "airtime").unwrap_or(0.0));
-        let noise = as_f64(&v, "noise").unwrap_or(-100.0);
+        let noise = as_f64(&v, "noise").unwrap_or(NOISE_FLOOR_ABSENT_DBM);
         out.push(InterfaceMetric { host, device, channel, freq_mhz: freq, airtime, noise });
     }
     Ok(out)
@@ -343,7 +343,7 @@ fn parse_time_series_rows(text: &str) -> Result<Vec<TimePoint>, String> {
 /// aggregate_radio_series: values above 100 are old-format ticks.
 fn normalize_airtime_points(mut v: Vec<TimePoint>) -> Vec<TimePoint> {
     for p in &mut v {
-        if p.value > 100.0 { p.value = p.value * 100.0 / 255.0; }
+        if p.value > 100.0 { p.value = p.value * 100.0 / AIRTIME_RAW_TICKS_MAX; }
         if p.value < 0.0 { p.value = 0.0; }
     }
     v
@@ -371,7 +371,7 @@ fn top_aps_by(metrics: &[InterfaceMetric], key: fn(&InterfaceMetric) -> f64, lim
         device: Some(m.device.clone()),
         channel: if m.channel > 0 { Some(m.channel) } else { None },
         band: band_for_freq(m.freq_mhz),
-        noise_dbm: if m.noise > -100.0 { Some(m.noise) } else { None },
+        noise_dbm: if m.noise > NOISE_FLOOR_ABSENT_DBM { Some(m.noise) } else { None },
     }).collect();
     rows.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
     rows.truncate(limit);
@@ -386,13 +386,13 @@ fn top_channels(metrics: &[InterfaceMetric], by_noise: bool, limit: usize) -> Ve
         let Some(band) = band_for_freq(m.freq_mhz) else { continue };
         let ent = map.entry((band.clone(), m.channel)).or_insert(Agg {
             band, channel: m.channel, hosts: Default::default(),
-            max_airtime: 0.0, sum_airtime: 0.0, n: 0.0, max_noise: -100.0,
+            max_airtime: 0.0, sum_airtime: 0.0, n: 0.0, max_noise: NOISE_FLOOR_ABSENT_DBM,
         });
         ent.hosts.insert(m.host.clone());
         ent.max_airtime = ent.max_airtime.max(m.airtime);
         ent.sum_airtime += m.airtime;
         ent.n += 1.0;
-        if m.noise > -100.0 { ent.max_noise = ent.max_noise.max(m.noise); }
+        if m.noise > NOISE_FLOOR_ABSENT_DBM { ent.max_noise = ent.max_noise.max(m.noise); }
     }
     let mut out: Vec<TopChannel> = map.into_values().map(|a| TopChannel {
         channel: a.channel,
@@ -400,10 +400,10 @@ fn top_channels(metrics: &[InterfaceMetric], by_noise: bool, limit: usize) -> Ve
         hosts: a.hosts.len(),
         max_airtime: a.max_airtime,
         avg_airtime: if a.n > 0.0 { a.sum_airtime / a.n } else { 0.0 },
-        max_noise_dbm: if a.max_noise > -100.0 { Some(a.max_noise) } else { None },
+        max_noise_dbm: if a.max_noise > NOISE_FLOOR_ABSENT_DBM { Some(a.max_noise) } else { None },
     }).collect();
     if by_noise {
-        out.sort_by(|a, b| b.max_noise_dbm.unwrap_or(-100.0).partial_cmp(&a.max_noise_dbm.unwrap_or(-100.0)).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| b.max_noise_dbm.unwrap_or(NOISE_FLOOR_ABSENT_DBM).partial_cmp(&a.max_noise_dbm.unwrap_or(NOISE_FLOOR_ABSENT_DBM)).unwrap_or(std::cmp::Ordering::Equal));
     } else {
         out.sort_by(|a, b| b.max_airtime.partial_cmp(&a.max_airtime).unwrap_or(std::cmp::Ordering::Equal));
     }
@@ -803,7 +803,7 @@ fn aggregate_radio_series(series: Vec<RadioSeries>, use_max: bool) -> Vec<RadioS
             // Airtime aggregation scales raw 0..255 ticks to percent but does
             // NOT clamp into 0..100: series data can be negative (dBm-shaped
             // gauges reuse this path) and clamping would flatten them to 0.
-            let value = if use_max && p.value > 100.0 { p.value * 100.0 / 255.0 } else { p.value };
+            let value = if use_max && p.value > 100.0 { p.value * 100.0 / AIRTIME_RAW_TICKS_MAX } else { p.value };
             let e = ent.entry(p.t_ms).or_insert((if use_max { value } else { 0.0 }, 0));
             if use_max {
                 e.0 = e.0.max(value);
@@ -976,7 +976,7 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
         }
         return out;
     };
-    let range = range_s.clamp(60, 86_400);
+    let range = range_s.clamp(MIN_RANGE_S, MAX_RANGE_S);
     let mut station_metrics = std::collections::HashMap::new();
     match crate::persist::clickhouse_post(&url, &ap_station_query(ap_name)).await {
         Ok(text) => match parse_ap_station_rows(&text) {
@@ -1013,11 +1013,11 @@ pub async fn ap_detail(store: &StateStore, ap_name: &str, at_ms: u64, range_s: u
                         channel: if m.channel > 0 { Some(m.channel) } else { None },
                         band: band_for_freq(m.freq_mhz),
                         airtime_utilization: m.airtime,
-                        noise_dbm: if m.noise > -100.0 { Some(m.noise) } else { None },
+                        noise_dbm: if m.noise > NOISE_FLOOR_ABSENT_DBM { Some(m.noise) } else { None },
                     });
                     out.max_airtime = out.max_airtime.max(m.airtime);
-                    if m.noise > -100.0 {
-                        out.max_noise_dbm = Some(out.max_noise_dbm.unwrap_or(-100.0).max(m.noise));
+                    if m.noise > NOISE_FLOOR_ABSENT_DBM {
+                        out.max_noise_dbm = Some(out.max_noise_dbm.unwrap_or(NOISE_FLOOR_ABSENT_DBM).max(m.noise));
                     }
                 }
             }
@@ -1298,7 +1298,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
         out.telemetry_error = Some("telemetry backend not configured".into());
         return out;
     };
-    let range = range_s.clamp(60, 86_400);
+    let range = range_s.clamp(MIN_RANGE_S, MAX_RANGE_S);
     match crate::persist::clickhouse_post(&url, &interfaces_query()).await {
         Ok(text) => match parse_interfaces_rows(&text) {
             Ok(metrics) => {
@@ -1310,7 +1310,7 @@ pub async fn dashboard(store: &StateStore, at_ms: u64, range_s: u64) -> Dashboar
                     let host_metrics: Vec<&InterfaceMetric> = metrics.iter().filter(|m| m.host == row.name).collect();
                     if !host_metrics.is_empty() {
                         row.max_airtime = Some(host_metrics.iter().map(|m| m.airtime).fold(0.0f64, f64::max));
-                        row.max_noise_dbm = Some(host_metrics.iter().map(|m| m.noise).fold(-100.0f64, f64::max));
+                        row.max_noise_dbm = Some(host_metrics.iter().map(|m| m.noise).fold(NOISE_FLOOR_ABSENT_DBM, f64::max));
                         let mut chans: Vec<String> = host_metrics.iter()
                             .filter(|m| m.channel > 0)
                             .map(|m| format!("{}/{}", band_for_freq(m.freq_mhz).unwrap_or_else(|| "?".into()), m.channel))
@@ -1692,7 +1692,7 @@ fn parse_station_history_rows(text: &str) -> Result<Vec<StaHistoryRow>, String> 
 /// thousands of distinct stations per day the newest-first cap alone is not
 /// enough to find a specific client.
 pub async fn sta_history(store: &StateStore, range_s: u64, q: &str) -> serde_json::Value {
-    let range = range_s.clamp(60, 30 * 24 * 3600);
+    let range = range_s.clamp(MIN_RANGE_S, STATION_HISTORY_MAX_RANGE_S);
     let mut err = None;
     let mut stations: Vec<serde_json::Value> = Vec::new();
     if let Some(url) = clickhouse_url() {
@@ -1977,6 +1977,25 @@ fn active_at(counts: &std::collections::BTreeMap<i64, usize>, ts: i64) -> usize 
 
 pub const GOODPUT_PROTOCOL_EFFICIENCY: f64 = 0.78;
 
+/// dBm reported when a radio gives no noise-floor reading: treated as
+/// "no data", never plotted. 802.11 noise floors bottom out around -95,
+/// so anything at or below this is absent rather than real.
+pub(crate) const NOISE_FLOOR_ABSENT_DBM: f64 = -100.0;
+
+/// Airtime counters arrive as 0..255 busy-ticks (mac80211 `chan_util`
+/// style); above 100 they are raw ticks and need normalizing to percent.
+pub(crate) const AIRTIME_RAW_TICKS_MAX: f64 = 255.0;
+
+/// Time-range clamps for dashboard/graph queries, in seconds: an hour at
+/// the floor (finer buckets just alias), a day at the ceiling (coarser
+/// views switch to rollups instead).
+pub(crate) const MIN_RANGE_S: u64 = 60;
+pub(crate) const MAX_RANGE_S: u64 = 86_400;
+/// Station-history queries keep raw rows (no rollup) so the ceiling is
+/// the ClickHouse retention window, not the rollup threshold.
+pub(crate) const STATION_HISTORY_MAX_RANGE_S: u64 = 30 * DAY_SECS;
+const DAY_SECS: u64 = 24 * 3600;
+
 fn phy_overhead_model(rate_bps: f64, band: Option<&str>, active_clients: usize) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
     // 802.11 frame-exchange overhead estimate. A-MPDU aggregation amortizes
     // per-PPDU preamble/backoff/ACK over several MPDUs; contention grows with
@@ -2110,7 +2129,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let range = range_s.clamp(60, 86_400);
+    let range = range_s.clamp(MIN_RANGE_S, MAX_RANGE_S);
     let lim = limit.clamp(10, 5000);
     let mut detail = StaDetail {
         mac: mac.to_string(),
@@ -2189,7 +2208,7 @@ pub async fn sta_detail(store: &StateStore, mac: &str, range_s: u64, limit: u64)
                         .and_then(|dev| rows.iter().find(|r| r.device == dev))
                         .or_else(|| rows.iter().max_by(|a, b| a.airtime.partial_cmp(&b.airtime).unwrap_or(std::cmp::Ordering::Equal)));
                     airtime_util = chosen.map(|r| r.airtime);
-                    radio_noise_dbm = chosen.and_then(|r| (r.noise > -100.0).then_some(r.noise));
+                    radio_noise_dbm = chosen.and_then(|r| (r.noise > NOISE_FLOOR_ABSENT_DBM).then_some(r.noise));
                 }
             }
         }
@@ -2378,7 +2397,7 @@ fn parse_channel_history(noise_text: &str, airtime_text: &str) -> Result<Vec<cra
         let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let freq = as_f64(&v, "freq").unwrap_or(0.0);
         let Some((band, ch)) = band_channel_for_freq(freq) else { continue };
-        let noise = as_f64(&v, "noise").unwrap_or(-100.0);
+        let noise = as_f64(&v, "noise").unwrap_or(NOISE_FLOOR_ABSENT_DBM);
         if !(-110.0..=-20.0).contains(&noise) { continue; }
         let n = as_f64(&v, "n").unwrap_or(0.0).max(0.0) as u64;
         let e = map.entry((host.clone(), band.clone(), ch)).or_insert_with(|| crate::rf::ChannelObservation {

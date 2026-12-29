@@ -601,6 +601,38 @@ pub fn now_ms_coarse() -> u64 {
 /// the same window to keep the client table limited to active associations.
 pub const CLIENT_STALE_MS: u64 = 15 * 60 * 1000;
 
+/// One day in milliseconds. Default lifetime of per-client session state
+/// (timings, PSK/RADIUS fields, PMKs) that must survive across
+/// associations but not forever.
+pub const DAY_MS: u64 = 24 * 3600 * 1000;
+
+/// Two days in milliseconds. Lifetime of derived key material that is
+/// expensive to recompute (PTKs kept for roaming clients).
+pub const TWO_DAY_MS: u64 = 48 * 3600 * 1000;
+
+/// Valid 802.1Q VLAN identifier range (0 = untagged/PVID, 1 = default,
+/// 4095 reserved for FCS/signalling).
+pub const VLAN_ID_MAX: u16 = 4094;
+
+/// IANA-assigned VXLAN UDP destination port (RFC 7348).
+pub const VXLAN_DST_PORT: u16 = 4789;
+
+/// Plain Ethernet MTU. Default MTU for newly created tunnel devices.
+pub const ETH_MTU: u32 = 1500;
+
+/// Jumbo underlay MTU pushed to tunnel/bridge devices so split-MAC raw
+/// frames and outer VXLAN/GRE headers fit without inner fragmentation.
+pub const UNDERLAY_JUMBO_MTU: u32 = 9000;
+
+/// Default per-AP MTU from fleet config: 1500 (Ethernet) + outer GRE
+/// (24) or VXLAN (50) + headroom for split-MAC raw 802.11 chunks.
+pub const DEFAULT_AP_MTU: u32 = 2030;
+
+/// nftables base priorities for the transport guard rules (GRE/VXLAN
+/// bypass so cached-tunnel-route traffic skips the IPsec policy lookup).
+pub const NFT_GUARD_PREF_GRE: &str = "15180";
+pub const NFT_GUARD_PREF_VXLAN: &str = "15181";
+
 pub(crate) fn is_client_mac(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 17 {

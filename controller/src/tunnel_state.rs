@@ -247,8 +247,8 @@ fn render_ipsec_config(peers: &[transport::Peer]) -> Result<String, String> {
         // The AP always uses source port 4789, whereas Linux VXLAN on
         // the controller hashes the UDP source port. Keep IKE, BFD and
         // the management connection outside the protected selectors.
-        for (child, ctl, ap) in [("gre", "47", "47"), ("vxlan", "udp", "udp/4789")] {
-            let reqid = 18000 + 2 * peer.slot + usize::from(child == "vxlan");
+        for (child, ctl, ap) in [("gre", "47", "47"), ("vxlan", "udp", &*format!("udp/{}", crate::VXLAN_DST_PORT))] {
+            let reqid = REQID_BASE as usize + 2 * peer.slot + usize::from(child == "vxlan");
             out.push_str(&format!("      {child}-{name} {{
         local_ts = {}[{ctl}]
         remote_ts = {}[{ap}]
@@ -351,8 +351,8 @@ fn apply_ipsec_config(peers: &[transport::Peer]) -> Result<(), String> {
     if !charon_alive() { return Err("IPsec: charon unavailable".into()); }
     let expected: std::collections::BTreeSet<String> = peers.iter()
         .filter(|p| !p.wireguard)
-        .flat_map(|p| [format!("{}", 18000 + 2 * p.slot),
-                       format!("{}", 18001 + 2 * p.slot)])
+        .flat_map(|p| [format!("{}", REQID_BASE as usize + 2 * p.slot),
+                       format!("{}", REQID_BASE as usize + 1 + 2 * p.slot)])
         .collect();
     let old_names = parse_ipsec_conn_names(old.as_deref().unwrap_or(""));
     if old.is_none() {
@@ -542,7 +542,7 @@ fn desired_controller_ports(store: &StateStore) -> Vec<ControllerPortDesired> {
         if field != "config" { continue; }
         let Some(vid_s) = client.strip_prefix("vlan:") else { continue };
         let Ok(vid) = vid_s.parse::<u16>() else { continue };
-        if vid == 0 || vid > 4094 { continue; }
+        if vid == 0 || vid > crate::VLAN_ID_MAX { continue; }
         if let Some(arr) = update.value.get("controller_ports").and_then(|v| v.as_array()) {
             for cp in arr {
                 let Some(port) = cp.get("port").and_then(|v| v.as_str()) else { continue };
@@ -571,7 +571,7 @@ fn desired_routed_interfaces(store: &StateStore) -> Vec<RoutedInterfaceDesired> 
         if field != "config" { continue; }
         let Some(vid_s) = client.strip_prefix("vlan:") else { continue };
         let Ok(vid) = vid_s.parse::<u16>() else { continue };
-        if vid == 0 || vid > 4094 { continue; }
+        if vid == 0 || vid > crate::VLAN_ID_MAX { continue; }
         let Some(ri) = update.value.get("routed_interface").and_then(|v| v.as_object()) else { continue };
         let subnet_ipv4 = ri.get("subnet_ipv4").and_then(|v| v.as_str()).map(|s| s.to_string());
         let subnet_ipv6 = ri.get("subnet_ipv6").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1107,6 +1107,9 @@ fn reconcile_vlans(
     controller_ports: &[ControllerPortDesired],
     routed_interfaces: &[RoutedInterfaceDesired],
 ) -> Result<(), String> {
+    let eth_mtu = crate::ETH_MTU;
+    let vxlan_port = crate::VXLAN_DST_PORT;
+    let jumbo = crate::UNDERLAY_JUMBO_MTU;
     let last_octet: u8 = overlay_octet(my_lan_ip, store.controller_id());
     // Ensure VLAN-aware bridge exists.
     if !std::path::Path::new("/sys/class/net/br100").exists() {
@@ -1158,7 +1161,7 @@ fn reconcile_vlans(
                     let old_mac = std::fs::read_to_string(format!("/sys/class/net/{dev}/address")).ok().map(|s| s.trim().to_string());
                     run_cmd(&format!("ip link del {dev} 2>/dev/null"));
                     let mac_arg = old_mac.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" address {m}")).unwrap_or_default();
-                    run_cmd(&format!("ip link add {dev} mtu 1500 type vxlan id {vni} local {local_ip} dstport 4789 nolearning{mac_arg}"));
+                    run_cmd(&format!("ip link add {dev} mtu {eth_mtu} type vxlan id {vni} local {local_ip} dstport {vxlan_port} nolearning{mac_arg}"));
                     run_cmd(&format!("ip link set {dev} master br100"));
                 }
                 run_cmd(&format!("ip link set {dev} up"));
@@ -1193,10 +1196,10 @@ fn reconcile_vlans(
                     }
                     if splitmac {
                         run_cmd(&format!("ip link set {dev} nomaster 2>/dev/null"));
-                        run_cmd(&format!("ip link set {dev} mtu 9000 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} mtu {jumbo} 2>/dev/null"));
                         run_cmd(&format!("ip link set {dev} up"));
                     } else {
-                        run_cmd(&format!("ip link set {dev} mtu 1500 2>/dev/null"));
+                        run_cmd(&format!("ip link set {dev} mtu {eth_mtu} 2>/dev/null"));
                         run_cmd(&format!("ip link set {dev} master br100 2>/dev/null"));
                         run_cmd(&format!("ip link set {dev} up"));
                         bridge_port_vlan(&dev, *vid);
@@ -1305,6 +1308,11 @@ const NEIGH_GC_THRESH1: u32 = 2048;
 const NEIGH_GC_THRESH2: u32 = 4096;
 const NEIGH_GC_THRESH3: u32 = 8192;
 
+/// Base for unique XFRM policy reqids, derived per IPsec peer slot: reqid
+/// = REQID_BASE + 2*slot (+1 for the child SA pair). Kept well above any
+/// manually assigned reqid to avoid collisions.
+const REQID_BASE: u32 = 18000;
+
 fn tune_neighbor_tables() {
     for family in ["ipv4", "ipv6"] {
         for (name, value) in [
@@ -1321,6 +1329,9 @@ fn tune_neighbor_tables() {
 fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "tunnel reconcile lock")?;
+    let eth_mtu = crate::ETH_MTU;
+    let vxlan_port = crate::VXLAN_DST_PORT;
+    let jumbo = crate::UNDERLAY_JUMBO_MTU;
     tune_neighbor_tables();
     let peers = transport::peers(store, my_lan_ip)?;
     transport::guard(&peers)?;
@@ -1388,7 +1399,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
                 .map(|m| format!(" address {m}"))
                 .unwrap_or_default();
             let cmd = format!(
-                "ip link add vxlan100 mtu 1500 type vxlan id 100 local {vxlan_local} dstport 4789 nolearning{mac_arg} && \
+                "ip link add vxlan100 mtu {eth_mtu} type vxlan id 100 local {vxlan_local} dstport {vxlan_port} nolearning{mac_arg} && \
                  ip link set vxlan100 master br100 && ip link set vxlan100 up"
             );
             run_cmd(&cmd);
@@ -1423,7 +1434,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
     for (name, local_ip, ap_ip, splitmac) in &gre_aps {
         let exists = std::path::Path::new(&format!("/sys/class/net/{name}")).exists();
         let apply = if *splitmac {
-            format!("ip link set {name} nomaster 2>/dev/null; ip link set {name} mtu 9000 2>/dev/null; ip link set {name} up 2>/dev/null")
+            format!("ip link set {name} nomaster 2>/dev/null; ip link set {name} mtu {jumbo} 2>/dev/null; ip link set {name} up 2>/dev/null")
         } else {
             format!("ip link set {name} master br100 2>/dev/null; ip link set {name} up 2>/dev/null")
         };
@@ -1439,7 +1450,7 @@ fn reconcile_blocking(store: &Arc<StateStore>, my_lan_ip: &str) -> Result<(), St
         }
         let kind = if local_ip.contains(':') { "ip6gretap" } else { "gretap" };
         let cmd = if *splitmac {
-            format!("ip link add {name} type {kind} local {local_ip} remote {ap_ip} && ip link set {name} mtu 9000 && ip link set {name} up")
+            format!("ip link add {name} type {kind} local {local_ip} remote {ap_ip} && ip link set {name} mtu {jumbo} && ip link set {name} up")
         } else {
             format!("ip link add {name} type {kind} local {local_ip} remote {ap_ip} && ip link set {name} master br100 && ip link set {name} up")
         };

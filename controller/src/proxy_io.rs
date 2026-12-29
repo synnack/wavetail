@@ -442,7 +442,7 @@ impl ProxyShared {
     /// 802.1Q tags for every VLAN except the default untagged PVID.
     pub(crate) fn send_to_client_iface(&self, iface: &str, vlan: u16, frame: &[u8]) {
         let already_tagged =
-            frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == 0x8100;
+            frame.len() >= 18 && u16::from_be_bytes([frame[12], frame[13]]) == crate::dataplane::ETH_P_8021Q;
         if iface.starts_with("split")
             && self.split_default_vlan != 0
             && vlan != 0

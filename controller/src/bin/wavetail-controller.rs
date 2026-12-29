@@ -204,11 +204,18 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
     }
     wavetail_core::proxy_io::spawn(store.clone(), cfg.controller_id.clone(), 200_000);
     wavetail_core::ops::spawn(store.clone());
+    // Ticks for background loops. The uplink health tick is deliberately
+    // frequent (failures must be caught well inside the AP failover
+    // window); the EVPN heal loop reacts instantly to mutation-sequence
+    // changes but only re-syncs kernel/FRR state every HEAL_MIN_INTERVAL.
+    const UPLINK_HEALTH_TICK_S: u64 = 5;
+    const EVPN_HEAL_TICK_S: u64 = 1;
+    const EVPN_HEAL_MIN_INTERVAL_S: u64 = 30;
     {
         let uplink_store = store.clone();
         let cid = cfg.controller_id.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(UPLINK_HEALTH_TICK_S));
             let mut consecutive_fail = 0u32;
             let mut healthy = true;
             loop {
@@ -316,17 +323,17 @@ async fn async_main() -> Result<(), Box<dyn Error>> {
         let evpn_store = store.clone();
         let evpn_local = cfg.controller_id.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(EVPN_HEAL_TICK_S));
             let mut last_seq = u64::MAX;
             let mut last_sync = std::time::Instant::now()
-                - std::time::Duration::from_secs(60);
+                - std::time::Duration::from_secs(EVPN_HEAL_MIN_INTERVAL_S);
             loop {
                 tick.tick().await;
                 let seq = evpn_store.client_mutation_seq();
                 // React immediately to ownership/health changes; otherwise
                 // only heal kernel/FRR state every 30s.
                 if seq == last_seq
-                    && last_sync.elapsed() < std::time::Duration::from_secs(30)
+                    && last_sync.elapsed() < std::time::Duration::from_secs(EVPN_HEAL_MIN_INTERVAL_S)
                 {
                     continue;
                 }

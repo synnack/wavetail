@@ -221,7 +221,7 @@ pub(crate) fn peers(store: &StateStore, local_default: &str) -> Result<Vec<Peer>
         out.push(Peer {
             name: name.into(), remote, local, wireguard: wg,
             public_key: get("wireguard_public_key"),
-            mtu: update.value["mtu"].as_u64().unwrap_or(2030).clamp(1500, 9000) as u32,
+            mtu: update.value["mtu"].as_u64().unwrap_or(crate::DEFAULT_AP_MTU as u64).clamp(crate::ETH_MTU as u64, crate::UNDERLAY_JUMBO_MTU as u64) as u32,
             slot,
         });
     }
@@ -241,7 +241,8 @@ fn guard_rules(peers: &[Peer]) -> String {
     }
     for p in peers {
         let family = if p.remote.is_ipv6() { "ip6" } else { "ip" };
-        for proto in ["meta l4proto gre", "udp dport 4789"] {
+        let vxlan_sel = format!("udp dport {}", crate::VXLAN_DST_PORT);
+        for proto in ["meta l4proto gre", vxlan_sel.as_str()] {
             let inbound = if p.wireguard { "iifname \"wavetail-wg\"" } else { "meta ipsec exists" };
             let outbound = if p.wireguard { "oifname \"wavetail-wg\"" } else { "rt ipsec exists" };
             for (hook, dir, check) in [("input", "saddr", inbound), ("output", "daddr", outbound)] {
@@ -275,7 +276,9 @@ fn wg_config(peers: &[Peer], key: &str) -> Result<String, String> {
 }
 
 fn wg_rules(family: &str, enabled: bool) -> Result<(), String> {
-    for (pref, selector) in [("15180", &["ipproto", "gre"][..]), ("15181", &["ipproto", "udp", "dport", "4789"][..])] {
+    let vxlan_port = crate::VXLAN_DST_PORT.to_string();
+    let vxlan_sel: &[&str] = &["ipproto", "udp", "dport", vxlan_port.as_str()];
+    for (pref, selector) in [(crate::NFT_GUARD_PREF_GRE, &["ipproto", "gre"][..]), (crate::NFT_GUARD_PREF_VXLAN, vxlan_sel)] {
         let mut args = vec![family, "rule", "show", "pref", pref];
         args.extend_from_slice(selector);
         args.extend_from_slice(&["lookup", TABLE]);

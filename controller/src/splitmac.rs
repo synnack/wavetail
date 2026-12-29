@@ -345,7 +345,7 @@ fn raw_chunk_for_client(store: &StateStore, client: &str, at_ms: u64) -> u16 {
     let fleet = store
         .get(&StateKey::UserField { client: ap_key.clone(), field: "fleet".into() }, at_ms)
         .unwrap_or(serde_json::Value::Null);
-    let fleet_mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(2030) as u32;
+    let fleet_mtu = fleet.get("mtu").and_then(|v| v.as_u64()).unwrap_or(crate::DEFAULT_AP_MTU as u64) as u32;
     let link_mtu = store
         .get(&StateKey::UserField { client: ap_key.clone(), field: "link".into() }, at_ms)
         .and_then(|v| v.get("mtu").and_then(|m| m.as_u64()))
@@ -372,7 +372,7 @@ pub fn load_client_crypto(store: &StateStore, client: &str, at_ms: u64) -> Optio
             at_ms,
         )
         .and_then(|v| v.as_u64())
-        .filter(|n| (1..=4094).contains(n))
+        .filter(|n| (1..=crate::VLAN_ID_MAX as u64).contains(n))
         .map(|n| n as u16)
         .unwrap_or(0);
     let tk_key = StateKey::UserField { client: client.to_string(), field: "tk".into() };
@@ -407,7 +407,7 @@ pub fn list_clients_crypto(store: &StateStore, at_ms: u64) -> Vec<([u8; 6], Clie
         let StateKey::UserField { client, .. } = update.key else { continue };
         let Some(mac) = parse_mac(&client) else { continue };
         if let Some(v) = update.value.as_u64() {
-            if (1..=4094).contains(&v) {
+            if (1..=crate::VLAN_ID_MAX as u64).contains(&v) {
                 vlans.insert(mac, v as u16);
             }
         }

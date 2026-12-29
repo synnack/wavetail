@@ -13,6 +13,14 @@ use x509_parser::parse_x509_certificate;
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
+/// Default TTL for client-session state written via the API, and the
+/// default validity of API-issued keys (12 h in seconds).
+const DEFAULT_TTL_MS: u64 = 3600_000;
+const DEFAULT_KEY_EXPIRES_S: u64 = 43200;
+/// Dashboard time-series window: default 1 h, clamped to 24 h.
+const DEFAULT_DASHBOARD_MINUTES: u64 = 60;
+const MAX_DASHBOARD_MINUTES: u64 = 1440;
+
 pub(crate) fn cert_cn(der: &[u8]) -> Option<String> {
     let (_, cert) = parse_x509_certificate(der).ok()?;
     let _ = x509_parser::prelude::X509Certificate::from_der(der);
@@ -491,7 +499,7 @@ fn handle_agent_binding(
                 Err(_) => return error_response("400 Bad Request", "invalid or missing ap_ip"),
             }
         };
-        let ttl = req.ttl_ms.unwrap_or(3600_000);
+        let ttl = req.ttl_ms.unwrap_or(DEFAULT_TTL_MS);
         let expires = Some(now_ms().saturating_add(ttl));
         let mut stored_ip: Option<IpAddr> = None;
         if let Some(v4) = req.ipv4.as_deref() {
@@ -1239,7 +1247,7 @@ fn handle_agent_auth_raw(
                         "iface": iface.to_string(),
                         "at_ms": now,
                     }),
-                    Some(now + 24 * 3600 * 1000),
+                    Some(now + crate::DAY_MS),
                 );
                 store.set_local(
                     StateKey::Pmk {
@@ -1247,7 +1255,7 @@ fn handle_agent_auth_raw(
                         pmkid: profile.ssid.clone(),
                     },
                     serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
-                    Some(now + 24 * 3600 * 1000),
+                    Some(now + crate::DAY_MS),
                 );
                 crate::okc::on_pmk_available(store, &mac_s, now);
                 if profile.controller_keyed && profile.ft {
@@ -1448,7 +1456,7 @@ fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredSta
                 pmk,
                 pmkid,
                 akmp: o.get("akmp").and_then(|y| y.as_u64()).unwrap_or(1) as u32,
-                expires_s: o.get("expires_s").and_then(|y| y.as_u64()).unwrap_or(43200) as u32,
+                expires_s: o.get("expires_s").and_then(|y| y.as_u64()).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
             })
         }).collect()).unwrap_or_default(),
     };
@@ -1794,7 +1802,7 @@ fn handle_agent_disconnect(store: &StateStore, req: DisconnectReport, client_cn:
             return error_response("400 Bad Request", "invalid mac");
         }
         let now = now_ms();
-        let ttl = Some(now.saturating_add(24 * 3600 * 1000));
+        let ttl = Some(now.saturating_add(crate::DAY_MS));
         let prev = store.get(
             &StateKey::UserField { client: req.mac.clone(), field: "last_disconnect".into() },
             now,
@@ -1855,7 +1863,7 @@ fn handle_agent_bss(store: &StateStore, req: Vec<BssReport>, client_cn: Option<&
         store.set_local(
             StateKey::UserField { client: format!("ap:{cn}"), field: "bss_map".into() },
             serde_json::Value::Object(map),
-            Some(now + 24 * 3600 * 1000),
+            Some(now + crate::DAY_MS),
         );
         crate::ft::recompute_for_ap(store, cn, now);
         crate::okc::recompute_for_ap(store, cn, now);
@@ -2032,7 +2040,7 @@ fn handle_agent_xxkey(store: &StateStore, req: XxKeyReport, client_cn: Option<&s
                 "iface": req.iface,
                 "at_ms": now,
             }),
-            Some(now + 24 * 3600 * 1000),
+            Some(now + crate::DAY_MS),
         );
         if is_sae || is_owe {
             // SAE PMK / OWE PMK (group 19) is the XXKey itself; store it
@@ -2044,7 +2052,7 @@ fn handle_agent_xxkey(store: &StateStore, req: XxKeyReport, client_cn: Option<&s
                     pmkid: profile.ssid.clone(),
                 },
                 serde_json::json!({"pmk": xxkey_hex, "msk": "", "pmkid": ""}),
-                Some(now + 24 * 3600 * 1000),
+                Some(now + crate::DAY_MS),
             );
             crate::okc::on_pmk_available(store, &mac_s, now);
         }
@@ -2082,7 +2090,7 @@ fn handle_agent_keyed(store: &StateStore, req: Vec<KeyedBssReport>, client_cn: O
         store.set_local(
             StateKey::UserField { client: format!("ap:{cn}"), field: "keyed_bss".into() },
             serde_json::Value::Object(map),
-            Some(now_ms().saturating_add(24 * 3600 * 1000)),
+            Some(now_ms().saturating_add(crate::DAY_MS)),
         );
         if proto {
             let msg = crate::agent_bus_pb::GenericResponse { ok: true, ignored: String::new(), count: keyed_len as u32, m1_sent: false };
@@ -2164,7 +2172,7 @@ fn handle_agent_pmksa_get(store: &StateStore, mac: String, iface: String, client
                         pmk,
                         pmkid,
                         akmp: v.get("akmp").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
-                        expires_s: v.get("expires_s").and_then(|x| x.as_u64()).unwrap_or(43200) as u32,
+                        expires_s: v.get("expires_s").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_KEY_EXPIRES_S) as u32,
                     });
                 }
             }
@@ -3522,7 +3530,7 @@ async fn route_read(
             }))
         }
         "/v1/read/telemetry" => {
-            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);
+            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DASHBOARD_MINUTES).clamp(1, MAX_DASHBOARD_MINUTES);
             let d = crate::telemetry::dashboard(store, now_ms(), minutes * 60).await;
             match serde_json::to_value(&d) {
                 Ok(mut v) => {
@@ -3533,7 +3541,7 @@ async fn route_read(
             }
         }
         "/v1/read/logs" => {
-            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(60).clamp(1, 1440);
+            let minutes: u64 = q("minutes").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DASHBOARD_MINUTES).clamp(1, MAX_DASHBOARD_MINUTES);
             let limit: u64 = q("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 200);
             let Some(url) = crate::telemetry::clickhouse_url() else {
                 return response("200 OK", &serde_json::json!({"logs": [], "telemetry_error": "telemetry backend not configured"}));

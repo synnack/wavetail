@@ -692,7 +692,7 @@ pub fn refresh_peers_for_ap(store: &StateStore, ap_cn: &str, at: u64) -> bool {
                 let prev = store.get(&key, at);
                 if prev.as_ref() != Some(&cfg) {
                     changed = true;
-                    store.set_local(key, cfg, Some(at + 24 * 3600 * 1000));
+                    store.set_local(key, cfg, Some(at + crate::DAY_MS));
                 }
             }
             None => {

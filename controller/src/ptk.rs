@@ -3986,7 +3986,7 @@ pub fn store_tk(
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "tk".into() },
         value,
-        Some(crate::now_ms() + 24 * 3600 * 1000),
+        Some(crate::now_ms() + crate::DAY_MS),
     );
     store.set_local(
         StateKey::UserField { client: client.to_string(), field: "open_bss".into() },
@@ -4642,7 +4642,7 @@ mod eap_relay_tests {
                 "kck_verified": true, "suite": "ccmp", "at_ms": old_ts,
             }),
             version: crate::Version { timestamp_ms: old_ts, controller_id: "c".into(), seq: 1 },
-            expires_at_ms: Some(now + 24 * 3600 * 1000),
+            expires_at_ms: Some(now + crate::DAY_MS),
         });
         store.apply_remote(crate::StateUpdate {
             key: StateKey::UserField { client: stale_s.into(), field: "acct".into() },
@@ -4653,7 +4653,7 @@ mod eap_relay_tests {
                 "in_octets": 0, "out_octets": 0, "open": true,
             }),
             version: crate::Version { timestamp_ms: now, controller_id: "c".into(), seq: 2 },
-            expires_at_ms: Some(now + 48 * 3600 * 1000),
+            expires_at_ms: Some(now + crate::TWO_DAY_MS),
         });
         let before = mock.acct_log.lock().unwrap().len();
         let sent = crate::eap_relay::accounting_tick(&store, now).await;
@@ -5892,7 +5892,7 @@ pub fn handle_eapol(
                     "outer_identity": client,
                     "at_ms": now,
                 }),
-                Some(now + 7 * 24 * 3600 * 1000),
+                Some(now + 7 * crate::DAY_MS),
             );
             // Stale session record from the previous BSS: close it out so
             // `show users` reflects the new association only.
@@ -5912,7 +5912,7 @@ pub fn handle_eapol(
                             field: "radius_session".into(),
                         },
                         v,
-                        Some(now + 24 * 3600 * 1000),
+                        Some(now + crate::DAY_MS),
                     );
                 }
             }
@@ -5922,7 +5922,7 @@ pub fn handle_eapol(
         store.set_local(
             StateKey::UserField { client: client.clone(), field: "ap".into() },
             serde_json::json!(ap_cn),
-            Some(now + 24 * 3600 * 1000),
+            Some(now + crate::DAY_MS),
         );
         let radius_vlan = crate::users::radius_vlan_for(store, &client, now);
         let profile_meta = iface.and_then(|ifn| {
@@ -5942,14 +5942,14 @@ pub fn handle_eapol(
                 store.set_local(
                     StateKey::UserField { client: client.clone(), field: "band".into() },
                     serde_json::json!(band),
-                    Some(now + 24 * 3600 * 1000),
+                    Some(now + crate::DAY_MS),
                 );
             }
             if let Some(vlan) = vlan {
                 store.set_local(
                     StateKey::UserField { client: client.clone(), field: "vlan".into() },
                     serde_json::json!(vlan),
-                    Some(now + 24 * 3600 * 1000),
+                    Some(now + crate::DAY_MS),
                 );
             }
         }

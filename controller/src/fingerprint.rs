@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-const FP_TTL_MS: u64 = 24 * 3600 * 1000;
+const FP_TTL_MS: u64 = crate::DAY_MS;
 
 fn mac_u64(mac: [u8; 6]) -> u64 {
     ((mac[0] as u64) << 40)

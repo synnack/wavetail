@@ -1226,7 +1226,7 @@ fn capture_pmk_from_accept_wire_inner(
                 radius_user: (!radius_user.is_empty()).then(|| radius_user.to_string()),
                 outer_identity: (!outer_identity.is_empty()).then(|| outer_identity.to_string()),
             };
-            let expires = Some(check_now + 7 * 24 * 3600 * 1000);
+            let expires = Some(check_now + 7 * crate::DAY_MS);
             if let Some(b) = batch.as_deref_mut() {
                 b.set_identity_record(&client_key, identity, expires);
             } else {
@@ -1238,10 +1238,10 @@ fn capture_pmk_from_accept_wire_inner(
     // client. The 4-way-handshake verifier compares this timestamp with the
     // current M1 to distinguish full EAP from cached-PMKSA OKC.
     let accept_now = now_ms();
-    let eap_expires = Some(accept_now + 24 * 3600 * 1000);
+    let eap_expires = Some(accept_now + crate::DAY_MS);
     // Key by (client, ssid): the PMK is scoped to the SSID it authenticated against.
     // Same SSID on different APs → same PMK, different PMKID (derived per-AP).
-    let pmk_expires = Some(now_ms() + 24 * 3600 * 1000);
+    let pmk_expires = Some(now_ms() + crate::DAY_MS);
     let record = crate::PmkRecord { pmk, msk, pmkid };
     if let Some(b) = batch.as_deref_mut() {
         b.set_eap_auth_at(&client_key, accept_now, eap_expires);
@@ -1321,7 +1321,7 @@ pub fn accounting_presence(
     store.set_local(
         StateKey::UserField { client: client.clone(), field: "radius_session".into() },
         serde_json::Value::Object(fields),
-        Some(now_ms() + 24 * 3600 * 1000),
+        Some(now_ms() + crate::DAY_MS),
     );
     Ok(Some(status))
 }

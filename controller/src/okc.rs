@@ -13,7 +13,7 @@ use crate::{StateKey, StateStore};
 use std::collections::HashSet;
 
 const PMKSA_PREFIX: &str = "pmksa:";
-const PMKSA_TTL_MS: u64 = 24 * 3600 * 1000;
+const PMKSA_TTL_MS: u64 = crate::DAY_MS;
 const PMKSA_EXPIRES_S: u32 = 43200;
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
