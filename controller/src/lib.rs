@@ -707,6 +707,7 @@ pub struct StateStore {
     map: FastMap<Arc<StateKey>, StoredValue>,
     seq: AtomicU64,
     pending: Mutex<VecDeque<PendingUpdate>>,
+    pending_notify: tokio::sync::Notify,
     dirty: AtomicBool,
     mutation_seq: AtomicU64,
     config_mutation_seq: AtomicU64,
@@ -806,6 +807,7 @@ impl StateStore {
             map: FastMap::with_hasher(FastBuild::default()),
             seq: AtomicU64::new(0),
             pending: Mutex::new(VecDeque::new()),
+            pending_notify: tokio::sync::Notify::new(),
             dirty: AtomicBool::new(false),
             mutation_seq: AtomicU64::new(0),
             config_mutation_seq: AtomicU64::new(0),
@@ -1235,6 +1237,7 @@ impl StateStore {
             version: stored.version.clone(),
             expires_at_ms,
         });
+        self.pending_notify.notify_one();
         self.dirty.store(true, Ordering::SeqCst);
         self.mutation_seq.fetch_add(1, Ordering::SeqCst);
         self.client_mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -1419,6 +1422,7 @@ impl StateStore {
                     version: stored.version.clone(),
                     expires_at_ms,
                 });
+                self.pending_notify.notify_one();
             }
             self.dirty.store(true, Ordering::SeqCst);
             self.mutation_seq.fetch_add(1, Ordering::SeqCst);
@@ -2342,6 +2346,12 @@ impl StateStore {
             .collect()
     }
 
+    /// Resolves when a local write queues a peer update, so peer sync can
+    /// forward PMK/state changes immediately instead of polling.
+    pub async fn pending_notified(&self) {
+        self.pending_notify.notified().await;
+    }
+
     pub fn pending_len(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
@@ -2543,6 +2553,26 @@ mod state_tests {
             json!("w2v5")
         );
         assert_eq!(other.m1_lookup(mac, now), Some(([0x44; 32], 7, now)));
+    }
+
+    #[tokio::test]
+    async fn pending_notify_wakes_peer_on_local_write() {
+        let s = std::sync::Arc::new(StateStore::new("a"));
+        let k = StateKey::UserField { client: "aa:bb".into(), field: "pmk".into() };
+        let notify = tokio::spawn({
+            let s = s.clone();
+            async move {
+                s.pending_notified().await;
+                s.drain_pending(8).len()
+            }
+        });
+        tokio::task::yield_now().await;
+        s.set_local(k, json!("v"), None);
+        let n = tokio::time::timeout(std::time::Duration::from_millis(100), notify)
+            .await
+            .expect("pending notify must wake promptly")
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

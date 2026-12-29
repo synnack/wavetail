@@ -294,7 +294,6 @@ pub async fn run_peer_server(
                     }
                 }
             });
-            let mut poll = interval(Duration::from_millis(10));
             let mut heartbeat = interval(Duration::from_secs(10));
             heartbeat.tick().await; // consume the immediate first tick
             let write_err = loop {
@@ -315,10 +314,16 @@ pub async fn run_peer_server(
                             break "heartbeat write failed";
                         }
                     }
-                    _ = poll.tick() => {
+                    _ = store.pending_notified() => {
                         let mut failed = false;
-                        for update in store.drain_pending(256) {
-                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+                        loop {
+                            let batch = store.drain_pending(256);
+                            if batch.is_empty() { break; }
+                            let more = batch.len() == 256;
+                            for update in batch {
+                                if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+                            }
+                            if failed || !more { break; }
                         }
                         if failed { break "push write failed"; }
                     }
@@ -443,7 +448,6 @@ pub async fn run_peer_client(
                 }
             }
         });
-        let mut poll = interval(Duration::from_millis(10));
         let mut heartbeat = interval(Duration::from_secs(10));
         heartbeat.tick().await;
         let session_err = loop {
@@ -463,10 +467,16 @@ pub async fn run_peer_client(
                         break "heartbeat write failed";
                     }
                 }
-                _ = poll.tick() => {
+                _ = store.pending_notified() => {
                     let mut failed = false;
-                    for update in store.drain_pending(256) {
-                        if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+                    loop {
+                        let batch = store.drain_pending(256);
+                        if batch.is_empty() { break; }
+                        let more = batch.len() == 256;
+                        for update in batch {
+                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+                        }
+                        if failed || !more { break; }
                     }
                     if failed { break "update write failed"; }
                 }
