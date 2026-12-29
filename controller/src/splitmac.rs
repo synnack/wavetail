@@ -36,7 +36,6 @@ const AMSDU_STACK_BUF: usize = 2048;
 pub const REASM_TTL_MS: u64 = 2000;
 const REASM_BITMAP_WORD_BITS: usize = u64::BITS as usize;
 const FRAG_ID_OFFSET: usize = 2;
-const FRAG_FLAGS_OFFSET: usize = 4;
 const FRAG_FLOW_OFFSET: usize = 5;
 const FRAG_OFF_OFFSET: usize = 6;
 const FRAG_TOTAL_OFFSET: usize = 8;
@@ -144,7 +143,6 @@ impl ChunkReassembler {
         }
         let id = u16::from_be_bytes([payload[FRAG_ID_OFFSET], payload[FRAG_ID_OFFSET + 1]]);
         let flow = payload[FRAG_FLOW_OFFSET];
-        let _flags = payload[FRAG_FLAGS_OFFSET];
         let off = u16::from_be_bytes([payload[FRAG_OFF_OFFSET], payload[FRAG_OFF_OFFSET + 1]]) as usize;
         let total = u16::from_be_bytes([payload[FRAG_TOTAL_OFFSET], payload[FRAG_TOTAL_OFFSET + 1]]) as usize;
         let chunk = &payload[FRAG_HDR_LEN..];

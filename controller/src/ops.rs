@@ -508,7 +508,8 @@ struct AgentOpsReport {
 /// AP local-breakout probe results.
 pub fn handle_agent_ops(store: &StateStore, ap_cn: &str, body: &[u8]) -> Result<(), String> {
     let req: AgentOpsReport = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    apply_agent_ops(store, ap_cn, req)
+    apply_agent_ops(store, ap_cn, req);
+    Ok(())
 }
 
 pub fn handle_agent_ops_pb(
@@ -551,10 +552,11 @@ pub fn handle_agent_ops_pb(
             mtu_expected: req.mtu_expected,
             probes,
         },
-    )
+    );
+    Ok(())
 }
 
-fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Result<(), String> {
+fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) {
     let now = now_ms();
     if let Some(hex) = req.lldp_frame.as_deref() {
         if let Some(raw) = hex_decode(hex) {
@@ -629,7 +631,6 @@ fn apply_agent_ops(store: &StateStore, ap_cn: &str, req: AgentOpsReport) -> Resu
             serde_json::Value::Object(extra),
         );
     }
-    Ok(())
 }
 
 #[repr(C)]

@@ -60,7 +60,7 @@ impl PeerSync {
     /// or acks).
     pub fn handle(store: &StateStore, msg: PeerMessage, now_ms: u64) -> Vec<PeerMessage> {
         match msg {
-            PeerMessage::Hello { .. } => Vec::new(),
+            PeerMessage::Hello { .. } | PeerMessage::Ack { .. } => Vec::new(),
             PeerMessage::SnapshotRequest => vec![PeerMessage::Snapshot {
                 updates: store.snapshot_typed(now_ms),
             }],
@@ -75,7 +75,6 @@ impl PeerSync {
                 store.apply_remote_typed(update);
                 vec![PeerMessage::Ack { seq }]
             }
-            PeerMessage::Ack { .. } => Vec::new(),
         }
     }
 }

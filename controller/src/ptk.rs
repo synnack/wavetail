@@ -649,7 +649,7 @@ mod aesni {
         out
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn poly_reduce(v0: __m128i, v1: __m128i, v2: __m128i, v3: __m128i) -> __m128i {
         let v2 = _mm_xor_si128(
             _mm_xor_si128(v2, v0),
@@ -676,7 +676,7 @@ mod aesni {
         _mm_unpacklo_epi64(v2, v3)
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn poly_mul(x: __m128i, h: __m128i) -> __m128i {
         let h0 = h;
         let h1 = _mm_shuffle_epi32(h, 0x0E);
@@ -747,8 +747,8 @@ mod aesni {
     macro_rules! ghash_acc_block {
         ($acc0:expr, $acc1:expr, $acc2:expr, $x:expr, $h0:expr, $h2:expr) => {{
             let x = $x;
-            let h0 = _mm_loadu_si128($h0.as_ptr() as *const __m128i);
-            let h2 = _mm_loadu_si128($h2.as_ptr() as *const __m128i);
+            let h0 = _mm_loadu_si128($h0.as_ptr().cast::<__m128i>());
+            let h2 = _mm_loadu_si128($h2.as_ptr().cast::<__m128i>());
             let x0 = x;
             let x1 = _mm_shuffle_epi32(x, 0x0E);
             let x2 = _mm_xor_si128(x0, x1);
@@ -901,7 +901,7 @@ mod aesni {
             macro_rules! block {
                 ($p:expr, $state_xor:expr) => {{
                     let x = _mm_shuffle_epi8(
-                        _mm_loadu_si128(b.add($p * 16) as *const __m128i),
+                        _mm_loadu_si128(b.add($p * 16).cast::<__m128i>()),
                         rev,
                     );
                     let x = if $state_xor { _mm_xor_si128(x, state) } else { x };
@@ -1008,7 +1008,7 @@ mod aesni {
         out
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn xor_lanes(v: __m256i) -> __m128i {
         _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))
     }
@@ -1304,7 +1304,7 @@ mod aesni {
                 macro_rules! pair {
                     ($p:expr, $state_xor:expr) => {{
                         let mut x = _mm256_shuffle_epi8(
-                            _mm256_loadu_si256(b.add($p * 32) as *const __m256i),
+                            _mm256_loadu_si256(b.add($p * 32).cast::<__m256i>()),
                             rev,
                         );
                         if $state_xor {
@@ -1314,10 +1314,10 @@ mod aesni {
                             );
                         }
                         let h0 = _mm256_loadu_si256(
-                            powers.h0p[$p].as_ptr() as *const __m256i
+                            powers.h0p[$p].as_ptr().cast::<__m256i>()
                         );
                         let h2 = _mm256_loadu_si256(
-                            powers.h2p[$p].as_ptr() as *const __m256i
+                            powers.h2p[$p].as_ptr().cast::<__m256i>()
                         );
                         let x1 = _mm256_shuffle_epi32(x, 0x0E);
                         let x2 = _mm256_xor_si256(x, x1);
@@ -1556,7 +1556,7 @@ mod aesni {
         macro_rules! pair {
             ($p:expr, $state_xor:expr) => {{
                 let mut x = _mm256_shuffle_epi8(
-                    _mm256_loadu_si256(b.add($p * 32) as *const __m256i),
+                    _mm256_loadu_si256(b.add($p * 32).cast::<__m256i>()),
                     rev,
                 );
                 if $state_xor {
@@ -1565,8 +1565,8 @@ mod aesni {
                         _mm256_set_m128i(_mm_setzero_si128(), state),
                     );
                 }
-                let h0 = _mm256_loadu_si256(powers.h0p[$p].as_ptr() as *const __m256i);
-                let h2 = _mm256_loadu_si256(powers.h2p[$p].as_ptr() as *const __m256i);
+                let h0 = _mm256_loadu_si256(powers.h0p[$p].as_ptr().cast::<__m256i>());
+                let h2 = _mm256_loadu_si256(powers.h2p[$p].as_ptr().cast::<__m256i>());
                 let x1 = _mm256_shuffle_epi32(x, 0x0E);
                 let x2 = _mm256_xor_si256(x, x1);
                 acc0 = _mm256_xor_si256(acc0, vpclmul256_00(x, h0));
@@ -5481,10 +5481,13 @@ pub fn handle_eapol(
             pmk_r1_name: [u8; 16],
         }
         let profile = iface.and_then(|i| crate::ft::profile_for(store, ap_cn, i, now));
-        let ft_profile = profile.as_ref().map(|p| p.ft).unwrap_or_else(|| {
-            crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
-                .is_some_and(|p| p.ft)
-        });
+        let ft_profile = profile.as_ref().map_or_else(
+            || {
+                crate::ft::profile_for(store, ap_cn, iface.unwrap_or(""), now)
+                    .is_some_and(|p| p.ft)
+            },
+            |p| p.ft,
+        );
         type MatchedPmk = ([u8; 32], Option<crate::fleet::PrivatePskConfig>, [u8; 64], Option<FtCtx>);
         let mut matched: Option<MatchedPmk> = None;
         let mut ft_mismatch = false;
@@ -6723,15 +6726,16 @@ mod ft_controller_tests {
         snonce: &[u8; 32],
     ) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
         let md = crate::ft::mobility_domain(SSID);
-        let r0kh = r0kh_override
-            .map(std::string::ToString::to_string)
-            .unwrap_or_else(|| {
+        let r0kh = r0kh_override.map_or_else(
+            || {
                 if keyed {
                     crate::ft::keyed_r0kh_id(SSID)
                 } else {
                     crate::ft::r0kh_id(AP, IFACE)
                 }
-            });
+            },
+            std::string::ToString::to_string,
+        );
         let (r0, r0n) =
             crate::ft_keys::derive_pmk_r0(xxkey, SSID, &md, r0kh.as_bytes(), &CLIENT).unwrap();
         let (r1, r1n) = crate::ft_keys::derive_pmk_r1(&r0, &r0n, &BSSID, &CLIENT);

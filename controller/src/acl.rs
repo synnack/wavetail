@@ -149,6 +149,7 @@ impl CompiledAcl {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // packet classification flags, not a state machine
 pub struct PacketInfo {
     pub is_ip: bool,
     pub is_ipv6: bool,
@@ -1012,20 +1013,28 @@ pub fn ensure_controller_tunnel_hairpins() {
 /// Reconcile the controller-side bridge ACL table from current state.
 /// No-op table removal when no restricted non-split clients exist.
 pub fn reconcile_controller_nft(store: &StateStore, at: u64) -> Result<(), String> {
-    static LAST: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+    enum LastRuleset {
+        Unset,
+        None,
+        Some(String),
+    }
+    static LAST: OnceLock<Mutex<LastRuleset>> = OnceLock::new();
     ensure_controller_tunnel_hairpins();
     let rs = nft_ruleset(store, at, None);
-    let last = LAST.get_or_init(|| Mutex::new(None));
+    let last = LAST.get_or_init(|| Mutex::new(LastRuleset::Unset));
     {
         let guard = last.lock().unwrap();
-        if let Some(prev) = guard.as_ref() {
-            if *prev == rs {
-                return Ok(());
-            }
+        match &*guard {
+            LastRuleset::Some(prev) if Some(prev) == rs.as_ref() => return Ok(()),
+            LastRuleset::None if rs.is_none() => return Ok(()),
+            _ => {}
         }
     }
     apply_nft_ruleset(rs.as_deref())?;
-    *last.lock().unwrap() = Some(rs);
+    *last.lock().unwrap() = match rs {
+        Some(rs) => LastRuleset::Some(rs),
+        None => LastRuleset::None,
+    };
     Ok(())
 }
 

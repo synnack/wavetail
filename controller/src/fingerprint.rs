@@ -354,7 +354,7 @@ fn canonical_service(name: &str) -> Option<String> {
 
 fn is_hostname(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".local") && !lower.split('.').any(|l| l.starts_with('_'))
+    std::path::Path::new(&lower).extension().is_some_and(|e| e.eq_ignore_ascii_case("local")) && !lower.split('.').any(|l| l.starts_with('_'))
 }
 
 fn mdns_instance(name: &str) -> Option<String> {

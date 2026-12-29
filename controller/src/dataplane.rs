@@ -145,7 +145,7 @@ pub(crate) const ETH_P_8021Q: u16 = 0x8100;
 pub(crate) const ETH_P_8021AD: u16 = 0x88a8;
 pub(crate) const ETH_P_QINQ: u16 = 0x9100;
 
-#[inline(always)]
+#[inline]
 pub(crate) fn is_vlan_ethertype(et: u16) -> bool {
     et == ETH_P_8021Q || et == ETH_P_8021AD || et == ETH_P_QINQ
 }
@@ -530,7 +530,7 @@ fn uplink_emit_with_vlan_slow<F: FnMut(&[u8])>(
     });
 }
 
-#[inline(always)]
+#[inline]
 fn uplink_emit_with_vlan<F: FnMut(&[u8])>(
     shared: &Shared,
     client_vlan: u16,

@@ -540,7 +540,7 @@ impl ManagedDhcp {
         if due { self.sync_from_store(store, now); }
     }
 
-    fn store_lease(&self, store: &StateStore, vlan: u16, lease: &Lease) {
+    fn store_lease(store: &StateStore, vlan: u16, lease: &Lease) {
         let ip = Ipv4Addr::from(lease.ip).to_string();
         let key = StateKey::UserField { client: format!("dhcp4:{vlan}"), field: ip };
         let value = serde_json::json!({
@@ -554,7 +554,7 @@ impl ManagedDhcp {
         store.set_local(key, value, Some(lease.expires_at_ms));
     }
 
-    fn release_store(&self, store: &StateStore, vlan: u16, ip: u32, now: u64) {
+    fn release_store(store: &StateStore, vlan: u16, ip: u32, now: u64) {
         let key = StateKey::UserField {
             client: format!("dhcp4:{vlan}"),
             field: Ipv4Addr::from(ip).to_string(),
@@ -566,7 +566,7 @@ impl ManagedDhcp {
         let ip = lease.ip;
         let mac = lease.mac;
         let part = lease.partition;
-        self.store_lease(store, vlan, &lease);
+        Self::store_lease(store, vlan, &lease);
         let st = self.vlans.entry(vlan).or_default();
         if let Some(old_ip) = st.by_mac.get(&mac).copied() {
             if old_ip != ip {
@@ -614,7 +614,7 @@ impl ManagedDhcp {
                 *n = n.saturating_sub(1);
             }
         }
-        self.release_store(store, vlan, ip, now);
+        Self::release_store(store, vlan, ip, now);
     }
 }
 

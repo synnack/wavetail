@@ -252,11 +252,11 @@ pub enum StateValue {
 fn json_u64(v: &serde_json::Value, key: &str) -> Option<u64> {
     v.get(key)?.as_u64()
 }
-fn json_opt_string(v: &serde_json::Value, key: &str) -> Option<Option<String>> {
+fn json_opt_string(v: &serde_json::Value, key: &str) -> Result<Option<String>, ()> {
     match v.get(key) {
-        None | Some(serde_json::Value::Null) => Some(None),
-        Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
-        _ => None,
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(()),
     }
 }
 fn hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
@@ -291,7 +291,7 @@ impl StateValue {
                     if let Some(obj) = value.as_object() {
                         let keys_ok = obj.keys().all(|k| matches!(k.as_str(), "radius_user" | "outer_identity"));
                         if keys_ok {
-                            if let (Some(ru), Some(oi)) = (
+                            if let (Ok(ru), Ok(oi)) = (
                                 json_opt_string(&value, "radius_user"),
                                 json_opt_string(&value, "outer_identity"),
                             ) {
@@ -412,9 +412,7 @@ impl StateValue {
             StateValue::Json(v) => v.clone(),
             StateValue::Null => serde_json::Value::Null,
             StateValue::Bool(b) => serde_json::Value::Bool(*b),
-            StateValue::U64(n) => serde_json::json!(n),
-            StateValue::EapAuthAt(n) => serde_json::json!(n),
-            StateValue::TxReplay(n) => serde_json::json!(n),
+            StateValue::U64(n) | StateValue::EapAuthAt(n) | StateValue::TxReplay(n) => serde_json::json!(n),
             StateValue::Identity(r) => {
                 let mut m = serde_json::Map::new();
                 m.insert("radius_user".into(), r.radius_user.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!(s)));

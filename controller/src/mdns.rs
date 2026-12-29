@@ -112,7 +112,7 @@ fn split_service_instance(name: &str) -> Option<(String, Option<String>)> {
 
 fn is_hostname(name: &str) -> bool {
     let lower = name.trim_end_matches('.').to_ascii_lowercase();
-    lower.ends_with(".local") && !lower.split('.').any(|l| l.starts_with('_'))
+    std::path::Path::new(&lower).extension().is_some_and(|e| e.eq_ignore_ascii_case("local")) && !lower.split('.').any(|l| l.starts_with('_'))
 }
 
 fn mdns_payload(frame: &[u8]) -> Option<&[u8]> {
@@ -246,10 +246,8 @@ fn source_ip(frame: &[u8]) -> Option<String> {
                     }
                 }
             }
-            1 | 28 => {
-                // Hostname-only A/AAAA records are not useful without an
-                // associated service record; SRV carries the service host.
-            }
+            // Hostname-only A/AAAA records (1/28) are not useful without an
+            // associated service record; SRV carries the service host.
             _ => {}
         }
         off += rdlen;

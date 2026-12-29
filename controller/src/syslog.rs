@@ -53,7 +53,7 @@ pub fn try_enqueue<T>(tx: &tokio::sync::mpsc::Sender<T>, msg: T) -> bool {
     match name {
         "kern" => 0, "user" => 1, "mail" => 2, "daemon" => 3, "auth" => 4,
         "syslog" => 5, "lpr" => 6, "news" => 7, "uucp" => 8, "cron" => 9,
-        "authpriv" => 10, "ftp" => 11, "local0" => 16, "local1" => 17,
+        "authpriv" => 10, "ftp" => 11, "local1" => 17,
         "local2" => 18, "local3" => 19, "local4" => 20, "local5" => 21,
         "local6" => 22, "local7" => 23, _ => 16,
     }

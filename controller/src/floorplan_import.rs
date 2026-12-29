@@ -138,7 +138,7 @@ static IMPORT_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::Once
 
 fn worker_command() -> Result<(String, Vec<String>), String> {
     if let Ok(script) = std::env::var("WAVETAIL_FLOORPLAN_WORKER") {
-        if script.ends_with(".py") {
+        if std::path::Path::new(&script).extension().is_some_and(|e| e.eq_ignore_ascii_case("py")) {
             let py = std::env::var("WAVETAIL_FLOORPLAN_PYTHON")
                 .ok()
                 .filter(|p| Path::new(p).exists())

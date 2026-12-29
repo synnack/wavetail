@@ -89,12 +89,12 @@ pub const ICMPV6_TYPE_NA: u8 = 136;
 pub const ICMPV6_ND_TYPE_MIN: u8 = ICMPV6_TYPE_MLD_QUERY;
 pub const ICMPV6_ND_TYPE_MAX: u8 = ICMPV6_TYPE_NA;
 
-#[inline(always)]
+#[inline]
 #[must_use] pub fn is_vlan_ethertype(et: u16) -> bool {
     et == ETH_P_8021Q || et == ETH_P_8021AD || et == ETH_P_QINQ
 }
 
-#[inline(always)]
+#[inline]
 #[must_use] pub fn ipv4_ihl(byte: u8) -> usize {
     ((byte & IPV4_IHL_MASK) as usize) * IPV4_IHL_WORD_BYTES
 }

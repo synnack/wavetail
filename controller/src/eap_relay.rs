@@ -1025,9 +1025,11 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     for _ in 0..REACTOR_SOCKETS_PER_WORKER {
         match make_reactor_socket(upstream) {
             Ok(s) => sockets.push(s),
-            Err(_e) => {
+            Err(e) => {
                 #[cfg(test)]
-                eprintln!("reactor: socket create failed: {_e}");
+                eprintln!("reactor: socket create failed: {e}");
+                #[cfg(not(test))]
+                let _ = e;
                 return;
             }
         }
