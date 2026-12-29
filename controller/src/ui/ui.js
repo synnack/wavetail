@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 let floors = [], profiles = [], materials = [], apInputs = [], fleetAps = [], plannedAps = [], plannedGroups = [], areas = [], currentFloor = '0', currentWallProfile = null, lastPlan = null, simData = null, activeSta = null, vlanNames = {};
 let selectedWallId = null, probePos = null, probeMode = false, placeApMode = false, selectedAp = null, moveApMode = false, simAnim = null, waveAnim = null;
-let locateFix = null; // {mac, floor, x, y, radius_m} client-position overlay
+let locateFix = null; // {mac, floor, x, y, radius_mm} client-position overlay (mm)
 let locateFocusFloor = null;
 let activeStaBlacklisted = false;
 let csrfToken = '', currentUser = null;
@@ -611,7 +611,7 @@ function locateNoteText(fix) {
   if (!fix) return '';
   const where = fix.coarse ? ' near serving AP on floor ' : ' on floor ';
   return 'Located client ' + (fix.mac || 'client') + where + fix.floor +
-    ' (±' + Number(fix.radius_m || 0).toFixed(1) + ' m)';
+    ' (±' + Math.round(Number(fix.radius_mm || 0)) + ' mm)';
 }
 
 function updateLocateNote() {
@@ -1590,10 +1590,10 @@ async function selectFloor(id) {
   }
   try {
     const fp = await api('/v1/ui/floorplans/'+encodeURIComponent(id));
-    $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_m; $('fp-height').value = fp.height_m;
-    $('fp-scale').value = fp.scale_m_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_m??'';
+    $('fp-floor').value = fp.floor; $('fp-name').value = fp.name||''; $('fp-width').value = fp.width_mm; $('fp-height').value = fp.height_mm;
+    $('fp-scale').value = fp.scale_mm_per_unit; $('fp-flooratt').value = fp.floor_attenuation_db; $('fp-z').value = fp.z_mm??'';
     $('fp-default-profile').value = fp.default_wall_profile||''; $('fp-default-att').value = fp.default_wall_attenuation_db;
-    $('fp-title').textContent = '— floor '+fp.floor+' (length '+fp.width_m.toFixed(1)+'m × width '+fp.height_m.toFixed(1)+'m, scale '+fp.scale_m_per_unit+' m/unit '+fp.scale_source+')';
+    $('fp-title').textContent = '— floor '+fp.floor+' (length '+fp.width_mm+' mm × width '+fp.height_mm+' mm, scale '+fp.scale_mm_per_unit+' mm/unit '+fp.scale_source+')';
     if (selectedWallId && !(fp.walls || []).some(w => w.id === selectedWallId)) selectedWallId = null;
     if (selectedAp && !(fp.ap_placements || []).some(p => p.ap === selectedAp)) selectedAp = null;
     if (selectedAreaName && !areaPolygonFor(fp, selectedAreaName)) selectedAreaName = null;
@@ -1609,7 +1609,7 @@ async function selectFloor(id) {
 
 async function saveFloor() {
   const id = $('fp-floor').value.trim(); if (!id) return status('floor id required','bad');
-  const body = {name:$('fp-name').value, width_m:+$('fp-width').value, height_m:+$('fp-height').value, scale_m_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_m:$('fp-z').value===''?null:+$('fp-z').value};
+  const body = {name:$('fp-name').value, width_mm:+$('fp-width').value, height_mm:+$('fp-height').value, scale_mm_per_unit:+$('fp-scale').value, floor_attenuation_db:+$('fp-flooratt').value, z_mm:$('fp-z').value===''?null:+$('fp-z').value};
   try { await api('/v1/ui/floorplans/'+encodeURIComponent(id), {method:'POST', body:JSON.stringify(body)}); currentFloor=id; await loadFloorData(); refreshPendingBadge(); status('floor saved'); }
   catch(e) { status(e.message,'bad'); }
 }
@@ -1842,7 +1842,7 @@ async function saveAreaPolygon() {
   const name = $('fp-area-polygon-select') ? $('fp-area-polygon-select').value : '';
   if (!name) return setPlanMsg('Select an area to trace its boundary.', true);
   if (areaDraft.length < 3) return setPlanMsg('Click at least 3 boundary points first.', true);
-  const pts = areaDraft.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+  const pts = areaDraft.map(p => [Math.round(p.x), Math.round(p.y)]);
   try {
     await api('/v1/ui/floorplans/' + encodeURIComponent(currentFloor) + '/areas',
       { method: 'POST', body: JSON.stringify({ area: name, points: pts }) });
@@ -1917,7 +1917,8 @@ async function deleteAreaPolygon() {
 async function importFloor() {
   if (!currentFloor) return status('select/create a floor first','bad');
   const file = $('fp-file').files[0]; if (!file) return status('choose a file','bad');
-  const wm = $('fp-import-w').value ? +$('fp-import-w').value : undefined;
+  const wmm = $('fp-import-w').value ? +$('fp-import-w').value : undefined;
+  const wm = wmm !== undefined ? wmm / 1000 : undefined;
   const name = file.name.toLowerCase();
   const ext = name.includes('.') ? name.split('.').pop() : '';
   let body;
@@ -1927,9 +1928,9 @@ async function importFloor() {
   } else {
     const text = await file.text();
     if (ext === 'svg' || text.trim().startsWith('<')) {
-      body = {format:'svg', data:text, width_m:wm};
+      body = {format:'svg', data:text, width_mm:wmm};
     } else if (ext === 'json') {
-      body = {format:'json', data:text, width_m:wm};
+      body = {format:'json', data:text, width_mm:wmm};
     } else {
       const buf = await file.arrayBuffer();
       body = {format:'raster', filename:file.name, data_base64:b64FromBuffer(buf), options:{width_m:wm}};
@@ -1944,7 +1945,7 @@ async function importFloor() {
       preview.replaceChildren();
       const f0 = r.floors[0];
       if (f0 && f0.svg) preview.appendChild(previewFloorSvg(f0));
-      const info = mk('div', { class: 'muted' }, r.floors.map(f => f.id+': '+f.name+' (length '+f.width_m.toFixed(1)+'m × width '+f.height_m.toFixed(1)+'m, '+f.walls.length+' walls)').join(' | '));
+      const info = mk('div', { class: 'muted' }, r.floors.map(f => f.id+': '+f.name+' (length '+Math.round(f.width_m*1000)+' mm × width '+Math.round(f.height_m*1000)+' mm, '+f.walls.length+' walls)').join(' | '));
       preview.appendChild(info);
       $('fp-apply-import').classList.remove('hidden');
     } else {
@@ -1974,8 +1975,8 @@ function renderWallInspector(fp) {
   }
   const len = Math.hypot(w.end.x - w.start.x, w.end.y - w.start.y);
   const head = mk('div', null,
-    mk('b', null, w.id), ' · ', len.toFixed(2) + ' m · ',
-    w.start.x.toFixed(2) + ',' + w.start.y.toFixed(2) + ' → ' + w.end.x.toFixed(2) + ',' + w.end.y.toFixed(2));
+    mk('b', null, w.id), ' · ', Math.round(len) + ' mm · ',
+    Math.round(w.start.x) + ',' + Math.round(w.start.y) + ' → ' + Math.round(w.end.x) + ',' + Math.round(w.end.y));
   if (!fpEditMode) {
     const profName = w.profile || fp.default_wall_profile || '';
     let desc;
@@ -2009,11 +2010,11 @@ function renderApInspector(fp) {
   const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
   const elv = p.elevation_deg != null ? p.elevation_deg : -90;
   const head = mk('div', null,
-    mk('b', null, p.ap), ' · floor ' + fp.floor + ' · ' + p.x.toFixed(2) + ',' + p.y.toFixed(2) + ' m');
+    mk('b', null, p.ap), ' · floor ' + fp.floor + ' · ' + Math.round(p.x) + ',' + Math.round(p.y) + ' mm');
   const planned = plannedAps.find(a => a.name === p.ap);
   const detail = mk('div', { class: 'muted mt8' },
     (planned ? 'PLANNED · ' : '') +
-    'height ' + p.height_m.toFixed(1) + ' m · antenna ' + (p.antenna_profile || 'default') +
+    'height ' + Math.round(p.height_mm) + ' mm · antenna ' + (p.antenna_profile || 'default') +
     ' · azimuth ' + az.toFixed(0) + '° · elevation ' + elv.toFixed(0) +
     '° · tx ' + (p.tx_power_dbm != null ? p.tx_power_dbm.toFixed(0) + ' dBm' : 'default') +
     ' · gain ' + (p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3) + ' dBi');
@@ -2152,7 +2153,7 @@ async function updateApAntennaProfile(ap, profileName) {
   const prof = profileName ? ANTENNA_PROFILES[profileName] : null;
   const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
   const body = {
-    x: p.x, y: p.y, height_m: p.height_m,
+    x: Math.round(p.x), y: Math.round(p.y), height_mm: Math.round(p.height_mm),
     antenna_profile: profileName || null,
     azimuth_deg: az,
     elevation_deg: prof ? prof.elevation : (p.elevation_deg != null ? p.elevation_deg : -90),
@@ -2189,7 +2190,7 @@ function togglePlaceAp() {
 }
 async function placeApAt(pos) {
   const ap = $('fp-ap-select').value; if (!ap) return status('no AP selected','bad');
-  const body = {x:pos.x, y:pos.y, height_m:+$('fp-ap-height').value,
+  const body = {x:Math.round(pos.x), y:Math.round(pos.y), height_mm:Math.round(+$('fp-ap-height').value),
     antenna_profile: $('fp-ap-profile') ? ($('fp-ap-profile').value || null) : null,
     azimuth_deg:+$('fp-ap-azimuth').value, elevation_deg:+$('fp-ap-elevation').value,
     tx_power_dbm:$('fp-ap-tx').value?+$('fp-ap-tx').value:null, antenna_gain_dbi:+$('fp-ap-gain').value};
@@ -2201,7 +2202,7 @@ async function placeApAt(pos) {
     const fp = floors.find(f => f.floor === currentFloor);
     if (fp) { renderApInspector(fp); drawFloor(fp); }
     status('AP placed');
-    updateFpHint('Placed '+ap+' at '+pos.x.toFixed(1)+', '+pos.y.toFixed(1)+' m');
+    updateFpHint('Placed '+ap+' at '+Math.round(pos.x)+', '+Math.round(pos.y)+' mm');
   } catch(e) { status(e.message,'bad'); }
 }
 async function moveApOnPlan(pos) {
@@ -2210,7 +2211,7 @@ async function moveApOnPlan(pos) {
   if (!p) return status('selected AP is not on this floor','bad');
   const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
   const elv = p.elevation_deg != null ? p.elevation_deg : -90;
-  const body = { x: pos.x, y: pos.y, height_m: p.height_m, antenna_profile: p.antenna_profile || null,
+  const body = { x: Math.round(pos.x), y: Math.round(pos.y), height_mm: Math.round(p.height_mm), antenna_profile: p.antenna_profile || null,
     azimuth_deg: az, elevation_deg: elv,
     tx_power_dbm: p.tx_power_dbm, antenna_gain_dbi: p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3 };
   try {
@@ -2218,7 +2219,7 @@ async function moveApOnPlan(pos) {
     moveApMode = false; updateModeButtons();
     await loadFloorData();    refreshPendingBadge();
     status('AP moved');
-    updateFpHint('Moved '+selectedAp+' to '+pos.x.toFixed(1)+', '+pos.y.toFixed(1)+' m');
+    updateFpHint('Moved '+selectedAp+' to '+Math.round(pos.x)+', '+Math.round(pos.y)+' mm');
   } catch(e) { status(e.message,'bad'); }
 }
 async function moveApToFloor() {
@@ -2261,7 +2262,7 @@ function probeAt(pos) {
   probeMode = false; probePos = { x: pos.x, y: pos.y };
   updateModeButtons();
   const sig = best && best.signal_dbm != null ? best.signal_dbm.toFixed(1) + ' dBm' : 'no signal';
-  let msg = 'Probe at ' + pos.x.toFixed(1) + ', ' + pos.y.toFixed(1) + ' m: ' + (best && best.best_ap ? best.best_ap : 'no AP') + ' ' + sig;
+  let msg = 'Probe at ' + Math.round(pos.x) + ', ' + Math.round(pos.y) + ' mm: ' + (best && best.best_ap ? best.best_ap : 'no AP') + ' ' + sig;
   if (best && best.second_ap && best.second_dbm != null) msg += ' · second ' + best.second_ap + ' ' + best.second_dbm.toFixed(1) + ' dBm';
   if (best) msg += best.blind ? ' · blind' : ' · covered';
   $('rf-summary').textContent = msg;
@@ -2515,11 +2516,11 @@ function drawWaveFrame(ctx, fp, pad, scale, anim) {
   anim.octx.putImageData(anim.img, 0, 0);
   ctx.save();
   ctx.beginPath();
-  ctx.rect(pad, pad, fp.width_m * scale, fp.height_m * scale);
+  ctx.rect(pad, pad, fp.width_mm * scale, fp.height_mm * scale);
   ctx.clip();
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(anim.off, 0, 0, cols, rows, pad, pad, cols * anim.step_m * scale, rows * anim.step_m * scale);
+  ctx.drawImage(anim.off, 0, 0, cols, rows, pad, pad, cols * anim.step_m * 1000 * scale, rows * anim.step_m * 1000 * scale);
   ctx.restore();
   const label = 't = ' + anim.time_ns.toFixed(1) + ' ns / 100 ns';
   ctx.font = '700 20px sans-serif';
@@ -2550,11 +2551,11 @@ function drawRfHeatmap(ctx, fp, pad, scale, anim) {
   octx.putImageData(img, 0, 0);
   ctx.save();
   ctx.beginPath();
-  ctx.rect(pad, pad, fp.width_m * scale, fp.height_m * scale);
+  ctx.rect(pad, pad, fp.width_mm * scale, fp.height_mm * scale);
   ctx.clip();
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(off, 0, 0, simData.cols, simData.rows, pad, pad, simData.cols * simData.step_m * scale, simData.rows * simData.step_m * scale);
+  ctx.drawImage(off, 0, 0, simData.cols, simData.rows, pad, pad, simData.cols * simData.step_m * 1000 * scale, simData.rows * simData.step_m * 1000 * scale);
   ctx.restore();
 }
 function refreshRfApOptions() {
@@ -2573,7 +2574,7 @@ function drawFloor(fp) {
   ctx.clearRect(0,0,c.width,c.height);
   drawFloor.current = fp || null;
   if (!fp) return;
-  const pad = 20, scale = Math.min((c.width-2*pad)/fp.width_m, (c.height-2*pad)/fp.height_m);
+  const pad = 20, scale = Math.min((c.width-2*pad)/fp.width_mm, (c.height-2*pad)/fp.height_mm);
   const tx = x => pad + x*scale, ty = y => pad + y*scale;
   drawFloor.transform = {pad, scale};
   const token = (drawFloor.token||0) + 1; drawFloor.token = token;
@@ -2654,7 +2655,7 @@ function drawFloor(fp) {
       ctx.moveTo(tx(probePos.x),ty(probePos.y)-20); ctx.lineTo(tx(probePos.x),ty(probePos.y)+20); ctx.stroke();
     }
     if (locateFix && locateFix.floor === fp.floor) {
-      const r = Math.max(8, locateFix.radius_m * scale);
+      const r = Math.max(8, locateFix.radius_mm * scale);
       ctx.fillStyle = 'rgba(198,40,40,0.18)';
       ctx.strokeStyle = '#c62828';
       ctx.lineWidth = 2;
@@ -2675,7 +2676,7 @@ function drawFloor(fp) {
         ctx.setLineDash([]);
       }
       ctx.fillStyle = '#c62828'; ctx.beginPath(); ctx.arc(tx(locateFix.x),ty(locateFix.y),5,0,Math.PI*2); ctx.fill();
-      const lbl = (locateFix.mac || 'client') + (locateFix.region ? ' (wall-aware)' : ' ±' + locateFix.radius_m.toFixed(1) + ' m');
+      const lbl = (locateFix.mac || 'client') + (locateFix.region ? ' (wall-aware)' : ' ±' + Math.round(locateFix.radius_mm) + ' mm');
       ctx.font = '600 13px sans-serif';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.strokeText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
       ctx.fillStyle = '#102a43'; ctx.fillText(lbl, tx(locateFix.x)+10, ty(locateFix.y)-r-6);
@@ -2687,7 +2688,7 @@ function drawFloor(fp) {
     let entry = drawFloor.bgCache[key];
     const paint = (img) => {
       if (drawFloor.token !== token) return;
-      ctx.drawImage(img, pad, pad, fp.width_m * scale, fp.height_m * scale);
+      ctx.drawImage(img, pad, pad, fp.width_mm * scale, fp.height_mm * scale);
       overlay();
     };
     if (!entry) {
@@ -2809,7 +2810,7 @@ $('fp-canvas').addEventListener('mousemove', ev => {
   const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
   const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
   const t = drawFloor.transform; if (!t) return;
-  const pos = { x: Math.max(0, Math.min(fp.width_m,(px-t.pad)/t.scale)), y: Math.max(0, Math.min(fp.height_m,(py-t.pad)/t.scale)) };
+  const pos = { x: Math.max(0, Math.min(fp.width_mm,(px-t.pad)/t.scale)), y: Math.max(0, Math.min(fp.height_mm,(py-t.pad)/t.scale)) };
   if (dragTarget.kind === 'vertex') {
     const poly = (fp.areas || []).find(a => a.area === dragTarget.area);
     if (poly && poly.points[dragTarget.index]) {
@@ -2826,8 +2827,8 @@ $('fp-canvas').addEventListener('mousemove', ev => {
     const w = (fp.walls || []).find(x => x.id === dragTarget.id);
     if (w) {
       const dx = pos.x - dragTarget.downX, dy = pos.y - dragTarget.downY;
-      w.start = { x: Math.max(0, Math.min(fp.width_m, dragTarget.startX + dx)), y: Math.max(0, Math.min(fp.height_m, dragTarget.startY + dy)) };
-      w.end = { x: Math.max(0, Math.min(fp.width_m, dragTarget.endX + dx)), y: Math.max(0, Math.min(fp.height_m, dragTarget.endY + dy)) };
+      w.start = { x: Math.max(0, Math.min(fp.width_mm, dragTarget.startX + dx)), y: Math.max(0, Math.min(fp.height_mm, dragTarget.startY + dy)) };
+      w.end = { x: Math.max(0, Math.min(fp.width_mm, dragTarget.endX + dx)), y: Math.max(0, Math.min(fp.height_mm, dragTarget.endY + dy)) };
       drawFloor(fp);
     }
   }
@@ -2841,7 +2842,7 @@ window.addEventListener('mouseup', ev => {
     if (!p) return;
     const az = p.azimuth_deg != null ? p.azimuth_deg : (p.facing_deg != null ? p.facing_deg : 0);
     const elv = p.elevation_deg != null ? p.elevation_deg : -90;
-    const body = { x: +p.x.toFixed(3), y: +p.y.toFixed(3), height_m: p.height_m, antenna_profile: p.antenna_profile || null,
+    const body = { x: Math.round(p.x), y: Math.round(p.y), height_mm: Math.round(p.height_mm), antenna_profile: p.antenna_profile || null,
       azimuth_deg: az, elevation_deg: elv, tx_power_dbm: p.tx_power_dbm,
       antenna_gain_dbi: p.antenna_gain_dbi != null ? p.antenna_gain_dbi : 3 };
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/aps/'+encodeURIComponent(target.ap),
@@ -2851,7 +2852,7 @@ window.addEventListener('mouseup', ev => {
   } else if (target.kind === 'vertex') {
     const poly = (fp.areas || []).find(a => a.area === target.area);
     if (!poly) return;
-    const pts = poly.points.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+    const pts = poly.points.map(p => [Math.round(p.x), Math.round(p.y)]);
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas',
       { method:'POST', body:JSON.stringify({ area: target.area, points: pts }) })
       .then(async ()=>{ status('boundary of '+target.area+' moved'); await loadFloorData(); refreshPendingBadge(); })
@@ -2860,8 +2861,8 @@ window.addEventListener('mouseup', ev => {
     const w = (fp.walls || []).find(x => x.id === target.id);
     if (!w) return;
     const body = {
-      start: { x: +w.start.x.toFixed(3), y: +w.start.y.toFixed(3) },
-      end: { x: +w.end.x.toFixed(3), y: +w.end.y.toFixed(3) },
+      start: { x: Math.round(w.start.x), y: Math.round(w.start.y) },
+      end: { x: Math.round(w.end.x), y: Math.round(w.end.y) },
     };
     api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls/'+encodeURIComponent(target.id),
       { method:'POST', body:JSON.stringify(body) })
@@ -2876,15 +2877,15 @@ $('fp-canvas').addEventListener('click', ev => {
   const px = (ev.clientX-rect.left) * ($('fp-canvas').width/rect.width);
   const py = (ev.clientY-rect.top) * ($('fp-canvas').height/rect.height);
   const t = drawFloor.transform; if (!t) return;
-  const pos = {x:Math.max(0,Math.min(fp.width_m,(px-t.pad)/t.scale)), y:Math.max(0,Math.min(fp.height_m,(py-t.pad)/t.scale))};
+  const pos = {x:Math.max(0,Math.min(fp.width_mm,(px-t.pad)/t.scale)), y:Math.max(0,Math.min(fp.height_mm,(py-t.pad)/t.scale))};
   if (measureMode) {
     measurePts.push(pos); drawFloor(fp);
     if (measurePts.length === 2) {
-      const km = prompt('Real distance between the two points in metres:', '1.0');
+      const km = prompt('Real distance between the two points in millimetres:', '1000');
       const p1 = measurePts[0], p2 = measurePts[1]; measurePts = []; measureMode = false;
       updateModeButtons();
       if (km && +km > 0) {
-        api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/scale', {method:'POST', body:JSON.stringify({p1, p2, known_m:+km})})
+        api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/scale', {method:'POST', body:JSON.stringify({p1, p2, known_mm:+km})})
           .then(()=>selectFloor(currentFloor)).then(()=>refreshPendingBadge()).catch(e=>status(e.message,'bad'));
       } else { drawFloor(fp); updateFpHint(); }
     }
@@ -2895,7 +2896,8 @@ $('fp-canvas').addEventListener('click', ev => {
     if (wallPts.length === 2) {
       const start = wallPts[0], end = wallPts[1]; wallPts = []; drawWallMode = false;
       updateModeButtons();
-      api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls', {method:'POST', body:JSON.stringify({id:'',start,end,profile:null,attenuation_db:null})})
+      const body = {id:'',start:{x:Math.round(start.x),y:Math.round(start.y)},end:{x:Math.round(end.x),y:Math.round(end.y)},profile:null,attenuation_db:null};
+      api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/walls', {method:'POST', body:JSON.stringify(body)})
         .then(()=>selectFloor(currentFloor)).then(()=>refreshPendingBadge()).catch(e=>status(e.message,'bad'));
     }
     return;
@@ -2908,7 +2910,7 @@ $('fp-canvas').addEventListener('click', ev => {
     if (ev.detail >= 2) {
       if (areaDraft.length >= 3) {
         const name = ($('fp-area-polygon-select')||{}).value;
-        const pts = areaDraft.map(p => [+p.x.toFixed(3), +p.y.toFixed(3)]);
+        const pts = areaDraft.map(p => [Math.round(p.x), Math.round(p.y)]);
         areaDraft = []; areaDrawMode = false;
         updateModeButtons(); updateFpHint();
         api('/v1/ui/floorplans/'+encodeURIComponent(currentFloor)+'/areas', {method:'POST', body:JSON.stringify({area:name, points:pts})})
@@ -3010,6 +3012,8 @@ async function simulateFloor() {
       api('/v1/ui/rf/wave', {method:'POST', body:JSON.stringify(body)}).catch(() => null),
     ]);
     simData = sim;
+    // RF output is in metres; the floorplan UI works in millimetres.
+    if (simData.points) simData.points.forEach(p => { p.x *= 1000; p.y *= 1000; });
     const fp = floors.find(f=>f.floor===currentFloor);
     const pct = simData.total_cells ? (100 * simData.covered_cells / simData.total_cells).toFixed(1) : '0.0';
     const localAps = apInputs.filter(a => a.floor === currentFloor && a.band === $('rf-band').value);
@@ -3311,11 +3315,12 @@ async function locateStaPoll() {
   try {
     const r = await api('/v1/ui/locate/' + encodeURIComponent(activeSta));
     if (r.fix && r.fix.floor) {
-      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x, y: r.fix.y, radius_m: r.fix.radius_m, coarse: !!r.coarse, region: r.fix.region || null, wall_aware: !!r.fix.wall_aware };
+      const region = r.fix.region ? r.fix.region.map(poly => poly.map(p => [p[0] * 1000, p[1] * 1000])) : null;
+      locateFix = { mac: activeSta, floor: r.fix.floor, x: r.fix.x * 1000, y: r.fix.y * 1000, radius_mm: r.fix.radius_m * 1000, coarse: !!r.coarse, region, wall_aware: !!r.fix.wall_aware };
       locateFocusFloor = r.fix.floor;
       updateLocateNote();
       const coarseNote = r.coarse ? ' (serving AP location; client has no 11k beacon report)' : '';
-      status('located on floor ' + r.fix.floor + ' ±' + r.fix.radius_m.toFixed(1) + ' m' + coarseNote);
+      status('located on floor ' + r.fix.floor + ' ±' + Math.round(r.fix.radius_m * 1000) + ' mm' + coarseNote);
       const fp = floors.find(f=>f.floor===r.fix.floor);
       if (fp && currentFloor === r.fix.floor) drawFloor(fp);
       else if (!$('tab-floorplan').classList.contains('hidden')) { currentFloor = r.fix.floor; selectFloor(r.fix.floor); }

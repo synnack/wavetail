@@ -319,6 +319,7 @@ fn ap_positions(store: &StateStore, at: u64) -> HashMap<String, (String, f64, f6
         let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) else {
             continue;
         };
+        let (x, y) = (x / 1000.0, y / 1000.0);
         let z = floor_z
             .get(floor)
             .copied()
@@ -809,6 +810,21 @@ mod tests {
             antenna_gain_dbi: None, antenna_profile: None,
         });
         crate::rf::save_floorplan(store, &fp).unwrap();
+    }
+
+    #[test]
+    fn fleet_position_fallback_uses_millimetres() {
+        let s = store();
+        s.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"floor": "1", "position": "3000,4000"}),
+            None,
+        );
+        let pos = ap_positions(&s, crate::now_ms());
+        let (floor, x, y, _) = pos.get("ap1").expect("fleet fallback position");
+        assert_eq!(floor, "1");
+        assert!((x - 3.0).abs() < 1e-9, "x={x}");
+        assert!((y - 4.0).abs() < 1e-9, "y={y}");
     }
 
     #[test]

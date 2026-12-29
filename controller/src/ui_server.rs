@@ -680,8 +680,8 @@ mod tests {
         }
         assert!(html.contains("id=\"fp-ap-azimuth\"") && html.contains("id=\"fp-ap-elevation\""), "AP orientation controls missing");
         assert!(html.contains("id=\"fp-ap-elevation\" type=\"number\" step=\"5\" min=\"-90\" max=\"90\" value=\"-90\""), "default AP elevation must be -90");
-        assert!(html.contains("length m <input id=\"fp-width\""), "X dimension label must be length");
-        assert!(html.contains("width m <input id=\"fp-height\""), "Y dimension label must be width, not height");
+        assert!(html.contains("length mm <input id=\"fp-width\""), "X dimension label must be length");
+        assert!(html.contains("width mm <input id=\"fp-height\""), "Y dimension label must be width, not height");
         assert!(html.contains("id=\"fp-probe-btn\""), "ui.html missing probe control");
         assert!(html.contains("id=\"fp-clear-sim-btn\"") && html.contains("clear-simulation"),
             "ui.html missing clear-simulation control");

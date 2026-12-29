@@ -294,16 +294,16 @@ async fn save_floor(backend: &UiBackend<'_>, fp: &Floorplan) -> Result<(), Strin
 struct FloorplanPatch {
     name: Option<String>,
     site: Option<String>,
-    width_m: Option<f64>,
-    height_m: Option<f64>,
-    scale_m_per_unit: Option<f64>,
+    width_mm: Option<f64>,
+    height_mm: Option<f64>,
+    scale_mm_per_unit: Option<f64>,
     scale_source: Option<String>,
     scale_confidence: Option<f64>,
     image_svg: Option<String>,
     default_wall_profile: Option<String>,
     default_wall_attenuation_db: Option<f64>,
     floor_attenuation_db: Option<f64>,
-    z_m: Option<f64>,
+    z_mm: Option<f64>,
     holes: Option<Vec<rf::FloorHole>>,
     walls: Option<Vec<Wall>>,
     ap_placements: Option<Vec<ApPlacement>>,
@@ -325,11 +325,11 @@ struct FloorplanImport {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    scale_m_per_unit: Option<f64>,
+    scale_mm_per_unit: Option<f64>,
     #[serde(default)]
-    width_m: Option<f64>,
+    width_mm: Option<f64>,
     #[serde(default)]
-    height_m: Option<f64>,
+    height_mm: Option<f64>,
     #[serde(default)]
     default_wall_profile: Option<String>,
     #[serde(default)]
@@ -337,7 +337,7 @@ struct FloorplanImport {
     #[serde(default)]
     floor_attenuation_db: Option<f64>,
     #[serde(default)]
-    z_m: Option<f64>,
+    z_mm: Option<f64>,
     /// For JSON imports, walls may be supplied directly instead of `data`.
     #[serde(default)]
     walls: Option<Vec<Wall>>,
@@ -352,8 +352,11 @@ async fn sync_ap_placement_to_config(
     let base = format!("ap.{ap}");
     if let Some(p) = placement {
         backend.set_path(&format!("{base}.floor"), floor.unwrap_or("")).await?;
-        backend.set_path(&format!("{base}.position"), &format!("{:.3},{:.3}", p.x, p.y)).await?;
-        backend.set_path(&format!("{base}.height"), &p.height_m.to_string()).await?;
+        backend.set_path(
+            &format!("{base}.position"),
+            &format!("{:.0},{:.0}", p.x * 1000.0, p.y * 1000.0),
+        ).await?;
+        backend.set_path(&format!("{base}.height"), &format!("{:.0}", p.height_m * 1000.0)).await?;
         if let Some(az) = p.azimuth_deg.or(p.facing_deg) {
             backend.set_path(&format!("{base}.azimuth"), &az.to_string()).await?;
         }
@@ -382,16 +385,16 @@ async fn sync_ap_placement_to_config(
 fn apply_patch(fp: &mut Floorplan, patch: FloorplanPatch) -> Result<(), String> {
     if let Some(v) = patch.name { fp.name = v; }
     if let Some(v) = patch.site { fp.site = v; }
-    if let Some(v) = patch.width_m { fp.width_m = v; }
-    if let Some(v) = patch.height_m { fp.height_m = v; }
-    if let Some(v) = patch.scale_m_per_unit { fp.scale_m_per_unit = v; }
+    if let Some(v) = patch.width_mm { fp.width_m = v / 1000.0; }
+    if let Some(v) = patch.height_mm { fp.height_m = v / 1000.0; }
+    if let Some(v) = patch.scale_mm_per_unit { fp.scale_m_per_unit = v / 1000.0; }
     if let Some(v) = patch.scale_source { fp.scale_source = v; }
     if let Some(v) = patch.scale_confidence { fp.scale_confidence = v; }
     if let Some(v) = patch.image_svg { fp.image_svg = Some(floorplan_import::sanitize_svg(&v)?); }
     if let Some(v) = patch.default_wall_profile { fp.default_wall_profile = Some(v); }
     if let Some(v) = patch.default_wall_attenuation_db { fp.default_wall_attenuation_db = v; }
     if let Some(v) = patch.floor_attenuation_db { fp.floor_attenuation_db = v; }
-    if let Some(v) = patch.z_m { fp.z_m = Some(v); }
+    if let Some(v) = patch.z_mm { fp.z_m = Some(v / 1000.0); }
     if let Some(v) = patch.holes { fp.holes = v; }
     if let Some(v) = patch.walls { fp.walls = v; }
     if let Some(v) = patch.ap_placements { fp.ap_placements = v; }
@@ -487,13 +490,13 @@ pub(crate) fn ap_placements_with_fallback(
         let parts: Vec<&str> = pos.split(|c: char| c == ',' || c == ' ').filter(|s| !s.is_empty()).collect();
         let (x, y) = if parts.len() >= 2 {
             match (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                (Ok(x), Ok(y)) => (x, y),
+                (Ok(x), Ok(y)) => (x / 1000.0, y / 1000.0),
                 _ => continue,
             }
         } else { continue };
         placements.insert(name.clone(), (floor, ApPlacement {
             ap: name.clone(), x, y,
-            height_m: fv.get("height").and_then(|v| v.as_f64()).unwrap_or(3.0),
+            height_m: fv.get("height").and_then(|v| v.as_f64()).unwrap_or(3000.0) / 1000.0,
             facing_deg: fv.get("facing").and_then(|v| v.as_f64()),
             azimuth_deg: fv.get("azimuth").and_then(|v| v.as_f64()).or_else(|| fv.get("facing").and_then(|v| v.as_f64())),
             elevation_deg: fv.get("elevation").and_then(|v| v.as_f64()),
@@ -1054,13 +1057,15 @@ async fn route_ui_mode(
         ("POST", ["floorplans", floor, "scale"]) => {
             if !valid_name(floor) { return err_resp("400 Bad Request", "invalid floor"); }
             #[derive(Deserialize)]
-            struct ScaleReq { p1: rf::Point2, p2: rf::Point2, known_m: f64 }
+            struct ScalePoint { x: f64, y: f64 }
+            #[derive(Deserialize)]
+            struct ScaleReq { p1: ScalePoint, p2: ScalePoint, known_mm: f64 }
             let req: ScaleReq = match parse_json(body) { Ok(r) => r, Err(e) => return err_resp("400 Bad Request", e) };
             let dist = ((req.p2.x - req.p1.x).powi(2) + (req.p2.y - req.p1.y).powi(2)).sqrt();
-            if !(dist > 1e-6 && req.known_m.is_finite() && req.known_m > 0.0) {
-                return err_resp("400 Bad Request", "two distinct points and known_m required");
+            if !(dist > 1e-6 && req.known_mm.is_finite() && req.known_mm > 0.0) {
+                return err_resp("400 Bad Request", "two distinct points and known_mm required");
             }
-            let factor = req.known_m / dist;
+            let factor = req.known_mm / dist;
             if !(0.05..=20.0).contains(&factor) {
                 return err_resp("400 Bad Request", "scale correction factor out of range");
             }
@@ -1104,21 +1109,21 @@ async fn route_ui_mode(
             let mut fp = match find_floor_backend(backend, floor).await {
                 Ok(existing) => existing,
                 Err(_) => {
-                    let Some(w) = patch.width_m else { return err_resp("400 Bad Request", "width_m required for new floorplan"); };
-                    let Some(h) = patch.height_m else { return err_resp("400 Bad Request", "height_m required for new floorplan"); };
+                    let Some(w) = patch.width_mm else { return err_resp("400 Bad Request", "width_mm required for new floorplan"); };
+                    let Some(h) = patch.height_mm else { return err_resp("400 Bad Request", "height_mm required for new floorplan"); };
                     Floorplan {
                         floor: floor.to_string(),
                         site: patch.site.clone().unwrap_or_else(|| "".into()), holes: vec![],
                         name: patch.name.clone().unwrap_or_else(|| floor.to_string()),
-                        width_m: w, height_m: h, image_svg: None,
-                        scale_m_per_unit: patch.scale_m_per_unit.unwrap_or(1.0),
+                        width_m: w / 1000.0, height_m: h / 1000.0, image_svg: None,
+                        scale_m_per_unit: patch.scale_mm_per_unit.unwrap_or(1000.0) / 1000.0,
                         scale_source: patch.scale_source.clone().unwrap_or_else(|| "explicit".into()),
                         scale_confidence: patch.scale_confidence.unwrap_or(1.0),
                         walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
                         default_wall_profile: patch.default_wall_profile.clone(),
                         default_wall_attenuation_db: patch.default_wall_attenuation_db.unwrap_or(6.0),
                         floor_attenuation_db: patch.floor_attenuation_db.unwrap_or(12.0),
-                        z_m: patch.z_m,
+                        z_m: patch.z_mm.map(|v| v / 1000.0),
                     }
                 }
             };
@@ -1144,7 +1149,7 @@ async fn route_ui_mode(
                     if !opts.is_object() { *opts = serde_json::json!({}); }
                     if let Some(map) = opts.as_object_mut() {
                         map.insert("floor_id".into(), serde_json::json!(floor));
-                        if let Some(z) = req.z_m { map.insert("elevation_m".into(), serde_json::json!(z)); }
+                        if let Some(z) = req.z_mm { map.insert("elevation_m".into(), serde_json::json!(z / 1000.0)); }
                         if let Some(name) = req.name.clone() { map.insert("name".into(), serde_json::json!(name)); }
                     }
                 }
@@ -1157,7 +1162,12 @@ async fn route_ui_mode(
             if format == "svg" {
                 let data = req.data.as_deref().unwrap_or("");
                 if data.len() > 3_000_000 { return err_resp("400 Bad Request", "SVG too large"); }
-                let tr = match rf::trace_svg(data, req.scale_m_per_unit, req.width_m, req.height_m) {
+                let tr = match rf::trace_svg(
+                    data,
+                    req.scale_mm_per_unit.map(|v| v / 1000.0),
+                    req.width_mm.map(|v| v / 1000.0),
+                    req.height_mm.map(|v| v / 1000.0),
+                ) {
                     Ok(t) => t, Err(e) => return err_resp("400 Bad Request", e),
                 };
                 let scale_source = tr.scale_source.clone();
@@ -1180,7 +1190,7 @@ async fn route_ui_mode(
                     default_wall_profile: req.default_wall_profile.clone().or_else(|| fp.as_ref().and_then(|f| f.default_wall_profile.clone())),
                     default_wall_attenuation_db: req.default_wall_attenuation_db.unwrap_or_else(|| fp.as_ref().map(|f| f.default_wall_attenuation_db).unwrap_or(6.0)),
                     floor_attenuation_db: req.floor_attenuation_db.unwrap_or_else(|| fp.as_ref().map(|f| f.floor_attenuation_db).unwrap_or(12.0)),
-                    z_m: req.z_m.or_else(|| fp.as_ref().and_then(|f| f.z_m)),
+                    z_m: req.z_mm.map(|v| v / 1000.0).or_else(|| fp.as_ref().and_then(|f| f.z_m)),
                 };
                 if let Some(existing) = fp.as_ref() {
                     new_fp.ap_placements = existing.ap_placements.clone();
@@ -1204,8 +1214,10 @@ async fn route_ui_mode(
             } else if let Some(walls) = req.walls {
                 let mut p = fp.unwrap_or(Floorplan {
                     floor: floor.to_string(), site: String::new(), holes: vec![], name: req.name.clone().unwrap_or_else(|| floor.to_string()),
-                    width_m: req.width_m.unwrap_or(10.0), height_m: req.height_m.unwrap_or(10.0),
-                    image_svg: None, scale_m_per_unit: req.scale_m_per_unit.unwrap_or(1.0),
+                    width_m: req.width_mm.unwrap_or(10_000.0) / 1000.0,
+                    height_m: req.height_mm.unwrap_or(10_000.0) / 1000.0,
+                    image_svg: None,
+                    scale_m_per_unit: req.scale_mm_per_unit.unwrap_or(1000.0) / 1000.0,
                     scale_source: "explicit".into(), scale_confidence: 1.0,
                     walls: Vec::new(), ap_placements: Vec::new(), areas: Vec::new(),
                     default_wall_profile: None, default_wall_attenuation_db: 6.0,
@@ -1226,7 +1238,7 @@ async fn route_ui_mode(
             if let Some(v) = req.default_wall_profile { new_fp.default_wall_profile = Some(v); }
             if let Some(v) = req.default_wall_attenuation_db { new_fp.default_wall_attenuation_db = v; }
             if let Some(v) = req.floor_attenuation_db { new_fp.floor_attenuation_db = v; }
-            if let Some(v) = req.z_m { new_fp.z_m = Some(v); }
+            if let Some(v) = req.z_mm { new_fp.z_m = Some(v / 1000.0); }
             if new_fp.site.is_empty() { new_fp.site = default_site_name(backend).await; }
             if let Err(e) = save_floor(backend, &new_fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(new_fp).unwrap_or_default())
@@ -1257,8 +1269,13 @@ async fn route_ui_mode(
             if let Some(att) = patch.get("attenuation_db") {
                 if att.is_null() { wall.attenuation_db = None; } else if let Some(v) = att.as_f64() { wall.attenuation_db = Some(v); }
             }
-            if let Some(start) = patch.get("start") { if let Ok(v) = serde_json::from_value(start.clone()) { wall.start = v; } }
-            if let Some(end) = patch.get("end") { if let Ok(v) = serde_json::from_value(end.clone()) { wall.end = v; } }
+            let point_mm = |v: &serde_json::Value| -> Option<rf::Point2> {
+                let x = v.get("x")?.as_f64()?;
+                let y = v.get("y")?.as_f64()?;
+                Some(rf::Point2 { x: x / 1000.0, y: y / 1000.0 })
+            };
+            if let Some(start) = patch.get("start").and_then(point_mm) { wall.start = start; }
+            if let Some(end) = patch.get("end").and_then(point_mm) { wall.end = end; }
             if let Err(e) = save_floor(backend, &fp).await { return err_resp("400 Bad Request", e); }
             json_resp("200 OK", &serde_json::to_value(fp).unwrap_or_default())
         }
@@ -1281,8 +1298,8 @@ async fn route_ui_mode(
                 return err_resp("404 Not Found", "AP not placed on this floor");
             };
             let mut placement = src.ap_placements.remove(pos);
-            if let Some(x) = req.x { placement.x = x; }
-            if let Some(y) = req.y { placement.y = y; }
+            if let Some(x) = req.x { placement.x = x / 1000.0; }
+            if let Some(y) = req.y { placement.y = y / 1000.0; }
             if req.to_floor.trim().is_empty() || req.to_floor == "inventory" {
                 if let Err(e) = save_floor(backend, &src).await { return err_resp("400 Bad Request", e); }
                 if let Err(e) = sync_ap_placement_to_config(backend, ap, None, None).await { return err_resp("400 Bad Request", e); }
@@ -1565,7 +1582,7 @@ async fn route_ui_mode(
                         let (Some(x), Some(y)) = (p.get(0).and_then(|v| v.as_f64()), p.get(1).and_then(|v| v.as_f64())) else {
                             return err_resp("400 Bad Request", "each point must be [x,y]");
                         };
-                        pts.push(rf::Point2 { x, y });
+                        pts.push(rf::Point2 { x: x / 1000.0, y: y / 1000.0 });
                     }
                     pts
                 }
@@ -1881,8 +1898,8 @@ ap-groups {
 ap "ap1" {
     ap-group "g"
     floor "1"
-    position "2,5"
-    height 3
+    position "2000,5000"
+    height 3000
     facing 90
 }
 "#;
@@ -2044,7 +2061,7 @@ ap "ap1" {
         // AP poll interval instead of polling forever.
         store.set_local(
             StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
-            serde_json::json!({"floor": "1", "position": "2,5"}),
+            serde_json::json!({"floor": "1", "position": "2000,5000"}),
             None,
         );
         let old_seq = now_ms().saturating_sub(40_000);
@@ -2223,7 +2240,7 @@ ap "ap1" {
         let bg = route_ui(&backend, "GET", "/v1/ui/floorplans/1/background", b"").await;
         let bg_text = String::from_utf8_lossy(&bg);
         assert!(bg_text.contains("200 OK") && bg_text.contains("image/svg+xml"), "{bg_text}");
-        let scale = serde_json::json!({"p1":{"x":0.0,"y":0.0},"p2":{"x":10.0,"y":0.0},"known_m":20.0}).to_string();
+        let scale = serde_json::json!({"p1":{"x":0.0,"y":0.0},"p2":{"x":10000.0,"y":0.0},"known_mm":20000.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/scale", scale.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         let fp = find_floor_backend(&backend, "1").await.unwrap();
@@ -2247,8 +2264,8 @@ ap "ap1" {
         assert_eq!(v["scale_source"], "svg_px_10mm", "{v}");
         let fp = v["floorplan"].clone();
         assert_eq!(fp["floor"], "0");
-        assert!((fp["width_m"].as_f64().unwrap() - 32.0).abs() < 1e-6);
-        assert!((fp["height_m"].as_f64().unwrap() - 22.0).abs() < 1e-6);
+        assert!((fp["width_mm"].as_f64().unwrap() - 32000.0).abs() < 1e-6);
+        assert!((fp["height_mm"].as_f64().unwrap() - 22000.0).abs() < 1e-6);
         assert_eq!(fp["walls"].as_array().unwrap().len(), 71);
         assert!(fp["image_svg"].as_str().unwrap().starts_with("<svg"));
         let bg = route_ui(&backend, "GET", "/v1/ui/floorplans/0/background", b"").await;
@@ -2267,11 +2284,11 @@ ap "ap1" {
             None,
         );
         let backend = UiBackend::Local { store: &store, config: &mgr };
-        let floor = serde_json::json!({"width_m":32.0,"height_m":22.0,"scale_m_per_unit":0.001,"z_m":0.0}).to_string();
+        let floor = serde_json::json!({"width_mm":32000,"height_mm":22000,"scale_mm_per_unit":1.0,"z_mm":0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0", floor.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         // UI omits `ap` in the body; the route fills it from the URL.
-        let body = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.0,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":null,"antenna_gain_dbi":3.0}).to_string();
+        let body = serde_json::json!({"x":3000,"y":4000,"height_mm":3000,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":null,"antenna_gain_dbi":3.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap", body.as_bytes()).await;
         let v = json(&resp);
         assert_eq!(v["placement"]["ap"], "unplaced-ap", "{v}");
@@ -2283,14 +2300,17 @@ ap "ap1" {
         assert!(aps["aps"].as_array().unwrap().iter().any(|a| a["ap"] == "unplaced-ap" && a["floor"] == "0"));
         // Move to another floor, then return to inventory, then place on two
         // floors to ensure the old placement is removed automatically.
-        let floor1 = serde_json::json!({"width_m":32.0,"height_m":22.0,"scale_m_per_unit":0.001,"z_m":3.6}).to_string();
+        let floor1 = serde_json::json!({"width_mm":32000,"height_mm":22000,"scale_mm_per_unit":1.0,"z_mm":3600}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", floor1.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let mv = serde_json::json!({"to_floor":"1"}).to_string();
+        let mv = serde_json::json!({"to_floor":"1","x":6000,"y":7000}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/0/aps/unplaced-ap/move", mv.as_bytes()).await;
         assert_eq!(json(&resp)["moved_to"], "1");
         assert!(find_floor_backend(&backend, "0").await.unwrap().ap_placements.is_empty());
-        assert_eq!(find_floor_backend(&backend, "1").await.unwrap().ap_placements.len(), 1);
+        let moved = find_floor_backend(&backend, "1").await.unwrap();
+        assert_eq!(moved.ap_placements.len(), 1);
+        assert!((moved.ap_placements[0].x - 6.0).abs() < 1e-9);
+        assert!((moved.ap_placements[0].y - 7.0).abs() < 1e-9);
         let resp = route_ui(&backend, "DELETE", "/v1/ui/floorplans/1/aps/unplaced-ap", b"").await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         assert!(find_floor_backend(&backend, "1").await.unwrap().ap_placements.is_empty());
@@ -2309,7 +2329,7 @@ ap "ap1" {
         let (mgr, _dir) = manager("planned");
         let store = mgr.store.clone();
         let backend = UiBackend::Local { store: &store, config: &mgr };
-        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let fp_body = serde_json::json!({"name":"Ground","width_mm":20000,"height_mm":10000,"scale_mm_per_unit":1000.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         // Invalid planned AP is rejected.
@@ -2330,7 +2350,7 @@ ap "ap1" {
         ]}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/planned-aps", pa.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
-        let place = serde_json::json!({"x":5.0,"y":5.0,"height_m":3.0,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":20.0,"antenna_gain_dbi":3.0}).to_string();
+        let place = serde_json::json!({"x":5000,"y":5000,"height_mm":3000,"azimuth_deg":0.0,"elevation_deg":-90.0,"tx_power_dbm":20.0,"antenna_gain_dbi":3.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/planned-01", place.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let resp = route_ui(&backend, "GET", "/v1/ui/rf/aps", b"").await;
@@ -2418,26 +2438,28 @@ ap "ap1" {
         let (mgr, _dir) = manager("area-poly");
         let store = mgr.store.clone();
         let backend = UiBackend::Local { store: &store, config: &mgr };
-        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0}).to_string();
+        let fp_body = serde_json::json!({"name":"Ground","width_mm":20000,"height_mm":10000}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
         // The area must exist in config before a boundary can be drawn.
         let r = route_ui(&backend, "POST", "/v1/ui/areas/lobby", br#"{"description":"front"}"#).await;
         assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
         // Draw a rectangle boundary covering x 0..10, y 0..5.
-        let poly = serde_json::json!({"area":"lobby","points":[[0,0],[10,0],[10,5],[0,5]]}).to_string();
+        let poly = serde_json::json!({"area":"lobby","points":[[0,0],[10000,0],[10000,5000],[0,5000]]}).to_string();
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", poly.as_bytes()).await;
         assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
         let v = json(&r);
         assert_eq!(v["areas"].as_array().unwrap().len(), 1);
         assert_eq!(v["areas"][0]["area"], "lobby");
+        assert_eq!(v["areas"][0]["points"][1]["x"].as_f64(), Some(10000.0));
+        assert_eq!(v["areas"][0]["points"][1]["y"].as_f64(), Some(0.0));
         // Unknown area rejected; malformed points rejected.
-        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"ghost","points":[[0,0],[1,1],[2,2]]}"#).await;
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"ghost","points":[[0,0],[1000,1000],[2000,2000]]}"#).await;
         assert!(String::from_utf8_lossy(&r).contains("400"));
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"lobby","points":[[0,0]]}"#).await;
         assert!(String::from_utf8_lossy(&r).contains("400"), "{}", String::from_utf8_lossy(&r));
         // Place an AP inside the polygon (needs fleet AP; use the manager fleet).
-        let place = serde_json::json!({"x":3.0,"y":2.0,"height_m":3.0}).to_string();
+        let place = serde_json::json!({"x":3000,"y":2000,"height_mm":3000}).to_string();
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", place.as_bytes()).await;
         assert!(String::from_utf8_lossy(&r).contains("200 OK"), "{}", String::from_utf8_lossy(&r));
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas/lobby/assign", b"{}").await;
@@ -2449,7 +2471,7 @@ ap "ap1" {
         let cf = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
         assert_eq!(cf.aps.iter().find(|a| a.name == "ap1").unwrap().area.as_deref(), Some("lobby"));
         // Drawing a second boundary for the same area replaces the first.
-        let poly2 = serde_json::json!({"area":"lobby","points":[[1,1],[9,1],[9,4],[1,4]]}).to_string();
+        let poly2 = serde_json::json!({"area":"lobby","points":[[1000,1000],[9000,1000],[9000,4000],[1000,4000]]}).to_string();
         let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", poly2.as_bytes()).await;
         let v = json(&r);
         assert_eq!(v["areas"].as_array().unwrap().len(), 1, "{v}");
@@ -2461,7 +2483,7 @@ ap "ap1" {
         // Area polygon validation: <3 points never persists.
         let r = route_ui(&backend, "POST", "/v1/ui/areas/yard", b"{}").await;
         assert!(String::from_utf8_lossy(&r).contains("200 OK"));
-        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"yard","points":[[0,0],[1,1]]}"#).await;
+        let r = route_ui(&backend, "POST", "/v1/ui/floorplans/1/areas", br#"{"area":"yard","points":[[0,0],[1000,1000]]}"#).await;
         assert!(String::from_utf8_lossy(&r).contains("400"), "{}", String::from_utf8_lossy(&r));
     }
 
@@ -2470,16 +2492,16 @@ ap "ap1" {
         let (mgr, _dir) = manager("fp-candidate");
         let store = mgr.store.clone();
         let backend = UiBackend::Local { store: &store, config: &mgr };
-        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let fp_body = serde_json::json!({"name":"Ground","width_mm":20000,"height_mm":10000,"scale_mm_per_unit":1000.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         // Adding and dragging a wall stages a candidate floorplan record.
-        let wall = serde_json::json!({"id":"","start":{"x":1.0,"y":1.0},"end":{"x":5.0,"y":1.0},"profile":null,"attenuation_db":null}).to_string();
+        let wall = serde_json::json!({"id":"","start":{"x":1000,"y":1000},"end":{"x":5000,"y":1000},"profile":null,"attenuation_db":null}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/walls", wall.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let fp = find_floor_backend(&backend, "1").await.unwrap();
         let wid = fp.walls[0].id.clone();
-        let drag = serde_json::json!({"start":{"x":2.0,"y":1.5},"end":{"x":6.0,"y":2.0}}).to_string();
+        let drag = serde_json::json!({"start":{"x":2000,"y":1500},"end":{"x":6000,"y":2000}}).to_string();
         let resp = route_ui(&backend, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), drag.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let fp = find_floor_backend(&backend, "1").await.unwrap();
@@ -2512,24 +2534,24 @@ ap "ap1" {
         let (mgr, _dir) = manager("place-sync");
         let store = mgr.store.clone();
         let backend = UiBackend::Local { store: &store, config: &mgr };
-        let fp_body = serde_json::json!({"name":"Ground","width_m":20.0,"height_m":10.0,"scale_m_per_unit":1.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
+        let fp_body = serde_json::json!({"name":"Ground","width_mm":20000,"height_mm":10000,"scale_mm_per_unit":1000.0,"scale_confidence":1.0,"floor_attenuation_db":12.0}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1", fp_body.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
-        let place = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":15.0,"elevation_deg":-85.0,"tx_power_dbm":17.0,"antenna_gain_dbi":4.0,"antenna_profile":"wall-panel"}).to_string();
+        let place = serde_json::json!({"x":3000,"y":4000,"height_mm":3200,"azimuth_deg":15.0,"elevation_deg":-85.0,"tx_power_dbm":17.0,"antenna_gain_dbi":4.0,"antenna_profile":"wall-panel"}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", place.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let cand = mgr.candidate_text().unwrap();
         let cf = crate::fleet::parse_kdl(&cand).unwrap();
         let ap = cf.aps.iter().find(|a| a.name == "ap1").unwrap();
         assert_eq!(ap.floor.as_deref(), Some("1"));
-        assert_eq!(ap.position.as_deref(), Some("3.000,4.000"));
+        assert_eq!(ap.position.as_deref(), Some("3000,4000"));
         assert_eq!(ap.azimuth, Some(15.0));
         assert_eq!(ap.elevation, Some(-85.0));
         assert_eq!(ap.tx_power_dbm, Some(17.0));
         assert_eq!(ap.antenna_gain_dbi, Some(4.0));
         assert_eq!(ap.antenna_profile.as_deref(), Some("wall-panel"));
         // Updating an existing placement's antenna profile must sync to config.
-        let update = serde_json::json!({"x":3.0,"y":4.0,"height_m":3.2,"azimuth_deg":30.0,"elevation_deg":0.0,"tx_power_dbm":17.0,"antenna_gain_dbi":8.0,"antenna_profile":"directional"}).to_string();
+        let update = serde_json::json!({"x":3000,"y":4000,"height_mm":3200,"azimuth_deg":30.0,"elevation_deg":0.0,"tx_power_dbm":17.0,"antenna_gain_dbi":8.0,"antenna_profile":"directional"}).to_string();
         let resp = route_ui(&backend, "POST", "/v1/ui/floorplans/1/aps/ap1", update.as_bytes()).await;
         assert!(String::from_utf8_lossy(&resp).contains("200 OK"), "{}", String::from_utf8_lossy(&resp));
         let cf = crate::fleet::parse_kdl(&mgr.candidate_text().unwrap()).unwrap();
@@ -2570,7 +2592,7 @@ ap "ap1" {
         let upd = serde_json::json!({"profile":"concrete"}).to_string();
         let resp = route_ui(&UiBackend::Local { store: &store, config: &mgr }, "POST", &format!("/v1/ui/floorplans/1/walls/{wid}"), upd.as_bytes()).await;
         assert_eq!(json(&resp)["walls"][0]["profile"], "concrete");
-        // Place AP from fleet fallback already at 2,5; ensure gather sees it.
+        // Place AP from fleet fallback already at 2000,5000 mm; ensure gather sees it.
         store.set_local(
             StateKey::UserField { client: "ap:unplaced-ap".into(), field: "fleet".into() },
             serde_json::json!({"model": "test"}),

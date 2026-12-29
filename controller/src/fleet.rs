@@ -2603,7 +2603,10 @@ pub fn render_kdl(fleet: &FleetConfig) -> Result<String, String> {
         push_stmt_opt_str(&mut ac, "area", &ap.area);
         push_stmt_opt_str(&mut ac, "floor", &ap.floor);
         push_stmt_opt_str(&mut ac, "position", &ap.position);
-        if let Some(v) = ap.height { push_stmt(&mut ac, "height", KdlValue::Float(v)); }
+        if let Some(v) = ap.height {
+            let value = if v.fract() == 0.0 { KdlValue::Integer(v as i128) } else { KdlValue::Float(v) };
+            push_stmt(&mut ac, "height", value);
+        }
         if let Some(v) = ap.facing { push_stmt(&mut ac, "facing", KdlValue::Float(v)); }
         if let Some(v) = ap.azimuth { push_stmt(&mut ac, "azimuth", KdlValue::Float(v)); }
         if let Some(v) = ap.elevation { push_stmt(&mut ac, "elevation", KdlValue::Float(v)); }
@@ -3927,19 +3930,19 @@ ap-groups {
 ap "a1" {
     ap-group "g"
     floor "1"
-    position "2.5,4.5"
-    height 3.2
+    position "2500,4500"
+    height 3200
     facing 135
 }
 "#;
         let fleet = parse_kdl(kdl).unwrap();
         crate::config::validate_fleet(&fleet).unwrap();
         let ap = fleet.aps.iter().find(|a| a.name == "a1").unwrap();
-        assert_eq!(ap.height, Some(3.2));
+        assert_eq!(ap.height, Some(3200.0));
         assert_eq!(ap.facing, Some(135.0));
         let discovered = vec![("phy0".into(), "2g".into(), "".into()), ("phy1".into(), "5g".into(), "".into())];
         let resolved = resolve_ap(&fleet, ap, &discovered).unwrap();
-        assert_eq!(resolved.height, Some(3.2));
+        assert_eq!(resolved.height, Some(3200.0));
         assert_eq!(resolved.facing, Some(135.0));
         let b = resolved.bindings.iter().find(|b| b.iface == "default_radio1").unwrap();
         assert_eq!(b.htmode.as_deref(), Some("HE80"));
@@ -3952,7 +3955,12 @@ ap "a1" {
         let rendered = render_kdl(&fleet).unwrap();
         assert!(rendered.contains("channel-width 80"), "{rendered}");
         assert!(rendered.contains("airtime-fairness enable"), "{rendered}");
-        assert!(rendered.contains("height 3.2"), "{rendered}");
+        assert!(rendered.contains("height 3200\n"), "{rendered}");
+        // Height is millimetres; the old metre range would reject a normal
+        // ceiling mount height, and an out-of-range value is rejected.
+        let too_tall = kdl.replace("height 3200", "height 200001");
+        let tall_fleet = parse_kdl(&too_tall).unwrap();
+        assert!(crate::config::validate_fleet(&tall_fleet).unwrap_err().contains("height out of range"));
         let store = Arc::new(StateStore::new("test"));
         seed_ap_info(&store);
         // ap_info names test-ap; just check direct apply on a1 by injecting ap_info
@@ -3971,7 +3979,7 @@ ap "a1" {
         assert_eq!(p5["beacon_interval"], 100);
         assert_eq!(p5["dtim_period"], "3");
         let fl = store.get(&StateKey::UserField { client: "ap:a1".into(), field: "fleet".into() }, now).unwrap();
-        assert_eq!(fl["height"], 3.2);
+        assert_eq!(fl["height"], 3200.0);
         assert_eq!(fl["facing"], 135.0);
         // validation rejects 802.11b rates and bad widths
         let bad_rate = kdl.replace("min-rate 12", "min-rate 1");

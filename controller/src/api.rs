@@ -5474,7 +5474,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
             serde_json::json!({
                 "area": "lobby",
-                "floor": "1", "position": "2,5", "height": 3.0,
+                "floor": "1", "position": "2000,5000", "height": 3000.0,
                 "mdns_whitelist_active": true,
                 "mdns_devices": [
                     {"mac": "aa:bb:cc:dd:ee:01", "services": ["_ipp._tcp"], "vlans": [5]}
@@ -5486,7 +5486,7 @@ ap "a1" {
             StateKey::UserField { client: "ap:ap2".into(), field: "fleet".into() },
             serde_json::json!({
                 "area": "warehouse",
-                "floor": "2", "position": "8,9", "height": 4.0,
+                "floor": "2", "position": "8000,9000", "height": 4000.0,
                 "mdns_whitelist_active": true,
                 "mdns_devices": [
                     {"mac": "aa:bb:cc:dd:ee:02", "services": ["_http._tcp"], "vlans": [6]}

@@ -10,9 +10,20 @@
 
 use crate::{StateKey, StateStore};
 use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
+
+const MM_PER_M: f64 = 1000.0;
+
+fn m_to_mm(value: f64) -> i64 {
+    (value * MM_PER_M).round() as i64
+}
+
+fn mm_to_m(value: f64) -> f64 {
+    value / MM_PER_M
+}
 
 const C0: f64 = 299_792_458.0;
 const EPS0: f64 = 8.854_187_8128e-12;
@@ -409,18 +420,76 @@ pub fn band_frequency_mhz(band: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Point2 { pub x: f64, pub y: f64 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+struct MmPoint { x: f64, y: f64 }
+
+impl From<MmPoint> for Point2 {
+    fn from(p: MmPoint) -> Self {
+        Self { x: mm_to_m(p.x), y: mm_to_m(p.y) }
+    }
+}
+
+impl From<Point2> for MmPoint {
+    fn from(p: Point2) -> Self {
+        Self { x: m_to_mm(p.x) as f64, y: m_to_mm(p.y) as f64 }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Wall {
     pub id: String,
     pub start: Point2,
     pub end: Point2,
     /// Per-wall profile override (overrides floor default).
-    #[serde(default)]
     pub profile: Option<String>,
     /// Explicit attenuation override (dB) at all frequencies; profile wins
     /// only when this is None.
-    #[serde(default)]
     pub attenuation_db: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct WallSer<'a> {
+    id: &'a str,
+    start: MmPoint,
+    end: MmPoint,
+    profile: &'a Option<String>,
+    attenuation_db: Option<f64>,
+}
+
+impl Serialize for Wall {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        WallSer {
+            id: &self.id,
+            start: self.start.into(),
+            end: self.end.into(),
+            profile: &self.profile,
+            attenuation_db: self.attenuation_db,
+        }.serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+struct WallWire {
+    id: String,
+    start: MmPoint,
+    end: MmPoint,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    attenuation_db: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for Wall {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = WallWire::deserialize(d)?;
+        Ok(Self {
+            id: w.id,
+            start: w.start.into(),
+            end: w.end.into(),
+            profile: w.profile,
+            attenuation_db: w.attenuation_db,
+        })
+    }
 }
 
 /// Built-in antenna models. Directional profiles apply a beam pattern around
@@ -506,46 +575,147 @@ impl AntennaProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ApPlacement {
-    #[serde(default)]
     pub ap: String,
     pub x: f64,
     pub y: f64,
     pub height_m: f64,
     /// Legacy horizontal azimuth field kept for existing state/config records.
-    #[serde(default)]
     pub facing_deg: Option<f64>,
     /// Antenna azimuth: 0 = north (-y), clockwise positive.
-    #[serde(default)]
     pub azimuth_deg: Option<f64>,
     /// Antenna elevation: -90 = straight down (ceiling omni default), 0 = horizon, +90 = up.
-    #[serde(default)]
     pub elevation_deg: Option<f64>,
-    #[serde(default)]
     pub tx_power_dbm: Option<f64>,
-    #[serde(default)]
     pub antenna_gain_dbi: Option<f64>,
     /// Built-in antenna profile (ceiling-omni, omni, wall-panel, directional).
-    #[serde(default)]
     pub antenna_profile: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FloorHole {
+#[derive(Serialize)]
+struct ApPlacementSer<'a> {
+    ap: &'a str,
+    x: i64,
+    y: i64,
+    height_mm: i64,
+    facing_deg: Option<f64>,
+    azimuth_deg: Option<f64>,
+    elevation_deg: Option<f64>,
+    tx_power_dbm: Option<f64>,
+    antenna_gain_dbi: Option<f64>,
+    antenna_profile: &'a Option<String>,
+}
+
+impl Serialize for ApPlacement {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ApPlacementSer {
+            ap: &self.ap,
+            x: m_to_mm(self.x),
+            y: m_to_mm(self.y),
+            height_mm: m_to_mm(self.height_m),
+            facing_deg: self.facing_deg,
+            azimuth_deg: self.azimuth_deg,
+            elevation_deg: self.elevation_deg,
+            tx_power_dbm: self.tx_power_dbm,
+            antenna_gain_dbi: self.antenna_gain_dbi,
+            antenna_profile: &self.antenna_profile,
+        }.serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+struct ApPlacementWire {
     #[serde(default)]
+    ap: String,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    height_mm: Option<f64>,
+    #[serde(default)]
+    height_m: Option<f64>,
+    #[serde(default)]
+    facing_deg: Option<f64>,
+    #[serde(default)]
+    azimuth_deg: Option<f64>,
+    #[serde(default)]
+    elevation_deg: Option<f64>,
+    #[serde(default)]
+    tx_power_dbm: Option<f64>,
+    #[serde(default)]
+    antenna_gain_dbi: Option<f64>,
+    #[serde(default)]
+    antenna_profile: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ApPlacement {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = ApPlacementWire::deserialize(d)?;
+        let height_m = p.height_mm.map(mm_to_m).or(p.height_m).unwrap_or(3.0);
+        Ok(Self {
+            ap: p.ap,
+            x: mm_to_m(p.x),
+            y: mm_to_m(p.y),
+            height_m,
+            facing_deg: p.facing_deg,
+            azimuth_deg: p.azimuth_deg,
+            elevation_deg: p.elevation_deg,
+            tx_power_dbm: p.tx_power_dbm,
+            antenna_gain_dbi: p.antenna_gain_dbi,
+            antenna_profile: p.antenna_profile,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FloorHole {
     pub points: Vec<Point2>,
+}
+
+impl Serialize for FloorHole {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct W { points: Vec<MmPoint> }
+        let w = W { points: self.points.iter().map(|p| (*p).into()).collect() };
+        w.serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+struct PointsWire { #[serde(default)] points: Vec<MmPoint> }
+
+impl<'de> Deserialize<'de> for FloorHole {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = PointsWire::deserialize(d)?;
+        Ok(Self { points: w.points.into_iter().map(Point2::from).collect() })
+    }
 }
 
 /// Named coverage-area boundary drawn on one floorplan. Geometry only: the
 /// authoritative area assignment lives in fleet config (`ap.<name>.area`);
 /// polygons exist so the UI can derive which APs a region covers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AreaPolygon {
-    #[serde(default)]
     pub area: String,
-    #[serde(default)]
     pub points: Vec<Point2>,
+}
+
+impl Serialize for AreaPolygon {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct W<'a> { area: &'a str, points: Vec<MmPoint> }
+        W { area: &self.area, points: self.points.iter().map(|p| (*p).into()).collect() }.serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+struct AreaWire { #[serde(default)] area: String, #[serde(default)] points: Vec<MmPoint> }
+
+impl<'de> Deserialize<'de> for AreaPolygon {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = AreaWire::deserialize(d)?;
+        Ok(Self { area: w.area, points: w.points.into_iter().map(Point2::from).collect() })
+    }
 }
 
 impl AreaPolygon {
@@ -572,41 +742,265 @@ impl AreaPolygon {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Floorplan {
     pub floor: String,
-    #[serde(default)]
     pub site: String,
     /// Vertical openings through this floor slab (atrium/stairwell/lift shaft).
-    #[serde(default)]
     pub holes: Vec<FloorHole>,
-    #[serde(default)]
     pub name: String,
     pub width_m: f64,
     pub height_m: f64,
-    #[serde(default)]
     pub image_svg: Option<String>,
-    #[serde(default)]
     pub scale_m_per_unit: f64,
-    #[serde(default)]
     pub scale_source: String,
-    #[serde(default)]
     pub scale_confidence: f64,
-    #[serde(default)]
     pub walls: Vec<Wall>,
-    #[serde(default)]
     pub ap_placements: Vec<ApPlacement>,
     /// Coverage-area polygons drawn on this floor (see [`AreaPolygon`]).
-    #[serde(default)]
     pub areas: Vec<AreaPolygon>,
-    #[serde(default)]
     pub default_wall_profile: Option<String>,
-    #[serde(default)]
     pub default_wall_attenuation_db: f64,
-    #[serde(default)]
     pub floor_attenuation_db: f64,
-    #[serde(default)]
     pub z_m: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct FloorplanSer<'a> {
+    floor: &'a str,
+    site: &'a str,
+    holes: &'a [FloorHole],
+    name: &'a str,
+    width_mm: i64,
+    height_mm: i64,
+    image_svg: &'a Option<String>,
+    scale_mm_per_unit: f64,
+    scale_source: &'a str,
+    scale_confidence: f64,
+    walls: &'a [Wall],
+    ap_placements: &'a [ApPlacement],
+    areas: &'a [AreaPolygon],
+    default_wall_profile: &'a Option<String>,
+    default_wall_attenuation_db: f64,
+    floor_attenuation_db: f64,
+    z_mm: Option<i64>,
+}
+
+impl Serialize for Floorplan {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        FloorplanSer {
+            floor: &self.floor,
+            site: &self.site,
+            holes: &self.holes,
+            name: &self.name,
+            width_mm: m_to_mm(self.width_m),
+            height_mm: m_to_mm(self.height_m),
+            image_svg: &self.image_svg,
+            scale_mm_per_unit: self.scale_m_per_unit * MM_PER_M,
+            scale_source: &self.scale_source,
+            scale_confidence: self.scale_confidence,
+            walls: &self.walls,
+            ap_placements: &self.ap_placements,
+            areas: &self.areas,
+            default_wall_profile: &self.default_wall_profile,
+            default_wall_attenuation_db: self.default_wall_attenuation_db,
+            floor_attenuation_db: self.floor_attenuation_db,
+            z_mm: self.z_m.map(m_to_mm),
+        }.serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+struct FloorplanMm {
+    floor: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    holes: Vec<FloorHole>,
+    #[serde(default)]
+    name: String,
+    width_mm: f64,
+    height_mm: f64,
+    #[serde(default)]
+    image_svg: Option<String>,
+    #[serde(default)]
+    scale_mm_per_unit: f64,
+    #[serde(default)]
+    scale_source: String,
+    #[serde(default)]
+    scale_confidence: f64,
+    #[serde(default)]
+    walls: Vec<Wall>,
+    #[serde(default)]
+    ap_placements: Vec<ApPlacement>,
+    #[serde(default)]
+    areas: Vec<AreaPolygon>,
+    #[serde(default)]
+    default_wall_profile: Option<String>,
+    #[serde(default)]
+    default_wall_attenuation_db: f64,
+    #[serde(default)]
+    floor_attenuation_db: f64,
+    #[serde(default)]
+    z_mm: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPoint2 { x: f64, y: f64 }
+
+impl From<LegacyPoint2> for Point2 {
+    fn from(p: LegacyPoint2) -> Self { Self { x: p.x, y: p.y } }
+}
+
+#[derive(Deserialize)]
+struct LegacyWall {
+    id: String,
+    start: LegacyPoint2,
+    end: LegacyPoint2,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    attenuation_db: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct LegacyFloorHole {
+    #[serde(default)]
+    points: Vec<LegacyPoint2>,
+}
+
+#[derive(Deserialize)]
+struct LegacyAreaPolygon {
+    #[serde(default)]
+    area: String,
+    #[serde(default)]
+    points: Vec<LegacyPoint2>,
+}
+
+#[derive(Deserialize)]
+struct LegacyApPlacement {
+    #[serde(default)]
+    ap: String,
+    x: f64,
+    y: f64,
+    height_m: f64,
+    #[serde(default)]
+    facing_deg: Option<f64>,
+    #[serde(default)]
+    azimuth_deg: Option<f64>,
+    #[serde(default)]
+    elevation_deg: Option<f64>,
+    #[serde(default)]
+    tx_power_dbm: Option<f64>,
+    #[serde(default)]
+    antenna_gain_dbi: Option<f64>,
+    #[serde(default)]
+    antenna_profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyFloorplan {
+    floor: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    holes: Vec<LegacyFloorHole>,
+    #[serde(default)]
+    name: String,
+    width_m: f64,
+    height_m: f64,
+    #[serde(default)]
+    image_svg: Option<String>,
+    #[serde(default)]
+    scale_m_per_unit: f64,
+    #[serde(default)]
+    scale_source: String,
+    #[serde(default)]
+    scale_confidence: f64,
+    #[serde(default)]
+    walls: Vec<LegacyWall>,
+    #[serde(default)]
+    ap_placements: Vec<LegacyApPlacement>,
+    #[serde(default)]
+    areas: Vec<LegacyAreaPolygon>,
+    #[serde(default)]
+    default_wall_profile: Option<String>,
+    #[serde(default)]
+    default_wall_attenuation_db: f64,
+    #[serde(default)]
+    floor_attenuation_db: f64,
+    #[serde(default)]
+    z_m: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for Floorplan {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        if value.get("width_mm").is_some() {
+            let f: FloorplanMm = serde_json::from_value(value).map_err(D::Error::custom)?;
+            return Ok(Floorplan {
+                floor: f.floor,
+                site: f.site,
+                holes: f.holes,
+                name: f.name,
+                width_m: mm_to_m(f.width_mm),
+                height_m: mm_to_m(f.height_mm),
+                image_svg: f.image_svg,
+                scale_m_per_unit: f.scale_mm_per_unit / MM_PER_M,
+                scale_source: f.scale_source,
+                scale_confidence: f.scale_confidence,
+                walls: f.walls,
+                ap_placements: f.ap_placements,
+                areas: f.areas,
+                default_wall_profile: f.default_wall_profile,
+                default_wall_attenuation_db: f.default_wall_attenuation_db,
+                floor_attenuation_db: f.floor_attenuation_db,
+                z_m: f.z_mm.map(mm_to_m),
+            });
+        }
+        let f: LegacyFloorplan = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(Floorplan {
+            floor: f.floor,
+            site: f.site,
+            holes: f.holes.into_iter().map(|h| FloorHole {
+                points: h.points.into_iter().map(Point2::from).collect(),
+            }).collect(),
+            name: f.name,
+            width_m: f.width_m,
+            height_m: f.height_m,
+            image_svg: f.image_svg,
+            scale_m_per_unit: f.scale_m_per_unit,
+            scale_source: f.scale_source,
+            scale_confidence: f.scale_confidence,
+            walls: f.walls.into_iter().map(|w| Wall {
+                id: w.id,
+                start: w.start.into(),
+                end: w.end.into(),
+                profile: w.profile,
+                attenuation_db: w.attenuation_db,
+            }).collect(),
+            ap_placements: f.ap_placements.into_iter().map(|p| ApPlacement {
+                ap: p.ap,
+                x: p.x,
+                y: p.y,
+                height_m: p.height_m,
+                facing_deg: p.facing_deg,
+                azimuth_deg: p.azimuth_deg,
+                elevation_deg: p.elevation_deg,
+                tx_power_dbm: p.tx_power_dbm,
+                antenna_gain_dbi: p.antenna_gain_dbi,
+                antenna_profile: p.antenna_profile,
+            }).collect(),
+            areas: f.areas.into_iter().map(|a| AreaPolygon {
+                area: a.area,
+                points: a.points.into_iter().map(Point2::from).collect(),
+            }).collect(),
+            default_wall_profile: f.default_wall_profile,
+            default_wall_attenuation_db: f.default_wall_attenuation_db,
+            floor_attenuation_db: f.floor_attenuation_db,
+            z_m: f.z_m,
+        })
+    }
 }
 
 impl Floorplan {
@@ -3734,6 +4128,56 @@ mod tests {
             assert_eq!(sim.method, "fdtd_2d");
             assert!(sim.points.iter().all(|p| p.signal_dbm.map(|s| s.is_finite()).unwrap_or(true)), "profile {pname} produced non-finite field");
         }
+    }
+
+    #[test]
+    fn floorplan_json_serializes_millimetres_and_reads_legacy_metres() {
+        let fp = Floorplan {
+            floor: "1".into(), site: "s".into(),
+            holes: vec![FloorHole { points: vec![Point2 { x: 1.25, y: 2.5 }, Point2 { x: 2.5, y: 2.5 }, Point2 { x: 2.5, y: 3.75 }] }],
+            name: "Ground".into(), width_m: 12.5, height_m: 8.0, image_svg: None,
+            scale_m_per_unit: 0.002, scale_source: "explicit".into(), scale_confidence: 1.0,
+            walls: vec![Wall { id: "w1".into(), start: Point2 { x: 1.25, y: 2.5 }, end: Point2 { x: 3.75, y: 2.5 }, profile: None, attenuation_db: None }],
+            ap_placements: vec![ApPlacement { ap: "a1".into(), x: 1.25, y: 2.5, height_m: 3.2, facing_deg: None, azimuth_deg: None, elevation_deg: None, tx_power_dbm: None, antenna_gain_dbi: None, antenna_profile: None }],
+            areas: vec![AreaPolygon { area: "lobby".into(), points: vec![Point2 { x: 1.25, y: 2.5 }, Point2 { x: 2.5, y: 2.5 }, Point2 { x: 2.5, y: 3.75 }] }],
+            default_wall_profile: None, default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0, z_m: Some(3.6),
+        };
+        let v = serde_json::to_value(&fp).unwrap();
+        assert_eq!(v["width_mm"], 12500);
+        assert_eq!(v["height_mm"], 8000);
+        assert_eq!(v["scale_mm_per_unit"], 2.0);
+        assert_eq!(v["z_mm"], 3600);
+        assert_eq!(v["walls"][0]["start"]["x"], 1250.0);
+        assert_eq!(v["walls"][0]["start"]["y"], 2500.0);
+        assert_eq!(v["ap_placements"][0]["x"], 1250.0);
+        assert_eq!(v["ap_placements"][0]["height_mm"], 3200);
+        assert_eq!(v["areas"][0]["points"][2]["y"], 3750.0);
+        assert_eq!(v["holes"][0]["points"][0]["x"], 1250.0);
+        let roundtrip: Floorplan = serde_json::from_value(v).unwrap();
+        assert!((roundtrip.width_m - 12.5).abs() < 1e-9);
+        assert!((roundtrip.height_m - 8.0).abs() < 1e-9);
+        assert!((roundtrip.scale_m_per_unit - 0.002).abs() < 1e-12);
+        assert_eq!(roundtrip.z_m, Some(3.6));
+        assert!((roundtrip.walls[0].end.x - 3.75).abs() < 1e-9);
+        assert!((roundtrip.ap_placements[0].height_m - 3.2).abs() < 1e-9);
+        assert!((roundtrip.areas[0].points[0].y - 2.5).abs() < 1e-9);
+
+        let legacy = serde_json::json!({
+            "floor": "1", "name": "Old", "width_m": 12.5, "height_m": 8.0,
+            "scale_m_per_unit": 0.002, "scale_source": "explicit", "scale_confidence": 1.0,
+            "z_m": 3.6,
+            "walls": [{"id": "w1", "start": {"x": 1.25, "y": 2.5}, "end": {"x": 3.75, "y": 2.5}}],
+            "ap_placements": [{"ap": "a1", "x": 1.25, "y": 2.5, "height_m": 3.2}],
+            "areas": [{"area": "lobby", "points": [{"x": 1.25, "y": 2.5}, {"x": 2.5, "y": 2.5}, {"x": 2.5, "y": 3.75}]}],
+            "holes": [{"points": [{"x": 1.25, "y": 2.5}, {"x": 2.5, "y": 2.5}, {"x": 2.5, "y": 3.75}]}]
+        });
+        let parsed: Floorplan = serde_json::from_value(legacy).unwrap();
+        assert!((parsed.width_m - 12.5).abs() < 1e-9);
+        assert!((parsed.walls[0].start.x - 1.25).abs() < 1e-9);
+        assert!((parsed.ap_placements[0].height_m - 3.2).abs() < 1e-9);
+        assert!((parsed.areas[0].points[2].y - 3.75).abs() < 1e-9);
+        assert!((parsed.holes[0].points[0].y - 2.5).abs() < 1e-9);
+        assert_eq!(parsed.z_m, Some(3.6));
     }
 
     #[test]

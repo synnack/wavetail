@@ -748,7 +748,7 @@ pub fn validate_fleet(fleet: &FleetConfig) -> Result<(), String> {
             }
         }
         if let Some(h) = ap.height {
-            if !(h.is_finite() && (0.0..=200.0).contains(&h)) {
+            if !(h.is_finite() && (0.0..=200_000.0).contains(&h)) {
                 return Err(format!("AP '{}': height out of range", ap.name));
             }
         }
@@ -4278,13 +4278,13 @@ ap "ap1" {
         let text = set_config_path(&text, "ap.ap1.radio.5g.channel", "52").unwrap();
         let text = set_config_path(&text, "ap.ap1.radio.5g.txpower", "14").unwrap();
         let text = set_config_path(&text, "ap.ap1.floor", "2").unwrap();
-        let text = set_config_path(&text, "ap.ap1.position", "3.5,4.5").unwrap();
+        let text = set_config_path(&text, "ap.ap1.position", "3500,4500").unwrap();
         assert!(!text.contains("{\n\n") && !text.contains("\n\n    "), "{text}");
         assert!(text.contains("\n    radio \"5g\" {\n        channel 52\n        txpower 14\n    }"), "{text}");
         let fleet = parse_fleet_text(&text).unwrap();
         let ap = fleet.aps.iter().find(|a| a.name == "ap1").unwrap();
         assert_eq!(ap.floor.as_deref(), Some("2"));
-        assert_eq!(ap.position.as_deref(), Some("3.5,4.5"));
+        assert_eq!(ap.position.as_deref(), Some("3500,4500"));
         let ov = ap.radio_overrides_5g.as_ref().unwrap();
         assert_eq!(ov.channel, Some(52));
         assert_eq!(ov.txpower, Some(14));

@@ -198,16 +198,16 @@
           <h3>Floor setup</h3>
           <label>floor id <input id="fp-floor" size="8" placeholder="0" value="0"></label>
           <label>name <input id="fp-name" size="12" placeholder="Ground"></label>
-          <label>length m <input id="fp-width" type="number" step="0.1" class="w80"></label>
-          <label>width m <input id="fp-height" type="number" step="0.1" class="w80"></label>
-          <label>scale m/unit <input id="fp-scale" type="number" step="0.01" class="w80"></label>
+          <label>length mm <input id="fp-width" type="number" step="1" class="w80"></label>
+          <label>width mm <input id="fp-height" type="number" step="1" class="w80"></label>
+          <label>scale mm/unit <input id="fp-scale" type="number" step="0.001" class="w80"></label>
           <label>floor atten dB <input id="fp-flooratt" type="number" step="0.5" value="12" class="w80"></label>
-          <label>z m <input id="fp-z" type="number" step="0.1" class="w70"></label>
+          <label>z mm <input id="fp-z" type="number" step="1" class="w70"></label>
           <button class="primary" data-action="save-floor">Save floor</button>
           <div class="mt8">
             <label>Import PDF/DXF/DWG/IFC/SVG/PNG/JPEG <input id="fp-file" type="file" accept=".pdf,.dxf,.dwg,.ifc,.ifczip,.svg,.json,.png,.jpg,.jpeg,image/*"></label>
             <label>PDF page <input id="fp-page" type="number" min="1" value="1" class="w55"></label>
-            <label>override length m <input id="fp-import-w" type="number" step="0.1" class="w80"></label>
+            <label>override length mm <input id="fp-import-w" type="number" step="1" class="w80"></label>
             <button data-action="import-floor">Import floorplan</button>
           </div>
           <div id="fp-import-result" class="muted"></div>
@@ -261,7 +261,7 @@
         <div class="fp-step-panel hidden" data-fp-step="aps">
           <h3>Place an AP</h3>
           <label>AP <select id="fp-ap-select"></select></label>
-          <label>height m <input id="fp-ap-height" type="number" step="0.1" value="3" class="w70"></label>
+          <label>height mm <input id="fp-ap-height" type="number" step="1" value="3000" class="w70"></label>
           <label>antenna <select id="fp-ap-profile" data-change="ap-profile">
             <option value="ceiling-omni" selected>Ceiling omni</option>
             <option value="omni">Omni</option>
