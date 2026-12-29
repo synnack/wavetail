@@ -1,0 +1,136 @@
+syntax = "proto3";
+
+package wifictl.peer;
+
+// Controller-to-controller state replication. Frames are 4-byte big-endian
+// length followed by one encoded PeerMessage.
+
+message PeerHello {
+  string controller_id = 1;
+  // Connection pool index: 0 is the snapshot/control connection, 1.. are
+  // live-update connections.
+  uint32 conn_index = 2;
+  // 1 = speaker supports delimited protobuf peer frames; 0 = legacy JSON
+  // (used during rolling controller upgrades).
+  uint32 proto = 3;
+}
+
+message PeerSnapshotRequest {}
+
+message PeerSnapshot {
+  repeated PeerUpdate updates = 1;
+}
+
+message PeerAck {
+  uint64 seq = 1;
+}
+
+message PeerUserFieldKey {
+  string client = 1;
+  string field = 2;
+}
+
+message PeerPmkKey {
+  string client = 1;
+  string pmkid = 2;
+}
+
+message PeerKey {
+  oneof kind {
+    PeerUserFieldKey user_field = 1;
+    PeerPmkKey pmk = 2;
+  }
+}
+
+message PeerVersion {
+  uint64 timestamp_ms = 1;
+  string controller_id = 2;
+  uint64 seq = 3;
+}
+
+message PeerIdentityRecord {
+  optional string radius_user = 1;
+  optional string outer_identity = 2;
+}
+
+message PeerPmkRecord {
+  bytes pmk = 1;
+  bytes msk = 2;
+  bytes pmkid = 3;
+}
+
+message PeerPmksaRecord {
+  string iface = 1;
+  string mac = 2;
+  bytes pmk = 3;
+  bytes pmkid = 4;
+  uint32 akmp = 5;
+  uint32 expires_s = 6;
+}
+
+message PeerM1Record {
+  string bssid = 1;
+  bytes anonce = 2;
+  string client = 3;
+  uint64 rc = 4;
+  uint64 at_ms = 5;
+}
+
+message PeerAcctRecord {
+  string session_id = 1;
+  string ap = 2;
+  string bssid = 3;
+  string ssid = 4;
+  uint64 started_ms = 5;
+  uint64 base_in = 6;
+  uint64 base_out = 7;
+  uint64 last_ms = 8;
+  uint64 in_octets = 9;
+  uint64 out_octets = 10;
+  bool open = 11;
+  optional string terminate_cause = 12;
+  optional uint64 session_time_s = 13;
+}
+
+message PeerRadiusSessionRecord {
+  string status = 1;
+  string acct_session_id = 2;
+  uint64 input_octets = 3;
+  uint64 output_octets = 4;
+  uint64 session_time_s = 5;
+  optional string terminate_cause = 6;
+}
+
+message PeerStateValue {
+  oneof kind {
+    bytes json = 1;
+    bool null_value = 2;
+    bool bool_value = 3;
+    uint64 u64_value = 4;
+    PeerIdentityRecord identity = 5;
+    uint64 eap_auth_at = 6;
+    PeerPmkRecord pmk = 7;
+    PeerPmksaRecord pmksa = 8;
+    PeerM1Record m1 = 9;
+    uint64 tx_replay = 10;
+    PeerAcctRecord acct = 11;
+    PeerRadiusSessionRecord radius_session = 12;
+  }
+}
+
+message PeerUpdate {
+  PeerKey key = 1;
+  PeerStateValue value = 2;
+  PeerVersion version = 3;
+  optional uint64 expires_at_ms = 4;
+}
+
+message PeerMessage {
+  oneof kind {
+    PeerHello hello = 1;
+    PeerSnapshotRequest snapshot_request = 2;
+    PeerSnapshot snapshot = 3;
+    PeerUpdate update = 4;
+    PeerAck ack = 5;
+  }
+}

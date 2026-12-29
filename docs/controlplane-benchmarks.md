@@ -27,6 +27,7 @@ rate is full authentications per second (`2000 / elapsed`).
 | Dedicated epoll reactor thread + bounded batching | 96-112 ms | 17.8-20.9k | ~128-163 ms | Best observed 95.5 ms (~20.9k full auth/s) |
 | Latest reactor slots + direct frame/RNG/attr optimizations | 111-112 ms | ~17.8k | ~152-158 ms | Measured under high host load; best single run before final slot tweak was 95.5 ms |
 | Typed desired-state protobuf + hot user-key index | 95.1 ms | ~21.0k | ~122 ms | Best observed run; hot `StateKey` lookups/repeated writes reuse indexed `Arc<StateKey>` |
+| Fused EAP reactor completion + prost multi-connection peer sync | 103-131 ms | 15.2-19.4k | ~129-168 ms | Best observed 103.0 ms (~19.4k) under high host load; production `submit_async` no longer spawns a task per exchange, benchmark `submit_owned` still wakes a oneshot waiter |
 
 Full association + binding + EAP storm (HTTP JSON assoc/binding, 2,000 clients,
 6 EAP rounds, 80k active) measured ~226-241 ms (~8.3-8.8k auth/s) before the
@@ -61,6 +62,22 @@ path.
   session identity/SSID `Arc`s across challenge rounds.
 - Kept bounded workers (single Tokio worker plus one bounded reactor thread);
   no per-request threads, forks, or blocking API calls.
+- Fused EAP exchange + completion handling into the RADIUS reactor queue:
+  `submit_async` enqueues a `FusedEapJob` and the reactor thread runs
+  prepare/complete (state updates, PMK/OKC/M1, raw frame injection) without a
+  per-exchange Tokio task spawn. `submit_owned` awaits a oneshot for tests and
+  callers that need returned frames; the legacy async exchange path remains as
+  fallback when no reactor slot/config is available.
+- The peer link now uses typed prost `PeerMessage` frames over mTLS with
+  4-byte length framing. Hot `StateValue` variants (`Pmk`, `Pmksa`, `M1`,
+  `Identity`, accounting, etc.) are encoded directly instead of materializing
+  JSON. Each controller opens 4 outbound connections: connection 0 exchanges
+  snapshots/control messages, connections 1..3 carry live updates (PMK/TK)
+  with `Notify`-driven wakeups and round-robin waiter rotation, so a large
+  snapshot or a lost TCP packet on one connection cannot block all live PMK
+  propagation. New controllers negotiate protobuf via a legacy-compatible
+  JSON Hello (`proto=1`) so rolling upgrades with old controllers keep
+  working.
 
 ### Controller-AP API
 
@@ -94,43 +111,45 @@ handles per (controller, AP). All fixed-schema endpoints, pushes, and the
 desired-state response are typed protobuf (`DesiredState` includes profiles,
 vlans, uci, neighbors, btm, pmksa, authorize, mdns, probes, etc.). The C agent
 converts the decoded desired protobuf into its existing internal json-c tree
-for apply logic, but no JSON crosses the AP/controller wire.
+for apply logic, but no JSON crosses the AP/controller wire. The controller
+peer link is also prost now, with typed `StateValue` replication and a
+multi-connection live-update pool (rolling-upgrade JSON fallback remains).
 
-### 1. Finish protobuf migration (in progress)
-- Replace all AP/controller HTTP/HTTPS JSON calls with raw delimited protobuf
+### 1. Finish protobuf migration (done for AP/controller wire)
+- ~~Replace all AP/controller HTTP/HTTPS JSON calls with raw delimited protobuf
   frames (`pb_encode_delimited` / `pb_decode_delimited` in C, prost
   `encode_length_delimited` / `decode_length_delimited` in Rust) on the
-  persistent TLS agent bus.
-- Already migrated to typed protobuf: bus envelope, EAP, EAPOL, client
-  association, binding, auth, pmksa/get, tk, xxkey, disconnect, bfd,
-  beacon-report, fingerprint, keyed, bss, bss-inventory, and controller
+  persistent TLS agent bus.~~ Done; agent no longer speaks HTTP/HTTPS.
+- Migrated to typed protobuf: bus envelope, EAP, EAPOL, client association,
+  binding, auth, pmksa/get, tk, xxkey, disconnect, bfd, beacon-report,
+  fingerprint, keyed, bss, bss-inventory, ops, ap-info, pstore
+  `/v1/state/set`, transport bootstrap, desired-state, and controller
   authorize/client_action/blacklist pushes.
-- Still to migrate off HTTPS/JSON: desired-state poll (largest remaining item),
-  ops report, ap-info report, pstore `/v1/state/set`, transport bootstrap, and
-  remove the binding HTTPS fallback / `https_request` from the agent.
-- Keep the legacy JSON route available internally for tests/UI until the
-  agent-side migration is complete.
+- The C agent still converts decoded desired protobuf into its internal
+  json-c tree for apply logic; this is internal only, not on the wire.
 
-### 2. Multiple bus connections per controller
-- Add a bounded pool of persistent TLS bus connections per controller on the
-  AP (e.g. 4 connections/controller, configurable if needed) so one TCP stream
-  loss/stall cannot head-of-line block EAP, auth, or telemetry.
-- Route requests round-robin / least-outstanding across ready connections;
-  keep per-connection request ids and pending/outstanding queues.
-- Controller bus registry must hold multiple handles per (controller, AP)
-  instead of overwriting the previous connection; pushes/acks must tolerate
-  multiple handles.
-- Add tests: concurrent requests spread across connections; one connection
-  stalled/dropped while another continues; push/ack with multiple handles.
+### 2. Multiple bus connections per controller (done)
+- ~~Add a bounded pool of persistent TLS bus connections per controller on the
+  AP (4 connections/controller).~~ Done with round-robin ready-connection
+  selection and controller registry `Vec<AgentHandle>` per `(controller, AP)`.
+- ~~Controller bus registry must hold multiple handles per (controller, AP).~~
+  Done; tests cover the C 4-connection pool and multi-handle registry.
+- Remaining follow-up: choose healthy handles for pushes/acks and add an
+  explicit stalled/dropped-connection test at the full controller level.
 
-### 3. Fuse EAP exchange handling with reactor/bus writer (preserve routing)
-- Keep the same method/path routing table, authorization, validation, and
-  typed handlers.
-- Move EAP build/send/recv/verify/accept into the bounded reactor path and hand
-  final EAP frames directly to the bus writer, avoiding per-exchange Tokio task
-  wakeups in the production bus path.
+### 3. Fuse EAP exchange handling with reactor/bus writer (done)
+- ~~Move EAP build/send/recv/verify/accept into the bounded reactor path and
+  hand final EAP frames directly to the bus writer, avoiding per-exchange Tokio
+  task wakeups in the production bus path.~~ Done via `FusedEapJob` queue and
+  reactor-thread completion; `submit_owned` fused test covers state/frame
+  results. The production path uses `submit_async` (no per-exchange task or
+  oneshot); the legacy async path remains fallback.
 - Must remain bounded (<4 workers) and must not introduce per-request threads,
-  forks, or blocking timers.
+  forks, or blocking timers. Verified: still one bounded reactor thread plus
+  one Tokio worker.
+- Remaining follow-up: benchmark the pure production `submit_async` path
+  without the benchmark's oneshot waiter, and evaluate moving completion back
+  to the worker if reactor-thread serialization limits wall throughput.
 
 ### 4. Remaining CPU cuts toward 40k full auths/s
 - ~~Remove `StateKey` String allocations on hot lookups~~ (done: field ->

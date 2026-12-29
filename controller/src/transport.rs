@@ -1,10 +1,14 @@
-use crate::peer::{PeerMessage, PeerSync};
+use crate::peer::{
+    message_from_legacy_json, message_from_proto, message_to_legacy_json, message_to_proto,
+    PeerMessage, PeerSync, PEER_PROTO_VERSION,
+};
+use prost::Message as ProstMessage;
 use crate::StateStore;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,7 +21,15 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
-static PEER_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Outbound peer connections per controller: index 0 carries snapshots and
+/// control requests; indices 1.. carry live state updates (PMK, TK, ...) so a
+/// large snapshot cannot head-of-line-block time-critical replication.
+pub(crate) const PEER_CONNS: usize = 4;
+static PEER_CONN_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static PEER_PROTO_TX_FRAMES: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static PEER_PROTO_RX_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PEER_RX_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PEER_TX_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PEER_LAST_RX_MS: AtomicU64 = AtomicU64::new(0);
@@ -25,12 +37,40 @@ static PEER_LAST_TX_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn peer_metrics() -> (bool, u64, u64, u64, u64) {
     (
-        PEER_CONNECTED.load(Ordering::Relaxed),
+        PEER_CONN_COUNT.load(Ordering::Relaxed) > 0,
         PEER_RX_FRAMES.load(Ordering::Relaxed),
         PEER_TX_FRAMES.load(Ordering::Relaxed),
         PEER_LAST_RX_MS.load(Ordering::Relaxed),
         PEER_LAST_TX_MS.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn peer_conn_count() -> usize {
+    PEER_CONN_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn peer_proto_tx_frames() -> u64 {
+    PEER_PROTO_TX_FRAMES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn peer_proto_rx_frames() -> u64 {
+    PEER_PROTO_RX_FRAMES.load(Ordering::Relaxed)
+}
+
+struct PeerConnGuard;
+impl PeerConnGuard {
+    fn new() -> Self {
+        PEER_CONN_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for PeerConnGuard {
+    fn drop(&mut self) {
+        PEER_CONN_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// First-join gate: peer state merges only after external NTP sync.
@@ -180,30 +220,50 @@ pub fn client_config_no_cert(ca: &Path) -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
-pub(crate) async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
-    let body = serde_json::to_vec(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let kind = match msg {
-        PeerMessage::Hello { .. } => "hello",
-        PeerMessage::SnapshotRequest => "snapreq",
-        PeerMessage::Snapshot { .. } => "snapshot",
-        PeerMessage::Update(_) => "update",
-        PeerMessage::Ack { .. } => "ack",
-    };
-    let prefix = (body.len() as u32).to_be_bytes();
-    eprintln!("peer wire: write {kind} len={} prefix={:02x?} bodyhead={:02x?}", body.len(), prefix, &body[..body.len().min(12)]);
+async fn write_body<W: AsyncWriteExt + Unpin>(w: &mut W, body: &[u8]) -> std::io::Result<()> {
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
     w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(&body).await?;
+    w.write_all(body).await?;
     w.flush().await?;
     PEER_TX_FRAMES.fetch_add(1, Ordering::Relaxed);
     PEER_LAST_TX_MS.store(crate::now_ms(), Ordering::Relaxed);
     Ok(())
 }
 
-pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<PeerMessage>> {
+async fn write_frame_proto<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
+    let proto = message_to_proto(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    #[cfg(test)]
+    PEER_PROTO_TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+    write_body(w, &proto.encode_to_vec()).await
+}
+
+async fn write_frame_legacy<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
+    let body = message_to_legacy_json(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_body(w, &body).await
+}
+
+async fn write_frame_auto<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    msg: &PeerMessage,
+    proto_mode: &AtomicBool,
+) -> std::io::Result<()> {
+    if proto_mode.load(Ordering::Relaxed) {
+        write_frame_proto(w, msg).await
+    } else {
+        write_frame_legacy(w, msg).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &PeerMessage) -> std::io::Result<()> {
+    write_frame_proto(w, msg).await
+}
+
+async fn read_frame_detect<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<(PeerMessage, bool)>> {
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -212,22 +272,59 @@ pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::R
     }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME {
-        // Log the first 48 bytes so we can see who is speaking unframed JSON.
-        let mut peek = vec![0u8; 48];
-        let n = r.read(&mut peek).await.unwrap_or(0);
-        peek.truncate(n);
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("frame too large: {len} (bytes {len_buf:02x?}, next: {})", String::from_utf8_lossy(&peek)),
+            format!("frame too large: {len}"),
         ));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    let msg = serde_json::from_slice(&body)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let (msg, was_proto) = if body.first() == Some(&b'{') {
+        let msg = message_from_legacy_json(&body)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        (msg, false)
+    } else {
+        let proto = crate::peer_pb::PeerMessage::decode(body.as_slice())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let msg = message_from_proto(proto)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        #[cfg(test)]
+        PEER_PROTO_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+        (msg, true)
+    };
     PEER_RX_FRAMES.fetch_add(1, Ordering::Relaxed);
     PEER_LAST_RX_MS.store(crate::now_ms(), Ordering::Relaxed);
-    Ok(Some(msg))
+    Ok(Some((msg, was_proto)))
+}
+
+#[cfg(test)]
+pub(crate) async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<PeerMessage>> {
+    Ok(read_frame_detect(r).await?.map(|(msg, _)| msg))
+}
+
+async fn flush_pending_updates<W: AsyncWriteExt + Unpin>(
+    store: &StateStore,
+    writer: &mut W,
+    proto_mode: &AtomicBool,
+) -> bool {
+    loop {
+        let batch = store.drain_pending_typed(256);
+        if batch.is_empty() {
+            return true;
+        }
+        let more = batch.len() == 256;
+        for update in batch {
+            if write_frame_auto(writer, &PeerMessage::Update(update), proto_mode)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        if !more {
+            return true;
+        }
+    }
 }
 
 /// Accept mTLS peer connections and apply incoming updates.
@@ -238,23 +335,23 @@ pub async fn run_peer_server(
     joined: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let mut conns = tokio::task::JoinSet::new();
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let (tcp, _) = loop {
+            tokio::select! {
+                res = listener.accept() => break res?,
+                Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+            }
+        };
         if !joined.load(Ordering::SeqCst) && !ntp_synced() {
             eprintln!("peer server: dropping conn from {:?}: not joined and ntp not synced", tcp.peer_addr());
             drop(tcp);
             continue;
         }
-        {
-            // Peek the first bytes to identify the speaker's protocol.
-            let mut first = [0u8; 16];
-            let _ = tcp.peek(&mut first).await;
-            eprintln!("peer server: accepted conn from {:?} first bytes: {:02x?} ({})", tcp.peer_addr(), first, String::from_utf8_lossy(&first));
-        }
         let acceptor = acceptor.clone();
         let store = store.clone();
         let joined = joined.clone();
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let tls = match acceptor.accept(tcp).await {
                 Ok(t) => t,
                 Err(e) => { eprintln!("peer server: tls accept failed: {e}"); return; }
@@ -269,19 +366,33 @@ pub async fn run_peer_server(
                 eprintln!("peer server: rejecting non-controller client {peer_cn:?}");
                 return;
             }
-            eprintln!("peer server: tls established cn={peer_cn:?}");
-            PEER_CONNECTED.store(true, Ordering::Relaxed);
+            let _guard = PeerConnGuard::new();
             joined.store(true, Ordering::SeqCst);
             let (mut reader, mut writer) = tokio::io::split(tls);
+            let proto_mode = Arc::new(AtomicBool::new(false));
             // Reads and writes run in separate tasks: a select! that cancels
             // read_frame mid-body would silently drop a consumed length
             // prefix and desynchronize the frame stream.
             let (tx, mut rx) = tokio::sync::mpsc::channel::<PeerMessage>(1024);
             let read_store = store.clone();
+            let read_mode = proto_mode.clone();
             let read_task = tokio::spawn(async move {
                 loop {
-                    match read_frame(&mut reader).await {
-                        Ok(Some(msg)) => {
+                    match read_frame_detect(&mut reader).await {
+                        Ok(Some((msg, was_proto))) => {
+                            if was_proto {
+                                read_mode.store(true, Ordering::SeqCst);
+                            }
+                            let mut reply_hello = false;
+                            if let PeerMessage::Hello { proto, .. } = &msg {
+                                if *proto >= PEER_PROTO_VERSION {
+                                    read_mode.store(true, Ordering::SeqCst);
+                                    reply_hello = !was_proto;
+                                }
+                            }
+                            if reply_hello && tx.send(PeerSync::hello(&read_store, 0)).await.is_err() {
+                                return;
+                            }
                             for reply in PeerSync::handle(&read_store, msg, crate::now_ms()) {
                                 if tx.send(reply).await.is_err() { return; }
                             }
@@ -301,7 +412,7 @@ pub async fn run_peer_server(
                     reply = rx.recv() => {
                         match reply {
                             Some(msg) => {
-                                if write_frame(&mut writer, &msg).await.is_err() {
+                                if write_frame_auto(&mut writer, &msg, &proto_mode).await.is_err() {
                                     break "reply write failed";
                                 }
                             }
@@ -310,27 +421,13 @@ pub async fn run_peer_server(
                     }
                     _ = heartbeat.tick() => {
                         // Heartbeat: refreshes the peer's 30s read timeout.
-                        if write_frame(&mut writer, &PeerMessage::Hello { controller_id: store.controller_id().to_string() }).await.is_err() {
+                        if write_frame_auto(&mut writer, &PeerSync::hello(&store, 0), &proto_mode).await.is_err() {
                             break "heartbeat write failed";
                         }
-                    }
-                    _ = store.pending_notified() => {
-                        let mut failed = false;
-                        loop {
-                            let batch = store.drain_pending(256);
-                            if batch.is_empty() { break; }
-                            let more = batch.len() == 256;
-                            for update in batch {
-                                if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
-                            }
-                            if failed || !more { break; }
-                        }
-                        if failed { break "push write failed"; }
                     }
                 }
             };
             eprintln!("peer server: session ended: {write_err}");
-            PEER_CONNECTED.store(false, Ordering::Relaxed);
             read_task.abort();
         });
     }
@@ -350,13 +447,52 @@ async fn resolve_peer(peer: &str) -> std::io::Result<SocketAddr> {
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no addresses for {peer}")))
 }
 
-/// Connect to the peer, send snapshot/live updates, and receive replies.
+/// Connect a bounded pool of peer connections, send snapshot/control on
+/// connection 0 and live updates across the remaining connections.
 pub async fn run_peer_client(
     peer: &str,
     peer_name: &str,
     connector: TlsConnector,
     store: Arc<StateStore>,
     joined: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut set = tokio::task::JoinSet::new();
+    for index in 0..PEER_CONNS {
+        let peer = peer.to_string();
+        let peer_name = peer_name.to_string();
+        let connector = connector.clone();
+        let store = store.clone();
+        let joined = joined.clone();
+        set.spawn(async move {
+            if let Err(e) = run_peer_client_conn(
+                &peer,
+                &peer_name,
+                connector,
+                store,
+                joined,
+                index as u32,
+            )
+            .await
+            {
+                eprintln!("peer[{index}]: {e}");
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Err(e) = res {
+            eprintln!("peer task join error: {e}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_peer_client_conn(
+    peer: &str,
+    peer_name: &str,
+    connector: TlsConnector,
+    store: Arc<StateStore>,
+    joined: Arc<AtomicBool>,
+    conn_index: u32,
 ) -> std::io::Result<()> {
     let server_name = ServerName::try_from(peer_name.to_string())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -367,7 +503,7 @@ pub async fn run_peer_client(
     let mut fail_streak: u32 = 0;
     loop {
         if !joined.load(Ordering::SeqCst) && !ntp_synced() {
-            eprintln!("peer: waiting for chrony NTP sync before first join");
+            eprintln!("peer[{conn_index}]: waiting for chrony NTP sync before first join");
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
@@ -383,7 +519,7 @@ pub async fn run_peer_client(
                     addr
                 }
                 Err(e) => {
-                    eprintln!("peer: {e}");
+                    eprintln!("peer[{conn_index}]: {e}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
@@ -392,7 +528,7 @@ pub async fn run_peer_client(
         let tcp = match TcpStream::connect(peer_addr).await {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("peer: connect {peer_addr} failed: {e}");
+                eprintln!("peer[{conn_index}]: connect {peer_addr} failed: {e}");
                 fail_streak += 1; // force re-resolve after 3 consecutive failures
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
@@ -409,21 +545,25 @@ pub async fn run_peer_client(
         let tls = match connector.connect(server_name.clone(), tcp).await {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("peer: tls handshake {peer_addr} failed: {e}");
+                eprintln!("peer[{conn_index}]: tls handshake {peer_addr} failed: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
-        eprintln!("peer: tls established with {peer_addr}");
-        PEER_CONNECTED.store(true, Ordering::Relaxed);
+        let _guard = PeerConnGuard::new();
         joined.store(true, Ordering::SeqCst);
         let (mut reader, mut writer) = tokio::io::split(tls);
-        // on_connect frames first (hello + snapshot + queued updates)
+        let proto_mode = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<PeerMessage>(4096);
+        let on_connect = if conn_index == 0 {
+            PeerSync::on_connect_snapshot(&store, crate::now_ms())
+        } else {
+            PeerSync::on_connect_live(&store, conn_index)
+        };
         let mut on_connect_err = false;
-        for msg in PeerSync::on_connect(&store, crate::now_ms()) {
-            if write_frame(&mut writer, &msg).await.is_err() {
-                eprintln!("peer: on_connect write failed");
+        for msg in on_connect {
+            if write_frame_auto(&mut writer, &msg, &proto_mode).await.is_err() {
+                eprintln!("peer[{conn_index}]: on_connect write failed");
                 on_connect_err = true;
                 break;
             }
@@ -432,58 +572,85 @@ pub async fn run_peer_client(
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
+        if conn_index > 0 && !flush_pending_updates(&store, &mut writer, &proto_mode).await {
+            eprintln!("peer[{conn_index}]: initial update write failed");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         // Reader task: never cancelled mid-frame.
         let read_store = store.clone();
+        let read_mode = proto_mode.clone();
         let read_task = tokio::spawn(async move {
             loop {
-                match tokio::time::timeout(Duration::from_secs(30), read_frame(&mut reader)).await {
-                    Ok(Ok(Some(msg))) => {
+                match tokio::time::timeout(Duration::from_secs(30), read_frame_detect(&mut reader)).await {
+                    Ok(Ok(Some((msg, was_proto)))) => {
+                        if was_proto {
+                            read_mode.store(true, Ordering::SeqCst);
+                        }
+                        if let PeerMessage::Hello { proto, .. } = &msg {
+                            if *proto >= PEER_PROTO_VERSION {
+                                read_mode.store(true, Ordering::SeqCst);
+                            }
+                        }
                         for reply in PeerSync::handle(&read_store, msg, crate::now_ms()) {
                             if tx.send(reply).await.is_err() { return; }
                         }
                     }
-                    Ok(Ok(None)) => { eprintln!("peer: eof from server"); return; }
-                    Ok(Err(e)) => { eprintln!("peer: read error: {e}"); return; }
-                    Err(_) => { eprintln!("peer: read timeout, reconnecting"); return; }
+                    Ok(Ok(None)) => { eprintln!("peer[{conn_index}]: eof from server"); return; }
+                    Ok(Err(e)) => { eprintln!("peer[{conn_index}]: read error: {e}"); return; }
+                    Err(_) => { eprintln!("peer[{conn_index}]: read timeout, reconnecting"); return; }
                 }
             }
         });
         let mut heartbeat = interval(Duration::from_secs(10));
         heartbeat.tick().await;
-        let session_err = loop {
-            tokio::select! {
-                reply = rx.recv() => {
-                    match reply {
-                        Some(msg) => {
-                            if write_frame(&mut writer, &msg).await.is_err() {
-                                break "reply write failed";
+        let session_err = if conn_index == 0 {
+            loop {
+                tokio::select! {
+                    reply = rx.recv() => {
+                        match reply {
+                            Some(msg) => {
+                                if write_frame_auto(&mut writer, &msg, &proto_mode).await.is_err() {
+                                    break "reply write failed";
+                                }
                             }
+                            None => break "reader closed",
                         }
-                        None => break "reader closed",
+                    }
+                    _ = heartbeat.tick() => {
+                        if write_frame_auto(&mut writer, &PeerSync::hello(&store, 0), &proto_mode).await.is_err() {
+                            break "heartbeat write failed";
+                        }
                     }
                 }
-                _ = heartbeat.tick() => {
-                    if write_frame(&mut writer, &PeerMessage::Hello { controller_id: store.controller_id().to_string() }).await.is_err() {
-                        break "heartbeat write failed";
-                    }
-                }
-                _ = store.pending_notified() => {
-                    let mut failed = false;
-                    loop {
-                        let batch = store.drain_pending(256);
-                        if batch.is_empty() { break; }
-                        let more = batch.len() == 256;
-                        for update in batch {
-                            if write_frame(&mut writer, &PeerMessage::Update(update)).await.is_err() { failed = true; break; }
+            }
+        } else {
+            loop {
+                tokio::select! {
+                    reply = rx.recv() => {
+                        match reply {
+                            Some(msg) => {
+                                if write_frame_auto(&mut writer, &msg, &proto_mode).await.is_err() {
+                                    break "reply write failed";
+                                }
+                            }
+                            None => break "reader closed",
                         }
-                        if failed || !more { break; }
                     }
-                    if failed { break "update write failed"; }
+                    _ = heartbeat.tick() => {
+                        if write_frame_auto(&mut writer, &PeerSync::hello(&store, conn_index), &proto_mode).await.is_err() {
+                            break "heartbeat write failed";
+                        }
+                    }
+                    _ = store.pending_notified() => {
+                        if !flush_pending_updates(&store, &mut writer, &proto_mode).await {
+                            break "update write failed";
+                        }
+                    }
                 }
             }
         };
-        eprintln!("peer: session ended: {session_err}");
-        PEER_CONNECTED.store(false, Ordering::Relaxed);
+        eprintln!("peer[{conn_index}]: session ended: {session_err}");
         read_task.abort();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -614,39 +781,139 @@ mod tests {
         a.set_local(pre.clone(), serde_json::json!({"tk": "survivor"}), None);
         let _ = a.drain_pending(100); // only the snapshot can deliver this
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        drop(listener_a);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        drop(listener_b);
         let server_cfg = server_config(&cert, &key, &ca).unwrap();
         let client_cfg = client_config(&cert, &key, &ca).unwrap();
 
-        let srv_store = a.clone();
-        let srv_joined = joined.clone();
-        let handle = tokio::spawn(async move {
-            if let Err(e) = run_peer_server(addr, server_cfg.into(), srv_store, srv_joined).await {
-            }
-        });
+        let handle_a = tokio::spawn(run_peer_server(
+            addr_a,
+            server_cfg.clone().into(),
+            a.clone(),
+            joined.clone(),
+        ));
+        let handle_b = tokio::spawn(run_peer_server(
+            addr_b,
+            server_cfg.into(),
+            b.clone(),
+            joined.clone(),
+        ));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let cli_store = b.clone();
-        let cli_joined = joined.clone();
-        let name = "localhost".to_string();
-        let client_handle = tokio::spawn(async move {
-            run_peer_client_inner(addr, name, client_cfg.into(), cli_store, cli_joined).await
+        let addr_a_s = addr_a.to_string();
+        let addr_b_s = addr_b.to_string();
+        let cfg_ba = client_cfg.clone();
+        let b_ba = b.clone();
+        let joined_ba = joined.clone();
+        let client_b_to_a = tokio::spawn(async move {
+            let _ = run_peer_client(
+                &addr_a_s,
+                "localhost",
+                cfg_ba.into(),
+                b_ba,
+                joined_ba,
+            )
+            .await;
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            b.get(&pre, crate::now_ms()),
-            Some(serde_json::json!({"tk": "survivor"})),
-            "fresh peer client must receive the server snapshot on connect"
-        );
+        let a_ab = a.clone();
+        let joined_ab = joined.clone();
+        let client_a_to_b = tokio::spawn(async move {
+            let _ = run_peer_client(
+                &addr_b_s,
+                "localhost",
+                client_cfg.into(),
+                a_ab,
+                joined_ab,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if b.get(&pre, crate::now_ms()) == Some(serde_json::json!({"tk": "survivor"})) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fresh peer client must receive the server snapshot on connect");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if peer_conn_count() >= PEER_CONNS * 2 * 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("peer pool must establish multiple connections in both directions");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if peer_proto_rx_frames() > 0 && peer_proto_tx_frames() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("new-new peer connections must negotiate protobuf frames");
+
         let k = StateKey::UserField { client: "aa:bb".into(), field: "ap".into() };
         a.set_local(k.clone(), serde_json::json!("ap1"), None);
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(b.get(&k, crate::now_ms()), Some(serde_json::json!("ap1")));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if b.get(&k, crate::now_ms()) == Some(serde_json::json!("ap1")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live update from A must reach B");
 
-        client_handle.abort();
-        handle.abort();
+        let pmk = StateKey::Pmk {
+            client: "02:00:00:00:00:31".into(),
+            pmkid: "wifictl-eap".into(),
+        };
+        let pmk_value = serde_json::json!({
+            "pmk": "ab".repeat(32),
+            "msk": "cd".repeat(8),
+            "pmkid": "ef".repeat(16),
+        });
+        a.set_local(pmk.clone(), pmk_value.clone(), Some(crate::now_ms() + 60_000));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if b.get(&pmk, crate::now_ms()) == Some(pmk_value.clone()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("typed PMK update must reach B promptly");
+
+        let kb = StateKey::UserField { client: "cc:dd".into(), field: "ap".into() };
+        b.set_local(kb.clone(), serde_json::json!("ap2"), None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if a.get(&kb, crate::now_ms()) == Some(serde_json::json!("ap2")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live update from B must reach A");
+
+        client_a_to_b.abort();
+        client_b_to_a.abort();
+        handle_a.abort();
+        handle_b.abort();
         env::remove_var("WIFICTL_FAKE_NTP_SYNCED");
     }
 
@@ -750,29 +1017,6 @@ mod tests {
         server.abort();
     }
 
-    async fn run_peer_client_inner(
-        addr: SocketAddr,
-        name: String,
-        connector: tokio_rustls::TlsConnector,
-        store: Arc<StateStore>,
-        joined: Arc<AtomicBool>,
-    ) {
-        let server_name = ServerName::try_from(name).unwrap();
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let tls = connector.connect(server_name, tcp).await.unwrap();
-        joined.store(true, Ordering::SeqCst);
-        let (mut reader, mut _writer) = tokio::io::split(tls);
-        for msg in PeerSync::on_connect(&store, crate::now_ms()) {
-            let _ = write_frame(&mut _writer, &msg).await;
-        }
-        loop {
-            match read_frame(&mut reader).await {
-                Ok(Some(msg)) => { PeerSync::handle(&store, msg, crate::now_ms()); }
-                _ => return,
-            }
-        }
-    }
-
     pub(crate) fn test_root_store(ca: &std::path::Path) -> Result<tokio_rustls::rustls::RootCertStore, String> {
         load_roots(ca)
     }
@@ -799,27 +1043,35 @@ mod tests {
 mod frame_tests {
     use super::*;
     use crate::peer::PeerMessage;
-    use crate::{StateKey, StateUpdate, Version};
+    use crate::{StateKey, TypedStateUpdate, Version};
 
     #[tokio::test]
     async fn frame_roundtrip_small_message() {
-        let msg = PeerMessage::Hello { controller_id: "test-ctl".into() };
+        let msg = PeerMessage::Hello { controller_id: "test-ctl".into(), conn_index: 2, proto: PEER_PROTO_VERSION };
         let (mut client, mut server) = tokio::io::duplex(1024);
         let write_task = tokio::spawn(async move { write_frame(&mut client, &msg).await });
         let read_task = tokio::spawn(async move { read_frame(&mut server).await });
         write_task.await.unwrap().unwrap();
         let got = read_task.await.unwrap().unwrap().unwrap();
         match got {
-            PeerMessage::Hello { controller_id } => assert_eq!(controller_id, "test-ctl"),
+            PeerMessage::Hello { controller_id, conn_index, proto } => {
+                assert_eq!(controller_id, "test-ctl");
+                assert_eq!(conn_index, 2);
+                assert_eq!(proto, PEER_PROTO_VERSION);
+            }
             _ => panic!("wrong variant"),
         }
     }
 
     #[tokio::test]
     async fn frame_roundtrip_update_message() {
-        let update = StateUpdate {
+        let update = TypedStateUpdate {
             key: StateKey::Pmk { client: "aa:bb".into(), pmkid: "xyz".into() },
-            value: serde_json::json!({"pmk": "abc"}),
+            value: crate::StateValue::Pmk(crate::PmkRecord {
+                pmk: [1u8; 32],
+                msk: vec![2, 3],
+                pmkid: [4u8; 16],
+            }),
             version: Version { timestamp_ms: 12345, controller_id: "a".into(), seq: 7 },
             expires_at_ms: Some(999),
         };
@@ -833,9 +1085,50 @@ mod frame_tests {
             PeerMessage::Update(u) => {
                 assert_eq!(u.version.seq, 7);
                 assert_eq!(u.expires_at_ms, Some(999));
+                assert_eq!(
+                    u.value,
+                    crate::StateValue::Pmk(crate::PmkRecord {
+                        pmk: [1u8; 32],
+                        msk: vec![2, 3],
+                        pmkid: [4u8; 16],
+                    })
+                );
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_json_peer_frame_is_read_and_new_hello_keeps_compat_fields() {
+        let msg = PeerMessage::Hello {
+            controller_id: "old-ctl".into(),
+            conn_index: 0,
+            proto: 0,
+        };
+        let body = crate::peer::message_to_legacy_json(&msg).unwrap();
+        let mut stream: Vec<u8> = Vec::new();
+        stream.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&body);
+        let mut cursor = std::io::Cursor::new(stream);
+        let got = read_frame(&mut cursor).await.unwrap().unwrap();
+        match got {
+            PeerMessage::Hello { controller_id, proto, .. } => {
+                assert_eq!(controller_id, "old-ctl");
+                assert_eq!(proto, 0);
+            }
+            _ => panic!("wrong legacy variant"),
+        }
+
+        let new_hello = PeerMessage::Hello {
+            controller_id: "new-ctl".into(),
+            conn_index: 1,
+            proto: PEER_PROTO_VERSION,
+        };
+        let json = crate::peer::message_to_legacy_json(&new_hello).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["type"], "hello");
+        assert_eq!(value["controller_id"], "new-ctl");
+        assert_eq!(value["proto"], 1);
     }
 
     #[tokio::test]

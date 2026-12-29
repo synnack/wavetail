@@ -9,6 +9,7 @@ pub mod sae;
 pub mod api;
 pub mod agent_bus;
 pub mod agent_bus_pb;
+pub mod peer_pb;
 #[cfg(test)]
 mod agent_bus_tests;
 pub mod auth;
@@ -136,6 +137,16 @@ pub enum StateKey {
 pub struct StateUpdate {
     pub key: StateKey,
     pub value: serde_json::Value,
+    pub version: Version,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Peer-sync update carrying the typed in-memory value instead of
+/// materializing JSON on the hot PMK/state replication path.
+#[derive(Clone, Debug)]
+pub struct TypedStateUpdate {
+    pub key: StateKey,
+    pub value: StateValue,
     pub version: Version,
     pub expires_at_ms: Option<u64>,
 }
@@ -1370,6 +1381,18 @@ impl StateStore {
         )
     }
 
+    /// Apply a typed update received from the peer without JSON conversion.
+    pub(crate) fn apply_remote_typed(&self, update: TypedStateUpdate) -> bool {
+        self.apply_local(
+            update.key,
+            update.value,
+            update.version,
+            update.expires_at_ms,
+            false,
+            true,
+        )
+    }
+
     fn apply_local(
         &self,
         key: StateKey,
@@ -2346,6 +2369,20 @@ impl StateStore {
             .collect()
     }
 
+    /// Drain queued peer updates retaining their typed in-memory values.
+    pub(crate) fn drain_pending_typed(&self, limit: usize) -> Vec<TypedStateUpdate> {
+        let mut q = self.pending.lock().unwrap();
+        let n = q.len().min(limit);
+        q.drain(..n)
+            .map(|p| TypedStateUpdate {
+                key: (*p.key).clone(),
+                value: (*p.value).clone(),
+                version: (*p.version).clone(),
+                expires_at_ms: p.expires_at_ms,
+            })
+            .collect()
+    }
+
     /// Resolves when a local write queues a peer update, so peer sync can
     /// forward PMK/state changes immediately instead of polling.
     pub async fn pending_notified(&self) {
@@ -2395,6 +2432,20 @@ impl StateStore {
             .map(|e| StateUpdate {
                 key: e.key().as_ref().clone(),
                 value: e.value.to_json(),
+                version: e.version.as_ref().clone(),
+                expires_at_ms: e.expires_at_ms,
+            })
+            .collect()
+    }
+
+    /// Typed snapshot for peer replication without JSON materialization.
+    pub(crate) fn snapshot_typed(&self, at_ms: u64) -> Vec<TypedStateUpdate> {
+        self.map
+            .iter()
+            .filter(|e| e.expires_at_ms.map(|x| x > at_ms).unwrap_or(true))
+            .map(|e| TypedStateUpdate {
+                key: e.key().as_ref().clone(),
+                value: e.value.as_ref().clone(),
                 version: e.version.as_ref().clone(),
                 expires_at_ms: e.expires_at_ms,
             })

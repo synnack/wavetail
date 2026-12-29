@@ -1930,3 +1930,67 @@ fn controller_threads_and_eap_relay_are_bounded_async_workers() {
     assert!(ansible.contains("LimitNOFILE=65536"),
             "controller service must allow 1024-client EAP sessions and sockets");
 }
+
+#[test]
+fn eap_reactor_fuses_exchange_completion() {
+    let relay = include_str!("eap_relay.rs");
+    for marker in [
+        "struct FusedEapJob",
+        "struct FusedEapPending",
+        "fn enqueue_fused_eap",
+        "fn prepare_fused_eap_job",
+        "fn finish_fused_eap",
+        "eap_queue: Mutex<Vec<FusedEapJob>>",
+    ] {
+        assert!(relay.contains(marker), "fused EAP reactor marker missing: {marker}");
+    }
+    let submit_async = relay
+        .find("pub fn submit_async(")
+        .expect("submit_async definition");
+    let submit_body = &relay[submit_async..];
+    let submit_end = submit_body.find("\npub fn submit_blocking").unwrap_or(submit_body.len());
+    assert!(submit_body[..submit_end].contains("enqueue_fused_eap"),
+            "dataplane submit_async must enqueue fused reactor jobs");
+    assert!(relay.contains("fused_owned_submit_completes_on_reactor_and_returns_frames"),
+            "fused reactor completion path needs a test");
+}
+
+#[test]
+fn peer_sync_uses_prost_multiconn_and_typed_updates() {
+    let transport = include_str!("transport.rs");
+    let peer = include_str!("peer.rs");
+    let peer_proto = include_str!("../../proto/peer.proto");
+    let peer_pb = include_str!("peer_pb.rs");
+    for marker in [
+        "pub(crate) const PEER_CONNS: usize = 4;",
+        "write_frame_proto",
+        "read_frame_detect",
+        "drain_pending_typed",
+        "flush_pending_updates",
+        "peer_proto_tx_frames",
+        "legacy_json_peer_frame_is_read_and_new_hello_keeps_compat_fields",
+    ] {
+        assert!(transport.contains(marker), "prost multi-connection peer transport marker missing: {marker}");
+    }
+    for marker in [
+        "message_to_proto",
+        "message_from_proto",
+        "message_to_legacy_json",
+        "message_from_legacy_json",
+        "apply_remote_typed",
+        "snapshot_typed",
+        "proto_round_trip_all_typed_values",
+    ] {
+        assert!(peer.contains(marker), "typed prost peer sync marker missing: {marker}");
+    }
+    assert!(peer_proto.contains("message PeerMessage") &&
+            peer_proto.contains("message PeerStateValue") &&
+            peer_proto.contains("message PeerPmkRecord") &&
+            peer_proto.contains("oneof kind"),
+            "peer protobuf schema must carry typed state values");
+    assert!(peer_pb.contains("pub struct PeerMessage") &&
+            peer_pb.contains("pub struct PeerStateValue"),
+            "generated prost peer codec missing");
+    assert!(!transport.contains("let body = serde_json::to_vec(msg)"),
+            "peer steady-state wire must not JSON-serialize whole messages");
+}
