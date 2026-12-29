@@ -60,6 +60,9 @@ automatically on GitHub.
   quorum cluster.
 - mTLS control plane for agents and administrators, with certificate roles for
   controllers, APs and UI users.
+- Control plane optimized for re-authentication storms: at least 20,000
+  re-authentications per second with an 80,000-client base load, per
+  controller.
 - RADIUS/RadSec proxy in front of FreeRADIUS: UDP auth/accounting and RadSec
   listeners, shared-secret re-signing, Message-Authenticator handling,
   User-Password re-encryption, MS-MPPE key decryption/re-encryption, PMK/PMKID
@@ -105,7 +108,13 @@ automatically on GitHub.
 - Dynamic VLAN assignment from RADIUS RFC 2868 `Tunnel-Private-Group-ID`:
   enterprise-only, restricted to the declared `vlans {}` allowlist, with
   AP-authenticated hostapd dynamic VLANs and controller-keyed per-client VLAN
-  steering in the split-MAC dataplane. Dynamic roles/ACLs remain future work.
+  steering in the split-MAC dataplane.
+- PPSK (Private Pre-Shared Key) with client roles: per-identity PSKs on a
+  shared SSID, each mapped to a fleet-declared `client-role`. A role assigns
+  a VLAN and stateless, directional ACLs — a base policy (`none`,
+  `outbound-only` or `default-deny`) plus per-rule source/destination
+  prefixes, protocol and ports — compiled once and evaluated per packet in
+  the data plane. Roles are also assigned by RADIUS `Filter-Id`.
 - Controller-keyed BSS support: the controller terminates the 4-way handshake
   and key delivery, with patched hostapd/mt76 support for keyed BSSes.
 - Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
