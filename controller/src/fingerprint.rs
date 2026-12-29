@@ -7,7 +7,6 @@
 //! earlier non-empty fields, and all raw source data is exposed alongside the
 //! derived classification so conflicting signals stay visible.
 
-#![allow(clippy::cast_possible_truncation)] // explicit range-bounded casts; keep conversions branch-free
 use crate::{now_ms, StateKey, StateStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1001,7 +1000,6 @@ fn satori_entries_differ(a: &SatoriEntry, b: &SatoriEntry) -> bool {
         || a.device_vendor != b.device_vendor
 }
 
-#[allow(clippy::items_after_statements)]
 fn match_satori_dhcp(
     db: &HuginnDb,
     option55: &[u8],
@@ -1102,7 +1100,6 @@ fn match_satori_dhcp(
     best.map(|(m, _)| m)
 }
 
-#[allow(clippy::items_after_statements)]
 fn match_satori_dhcpv6(
     db: &HuginnDb,
     oro: &[u16],
@@ -1473,7 +1470,6 @@ fn vendor_fallback(vendor: &str) -> Option<(&'static str, &'static str)> {
     classify_with_db(f, load_huginn_db())
 }
 
-#[allow(clippy::too_many_lines)]
 fn classify_with_db(f: &HashMap<String, Value, impl std::hash::BuildHasher>, db: &HuginnDb) -> DeviceClass {
     let vendor = f.get("oui_vendor").and_then(|v| v.as_str()).map(String::from);
     let mac_randomized = f.get("mac_randomized").and_then(serde_json::Value::as_bool).unwrap_or(false);
