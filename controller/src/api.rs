@@ -1756,7 +1756,9 @@ pub(crate) async fn route_proto(
             if !req.client.starts_with("ap:") || req.field.is_empty() || req.field.len() > 64 {
                 return error_response("400 Bad Request", "invalid state key");
             }
-            if !is_admin && req.client != format!("ap:{cn}") {
+            if !is_admin
+                && (req.client != format!("ap:{cn}") || req.field != "pstore")
+            {
                 return error_response("403 Forbidden", "state key not owned by AP");
             }
             let expires = (req.ttl_ms > 0).then(|| now_ms().saturating_add(req.ttl_ms));
@@ -2358,11 +2360,14 @@ fn strip_controller_keyed_secrets(v: &mut serde_json::Value) {
     }
     if crate::encryption::is_enterprise(&enc) {
         // The controller is the NAS for controller-keyed enterprise BSSes,
-        // so the untrusted AP never needs the RADIUS shared secrets.
-        for field in ["radius_secret", "auth_secret", "acct_secret", "dae_secret"] {
-            if obj.contains_key(field) {
-                obj.insert(field.into(), serde_json::json!(""));
-            }
+        // so the untrusted AP never needs any RADIUS settings.
+        for field in [
+            "radius_server", "radius_secret",
+            "auth_server", "auth_port", "auth_secret",
+            "acct_server", "acct_port", "acct_secret",
+            "dae_client", "dae_port", "dae_secret",
+        ] {
+            obj.remove(field);
         }
     }
 }
@@ -2532,26 +2537,32 @@ fn build_desired_state(store: &StateStore, cn: &str) -> Vec<u8> {
             for vid in vids {
                 let key = vid.to_string();
                 if let Some(vc) = all_vlans.get(&key) {
-                    let mut entry = vc.clone();
-                    if let Some(obj) = entry.as_object_mut() {
-                        if let Some(mode) = profile_mode {
-                            obj.insert("tunnel_mode".into(), serde_json::json!(mode));
-                        } else if !obj.contains_key("tunnel_mode") {
-                            obj.insert("tunnel_mode".into(), serde_json::json!("local-breakout"));
-                        }
-                        // Keep the AP-side br100.<vid> L3 interface working
-                        // for routed IPv4 subnets (old `subnet` field).
-                        if !obj.contains_key("subnet") {
-                            if let Some(s4) = obj
-                                .get("routed_interface")
+                    // The AP only needs its tunnel identity plus the optional
+                    // br100.<vid> L3 subnet. Controller ports, routed-interface
+                    // DHCP/RA policy, and nameservers stay on the controller.
+                    let mut entry = serde_json::Map::new();
+                    if let Some(v) = vc.get("vni") {
+                        entry.insert("vni".into(), v.clone());
+                    }
+                    if let Some(v) = vc.get("tagged") {
+                        entry.insert("tagged".into(), v.clone());
+                    }
+                    let mode = profile_mode
+                        .or_else(|| vc.get("tunnel_mode").and_then(|v| v.as_str()))
+                        .unwrap_or("local-breakout");
+                    entry.insert("tunnel_mode".into(), serde_json::json!(mode));
+                    let subnet = vc
+                        .get("subnet")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            vc.get("routed_interface")
                                 .and_then(|ri| ri.get("subnet_ipv4"))
                                 .and_then(|v| v.as_str())
-                            {
-                                obj.insert("subnet".into(), serde_json::json!(s4));
-                            }
-                        }
+                        });
+                    if let Some(subnet) = subnet {
+                        entry.insert("subnet".into(), serde_json::json!(subnet));
                     }
-                    used_vlans.insert(key, entry);
+                    used_vlans.insert(key, serde_json::Value::Object(entry));
                 }
             }
         }
@@ -3906,6 +3917,69 @@ mod tests {
         let get_body = br#"{"key":{"kind":"user_field","client":"aa","field":"ap"}}"#;
         let got = route(&store, "POST", "/v1/state/get", get_body, true, Some("controller0"), None).await;
         assert_eq!(body_json(&got)["value"], "ap1");
+    }
+
+    #[tokio::test]
+    async fn ap_state_set_proto_only_writes_own_ap_key() {
+        use prost::Message as _;
+        let store = StateStore::new("controller0");
+        let req = |client: &str, field: &str| {
+            crate::agent_bus_pb::StateSetRequest {
+                client: client.into(),
+                field: field.into(),
+                value: "crash".into(),
+                ttl_ms: 1000,
+            }
+            .encode_to_vec()
+        };
+        let own = route_proto(
+            &store, "POST", "/v1/state/set", &req("ap:ap1", "pstore"),
+            false, Some("ap1"), None, None,
+        ).await;
+        assert!(status(&own).contains("200"));
+        assert!(store.get(
+            &StateKey::UserField { client: "ap:ap1".into(), field: "pstore".into() },
+            now_ms(),
+        ).is_some());
+
+        for (client, field) in [("ap:ap2", "pstore"), ("ap:ap1", "profile")] {
+            let denied = route_proto(
+                &store, "POST", "/v1/state/set", &req(client, field),
+                false, Some("ap1"), None, None,
+            ).await;
+            assert!(status(&denied).contains("403"), "{client}/{field}: {}", String::from_utf8_lossy(&denied));
+        }
+        assert!(store.get(
+            &StateKey::UserField { client: "ap:ap2".into(), field: "pstore".into() },
+            now_ms(),
+        ).is_none());
+        assert!(store.get(
+            &StateKey::UserField { client: "ap:ap1".into(), field: "profile".into() },
+            now_ms(),
+        ).is_none());
+
+        let admin = route_proto(
+            &store, "POST", "/v1/state/set", &req("ap:ap2", "pstore"),
+            true, Some("controller0"), None, None,
+        ).await;
+        assert!(status(&admin).contains("200"));
+    }
+
+    #[tokio::test]
+    async fn pmksa_get_rejects_open_profile_on_ap() {
+        let store = StateStore::new("controller0");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifname": "w2v5", "ssid": "guest", "encryption": "open",
+                "ft": true,
+            }),
+            None,
+        );
+        let body = br#"{"mac":"02:00:00:00:00:aa","iface":"w2v5"}"#;
+        let resp = route(&store, "POST", "/v1/agent/pmksa/get", body, false, Some("ap1"), None).await;
+        assert!(status(&resp).contains("200"));
+        assert!(body_json(&resp)["pmksa"].is_null());
     }
 
     #[tokio::test]
@@ -5337,6 +5411,11 @@ ap "a1" {
             "AP VLAN tunnel mode must come from the profile, not global vlans");
         assert_eq!(body["vlans"]["101"]["vni"], 101);
         assert_eq!(body["vlans"]["101"]["subnet"], "10.0.101.0/24");
+        assert!(body["vlans"]["101"].get("controller_ports").is_none(),
+            "controller port bindings are controller-side: {}", body["vlans"]["101"]);
+        assert!(body["vlans"]["101"].get("routed_interface").is_none(),
+            "full routed-interface policy is controller-side: {}", body["vlans"]["101"]);
+        assert!(body["vlans"]["101"].get("name").is_none(), "{}", body["vlans"]["101"]);
         assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
     }
 
@@ -5397,6 +5476,56 @@ ap "a1" {
         assert!(String::from_utf8_lossy(&resp).contains("200"));
         let get = route(&store, "GET", "/v1/agent/desired", b"", false, Some("x"), None).await;
         assert!(String::from_utf8_lossy(&get).contains("\"ssid\":\"s\""));
+    }
+
+    #[tokio::test]
+    async fn desired_state_carries_only_own_area_mdns_and_no_floorplan_data() {
+        let store = StateStore::new("ctl");
+        store.set_local(
+            StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({
+                "area": "lobby",
+                "floor": "1", "position": "2,5", "height": 3.0,
+                "mdns_whitelist_active": true,
+                "mdns_devices": [
+                    {"mac": "aa:bb:cc:dd:ee:01", "services": ["_ipp._tcp"], "vlans": [5]}
+                ],
+            }),
+            None,
+        );
+        store.set_local(
+            StateKey::UserField { client: "ap:ap2".into(), field: "fleet".into() },
+            serde_json::json!({
+                "area": "warehouse",
+                "floor": "2", "position": "8,9", "height": 4.0,
+                "mdns_whitelist_active": true,
+                "mdns_devices": [
+                    {"mac": "aa:bb:cc:dd:ee:02", "services": ["_http._tcp"], "vlans": [6]}
+                ],
+            }),
+            None,
+        );
+        let fp = crate::rf::Floorplan {
+            floor: "1".into(), site: "s".into(), holes: vec![], name: "F".into(),
+            width_m: 50.0, height_m: 50.0,
+            image_svg: Some("<svg>TOP-SECRET-FLOORPLAN</svg>".into()),
+            scale_m_per_unit: 1.0, scale_source: String::new(), scale_confidence: 1.0,
+            walls: vec![], ap_placements: vec![],
+            areas: Vec::new(), default_wall_profile: None,
+            default_wall_attenuation_db: 3.0, floor_attenuation_db: 12.0,
+            z_m: Some(0.0),
+        };
+        crate::rf::save_floorplan(&store, &fp).unwrap();
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let text = String::from_utf8_lossy(&resp[split + 4..]).to_string();
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mdns = body["mdns_devices"].as_array().unwrap();
+        assert_eq!(mdns.len(), 1, "{mdns:?}");
+        assert_eq!(mdns[0]["mac"], "aa:bb:cc:dd:ee:01");
+        assert!(!text.contains("warehouse"), "other area leaked: {text}");
+        assert!(!text.contains("TOP-SECRET-FLOORPLAN"), "floorplan image leaked: {text}");
+        assert!(body.get("floorplan").is_none() && body.get("areas").is_none());
     }
 
     #[tokio::test]
@@ -5470,7 +5599,11 @@ ap "a1" {
         let pm1: Vec<&str> = d1["pmksa"].as_array().unwrap().iter()
             .filter_map(|p| p["iface"].as_str()).collect();
         assert_eq!(pm1, vec!["w2v5"], "only local keyed SSID PMKSA");
-        assert_eq!(d1["profiles"].as_array().unwrap().len(), 2);
+        let mut prof1: Vec<&str> = d1["profiles"].as_array().unwrap().iter()
+            .filter_map(|p| p["ssid"].as_str()).collect();
+        prof1.sort_unstable();
+        assert_eq!(prof1, vec!["guest", "lab-psk"]);
+        assert!(!prof1.contains(&"other-psk"), "other AP's profile must not leak");
 
         let d2 = desired(&store, "ap2").await;
         let auth2: Vec<&str> = d2["authorize"].as_array().unwrap().iter()
@@ -5481,6 +5614,9 @@ ap "a1" {
         let pm2: Vec<&str> = d2["pmksa"].as_array().unwrap().iter()
             .filter_map(|p| p["iface"].as_str()).collect();
         assert_eq!(pm2, vec!["w2v5"]);
+        let prof2: Vec<&str> = d2["profiles"].as_array().unwrap().iter()
+            .filter_map(|p| p["ssid"].as_str()).collect();
+        assert_eq!(prof2, vec!["other-psk"]);
     }
 
     #[tokio::test]
@@ -5516,25 +5652,34 @@ ap "a1" {
             }),
             None,
         );
-        for (ap, expect_secret) in [
-            ("keyed-ap", ""),
-            ("ap-keyed", "ap-needs-this"),
-        ] {
+        let radius_fields = [
+            "radius_server", "radius_secret",
+            "auth_server", "auth_port", "auth_secret",
+            "acct_server", "acct_port", "acct_secret",
+            "dae_client", "dae_port", "dae_secret",
+        ];
+        for (ap, keyed) in [("keyed-ap", true), ("ap-keyed", false)] {
             let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some(ap), None).await;
             let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
             let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
             let p = &v["profiles"][0];
-            assert_eq!(p["radius_secret"], expect_secret, "{ap}: {p}");
-            assert_eq!(p["auth_secret"], expect_secret, "{ap}: {p}");
-            assert_eq!(p["acct_secret"], expect_secret, "{ap}: {p}");
-            assert_eq!(p["dae_secret"], expect_secret, "{ap}: {p}");
-            assert_eq!(p["radius_server"], "10.0.0.44");
+            for field in radius_fields {
+                if keyed {
+                    assert!(p.get(field).is_none(), "{ap} must not carry {field}: {p}");
+                } else {
+                    assert!(p.get(field).is_some(), "{ap} needs {field}: {p}");
+                }
+            }
+            if !keyed {
+                assert_eq!(p["radius_secret"], "ap-needs-this");
+                assert_eq!(p["radius_server"], "10.0.0.44");
+            }
         }
         let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("legacy-ap"), None).await;
         let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
-        assert_eq!(v["profile"]["radius_secret"], "");
-        assert_eq!(v["profile"]["auth_secret"], "");
+        assert!(v["profile"].get("radius_secret").is_none(), "{}", v["profile"]);
+        assert!(v["profile"].get("auth_secret").is_none(), "{}", v["profile"]);
     }
 }
 
@@ -6176,6 +6321,35 @@ ap "ap1" {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn ap_certificate_cannot_access_operator_routes() {
+        let (mgr, dir) = manager("ap-operator-denied");
+        let store = mgr.store.clone();
+        let config = route_config_inner(
+            &mgr, "GET", "/v1/config/active", b"", false, Some("ap1"), false,
+        ).await;
+        assert!(String::from_utf8_lossy(&config).starts_with("HTTP/1.1 403"));
+        for (method, path, body) in [
+            ("GET", "/v1/ui/overview", &b""[..]),
+            ("GET", "/metrics", &b""[..]),
+            ("POST", "/v1/state/get", br#"{"key":{"kind":"user_field","client":"aa","field":"ap"}}"#),
+            ("POST", "/v1/admin/blacklist/add", br#"{"mac":"02:00:00:00:00:99"}"#),
+            ("POST", "/v1/admin/client/kick", br#"{"mac":"02:00:00:00:00:99"}"#),
+            ("POST", "/v1/ha/uplink", br#"{"healthy":true}"#),
+            ("POST", "/v1/floorplan/import", br#"{}"#),
+        ] {
+            let resp = route_inner(
+                &store, method, path, body, false, Some("ap1"), None, Some(&mgr),
+            ).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"),
+                "AP cert must not access {method} {path}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }
 
 
@@ -6476,5 +6650,46 @@ mod private_psk_api_tests {
             .unwrap();
         assert_eq!(stored["key"], "fallback-pass");
         assert_eq!(stored["private_psks"][0]["key"], "alice-pass");
+    }
+
+    #[tokio::test]
+    async fn local_breakout_ppsk_desired_profile_keeps_ap_key_material() {
+        let store = StateStore::new("local-breakout-ppsk");
+        for (iface, enc) in [("w2v5", "wpa2-psk"), ("w5v5", "wpa3-sae")] {
+            store.set_local(
+                StateKey::UserField {
+                    client: "ap:ap1".into(),
+                    field: format!("profile:{iface}"),
+                },
+                serde_json::json!({
+                    "ifaces": iface,
+                    "ifname": iface,
+                    "ssid": format!("ppsk-{iface}"),
+                    "encryption": enc,
+                    "key": "fallback-pass",
+                    "tunnel_mode": "local-breakout",
+                    "controller_keyed": false,
+                    "private_psks": [
+                        {"name": "alice", "key": "alice-pass", "mac": "02:00:00:00:00:11",
+                         "vlan": 105, "client_role": "iot"}
+                    ],
+                }),
+                None,
+            );
+        }
+        let resp = route(&store, "GET", "/v1/agent/desired", b"", false, Some("ap1"), None).await;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let desired: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+        let profiles = desired["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 2);
+        for prof in profiles {
+            assert_eq!(prof["tunnel_mode"], "local-breakout", "{prof}");
+            assert_eq!(prof["key"], "fallback-pass", "{prof}");
+            let ppsk = &prof["private_psks"][0];
+            assert_eq!(ppsk["name"], "alice", "{prof}");
+            assert_eq!(ppsk["key"], "alice-pass", "{prof}");
+            assert_eq!(ppsk["vlan"], 105, "{prof}");
+            assert_eq!(ppsk["client_role"], "iot", "{prof}");
+        }
     }
 }
