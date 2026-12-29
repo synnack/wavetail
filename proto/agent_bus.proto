@@ -319,8 +319,141 @@ message TransportResponse {
   string public_key = 3;
 }
 
-// Dynamic desired-state payload (JSON bytes carried inside the protobuf
-// frame; the AP/controller transport itself is raw delimited protobuf).
+message DesiredPrivatePsk {
+  string name = 1;
+  string mac = 2;
+  string key = 3;
+  optional uint32 vlan = 4;
+  string client_role = 5;
+}
+
+message DesiredProfile {
+  optional bool enabled = 1;
+  string ifaces = 2;
+  string ifname = 3;
+  string device = 4;
+  string ssid = 5;
+  string encryption = 6;
+  string key = 7;
+  string country = 8;
+  string auth_server = 9;
+  string auth_port = 10;
+  string auth_secret = 11;
+  string acct_server = 12;
+  string acct_port = 13;
+  string acct_secret = 14;
+  string dae_client = 15;
+  string dae_port = 16;
+  string dae_secret = 17;
+  string radius_server = 18;
+  string radius_secret = 19;
+  string tunnel_mode = 20;
+  optional int32 vlan = 21;
+  optional bool dynamic_vlan = 22;
+  repeated uint32 dynamic_vlans = 23;
+  optional bool controller_keyed = 24;
+  optional bool client_isolation = 25;
+  optional bool ft = 26;
+  optional bool okc = 27;
+  optional bool hidden_ssid = 28;
+  optional bool splitmac = 29;
+  string owe_transition_ifname = 30;
+  string mobility_domain = 31;
+  string r0kh_id = 32;
+  string ft_iface = 33;
+  repeated string r0kh = 34;
+  repeated string r1kh = 35;
+  string htmode = 36;
+  string dtim_period = 37;
+  optional bool ofdma = 38;
+  optional bool mu_mimo = 39;
+  optional bool airtime_fairness = 40;
+  optional int32 beacon_interval = 41;
+  repeated DesiredPrivatePsk private_psks = 42;
+  string band = 43;
+}
+
+message DesiredVlan {
+  string tunnel_mode = 1;
+  string subnet = 2;
+  optional int32 vni = 3;
+  optional bool tagged = 4;
+}
+
+message DesiredVlanEntry {
+  string key = 1;
+  DesiredVlan value = 2;
+}
+
+message DesiredNeighbor {
+  string bssid = 1;
+  string ssid = 2;
+  string neighbor_report = 3;
+}
+
+message DesiredNeighborList {
+  string ifname = 1;
+  repeated DesiredNeighbor entries = 2;
+}
+
+message DesiredBtm {
+  string mac = 1;
+  string target = 2;
+  string neighbor_report = 3;
+}
+
+message DesiredLocReq {
+  string mac = 1;
+  uint64 seq = 2;
+  string iface = 3;
+}
+
+message DesiredBlacklist {
+  string mac = 1;
+}
+
+message DesiredClientAction {
+  string mac = 1;
+  string action = 2;
+  uint64 seq = 3;
+}
+
+message DesiredMdnsDevice {
+  string mac = 1;
+  repeated string services = 2;
+}
+
+message DesiredUciEntry {
+  string key = 1;
+  string value = 2;
+}
+
+message DesiredBoolEntry {
+  string key = 1;
+  bool value = 2;
+}
+
 message DesiredState {
-  bytes payload = 1;
+  optional bool ap_ipsec = 1;
+  optional bool ap_wireguard = 2;
+  optional int32 min_rate_2g = 3;
+  optional int32 min_rate_5g = 4;
+  optional int32 mtu = 5;
+  string probe_domain = 6;
+  repeated uint32 probe_vlans = 7;
+  repeated DesiredUciEntry uci = 8;
+  repeated DesiredProfile profiles = 9;
+  optional DesiredProfile profile = 10;
+  repeated DesiredVlanEntry vlans = 11;
+  repeated DesiredBoolEntry controller_uplinks = 12;
+  optional bool mdns_whitelist_active = 13;
+  repeated DesiredMdnsDevice mdns_devices = 14;
+  string acl_nft = 15;
+  repeated DesiredNeighborList neighbors = 16;
+  repeated DesiredBtm btm = 17;
+  optional DesiredLocReq loc_req = 18;
+  repeated DesiredBlacklist blacklist = 19;
+  repeated DesiredClientAction client_actions = 20;
+  repeated AuthorizeAction authorize = 21;
+  repeated PmksaInfo pmksa = 22;
 }

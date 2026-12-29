@@ -494,10 +494,239 @@ pub struct TransportResponse {
     #[prost(string, tag = "3")]
     pub public_key: ::prost::alloc::string::String,
 }
-/// Dynamic desired-state payload (JSON bytes carried inside the protobuf
-/// frame; the AP/controller transport itself is raw delimited protobuf).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredPrivatePsk {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "4")]
+    pub vlan: ::core::option::Option<u32>,
+    #[prost(string, tag = "5")]
+    pub client_role: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredProfile {
+    #[prost(bool, optional, tag = "1")]
+    pub enabled: ::core::option::Option<bool>,
+    #[prost(string, tag = "2")]
+    pub ifaces: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub ifname: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub device: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub ssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub encryption: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub country: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub auth_server: ::prost::alloc::string::String,
+    #[prost(string, tag = "10")]
+    pub auth_port: ::prost::alloc::string::String,
+    #[prost(string, tag = "11")]
+    pub auth_secret: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub acct_server: ::prost::alloc::string::String,
+    #[prost(string, tag = "13")]
+    pub acct_port: ::prost::alloc::string::String,
+    #[prost(string, tag = "14")]
+    pub acct_secret: ::prost::alloc::string::String,
+    #[prost(string, tag = "15")]
+    pub dae_client: ::prost::alloc::string::String,
+    #[prost(string, tag = "16")]
+    pub dae_port: ::prost::alloc::string::String,
+    #[prost(string, tag = "17")]
+    pub dae_secret: ::prost::alloc::string::String,
+    #[prost(string, tag = "18")]
+    pub radius_server: ::prost::alloc::string::String,
+    #[prost(string, tag = "19")]
+    pub radius_secret: ::prost::alloc::string::String,
+    #[prost(string, tag = "20")]
+    pub tunnel_mode: ::prost::alloc::string::String,
+    #[prost(int32, optional, tag = "21")]
+    pub vlan: ::core::option::Option<i32>,
+    #[prost(bool, optional, tag = "22")]
+    pub dynamic_vlan: ::core::option::Option<bool>,
+    #[prost(uint32, repeated, tag = "23")]
+    pub dynamic_vlans: ::prost::alloc::vec::Vec<u32>,
+    #[prost(bool, optional, tag = "24")]
+    pub controller_keyed: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "25")]
+    pub client_isolation: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "26")]
+    pub ft: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "27")]
+    pub okc: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "28")]
+    pub hidden_ssid: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "29")]
+    pub splitmac: ::core::option::Option<bool>,
+    #[prost(string, tag = "30")]
+    pub owe_transition_ifname: ::prost::alloc::string::String,
+    #[prost(string, tag = "31")]
+    pub mobility_domain: ::prost::alloc::string::String,
+    #[prost(string, tag = "32")]
+    pub r0kh_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "33")]
+    pub ft_iface: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "34")]
+    pub r0kh: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "35")]
+    pub r1kh: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "36")]
+    pub htmode: ::prost::alloc::string::String,
+    #[prost(string, tag = "37")]
+    pub dtim_period: ::prost::alloc::string::String,
+    #[prost(bool, optional, tag = "38")]
+    pub ofdma: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "39")]
+    pub mu_mimo: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "40")]
+    pub airtime_fairness: ::core::option::Option<bool>,
+    #[prost(int32, optional, tag = "41")]
+    pub beacon_interval: ::core::option::Option<i32>,
+    #[prost(message, repeated, tag = "42")]
+    pub private_psks: ::prost::alloc::vec::Vec<DesiredPrivatePsk>,
+    #[prost(string, tag = "43")]
+    pub band: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredVlan {
+    #[prost(string, tag = "1")]
+    pub tunnel_mode: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub subnet: ::prost::alloc::string::String,
+    #[prost(int32, optional, tag = "3")]
+    pub vni: ::core::option::Option<i32>,
+    #[prost(bool, optional, tag = "4")]
+    pub tagged: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredVlanEntry {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub value: ::core::option::Option<DesiredVlan>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredNeighbor {
+    #[prost(string, tag = "1")]
+    pub bssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub ssid: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub neighbor_report: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredNeighborList {
+    #[prost(string, tag = "1")]
+    pub ifname: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub entries: ::prost::alloc::vec::Vec<DesiredNeighbor>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredBtm {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub target: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub neighbor_report: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredLocReq {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    #[prost(string, tag = "3")]
+    pub iface: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredBlacklist {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredClientAction {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub action: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredMdnsDevice {
+    #[prost(string, tag = "1")]
+    pub mac: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "2")]
+    pub services: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredUciEntry {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DesiredBoolEntry {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub value: bool,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DesiredState {
-    #[prost(bytes = "vec", tag = "1")]
-    pub payload: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, optional, tag = "1")]
+    pub ap_ipsec: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "2")]
+    pub ap_wireguard: ::core::option::Option<bool>,
+    #[prost(int32, optional, tag = "3")]
+    pub min_rate_2g: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    pub min_rate_5g: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "5")]
+    pub mtu: ::core::option::Option<i32>,
+    #[prost(string, tag = "6")]
+    pub probe_domain: ::prost::alloc::string::String,
+    #[prost(uint32, repeated, tag = "7")]
+    pub probe_vlans: ::prost::alloc::vec::Vec<u32>,
+    #[prost(message, repeated, tag = "8")]
+    pub uci: ::prost::alloc::vec::Vec<DesiredUciEntry>,
+    #[prost(message, repeated, tag = "9")]
+    pub profiles: ::prost::alloc::vec::Vec<DesiredProfile>,
+    #[prost(message, optional, tag = "10")]
+    pub profile: ::core::option::Option<DesiredProfile>,
+    #[prost(message, repeated, tag = "11")]
+    pub vlans: ::prost::alloc::vec::Vec<DesiredVlanEntry>,
+    #[prost(message, repeated, tag = "12")]
+    pub controller_uplinks: ::prost::alloc::vec::Vec<DesiredBoolEntry>,
+    #[prost(bool, optional, tag = "13")]
+    pub mdns_whitelist_active: ::core::option::Option<bool>,
+    #[prost(message, repeated, tag = "14")]
+    pub mdns_devices: ::prost::alloc::vec::Vec<DesiredMdnsDevice>,
+    #[prost(string, tag = "15")]
+    pub acl_nft: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "16")]
+    pub neighbors: ::prost::alloc::vec::Vec<DesiredNeighborList>,
+    #[prost(message, repeated, tag = "17")]
+    pub btm: ::prost::alloc::vec::Vec<DesiredBtm>,
+    #[prost(message, optional, tag = "18")]
+    pub loc_req: ::core::option::Option<DesiredLocReq>,
+    #[prost(message, repeated, tag = "19")]
+    pub blacklist: ::prost::alloc::vec::Vec<DesiredBlacklist>,
+    #[prost(message, repeated, tag = "20")]
+    pub client_actions: ::prost::alloc::vec::Vec<DesiredClientAction>,
+    #[prost(message, repeated, tag = "21")]
+    pub authorize: ::prost::alloc::vec::Vec<AuthorizeAction>,
+    #[prost(message, repeated, tag = "22")]
+    pub pmksa: ::prost::alloc::vec::Vec<PmksaInfo>,
 }

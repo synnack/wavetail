@@ -1290,6 +1290,172 @@ fn handle_agent_auth_raw(
         response("200 OK", &serde_json::json!({"ok": true, "frame": frame_hex}))
 }
 
+fn desired_profile_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredProfile {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let ob = |k: &str| v.get(k).and_then(|x| x.as_bool());
+    let oi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|n| n as i32);
+    let arr = |k: &str| v.get(k).and_then(|x| x.as_array());
+    crate::agent_bus_pb::DesiredProfile {
+        enabled: ob("enabled"),
+        ifaces: s("ifaces"),
+        ifname: s("ifname"),
+        device: s("device"),
+        ssid: s("ssid"),
+        encryption: s("encryption"),
+        key: s("key"),
+        country: s("country"),
+        auth_server: s("auth_server"),
+        auth_port: s("auth_port"),
+        auth_secret: s("auth_secret"),
+        acct_server: s("acct_server"),
+        acct_port: s("acct_port"),
+        acct_secret: s("acct_secret"),
+        dae_client: s("dae_client"),
+        dae_port: s("dae_port"),
+        dae_secret: s("dae_secret"),
+        radius_server: s("radius_server"),
+        radius_secret: s("radius_secret"),
+        tunnel_mode: s("tunnel_mode"),
+        vlan: oi("vlan"),
+        dynamic_vlan: ob("dynamic_vlan"),
+        dynamic_vlans: arr("dynamic_vlans").map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
+        controller_keyed: ob("controller_keyed"),
+        client_isolation: ob("client_isolation"),
+        ft: ob("ft"),
+        okc: ob("okc"),
+        hidden_ssid: ob("hidden_ssid"),
+        splitmac: ob("splitmac"),
+        owe_transition_ifname: s("owe_transition_ifname"),
+        mobility_domain: s("mobility_domain"),
+        r0kh_id: s("r0kh_id"),
+        ft_iface: s("ft_iface"),
+        r0kh: arr("r0kh").map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        r1kh: arr("r1kh").map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        htmode: s("htmode"),
+        dtim_period: s("dtim_period"),
+        ofdma: ob("ofdma"),
+        mu_mimo: ob("mu_mimo"),
+        airtime_fairness: ob("airtime_fairness"),
+        beacon_interval: oi("beacon_interval"),
+        private_psks: arr("private_psks").map(|a| a.iter().filter_map(|e| {
+            let obj = e.as_object()?;
+            let gs = |k: &str| obj.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(crate::agent_bus_pb::DesiredPrivatePsk {
+                name: gs("name"),
+                mac: gs("mac"),
+                key: gs("key"),
+                vlan: obj.get("vlan").and_then(|x| x.as_u64()).map(|n| n as u32),
+                client_role: gs("client_role"),
+            })
+        }).collect()).unwrap_or_default(),
+        band: s("band"),
+    }
+}
+
+fn desired_value_to_pb(v: &serde_json::Value) -> crate::agent_bus_pb::DesiredState {
+    let ob = |k: &str| v.get(k).and_then(|x| x.as_bool());
+    let oi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|n| n as i32);
+    let arr = |k: &str| v.get(k).and_then(|x| x.as_array());
+    let obj = |k: &str| v.get(k).and_then(|x| x.as_object());
+    let mut out = crate::agent_bus_pb::DesiredState {
+        ap_ipsec: ob("ap_ipsec"),
+        ap_wireguard: ob("ap_wireguard"),
+        min_rate_2g: oi("min_rate_2g"),
+        min_rate_5g: oi("min_rate_5g"),
+        mtu: oi("mtu"),
+        probe_domain: v.get("probe_domain").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        probe_vlans: arr("probe_vlans").map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
+        uci: obj("uci").map(|m| m.iter().filter_map(|(k, x)| x.as_str().map(|s| crate::agent_bus_pb::DesiredUciEntry { key: k.clone(), value: s.to_string() })).collect()).unwrap_or_default(),
+        profiles: arr("profiles").map(|a| a.iter().map(desired_profile_to_pb).collect()).unwrap_or_default(),
+        profile: v.get("profile").filter(|x| x.is_object()).map(desired_profile_to_pb),
+        vlans: obj("vlans").map(|m| m.iter().filter_map(|(k, x)| {
+            let o = x.as_object()?;
+            Some(crate::agent_bus_pb::DesiredVlanEntry {
+                key: k.clone(),
+                value: Some(crate::agent_bus_pb::DesiredVlan {
+                    tunnel_mode: o.get("tunnel_mode").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                    subnet: o.get("subnet").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                    vni: o.get("vni").and_then(|y| y.as_i64()).map(|n| n as i32),
+                    tagged: o.get("tagged").and_then(|y| y.as_bool()),
+                }),
+            })
+        }).collect()).unwrap_or_default(),
+        controller_uplinks: obj("controller_uplinks").map(|m| m.iter().filter_map(|(k, x)| x.as_bool().map(|b| crate::agent_bus_pb::DesiredBoolEntry { key: k.clone(), value: b })).collect()).unwrap_or_default(),
+        mdns_whitelist_active: ob("mdns_whitelist_active"),
+        mdns_devices: arr("mdns_devices").map(|a| a.iter().filter_map(|d| {
+            let o = d.as_object()?;
+            Some(crate::agent_bus_pb::DesiredMdnsDevice {
+                mac: o.get("mac").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                services: o.get("services").and_then(|x| x.as_array()).map(|s| s.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            })
+        }).collect()).unwrap_or_default(),
+        acl_nft: v.get("acl_nft").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        neighbors: obj("neighbors").map(|m| m.iter().map(|(ifname, x)| {
+            let entries = x.as_array().map(|a| a.iter().filter_map(|e| {
+                let o = e.as_object()?;
+                Some(crate::agent_bus_pb::DesiredNeighbor {
+                    bssid: o.get("bssid").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                    ssid: o.get("ssid").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                    neighbor_report: o.get("neighbor_report").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                })
+            }).collect()).unwrap_or_default();
+            crate::agent_bus_pb::DesiredNeighborList { ifname: ifname.clone(), entries }
+        }).collect()).unwrap_or_default(),
+        btm: arr("btm").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            Some(crate::agent_bus_pb::DesiredBtm {
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                target: o.get("target").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                neighbor_report: o.get("neighbor_report").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+            })
+        }).collect()).unwrap_or_default(),
+        loc_req: v.get("loc_req").filter(|x| x.is_object()).and_then(|x| {
+            let o = x.as_object()?;
+            Some(crate::agent_bus_pb::DesiredLocReq {
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                seq: o.get("seq").and_then(|y| y.as_u64()).unwrap_or(0),
+                iface: o.get("iface").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+            })
+        }),
+        blacklist: arr("blacklist").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            Some(crate::agent_bus_pb::DesiredBlacklist {
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+            })
+        }).collect()).unwrap_or_default(),
+        client_actions: arr("client_actions").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            Some(crate::agent_bus_pb::DesiredClientAction {
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                action: o.get("action").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                seq: o.get("seq").and_then(|y| y.as_u64()).unwrap_or(0),
+            })
+        }).collect()).unwrap_or_default(),
+        authorize: arr("authorize").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            Some(crate::agent_bus_pb::AuthorizeAction {
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                method: o.get("method").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+            })
+        }).collect()).unwrap_or_default(),
+        pmksa: arr("pmksa").map(|a| a.iter().filter_map(|e| {
+            let o = e.as_object()?;
+            let pmk = o.get("pmk").and_then(|y| y.as_str()).and_then(crate::okc::hex_decode).unwrap_or_default();
+            let pmkid = o.get("pmkid").and_then(|y| y.as_str()).and_then(crate::okc::hex_decode).unwrap_or_default();
+            Some(crate::agent_bus_pb::PmksaInfo {
+                iface: o.get("iface").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                mac: o.get("mac").and_then(|y| y.as_str()).unwrap_or("").to_string(),
+                pmk,
+                pmkid,
+                akmp: o.get("akmp").and_then(|y| y.as_u64()).unwrap_or(1) as u32,
+                expires_s: o.get("expires_s").and_then(|y| y.as_u64()).unwrap_or(43200) as u32,
+            })
+        }).collect()).unwrap_or_default(),
+    };
+    let _ = &mut out;
+    out
+}
+
 /// Typed protobuf hot-path route used by agents on the bus (body_format=1).
 /// Unknown paths fall back to the legacy JSON route only when explicitly
 /// requested by an old agent; the typed handlers never parse JSON bodies.
@@ -1563,9 +1729,9 @@ pub(crate) async fn route_proto(
             let Some(cn) = client_cn else {
                 return error_response("403 Forbidden", "client certificate CN required");
             };
-            let _ = crate::agent_bus_pb::DesiredState::decode(body);
-            let payload = build_desired_state(store, cn);
-            let msg = crate::agent_bus_pb::DesiredState { payload };
+            let json = build_desired_state(store, cn);
+            let value: serde_json::Value = serde_json::from_slice(&json).unwrap_or(serde_json::Value::Null);
+            let msg = desired_value_to_pb(&value);
             response_bytes("200 OK", &prost::Message::encode_to_vec(&msg))
         }
         ("POST", "/v1/state/set") => {

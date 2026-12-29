@@ -6322,6 +6322,219 @@ static void apply_desired_ops(json_object *root)
 	ops_probe_set_config(domain, expected, vlans, nv);
 }
 
+static void pb_obj_add_str(json_object *o, const char *k, const char *v, bool always)
+{
+	if (always || (v && *v))
+		json_object_object_add(o, k, json_object_new_string(v ? v : ""));
+}
+
+static json_object *desired_profile_to_json(const wifictl_DesiredProfile *p)
+{
+	json_object *o = json_object_new_object();
+	if (!o) return NULL;
+	if (p->has_enabled) json_object_object_add(o, "enabled", json_object_new_boolean(p->enabled));
+	pb_obj_add_str(o, "ifaces", p->ifaces, true);
+	pb_obj_add_str(o, "ifname", p->ifname, true);
+	pb_obj_add_str(o, "device", p->device, true);
+	pb_obj_add_str(o, "ssid", p->ssid, true);
+	pb_obj_add_str(o, "encryption", p->encryption, true);
+	pb_obj_add_str(o, "key", p->key, true);
+	pb_obj_add_str(o, "country", p->country, false);
+	pb_obj_add_str(o, "auth_server", p->auth_server, false);
+	pb_obj_add_str(o, "auth_port", p->auth_port, false);
+	pb_obj_add_str(o, "auth_secret", p->auth_secret, false);
+	pb_obj_add_str(o, "acct_server", p->acct_server, false);
+	pb_obj_add_str(o, "acct_port", p->acct_port, false);
+	pb_obj_add_str(o, "acct_secret", p->acct_secret, false);
+	pb_obj_add_str(o, "dae_client", p->dae_client, false);
+	pb_obj_add_str(o, "dae_port", p->dae_port, false);
+	pb_obj_add_str(o, "dae_secret", p->dae_secret, false);
+	pb_obj_add_str(o, "radius_server", p->radius_server, false);
+	pb_obj_add_str(o, "radius_secret", p->radius_secret, false);
+	pb_obj_add_str(o, "tunnel_mode", p->tunnel_mode, false);
+	if (p->has_vlan) json_object_object_add(o, "vlan", json_object_new_int(p->vlan));
+	if (p->has_dynamic_vlan) json_object_object_add(o, "dynamic_vlan", json_object_new_boolean(p->dynamic_vlan));
+	if (p->dynamic_vlans_count) {
+		json_object *a = json_object_new_array();
+		for (pb_size_t i = 0; i < p->dynamic_vlans_count; i++)
+			json_object_array_add(a, json_object_new_int((int)p->dynamic_vlans[i]));
+		json_object_object_add(o, "dynamic_vlans", a);
+	}
+	if (p->has_controller_keyed) json_object_object_add(o, "controller_keyed", json_object_new_boolean(p->controller_keyed));
+	if (p->has_client_isolation) json_object_object_add(o, "client_isolation", json_object_new_boolean(p->client_isolation));
+	if (p->has_ft) json_object_object_add(o, "ft", json_object_new_boolean(p->ft));
+	if (p->has_okc) json_object_object_add(o, "okc", json_object_new_boolean(p->okc));
+	if (p->has_hidden_ssid) json_object_object_add(o, "hidden_ssid", json_object_new_boolean(p->hidden_ssid));
+	if (p->has_splitmac) json_object_object_add(o, "splitmac", json_object_new_boolean(p->splitmac));
+	pb_obj_add_str(o, "owe_transition_ifname", p->owe_transition_ifname, false);
+	pb_obj_add_str(o, "mobility_domain", p->mobility_domain, false);
+	pb_obj_add_str(o, "r0kh_id", p->r0kh_id, false);
+	pb_obj_add_str(o, "ft_iface", p->ft_iface, false);
+	if (p->r0kh_count) {
+		json_object *a = json_object_new_array();
+		for (pb_size_t i = 0; i < p->r0kh_count; i++)
+			json_object_array_add(a, json_object_new_string(p->r0kh[i]));
+		json_object_object_add(o, "r0kh", a);
+	}
+	if (p->r1kh_count) {
+		json_object *a = json_object_new_array();
+		for (pb_size_t i = 0; i < p->r1kh_count; i++)
+			json_object_array_add(a, json_object_new_string(p->r1kh[i]));
+		json_object_object_add(o, "r1kh", a);
+	}
+	pb_obj_add_str(o, "htmode", p->htmode, false);
+	pb_obj_add_str(o, "dtim_period", p->dtim_period, false);
+	if (p->has_ofdma) json_object_object_add(o, "ofdma", json_object_new_boolean(p->ofdma));
+	if (p->has_mu_mimo) json_object_object_add(o, "mu_mimo", json_object_new_boolean(p->mu_mimo));
+	if (p->has_airtime_fairness) json_object_object_add(o, "airtime_fairness", json_object_new_boolean(p->airtime_fairness));
+	if (p->has_beacon_interval) json_object_object_add(o, "beacon_interval", json_object_new_int(p->beacon_interval));
+	if (p->private_psks_count) {
+		json_object *a = json_object_new_array();
+		for (pb_size_t i = 0; i < p->private_psks_count; i++) {
+			const wifictl_DesiredPrivatePsk *ps = &p->private_psks[i];
+			json_object *e = json_object_new_object();
+			pb_obj_add_str(e, "name", ps->name, false);
+			pb_obj_add_str(e, "mac", ps->mac, false);
+			pb_obj_add_str(e, "key", ps->key, true);
+			if (ps->has_vlan) json_object_object_add(e, "vlan", json_object_new_int((int)ps->vlan));
+			pb_obj_add_str(e, "client_role", ps->client_role, false);
+			json_object_array_add(a, e);
+		}
+		json_object_object_add(o, "private_psks", a);
+	}
+	pb_obj_add_str(o, "band", p->band, false);
+	return o;
+}
+
+static json_object *desired_pb_to_json(const wifictl_DesiredState *m)
+{
+	json_object *root = json_object_new_object();
+	if (!root) return NULL;
+	if (m->has_ap_ipsec) json_object_object_add(root, "ap_ipsec", json_object_new_boolean(m->ap_ipsec));
+	if (m->has_ap_wireguard) json_object_object_add(root, "ap_wireguard", json_object_new_boolean(m->ap_wireguard));
+	if (m->has_min_rate_2g) json_object_object_add(root, "min_rate_2g", json_object_new_int(m->min_rate_2g));
+	if (m->has_min_rate_5g) json_object_object_add(root, "min_rate_5g", json_object_new_int(m->min_rate_5g));
+	if (m->has_mtu) json_object_object_add(root, "mtu", json_object_new_int(m->mtu));
+	pb_obj_add_str(root, "probe_domain", m->probe_domain, false);
+	json_object *arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->probe_vlans_count; i++)
+		json_object_array_add(arr, json_object_new_int((int)m->probe_vlans[i]));
+	json_object_object_add(root, "probe_vlans", arr);
+	json_object *uci = json_object_new_object();
+	for (pb_size_t i = 0; i < m->uci_count; i++)
+		json_object_object_add(uci, m->uci[i].key, json_object_new_string(m->uci[i].value));
+	json_object_object_add(root, "uci", uci);
+	json_object *profiles = json_object_new_array();
+	for (pb_size_t i = 0; i < m->profiles_count; i++)
+		json_object_array_add(profiles, desired_profile_to_json(&m->profiles[i]));
+	json_object_object_add(root, "profiles", profiles);
+	if (m->has_profile) {
+		json_object *p = desired_profile_to_json(&m->profile);
+		if (p) json_object_object_add(root, "profile", p);
+	}
+	json_object *vlans = json_object_new_object();
+	for (pb_size_t i = 0; i < m->vlans_count; i++) {
+		const wifictl_DesiredVlanEntry *ve = &m->vlans[i];
+		json_object *v = json_object_new_object();
+		pb_obj_add_str(v, "tunnel_mode", ve->value.tunnel_mode, false);
+		pb_obj_add_str(v, "subnet", ve->value.subnet, false);
+		if (ve->value.has_vni) json_object_object_add(v, "vni", json_object_new_int(ve->value.vni));
+		if (ve->value.has_tagged) json_object_object_add(v, "tagged", json_object_new_boolean(ve->value.tagged));
+		json_object_object_add(vlans, ve->key, v);
+	}
+	json_object_object_add(root, "vlans", vlans);
+	json_object *uplinks = json_object_new_object();
+	for (pb_size_t i = 0; i < m->controller_uplinks_count; i++)
+		json_object_object_add(uplinks, m->controller_uplinks[i].key,
+				       json_object_new_boolean(m->controller_uplinks[i].value));
+	json_object_object_add(root, "controller_uplinks", uplinks);
+	if (m->has_mdns_whitelist_active)
+		json_object_object_add(root, "mdns_whitelist_active", json_object_new_boolean(m->mdns_whitelist_active));
+	json_object *mdns = json_object_new_array();
+	for (pb_size_t i = 0; i < m->mdns_devices_count; i++) {
+		json_object *d = json_object_new_object();
+		pb_obj_add_str(d, "mac", m->mdns_devices[i].mac, true);
+		json_object *svcs = json_object_new_array();
+		for (pb_size_t j = 0; j < m->mdns_devices[i].services_count; j++)
+			json_object_array_add(svcs, json_object_new_string(m->mdns_devices[i].services[j]));
+		json_object_object_add(d, "services", svcs);
+		json_object_array_add(mdns, d);
+	}
+	json_object_object_add(root, "mdns_devices", mdns);
+	pb_obj_add_str(root, "acl_nft", m->acl_nft, true);
+	json_object *neighbors = json_object_new_object();
+	for (pb_size_t i = 0; i < m->neighbors_count; i++) {
+		json_object *a = json_object_new_array();
+		const wifictl_DesiredNeighborList *nl = &m->neighbors[i];
+		for (pb_size_t j = 0; j < nl->entries_count; j++) {
+			json_object *e = json_object_new_object();
+			pb_obj_add_str(e, "bssid", nl->entries[j].bssid, true);
+			pb_obj_add_str(e, "ssid", nl->entries[j].ssid, true);
+			pb_obj_add_str(e, "neighbor_report", nl->entries[j].neighbor_report, true);
+			json_object_array_add(a, e);
+		}
+		json_object_object_add(neighbors, nl->ifname, a);
+	}
+	json_object_object_add(root, "neighbors", neighbors);
+	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->btm_count; i++) {
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "mac", m->btm[i].mac, true);
+		pb_obj_add_str(e, "target", m->btm[i].target, true);
+		pb_obj_add_str(e, "neighbor_report", m->btm[i].neighbor_report, true);
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "btm", arr);
+	if (m->has_loc_req) {
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "mac", m->loc_req.mac, true);
+		json_object_object_add(e, "seq", json_object_new_int64((int64_t)m->loc_req.seq));
+		pb_obj_add_str(e, "iface", m->loc_req.iface, false);
+		json_object_object_add(root, "loc_req", e);
+	}
+	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->blacklist_count; i++) {
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "mac", m->blacklist[i].mac, true);
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "blacklist", arr);
+	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->client_actions_count; i++) {
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "mac", m->client_actions[i].mac, true);
+		pb_obj_add_str(e, "action", m->client_actions[i].action, true);
+		json_object_object_add(e, "seq", json_object_new_int64((int64_t)m->client_actions[i].seq));
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "client_actions", arr);
+	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->authorize_count; i++) {
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "mac", m->authorize[i].mac, true);
+		pb_obj_add_str(e, "method", m->authorize[i].method, true);
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "authorize", arr);
+	arr = json_object_new_array();
+	for (pb_size_t i = 0; i < m->pmksa_count; i++) {
+		const wifictl_PmksaInfo *pm = &m->pmksa[i];
+		json_object *e = json_object_new_object();
+		pb_obj_add_str(e, "iface", pm->iface, true);
+		pb_obj_add_str(e, "mac", pm->mac, true);
+		char pmk[65], pmkid[33];
+		if (pm->pmk.size == 32 && hex_encode(pm->pmk.bytes, 32, pmk, sizeof(pmk)) >= 0)
+			json_object_object_add(e, "pmk", json_object_new_string(pmk));
+		if (pm->pmkid.size == 16 && hex_encode(pm->pmkid.bytes, 16, pmkid, sizeof(pmkid)) >= 0)
+			json_object_object_add(e, "pmkid", json_object_new_string(pmkid));
+		json_object_object_add(e, "akmp", json_object_new_int((int)pm->akmp));
+		json_object_object_add(e, "expires_s", json_object_new_int((int)pm->expires_s));
+		json_object_array_add(arr, e);
+	}
+	json_object_object_add(root, "pmksa", arr);
+	return root;
+}
+
 static void poll_desired(void)
 {
 	if (!g_cfg.controller_count)
@@ -6338,13 +6551,18 @@ static void poll_desired(void)
 					    req, wifictl_DesiredState_fields,
 					    resp, wifictl_DesiredState_fields);
 		free(req);
-		if (!got || resp->payload.size == 0) {
+		if (!got) {
 			free(resp);
 			fprintf(stderr, "desired GET failed: %s\n", g_cfg.controllers[i]);
 			continue;
 		}
-		char *body = strndup((const char *)resp->payload.bytes, resp->payload.size);
+		json_object *droot = desired_pb_to_json(resp);
 		free(resp);
+		if (!droot)
+			continue;
+		const char *jstr = json_object_to_json_string_ext(droot, JSON_C_TO_STRING_PLAIN);
+		char *body = jstr ? strdup(jstr) : NULL;
+		json_object_put(droot);
 		if (!body)
 			continue;
 		uint64_t hash = desired_profile_hash(body);

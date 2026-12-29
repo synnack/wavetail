@@ -208,10 +208,26 @@ mod tests {
         let (st, _) = send_pb(&mut c, 202, "POST", "/v1/agent/ap-info",
             pb::ApInfoReport { model: "test".into(), board: "b".into(), target: "t".into(), arch: "a".into(), mem_kb: 1, radios: Vec::new(), floorplan_assigned: false }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");
+        store_check.set_local(
+            crate::StateKey::UserField { client: format!("ap:{CN}"), field: "profile:default_radio0".into() },
+            serde_json::json!({
+                "ifaces": "default_radio0", "ifname": "w2v5",
+                "ssid": "wifictl-eap", "encryption": "wpa2", "key": "",
+                "controller_keyed": true, "ft": true, "okc": true,
+            }),
+            None,
+        );
+        store_check.set_local(
+            crate::StateKey::UserField { client: "ap:ap1".into(), field: "fleet".into() },
+            serde_json::json!({"uci": {"test.opt": "value"}, "ap_ipsec": false, "ap_wireguard": false}),
+            None,
+        );
         let (st, body) = send_pb(&mut c, 203, "GET", "/v1/agent/desired", Vec::new()).await;
         assert_eq!(st, "200 OK");
         let desired = pb::DesiredState::decode(&body[..]).unwrap();
-        assert!(std::str::from_utf8(&desired.payload).unwrap().contains("\"ap\""));
+        assert_eq!(desired.ap_ipsec, Some(false));
+        assert_eq!(desired.ap_wireguard, Some(false));
+        assert!(desired.profiles.iter().any(|p| p.ssid == "wifictl-eap" && p.controller_keyed == Some(true)));
         let (st, _) = send_pb(&mut c, 204, "POST", "/v1/state/set",
             pb::StateSetRequest { client: format!("ap:{CN}"), field: "pstore".into(), value: "crash".into(), ttl_ms: 1000 }.encode_to_vec()).await;
         assert_eq!(st, "200 OK");

@@ -89,9 +89,11 @@ Status update: raw delimited protobuf frames (`pb_encode_delimited` /
 `pb_decode_delimited`) now replace the bus 4-byte length framing and all
 agent HTTP/HTTPS calls (`https_request` removed); the AP agent uses a bounded
 4-connection pool per controller and the controller registry keeps multiple
-handles per (controller, AP). Fixed-schema endpoints and pushes are typed
-protobuf. Desired-state still carries JSON bytes inside the `DesiredState`
-protobuf wrapper and is the main remaining payload-schema migration.
+handles per (controller, AP). All fixed-schema endpoints, pushes, and the
+desired-state response are typed protobuf (`DesiredState` includes profiles,
+vlans, uci, neighbors, btm, pmksa, authorize, mdns, probes, etc.). The C agent
+converts the decoded desired protobuf into its existing internal json-c tree
+for apply logic, but no JSON crosses the AP/controller wire.
 
 ### 1. Finish protobuf migration (in progress)
 - Replace all AP/controller HTTP/HTTPS JSON calls with raw delimited protobuf

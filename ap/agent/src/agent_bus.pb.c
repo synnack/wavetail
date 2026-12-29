@@ -7,11 +7,11 @@
 #endif
 
 
-/* The following messages exceed 64kB in size: wifictl_StateSetRequest, wifictl_DesiredState */
+/* The following messages exceed 64kB in size: wifictl_StateSetRequest, wifictl_DesiredProfile, wifictl_DesiredState */
 
 /* The PB_FIELD_32BIT compilation option must be defined to support messages that exceed 64 kB in size. */
 #ifndef PB_FIELD_32BIT
-#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: wifictl_StateSetRequest, wifictl_DesiredState
+#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: wifictl_StateSetRequest, wifictl_DesiredProfile, wifictl_DesiredState
 #endif
 PB_BIND(wifictl_Hello, wifictl_Hello, AUTO)
 
@@ -152,6 +152,45 @@ PB_BIND(wifictl_TransportRequest, wifictl_TransportRequest, AUTO)
 
 
 PB_BIND(wifictl_TransportResponse, wifictl_TransportResponse, AUTO)
+
+
+PB_BIND(wifictl_DesiredPrivatePsk, wifictl_DesiredPrivatePsk, AUTO)
+
+
+PB_BIND(wifictl_DesiredProfile, wifictl_DesiredProfile, 4)
+
+
+PB_BIND(wifictl_DesiredVlan, wifictl_DesiredVlan, AUTO)
+
+
+PB_BIND(wifictl_DesiredVlanEntry, wifictl_DesiredVlanEntry, AUTO)
+
+
+PB_BIND(wifictl_DesiredNeighbor, wifictl_DesiredNeighbor, 2)
+
+
+PB_BIND(wifictl_DesiredNeighborList, wifictl_DesiredNeighborList, 4)
+
+
+PB_BIND(wifictl_DesiredBtm, wifictl_DesiredBtm, 2)
+
+
+PB_BIND(wifictl_DesiredLocReq, wifictl_DesiredLocReq, AUTO)
+
+
+PB_BIND(wifictl_DesiredBlacklist, wifictl_DesiredBlacklist, AUTO)
+
+
+PB_BIND(wifictl_DesiredClientAction, wifictl_DesiredClientAction, AUTO)
+
+
+PB_BIND(wifictl_DesiredMdnsDevice, wifictl_DesiredMdnsDevice, 2)
+
+
+PB_BIND(wifictl_DesiredUciEntry, wifictl_DesiredUciEntry, 2)
+
+
+PB_BIND(wifictl_DesiredBoolEntry, wifictl_DesiredBoolEntry, AUTO)
 
 
 PB_BIND(wifictl_DesiredState, wifictl_DesiredState, 4)
