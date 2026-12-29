@@ -105,7 +105,7 @@ static inline int sim_bpf_finish(struct sim_bpf_builder *b)
 	return 0;
 }
 
-static inline int sim_attach_filter_multi(int fd, const uint8_t aps[][6], int nap,
+static inline int sim_attach_filter_multi(int fd, const uint8_t *aps, int nap,
 					  const uint8_t first[6], const uint8_t last[6])
 {
 	if (nap < 1 || nap > 8)
@@ -131,10 +131,10 @@ static inline int sim_attach_filter_multi(int fd, const uint8_t aps[][6], int na
 	for (int i = 0; i < nap; i++) {
 		int skip = (i == nap - 1) ? reject : sim_bpf_label(&b);
 		sim_bpf_stmt(&b, BPF_LD | BPF_W | BPF_IND, 10);
-		sim_bpf_jmp(&b, BPF_JMP | BPF_JEQ | BPF_K, mac_word(aps[i]), -1, skip);
+		sim_bpf_jmp(&b, BPF_JMP | BPF_JEQ | BPF_K, mac_word(aps + i * 6), -1, skip);
 		sim_bpf_stmt(&b, BPF_LD | BPF_H | BPF_IND, 14);
 		sim_bpf_jmp(&b, BPF_JMP | BPF_JEQ | BPF_K,
-			    (uint32_t)((aps[i][4] << 8) | aps[i][5]), check_tail, skip);
+			    (uint32_t)((aps[i * 6 + 4] << 8) | aps[i * 6 + 5]), check_tail, skip);
 		if (i != nap - 1)
 			sim_bpf_place(&b, skip);
 	}
@@ -193,7 +193,7 @@ static inline int sim_attach_filter_multi(int fd, const uint8_t aps[][6], int na
 static inline int sim_attach_filter(int fd, const uint8_t ap[6],
 				    const uint8_t first[6], const uint8_t last[6])
 {
-	const uint8_t aps[1][6] = { { ap[0], ap[1], ap[2], ap[3], ap[4], ap[5] } };
+	const uint8_t aps[6] = { ap[0], ap[1], ap[2], ap[3], ap[4], ap[5] };
 	return sim_attach_filter_multi(fd, aps, 1, first, last);
 }
 

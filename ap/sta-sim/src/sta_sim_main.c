@@ -90,7 +90,7 @@ static int open_monitor(const char *name)
 	uint8_t aps[SIM_MAX_BSS][6];
 	for (int i = 0; i < bss_count; i++)
 		memcpy(aps[i], bss[i].bssid, 6);
-	if (sim_attach_filter_multi(fd, aps, bss_count,
+	if (sim_attach_filter_multi(fd, &aps[0][0], bss_count,
 				    clients[0].mac, clients[count - 1].mac) < 0) goto fail;
 	struct sockaddr_ll addr = {
 		.sll_family = AF_PACKET, .sll_ifindex = (int)idx,
@@ -135,7 +135,7 @@ static int parse_data_rate(const char *s, struct sim_tx_rate *r)
 static int ack_fd = -1;
 static uint8_t ack_slots[SIM_ACK_SLOTS][6];
 static unsigned int ack_next;
-static int ack_owner[SIM_ACK_SLOTS] = { [0 ... SIM_ACK_SLOTS - 1] = -1 };
+static int ack_owner[SIM_ACK_SLOTS];
 
 static int open_ack_control(const char *iface)
 {
@@ -464,6 +464,8 @@ int main(int argc, char **argv)
 		perror("open filtered monitor");
 		return 1;
 	}
+	for (int i = 0; i < SIM_ACK_SLOTS; i++)
+		ack_owner[i] = -1;
 	ack_fd = open_ack_control(iface);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);

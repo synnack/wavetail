@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #define ETH_HLEN 14
 #define ETH_ADDR_LEN 6

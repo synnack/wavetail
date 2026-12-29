@@ -69,7 +69,7 @@ static void single_cb(void *ctx, bool ok, const char *status,
 static int g_clients, g_rounds, g_completed;
 static int g_storm_tag;
 static int g_failed;
-static const char bssid[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10};
+static const unsigned char bssid[6] = {0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10};
 static const char *storm_ifaces[3] = {"w2v5", "w5v5", "w6v5"};
 static const unsigned char storm_bssids[3][6] = {
 	{0x02, 0xaa, 0xbb, 0x00, 0x00, 0x10},

@@ -6,10 +6,11 @@ set -eu
 pkg="${1:?usage: $0 <telemetry|agent|sta-sim> /path/to/openwrt-sdk}"
 sdk="${2:?usage: $0 <telemetry|agent|sta-sim> /path/to/openwrt-sdk}"
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+export STAGING_DIR="$sdk/staging_dir"
 case "$pkg" in
-  telemetry) name=wavetail-telemetry; conf=telemetry.conf; set -- "$root/ap/telemetry/src/node_exp.c"; libs="-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include -I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include/libnl3" ;;
-  agent) name=wavetail-agent; conf=agent.conf; set -- "$root/ap/agent/src/agent.c" "$root/ap/agent/src/agent_bus.c" "$root/ap/agent/src/lb_proxy_agent.c" "$root/ap/agent/src/lb_proxy_pkt.c" "$root/ap/agent/src/arp_snoop_pkt.c" "$root/ap/agent/src/bfd_pkt.c" "$root/ap/agent/src/probe_pkt.c" "$root/ap/agent/src/ops_probe.c" "$root/ap/agent/src/agent_bus.pb.c" "$root/ap/agent/src/pb_common.c" "$root/ap/agent/src/pb_decode.c" "$root/ap/agent/src/pb_encode.c"; libs="-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c"; inc="-I$root/ap/agent/src -I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
-  sta-sim) name=wavetail-sta-sim; conf=sta-sim.conf; set -- "$root/ap/sta-sim/src/sta_sim_main.c" "$root/ap/sta-sim/src/sta_sim_core.c"; libs="-lcrypto"; inc="-I$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
+  telemetry) name=wavetail-telemetry; conf=telemetry.conf; set -- "$root/ap/telemetry/src/node_exp.c"; libs="-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto"; inc="-isystem $sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include -isystem $sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include/libnl3" ;;
+  agent) name=wavetail-agent; conf=agent.conf; set -- "$root/ap/agent/src/agent.c" "$root/ap/agent/src/agent_bus.c" "$root/ap/agent/src/lb_proxy_agent.c" "$root/ap/agent/src/lb_proxy_pkt.c" "$root/ap/agent/src/arp_snoop_pkt.c" "$root/ap/agent/src/bfd_pkt.c" "$root/ap/agent/src/probe_pkt.c" "$root/ap/agent/src/ops_probe.c" "$root/ap/agent/src/agent_bus.pb.c" "$root/ap/agent/src/pb_common.c" "$root/ap/agent/src/pb_decode.c" "$root/ap/agent/src/pb_encode.c"; libs="-lubus -lubox -lblobmsg_json -lssl -lcrypto -ljson-c"; inc="-I$root/ap/agent/src -isystem $sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
+  sta-sim) name=wavetail-sta-sim; conf=sta-sim.conf; set -- "$root/ap/sta-sim/src/sta_sim_main.c" "$root/ap/sta-sim/src/sta_sim_core.c"; libs="-lcrypto"; inc="-isystem $sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/include" ;;
   *) echo "unknown package: $pkg" >&2; exit 2 ;;
 esac
 
@@ -18,7 +19,9 @@ stage="$root/ap/out/$pkg-root"
 out="$root/ap/out/$name-0.1.0-r1.apk"
 rm -rf "$stage"
 mkdir -p "$stage/usr/sbin" "$stage/etc/init.d" "$stage/etc/config" "$stage/etc/wavetail"
-"$cc" -O2 $inc -o "$stage/usr/sbin/$name" "$@" -L"$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/lib" $libs
+"$cc" -std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3 $inc \
+    -o "$stage/usr/sbin/$name" "$@" \
+    -L"$sdk/staging_dir/target-aarch64_cortex-a53_musl/usr/lib" $libs
 cp "$root/ap/$pkg/files/etc/init.d/$name" "$stage/etc/init.d/"
 cp "$root/ap/$pkg/files/etc/config/$name" "$stage/etc/config/"
 cp "$root/ap/$pkg/files/etc/wavetail/$conf" "$stage/etc/wavetail/"

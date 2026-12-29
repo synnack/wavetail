@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -58,6 +59,33 @@
 #include "agent_bus.pb.h"
 #include <pb_decode.h>
 #include <pb_encode.h>
+
+static void copy_str(char *dst, size_t dstsz, const char *src)
+{
+	if (!dst || !dstsz)
+		return;
+	if (!src)
+		src = "";
+	size_t n = 0;
+	while (n + 1 < dstsz && src[n])
+		n++;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
+static int fmt_buf(char *dst, size_t dstsz, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+static int fmt_buf(char *dst, size_t dstsz, const char *fmt, ...)
+{
+	if (!dst || !dstsz)
+		return -1;
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(dst, dstsz, fmt, ap);
+	va_end(ap);
+	return n;
+}
+
 static volatile int g_bindings_dirty;
 static struct ubus_context *g_ubus;
 static void controller_host_from_url(const char *url, char *out, size_t outlen);
@@ -219,16 +247,6 @@ static bool ifname_is_pmksa(const char *ifname)
 		return false;
 	for (int j = 0; j < g_pmksa_n; j++)
 		if (!strcmp(g_pmksa_ifnames[j], ifname))
-			return true;
-	return false;
-}
-
-static bool ifname_is_ft(const char *ifname)
-{
-	if (!ifname)
-		return false;
-	for (int j = 0; j < g_ft_n; j++)
-		if (!strcmp(g_ft_ifnames[j], ifname))
 			return true;
 	return false;
 }
@@ -519,7 +537,7 @@ static void pmksa_del(const char *iface, const char *mac)
 	if (!iface || !safe_ft_token(iface) || !mac)
 		return;
 	char cmd[256];
-	snprintf(cmd, sizeof(cmd),
+	fmt_buf(cmd, sizeof(cmd),
 		 "ubus call hostapd.%s wavetail_pmksa_del '{\"addr\":\"%s\"}' 2>/dev/null",
 		 iface, mac);
 	(void)system(cmd);
@@ -589,7 +607,7 @@ static void run_pmksa(const char *resp)
 		bool added = pmksa_add_ubus(iface, cmac, pmk, pmkid, akmp, expires);
 		if (!added) {
 			char cmd[512];
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				 "/usr/sbin/hostapd_cli -i %s PMKSA_ADD %s %s %s %d %d 2>/dev/null",
 				 iface, cmac, pmkid, pmk, expires, akmp);
 			added = system(cmd) == 0;
@@ -723,6 +741,7 @@ struct sta_auth_ctx {
 
 static void sta_auth_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	(void)type;
 	struct sta_auth_ctx *ctx = req->priv;
 	if (!ctx || !msg)
 		return;
@@ -800,7 +819,7 @@ static void unquote(char *v, char *out, size_t outlen)
 		v[n - 1] = 0;
 		v++;
 	}
-	snprintf(out, outlen, "%s", v);
+	copy_str(out, outlen, v);
 }
 
 static bool parse_bool(const char *s)
@@ -888,7 +907,7 @@ static struct client_state *find_client(const char *mac, bool create)
 		return NULL;
 	struct client_state *c = &g_clients[g_client_count++];
 	memset(c, 0, sizeof(*c));
-	snprintf(c->mac, sizeof(c->mac), "%s", mac);
+	copy_str(c->mac, sizeof(c->mac), mac);
 	return c;
 }
 
@@ -912,6 +931,7 @@ struct lookup_ctx {
 
 static void lookup_cb(struct ubus_context *ctx, struct ubus_object_data *obj, void *priv)
 {
+	(void)ctx;
 	struct lookup_ctx *lc = priv;
 	if (!obj || !obj->path || strncmp(obj->path, "hostapd.", 8) != 0)
 		return;
@@ -921,15 +941,22 @@ static void lookup_cb(struct ubus_context *ctx, struct ubus_object_data *obj, vo
 	struct iface_entry *e = &lc->ifaces[lc->count++];
 	memset(e, 0, sizeof(*e));
 	e->id = obj->id;
-	snprintf(e->name, sizeof(e->name), "%s", name);
+	copy_str(e->name, sizeof(e->name), name);
 }
 
 static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		     struct ubus_request_data *req, const char *method,
 		     struct blob_attr *msg)
 {
+	(void)ctx;
+	(void)obj;
+	(void)req;
 	if (!msg || !method)
 		return 0;
+	/* Nested ubus calls below can reuse the notification buffer. */
+	char method_buf[64] = "";
+	copy_str(method_buf, sizeof(method_buf), method);
+	method = method_buf;
 	{
 		enum { EV_IFNAME, EV_ADDR, EV_MAC, EV_REASON, EV_FRAME, __EV_MAX };
 		static const struct blobmsg_policy evp[__EV_MAX] = {
@@ -946,22 +973,18 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			(tb[EV_MAC] ? blobmsg_get_string(tb[EV_MAC]) : NULL);
 		const char *frame_hex = tb[EV_FRAME] ? blobmsg_get_string(tb[EV_FRAME]) : NULL;
 		unsigned reason = tb[EV_REASON] ? blobmsg_get_u32(tb[EV_REASON]) : 0;
-		/* Nested ubus calls below can reuse the notification buffer. */
-		char method_buf[64] = "";
 		char ifname_buf[IFNAMSIZ] = "";
 		char addr_buf[18] = "";
-		snprintf(method_buf, sizeof(method_buf), "%s", method);
-		method = method_buf;
 		if (ifname) {
 			if (strlen(ifname) >= sizeof(ifname_buf))
 				return 0;
-			snprintf(ifname_buf, sizeof(ifname_buf), "%s", ifname);
+			copy_str(ifname_buf, sizeof(ifname_buf), ifname);
 			ifname = ifname_buf;
 		}
 		if (addr) {
 			if (strlen(addr) >= sizeof(addr_buf))
 				return 0;
-			snprintf(addr_buf, sizeof(addr_buf), "%s", addr);
+			copy_str(addr_buf, sizeof(addr_buf), addr);
 			addr = addr_buf;
 		}
 		if (ifname && addr && frame_hex && !strcmp(method, "wavetail-auth")) {
@@ -971,7 +994,7 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 		if (ifname && addr) {
 			struct client_state *cs = find_client(addr, false);
 			if (cs)
-				snprintf(cs->iface, sizeof(cs->iface), "%s", ifname);
+				copy_str(cs->iface, sizeof(cs->iface), ifname);
 		}
 		if (ifname && addr &&
 		    (!strcmp(method, "sta_authorized") || !strcmp(method, "sta-authorized"))) {
@@ -1078,6 +1101,8 @@ static int notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 
 static bool new_obj_cb(struct ubus_context *ctx, struct ubus_subscriber *sub, const char *path)
 {
+	(void)ctx;
+	(void)sub;
 	return strncmp(path, "hostapd.", 8) == 0 && path[8] != '\0';
 }
 
@@ -1090,6 +1115,7 @@ struct status_ctx {
 
 static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	(void)type;
 	struct status_ctx *sc = req->priv;
 	if (!sc || !msg)
 		return;
@@ -1102,8 +1128,8 @@ static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 	};
 	struct blob_attr *tb[__ST_MAX] = {0};
 	blobmsg_parse(p, __ST_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
-	if (tb[ST_BSSID]) snprintf(sc->bssid, sizeof(sc->bssid), "%s", blobmsg_get_string(tb[ST_BSSID]));
-	if (tb[ST_SSID]) snprintf(sc->ssid, sizeof(sc->ssid), "%s", blobmsg_get_string(tb[ST_SSID]));
+	if (tb[ST_BSSID]) copy_str(sc->bssid, sizeof(sc->bssid), blobmsg_get_string(tb[ST_BSSID]));
+	if (tb[ST_SSID]) copy_str(sc->ssid, sizeof(sc->ssid), blobmsg_get_string(tb[ST_SSID]));
 	if (tb[ST_OP_CLASS]) sc->op_class = blobmsg_get_u32(tb[ST_OP_CLASS]);
 	if (tb[ST_CHANNEL]) sc->channel = blobmsg_get_u32(tb[ST_CHANNEL]);
 }
@@ -1147,6 +1173,7 @@ static void send_beacon_req(uint32_t iface_id, struct clients_ctx *cc, const cha
 
 static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	(void)type;
 	struct clients_ctx *cc = req->priv;
 	if (!cc || !msg)
 		return;
@@ -1189,7 +1216,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		if (polled_n >= MAX_CLIENTS)
 			break;
 		struct polled_client *pc = &polled[polled_n++];
-		snprintf(pc->mac, sizeof(pc->mac), "%s", mac_attr);
+		copy_str(pc->mac, sizeof(pc->mac), mac_attr);
 		struct blob_attr *c[__C_MAX] = {0};
 		blobmsg_parse(cp, __C_MAX, c, blobmsg_data(cattr), blobmsg_len(cattr));
 		pc->authorized = c[C_AUTHORIZED] ? blobmsg_get_bool(c[C_AUTHORIZED]) : false;
@@ -1203,7 +1230,7 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 		struct client_state *st = find_client(pc->mac, pc->rrm);
 		if (st) {
 			st->last_seen = now;
-			snprintf(st->iface, sizeof(st->iface), "%s", cc->iface);
+			copy_str(st->iface, sizeof(st->iface), cc->iface);
 		}
 		if (!pc->rrm || !st)
 			continue;
@@ -1263,10 +1290,10 @@ static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg
 			}
 		}
 		if (!found && g_seen_clients_n < MAX_SEEN_CLIENTS) {
-			snprintf(g_seen_clients[g_seen_clients_n].iface,
-				 sizeof(g_seen_clients[0].iface), "%s", cc->iface);
-			snprintf(g_seen_clients[g_seen_clients_n].mac,
-				 sizeof(g_seen_clients[0].mac), "%s", polled[j].mac);
+			copy_str(g_seen_clients[g_seen_clients_n].iface,
+				 sizeof(g_seen_clients[0].iface), cc->iface);
+			copy_str(g_seen_clients[g_seen_clients_n].mac,
+				 sizeof(g_seen_clients[0].mac), polled[j].mac);
 			g_seen_clients_n++;
 		}
 	}
@@ -1299,8 +1326,6 @@ static struct bfd_session g_bfd[BFD_MAX_SESSIONS];
 static int g_bfd_count;
 static int g_bfd_fd4 = -1;
 static int g_bfd_fd6 = -1;
-static struct uloop_fd g_bfd_ufd4;
-static struct uloop_fd g_bfd_ufd6;
 static uint32_t g_bfd_disc_seq;
 static pthread_mutex_t g_bfd_lock = PTHREAD_MUTEX_INITIALIZER;
 #define BFD_STABILITY_MS 30000
@@ -1394,12 +1419,12 @@ static void l2tun_update_peer_active(const char *ip, bool active)
 		if (strncmp(ent->d_name, "l2tun", 5) != 0)
 			continue;
 		char capability[320];
-		snprintf(capability, sizeof(capability), "/sys/class/net/%s/protection", ent->d_name);
+		snprintf(capability, sizeof(capability), "/sys/class/net/%.15s/protection", ent->d_name);
 		if (access(capability, F_OK) != 0)
 			continue; /* legacy modules would replace the entire peer */
 		for (int idx = 0; idx < 2; idx++) {
 			char path[160], line[512];
-			snprintf(path, sizeof(path), "/sys/class/net/%s/peer%d", ent->d_name, idx);
+			snprintf(path, sizeof(path), "/sys/class/net/%.15s/peer%d", ent->d_name, idx);
 			FILE *f = fopen(path, "r");
 			if (!f) continue;
 			if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
@@ -1468,7 +1493,6 @@ static void bfd_recompute_peers(void)
 
 static void bfd_force_rebalance(void)
 {
-	uint64_t now = now_ms();
 	for (int i = 0; i < g_bfd_count; i++) {
 		struct bfd_session *s = &g_bfd[i];
 		char ip[INET6_ADDRSTRLEN];
@@ -1709,7 +1733,7 @@ static void apply_controller_uplinks(json_object *root)
 	json_object_object_foreach(obj, key, val) {
 		if (!key || !val || nn >= (int)(sizeof(next) / sizeof(next[0])))
 			continue;
-		snprintf(next[nn].ip, sizeof(next[nn].ip), "%s", key);
+		copy_str(next[nn].ip, sizeof(next[nn].ip), key);
 		next[nn].healthy = json_object_get_boolean(val);
 		nn++;
 	}
@@ -1941,12 +1965,11 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	}
 	bool ok = false;
 	unsigned char *frame = NULL;
-	size_t flen = 0;
 	unsigned char *rframe = NULL;
 	size_t rlen = 0;
 	wavetail_AgentBusMessage hello = wavetail_AgentBusMessage_init_zero;
 	hello.which_kind = wavetail_AgentBusMessage_hello_tag;
-	snprintf(hello.kind.hello.ap, sizeof(hello.kind.hello.ap), "%s", agent_ap_name());
+	copy_str(hello.kind.hello.ap, sizeof(hello.kind.hello.ap), agent_ap_name());
 	hello.kind.hello.proto = 1;
 	size_t hsize = 0;
 	if (!pb_get_encoded_size(&hsize, wavetail_AgentBusMessage_fields, &hello))
@@ -1989,8 +2012,8 @@ static bool bus_sync_request(int controller_idx, const char *method,
 	wavetail_AgentBusMessage req = wavetail_AgentBusMessage_init_zero;
 	req.which_kind = wavetail_AgentBusMessage_request_tag;
 	req.kind.request.id = ++sync_id;
-	snprintf(req.kind.request.method, sizeof(req.kind.request.method), "%s", method);
-	snprintf(req.kind.request.path, sizeof(req.kind.request.path), "%s", path);
+	copy_str(req.kind.request.method, sizeof(req.kind.request.method), method);
+	copy_str(req.kind.request.path, sizeof(req.kind.request.path), path);
 	req.kind.request.body_format = req_body ? 1 : 0;
 	pb_bytes_array_t *ba = NULL;
 	if (req_body_len) {
@@ -2127,7 +2150,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
 		return false;
 	if (out_path && out_cap)
-		snprintf(out_path, out_cap, "%s", path);
+		copy_str(out_path, out_cap, path);
 	unlink(tmp);
 	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd >= 0) {
@@ -2236,7 +2259,7 @@ static bool write_private_psk_file(const char *sec, const char *kind,
 static int uci_get(const char *iface, const char *opt, char *out, size_t outlen)
 {
 	char cmd[512];
-	snprintf(cmd, sizeof(cmd), "uci -q get wireless.%s.%s 2>/dev/null", iface, opt);
+	fmt_buf(cmd, sizeof(cmd), "uci -q get wireless.%s.%s 2>/dev/null", iface, opt);
 	FILE *f = popen(cmd, "r");
 	if (!f) return -1;
 	if (!fgets(out, (int)outlen, f)) {
@@ -2258,40 +2281,40 @@ static void apply_radio_opts(const char *ifaces, json_object *pf)
 	const char *htmode = json_get_string(pf, "htmode");
 	const char *dtim = json_get_string(pf, "dtim_period");
 	char copy[256];
-	snprintf(copy, sizeof(copy), "%s", ifaces);
+	copy_str(copy, sizeof(copy), ifaces);
 	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
 		// iface "default_radio0" -> device "radio0"
 		const char *dev = strstr(tok, "radio");
 		if (!dev) continue;
 		char cmd[256];
 		if (htmode && *htmode && safe_value(htmode)) {
-			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.htmode='%s'", dev, htmode);
+			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.htmode='%s'", dev, htmode);
 			if (system(cmd) != 0) fprintf(stderr, "htmode %s failed\n", dev);
 		}
 		if (dtim && *dtim) {
-			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.dtim_period='%s'", dev, dtim);
+			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.dtim_period='%s'", dev, dtim);
 			if (system(cmd) != 0) fprintf(stderr, "dtim %s failed\n", dev);
 		}
 		json_object *o = NULL;
 		if (json_object_object_get_ex(pf, "ofdma", &o) && o) {
-			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_ofdma='%d'",
+			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_ofdma='%d'",
 				 dev, json_object_get_boolean(o) ? 1 : 0);
 			(void)system(cmd);
 		}
 		if (json_object_object_get_ex(pf, "mu_mimo", &o) && o) {
-			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_mu_beamformer='%d'",
+			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.he_mu_beamformer='%d'",
 				 dev, json_object_get_boolean(o) ? 1 : 0);
 			(void)system(cmd);
 		}
 		if (json_object_object_get_ex(pf, "airtime_fairness", &o) && o) {
-			snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.airtime_fairness='%d'",
+			fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.airtime_fairness='%d'",
 				 dev, json_object_get_boolean(o) ? 1 : 0);
 			(void)system(cmd);
 		}
 		if (json_object_object_get_ex(pf, "beacon_interval", &o) && o) {
 			int bi = json_object_get_int(o);
 			if (bi >= 20 && bi <= 1000)
-				snprintf(cmd, sizeof(cmd), "uci -q set wireless.%s.beacon_int='%d'", dev, bi),
+				fmt_buf(cmd, sizeof(cmd), "uci -q set wireless.%s.beacon_int='%d'", dev, bi),
 				(void)system(cmd);
 		}
 	}
@@ -2376,7 +2399,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	    (dae_secret && !safe_value(dae_secret)))
 		return -1;
 	char copy[256];
-	snprintf(copy, sizeof(copy), "%s", ifaces);
+	copy_str(copy, sizeof(copy), ifaces);
 	char old_iface[32][64], old_ssid[32][256], old_enc[32][64], old_key[32][256], old_disabled[32][16], old_pairwise[32][32], old_owe_groups[32][16];
 	char old_psk_file[32][160], old_sae_file[32][160], old_sae_track[32][16];
 	bool old_psk_bak[32], old_sae_bak[32];
@@ -2393,12 +2416,12 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		 * group; skip ifaces this AP does not have instead of failing
 		 * the whole profile with a uci "Invalid argument". */
 		char probe[128];
-		snprintf(probe, sizeof(probe), "uci -q show wireless.%s >/dev/null 2>&1", tok);
+		fmt_buf(probe, sizeof(probe), "uci -q show wireless.%s >/dev/null 2>&1", tok);
 		if (system(probe) != 0) {
 			fprintf(stderr, "profile iface %s not present on this AP; skipping\n", tok);
 			continue;
 		}
-		snprintf(old_iface[count], sizeof(old_iface[count]), "%s", tok);
+		copy_str(old_iface[count], sizeof(old_iface[count]), tok);
 		old_ssid[count][0] = old_enc[count][0] = old_key[count][0] = old_disabled[count][0] = old_pairwise[count][0] = old_owe_groups[count][0] = 0;
 		old_psk_file[count][0] = old_sae_file[count][0] = old_sae_track[count][0] = 0;
 		old_psk_bak[count] = old_sae_bak[count] = false;
@@ -2426,7 +2449,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	const char *uci_enc = uci_encryption_for(encryption);
 	char cmd[1024];
 	for (int i = 0; i < count; i++) {
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
 			old_iface[i], ssid, old_iface[i], uci_enc,
@@ -2436,27 +2459,27 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		/* Managed BSSes advertise 802.11k RRM and 802.11v BSS transition
 		 * support so clients expose their RM capabilities and neighbor /
 		 * beacon reports work. */
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci set wireless.%s.ieee80211k='1' && "
 			"uci set wireless.%s.bss_transition='1'",
 			old_iface[i], old_iface[i]);
 		if (system(cmd) != 0)
 			goto rollback;
 		if (pairwise) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_pairwise='%s'",
 				old_iface[i], pairwise);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
 		}
 		if (system(cmd) != 0)
 			goto rollback;
 		if (enc_is_owe(encryption)) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.owe_groups='19'", old_iface[i]);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.owe_groups", old_iface[i]);
 		}
 		if (system(cmd) != 0)
@@ -2465,8 +2488,8 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		bool have_pp = pf && json_object_object_get_ex(pf, "private_psks", &pp_arr) &&
 			       pp_arr && json_object_get_type(pp_arr) == json_type_array;
 		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
-		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%s.conf", old_iface[i]);
-		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%s.conf", old_iface[i]);
+		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%.63s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%.63s.conf", old_iface[i]);
 		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
 		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
 		unlink(psk_bak);
@@ -2488,19 +2511,19 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 			unlink(psk_path);
 		if (!have_sae_file)
 			unlink(sae_path);
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
 			"uci -q delete wireless.%s.$opt; done", old_iface[i]);
 		if (system(cmd) != 0)
 			goto rollback;
 		if (have_psk_file) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_psk_file='%s'", old_iface[i], psk_path);
 			if (system(cmd) != 0)
 				goto rollback;
 		}
 		if (have_sae_file) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.sae_password_file='%s' && "
 				"uci set wireless.%s.sae_track_password='64'",
 				old_iface[i], sae_path, old_iface[i]);
@@ -2508,7 +2531,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 				goto rollback;
 		}
 		if (auth_server && *auth_server) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_server='%s' && uci set wireless.%s.auth_port='%s' && "
 				"uci set wireless.%s.auth_secret='%s'",
 				old_iface[i], auth_server, old_iface[i], auth_port ? auth_port : "1812",
@@ -2517,7 +2540,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 				goto rollback;
 		}
 		if (acct_server && *acct_server) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.acct_server='%s' && uci set wireless.%s.acct_port='%s' && "
 				"uci set wireless.%s.acct_secret='%s'",
 				old_iface[i], acct_server, old_iface[i], acct_port ? acct_port : "1813",
@@ -2526,7 +2549,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 				goto rollback;
 		}
 		if (dae_client && *dae_client) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.dae_client='%s' && uci set wireless.%s.dae_port='%s' && "
 				"uci set wireless.%s.dae_secret='%s'",
 				old_iface[i], dae_client, old_iface[i], dae_port ? dae_port : "3799",
@@ -2536,7 +2559,7 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 		}
 	}
 	if (country && *country) {
-		snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s' && iw reg set %s", country, country, country);
+		fmt_buf(cmd, sizeof(cmd), "uci set wireless.radio0.country='%s' && uci set wireless.radio1.country='%s' && iw reg set %s", country, country, country);
 		if (system(cmd) != 0)
 			goto rollback;
 	}
@@ -2546,16 +2569,16 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 	 * tunnel_mode (see apply_tunnel_mode). */
 	const char *pmf = (enc_is_sae(encryption) || enc_is_owe(encryption) ||
 			    enc_is_wpa3(encryption)) ? "2" : "0";
-	snprintf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
+	fmt_buf(cmd, sizeof(cmd), "uci set wireless.radio0.ieee80211w='%s' && uci set wireless.radio1.ieee80211w='%s'", pmf, pmf);
 	if (system(cmd) != 0)
 		goto rollback;
 	if (system("uci commit wireless && wifi reconf") != 0)
 		goto rollback;
 	for (int i = 0; i < count; i++) {
 		char bak[200];
-		snprintf(bak, sizeof(bak), "/etc/wavetail/psk-%s.conf.rollback", old_iface[i]);
+		snprintf(bak, sizeof(bak), "/etc/wavetail/psk-%.63s.conf.rollback", old_iface[i]);
 		unlink(bak);
-		snprintf(bak, sizeof(bak), "/etc/wavetail/sae-%s.conf.rollback", old_iface[i]);
+		snprintf(bak, sizeof(bak), "/etc/wavetail/sae-%.63s.conf.rollback", old_iface[i]);
 		unlink(bak);
 	}
 	policy_on_iface_reconf();
@@ -2566,33 +2589,33 @@ static int apply_profile(const char *ifaces, const char *ssid, const char *encry
 rollback:
 	fprintf(stderr, "profile apply failed; rolling back\n");
 	for (int i = 0; i < count; i++) {
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci set wireless.%s.ssid='%s' && uci set wireless.%s.encryption='%s' && "
 			"uci set wireless.%s.key='%s' && uci set wireless.%s.disabled='%s'",
 			old_iface[i], old_ssid[i], old_iface[i], old_enc[i],
 			old_iface[i], old_key[i], old_iface[i], old_disabled[i][0] ? old_disabled[i] : "1");
 		(void)system(cmd);
 		if (old_pairwise[i][0]) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_pairwise='%s'",
 				old_iface[i], old_pairwise[i]);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wpa_pairwise", old_iface[i]);
 		}
 		(void)system(cmd);
 		if (old_owe_groups[i][0]) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.owe_groups='%s'",
 				old_iface[i], old_owe_groups[i]);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.owe_groups", old_iface[i]);
 		}
 		(void)system(cmd);
 		char psk_path[160], sae_path[160], psk_bak[200], sae_bak[200];
-		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%s.conf", old_iface[i]);
-		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%s.conf", old_iface[i]);
+		snprintf(psk_path, sizeof(psk_path), "/etc/wavetail/psk-%.63s.conf", old_iface[i]);
+		snprintf(sae_path, sizeof(sae_path), "/etc/wavetail/sae-%.63s.conf", old_iface[i]);
 		snprintf(psk_bak, sizeof(psk_bak), "%s.rollback", psk_path);
 		snprintf(sae_bak, sizeof(sae_bak), "%s.rollback", sae_path);
 		if (old_psk_bak[i]) {
@@ -2607,24 +2630,24 @@ rollback:
 		} else {
 			unlink(sae_path);
 		}
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
 			"uci -q delete wireless.%s.$opt; done", old_iface[i]);
 		(void)system(cmd);
 		if (old_psk_file[i][0]) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_psk_file='%s'",
 				old_iface[i], old_psk_file[i]);
 			(void)system(cmd);
 		}
 		if (old_sae_file[i][0]) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.sae_password_file='%s'",
 				old_iface[i], old_sae_file[i]);
 			(void)system(cmd);
 		}
 		if (old_sae_track[i][0]) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.sae_track_password='%s'",
 				old_iface[i], old_sae_track[i]);
 			(void)system(cmd);
@@ -2703,7 +2726,8 @@ static void ubus_json_cb(struct ubus_request *req, int type, struct blob_attr *m
 	if (!json)
 		return;
 	if (json[0]) {
-		int n = snprintf(ctx->out, ctx->outlen, "%s", json);
+		int n = fmt_buf(ctx->out, ctx->outlen, "%.*s",
+				(int)(ctx->outlen ? ctx->outlen - 1 : 0), json);
 		if (n > 0 && (size_t)n < ctx->outlen)
 			ctx->ok = true;
 	}
@@ -2815,9 +2839,9 @@ static void fetch_pmksa_cb(void *vctx, bool ok, const char *status,
 	if (pmksa_add_ubus(ctx->ifname, ctx->cmac, pmk, pmkid, akmp, expires)) {
 		if (g_ondemand_pmksa_n < AP_MAX_STAS) {
 			struct ondemand_pmksa *e = &g_ondemand_pmksa[g_ondemand_pmksa_n++];
-			snprintf(e->iface, sizeof(e->iface), "%s", ctx->ifname);
-			snprintf(e->mac, sizeof(e->mac), "%s", ctx->cmac);
-			snprintf(e->pmkid, sizeof(e->pmkid), "%s", pmkid);
+			copy_str(e->iface, sizeof(e->iface), ctx->ifname);
+			copy_str(e->mac, sizeof(e->mac), ctx->cmac);
+			copy_str(e->pmkid, sizeof(e->pmkid), pmkid);
 		}
 	}
 }
@@ -2851,13 +2875,13 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	if (g_ondemand_pmksa_n + g_ondemand_pending_n >= AP_MAX_STAS)
 		return;
 	wavetail_PmksaGetRequest msg = wavetail_PmksaGetRequest_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
-	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	copy_str(msg.mac, sizeof(msg.mac), cmac);
+	copy_str(msg.iface, sizeof(msg.iface), ifname);
 	struct pmksa_req_ctx *ctx = calloc(1, sizeof(*ctx));
 	if (!ctx)
 		return;
-	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
-	snprintf(ctx->cmac, sizeof(ctx->cmac), "%s", cmac);
+	copy_str(ctx->ifname, sizeof(ctx->ifname), ifname);
+	copy_str(ctx->cmac, sizeof(ctx->cmac), cmac);
 	ctx->token = ++g_ondemand_token;
 	if (!ctx->token)
 		ctx->token = ++g_ondemand_token;
@@ -2867,8 +2891,8 @@ static void fetch_pmksa_on_demand(const char *ifname, const char *mac)
 	}
 	struct ondemand_pending *pe =
 		&g_ondemand_pending[g_ondemand_pending_n++];
-	snprintf(pe->iface, sizeof(pe->iface), "%s", ifname);
-	snprintf(pe->mac, sizeof(pe->mac), "%s", cmac);
+	copy_str(pe->iface, sizeof(pe->iface), ifname);
+	copy_str(pe->mac, sizeof(pe->mac), cmac);
 	pe->token = ctx->token;
 	if (!agent_bus_request_pb("POST", "/v1/agent/pmksa/get", &msg,
 				  wavetail_PmksaGetRequest_fields,
@@ -2931,9 +2955,9 @@ static bool query_sta_key(const char *iface, const char *mac, char *tk, size_t t
 			if (!isxdigit((unsigned char)*p) && *p != ':') ok = false;
 	}
 	if (ok) {
-		snprintf(tk, tklen, "%s", t);
-		snprintf(suite, suitelen, "%s", s);
-		snprintf(aa, aalen, "%s", a);
+		copy_str(tk, tklen, t);
+		copy_str(suite, suitelen, s);
+		copy_str(aa, aalen, a);
 	}
 	json_object_put(root);
 	return ok;
@@ -2945,10 +2969,10 @@ static void post_keyed_tk(const char *ifname, const char *mac, const char *tk,
 	if (!ifname || !safe_ft_token(ifname) || !mac || !tk || !suite || !aa)
 		return;
 	wavetail_TkReport msg = wavetail_TkReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
-	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
-	snprintf(msg.suite, sizeof(msg.suite), "%s", suite);
-	snprintf(msg.aa, sizeof(msg.aa), "%s", aa);
+	copy_str(msg.mac, sizeof(msg.mac), mac);
+	copy_str(msg.iface, sizeof(msg.iface), ifname);
+	copy_str(msg.suite, sizeof(msg.suite), suite);
+	copy_str(msg.aa, sizeof(msg.aa), aa);
 	msg.ft = ft;
 	int tlen = hex_to_bytes(tk, msg.tk.bytes, sizeof(msg.tk.bytes));
 	if (tlen < 0)
@@ -2983,7 +3007,7 @@ static bool sta_key_info(const char *iface, const char *mac, bool *ft, unsigned 
 	    json_object_object_get_ex(root, "psk_name", &o) && o) {
 		const char *name = json_object_get_string(o);
 		if (name && safe_ft_token(name))
-			snprintf(psk_name, psk_name_len, "%s", name);
+			copy_str(psk_name, psk_name_len, name);
 	}
 	json_object_put(root);
 	return true;
@@ -3013,8 +3037,8 @@ static void report_sta_pmk(const char *iface, const char *mac)
 			if (!isxdigit((unsigned char)*p)) ok = false;
 	if (ok) {
 		wavetail_XxkeyReport msg = wavetail_XxkeyReport_init_zero;
-		snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
-		snprintf(msg.iface, sizeof(msg.iface), "%s", iface);
+		copy_str(msg.mac, sizeof(msg.mac), mac);
+		copy_str(msg.iface, sizeof(msg.iface), iface);
 		int klen = hex_to_bytes(pmk, msg.xxkey.bytes, sizeof(msg.xxkey.bytes));
 		if (klen == 32) {
 			msg.xxkey.size = (pb_size_t)klen;
@@ -3043,19 +3067,11 @@ static void post_disconnect(const char *ifname, const char *mac, unsigned reason
 	seen_client_forget(ifname, cmac);
 	(void)take_pending_assoc(ifname, cmac);
 	wavetail_DisconnectReport msg = wavetail_DisconnectReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", cmac);
-	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	copy_str(msg.mac, sizeof(msg.mac), cmac);
+	copy_str(msg.iface, sizeof(msg.iface), ifname);
 	msg.reason = reason;
 	agent_bus_request_pb("POST", "/v1/agent/disconnect", &msg,
 			     wavetail_DisconnectReport_fields, NULL, NULL);
-}
-
-static void assoc_bus_cb(void *ctx, bool ok, const char *status,
-			 const char *body, size_t body_len)
-{
-	(void)ctx; (void)status; (void)body_len;
-	if (ok && body)
-		run_authorize(body);
 }
 
 static void post_assoc(const char *ifname, const char *mac, bool authorized,
@@ -3070,8 +3086,8 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	char mac_buf[18];
 	if (strlen(ifname) >= sizeof(ifname_buf) || strlen(mac) >= sizeof(mac_buf))
 		return;
-	snprintf(ifname_buf, sizeof(ifname_buf), "%s", ifname);
-	snprintf(mac_buf, sizeof(mac_buf), "%s", mac);
+	copy_str(ifname_buf, sizeof(ifname_buf), ifname);
+	copy_str(mac_buf, sizeof(mac_buf), mac);
 	ifname = ifname_buf;
 	mac = mac_buf;
 	uint64_t assoc_ms = new_assoc ? event_ms : 0;
@@ -3104,7 +3120,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	if (skip && !assoc_ms)
 		return;
 	if (!seen_before && seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
-		snprintf(seen[seen_n].mac, sizeof(seen[seen_n].mac), "%s", mac);
+		copy_str(seen[seen_n].mac, sizeof(seen[seen_n].mac), mac);
 		seen[seen_n].last = now;
 		seen_n++;
 	}
@@ -3114,10 +3130,10 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	const char *band = !strncmp(ifname, "w6", 2) ? "6g"
 			: !strncmp(ifname, "w5", 2) ? "5g" : "2g";
 	wavetail_ClientAssocReport msg = wavetail_ClientAssocReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
+	copy_str(msg.mac, sizeof(msg.mac), mac);
 	msg.vlan = vlan;
-	snprintf(msg.band, sizeof(msg.band), "%s", band);
-	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	copy_str(msg.band, sizeof(msg.band), band);
+	copy_str(msg.iface, sizeof(msg.iface), ifname);
 	msg.authorized = authorized;
 	msg.new_assoc = new_assoc;
 	if (new_assoc && ifname_is_keyed(ifname)) {
@@ -3128,12 +3144,12 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 	char psk_name[32] = "";
 	(void)sta_key_info(ifname, mac, NULL, NULL, psk_name, sizeof(psk_name));
 	if (psk_name[0])
-		snprintf(msg.psk_name, sizeof(msg.psk_name), "%s", psk_name);
+		copy_str(msg.psk_name, sizeof(msg.psk_name), psk_name);
 	if (assoc_ms) {
 		msg.assoc_mono_ms = assoc_ms;
 		msg.sent_mono_ms = now_ms();
 		if (g_boot_id[0])
-			snprintf(msg.boot_id, sizeof(msg.boot_id), "%s", g_boot_id);
+			copy_str(msg.boot_id, sizeof(msg.boot_id), g_boot_id);
 	}
 	if (authorized_ms)
 		msg.authorized_mono_ms = authorized_ms;
@@ -3148,7 +3164,7 @@ static void post_assoc(const char *ifname, const char *mac, bool authorized,
 static void post_bfd_state(const char *ip, bool up)
 {
 	wavetail_BfdReport msg = wavetail_BfdReport_init_zero;
-	snprintf(msg.peer, sizeof(msg.peer), "%s", ip);
+	copy_str(msg.peer, sizeof(msg.peer), ip);
 	msg.up = up;
 	for (int i = 0; i < g_cfg.controller_count; i++)
 		agent_bus_request_pb_to(i, "POST", "/v1/agent/bfd", &msg,
@@ -3196,8 +3212,8 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 		if (strcmp(mode, "multi") && strcmp(mode, "local-breakout"))
 			return -1;
 		if (!g_transport_ip[0][0]) return -1;
-		snprintf(ip1, sizeof(ip1), "%s", g_transport_ip[0]);
-		snprintf(ip2, sizeof(ip2), "%s", g_transport_ip[1]);
+		copy_str(ip1, sizeof(ip1), g_transport_ip[0]);
+		copy_str(ip2, sizeof(ip2), g_transport_ip[1]);
 	}
 
 	// Teardown only on a real mode change (destroys any existing tunnels);
@@ -3209,24 +3225,24 @@ static int tunnel_setup_for_mode(const char *mode, bool teardown_first)
 		if (strspn(ip1, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_") != strlen(ip1) ||
 		    strspn(ip2, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.:-_") != strlen(ip2))
 			return -1;
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi '%s' '%s' %s", ip1, ip2, g_protection);
+		fmt_buf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup multi '%s' '%s' %s", ip1, ip2, g_protection);
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "local-breakout") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local-breakout");
+		fmt_buf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup local-breakout");
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "vxlan") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup vxlan 100 %s %s", ip1, ip2);
+		fmt_buf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup vxlan 100 %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "gre-decrypted") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-decrypted %s %s", ip1, ip2);
+		fmt_buf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-decrypted %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
 	} else if (strcmp(mode, "gre-raw-crypted") == 0) {
-		snprintf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-raw-crypted %s %s", ip1, ip2);
+		fmt_buf(cmd, sizeof(cmd), "/usr/sbin/tunnel-setup gre-raw-crypted %s %s", ip1, ip2);
 		if (system(cmd) != 0) return -1;
 	}
 
 	if (mode != g_active_tunnel_mode)
-		snprintf(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), "%s", mode);
+		copy_str(g_active_tunnel_mode, sizeof(g_active_tunnel_mode), mode);
 	// Re-apply BFD/uplink health to the l2tun peer active bits after every
 	// tunnel reconcile: a config rewrite resets the peers to their script
 	// defaults, while the BFD session state only rewrites on transitions.
@@ -3282,7 +3298,7 @@ static struct {
 static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 {
 	wavetail_TransportRequest req = wavetail_TransportRequest_init_zero;
-	snprintf(req.mode, sizeof(req.mode), "%s", wg ? "wireguard" : "ipsec");
+	copy_str(req.mode, sizeof(req.mode), wg ? "wireguard" : "ipsec");
 	if (wg) {
 		char key[64] = "";
 		FILE *pub = popen("/usr/sbin/tunnel-setup wg-pubkey", "r");
@@ -3290,7 +3306,7 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 		bool ok = fgets(key, sizeof(key), pub) != NULL;
 		key[strcspn(key, "\r\n")] = 0;
 		if (pclose(pub) || !ok || strlen(key) != 44) return -1;
-		snprintf(req.public_key, sizeof(req.public_key), "%s", key);
+		copy_str(req.public_key, sizeof(req.public_key), key);
 	}
 	char path[] = "/var/run/wavetail-peer.XXXXXX";
 	int fd = mkostemp(path, O_CLOEXEC);
@@ -3311,8 +3327,8 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 				 !transport_peer_matches(g_cfg.controllers[i], ip))
 				ok = false;
 			if (ok) {
-				snprintf(transport_cache[i].ip, INET6_ADDRSTRLEN, "%s", ip);
-				snprintf(transport_cache[i].key, sizeof(transport_cache[i].key), "%s", key);
+				copy_str(transport_cache[i].ip, INET6_ADDRSTRLEN, ip);
+				copy_str(transport_cache[i].key, sizeof(transport_cache[i].key), key);
 			}
 		}
 		/* Preserve established peer slots across a missed poll. */
@@ -3322,7 +3338,7 @@ static int transport_exchange(bool wg, char addresses[2][INET6_ADDRSTRLEN])
 			goto out;
 		if (dprintf(fd, "%s %s\n", transport_cache[i].ip, transport_cache[i].key) < 0)
 			goto out;
-		snprintf(addresses[n++], INET6_ADDRSTRLEN, "%s", transport_cache[i].ip);
+		copy_str(addresses[n++], INET6_ADDRSTRLEN, transport_cache[i].ip);
 	}
 	if (!n || lseek(fd, 0, SEEK_SET) < 0) goto out;
 	pid_t child = fork();
@@ -3404,7 +3420,7 @@ static void apply_mtu(int mtu)
 	 * for IPv4 to come back before returning; otherwise the immediately
 	 * following tunnel-setup fails with "cannot detect IP". Also verify
 	 * the live MTU and re-assert it if netifd left the old value. */
-	snprintf(cmd, sizeof(cmd),
+	fmt_buf(cmd, sizeof(cmd),
 		"MAX=$(ip -d link show eth0 2>/dev/null | sed -n 's/.*maxmtu \\([0-9][0-9]*\\).*/\\1/p'); "
 		"ETH=%d; [ -n \"$MAX\" ] && [ \"$ETH\" -gt \"$MAX\" ] && ETH=$MAX; "
 		"BR=$(uci -q get 'network.@device[0].mtu' 2>/dev/null); "
@@ -3438,19 +3454,19 @@ static void apply_min_rate(const char *band, int mbps)
 	int floor_kbps = mbps * 1000; // uci rate lists are in kbps
 	// Iterate wifi-device sections, match band, set the rate knobs.
 	// (sec names parsed as field 2 before '='; band matched via uci get.)
-	snprintf(cmd, sizeof(cmd),
+	fmt_buf(cmd, sizeof(cmd),
 		"for sec in $(uci show wireless 2>/dev/null | sed -n s/=wifi-device//p "
-		"| sed s/wireless\.//); do "
-		"  [ \"\$(uci -q get wireless.\$sec.band 2>/dev/null)\" = \"%s\" ] || continue; "
-		"  uci set wireless.\$sec.legacy_rates=0; "
-		"  uci -q delete wireless.\$sec.basic_rate; "
-		"  uci -q delete wireless.\$sec.supported_rates; "
+		"| sed s/wireless.//); do "
+		"  [ \"$(uci -q get wireless.$sec.band 2>/dev/null)\" = \"%s\" ] || continue; "
+		"  uci set wireless.$sec.legacy_rates=0; "
+		"  uci -q delete wireless.$sec.basic_rate; "
+		"  uci -q delete wireless.$sec.supported_rates; "
 		"  nb=0; "
 		"  for r in 6000 9000 12000 18000 24000 36000 48000 54000; do "
-		"    if [ \"\$r\" -ge %d ]; then "
-		"      uci add_list wireless.\$sec.supported_rates=\$r; "
-		"      [ \"\$r\" -le 24000 ] && uci add_list wireless.\$sec.basic_rate=\$r; "
-		"      nb=\$((nb+1)); "
+		"    if [ \"$r\" -ge %d ]; then "
+		"      uci add_list wireless.$sec.supported_rates=$r; "
+		"      [ \"$r\" -le 24000 ] && uci add_list wireless.$sec.basic_rate=$r; "
+		"      nb=$((nb+1)); "
 		"    fi; "
 		"  done; "
 		"done; uci commit wireless",
@@ -3468,13 +3484,13 @@ static void apply_uci_setting(const char *key, const char *value)
 	// Values beginning with "+" are uci LISTS (add_list, one item per token);
 	// the value is first cleared so repeated applies are idempotent.
 	if (value[0] == '+') {
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci -q delete %s 2>/dev/null; "
-			"for v in %s; do [ \"\$v\" = \"+\" ] || uci add_list %s=\$v; done; "
+			"for v in %s; do [ \"$v\" = \"+\" ] || uci add_list %s=$v; done; "
 			"uci commit %s",
 			key, value + 1, key, key);
 	} else {
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci -q set %s='%s' 2>/dev/null && uci -q commit %s 2>/dev/null",
 			key, value, key);
 	}
@@ -3518,7 +3534,7 @@ static bool ip_excluded(const char *ip)
 	if (!g_cfg.binding_exclude_ips || !*g_cfg.binding_exclude_ips)
 		return false;
 	char copy[256];
-	snprintf(copy, sizeof(copy), "%s", g_cfg.binding_exclude_ips);
+	copy_str(copy, sizeof(copy), g_cfg.binding_exclude_ips);
 	for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
 		while (*tok == ' ') tok++;
 		if (!strcmp(tok, ip))
@@ -3530,8 +3546,8 @@ static bool ip_excluded(const char *ip)
 static bool post_binding(const char *ip, const char *mac)
 {
 	wavetail_BindingReport msg = wavetail_BindingReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
-	snprintf(msg.ipv4, sizeof(msg.ipv4), "%s", ip);
+	copy_str(msg.mac, sizeof(msg.mac), mac);
+	copy_str(msg.ipv4, sizeof(msg.ipv4), ip);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
 					    &msg, wavetail_BindingReport_fields,
@@ -3545,8 +3561,8 @@ static bool post_binding(const char *ip, const char *mac)
 static bool post_binding6(const char *ip6, const char *mac)
 {
 	wavetail_BindingReport msg = wavetail_BindingReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
-	snprintf(msg.ipv6, sizeof(msg.ipv6), "%s", ip6);
+	copy_str(msg.mac, sizeof(msg.mac), mac);
+	copy_str(msg.ipv6, sizeof(msg.ipv6), ip6);
 	for (int i = 0; i < g_cfg.controller_count; i++) {
 		if (agent_bus_request_pb_to(i, "POST", "/v1/agent/binding",
 					    &msg, wavetail_BindingReport_fields,
@@ -3708,7 +3724,7 @@ static int open_packet_socket(struct uloop_fd *ufd, uloop_fd_handler cb,
 	if (fd < 0) return -1;
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", g_cfg.binding_iface);
+	copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), g_cfg.binding_iface);
 	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) { close(fd); return -1; }
 	if (filter) {
 		struct sock_fprog prog = {
@@ -3781,7 +3797,7 @@ static void arp_snoop_start(void)
 
 static int hex_encode(const unsigned char *in, int n, char *out, int outsz)
 {
-	if (n * 2 + 1 > outsz) return -1;
+	if (n < 0 || outsz <= 0 || n > (outsz - 1) / 2) return -1;
 	static const char digits[] = "0123456789abcdef";
 	for (int i = 0; i < n; i++) {
 		out[i * 2] = digits[in[i] >> 4];
@@ -3816,14 +3832,14 @@ static void iface_for_bssid(const unsigned char *bssid, char *out, size_t outlen
 	while ((e = readdir(d)) != NULL) {
 		if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue;
 		char path[160], addr[32];
-		snprintf(path, sizeof(path), "/sys/class/net/%s/address", e->d_name);
+		snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", e->d_name);
 		FILE *f = fopen(path, "r");
 		if (!f) continue;
 		if (!fgets(addr, sizeof(addr), f)) { fclose(f); continue; }
 		fclose(f);
 		char *nl = strchr(addr, '\n'); if (nl) *nl = 0;
 		if (!strcasecmp(addr, want)) {
-			snprintf(out, outlen, "%s", e->d_name);
+			copy_str(out, outlen, e->d_name);
 			break;
 		}
 	}
@@ -3883,7 +3899,7 @@ static void auth_bus_cb_pb(void *vctx, bool ok, const char *status,
 	if (!pb_decode(&stream, wavetail_AuthResponse_fields, &msg))
 		return;
 	char out[1024];
-	if (msg.frame.size > 0 &&
+	if (msg.frame.size > 0 && msg.frame.size < sizeof(out) / 2 &&
 	    hex_encode(msg.frame.bytes, (int)msg.frame.size, out, sizeof(out)) >= 0 &&
 	    auth_hex_ok(out, 30, 512)) {
 		if (!hostapd_auth_tx_ubus(ctx->ifname, ctx->mac, out))
@@ -3909,8 +3925,8 @@ static void relay_wavetail_auth(const char *ifname, const char *mac, const char 
 	if (hlen % 2 || hlen / 2 > sizeof(((wavetail_AuthReport *)0)->frame.bytes))
 		return;
 	wavetail_AuthReport msg = wavetail_AuthReport_init_zero;
-	snprintf(msg.mac, sizeof(msg.mac), "%s", mac);
-	snprintf(msg.iface, sizeof(msg.iface), "%s", ifname);
+	copy_str(msg.mac, sizeof(msg.mac), mac);
+	copy_str(msg.iface, sizeof(msg.iface), ifname);
 	msg.frame.size = (pb_size_t)(hlen / 2);
 	for (size_t i = 0; i < msg.frame.size; i++) {
 		int hi = hex_nibble(frame_hex[i * 2]);
@@ -3922,8 +3938,8 @@ static void relay_wavetail_auth(const char *ifname, const char *mac, const char 
 	struct auth_req_ctx *ctx = calloc(1, sizeof(*ctx));
 	if (!ctx)
 		return;
-	snprintf(ctx->ifname, sizeof(ctx->ifname), "%s", ifname);
-	snprintf(ctx->mac, sizeof(ctx->mac), "%s", mac);
+	copy_str(ctx->ifname, sizeof(ctx->ifname), ifname);
+	copy_str(ctx->mac, sizeof(ctx->mac), mac);
 	agent_bus_request_pb("POST", "/v1/agent/auth", &msg,
 			     wavetail_AuthReport_fields, auth_bus_cb_pb, ctx);
 }
@@ -3971,32 +3987,14 @@ static void eapol_report_80211(const unsigned char *f, int len, const char *ifac
 	if (eapol_len > (int)sizeof(((wavetail_EapolReport *)0)->frame.bytes))
 		return;
 	wavetail_EapolReport msg = wavetail_EapolReport_init_zero;
-	snprintf(msg.src, sizeof(msg.src), "%s", src);
-	snprintf(msg.dst, sizeof(msg.dst), "%s", dst);
+	copy_str(msg.src, sizeof(msg.src), src);
+	copy_str(msg.dst, sizeof(msg.dst), dst);
 	if (iface && iface[0])
-		snprintf(msg.iface, sizeof(msg.iface), "%s", iface);
+		copy_str(msg.iface, sizeof(msg.iface), iface);
 	msg.frame.size = (pb_size_t)eapol_len;
 	memcpy(msg.frame.bytes, eapol, (size_t)eapol_len);
 	agent_bus_request_pb("POST", "/v1/agent/eapol", &msg,
 			     wavetail_EapolReport_fields, assoc_bus_cb_pb, NULL);
-}
-
-static void eapol_sniff_read(int fd)
-{
-	unsigned char buf[2560];
-	/* blocking reads are fine: called only from the poll tick */
-	for (int i = 0; i < 32; i++) {
-		int n = (int)recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-		if (n <= 0) break;
-		/* radiotap: len at bytes 2-3 LE */
-		if (n < 26) continue;
-		int rtlen = buf[2] | (buf[3] << 8);
-		if (rtlen < 8 || rtlen >= n) {
-			fprintf(stderr, "eapol bad rtlen=%d n=%d\n", rtlen, n);
-			continue;
-		}
-		eapol_report_80211(buf + rtlen, n - rtlen, NULL);
-	}
 }
 
 #define MAX_EAPOL 64
@@ -4014,6 +4012,7 @@ static int g_eapol_seen;
 
 static void eapol_fd_cb(struct uloop_fd *u, unsigned int events)
 {
+	(void)events;
 	int fd = u->fd;
 	const char *iface = NULL;
 	for (int i = 0; i < MAX_EAPOL; i++) {
@@ -4068,7 +4067,7 @@ static void eapol_attach_filter(int fd)
 static bool iface_has_station(const char *iface)
 {
 	char cmd[256];
-	snprintf(cmd, sizeof(cmd),
+	fmt_buf(cmd, sizeof(cmd),
 		"iw dev %s station dump 2>/dev/null | grep -q '^Station'", iface);
 	return system(cmd) == 0;
 }
@@ -4076,12 +4075,12 @@ static bool iface_has_station(const char *iface)
 static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 {
 	char cmd[768];
-	snprintf(m->iface, sizeof(m->iface), "%s", iface);
+	copy_str(m->iface, sizeof(m->iface), iface);
 	/* Derive the phy from sysfs (works for arbitrary BSS ifnames such as
 	 * w2v5/w5v102); fall back to the legacy phy1-ap0 naming scheme. */
 	m->phy[0] = 0;
 	char phypath[160];
-	snprintf(phypath, sizeof(phypath), "/sys/class/net/%s/phy80211", iface);
+	snprintf(phypath, sizeof(phypath), "/sys/class/net/%.15s/phy80211", iface);
 	char link[256];
 	ssize_t ln = readlink(phypath, link, sizeof(link) - 1);
 	if (ln > 0) {
@@ -4089,19 +4088,19 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 		char *base = strrchr(link, '/');
 		base = base ? base + 1 : link;
 		if (!strncmp(base, "phy", 3))
-			snprintf(m->phy, sizeof(m->phy), "%s", base);
+			copy_str(m->phy, sizeof(m->phy), base);
 	}
 	if (!m->phy[0]) {
-		snprintf(m->phy, sizeof(m->phy), "%s", iface);
+		copy_str(m->phy, sizeof(m->phy), iface);
 		char *dash = strchr(m->phy, '-');
 		if (dash) *dash = 0;
 	}
 	const char *suffix = m->phy;
 	if (!strncmp(suffix, "phy", 3)) suffix += 3;
-	snprintf(m->mon, sizeof(m->mon), "mon%s", suffix);
+	snprintf(m->mon, sizeof(m->mon), "mon%.*s", (int)sizeof(m->mon) - 4, suffix);
 	/* Recreate the monitor on this phy (name is phy-derived) and copy the
 	 * current AP channel. Retries harmlessly until the driver/phy exists. */
-	snprintf(cmd, sizeof(cmd),
+	fmt_buf(cmd, sizeof(cmd),
 		"iw dev %s del 2>/dev/null; "
 		"iw phy %s interface add %s type monitor && "
 		"ip link set %s up && "
@@ -4113,7 +4112,7 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 	if (fd < 0) return -1;
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", m->mon);
+	copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), m->mon);
 	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) { close(fd); return -1; }
 	struct sockaddr_ll sll;
 	memset(&sll, 0, sizeof(sll));
@@ -4141,7 +4140,7 @@ static int eapol_open_monitor(struct eapol_mon *m, const char *iface)
 static bool eapol_mon_name_for(const char *iface, char *mon, size_t monlen)
 {
 	char phypath[160], link[256];
-	snprintf(phypath, sizeof(phypath), "/sys/class/net/%s/phy80211", iface);
+	snprintf(phypath, sizeof(phypath), "/sys/class/net/%.15s/phy80211", iface);
 	ssize_t ln = readlink(phypath, link, sizeof(link) - 1);
 	if (ln <= 0) return false;
 	link[ln] = 0;
@@ -4213,12 +4212,12 @@ static void poll_eapol(void)
 		if (!*tok) continue;
 		struct eapol_mon *m = &g_eapol[idx];
 		if (!m->iface[0])
-			snprintf(m->iface, sizeof(m->iface), "%s", tok);
+			copy_str(m->iface, sizeof(m->iface), tok);
 		if (m->fd < 0) {
 			if (!iface_has_station(tok)) {
 				char mon[IFNAMSIZ], cmd[128];
 				if (eapol_mon_name_for(tok, mon, sizeof(mon))) {
-					snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", mon);
+					fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", mon);
 					(void)system(cmd);
 				}
 				continue;
@@ -4231,7 +4230,7 @@ static void poll_eapol(void)
 				m->fd = -1;
 				if (m->mon[0]) {
 					char cmd[128];
-					snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+					fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
 					(void)system(cmd);
 					m->mon[0] = 0;
 				}
@@ -4239,7 +4238,7 @@ static void poll_eapol(void)
 			}
 			/* Keep the monitor on the AP's current channel. */
 			char cmd[384];
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"chan=$(iw dev %s info 2>/dev/null | awk '/channel/ {print $2; exit}'); "
 				"[ -n \"$chan\" ] && iw dev %s set channel $chan 2>/dev/null; true",
 				m->iface, m->mon);
@@ -4283,7 +4282,7 @@ static void eapol_deactivate_if_idle(const char *iface)
 			m->fd = -1;
 			if (m->mon[0]) {
 				char cmd[128];
-				snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+				fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
 				(void)system(cmd);
 				m->mon[0] = 0;
 			}
@@ -4304,7 +4303,7 @@ static void eapol_idle_cb(struct uloop_timeout *timer)
 			m->fd = -1;
 			if (m->mon[0]) {
 				char cmd[128];
-				snprintf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
+				fmt_buf(cmd, sizeof(cmd), "iw dev %s del 2>/dev/null || true", m->mon);
 				(void)system(cmd);
 				m->mon[0] = 0;
 			}
@@ -4359,7 +4358,7 @@ static bool json_get_bool_or(json_object *obj, const char *key, bool def)
 static int read_iface_mac(const char *ifname, char *out, size_t outlen)
 {
 	char path[128];
-	snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
+	snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", ifname);
 	FILE *f = fopen(path, "r");
 	if (!f) return -1;
 	if (!fgets(out, (int)outlen, f)) { fclose(f); return -1; }
@@ -4386,7 +4385,7 @@ static void snoop_local_macs_refresh(void)
 			continue;
 		for (char *p = mac; *p; p++)
 			*p = (char)tolower((unsigned char)*p);
-		snprintf(g_local_macs[g_local_macs_n], sizeof(g_local_macs[0]), "%s", mac);
+		copy_str(g_local_macs[g_local_macs_n], sizeof(g_local_macs[0]), mac);
 		g_local_mac_ptrs[g_local_macs_n] = g_local_macs[g_local_macs_n];
 		g_local_macs_n++;
 	}
@@ -4451,6 +4450,7 @@ static void write_bss_identity(json_object *profiles_arr)
 
 static int apply_profiles_multi(json_object *root, json_object *profiles_arr, json_object *vlans_obj)
 {
+	(void)root;
 	char desired_secs[64][64];
 	int ndes = 0;
 	char gre_ifnames[64][32];
@@ -4529,28 +4529,28 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		    !device || !safe_ifaces(device) || !ssid || !safe_value(ssid) ||
 		    !enc || !safe_value(enc) || !key || !safe_value(key))
 			continue;
-		snprintf(desired_secs[ndes], sizeof(desired_secs[ndes]), "%s", sec);
+		copy_str(desired_secs[ndes], sizeof(desired_secs[ndes]), sec);
 		ndes++;
-		snprintf(wait_ifnames[nwait], sizeof(wait_ifnames[nwait]), "%s", ifname);
+		copy_str(wait_ifnames[nwait], sizeof(wait_ifnames[nwait]), ifname);
 		nwait++;
 		if (tm && !strcmp(tm, "gre-raw-crypted")) {
-			snprintf(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), "%s", ifname);
+			copy_str(gre_ifnames[ngre], sizeof(gre_ifnames[ngre]), ifname);
 			ngre++;
 		}
 		/* Controller-keyed BSSes always ride the raw split-MAC path
 		 * (keyed ⊆ raw); they are tracked separately so the agent can
 		 * authorize stations on the controller's behalf. */
 		if (controller_keyed && nkeyed < (int)(sizeof(keyed_ifnames) / sizeof(keyed_ifnames[0]))) {
-			snprintf(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), "%s", ifname);
+			copy_str(keyed_ifnames[nkeyed], sizeof(keyed_ifnames[nkeyed]), ifname);
 			nkeyed++;
 		}
 		if (ft && nft < (int)(sizeof(ft_ifnames) / sizeof(ft_ifnames[0]))) {
-			snprintf(ft_ifnames[nft], sizeof(ft_ifnames[nft]), "%s", ifname);
+			copy_str(ft_ifnames[nft], sizeof(ft_ifnames[nft]), ifname);
 			nft++;
 		}
 		if (((enc_is_sae(enc) && !controller_keyed) || enc_is_owe(enc)) &&
 		    nsae < (int)(sizeof(sae_ifnames) / sizeof(sae_ifnames[0]))) {
-			snprintf(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), "%s", ifname);
+			copy_str(sae_ifnames[nsae], sizeof(sae_ifnames[nsae]), ifname);
 			nsae++;
 		}
 		if ((ft || (okc && !controller_keyed)) &&
@@ -4572,7 +4572,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * authenticate them), so only non-keyed profiles get hostapd
 		 * dynamic_vlan. */
 		char cmd[1024];
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"for opt in dynamic_vlan vlan_file vlan_naming vlan_no_bridge "
 			"vlan_bridge vlan_tagged_interface; do "
 			"uci -q delete wireless.%s.$opt; done", sec);
@@ -4645,7 +4645,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 					if (!ok) {
 						fprintf(stderr, "multi profile %s dynamic vlan file write failed\n", sec);
 					} else if (ndv > 0) {
-						int nc = snprintf(cmd, sizeof(cmd),
+						int nc = fmt_buf(cmd, sizeof(cmd),
 							"uci set wireless.%s.dynamic_vlan='1'; "
 							"uci set wireless.%s.vlan_naming='1'; "
 							"uci set wireless.%s.vlan_no_bridge='1'; "
@@ -4693,7 +4693,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 								}
 								if (!seen_dv &&
 								    ndvif_wait < (int)(sizeof(dvif_wait) / sizeof(dvif_wait[0]))) {
-									snprintf(dvif_wait[ndvif_wait], sizeof(dvif_wait[ndvif_wait]), "%s", dvif);
+									copy_str(dvif_wait[ndvif_wait], sizeof(dvif_wait[ndvif_wait]), dvif);
 									ndvif_wait++;
 								} else if (!seen_dv) {
 									fprintf(stderr, "dynamic vlan wait table full; %s not waited\n", dvif);
@@ -4734,18 +4734,18 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			snprintf(stale_sae, sizeof(stale_sae), "/etc/wavetail/sae-%s.conf", sec);
 			unlink(stale_sae);
 		}
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"for opt in wpa_psk_file sae_password_file sae_track_password; do "
 			"uci -q delete wireless.%s.$opt; done", sec);
 		(void)system(cmd);
 		if (have_psk_file) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_psk_file='%s'", sec, psk_path);
 			if (system(cmd) != 0)
 				fprintf(stderr, "multi profile %s wpa_psk_file apply failed\n", sec);
 		}
 		if (have_sae_file) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.sae_password_file='%s' && "
 				"uci set wireless.%s.sae_track_password='64'",
 				sec, sae_path, sec);
@@ -4757,7 +4757,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		const char *uci_key = key;
 		if (controller_keyed && (enc_is_psk(enc) || enc_is_sae(enc)))
 			uci_key = "";
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci -q get wireless.%s >/dev/null 2>&1 || uci set wireless.%s=wifi-iface; "
 			"uci set wireless.%s.device='%s'; uci set wireless.%s.mode='ap'; "
 			"uci set wireless.%s.ifname='%s'; uci set wireless.%s.ssid='%s'; "
@@ -4772,7 +4772,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		/* Advertise 802.11k RRM and 802.11v BSS transition on every
 		 * managed BSS so clients send RM capabilities and neighbor /
 		 * beacon reports work. */
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"uci set wireless.%s.ieee80211k='1' && "
 			"uci set wireless.%s.bss_transition='1'",
 			sec, sec);
@@ -4780,40 +4780,40 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			fprintf(stderr, "multi profile %s rrm apply failed\n", sec);
 		if (owe_transition_ifname && *owe_transition_ifname &&
 		    safe_ifaces(owe_transition_ifname)) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.owe_transition_ifname='%s'",
 				sec, owe_transition_ifname);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.owe_transition_ifname", sec);
 		}
 		(void)system(cmd);
 		if (hidden_ssid) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.ignore_broadcast_ssid='1'", sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.ignore_broadcast_ssid", sec);
 		}
 		(void)system(cmd);
 		if (enc_is_owe(enc)) {
 			/* Restrict OWE to group 19 (32-byte PMK) so the controller
 			 * can verify M2/M3 and derive the same PTK for keyed BSSes. */
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.owe_groups='19'", sec);
 			if (system(cmd) != 0)
 				fprintf(stderr, "multi profile %s owe_groups apply failed\n", sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.owe_groups", sec);
 			(void)system(cmd);
 		}
 		const char *pairwise = pairwise_for_encryption(enc);
 		if (pairwise) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.wpa_pairwise='%s'", sec, pairwise);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.wpa_pairwise", sec);
 		}
 		if (system(cmd) != 0)
@@ -4822,12 +4822,12 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * authenticator (patched hostapd skips its own 4WH; the agent
 		 * authorizes stations on the controller's behalf). */
 		if (controller_keyed) {
-			snprintf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wifictl_controller_keyed && "
+			fmt_buf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wifictl_controller_keyed; "
 				"uci set wireless.%s.wavetail_controller_keyed='1'", sec, sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
-				"uci -q delete wireless.%s.wifictl_controller_keyed && "
+			fmt_buf(cmd, sizeof(cmd),
+				"uci -q delete wireless.%s.wifictl_controller_keyed; "
 				"uci -q delete wireless.%s.wavetail_controller_keyed", sec, sec);
 		}
 		(void)system(cmd);
@@ -4835,10 +4835,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * cache, and controller-keyed FT preloads XXKey PMKSA entries via
 		 * PMKSA_ADD (hostapd rejects PMKSA_ADD when caching is disabled). */
 		if (ft || (okc && !controller_keyed) || enc_is_owe(enc)) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_cache='1'", sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.auth_cache", sec);
 		}
 		(void)system(cmd);
@@ -4853,7 +4853,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			r1kh_arr && json_object_get_type(r1kh_arr) == json_type_array;
 		if (ft && ft_md && safe_ft_token(ft_md) && ft_r0 && safe_ft_token(ft_r0) &&
 		    ft_iface && safe_ft_token(ft_iface) && have_r0kh && have_r1kh) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.ieee80211r='1' && "
 				"uci set wireless.%s.mobility_domain='%s' && "
 				"uci set wireless.%s.ft_psk_generate_local='0' && "
@@ -4874,7 +4874,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 					const char *val = json_object_get_string(json_object_array_get_idx(arr, k));
 					if (!val || !*val || !safe_value(val) || strlen(val) > 200)
 						continue;
-					snprintf(cmd, sizeof(cmd),
+					fmt_buf(cmd, sizeof(cmd),
 						"uci add_list wireless.%s.%s='%s'",
 						sec, opt, val);
 					if (system(cmd) != 0)
@@ -4882,7 +4882,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				}
 			}
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"for opt in ieee80211r mobility_domain ft_psk_generate_local "
 				"ft_over_ds pmk_r1_push ft_iface nasid r1_key_holder r0kh r1kh; do "
 				"uci -q delete wireless.%s.$opt; done", sec);
@@ -4894,7 +4894,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		 * conversion (it converts DHCP/NA to all stations). Tunneled SSIDs
 		 * keep normal bridge/manual wiring. */
 		if (tm && !strcmp(tm, "local-breakout")) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.network='lan'; "
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
@@ -4902,7 +4902,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				"uci -q delete wireless.%s.disable_dgaf",
 				sec, sec, sec, sec, sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.network; "
 				"uci -q delete wireless.%s.proxy_arp; "
 				"uci -q delete wireless.%s.na_mcast_to_ucast; "
@@ -4914,24 +4914,24 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		/* Client isolation is an explicit profile property, independent
 		 * of tunnel mode: off unless requested. */
 		if (client_isolation) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.isolate='1'", sec);
 		} else {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci -q delete wireless.%s.isolate", sec);
 		}
 		(void)system(cmd);
 		/* Clear any RADIUS/DAS options a previous profile on this slot
 		 * may have left: hostapd validates DAS/Address syntax per-BSS
 		 * and one stale entry fails the whole phy config. */
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			"for opt in auth_server auth_port auth_secret acct_server acct_port acct_secret dae_client dae_port dae_secret; do "
 			"uci -q delete wireless.%s.$opt; done", sec);
 		(void)system(cmd);
 		if (auth_server && *auth_server && safe_value(auth_server) &&
 		    (!auth_port || safe_value(auth_port)) &&
 		    (!auth_secret || safe_value(auth_secret))) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.auth_server='%s' && "
 				"uci set wireless.%s.auth_port='%s' && "
 				"uci set wireless.%s.auth_secret='%s'",
@@ -4943,7 +4943,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (acct_server && *acct_server && safe_value(acct_server) &&
 		    (!acct_port || safe_value(acct_port)) &&
 		    (!acct_secret || safe_value(acct_secret))) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.acct_server='%s' && "
 				"uci set wireless.%s.acct_port='%s' && "
 				"uci set wireless.%s.acct_secret='%s'",
@@ -4955,7 +4955,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		if (dae_client && *dae_client && safe_value(dae_client) &&
 		    (!dae_port || safe_value(dae_port)) &&
 		    (!dae_secret || safe_value(dae_secret))) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.dae_client='%s' && "
 				"uci set wireless.%s.dae_port='%s' && "
 				"uci set wireless.%s.dae_secret='%s'",
@@ -4965,7 +4965,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				fprintf(stderr, "multi profile %s radius dae apply failed\n", sec);
 		}
 		if (country && *country && safe_value(country)) {
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				"uci set wireless.%s.country='%s'",
 				device, country);
 			(void)system(cmd);
@@ -5007,13 +5007,13 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 		bool all = true;
 		for (int j = 0; j < nwait; j++) {
 			char path[128], mac[32];
-			snprintf(path, sizeof(path), "/sys/class/net/%s/address", wait_ifnames[j]);
+			snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", wait_ifnames[j]);
 			if (access(path, R_OK) != 0) { all = false; break; }
 			(void)mac;
 		}
 		for (int j = 0; all && j < ndvif_wait; j++) {
 			char path[128];
-			snprintf(path, sizeof(path), "/sys/class/net/%s/address", dvif_wait[j]);
+			snprintf(path, sizeof(path), "/sys/class/net/%.15s/address", dvif_wait[j]);
 			if (access(path, R_OK) != 0) { all = false; break; }
 		}
 		if (all) break;
@@ -5028,24 +5028,24 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 	g_ft_n = 0;
 	for (int j = 0; j < nft; j++) {
 		if (g_ft_n < (int)(sizeof(g_ft_ifnames) / sizeof(g_ft_ifnames[0]))) {
-			snprintf(g_ft_ifnames[g_ft_n], sizeof(g_ft_ifnames[g_ft_n]),
-				 "%s", ft_ifnames[j]);
+			copy_str(g_ft_ifnames[g_ft_n], sizeof(g_ft_ifnames[g_ft_n]),
+				 ft_ifnames[j]);
 			g_ft_n++;
 		}
 	}
 	g_sae_n = 0;
 	for (int j = 0; j < nsae; j++) {
 		if (g_sae_n < (int)(sizeof(g_sae_ifnames) / sizeof(g_sae_ifnames[0]))) {
-			snprintf(g_sae_ifnames[g_sae_n], sizeof(g_sae_ifnames[g_sae_n]),
-				 "%s", sae_ifnames[j]);
+			copy_str(g_sae_ifnames[g_sae_n], sizeof(g_sae_ifnames[g_sae_n]),
+				 sae_ifnames[j]);
 			g_sae_n++;
 		}
 	}
 	g_pmksa_n = 0;
 	for (int j = 0; j < npmksa; j++) {
 		if (g_pmksa_n < (int)(sizeof(g_pmksa_ifnames) / sizeof(g_pmksa_ifnames[0]))) {
-			snprintf(g_pmksa_ifnames[g_pmksa_n], sizeof(g_pmksa_ifnames[g_pmksa_n]),
-				 "%s", pmksa_ifnames[j]);
+			copy_str(g_pmksa_ifnames[g_pmksa_n], sizeof(g_pmksa_ifnames[g_pmksa_n]),
+				 pmksa_ifnames[j]);
 			g_pmksa_n++;
 		}
 	}
@@ -5084,10 +5084,10 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6) {
 				fprintf(stderr, "ERROR: malformed BSS MAC '%s' skipped\n", mac);
 			} else if (g_keyed_n < (int)(sizeof(g_keyed_map) / sizeof(g_keyed_map[0]))) {
-				snprintf(g_keyed_map[g_keyed_n].mac,
-					 sizeof(g_keyed_map[g_keyed_n].mac), "%s", mac);
-				snprintf(g_keyed_map[g_keyed_n].ifname,
-					 sizeof(g_keyed_map[g_keyed_n].ifname), "%s",
+				copy_str(g_keyed_map[g_keyed_n].mac,
+					 sizeof(g_keyed_map[g_keyed_n].mac), mac);
+				copy_str(g_keyed_map[g_keyed_n].ifname,
+					 sizeof(g_keyed_map[g_keyed_n].ifname),
 					 keyed_ifnames[j]);
 				g_keyed_n++;
 			}
@@ -5119,8 +5119,8 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 			if (read_iface_mac(keyed_ifnames[j], mac, sizeof(mac)) != 0)
 				continue;
 			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
-			snprintf(e->ifname, sizeof(e->ifname), "%s", keyed_ifnames[j]);
-			snprintf(e->mac, sizeof(e->mac), "%s", mac);
+			copy_str(e->ifname, sizeof(e->ifname), keyed_ifnames[j]);
+			copy_str(e->mac, sizeof(e->mac), mac);
 		}
 		if (msg.entries_count) {
 			for (int c = 0; c < g_cfg.controller_count; c++) {
@@ -5146,7 +5146,7 @@ static int apply_profiles_multi(json_object *root, json_object *profiles_arr, js
 				   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], extra) != 6)
 				continue;
 			wavetail_KeyedBssEntry *e = &msg.entries[msg.entries_count++];
-			snprintf(e->ifname, sizeof(e->ifname), "%s", wait_ifnames[j]);
+			copy_str(e->ifname, sizeof(e->ifname), wait_ifnames[j]);
 			snprintf(e->mac, sizeof(e->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
 				 m[0], m[1], m[2], m[3], m[4], m[5]);
 		}
@@ -5307,7 +5307,7 @@ static void apply_desired_neighbors(json_object *root)
 			continue;
 		off += snprintf(list + off, sizeof(list) - (size_t)off, "]}");
 		char cmd[4600];
-		snprintf(cmd, sizeof(cmd),
+		fmt_buf(cmd, sizeof(cmd),
 			 "ubus call hostapd.%s rrm_nr_set '%s' 2>/dev/null",
 			 ifname, list);
 		int rc = system(cmd);
@@ -5353,11 +5353,11 @@ static void maybe_report_bss_inventory(void)
 		if (!safe_ft_token(e->name) || !ssid_ubus_safe(e->ssid))
 			continue;
 		wavetail_BssInventoryEntry *out = &msg.entries[msg.entries_count++];
-		snprintf(out->ifname, sizeof(out->ifname), "%s", e->name);
+		copy_str(out->ifname, sizeof(out->ifname), e->name);
 		snprintf(out->bssid, sizeof(out->bssid),
 			 "%02x:%02x:%02x:%02x:%02x:%02x",
 			 m[0], m[1], m[2], m[3], m[4], m[5]);
-		snprintf(out->ssid, sizeof(out->ssid), "%s", e->ssid);
+		copy_str(out->ssid, sizeof(out->ssid), e->ssid);
 		out->op_class = e->op_class;
 		out->channel = e->channel;
 		h = fnv1a_mix(h, out->ifname, strlen(out->ifname) + 1);
@@ -5406,8 +5406,8 @@ static void flush_beacon_obs(void)
 		return;
 	while (g_bcn_q_n > 0) {
 		wavetail_BeaconReport msg = wavetail_BeaconReport_init_zero;
-		snprintf(msg.iface, sizeof(msg.iface), "%s", g_bcn_q[0].iface);
-		snprintf(msg.client, sizeof(msg.client), "%s", g_bcn_q[0].client);
+		copy_str(msg.iface, sizeof(msg.iface), g_bcn_q[0].iface);
+		copy_str(msg.client, sizeof(msg.client), g_bcn_q[0].client);
 		int w = 0;
 		for (int i = 0; i < g_bcn_q_n; i++) {
 			if (strcmp(g_bcn_q[i].iface, g_bcn_q[0].iface) ||
@@ -5417,7 +5417,7 @@ static void flush_beacon_obs(void)
 			}
 			if (msg.reports_count < (pb_size_t)(sizeof(msg.reports) / sizeof(msg.reports[0]))) {
 				wavetail_BeaconObs *o = &msg.reports[msg.reports_count++];
-				snprintf(o->bssid, sizeof(o->bssid), "%s", g_bcn_q[i].bssid);
+				copy_str(o->bssid, sizeof(o->bssid), g_bcn_q[i].bssid);
 				o->rcpi = (uint32_t)g_bcn_q[i].rcpi;
 				o->rsni = (uint32_t)g_bcn_q[i].rsni;
 			}
@@ -5496,7 +5496,7 @@ static void run_loc_req(json_object *root)
 					      NULL, 500);
 			blob_buf_free(&b);
 			if (ret == 0) {
-				snprintf(last_key, sizeof(last_key), "%s", key);
+				copy_str(last_key, sizeof(last_key), key);
 				fprintf(stderr,
 					"locate %s: beacon report mode %d via %s\n",
 					cmac, mode, g_ifaces[i].name);
@@ -5565,7 +5565,7 @@ static void run_btm(json_object *root)
 			continue;
 		for (int j = 0; j < g_iface_count && !sent; j++) {
 			char cmd[640];
-			snprintf(cmd, sizeof(cmd),
+			fmt_buf(cmd, sizeof(cmd),
 				 "ubus call hostapd.%s bss_transition_request %s 2>/dev/null",
 				 g_ifaces[j].name, list);
 			sent = system(cmd) == 0;
@@ -5574,8 +5574,8 @@ static void run_btm(json_object *root)
 			if (slot < 0 && last_n < (int)(sizeof(last) / sizeof(last[0])))
 				slot = last_n++;
 			if (slot >= 0) {
-				snprintf(last[slot].mac, sizeof(last[slot].mac), "%s", cmac);
-				snprintf(last[slot].tgt, sizeof(last[slot].tgt), "%s", ctgt);
+				copy_str(last[slot].mac, sizeof(last[slot].mac), cmac);
+				copy_str(last[slot].tgt, sizeof(last[slot].tgt), ctgt);
 				last[slot].at = now;
 			}
 			fprintf(stderr, "btm %s -> %s\n", cmac, ctgt);
@@ -5701,7 +5701,7 @@ static void blacklist_desired_add(const char *cmac)
 {
 	if (blacklist_desired_has(cmac) || g_blacklist_desired_n >= MAX_BLACKLIST)
 		return;
-	snprintf(g_blacklist_desired[g_blacklist_desired_n++], 18, "%s", cmac);
+	copy_str(g_blacklist_desired[g_blacklist_desired_n++], 18, cmac);
 }
 
 struct ban_list_ctx {
@@ -5738,7 +5738,7 @@ static void list_bans_cb(struct ubus_request *req, int type, struct blob_attr *m
 			if (!strcmp(ctx->macs[i], cmac)) { dup = true; break; }
 		if (dup || ctx->n >= MAX_BLACKLIST)
 			continue;
-		snprintf(ctx->macs[ctx->n++], sizeof(ctx->macs[0]), "%s", cmac);
+		copy_str(ctx->macs[ctx->n++], sizeof(ctx->macs[0]), cmac);
 	}
 }
 
@@ -6159,7 +6159,7 @@ static void flush_fp_events(void)
 			wavetail_FingerprintEvent *out = &msg.events[msg.events_count];
 			const char *ty = json_get_string(ev, "type");
 			if (ty)
-				snprintf(out->type, sizeof(out->type), "%s", ty);
+				copy_str(out->type, sizeof(out->type), ty);
 			json_object *v = NULL;
 			if (json_object_object_get_ex(ev, "vlan", &v) && v)
 				out->vlan = (uint32_t)json_object_get_int64(v);
@@ -6696,7 +6696,7 @@ static void poll_desired(void)
 					if (r < 0) r = 0; /* unknown → local-breakout */
 					if (r > best_rank) {
 						best_rank = r;
-						snprintf(mode, sizeof(mode), "%s", rank_names[r]);
+						copy_str(mode, sizeof(mode), rank_names[r]);
 					}
 				}
 			}
@@ -6728,7 +6728,7 @@ static void poll_desired(void)
 					if (strcmp(rank_names[ri], tm) == 0) { r = ri; break; }
 				if (r < 0) r = 0;
 				best_rank = r;
-				snprintf(mode, sizeof(mode), "%s", rank_names[r]);
+				copy_str(mode, sizeof(mode), rank_names[r]);
 			}
 		}
 		/* wifi reconf / profile apply can recreate hostapd BSS objects and
@@ -6808,8 +6808,8 @@ static void poll_clients(void)
 			.channel = sc.channel,
 		};
 		/* Cache the BSS identity for the inventory report (11k neighbors). */
-		snprintf(g_ifaces[i].bssid, sizeof(g_ifaces[i].bssid), "%s", sc.bssid);
-		snprintf(g_ifaces[i].ssid, sizeof(g_ifaces[i].ssid), "%s", sc.ssid);
+		copy_str(g_ifaces[i].bssid, sizeof(g_ifaces[i].bssid), sc.bssid);
+		copy_str(g_ifaces[i].ssid, sizeof(g_ifaces[i].ssid), sc.ssid);
 		g_ifaces[i].op_class = sc.op_class;
 		g_ifaces[i].channel = sc.channel;
 		ubus_invoke(g_ubus, g_ifaces[i].id, "get_clients", NULL, clients_cb, &cc, 150);
@@ -6869,12 +6869,6 @@ static void desired_timer_cb(struct uloop_timeout *timer)
 }
 
 
-static void bindings_fast_cb(struct uloop_timeout *timer)
-{
-	(void)timer;
-	poll_bindings();
-}
-
 /* Report hardware/radio inventory to the controller. Inventory belongs to
  * the agent (not Ansible); the helper emits the ap_info JSON from sysfs/UCI/iw. */
 static void report_ap_info(void)
@@ -6898,13 +6892,13 @@ static void report_ap_info(void)
 		return;
 	}
 	const char *v = json_get_string(root, "model");
-	if (v) snprintf(msg->model, sizeof(msg->model), "%s", v);
+	if (v) copy_str(msg->model, sizeof(msg->model), v);
 	v = json_get_string(root, "board");
-	if (v) snprintf(msg->board, sizeof(msg->board), "%s", v);
+	if (v) copy_str(msg->board, sizeof(msg->board), v);
 	v = json_get_string(root, "target");
-	if (v) snprintf(msg->target, sizeof(msg->target), "%s", v);
+	if (v) copy_str(msg->target, sizeof(msg->target), v);
 	v = json_get_string(root, "arch");
-	if (v) snprintf(msg->arch, sizeof(msg->arch), "%s", v);
+	if (v) copy_str(msg->arch, sizeof(msg->arch), v);
 	json_object *o = NULL;
 	if (json_object_object_get_ex(root, "mem_kb", &o) && o)
 		msg->mem_kb = (uint64_t)json_object_get_int64(o);
@@ -6920,13 +6914,13 @@ static void report_ap_info(void)
 			if (!r || json_object_get_type(r) != json_type_object)
 				continue;
 			wavetail_ApInfoRadio *out = &msg->radios[msg->radios_count++];
-			if ((v = json_get_string(r, "phy"))) snprintf(out->phy, sizeof(out->phy), "%s", v);
-			if ((v = json_get_string(r, "driver"))) snprintf(out->driver, sizeof(out->driver), "%s", v);
-			if ((v = json_get_string(r, "device"))) snprintf(out->device, sizeof(out->device), "%s", v);
-			if ((v = json_get_string(r, "uci_section"))) snprintf(out->uci_section, sizeof(out->uci_section), "%s", v);
-			if ((v = json_get_string(r, "band"))) snprintf(out->band, sizeof(out->band), "%s", v);
-			if ((v = json_get_string(r, "channel_mhz"))) snprintf(out->channel_mhz, sizeof(out->channel_mhz), "%s", v);
-			if ((v = json_get_string(r, "width_mhz"))) snprintf(out->width_mhz, sizeof(out->width_mhz), "%s", v);
+			if ((v = json_get_string(r, "phy"))) copy_str(out->phy, sizeof(out->phy), v);
+			if ((v = json_get_string(r, "driver"))) copy_str(out->driver, sizeof(out->driver), v);
+			if ((v = json_get_string(r, "device"))) copy_str(out->device, sizeof(out->device), v);
+			if ((v = json_get_string(r, "uci_section"))) copy_str(out->uci_section, sizeof(out->uci_section), v);
+			if ((v = json_get_string(r, "band"))) copy_str(out->band, sizeof(out->band), v);
+			if ((v = json_get_string(r, "channel_mhz"))) copy_str(out->channel_mhz, sizeof(out->channel_mhz), v);
+			if ((v = json_get_string(r, "width_mhz"))) copy_str(out->width_mhz, sizeof(out->width_mhz), v);
 			json_object *ifaces = NULL;
 			if (json_object_object_get_ex(r, "ifaces", &ifaces) &&
 			    json_object_get_type(ifaces) == json_type_array) {
@@ -6937,10 +6931,10 @@ static void report_ap_info(void)
 					if (!it || json_object_get_type(it) != json_type_object)
 						continue;
 					wavetail_ApInfoIface *io = &out->ifaces[out->ifaces_count++];
-					if ((v = json_get_string(it, "iface"))) snprintf(io->iface, sizeof(io->iface), "%s", v);
-					if ((v = json_get_string(it, "ssid"))) snprintf(io->ssid, sizeof(io->ssid), "%s", v);
-					if ((v = json_get_string(it, "encryption"))) snprintf(io->encryption, sizeof(io->encryption), "%s", v);
-					if ((v = json_get_string(it, "disabled"))) snprintf(io->disabled, sizeof(io->disabled), "%s", v);
+					if ((v = json_get_string(it, "iface"))) copy_str(io->iface, sizeof(io->iface), v);
+					if ((v = json_get_string(it, "ssid"))) copy_str(io->ssid, sizeof(io->ssid), v);
+					if ((v = json_get_string(it, "encryption"))) copy_str(io->encryption, sizeof(io->encryption), v);
+					if ((v = json_get_string(it, "disabled"))) copy_str(io->disabled, sizeof(io->disabled), v);
 				}
 			}
 		}
@@ -6978,7 +6972,7 @@ static void upload_pstore(void)
 		snprintf(msg->client, sizeof(msg->client), "ap:%s",
 			 g_cfg.hostname ? g_cfg.hostname : agent_ap_name());
 		snprintf(msg->field, sizeof(msg->field), "pstore");
-		snprintf(msg->value, sizeof(msg->value), "%s", raw);
+		copy_str(msg->value, sizeof(msg->value), raw);
 		msg->ttl_ms = 604800000ULL;
 		for (int i = 0; i < g_cfg.controller_count; i++) {
 			if (bus_sync_request(i, "POST", "/v1/state/set",
@@ -7059,7 +7053,7 @@ static pthread_mutex_t g_ops_report_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *ops_worker_main(void *arg)
 {
 	char host[128];
-	snprintf(host, sizeof(host), "%s", (const char *)arg);
+	copy_str(host, sizeof(host), (const char *)arg);
 	free(arg);
 	for (;;) {
 		struct timespec ts = { .tv_sec = 15 };
@@ -7099,7 +7093,7 @@ static void ops_post_cb(struct uloop_timeout *timer)
 				    json_object_get_type(o) == json_type_object) {
 					msg->has_link = true;
 					if ((v = json_get_string(o, "iface")))
-						snprintf(msg->link.iface, sizeof(msg->link.iface), "%s", v);
+						copy_str(msg->link.iface, sizeof(msg->link.iface), v);
 					msg->link.carrier = json_get_bool_or(o, "carrier", false);
 					json_object *n = NULL;
 					if (json_object_object_get_ex(o, "speed_mbps", &n) && n)
@@ -7129,18 +7123,18 @@ static void ops_post_cb(struct uloop_timeout *timer)
 						if (json_object_object_get_ex(p, "vlan", &n) && n)
 							out->vlan = (uint32_t)json_object_get_int64(n);
 						if ((v = json_get_string(p, "probe")))
-							snprintf(out->probe, sizeof(out->probe), "%s", v);
+							copy_str(out->probe, sizeof(out->probe), v);
 						out->ok = json_get_bool_or(p, "ok", false);
 						if (json_object_object_get_ex(p, "latency_ms", &n) && n) {
 							out->has_latency_ms = true;
 							out->latency_ms = (uint64_t)json_object_get_int64(n);
 						}
 						if ((v = json_get_string(p, "detail")))
-							snprintf(out->detail, sizeof(out->detail), "%s", v);
+							copy_str(out->detail, sizeof(out->detail), v);
 						if ((v = json_get_string(p, "offered_ip")))
-							snprintf(out->offered_ip, sizeof(out->offered_ip), "%s", v);
+							copy_str(out->offered_ip, sizeof(out->offered_ip), v);
 						if ((v = json_get_string(p, "resolved_ip")))
-							snprintf(out->resolved_ip, sizeof(out->resolved_ip), "%s", v);
+							copy_str(out->resolved_ip, sizeof(out->resolved_ip), v);
 						json_object *dns = NULL;
 						if (json_object_object_get_ex(p, "dns_servers", &dns) &&
 						    json_object_get_type(dns) == json_type_array) {
@@ -7150,7 +7144,7 @@ static void ops_post_cb(struct uloop_timeout *timer)
 								json_object *d = json_object_array_get_idx(dns, j);
 								const char *s = d ? json_object_get_string(d) : NULL;
 								if (s)
-									snprintf(out->dns_servers[out->dns_servers_count++], 64, "%s", s);
+									copy_str(out->dns_servers[out->dns_servers_count++], 64, s);
 							}
 						}
 					}
@@ -7198,7 +7192,7 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		g_pmksa_n = 0;
-		snprintf(g_pmksa_ifnames[g_pmksa_n++], sizeof(g_pmksa_ifnames[0]), "%s", iface);
+		copy_str(g_pmksa_ifnames[g_pmksa_n++], sizeof(g_pmksa_ifnames[0]), iface);
 		for (int i = 0; i < iters; i++) {
 			pmksa_del(iface, mac);
 			g_ondemand_pmksa_n = 0;

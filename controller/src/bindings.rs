@@ -543,7 +543,7 @@ fn agent_applies_multi_profile_bss_and_raw_bssids() {
         "raw BSSID sysfs write missing"
     );
     assert!(src.contains("iface_for_bssid"), "EAPoL BSSID->iface resolution missing");
-    assert!(src.contains("/sys/class/net/%s/phy80211"), "monitor phy must come from sysfs");
+    assert!(src.contains("/sys/class/net/%.15s/phy80211"), "monitor phy must come from sysfs");
     assert!(src.contains("/usr/sbin/tunnel-setup multi '%s' '%s' %s") &&
         src.contains("ip1, ip2, g_protection"), "multi tunnel-setup protection argument missing");
     assert!(src.contains("l2tun_update_peer_active"), "BFD must gate l2tun peer active state");
@@ -1875,7 +1875,7 @@ fn agent_poll_copies_ubus_message_strings_before_nested_invoke() {
         "bool has_signal;",
         "int32_t signal;",
         "bool rrm;",
-        "snprintf(pc->mac, sizeof(pc->mac), \"%s\", mac_attr);",
+        "copy_str(pc->mac, sizeof(pc->mac), mac_attr);",
         "pc->authorized =",
         "pc->has_signal =",
         "pc->signal =",
@@ -1899,8 +1899,8 @@ fn agent_poll_copies_ubus_message_strings_before_nested_invoke() {
     for marker in [
         "char ifname_buf[IFNAMSIZ];",
         "char mac_buf[18];",
-        "snprintf(ifname_buf, sizeof(ifname_buf), \"%s\", ifname);",
-        "snprintf(mac_buf, sizeof(mac_buf), \"%s\", mac);",
+        "copy_str(ifname_buf, sizeof(ifname_buf), ifname);",
+        "copy_str(mac_buf, sizeof(mac_buf), mac);",
         "ifname = ifname_buf;",
         "mac = mac_buf;",
     ] {

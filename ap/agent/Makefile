@@ -6,6 +6,8 @@ PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_LICENSE_FILES:=../COPYING
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+WAVETAIL_CFLAGS:=-std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3
+WAVETAIL_CPPFLAGS:=$(patsubst -I%,-isystem %,$(TARGET_CPPFLAGS))
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -26,7 +28,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -I$(PKG_BUILD_DIR) -o $(PKG_BUILD_DIR)/wavetail-agent \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(WAVETAIL_CFLAGS) $(WAVETAIL_CPPFLAGS) $(TARGET_LDFLAGS) -I$(PKG_BUILD_DIR) -o $(PKG_BUILD_DIR)/wavetail-agent \
 		$(PKG_BUILD_DIR)/agent.c $(PKG_BUILD_DIR)/agent_bus.c $(PKG_BUILD_DIR)/lb_proxy_agent.c \
 		$(PKG_BUILD_DIR)/lb_proxy_pkt.c $(PKG_BUILD_DIR)/arp_snoop_pkt.c \
 		$(PKG_BUILD_DIR)/bfd_pkt.c \

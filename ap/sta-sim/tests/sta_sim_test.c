@@ -2,7 +2,7 @@
  * The test plays the AP (as ptk.rs / hostapd would): build M1/M3, DHCP
  * OFFER/ACK, RA, echo requests — then check the client's replies.
  *
- * Build: cc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+ * Build: cc -std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3 \
  *            -I src -o /tmp/sta_sim_test tests/sta_sim_test.c \
  *            src/sta_sim_core.c -lcrypto
  */
@@ -1159,14 +1159,15 @@ static void test_monitor(void)
 	/* Multiple configured BSSIDs share one monitor filter. */
 	uint8_t ap2[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x51};
 	uint8_t ap3[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x52};
-	uint8_t aps[2][6];
-	memcpy(aps[0], ap, 6);
-	memcpy(aps[1], ap2, 6);
+	const uint8_t aps[2][6] = {
+		{ ap[0], ap[1], ap[2], ap[3], ap[4], ap[5] },
+		{ ap2[0], ap2[1], ap2[2], ap2[3], ap2[4], ap2[5] },
+	};
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fd) < 0) {
 		CHECK(0, "test socketpair multi");
 		return;
 	}
-	CHECK(!sim_attach_filter_multi(fd[1], aps, 2, client, last),
+	CHECK(!sim_attach_filter_multi(fd[1], &aps[0][0], 2, client, last),
 	      "attach multi-BSS station filter");
 	memset(rt, 0, sizeof(rt));
 	put16le(rt + 2, 66);

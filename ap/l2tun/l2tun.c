@@ -97,8 +97,8 @@ struct l2tun_priv {
 	struct list_head list;
 };
 
-static LIST_HEAD(l2tun_devs);
-static DEFINE_MUTEX(l2tun_devs_lock);
+static struct list_head l2tun_devs;
+static struct mutex l2tun_devs_lock;
 
 static struct net_device *l2tun_dev_from_attr(struct device *d)
 {
@@ -440,12 +440,12 @@ static ssize_t peer_show_common(struct device *d, int idx, char *buf)
 		return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u dstip=%pI6c\n",
 				  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
 				  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
-				  p.ip_ver, p.key, p.vni, &p.dst_ip);
+				  p.ip_ver, p.key, p.vni, (const void *)p.dst_ip);
 	if (p.ip_ver == 4)
 		return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u dstip=%pI4\n",
 				  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
 				  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
-				  p.ip_ver, p.key, p.vni, &p.dst_ip);
+				  p.ip_ver, p.key, p.vni, (const void *)p.dst_ip);
 	return sysfs_emit(buf, "active=%u mode=%s ipver=%u key=%u vni=%u\n",
 			  p.active, p.mode == L2TUN_MODE_GRE ? "gre" :
 			  p.mode == L2TUN_MODE_VXLAN ? "vxlan" : "none",
@@ -923,10 +923,11 @@ static void l2tun_deliver(struct l2tun_priv *priv, struct sk_buff *skb,
 			}
 			return;
 		}
-		pr_info_ratelimited("l2tun: gso segment failed len=%u gso_size=%u gso_type=%x proto=%x err=%ld\n",
-				    skb->len, skb_shinfo(skb)->gso_size,
-				    skb_shinfo(skb)->gso_type, ntohs(skb->protocol),
-				    IS_ERR(segs) ? PTR_ERR(segs) : 0);
+		if (net_ratelimit())
+			pr_info("l2tun: gso segment failed len=%u gso_size=%u gso_type=%x proto=%x err=%ld\n",
+				skb->len, skb_shinfo(skb)->gso_size,
+				skb_shinfo(skb)->gso_type, ntohs(skb->protocol),
+				IS_ERR(segs) ? PTR_ERR(segs) : 0);
 		kfree_skb(skb);
 		return;
 	}
@@ -1420,6 +1421,9 @@ static int __init l2tun_init(void)
 {
 	int ret;
 
+	INIT_LIST_HEAD(&l2tun_devs);
+	mutex_init(&l2tun_devs_lock);
+
 	ret = rtnl_link_register(&l2tun_link_ops);
 	if (ret)
 		return ret;
@@ -1445,7 +1449,7 @@ static void __exit l2tun_exit(void)
 	rtnl_link_unregister(&l2tun_link_ops);
 }
 
-module_init(l2tun_init);
-module_exit(l2tun_exit);
+module_init(l2tun_init)
+module_exit(l2tun_exit)
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Lean L2 GRE/VXLAN tunnel fast path with source-MAC peer hash");

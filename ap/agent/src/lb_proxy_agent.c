@@ -182,7 +182,7 @@ static void lb_refresh_identities(void)
 		char *nl = strchr(line, '\n');
 		if (nl) *nl = 0;
 		if (!strncmp(line, "ap\t", 3)) {
-			snprintf(g_ap_name, sizeof(g_ap_name), "%s", line + 3);
+			snprintf(g_ap_name, sizeof(g_ap_name), "%.*s", (int)sizeof(g_ap_name) - 1, line + 3);
 			continue;
 		}
 		if (g_identity_count >= 64) continue;
@@ -210,7 +210,7 @@ static void lb_refresh_identities(void)
 		memset(id, 0, sizeof(*id));
 		id->ifindex = idx;
 		id->vid = vid;
-		snprintf(id->ifname, sizeof(id->ifname), "%s", fields[0]);
+		snprintf(id->ifname, sizeof(id->ifname), "%.*s", (int)sizeof(id->ifname) - 1, fields[0]);
 		snprintf(id->band, sizeof(id->band), "%s", fields[2]);
 		snprintf(id->bssid, sizeof(id->bssid), "%s", fields[3]);
 		snprintf(id->ssid, sizeof(id->ssid), "%s", fields[4]);

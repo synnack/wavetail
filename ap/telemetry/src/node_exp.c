@@ -1215,6 +1215,7 @@ static void handle_log_entry(struct blob_attr **tb)
 /* --- stream reading (same pattern as logread's logread_fd_data_cb) --- */
 static void log_stream_read(struct ustream *s, int bytes)
 {
+	(void)bytes;
 	while (true) {
 		int len = 0;
 		struct blob_attr *a = (void *)ustream_get_read_buf(s, &len);
@@ -1417,6 +1418,8 @@ static int ubus_notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 			  struct ubus_request_data *req, const char *method,
 			  struct blob_attr *msg)
 {
+	(void)ctx;
+	(void)obj;
 	const char *ifname = find_ifname_for_obj(req ? req->object : 0);
 	if (!ifname)
 		ifname = msg_get_string(msg, "ifname");
@@ -1429,6 +1432,8 @@ static int ubus_notify_cb(struct ubus_context *ctx, struct ubus_object *obj,
 static bool ubus_new_obj_cb(struct ubus_context *ctx, struct ubus_subscriber *sub,
 			    const char *path)
 {
+	(void)ctx;
+	(void)sub;
 	return strncmp(path, "hostapd.", 8) == 0 && path[8] != '\0';
 }
 
@@ -1440,6 +1445,7 @@ struct iface_list {
 static void lookup_hostapd_cb(struct ubus_context *ctx, struct ubus_object_data *obj,
 			      void *priv)
 {
+	(void)ctx;
 	struct iface_list *list = priv;
 	if (!obj || !obj->path || strncmp(obj->path, "hostapd.", 8) != 0)
 		return;
@@ -1468,6 +1474,7 @@ struct ubus_metric_ctx {
 
 static void status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	(void)type;
 	struct ubus_metric_ctx *mctx = req->priv;
 	if (!mctx || !msg)
 		return;
@@ -1660,6 +1667,7 @@ static void emit_capability_array(FILE *stream, const char *metric, const char *
 
 static void clients_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	(void)type;
 	struct ubus_metric_ctx *mctx = req->priv;
 	if (!mctx || !msg)
 		return;

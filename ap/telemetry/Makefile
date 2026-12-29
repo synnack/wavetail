@@ -6,6 +6,8 @@ PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_LICENSE_FILES:=../COPYING
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+WAVETAIL_CFLAGS:=-std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3
+WAVETAIL_CPPFLAGS:=$(patsubst -I%,-isystem %,$(TARGET_CPPFLAGS))
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -26,7 +28,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wavetail-telemetry \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(WAVETAIL_CFLAGS) $(WAVETAIL_CPPFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/wavetail-telemetry \
 		$(PKG_BUILD_DIR)/node_exp.c \
 		-lnl-3 -lnl-genl-3 -lubus -lubox -lssl -lcrypto
 endef

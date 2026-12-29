@@ -630,7 +630,8 @@ async fn concurrent_eap_requests_all_answered_not_busy() {
             let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
             let st = std::process::Command::new(cc)
                 .args([
-                    "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-std=gnu17", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                    "-pedantic-errors", "-O3",
                     "-I", root.join("ap/agent/src").to_str()?,
                     "-I", host.join("include").to_str()?,
                     "-o", out.to_str()?,

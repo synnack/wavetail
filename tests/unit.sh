@@ -3,18 +3,19 @@
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
+cflags="-std=gnu17 -Wall -Wextra -Werror -pedantic -pedantic-errors -O3"
 echo "== Protected AP tunnel peer and configuration tests =="
 (
   tmp=$(mktemp /tmp/opencode/wavetail-transport.XXXXXX)
   trap 'rm -f "$tmp"' EXIT
-  cc -Wall -Wextra -Werror -Iap/agent/src -o "$tmp" ap/agent/tests/transport_peer_test.c
+  cc $cflags -Iap/agent/src -o "$tmp" ap/agent/tests/transport_peer_test.c
   "$tmp"
   sh tests/ap-transport.sh
 )
 echo "== Agent local breakout proxy packet tests =="
 lb_tmp="/tmp/opencode/wavetail-lb-proxy-test.$$"
 trap 'rm -f "$lb_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$lb_tmp" \
+cc $cflags -Iap/agent/src -o "$lb_tmp" \
   ap/agent/tests/lb_proxy_test.c ap/agent/src/lb_proxy_pkt.c
 "$lb_tmp"
 echo "== Local-breakout drops generic BUM =="
@@ -29,32 +30,32 @@ if ! grep -q 'configure_local_breakout_ports' ap/tunnel-setup.sh; then
 fi
 arp_tmp="/tmp/opencode/wavetail-arp-snoop-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$arp_tmp" \
+cc $cflags -Iap/agent/src -o "$arp_tmp" \
   ap/agent/tests/arp_snoop_test.c ap/agent/src/arp_snoop_pkt.c
 "$arp_tmp"
 poll_tmp="/tmp/opencode/wavetail-poll-sched-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$poll_tmp" \
+cc $cflags -Iap/agent/src -o "$poll_tmp" \
   ap/agent/tests/poll_sched_test.c
 "$poll_tmp"
 probe_tmp="/tmp/opencode/wavetail-probe-pkt-test.$$"
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$probe_tmp" \
+cc $cflags -Iap/agent/src -o "$probe_tmp" \
   ap/agent/tests/probe_test.c ap/agent/src/probe_pkt.c
 "$probe_tmp"
 rm -f "$probe_tmp"
 echo "== Agent BFD packet/state tests =="
 bfd_tmp="/tmp/opencode/wavetail-bfd-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$bfd_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$bfd_tmp" \
+cc $cflags -Iap/agent/src -o "$bfd_tmp" \
   ap/agent/tests/bfd_test.c ap/agent/src/bfd_pkt.c
 "$bfd_tmp"
 echo "== Standalone STA simulator tests =="
 sta_tmp=$(mktemp /tmp/opencode/wavetail-sta-sim-test.XXXXXX)
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$poll_tmp" "$sta_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/sta-sim/src -o "$sta_tmp" \
+cc $cflags -Iap/sta-sim/src -o "$sta_tmp" \
   ap/sta-sim/tests/sta_sim_test.c ap/sta-sim/src/sta_sim_core.c -lcrypto
 "$sta_tmp"
-cc -Wall -Wextra -Werror -o "$sta_tmp" \
+cc $cflags -o "$sta_tmp" \
   ap/sta-sim/src/sta_sim_main.c ap/sta-sim/src/sta_sim_core.c -lcrypto
 "$sta_tmp" -h
 echo "== Agent beacon policy desired-state overrides =="
@@ -67,38 +68,38 @@ if [ -n "$sdkhost" ]; then
   bp_flags="-I$sdkhost/include -L$sdkhost/lib"
   bp_libs="-Wl,-Bstatic -ljson-c -Wl,-Bdynamic"
 fi
-cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bp_tmp" \
+cc $cflags -Iap/agent/src $bp_flags -o "$bp_tmp" \
   ap/agent/tests/beacon_policy_test.c $bp_libs
 "$bp_tmp"
 echo "== Agent beacon observation queue / BTM args =="
 bo_tmp="/tmp/opencode/wavetail-beacon-obs-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src $bp_flags -o "$bo_tmp" \
+cc $cflags -Iap/agent/src $bp_flags -o "$bo_tmp" \
   ap/agent/tests/beacon_obs_test.c $bp_libs
 "$bo_tmp"
 echo "== Agent locate request mode fallback =="
 lr_tmp="/tmp/opencode/wavetail-locate-req-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$lr_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$lr_tmp" \
+cc $cflags -Iap/agent/src -o "$lr_tmp" \
   ap/agent/tests/locate_req_test.c
 "$lr_tmp"
 echo "== Agent iface cache identity merge =="
 ic_tmp="/tmp/opencode/wavetail-iface-cache-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$ic_tmp" \
+cc $cflags -Iap/agent/src -o "$ic_tmp" \
   ap/agent/tests/iface_cache_test.c
 "$ic_tmp"
 echo "== Agent client policy MAC validation =="
 cp_tmp="/tmp/opencode/wavetail-client-policy-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp"' EXIT
-cc -Wall -Wextra -Werror -Iap/agent/src -o "$cp_tmp" \
+cc $cflags -Iap/agent/src -o "$cp_tmp" \
   ap/agent/tests/client_policy_test.c
 "$cp_tmp"
 echo "== Agent bus C client e2e harness =="
 bus_tmp="/tmp/opencode/wavetail-agent-bus-e2e-test.$$"
 trap 'rm -f "$lb_tmp" "$arp_tmp" "$bp_tmp" "$bo_tmp" "$ic_tmp" "$cp_tmp" "$bus_tmp"' EXIT
 if [ -n "$sdkhost" ]; then
-  cc -O2 -Wall -Wextra -Werror -Iap/agent/src -I"$sdkhost/include" -o "$bus_tmp" \
+  cc $cflags -Iap/agent/src -I"$sdkhost/include" -o "$bus_tmp" \
     ap/agent/tests/agent_bus_e2e.c ap/agent/src/agent_bus.c ap/agent/src/lb_proxy_pkt.c \
     ap/agent/src/agent_bus.pb.c ap/agent/src/pb_common.c ap/agent/src/pb_decode.c \
     ap/agent/src/pb_encode.c \

@@ -78,7 +78,7 @@ static int iface_index(const char *iface)
 	if (fd < 0) return 0;
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%.*s", (int)sizeof(ifr.ifr_name) - 1, iface);
 	int idx = 0;
 	if (ioctl(fd, SIOCGIFINDEX, &ifr) == 0)
 		idx = ifr.ifr_ifindex;
@@ -92,7 +92,7 @@ static int iface_hwaddr(const char *iface, uint8_t hw[6])
 	if (fd < 0) return 0;
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%.*s", (int)sizeof(ifr.ifr_name) - 1, iface);
 	int ok = ioctl(fd, SIOCGIFHWADDR, &ifr) == 0;
 	if (ok) memcpy(hw, ifr.ifr_hwaddr.sa_data, 6);
 	close(fd);
