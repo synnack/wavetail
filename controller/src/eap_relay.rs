@@ -10,8 +10,8 @@
 //! ciphertext and relayed EAP frames.
 
 use crate::radius::{
-    self, set_message_authenticator, sign_request_authenticator, verify_message_authenticator,
-    verify_response_authenticator, Packet, ATTR_CALLED_STATION_ID, ATTR_CALLING_STATION_ID,
+    self, set_message_authenticator, sign_request_authenticator,
+    Packet, ATTR_CALLED_STATION_ID, ATTR_CALLING_STATION_ID,
     ATTR_EAP_MESSAGE, ATTR_NAS_IDENTIFIER, ATTR_STATE, ATTR_USER_NAME, ACCESS_ACCEPT,
     ACCESS_CHALLENGE, ACCESS_REJECT, ACCOUNTING_REQUEST, ACCOUNTING_RESPONSE,
     ATTR_ACCT_DELAY_TIME, ATTR_ACCT_INPUT_OCTETS, ATTR_ACCT_OUTPUT_OCTETS, ATTR_ACCT_SESSION_ID,
@@ -127,12 +127,6 @@ pub(crate) static OKC_DERIVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub(crate) static OKC_JSON_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static OKC_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-pub(crate) static M1_DERIVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-pub(crate) static M1_JSON_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-pub(crate) static M1_FRAME_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static ACCT_WIRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
@@ -297,26 +291,35 @@ fn next_radius_id() -> u8 {
     RADIUS_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn random16() -> [u8; 16] {
+const RNG_BUF_LEN: usize = 4096;
+const RADIUS_AUTH_LEN: usize = 16;
+const ACCT_STATUS_START: u32 = 1;
+const ACCT_STATUS_STOP: u32 = 2;
+const ACCT_STATUS_INTERIM_UPDATE: u32 = 3;
+const ACCT_TERMINATE_IDLE_TIMEOUT: u32 = 16;
+const ACCT_INTERIM_INTERVAL_MS: u64 = 300_000;
+const ACCT_SWEEP_INTERVAL_SECS: u64 = 60;
+
+fn random16() -> Result<[u8; RADIUS_AUTH_LEN], String> {
     use std::cell::RefCell;
     use ring::rand::SecureRandom;
     static RNG: OnceLock<ring::rand::SystemRandom> = OnceLock::new();
     thread_local! {
         // Bulk-fill 4 KiB per getrandom call instead of one syscall per
         // RADIUS Request Authenticator.
-        static BUF: RefCell<([u8; 4096], usize)> = const { RefCell::new(([0u8; 4096], 4096)) };
+        static BUF: RefCell<([u8; RNG_BUF_LEN], usize)> = const { RefCell::new(([0u8; RNG_BUF_LEN], RNG_BUF_LEN)) };
     }
     BUF.with(|cell| {
         let mut g = cell.borrow_mut();
-        if g.1 + 16 > g.0.len() {
+        if g.1 + RADIUS_AUTH_LEN > g.0.len() {
             let rng = RNG.get_or_init(ring::rand::SystemRandom::new);
-            rng.fill(&mut g.0).ok();
+            rng.fill(&mut g.0).map_err(|_| "RNG failure".to_string())?;
             g.1 = 0;
         }
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&g.0[g.1..g.1 + 16]);
-        g.1 += 16;
-        out
+        let mut out = [0u8; RADIUS_AUTH_LEN];
+        out.copy_from_slice(&g.0[g.1..g.1 + RADIUS_AUTH_LEN]);
+        g.1 += RADIUS_AUTH_LEN;
+        Ok(out)
     })
 }
 
@@ -771,7 +774,7 @@ struct ReactorSendScratch {
 }
 
 struct ReactorRecvScratch {
-    iovecs: Vec<libc::iovec>,
+    _iovecs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
 }
 
@@ -798,7 +801,7 @@ fn prepare_fused_eap_job(
             return None;
         };
         handle.spawn(async move {
-            let mut prep = prep;
+            let prep = prep;
             let resp = radius_exchange(&cfg, &prep.client, &prep.encoded).await;
             let frames = complete_eap_response(
                 &job.store,
@@ -849,9 +852,9 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
     for _ in 0..REACTOR_SOCKETS {
         match make_reactor_socket(upstream) {
             Ok(s) => sockets.push(s),
-            Err(e) => {
+            Err(_e) => {
                 #[cfg(test)]
-                eprintln!("reactor: socket create failed: {e}");
+                eprintln!("reactor: socket create failed: {_e}");
                 return;
             }
         }
@@ -925,7 +928,7 @@ fn reactor_thread_main(inner: &Arc<ReactorQueue>, upstream: SocketAddr) {
             recv_msgs[i].msg_hdr.msg_iov = &mut recv_iovecs[i];
             recv_msgs[i].msg_hdr.msg_iovlen = 1;
         }
-        ReactorRecvScratch { iovecs: recv_iovecs, msgs: recv_msgs }
+        ReactorRecvScratch { _iovecs: recv_iovecs, msgs: recv_msgs }
     };
 
     loop {
@@ -1340,7 +1343,7 @@ async fn radius_exchange_reactor(
     let slots = inner.slots.clone();
     let slot_idx = slot.0 * REACTOR_IDS + slot.1 as usize;
     let mut last_err = String::new();
-    for attempt in 0..=EAP_UPSTREAM_RETRIES {
+    for _attempt in 0..=EAP_UPSTREAM_RETRIES {
         if inner.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("reactor unavailable".into());
         }
@@ -1629,10 +1632,6 @@ fn called_station_bytes(bssid: &[u8; 6], ssid: &str) -> Vec<u8> {
     out
 }
 
-fn called_station(bssid: &[u8; 6], ssid: &str) -> String {
-    format!("{}:{ssid}", crate::splitmac::mac_str(bssid))
-}
-
 /// Build an Access-Request carrying one EAP message, as the NAS
 /// (RFC 3579: random Request Authenticator + mandatory Message-Authenticator;
 /// EAP-Message longer than 253 bytes is fragmented across attributes).
@@ -1648,11 +1647,11 @@ fn build_access_request(
     nas_identifier: &str,
     secret: &[u8],
     id: u8,
-) -> Packet {
+) -> Result<Packet, String> {
     let mut p = Packet {
         code: crate::radius::ACCESS_REQUEST,
         id,
-        authenticator: random16(),
+        authenticator: random16()?,
         attrs: Vec::new(),
     };
     if !user_name.is_empty() {
@@ -1673,7 +1672,7 @@ fn build_access_request(
         typ: ATTR_CALLED_STATION_ID,
         value: called_station_bytes(bssid, ssid),
     });
-    for chunk in eap.chunks(253) {
+    for chunk in eap.chunks(crate::radius::EAP_ATTR_MAX_LEN) {
         p.attrs.push(crate::radius::Attribute {
             typ: ATTR_EAP_MESSAGE,
             value: chunk.to_vec(),
@@ -1686,7 +1685,7 @@ fn build_access_request(
         });
     }
     let _ = set_message_authenticator(&mut p, None, secret);
-    p
+    Ok(p)
 }
 
 /// The user name carried in an EAP-Response/Identity, if any.
@@ -1788,7 +1787,11 @@ fn prepare_eap_response(
     }
     let is_replay = session
         .as_ref()
-        .map(|s| s.last_eap_len == eap.len() && s.last_eap_hash == eap_hash && !s.last_request.is_empty())
+        .map(|s| {
+            s.last_eap_len == eap.len()
+                && s.last_eap_hash == eap_hash
+                && s.last_request.len() >= crate::radius::RADIUS_HEADER_LEN
+        })
         .unwrap_or(false);
     let reactor_slot = if is_replay {
         None
@@ -1798,13 +1801,20 @@ fn prepare_eap_response(
     let id = reactor_slot.map(|(_, id)| id).unwrap_or_else(next_radius_id);
     // Client retransmitting the same EAP-Response? Replay the identical
     // RADIUS request (same authenticator/id) so the server dedupes cleanly.
-    let (mut encoded, req_auth): (Vec<u8>, [u8; 16]) = match session.as_ref() {
+    let (encoded, req_auth): (Vec<u8>, [u8; 16]) = match session.as_ref() {
         Some(s) if is_replay => {
-            let auth: [u8; 16] = s.last_request[4..20].try_into().unwrap_or([0u8; 16]);
+            let mut auth = [0u8; RADIUS_AUTH_LEN];
+            auth.copy_from_slice(&s.last_request[4..crate::radius::RADIUS_HEADER_LEN]);
             (s.last_request.clone(), auth)
         }
         _ => {
-            let auth = random16();
+            let auth = match random16() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("eap-relay: {e}");
+                    return None;
+                }
+            };
             let bytes = radius::encode_access_request(
                 id,
                 auth,
@@ -1891,7 +1901,7 @@ fn complete_eap_response(
     };
     #[cfg(test)]
     let ver_t0 = thread_cpu_ns();
-    if resp.len() < 20 {
+    if resp.len() < crate::radius::RADIUS_HEADER_LEN {
         return Vec::new();
     }
     let resp_code = resp[0];
@@ -2464,6 +2474,7 @@ pub fn test_access_request(
     id: u8,
 ) -> Packet {
     build_access_request(client, bssid, ssid, user_name, eap, state, "wavetail-test", secret, id)
+        .expect("RNG failure")
 }
 
 // --- Accounting (controller is the session owner for keyed BSSes) ----------
@@ -2474,6 +2485,7 @@ pub fn test_access_request(
 #[derive(Clone)]
 struct AcctSession {
     session_id: String,
+    #[allow(dead_code)]
     bssid: [u8; 6],
     ssid: String,
     started_ms: u64,
@@ -2496,12 +2508,12 @@ fn build_accounting_packet(
     in_octets: u64,
     out_octets: u64,
     id: u8,
-) -> Packet {
+) -> Result<Packet, String> {
     let elapsed_s = ((crate::now_ms().saturating_sub(session.started_ms)) / 1000) as u32;
     let mut p = Packet {
         code: ACCOUNTING_REQUEST,
         id,
-        authenticator: random16(),
+        authenticator: random16()?,
         attrs: Vec::new(),
     };
     let be32 = |v: u32| v.to_be_bytes().to_vec();
@@ -2550,7 +2562,7 @@ fn build_accounting_packet(
         value: be32(0),
     });
     sign_request_authenticator(&mut p, &cfg.secret);
-    p
+    Ok(p)
 }
 
 async fn radius_exchange_acct(
@@ -2699,9 +2711,11 @@ pub async fn open_acct_session(
         base_in: cur_in,
         base_out: cur_out,
     };
-    let pkt = build_accounting_packet(
-        &cfg, client, bssid, &session.ssid, &session, 1, None, 0, 0, next_radius_id(),
-    );
+    let Ok(pkt) = build_accounting_packet(
+        &cfg, client, bssid, &session.ssid, &session, ACCT_STATUS_START, None, 0, 0, next_radius_id(),
+    ) else {
+        return;
+    };
     if send_acct(&cfg, &pkt).await {
         store_session(store, &client_s, ap_cn, bssid, &session.ssid, &session, 0, 0, true, None, now);
     }
@@ -2781,16 +2795,20 @@ fn open_acct_session_with_profile(
         None,
         &cfg.secret,
     );
-    send_acct_encoded_nowait(&cfg, &wire);
+    let sent = send_acct_encoded_nowait(&cfg, &wire);
     #[cfg(test)]
     {
         ACCT_WIRE_NS.fetch_add(thread_cpu_ns().saturating_sub(wire_t0), std::sync::atomic::Ordering::Relaxed);
-        let st0 = thread_cpu_ns();
-        store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
-        ACCT_STORE_NS.fetch_add(thread_cpu_ns().saturating_sub(st0), std::sync::atomic::Ordering::Relaxed);
+        if sent {
+            let st0 = thread_cpu_ns();
+            store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
+            ACCT_STORE_NS.fetch_add(thread_cpu_ns().saturating_sub(st0), std::sync::atomic::Ordering::Relaxed);
+        }
     }
     #[cfg(not(test))]
-    store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
+    if sent {
+        store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
+    }
 }
 
 /// Fire-and-forget accounting Start for the EAP accept hot path: the client's
@@ -2824,18 +2842,21 @@ fn open_acct_session_nowait(
         base_in: cur_in,
         base_out: cur_out,
     };
-    let pkt = build_accounting_packet(
-        &cfg, client, bssid, ssid, &session, 1, None, 0, 0, next_radius_id(),
-    );
-    store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
-    send_acct_nowait(&cfg, &pkt);
+    let Ok(pkt) = build_accounting_packet(
+        &cfg, client, bssid, ssid, &session, ACCT_STATUS_START, None, 0, 0, next_radius_id(),
+    ) else {
+        return;
+    };
+    if send_acct_nowait(&cfg, &pkt) {
+        store_session(store, &client_s, ap_cn, bssid, ssid, &session, 0, 0, true, None, now);
+    }
 }
 
-fn send_acct_nowait(cfg: &EapRelayConfig, pkt: &Packet) {
-    send_acct_encoded_nowait(cfg, &pkt.encode());
+fn send_acct_nowait(cfg: &EapRelayConfig, pkt: &Packet) -> bool {
+    send_acct_encoded_nowait(cfg, &pkt.encode())
 }
 
-fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) {
+fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) -> bool {
     use std::cell::RefCell;
     thread_local! {
         static SOCK: RefCell<Option<(SocketAddr, std::net::UdpSocket)>> = const { RefCell::new(None) };
@@ -2854,16 +2875,28 @@ fn send_acct_encoded_nowait(cfg: &EapRelayConfig, encoded: &[u8]) {
             };
             match std::net::UdpSocket::bind(bind) {
                 Ok(sock) => *guard = Some((cfg.acct_upstream, sock)),
-                Err(_) => {
+                Err(e) => {
+                    eprintln!("eap-relay: accounting socket bind failed: {e}");
                     *guard = None;
-                    return;
+                    return false;
                 }
             }
         }
         if let Some((_, sock)) = guard.as_ref() {
-            let _ = sock.send_to(encoded, cfg.acct_upstream);
+            match sock.send_to(encoded, cfg.acct_upstream) {
+                Ok(n) if n == encoded.len() => return true,
+                Ok(n) => {
+                    eprintln!("eap-relay: short accounting send ({n}/{})", encoded.len());
+                    return false;
+                }
+                Err(e) => {
+                    eprintln!("eap-relay: accounting send failed: {e}");
+                    return false;
+                }
+            }
         }
-    });
+        false
+    })
 }
 
 /// One accounting sweep over live keyed clients: Start for new sessions,
@@ -2967,7 +3000,7 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             .as_ref()
             .and_then(|v| v.get("last_ms").and_then(|m| m.as_u64()))
             .unwrap_or(now_v);
-        if now_v.saturating_sub(last) < 300_000 {
+        if now_v.saturating_sub(last) < ACCT_INTERIM_INTERVAL_MS {
             continue;
         }
         let session = AcctSession {
@@ -2981,10 +3014,12 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
         let (cur_in, cur_out) = crate::dataplane::octets_for(&l.mac);
         let (in_o, out_o) =
             (cur_in.saturating_sub(session.base_in), cur_out.saturating_sub(session.base_out));
-        let pkt = build_accounting_packet(
-            &cfg, &l.mac, &l.bssid, &session.ssid, &session, 3, None, in_o, out_o,
+        let Ok(pkt) = build_accounting_packet(
+            &cfg, &l.mac, &l.bssid, &session.ssid, &session, ACCT_STATUS_INTERIM_UPDATE, None, in_o, out_o,
             next_radius_id(),
-        );
+        ) else {
+            continue;
+        };
         if send_acct(&cfg, &pkt).await {
             store_session(
                 store, client_s, &l.ap_cn, &l.bssid, &session.ssid, &session, in_o, out_o,
@@ -3029,10 +3064,12 @@ pub async fn accounting_tick(store: &StateStore, now: u64) -> usize {
             Ok(m) => m,
             Err(_) => continue,
         };
-        let pkt = build_accounting_packet(
-            &cfg, &client_mac, &bssid, ssid, &session, 2, Some(16), in_o, out_o,
+        let Ok(pkt) = build_accounting_packet(
+            &cfg, &client_mac, &bssid, ssid, &session, ACCT_STATUS_STOP, Some(ACCT_TERMINATE_IDLE_TIMEOUT), in_o, out_o,
             next_radius_id(),
-        );
+        ) else {
+            continue;
+        };
         if send_acct(&cfg, &pkt).await {
             let ap_cn = u.value.get("ap").and_then(|s| s.as_str()).unwrap_or("").to_string();
             store_session(
@@ -3054,7 +3091,7 @@ pub fn spawn_accounting(store: Arc<StateStore>) {
     if let Some(handle) = runtime_handle() {
         handle.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(ACCT_SWEEP_INTERVAL_SECS)).await;
                 accounting_tick(&store, crate::now_ms()).await;
             }
         });
@@ -3064,8 +3101,9 @@ pub fn spawn_accounting(store: Arc<StateStore>) {
 #[cfg(test)]
 pub(crate) mod eap_relay_tests {
     use super::*;
-    use crate::radius::{sign_response_authenticator, ATTR_MESSAGE_AUTHENTICATOR};
-    use hmac::Mac as _;
+    use crate::radius::{
+        sign_response_authenticator, verify_message_authenticator, verify_response_authenticator,
+    };
     use std::net::UdpSocket;
 
     const SECRET: &[u8] = b"relay-test-secret";
@@ -3293,7 +3331,7 @@ pub(crate) mod eap_relay_tests {
         resp.add(ATTR_EAP_MESSAGE, vec![3, 1, 0, 4]); // EAP-Success (RFC 3579)
         let recv = vec![0x11u8; 32];
         let send = vec![0x22u8; 32];
-        crate::radius::replace_mppe_keys(&mut resp, SECRET, req_auth, &recv, &send);
+        crate::radius::replace_mppe_keys(&mut resp, SECRET, req_auth, &recv, &send).unwrap();
         resp
     }
 
@@ -3348,7 +3386,7 @@ pub(crate) mod eap_relay_tests {
 
         // Upstream goes dark: the client's answer times out, no frames
         // injected, and — critically — the session SURVIVES with its State.
-        let (dead, dead_addr) = spawn_silent_radius();
+        let (_dead, dead_addr) = spawn_silent_radius();
         init(EapRelayConfig {
             upstream: dead_addr,
             acct_upstream: dead_addr,
@@ -3880,26 +3918,6 @@ pub(crate) mod eap_relay_tests {
         done: usize,
         open: usize,
         peak_open: usize,
-    }
-
-    fn mock_send(sock: &std::net::UdpSocket, data: &[u8], peer: SocketAddr) {
-        use std::os::fd::AsRawFd;
-        loop {
-            match sock.send_to(data, peer) {
-                Ok(_) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let mut pfd = libc::pollfd {
-                        fd: sock.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    unsafe {
-                        libc::poll(&mut pfd, 1, 1);
-                    }
-                }
-                Err(_) => return,
-            }
-        }
     }
 
     fn mock_process_datagram(
