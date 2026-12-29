@@ -113,13 +113,15 @@ automatically on GitHub.
 - Dynamic VLAN assignment from RADIUS RFC 2868 `Tunnel-Private-Group-ID`:
   enterprise-only, restricted to the declared `vlans {}` allowlist, with
   AP-authenticated hostapd dynamic VLANs and controller-keyed per-client VLAN
-  steering in the split-MAC dataplane.
+  steering in the split-MAC dataplane. Client roles are assigned dynamically
+  from RADIUS `Filter-Id`, assigning VLAN overrides and the compiled
+  stateless, directional ACLs.
 - PPSK (Private Pre-Shared Key) with client roles: per-identity PSKs on a
   shared SSID, each mapped to a fleet-declared `client-role`. A role assigns
   a VLAN and stateless, directional ACLs — a base policy (`none`,
   `outbound-only` or `default-deny`) plus per-rule source/destination
   prefixes, protocol and ports — compiled once and evaluated per packet in
-  the data plane. Roles are also assigned by RADIUS `Filter-Id`.
+  the data plane.
 - Controller-keyed BSS support: the controller terminates the 4-way handshake
   and key delivery, with patched hostapd/mt76 support for keyed BSSes.
 - Fast roaming support with 802.11r FT/FT-EAP, OKC/PMKSA distribution to
